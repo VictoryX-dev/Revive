@@ -180,10 +180,11 @@ fn release_with<T>(this: This, recorded: Option<fn(This) -> u64>) -> u32 {
         Ok(1) => {
             let address = this as usize;
             #[cfg(windows)]
-            if crate::prebuild_v2::on() {
+            {
                 // Invalidate any `CompactRecording` watching this guest COM
                 // object BEFORE unregistration or free, without ever inflating
-                // `Object::refs` or blocking guest `Release() == 0` (F-04).
+                // `Object::refs` or blocking guest `Release() == 0` (F-04, N-01).
+                // Zero locks when `VICTORY_PREBUILD_V2=0` (`COMPACT_WATCHERS.get()` is `None`).
                 crate::list::thin::on_guest_object_released(address);
             }
             let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);

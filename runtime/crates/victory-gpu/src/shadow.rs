@@ -4166,8 +4166,8 @@ pub(crate) fn let_go_idle() {
     if crate::prebuild_v2::on() {
         // Evict eligible idle closed recordings BEFORE checking
         // `Arc::strong_count(s) == 1` below so released `RootSlots` windows can
-        // be reclaimed in this same sweep (F-10).
-        crate::list::sweep_idle_recordings(crate::host::moment(), pressured, false);
+        // be reclaimed in this same sweep (F-10, N-02).
+        crate::list::sweep_idle_recordings(crate::frame::current(), pressured, false);
     }
     let gone = {
         // Held from the look to the removal: `loose` hands a copy out
@@ -7634,6 +7634,20 @@ static BUFFERS_CHANGED_IN_GO: AtomicU64 = AtomicU64::new(0);
 /// buffer look it up again), and how often of those in a go.
 pub(crate) fn buffers_changed() -> [u64; 2] {
     [BUFFERS_CHANGED.load(Ordering::Relaxed), BUFFERS_CHANGED_IN_GO.load(Ordering::Relaxed)]
+}
+
+/// Returns `true` iff guest buffer COM pointer `resource` is currently
+/// registered in [`BUFFERS`] (authoritative live check without raw pointer
+/// probing, N-01).
+pub(crate) fn is_live_buffer(resource: usize) -> bool {
+    if resource == 0 {
+        return false;
+    }
+    BUFFERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .any(|&(_, r)| r == resource)
 }
 
 /// Answers a thread remembers.

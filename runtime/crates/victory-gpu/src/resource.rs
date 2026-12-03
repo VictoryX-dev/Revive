@@ -4890,6 +4890,52 @@ pub(crate) fn is_resource(this: This) -> bool {
         && usize::from_ne_bytes(table) == RESOURCE_FUNCTIONS.0.as_ptr() as usize
 }
 
+/// Authoritative set of live guest `Resource` COM pointers maintained while
+/// `VICTORY_PREBUILD_V2=1` is active (zero overhead when V2 is off).
+///
+/// Entries are inserted at resource creation and removed in both
+/// `released_waiting()` and `Drop for Resource`, letting `CompactRecording`
+/// validate copied `RtvRecord`/`DsvRecord` handles without probing potentially
+/// reused heap memory (N-01).
+#[cfg(windows)]
+static LIVE_RESOURCES: std::sync::OnceLock<std::sync::RwLock<std::collections::HashSet<usize>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn live_resources_register(addr: usize) {
+    if !crate::prebuild_v2::on() || addr == 0 {
+        return;
+    }
+    LIVE_RESOURCES
+        .get_or_init(|| std::sync::RwLock::new(std::collections::HashSet::new()))
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(addr);
+}
+
+#[cfg(windows)]
+fn live_resources_remove(addr: usize) {
+    if let Some(set) = LIVE_RESOURCES.get() {
+        set.write().unwrap_or_else(|e| e.into_inner()).remove(&addr);
+    }
+}
+
+/// Returns `true` iff `this` is currently registered in the runtime's
+/// authoritative live resource registries (never probes raw heap memory, N-01).
+#[cfg(windows)]
+pub(crate) fn is_live_resource(this: This) -> bool {
+    let addr = this as usize;
+    if addr == 0 {
+        return false;
+    }
+    if let Some(set) = LIVE_RESOURCES.get()
+        && set.read().unwrap_or_else(|e| e.into_inner()).contains(&addr)
+    {
+        return true;
+    }
+    textures().contains(&addr) || crate::shadow::is_live_buffer(addr)
+}
+
 /// A title texture's host copy, shared, for a list to hold.
 #[cfg(windows)]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
@@ -5274,9 +5320,12 @@ fn hand_out_resource(
         }
     }
     #[cfg(windows)]
-    if desc.dimension == BUFFER {
+    {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        crate::shadow::register(at, resource.data() as u64, desc.width);
+        if desc.dimension == BUFFER {
+            crate::shadow::register(at, resource.data() as u64, desc.width);
+        }
+        live_resources_register(at);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -5284,6 +5333,7 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        live_resources_remove(std::ptr::from_ref::<Resource>(self) as usize);
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
         // (Windows only: elsewhere no release waits.)
@@ -6140,6 +6190,7 @@ fn released_waiting(this: This) -> u64 {
     {
         let r = resource(this);
         let address = this as usize;
+        live_resources_remove(address);
         if r.desc.dimension != BUFFER {
             crate::texback::released(address);
             crate::texlate::gone(address);

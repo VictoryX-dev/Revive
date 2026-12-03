@@ -616,8 +616,9 @@ enum Job {
     /// they run in.
     Run(usize, Vec<crate::list::Detached>, Vec<usize>),
     /// A submission whose lists are being translated ([`crate::list::thin`]):
-    /// the parts of it are known when they are.
-    Lists(usize, Recordings),
+    /// the parts of it are known when they are. Holds pending-submission leases
+    /// until `Job::unfold` -> `detach()` acquires `active_flights` (N-01).
+    Lists(usize, Recordings, Vec<crate::list::PendingSubmitLease>),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
     Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
@@ -652,7 +653,7 @@ impl Work for Job {
         match self {
             &Job::Wait(_, fence, value) => Some(Ask::Wait(fence, value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
-            Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
+            Job::Lists(_, lists, _) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
     }
@@ -662,11 +663,15 @@ impl Work for Job {
     }
 
     fn unfold(self) -> Vec<Self> {
-        let Job::Lists(queue, recordings) = self else {
+        let Job::Lists(queue, recordings, _pending_leases) = self else {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
         let jobs = jobs_of(queue as This, &lists, first_cut(&lists));
+        // `_pending_leases` drops AFTER `jobs_of` -> `detach()`/`detach_parts()`
+        // has incremented `active_flights`, closing the eviction window between
+        // scheduling/prewarm and execution (N-01).
+        drop(_pending_leases);
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);
@@ -1125,7 +1130,7 @@ fn keep_descriptor_rounds() -> bool {
 pub(super) fn submit(this: This, lists: &[This]) {
     let queue = this as usize;
     if crate::list::thin::on() {
-        let recordings = crate::list::thin::submitted(lists);
+        let (recordings, pending_leases) = crate::list::thin::submitted(lists);
         if recordings.is_empty() {
             return;
         }
@@ -1139,13 +1144,14 @@ pub(super) fn submit(this: This, lists: &[This]) {
             let backs: Vec<_> = recordings.iter().map(|r| r.back()).collect();
             if first_cut(&backs) == backs.len() {
                 submit_jobs(queue, jobs_of(this, &backs, backs.len()), true);
+                drop(pending_leases);
                 return;
             }
         }
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
-        LANE.push(queue, [Job::Lists(queue, recordings)]);
+        LANE.push(queue, [Job::Lists(queue, recordings, pending_leases)]);
         room(before + 1);
         return;
     }

@@ -280,11 +280,37 @@ enum RecordingBody {
         compact: Arc<thin::CompactRecording>,
         materialized: Mutex<Option<Arc<Materialized>>>,
         active_flights: std::sync::atomic::AtomicUsize,
+        /// Count of queued submissions (`Job::Lists` / `thin::submitted`) not
+        /// yet unfolded into `Detached` flights; blocks idle eviction across
+        /// scheduling, prewarming, and `Job::unfold` -> `detach()` (N-01).
+        pending_submits: std::sync::atomic::AtomicUsize,
         last_used_frame: std::sync::atomic::AtomicU64,
         exec_count: std::sync::atomic::AtomicU64,
         remat_count: std::sync::atomic::AtomicU32,
         root_bytes_hint: std::sync::atomic::AtomicU64,
     },
+}
+
+/// RAII ownership guard preventing idle eviction of a closed recording while
+/// a submission is queued in `queue/behind.rs` or prewarming on
+/// `victory-list-*` prior to `Job::unfold()` -> `detach()` (N-01).
+#[cfg(windows)]
+pub(crate) struct PendingSubmitLease(Arc<SubmittedRecording>);
+
+#[cfg(windows)]
+impl Drop for PendingSubmitLease {
+    fn drop(&mut self) {
+        if let RecordingBody::Evictable {
+            pending_submits,
+            last_used_frame,
+            ..
+        } = &self.0.body
+        {
+            last_used_frame.store(crate::frame::current(), Ordering::Release);
+            let prev = pending_submits.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev > 0, "pending_submits underflow");
+        }
+    }
 }
 
 /// Global non-owning registry of evictable closed recordings swept lazily by
@@ -339,7 +365,8 @@ unsafe impl Sync for SubmittedPart {}
 impl SubmittedRecording {
     /// Rebuilds the [`Materialized`] payload from `compact` with one bounded
     /// recovery pass (`shed_idle_host_lists()`) on transient host list
-    /// allocation failure, never silently dropping the recording (F-05).
+    /// allocation failure, never silently dropping the recording (F-05) and
+    /// never publishing a translation invalidated mid-flight (N-01).
     fn rematerialize_into(
         compact: &thin::CompactRecording,
         guard: &mut Option<Arc<Materialized>>,
@@ -357,6 +384,11 @@ impl SubmittedRecording {
             }
             Err(err) => return Err(err),
         };
+        // Reject publication if a concurrent guest Release() invalidated any
+        // watched object before we install `rebuilt` under `materialized.lock()` (N-01).
+        if compact.is_invalidated() {
+            return Err(thin::RematerializeError::Invalidated);
+        }
         state.root_phase(2);
         let (_, root_bytes) = state.root_windows();
         let parts = raw_parts
@@ -382,6 +414,22 @@ impl SubmittedRecording {
         Ok(rebuilt)
     }
 
+    /// Acquires a [`PendingSubmitLease`] pinning this recording against idle
+    /// eviction while a submission is queued or prewarming (N-01).
+    fn acquire_pending_submit(self: &Arc<Self>) -> Option<PendingSubmitLease> {
+        let RecordingBody::Evictable {
+            pending_submits,
+            last_used_frame,
+            ..
+        } = &self.body
+        else {
+            return None;
+        };
+        pending_submits.fetch_add(1, Ordering::AcqRel);
+        last_used_frame.store(crate::frame::current(), Ordering::Release);
+        Some(PendingSubmitLease(Arc::clone(self)))
+    }
+
     /// Ensures a live [`Materialized`] payload is present and returns
     /// `Ok((materialized, track_flight))` or a structured
     /// [`thin::RematerializeError`] (never silently dropping lists — F-05).
@@ -401,6 +449,7 @@ impl SubmittedRecording {
                 compact,
                 materialized,
                 active_flights,
+                pending_submits: _,
                 last_used_frame,
                 exec_count,
                 remat_count,
@@ -418,7 +467,7 @@ impl SubmittedRecording {
                     active_flights.fetch_add(count, Ordering::AcqRel);
                 }
                 exec_count.fetch_add(1, Ordering::Relaxed);
-                last_used_frame.store(crate::host::moment(), Ordering::Release);
+                last_used_frame.store(crate::frame::current(), Ordering::Release);
                 Ok((mat, true))
             }
         }
@@ -436,12 +485,15 @@ impl SubmittedRecording {
     }
 
     /// Pre-warms an evicted recording's [`Materialized`] payload on a
-    /// `victory-list-*` worker thread off the submitting lane (F-10).
+    /// `victory-list-*` worker thread off the submitting lane (F-10), updating
+    /// `last_used_frame` to the current frame so sweeps never immediately
+    /// re-evict the rebuilt payload (N-02).
     /// Any error is left for `acquire_materialized` on submission to surface loudly.
     fn prewarm(&self) {
         let RecordingBody::Evictable {
             compact,
             materialized,
+            last_used_frame,
             remat_count,
             root_bytes_hint,
             ..
@@ -450,7 +502,9 @@ impl SubmittedRecording {
             return;
         };
         let mut guard = materialized.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = Self::rematerialize_into(compact, &mut guard, remat_count, root_bytes_hint);
+        if Self::rematerialize_into(compact, &mut guard, remat_count, root_bytes_hint).is_ok() {
+            last_used_frame.store(crate::frame::current(), Ordering::Release);
+        }
     }
 
     fn is_landed(&self) -> bool {
@@ -477,8 +531,8 @@ impl SubmittedRecording {
     ///
     /// Never evicts eagerly on `active_flights: 1 -> 0` (which caused
     /// frame-by-frame rematerialization thrashing on reused closed lists, F-10);
-    /// instead records `last_used_frame` so [`sweep_idle_recordings`] applies
-    /// [`victory_prebuild::AdaptiveEvictionPolicy`].
+    /// instead records `crate::frame::current()` so [`sweep_idle_recordings`]
+    /// applies [`victory_prebuild::AdaptiveEvictionPolicy`] (N-02).
     fn release_flight(&self, count_sent_keeps: bool, list_still_owns: bool) {
         let RecordingBody::Evictable {
             materialized,
@@ -495,7 +549,7 @@ impl SubmittedRecording {
         if prev != 1 {
             return;
         }
-        last_used_frame.store(crate::host::moment(), Ordering::Release);
+        last_used_frame.store(crate::frame::current(), Ordering::Release);
         if count_sent_keeps
             && list_still_owns
             && crate::window_holds::on()
@@ -513,13 +567,14 @@ impl SubmittedRecording {
     }
 
     /// Snapshot of reuse/footprint metrics for [`victory_prebuild::AdaptiveEvictionPolicy`],
-    /// returning `None` if pinned, currently in-flight, already evicted, or
-    /// invalidated by a guest object release (F-04, F-10).
+    /// returning `None` if pinned, currently in-flight, pending submission,
+    /// already evicted, or invalidated by a guest object release (F-04, F-10, N-01).
     fn eviction_candidate_state(&self) -> Option<victory_prebuild::RecordingEvictionState> {
         let RecordingBody::Evictable {
             compact,
             materialized,
             active_flights,
+            pending_submits,
             last_used_frame,
             exec_count,
             remat_count,
@@ -528,7 +583,10 @@ impl SubmittedRecording {
         else {
             return None;
         };
-        if active_flights.load(Ordering::Acquire) != 0 || compact.is_invalidated() {
+        if active_flights.load(Ordering::Acquire) != 0
+            || pending_submits.load(Ordering::Acquire) != 0
+            || compact.is_invalidated()
+        {
             return None;
         }
         let guard = materialized.lock().unwrap_or_else(|e| e.into_inner());
@@ -543,13 +601,15 @@ impl SubmittedRecording {
     }
 
     /// Attempts to evict this recording's heavy [`Materialized`] payload if it
-    /// is still idle and its [`CompactRecording`] has not been invalidated.
+    /// is still idle, has no pending submissions, and its [`CompactRecording`]
+    /// has not been invalidated (F-04, N-01).
     /// Returns `(windows_released, bytes_released)` if evicted.
     fn try_evict_if_idle(&self) -> Option<(u64, u64)> {
         let RecordingBody::Evictable {
             compact,
             materialized,
             active_flights,
+            pending_submits,
             ..
         } = &self.body
         else {
@@ -557,7 +617,10 @@ impl SubmittedRecording {
         };
         let evicted = {
             let mut guard = materialized.lock().unwrap_or_else(|e| e.into_inner());
-            if active_flights.load(Ordering::Acquire) == 0 && !compact.is_invalidated() {
+            if active_flights.load(Ordering::Acquire) == 0
+                && pending_submits.load(Ordering::Acquire) == 0
+                && !compact.is_invalidated()
+            {
                 guard.take()
             } else {
                 None
@@ -582,8 +645,9 @@ impl SubmittedRecording {
 }
 
 /// Sweeps registered evictable closed recordings using
-/// [`victory_prebuild::AdaptiveEvictionPolicy`] (called lazily from
-/// `shadow::let_go_idle` and emergency `list::shed_idle`, F-10).
+/// [`victory_prebuild::AdaptiveEvictionPolicy`] with bounded per-sweep
+/// eviction count and byte budgets (called lazily from `shadow::let_go_idle`
+/// and emergency `list::shed_idle`, F-10, N-02).
 ///
 /// Returns `(recordings_evicted, root_bytes_released)`.
 #[cfg(windows)]
@@ -611,6 +675,7 @@ pub(crate) fn sweep_idle_recordings(
         return (0, 0);
     }
     let policy = victory_prebuild::AdaptiveEvictionPolicy::default();
+    let (max_evictions, target_bytes) = policy.sweep_budget(pressured, hard_pressure);
     let mut victims: Vec<(u64, Arc<SubmittedRecording>)> = Vec::new();
     for rec in live {
         if let Some(state) = rec.eviction_candidate_state()
@@ -623,9 +688,14 @@ pub(crate) fn sweep_idle_recordings(
     let mut evicted_count = 0u64;
     let mut freed_bytes = 0u64;
     for (_, rec) in victims {
+        if (evicted_count as usize) >= max_evictions
+            || (!hard_pressure && target_bytes > 0 && freed_bytes >= target_bytes)
+        {
+            break;
+        }
         if let Some((_, bytes)) = rec.try_evict_if_idle() {
             evicted_count += 1;
-            freed_bytes += bytes;
+            freed_bytes = freed_bytes.saturating_add(bytes);
         }
     }
     (evicted_count, freed_bytes)
@@ -730,6 +800,22 @@ fn clear_back_recording(this: This) {
     list.uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
     list.earlier.clear();
     list.gate.clear();
+}
+
+/// Acquires a [`PendingSubmitLease`] on `this`'s existing [`SubmittedRecording`]
+/// (if already materialized/registered), blocking idle eviction between
+/// `thin::submitted()` / `prewarm_rematerialized()` and `Job::unfold()` -> `detach()` (N-01).
+#[cfg(windows)]
+fn acquire_pending_submit(this: This) -> Option<PendingSubmitLease> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: `this` is a closed back `List` held by `thin::Recording`.
+    let saved = unsafe { &(*this.cast::<List>()).submitted }
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()?;
+    saved.acquire_pending_submit()
 }
 
 /// Returns `true` if `this` has an idle-evicted [`SubmittedRecording`] that
@@ -879,7 +965,7 @@ fn shed_idle_host_lists() -> u64 {
 pub(crate) fn shed_idle() -> u64 {
     let mut freed = shed_idle_host_lists();
     if crate::prebuild_v2::on() {
-        let (_, root_bytes) = sweep_idle_recordings(crate::host::moment(), true, true);
+        let (_, root_bytes) = sweep_idle_recordings(crate::frame::current(), true, true);
         freed = freed.saturating_add(root_bytes);
     }
     freed
@@ -1180,7 +1266,8 @@ fn submitted_recording(this: This) -> Option<Arc<SubmittedRecording>> {
             compact,
             materialized: Mutex::new(Some(materialized)),
             active_flights: std::sync::atomic::AtomicUsize::new(0),
-            last_used_frame: std::sync::atomic::AtomicU64::new(crate::host::moment()),
+            pending_submits: std::sync::atomic::AtomicUsize::new(0),
+            last_used_frame: std::sync::atomic::AtomicU64::new(crate::frame::current()),
             exec_count: std::sync::atomic::AtomicU64::new(0),
             remat_count: std::sync::atomic::AtomicU32::new(0),
             root_bytes_hint: std::sync::atomic::AtomicU64::new(initial_root_bytes),
@@ -4264,10 +4351,11 @@ mod tests {
     }
 
     /// Under `VICTORY_PREBUILD_V2=1`, a closed recording with a compact stream
-    /// stays resident across 30 consecutive replayed executions without
-    /// thrashing (F-10), evicts its `Materialized` payload (`HostList`,
-    /// `RootSlots` window holds) cleanly once idle past TTL or under memory
-    /// pressure, and rematerializes cleanly via the off-lane prewarm path.
+    /// stays resident across real frame advances (`crate::frame::test_advance()`)
+    /// without thrashing (`F-10`, `N-02`), cannot be evicted while a
+    /// `PendingSubmitLease` is held even under hard pressure (`N-01`), evicts
+    /// its `Materialized` payload cleanly once idle past TTL, and rematerializes
+    /// cleanly via the off-lane prewarm path.
     #[cfg(windows)]
     #[test]
     fn prebuild_v2_adaptive_eviction_no_thrash_and_off_lane_rematerialize_f10() {
@@ -4301,40 +4389,48 @@ mod tests {
             );
         }
 
-        // 2. Re-executing across 30 frames with periodic sweeps stays resident
-        //    with ZERO premature rematerializations.
+        // 2. Re-executing across 20 REAL frame advances (`crate::frame::test_advance()`)
+        //    with periodic sweeps stays resident with ZERO premature rematerializations
+        //    (directly exposes the old `host::moment()` 2^32 unit mismatch, N-02).
         let remats_before = crate::prebuild_v2::counts_snapshot()[12];
-        let now = crate::host::moment();
-        for _ in 0..30 {
+        for _ in 0..20 {
+            crate::frame::test_advance();
             let (mut run, _) = detach(&[this]);
             run[0].release_tables();
             drop(run);
-            // Sweeping on the current frame must NOT evict an actively reused list.
-            let _ = sweep_idle_recordings(now, false, false);
+            let _ = sweep_idle_recordings(crate::frame::current(), false, false);
         }
         assert_eq!(
             crate::prebuild_v2::counts_snapshot()[12],
             remats_before,
-            "30 consecutive replays of a reused closed list must incur 0 rematerializations (F-10)"
+            "20 consecutive real-frame replays must incur 0 rematerializations (F-10, N-02)"
         );
 
-        // 3. Sweeping within the reused TTL (e.g. +4 frames < 16) still keeps it resident,
-        //    whereas sweeping past the TTL (+20 frames) evicts Materialized and
-        //    releases the strong RootSlots window reference!
-        let _ = sweep_idle_recordings(now.saturating_add(4), false, false);
-        {
+        // 3. Advancing 1, 4, and 15 real idle frames (< reused TTL 16) MUST keep
+        //    the recording resident (regression guard against N-02 unit mismatch!).
+        for step in [1usize, 3, 11] {
+            for _ in 0..step {
+                crate::frame::test_advance();
+            }
+            let _ = sweep_idle_recordings(crate::frame::current(), false, false);
             let saved = list.submitted.lock().unwrap_or_else(|e| e.into_inner());
             assert!(
                 !saved.as_ref().unwrap().is_evicted(),
-                "reused list must stay resident before idle TTL elapses (F-10)"
+                "reused list must stay resident before 16 real idle frames elapse (N-02)"
             );
         }
+
+        // 4. Advancing past 16 real idle frames evicts Materialized and releases
+        //    the strong RootSlots window reference!
         let evicts_before = crate::prebuild_v2::counts_snapshot()[9];
-        let _ = sweep_idle_recordings(now.saturating_add(20), false, false);
+        for _ in 0..4 {
+            crate::frame::test_advance();
+        }
+        let _ = sweep_idle_recordings(crate::frame::current(), false, false);
         assert_eq!(
             std::sync::Arc::strong_count(&copy),
             base_strong,
-            "idle sweep past TTL must release strong RootSlots window hold while list stays closed"
+            "idle sweep past real-frame TTL must release strong RootSlots window hold"
         );
         {
             let saved = list.submitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -4343,15 +4439,85 @@ mod tests {
         assert!(crate::prebuild_v2::counts_snapshot()[9] > evicts_before);
         assert!(needs_rematerialization(this));
 
-        // 4. Off-lane worker prewarm rematerializes cleanly so `detach()` takes
-        //    an already-resident Materialized payload without blocking.
+        // 5. Pending-submission vs eviction race (N-01): acquiring `PendingSubmitLease`
+        //    (as `thin::submitted()` does) + `prewarm_rematerialized()` MUST block
+        //    eviction even under hard-pressure sweeps before `detach()` runs!
+        let pending = acquire_pending_submit(this)
+            .expect("evictable recording must grant PendingSubmitLease (N-01)");
         prewarm_rematerialized(this);
         assert!(!needs_rematerialization(this));
         assert!(crate::prebuild_v2::counts_snapshot()[12] > remats_before);
+        let _ = sweep_idle_recordings(crate::frame::current().saturating_add(1000), true, true);
+        assert!(
+            !needs_rematerialization(this),
+            "PendingSubmitLease must block even hard-pressure eviction between prewarm and detach (N-01)"
+        );
         let (mut third, _) = detach(&[this]);
+        drop(pending);
         third[0].release_tables();
         drop(third);
         drop(list);
+    }
+
+    /// N-01: Concurrent guest `Release()` during `CompactRecording::rematerialize()`
+    /// must NOT free watched COM objects while `translate()` runs (`UNTRANSLATED`
+    /// `RematerializeBarrier`), must reject publishing the invalidated translation,
+    /// and must drain deferred releases cleanly when the barrier drops.
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_guest_release_during_rematerialize_is_uaf_safe_and_rejects_publication_n01() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+        let b_dst = crate::resource::test_buffer(64);
+        let b_src = crate::resource::test_buffer(64);
+        assert!(
+            crate::resource::is_live_resource(b_dst),
+            "live buffer must be present in authoritative registry (N-01)"
+        );
+        let compact = thin::CompactRecording::test_build_copy_buffer_compact(b_dst, b_src)
+            .expect("valid compact recording must build");
+        assert!(!compact.is_invalidated());
+
+        // Fire a concurrent thread calling guest `Release()` on `b_dst` RIGHT IN
+        // THE MIDDLE of `CompactRecording::rematerialize()` while `RematerializeBarrier`
+        // is held!
+        let dst_addr = b_dst as usize;
+        let saw_deferred = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_deferred_hook = std::sync::Arc::clone(&saw_deferred);
+        thin::set_test_mid_remat_hook(move || {
+            let handle = std::thread::spawn(move || {
+                let ptr = dst_addr as This;
+                let release = slot::<extern "system" fn(This) -> u32>(ptr, 0x10);
+                let left = release(ptr);
+                assert_eq!(left, 0, "guest Release() must still return 0 immediately");
+            });
+            handle.join().expect("concurrent release thread");
+            // While `RematerializeBarrier` is held inside `rematerialize()`,
+            // `b_dst` MUST stay deferred (never freed mid-translate) AND
+            // immediately absent from authoritative live registries!
+            if crate::object::deferred_now() > 0 {
+                saw_deferred_hook.store(true, Ordering::Release);
+            }
+            assert!(
+                !crate::resource::is_live_resource(dst_addr as This),
+                "released buffer must leave authoritative live registry immediately (N-01)"
+            );
+        });
+
+        let res = compact.rematerialize();
+        assert_eq!(
+            res.err(),
+            Some(thin::RematerializeError::Invalidated),
+            "mid-flight guest Release() must reject rematerialization publication instead of caching stale commands (N-01)"
+        );
+        assert!(
+            saw_deferred.load(Ordering::Acquire),
+            "RematerializeBarrier must hold released COM object in DEFERRED until translate exits (N-01)"
+        );
+        let release = slot::<extern "system" fn(This) -> u32>(b_src, 0x10);
+        assert_eq!(release(b_src), 0);
     }
 
     /// F-04: `CompactRecording` NEVER increments guest COM refcounts, allows
@@ -4431,6 +4597,7 @@ mod tests {
                 compact: bad_compact,
                 materialized: Mutex::new(None),
                 active_flights: std::sync::atomic::AtomicUsize::new(0),
+                pending_submits: std::sync::atomic::AtomicUsize::new(0),
                 last_used_frame: std::sync::atomic::AtomicU64::new(0),
                 exec_count: std::sync::atomic::AtomicU64::new(1),
                 remat_count: std::sync::atomic::AtomicU32::new(0),

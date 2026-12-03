@@ -376,7 +376,9 @@ fn adversarial_adaptive_eviction_victim_ranking_and_concurrent_eval_f10() {
         handles.push(thread::spawn(move || {
             for _ in 0..200 {
                 assert!(policy.should_evict(&recs[0], 18, false, false));
-                assert!(policy.should_evict(&recs[1], 18, false, false));
+                // Expensive 8192-word recording receives reconstruction-cost TTL extension (16 frames, N-02).
+                assert!(!policy.should_evict(&recs[1], 25, false, false));
+                assert!(policy.should_evict(&recs[1], 26, false, false));
                 assert!(!policy.should_evict(&recs[2], 73, false, false));
                 assert!(policy.should_evict(&recs[2], 74, false, false));
                 assert!(policy.victim_score(&recs[0]) > policy.victim_score(&recs[1]));

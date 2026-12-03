@@ -625,13 +625,15 @@ pub(crate) fn translating_here() -> bool {
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
-/// out). If an idle-evicted closed recording needs rematerialization under
-/// `VICTORY_PREBUILD_V2=1`, schedules rematerialization asynchronously on the
-/// `victory-list-*` worker pool so `victory-submit` never stalls on full
-/// D3D12 command reconstruction (F-10).
-pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
+/// out), paired with pending-submission leases pinning each already-registered
+/// recording against idle eviction until `Job::unfold` -> `detach()` acquires
+/// `active_flights` (N-01). If an idle-evicted closed recording needs
+/// rematerialization under `VICTORY_PREBUILD_V2=1`, schedules rematerialization
+/// asynchronously on the `victory-list-*` worker pool off `victory-submit` (F-10).
+pub(crate) fn submitted(lists: &[This]) -> (Arc<[Arc<Recording>]>, Vec<super::PendingSubmitLease>) {
     let v2 = crate::prebuild_v2::on();
-    lists
+    let mut pending_leases = Vec::new();
+    let recordings: Arc<[Arc<Recording>]> = lists
         .iter()
         .filter(|l| !l.is_null())
         .filter_map(|&l| {
@@ -643,29 +645,38 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             let recording = front.recording.clone()?;
             if v2 && recording.done() {
                 let back = recording.back();
-                if !back.is_null() && super::needs_rematerialization(back) {
-                    let schedule = {
-                        let mut inner = held(&recording.inner);
-                        if !inner.scheduled && !recording.rematerializing.load(Acquire) {
-                            recording.rematerializing.store(true, Release);
-                            let num = begun(&recording);
-                            recording.number.store(num, Release);
-                            recording.done.store(false, Release);
-                            inner.scheduled = true;
-                            true
-                        } else {
-                            false
+                if !back.is_null() {
+                    // Acquire pending-submission ownership FIRST so no sweep or
+                    // `shed_idle()` can evict this recording between here,
+                    // `prewarm_rematerialized`, and `Job::unfold` -> `detach()` (N-01).
+                    if let Some(lease) = super::acquire_pending_submit(back) {
+                        pending_leases.push(lease);
+                    }
+                    if super::needs_rematerialization(back) {
+                        let schedule = {
+                            let mut inner = held(&recording.inner);
+                            if !inner.scheduled && !recording.rematerializing.load(Acquire) {
+                                recording.rematerializing.store(true, Release);
+                                let num = begun(&recording);
+                                recording.number.store(num, Release);
+                                recording.done.store(false, Release);
+                                inner.scheduled = true;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if schedule {
+                            held(&READY).push_back(Arc::clone(&recording));
+                            WORK.notify_one();
                         }
-                    };
-                    if schedule {
-                        held(&READY).push_back(Arc::clone(&recording));
-                        WORK.notify_one();
                     }
                 }
             }
             Some(recording)
         })
-        .collect()
+        .collect();
+    (recordings, pending_leases)
 }
 
 /// For the frame-rate line.
@@ -1332,6 +1343,58 @@ impl Drop for CompactRecording {
     }
 }
 
+/// RAII barrier inserting a synthetic `UNTRANSLATED` token for the duration of
+/// any synchronous or asynchronous [`CompactRecording::rematerialize`] call so
+/// concurrent guest `Release()` defers `drop_boxed::<T>` until `translate()`
+/// exits (eliminating UAF on `victory-submit` or `victory-list-*`, N-01).
+struct RematerializeBarrier(u64);
+
+impl RematerializeBarrier {
+    fn acquire() -> Self {
+        let mut untranslated = held(&UNTRANSLATED);
+        let number = BEGUN.fetch_add(1, SeqCst) + 1;
+        untranslated.insert(number, (crate::host::now_us(), std::sync::Weak::new()));
+        OLDEST.store(
+            untranslated.first_key_value().map_or(u64::MAX, |(&n, _)| n),
+            SeqCst,
+        );
+        Self(number)
+    }
+}
+
+impl Drop for RematerializeBarrier {
+    fn drop(&mut self) {
+        translated(self.0);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Deterministic test hook invoked inside [`CompactRecording::rematerialize`]
+    /// right after the leading `RESET` executes and while `RematerializeBarrier`
+    /// is held, allowing tests to fire concurrent guest `Release()` mid-flight.
+    static TEST_MID_REMAT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_test_mid_remat_hook(hook: impl FnOnce() + 'static) {
+    TEST_MID_REMAT_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Returns `true` if thin opcode `op` consumes the currently bound pipeline
+/// state (so any pending `RESET` initial PSO or `SET_PIPELINE` must be retained).
+#[inline]
+fn op_uses_pipeline(op: u64) -> bool {
+    op == Plain::DRAW as u64
+        || op == Plain::DRAW_INDEXED as u64
+        || op == Plain::DISPATCH as u64
+        || op == Plain::DISPATCH_X as u64
+        || op == Plain::DISPATCH_MESH as u64
+        || op == Plain::DISPATCH_MESH_X as u64
+        || op == Plain::EXECUTE_INDIRECT as u64
+}
+
 impl CompactRecording {
     /// Captures a compact persistent stream from `chunks` while all referenced
     /// title objects are still protected by `thin::UNTRANSLATED` and
@@ -1354,6 +1417,12 @@ impl CompactRecording {
         let mut flat = Vec::with_capacity(total_words);
         let mut first_op: Option<u64> = None;
         let mut last_op: Option<u64> = None;
+        // Track a pending `RESET` initial PSO or `SET_PIPELINE` PSO that has
+        // not yet been consumed by a draw/dispatch/execute_indirect: if
+        // overwritten by a subsequent `SET_PIPELINE` (or unused before `CLOSE`),
+        // zero/replace it so releasing a dead transient PSO never invalidates
+        // this compact recording (N-01).
+        let mut pending_pso: Option<(usize, usize, bool)> = None; // (word_idx, pso_addr, is_reset)
         for chunk in chunks {
             let mut i = 0;
             while i < chunk.len() {
@@ -1374,12 +1443,61 @@ impl CompactRecording {
                     first_op = Some(op);
                 }
                 last_op = Some(op);
+                if op == RESET {
+                    if w.is_empty() {
+                        return None;
+                    }
+                    let pso_word_idx = flat.len() + 1;
+                    flat.push(header);
+                    flat.extend_from_slice(w);
+                    if let Some(&pso) = w.first()
+                        && pso != 0
+                    {
+                        pending_pso = Some((pso_word_idx, pso as usize, true));
+                    }
+                    continue;
+                }
+                if op == Plain::SET_PIPELINE as u64 {
+                    if w.is_empty() {
+                        return None;
+                    }
+                    let new_pso = w[0] as usize;
+                    if let Some((prev_idx, _, is_reset)) = pending_pso.take() {
+                        if is_reset {
+                            // Overwritten dead initial PSO in `RESET`: zero it in place.
+                            flat[prev_idx] = 0;
+                        } else {
+                            // Overwritten dead `SET_PIPELINE`: replace in place.
+                            flat[prev_idx] = new_pso as u64;
+                            if new_pso != 0 {
+                                pending_pso = Some((prev_idx, new_pso, false));
+                            }
+                            continue;
+                        }
+                    }
+                    let pso_word_idx = flat.len() + 1;
+                    flat.push(header);
+                    flat.extend_from_slice(w);
+                    if new_pso != 0 {
+                        pending_pso = Some((pso_word_idx, new_pso, false));
+                    }
+                    continue;
+                }
+                if op_uses_pipeline(op)
+                    && let Some((_, pso_addr, _)) = pending_pso.take()
+                {
+                    object_ptrs.insert(pso_addr);
+                }
                 if !collect_op_objects(op, w, &mut object_ptrs) {
                     return None;
                 }
                 flat.push(header);
                 flat.extend_from_slice(w);
             }
+        }
+        // Any trailing PSO never consumed by a draw/dispatch/indirect is dead.
+        if let Some((prev_idx, _, _)) = pending_pso.take() {
+            flat[prev_idx] = 0;
         }
         // Validate `RESET`..`CLOSE` framing (F-05).
         if first_op != Some(RESET) || last_op != Some(CLOSE) {
@@ -1424,10 +1542,16 @@ impl CompactRecording {
     }
 
     /// Replays this compact command stream onto a fresh pooled `HostList` and
-    /// `draw::State`, failing explicitly instead of silently dropping commands
-    /// if the host list cannot be allocated or any watched object was released
-    /// (F-04, F-05).
+    /// `draw::State`, protected by an `UNTRANSLATED` [`RematerializeBarrier`]
+    /// so concurrent guest `Release()` defers freeing watched COM objects until
+    /// `translate()` exits, and re-validates `is_invalidated()` post-translate
+    /// before returning (F-04, F-05, N-01).
     pub(super) fn rematerialize(&self) -> Result<(Vec<Part>, crate::draw::State), RematerializeError> {
+        // Acquire UNTRANSLATED barrier FIRST (SeqCst) before checking
+        // `is_invalidated()` so any concurrent `object::release_with` either
+        // already set `invalidated = true` or defers `drop_boxed::<T>` until
+        // `_barrier` drops on exit (N-01).
+        let _barrier = RematerializeBarrier::acquire();
         if self.is_invalidated() {
             return Err(RematerializeError::Invalidated);
         }
@@ -1446,20 +1570,33 @@ impl CompactRecording {
         // BEFORE translating any commands so allocation failure never silently
         // no-ops the recording (F-05).
         let split = 1 + first_len;
-        let (_, closed_first) = translate(temp_this, &self.words[..split], || false);
+        let (_, closed_first) = translate(temp_this, &self.words[..split], || self.is_invalidated());
         if temp.host.is_none() {
             return Err(RematerializeError::HostListAllocFailed);
         }
+        #[cfg(test)]
+        if let Some(hook) = TEST_MID_REMAT_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
         let (_, closed_rest) = if !closed_first && split < self.words.len() {
-            translate(temp_this, &self.words[split..], || false)
+            translate(temp_this, &self.words[split..], || self.is_invalidated())
         } else {
             (0, closed_first)
         };
+        if self.is_invalidated() {
+            return Err(RematerializeError::Invalidated);
+        }
         if !closed_rest {
             super::close_list(temp_this);
         }
         let extracted = super::extract_materialized(&mut temp)
             .ok_or(RematerializeError::HostListAllocFailed)?;
+        // Final post-extract check before returning to prevent publishing a
+        // translation whose guest resource unregistered mid-flight via
+        // `released_waiting()` (N-01).
+        if self.is_invalidated() {
+            return Err(RematerializeError::Invalidated);
+        }
         crate::prebuild_v2::note_rematerialized();
         Ok(extracted)
     }
@@ -1658,7 +1795,7 @@ fn collect_op_objects(op: u64, w: &[u64], out: &mut std::collections::HashSet<us
                             && let Some(rec) = crate::descriptor::rtv_record(w[start..].as_ptr() as u64)
                             && !rec.resource.is_null()
                         {
-                            if !crate::resource::is_resource(rec.resource) {
+                            if !crate::resource::is_live_resource(rec.resource) {
                                 return false;
                             }
                             note(rec.resource as u64);
@@ -1671,7 +1808,7 @@ fn collect_op_objects(op: u64, w: &[u64], out: &mut std::collections::HashSet<us
                         && let Some(rec) = crate::descriptor::dsv_record(w[start..].as_ptr() as u64)
                         && !rec.resource.is_null()
                     {
-                        if !crate::resource::is_resource(rec.resource) {
+                        if !crate::resource::is_live_resource(rec.resource) {
                             return false;
                         }
                         note(rec.resource as u64);
@@ -1684,7 +1821,7 @@ fn collect_op_objects(op: u64, w: &[u64], out: &mut std::collections::HashSet<us
                 && let Some(rec) = crate::descriptor::rtv_record(w[1..].as_ptr() as u64)
                 && !rec.resource.is_null()
             {
-                if !crate::resource::is_resource(rec.resource) {
+                if !crate::resource::is_live_resource(rec.resource) {
                     return false;
                 }
                 note(rec.resource as u64);
@@ -1695,7 +1832,7 @@ fn collect_op_objects(op: u64, w: &[u64], out: &mut std::collections::HashSet<us
                 && let Some(rec) = crate::descriptor::dsv_record(w[3..].as_ptr() as u64)
                 && !rec.resource.is_null()
             {
-                if !crate::resource::is_resource(rec.resource) {
+                if !crate::resource::is_live_resource(rec.resource) {
                     return false;
                 }
                 note(rec.resource as u64);

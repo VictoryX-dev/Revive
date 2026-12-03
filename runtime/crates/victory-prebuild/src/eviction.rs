@@ -25,6 +25,14 @@ pub struct EvictionPolicyConfig {
     pub pressure_divisor: u64,
     /// Minimum idle TTL under soft pressure (hard emergency pressure uses 0).
     pub min_pressured_idle_frames: u64,
+    /// Stream word-count quantum above which reconstruction cost extends TTL
+    /// (`+base / 2` per full `cost_scale_words`, capped at `max_idle_frames`).
+    pub cost_scale_words: usize,
+    /// Maximum recordings evicted in a single normal (non-hard-pressure) sweep
+    /// so `victim_score` prioritization bounds reconstruction churn (N-02).
+    pub max_evictions_per_sweep: usize,
+    /// Target root-window bytes reclaimed per normal sweep before stopping early.
+    pub target_bytes_per_sweep: u64,
 }
 
 impl Default for EvictionPolicyConfig {
@@ -35,6 +43,9 @@ impl Default for EvictionPolicyConfig {
             max_idle_frames: 240,
             pressure_divisor: 4,
             min_pressured_idle_frames: 2,
+            cost_scale_words: 4096,
+            max_evictions_per_sweep: 32,
+            target_bytes_per_sweep: 64 << 20,
         }
     }
 }
@@ -42,8 +53,8 @@ impl Default for EvictionPolicyConfig {
 /// Snapshot of a single closed recording's reuse and footprint telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordingEvictionState {
-    /// Host frame number (`host::moment()`) when the recording last completed
-    /// or executed.
+    /// Exact host frame counter (`crate::frame::current()`, NOT bit-packed
+    /// `host::moment()`) when the recording last executed, prewarmed, or landed.
     pub last_used_frame: u64,
     /// Total executions of this closed recording without a reset.
     pub exec_count: u64,
@@ -73,13 +84,15 @@ impl AdaptiveEvictionPolicy {
     /// * Single-use recordings (`exec_count <= 1 && remat_count == 0`) use
     ///   `base_idle_frames` (default 8 frames).
     /// * Reused recordings scale exponentially with `remat_count`
-    ///   (`reused_base_idle_frames << remat_count.min(4)`, capped at
-    ///   `max_idle_frames`), preventing frame-by-frame rematerialization
-    ///   thrashing.
+    ///   (`reused_base_idle_frames << remat_count.min(4)`).
+    /// * High-reconstruction-cost streams (`word_count >= cost_scale_words`)
+    ///   receive a bounded cost-proportional TTL extension (capped at
+    ///   `max_idle_frames`) so expensive command lists survive longer than tiny
+    ///   ones (N-02).
     /// * Under memory pressure (`pressured == true`), the TTL is divided by
     ///   `pressure_divisor` (floored at `min_pressured_idle_frames`).
     pub fn idle_ttl_frames(&self, state: &RecordingEvictionState, pressured: bool) -> u64 {
-        let base = if state.exec_count <= 1 && state.remat_count == 0 {
+        let mut base = if state.exec_count <= 1 && state.remat_count == 0 {
             self.config.base_idle_frames
         } else {
             let shift = state.remat_count.min(4);
@@ -88,11 +101,35 @@ impl AdaptiveEvictionPolicy {
                 .saturating_mul(1u64 << shift)
                 .min(self.config.max_idle_frames)
         };
+        if self.config.cost_scale_words > 0 && state.word_count >= self.config.cost_scale_words {
+            let tiers = (state.word_count / self.config.cost_scale_words).min(4) as u64;
+            let bonus = (base / 2).saturating_mul(tiers);
+            base = base.saturating_add(bonus).min(self.config.max_idle_frames);
+        }
         if pressured {
             let div = self.config.pressure_divisor.max(1);
             (base / div).max(self.config.min_pressured_idle_frames)
         } else {
             base
+        }
+    }
+
+    /// Returns `(max_evictions, target_bytes)` for a single sweep pass so
+    /// `victim_score` ranking actually bounds normal/soft-pressure eviction work
+    /// while hard emergency pressure reclaims all eligible idle recordings (N-02).
+    pub fn sweep_budget(&self, pressured: bool, hard_pressure: bool) -> (usize, u64) {
+        if hard_pressure {
+            (usize::MAX, u64::MAX)
+        } else if pressured {
+            (
+                self.config.max_evictions_per_sweep.saturating_mul(2).max(1),
+                self.config.target_bytes_per_sweep.saturating_mul(4),
+            )
+        } else {
+            (
+                self.config.max_evictions_per_sweep.max(1),
+                self.config.target_bytes_per_sweep,
+            )
         }
     }
 
@@ -176,7 +213,7 @@ mod tests {
             last_used_frame: 100,
             exec_count: 5,
             remat_count: 0,
-            word_count: 4096,
+            word_count: 256,
             root_bytes: 4 << 20,
         };
         assert_eq!(policy.idle_ttl_frames(&reused, false), 16);
@@ -189,7 +226,22 @@ mod tests {
         // Under soft pressure, TTL tightens to 240 / 4 = 60.
         assert_eq!(policy.idle_ttl_frames(&reused, true), 60);
 
-        // Cheap-to-rebuild large footprint outranks expensive-to-rebuild small footprint.
-        assert!(policy.victim_score(&single_use) > policy.victim_score(&reused));
+        // High reconstruction-cost stream gets longer TTL than small stream (N-02).
+        let expensive = RecordingEvictionState {
+            last_used_frame: 100,
+            exec_count: 5,
+            remat_count: 0,
+            word_count: 8192,
+            root_bytes: 4 << 20,
+        };
+        assert_eq!(policy.idle_ttl_frames(&expensive, false), 32);
+        assert!(policy.victim_score(&single_use) > policy.victim_score(&expensive));
+
+        // Sweep budgets are bounded in normal/soft pressure and unbounded in hard pressure.
+        let (norm_n, norm_b) = policy.sweep_budget(false, false);
+        let (soft_n, soft_b) = policy.sweep_budget(true, false);
+        let (hard_n, hard_b) = policy.sweep_budget(true, true);
+        assert!(norm_n > 0 && norm_n < soft_n && soft_n < hard_n);
+        assert!(norm_b > 0 && norm_b < soft_b && soft_b < hard_b);
     }
 }
