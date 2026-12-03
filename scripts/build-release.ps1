@@ -80,8 +80,9 @@ function Step([string]$what) { Write-Host "== $what" -ForegroundColor Cyan; $sum
 
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Fail 'git is not on PATH' 2 }
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Fail 'cargo is not on PATH' 2 }
-if ($WithFidelityFx -and -not $FidelityFxDir) { Fail '-WithFidelityFx needs -FidelityFxDir (or VICTORYX_FIDELITYFX_DIR)' 2 }
-if ($WithAgilitySdk -and -not $AgilitySdkDir) { Fail '-WithAgilitySdk needs -AgilitySdkDir (or VICTORYX_AGILITY_SDK)' 2 }
+# Validating existing packages needs no SDK folders: the switches then only say what a package is expected to carry.
+if (-not $Validate -and $WithFidelityFx -and -not $FidelityFxDir) { Fail '-WithFidelityFx needs -FidelityFxDir (or VICTORYX_FIDELITYFX_DIR)' 2 }
+if (-not $Validate -and $WithAgilitySdk -and -not $AgilitySdkDir) { Fail '-WithAgilitySdk needs -AgilitySdkDir (or VICTORYX_AGILITY_SDK)' 2 }
 if ($RunNumber -lt 0) { Fail '-RunNumber must be 0 or more' 2 }
 
 $commit = (git rev-parse --short HEAD).Trim()
