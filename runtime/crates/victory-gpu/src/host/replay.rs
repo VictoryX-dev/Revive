@@ -39,6 +39,10 @@ pub(super) fn execute_repeated(
 pub(super) fn prepare(host: &Host, submitted: &mut u64, runs: &[&HostList]) {
     let previous = runs
         .iter()
+        .filter(|list| {
+            let tmpl = list.compiled_template();
+            !crate::prebuild_v2::can_concurrent_replay(tmpl.as_ref(), list.has_mutable_replay_state())
+        })
         .map(|list| list.last_late.load(Ordering::Relaxed))
         .max()
         .unwrap_or(0);

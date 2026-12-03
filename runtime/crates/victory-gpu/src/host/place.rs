@@ -399,6 +399,9 @@ impl HostList {
         if exact && draw_inputs::on() {
             self.exact_draw_input(&mut deferred, &to, dst as u64, len as u64);
         }
+        if exact && crate::prebuild_v2::on() {
+            crate::prebuild_v2::record_exact_gpu_copy(&to, dst as u64, len as u64);
+        }
         deferred.copies.push(Step::Placed(Placed {
             dst,
             src,

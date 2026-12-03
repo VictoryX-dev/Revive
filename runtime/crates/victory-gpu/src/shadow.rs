@@ -6075,7 +6075,18 @@ impl Shadow {
         if crate::host::geomtrace::on() {
             crate::host::geomtrace::taking(runs.iter().copied());
         }
+        let zeros_before = crate::host::source_zero_count();
         let bytes = self.take_all(runs);
+        let transient_zero = crate::prebuild_v2::on() && crate::host::source_zero_count() != zeros_before;
+        if transient_zero {
+            crate::prebuild_v2::note_transient_zero();
+            for page in from / PAGE..=last {
+                let i = page - base;
+                if copied.pages.get(i).copied() == Some(now) {
+                    copied.pages[i] = 0;
+                }
+            }
+        }
         // `VICTORY_SUBMIT_TAKE`: the pages captured at the submit, over what
         // was just read (after every part of the take is done).
         if let Some(snap) = submit.as_ref().filter(|_| !served.is_empty()) {
@@ -6101,8 +6112,8 @@ impl Shadow {
         }
         // (Not with a page left stale: the range is not all in the copy. Nor
         // with one taken from a snapshot: it holds the bytes of an earlier
-        // asking.)
-        if crate::watch::light() && !left && served.is_empty() {
+        // asking. Nor when a transient remap/unmapped read substituted zeros.)
+        if crate::watch::light() && !left && served.is_empty() && !transient_zero {
             // All of the range is in the copy as of this asking.
             copied.ranges[0] = (from, to, now);
             if to - from >= copied.ranges[1].1 - copied.ranges[1].0 {
@@ -7718,6 +7729,7 @@ pub(crate) fn test_placed(placed: crate::inplace::Placed, start: u64, len: u64, 
 /// tables, so that the next ask makes a copy or opens the memory anew, and
 /// goes when no list and no slot holds it any more. Returns how many.
 pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
+    crate::prebuild_v2::on_guest_remap(at, len);
     making_changed(at, at.saturating_add(len));
     in_place_let_go_marked(at, len)
 }
@@ -8770,8 +8782,13 @@ fn loose_write() -> Held<std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, u64
 }
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+    let prebuild_v2 = crate::prebuild_v2::on();
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let named = if prebuild_v2 {
+        crate::prebuild_v2::canonical_loose_key(address, end)
+    } else {
+        window_of(address, end, if unsized_ask { WINDOW } else { window() })
+    };
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
@@ -8796,7 +8813,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
     };
     // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    if prebuild_v2 || (!(unsized_ask && tails()) && !(any && fine() && !unsized_ask)) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = map.get(&named) {
             note(shadow);
@@ -8807,7 +8824,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // under it any more; a window being made is in [`MAKING`], whose own
     // lock makes looking there and taking a place there one step).
     let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
+    let (start, len) = if prebuild_v2 {
+        named
+    } else if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
     } else if any && fine() && !unsized_ask {

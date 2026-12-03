@@ -1435,6 +1435,7 @@ fn bury_lag() -> u64 {
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
+    crate::prebuild_v2::on_fence_landed(finished);
     bury_through(finished.saturating_sub(bury_lag()), None);
 }
 
@@ -2547,6 +2548,8 @@ pub(crate) struct HostList {
     last_late: std::sync::atomic::AtomicU64,
     /// Fast rejection for recordings that have never had an exact copy.
     has_draw_input_writer: std::sync::atomic::AtomicBool,
+    /// Persistent compiled template built at `Close()` when `VICTORY_PREBUILD_V2=1`.
+    template: Mutex<Option<std::sync::Arc<victory_prebuild::CompiledCommandTemplate>>>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -7352,6 +7355,7 @@ impl Host {
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 last_late: std::sync::atomic::AtomicU64::new(0),
                 has_draw_input_writer: std::sync::atomic::AtomicBool::new(false),
+                template: Mutex::default(),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -9463,35 +9467,45 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
-            // With flights in the air (`VICTORY_UNDER_IN_ASK`): in the same
-            // walk, per copy shaders may be writing, the span of what is
-            // refreshed, as [`stale_under_flights`] gathers it in a walk of
-            // its own.
             let under_in_ask = behind && under_in_ask();
             let mut pending: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-            let mut places: ByCopy<Option<usize>> = ByCopy::default();
-            // (`VICTORY_LIST_FOLD`: of a list folded at its close each copy
-            // comes once, with the span of its refreshes.)
-            fold::refreshes(runs, pipeline, |shadow, address, len| {
-                if shadow.asked_ahead() {
-                    let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((address, address + len));
-                    *span = (span.0.min(address), span.1.max(address + len));
-                }
-                if under_in_ask {
-                    let place = places.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| {
-                        shadow.writes_pending().then(|| {
-                            pending.push((shadow.clone(), address, address + len));
-                            pending.len() - 1
-                        })
+            let v2_ranges = if crate::prebuild_v2::on() && !under_in_ask {
+                let templates: Vec<Option<std::sync::Arc<victory_prebuild::CompiledCommandTemplate>>> =
+                    runs.iter().map(|list| list.compiled_template()).collect();
+                let refs: Vec<Option<&std::sync::Arc<victory_prebuild::CompiledCommandTemplate>>> =
+                    templates.iter().map(Option::as_ref).collect();
+                crate::prebuild_v2::merge_watch_ranges(&refs)
+            } else {
+                None
+            };
+            let ranges: Vec<(usize, usize)> = match v2_ranges {
+                Some(ranges) => ranges,
+                None => {
+                    let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+                    let mut places: ByCopy<Option<usize>> = ByCopy::default();
+                    // (`VICTORY_LIST_FOLD`: of a list folded at its close each copy
+                    // comes once, with the span of its refreshes.)
+                    fold::refreshes(runs, pipeline, |shadow, address, len| {
+                        if shadow.asked_ahead() {
+                            let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((address, address + len));
+                            *span = (span.0.min(address), span.1.max(address + len));
+                        }
+                        if under_in_ask {
+                            let place = places.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                                shadow.writes_pending().then(|| {
+                                    pending.push((shadow.clone(), address, address + len));
+                                    pending.len() - 1
+                                })
+                            });
+                            if let Some(i) = *place {
+                                let s = &mut pending[i];
+                                (s.1, s.2) = (s.1.min(address), s.2.max(address + len));
+                            }
+                        }
                     });
-                    if let Some(i) = *place {
-                        let s = &mut pending[i];
-                        (s.1, s.2) = (s.1.min(address), s.2.max(address + len));
-                    }
+                    spans.into_values().collect()
                 }
-            });
-            let ranges: Vec<(usize, usize)> = spans.into_values().collect();
+            };
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
@@ -9578,6 +9592,7 @@ impl Host {
         xs.to(crate::xfer::Stage::Steps);
         stage.next("submit: the last refreshes");
         batch.flush();
+        crate::prebuild_v2::assign_submission_fence(this_submission);
         crate::watch::ask_once_end();
         xs.to(crate::xfer::Stage::Last);
         #[cfg(feature = "diagnostics")]
@@ -10513,6 +10528,9 @@ impl HostList {
         audit::closing(self);
         // (Behind everything the close puts among the steps.)
         self.fold();
+        if crate::prebuild_v2::on() {
+            self.compile_prebuild_template();
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -10533,6 +10551,76 @@ impl HostList {
         if let Some(using) = self.using.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             using.closed(calls);
         }
+    }
+
+    /// Compiles this closed recording's deferred steps into a persistent
+    /// [`victory_prebuild::CompiledCommandTemplate`] off the submitting thread.
+    fn compile_prebuild_template(&self) {
+        let deferred = self.deferred();
+        let mut builder = victory_prebuild::TemplateBuilder::new();
+        let mut uses_budget = false;
+        for step in &deferred.copies {
+            match step {
+                Step::Refresh(shadow, address, len) => {
+                    if shadow.asked_ahead() && *len > 0 {
+                        builder.record_read(*address as u64, *len as u64);
+                    }
+                }
+                Step::GpuWrite(shadow, address, len) => {
+                    let hint = Some(crate::prebuild_v2::ensure_backing_id(shadow));
+                    builder.record_gpu_write(
+                        *address as u64,
+                        *len as u64,
+                        victory_prebuild::WriteKind::GpuShaderUav,
+                        hint,
+                    );
+                }
+                Step::Copy(dst, src, len) => {
+                    builder.record_cpu_copy(*dst as u64, *src as u64, *len as u64);
+                }
+                Step::Fill(_, src, len, _) => {
+                    builder.record_fill(*src as u64, *len as u64);
+                }
+                Step::Run(_) => builder.record_opaque_run(),
+                Step::Budget(_, _) => uses_budget = true,
+                Step::Placed(p) => {
+                    let hint = Some(crate::prebuild_v2::ensure_backing_id(&p.shadow));
+                    builder.record_gpu_write(
+                        p.dst as u64,
+                        p.len as u64,
+                        victory_prebuild::WriteKind::ExactGpuCopy,
+                        hint,
+                    );
+                }
+                Step::Host(_, _) | Step::Texture(_) => {}
+            }
+        }
+        let has_fixed_readback = !deferred.backs.is_empty() || !deferred.texture_backs.is_empty();
+        drop(deferred);
+        let compiled = crate::prebuild_v2::compile_template(builder, has_fixed_readback, uses_budget);
+        *self.template.lock().unwrap_or_else(|e| e.into_inner()) = Some(compiled);
+    }
+
+    /// Returns the compiled persistent template for this list, if built.
+    pub(super) fn compiled_template(&self) -> Option<std::sync::Arc<victory_prebuild::CompiledCommandTemplate>> {
+        self.template.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Whether this closed host list owns per-list mutable prelude, twin,
+    /// readback, or scratch state that prevents overlapping D3D12 replays.
+    pub(super) fn has_mutable_replay_state(&self) -> bool {
+        let has_states = !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || !self.stencil_states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || !self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if has_states {
+            return true;
+        }
+        let deferred = self.deferred();
+        !deferred.backs.is_empty()
+            || !deferred.texture_backs.is_empty()
+            || !deferred.textures.is_empty()
+            || !deferred.writes.is_empty()
+            || deferred.copies.iter().any(|s| matches!(s, Step::Fill(..) | Step::Copy(..) | Step::Run(..) | Step::Host(..) | Step::Placed(..)))
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -10568,6 +10656,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         self.last_late.store(0, Ordering::Relaxed);
         self.has_draw_input_writer.store(false, Ordering::Relaxed);
+        *self.template.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.changed_something();
         crate::memory::results_list_reset(self);
         #[cfg(feature = "diagnostics")]
@@ -12319,6 +12408,7 @@ impl HostList {
                         crate::port_journal::prep_wrote();
                     }
                     copy_into_title(crate::writes::Writer::CpuCopy, dst as *mut u8, src as *const u8, len);
+                    crate::prebuild_v2::record_cpu_copy(dst as u64, len as u64);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although
@@ -12435,6 +12525,14 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
                     shadow.writing(*address, *len);
+                    let sub_id = STARTED.load(Ordering::Relaxed);
+                    crate::prebuild_v2::record_shader_uav_write(
+                        shadow,
+                        *address as u64,
+                        *len as u64,
+                        sub_id,
+                        sub_id,
+                    );
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::GpuWrites, 1);
@@ -13773,6 +13871,9 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         crate::watch::lost("a copy of the title's", dst as usize, len);
         return;
     }
+    if !title_dst {
+        SOURCE_ZEROS.fetch_add(1, Ordering::Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
     #[cfg(feature = "diagnostics")]
@@ -13780,6 +13881,18 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     read_unread(src, dst, len, title_dst);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+}
+
+/// Monotonic counter incremented whenever a source read (`!title_dst`) in
+/// [`copy_mapped`] falls back to [`read_unread`] and may substitute zeros for
+/// unmapped or concurrently remapped pages.
+static SOURCE_ZEROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Current [`SOURCE_ZEROS`] count, used by `Shadow::copy_stale` under
+/// `VICTORY_PREBUILD_V2=1` to avoid stamping transient-zero pages as fresh.
+#[inline]
+pub(crate) fn source_zero_count() -> u64 {
+    SOURCE_ZEROS.load(Ordering::Relaxed)
 }
 
 /// [`copy_mapped`] of a source (not a title destination) whose first read
@@ -13836,8 +13949,11 @@ static SOURCE_READS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::ato
 /// Whether a source read while the title's mapping changed is read again
 /// once the change is done (`VICTORY_SOURCE_RETRY=1`; off by default until
 /// an A/B run, `VICTORY_AB=20,VICTORY_SOURCE_RETRY`), instead of its pages
-/// away for that moment being read as zeros.
+/// away for that moment being read as zeros. Also enabled by `VICTORY_PREBUILD_V2=1`.
 fn source_retry() -> bool {
+    if crate::prebuild_v2::on() {
+        return true;
+    }
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_SOURCE_RETRY") {
         return on;

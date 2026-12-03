@@ -92,21 +92,34 @@ impl HostList {
         kind: Kind,
     ) -> Option<(Arc<Shadow>, bool)> {
         let default = crate::shadow::find_any(address, len)?;
-        let Some(writer) = writer.filter(|w| covers(w.from, w.to, address, len)) else {
-            return Some((default, false));
-        };
-        if Arc::ptr_eq(&writer.shadow, &default) || default.in_place() {
-            return Some((default, false));
+        if let Some(writer) = writer.filter(|w| covers(w.from, w.to, address, len)) {
+            if Arc::ptr_eq(&writer.shadow, &default) || default.in_place() {
+                return Some((default, false));
+            }
+            // Preserve the default backing's submission-time refresh. The
+            // already-recorded exact copy holds the writer and orders its use.
+            default.refresh(self, address, len);
+            #[cfg(feature = "diagnostics")]
+            if trace::on() {
+                self.trace_draw_input(kind, &default, &writer.shadow, address, len);
+            }
+            let _ = kind;
+            return Some((writer.shadow.clone(), true));
         }
-        // Preserve the default backing's submission-time refresh. The
-        // already-recorded exact copy holds the writer and orders its use.
-        default.refresh(self, address, len);
-        #[cfg(feature = "diagnostics")]
-        if trace::on() {
-            self.trace_draw_input(kind, &default, &writer.shadow, address, len);
+        if let Some(aliased) = crate::prebuild_v2::resolve_draw_input_alias(address, len, &default) {
+            // Preserve the default backing's submission-time refresh while
+            // routing this draw input to the authoritative GPU writer backing
+            // tracked across multiple in-list or cross-list producers.
+            default.refresh(self, address, len);
+            #[cfg(feature = "diagnostics")]
+            if trace::on() {
+                self.trace_draw_input(kind, &default, &aliased, address, len);
+            }
+            let _ = kind;
+            return Some((aliased, true));
         }
         let _ = kind;
-        Some((writer.shadow.clone(), true))
+        Some((default, false))
     }
 }
 
