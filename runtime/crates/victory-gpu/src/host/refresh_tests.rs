@@ -781,3 +781,116 @@ fn transient_zero_preserves_shadow_bytes_and_invalidates_copied_ranges_f06() {
         "deferred transient-zero invalidation must clear both copied.pages and copied.ranges (F-06)"
     );
 }
+
+#[test]
+fn coherence_on_fence_landed_retires_intervals_readers_and_queue_sync_f02() {
+    let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+    let len = PAGE;
+    let base = 0x5A00_0000_0000u64;
+    let d1 = memory(len);
+    let d2 = memory(len);
+    let writer = Shadow::unbacked(base, d1, len as u64, false);
+    let default = Shadow::unbacked(base, d2, len as u64, false);
+
+    // Use a high private fence/submission id so parallel tests cannot collide.
+    let sub_id = 900_000_001u64;
+    let fence_addr = 0xDEAD_BEEF_1234usize;
+
+    // 1. Producer executes on COMPUTE queue (kind = 2): publishes ExactGpuCopy
+    //    and registers an in-flight reader on `[base + 0x2000, base + 0x3000)`.
+    {
+        let _q = crate::prebuild_v2::enter_submit_queue(2);
+        crate::prebuild_v2::record_submitted_gpu_write(
+            &writer,
+            base,
+            len as u64,
+            sub_id,
+            victory_prebuild::WriteKind::ExactGpuCopy,
+        );
+        crate::prebuild_v2::register_in_flight_reader(base + 0x2000, len as u64, sub_id);
+    }
+
+    // 2. Consumer executes on DIRECT queue (kind = 0) BEFORE any cross-queue
+    //    signal/wait: MUST report coherence hazards on BOTH distinct backing,
+    //    unsynchronized same-backing cross-queue read, AND cross-queue WAR!
+    {
+        let _q = crate::prebuild_v2::enter_submit_queue(0);
+        assert!(
+            crate::prebuild_v2::submission_read_requires_sync(base, len as u64, &default),
+            "distinct backing overlapping in-flight GPU write must require sync (F-01/F-02)"
+        );
+        assert!(
+            crate::prebuild_v2::submission_read_requires_sync(base, len as u64, &writer),
+            "unsynchronized cross-queue read on same backing must require sync (F-02)"
+        );
+        assert!(
+            crate::prebuild_v2::submission_write_has_reader_hazard(base + 0x2000, len as u64),
+            "cross-queue write overlapping active in-flight reader must report WAR hazard (F-02)"
+        );
+    }
+
+    // 3. COMPUTE signals guest fence, DIRECT waits on it -> cross-queue sync
+    //    edge clears same-backing and WAR hazards while preserving cross-backing
+    //    protection (`default != writer`).
+    crate::prebuild_v2::note_queue_signal(2, fence_addr, 7, sub_id);
+    crate::prebuild_v2::note_queue_wait(0, fence_addr, 7);
+    {
+        let _q = crate::prebuild_v2::enter_submit_queue(0);
+        assert!(
+            !crate::prebuild_v2::submission_read_requires_sync(base, len as u64, &writer),
+            "synchronized cross-queue same-backing read must not stall"
+        );
+        assert!(
+            crate::prebuild_v2::submission_read_requires_sync(base, len as u64, &default),
+            "distinct backing still requires sync until producer lands"
+        );
+        assert!(
+            !crate::prebuild_v2::submission_write_has_reader_hazard(base + 0x2000, len as u64),
+            "synchronized cross-queue write must clear WAR reader hazard"
+        );
+    }
+
+    // 4. `on_fence_landed(sub_id)` (actual `bury()` path) MUST unconditionally
+    //    retire intervals and readers even when `LeaseManager::in_flight` is empty (F-02).
+    crate::prebuild_v2::on_fence_landed(sub_id);
+    {
+        let _q = crate::prebuild_v2::enter_submit_queue(0);
+        assert!(
+            !crate::prebuild_v2::submission_read_requires_sync(base, len as u64, &default),
+            "on_fence_landed MUST unconditionally retire completed CoherenceTracker intervals (F-02)"
+        );
+    }
+    crate::prebuild_v2::on_shadow_retired(writer.id());
+    crate::prebuild_v2::on_shadow_retired(default.id());
+}
+
+#[test]
+fn concurrent_replay_safe_rejects_uav_writes_before_early_returns_f09() {
+    let Some(host) = super::host() else {
+        return;
+    };
+    let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+
+    let list = host.new_list().expect("host list");
+    list.close();
+    assert!(
+        list.is_concurrent_replay_safe(),
+        "empty immutable list under V2 should be concurrent-replay safe"
+    );
+
+    // Simulate an in-place or `VICTORY_WC_NO_BACK` UAV dispatch where
+    // `Shadow::gpu_writes` sets `list.note_gpu_uav_write()` before returning
+    // early without pushing `Step::GpuWrite` into `deferred.copies`.
+    list.reset();
+    list.note_gpu_uav_write();
+    list.close();
+    assert!(
+        !list.is_concurrent_replay_safe(),
+        "in-place / VICTORY_WC_NO_BACK UAV write MUST disqualify concurrent replay (F-09)"
+    );
+
+    // Also verify reset clears the flag cleanly for subsequent immutable reuse.
+    list.reset();
+    list.close();
+    assert!(list.is_concurrent_replay_safe());
+}

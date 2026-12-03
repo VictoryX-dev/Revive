@@ -148,17 +148,58 @@ pub fn no_cache_zeros() -> bool {
 
 #[cfg(windows)]
 mod win {
+    use std::cell::Cell;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, OnceLock, RwLock, Weak};
 
     use victory_prebuild::{
         BackingId, CanonicalPageRange, CompiledCommandTemplate, InputResolution, PageStoreConfig,
-        PrebuildRuntime, ReplayCapability, SpanOverlapIndex, TemplateBuilder, WriteKind,
+        PrebuildRuntime, QueueId, ReplayCapability, SpanOverlapIndex, TemplateBuilder, WriteKind,
         canonical_loose_span, coalesce_page_ranges,
     };
 
     use crate::shadow::Shadow;
+
+    thread_local! {
+        /// Active guest queue kind (`D3D12_COMMAND_LIST_TYPE`: 0=DIRECT,
+        /// 2=COMPUTE, 3=COPY) for the submission currently executing on this
+        /// thread.
+        static CURRENT_SUBMIT_QUEUE: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// RAII guard restoring the active submission queue kind on drop.
+    pub(crate) struct ScopedSubmitQueue(u32);
+
+    impl Drop for ScopedSubmitQueue {
+        fn drop(&mut self) {
+            CURRENT_SUBMIT_QUEUE.with(|c| c.set(self.0));
+        }
+    }
+
+    /// Sets the active guest queue kind for the current submission scope.
+    pub(crate) fn enter_submit_queue(kind: u32) -> ScopedSubmitQueue {
+        let prev = CURRENT_SUBMIT_QUEUE.with(|c| c.replace(kind));
+        ScopedSubmitQueue(prev)
+    }
+
+    /// Maps a D3D12 command queue type (`0` = DIRECT, `2` = COMPUTE, `3` = COPY)
+    /// to [`QueueId`].
+    #[inline]
+    pub(crate) fn queue_id_for_kind(kind: u32) -> QueueId {
+        match kind {
+            0 => QueueId::DIRECT,
+            2 => QueueId::COMPUTE,
+            3 => QueueId::COPY,
+            other => QueueId(other),
+        }
+    }
+
+    /// Returns the active [`QueueId`] for the current submission thread.
+    #[inline]
+    pub(crate) fn current_submit_queue() -> QueueId {
+        queue_id_for_kind(CURRENT_SUBMIT_QUEUE.with(Cell::get))
+    }
 
     /// Global `PrebuildRuntime` coordinating `CoherenceTracker` and metadata.
     pub(crate) fn runtime() -> &'static PrebuildRuntime {
@@ -183,9 +224,15 @@ mod win {
     /// named buffers), pruned immediately in [`on_shadow_retired`].
     static SPAN_INDEX: OnceLock<RwLock<SpanOverlapIndex>> = OnceLock::new();
 
+    /// Maps guest fence address -> recent `(fence_value, producer_queue, host_submission)`
+    /// signals so `queue::wait` can emit real cross-queue synchronization edges
+    /// into `CoherenceTracker::record_queue_sync`, pruned on `on_fence_landed`.
+    static FENCE_SIGNALS: OnceLock<RwLock<HashMap<usize, Vec<(u64, QueueId, u64)>>>> =
+        OnceLock::new();
+
     /// Diagnostics counters:
     /// [0] canonical loose lookups
-    /// [1] cross-list/multi-write draw input aliases
+    /// [1] same-list multi-write draw input aliases
     /// [2] transient-zero pages kept stale
     /// [3] templates compiled at close
     /// [4] single-pass watch-range merges
@@ -197,7 +244,8 @@ mod win {
     /// [10] host RootSlots window holds released on idle eviction
     /// [11] host RootSlots window bytes released on idle eviction
     /// [12] evicted recordings rematerialized on replay
-    static COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+    /// [13] explicit RequiresSync GPU subrange merges & submission coherence settles
+    static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
     fn shadows_map() -> &'static RwLock<HashMap<BackingId, Weak<Shadow>>> {
         SHADOWS.get_or_init(|| RwLock::new(HashMap::new()))
@@ -205,6 +253,10 @@ mod win {
 
     fn span_index() -> &'static RwLock<SpanOverlapIndex> {
         SPAN_INDEX.get_or_init(|| RwLock::new(SpanOverlapIndex::new()))
+    }
+
+    fn fence_signals() -> &'static RwLock<HashMap<usize, Vec<(u64, QueueId, u64)>>> {
+        FENCE_SIGNALS.get_or_init(|| RwLock::new(HashMap::new()))
     }
 
     /// Maps any loose window request `[address, end)` onto the canonical 4 MiB
@@ -242,7 +294,7 @@ mod win {
         id
     }
 
-    /// Registers a newly published loose `Shadow` in [`SHADOWS`] and
+    /// Registers a newly published loose or named `Shadow` in [`SHADOWS`] and
     /// [`SPAN_INDEX`] when `VICTORY_PREBUILD_V2=1` so overlapping multi-cell
     /// windows maintain explicit overlap coherence (F-08).
     pub(crate) fn register_shadow(shadow: &Arc<Shadow>) {
@@ -317,67 +369,153 @@ mod win {
         (s, i)
     }
 
-    /// Records an exact full-range GPU copy (`place_copy` / `CopyBufferRegion`)
-    /// into `CoherenceTracker`, supporting multiple disjoint copies per list
-    /// and cross-list producers.
-    pub(crate) fn record_exact_gpu_copy(shadow: &Arc<Shadow>, dst: u64, len: u64) {
-        if !super::on() || len == 0 {
+    /// Records a guest queue `Signal(fence, value)` in submission order so a
+    /// subsequent consumer queue `Wait(fence, value)` establishes a concrete
+    /// cross-queue synchronization edge in `CoherenceTracker` (F-02).
+    pub(crate) fn note_queue_signal(
+        queue_kind: u32,
+        fence_addr: usize,
+        fence_val: u64,
+        host_submission: u64,
+    ) {
+        if !super::on() || fence_addr == 0 || host_submission == 0 {
             return;
         }
-        let backing_id = ensure_backing_id(shadow);
-        let (base, _) = shadow.span();
-        let base_gpu = shadow.gpu(base);
-        runtime().coherence.record_gpu_write(
-            dst,
-            len,
-            backing_id,
-            base,
-            base_gpu,
-            0,
-            0,
-            WriteKind::ExactGpuCopy,
-        );
+        let producer_q = queue_id_for_kind(queue_kind);
+        let mut map = fence_signals().write().unwrap_or_else(|e| e.into_inner());
+        let entries = map.entry(fence_addr).or_default();
+        entries.push((fence_val, producer_q, host_submission));
+        if entries.len() > 64 {
+            let drain = entries.len() - 64;
+            entries.drain(..drain);
+        }
     }
 
-    /// Records a shader UAV write declaration into `CoherenceTracker`.
-    pub(crate) fn record_shader_uav_write(
+    /// Records a satisfied guest queue `Wait(fence, value)`, publishing the
+    /// corresponding cross-queue sync edge into `CoherenceTracker` (F-02).
+    pub(crate) fn note_queue_wait(consumer_kind: u32, fence_addr: usize, fence_val: u64) {
+        if !super::on() || fence_addr == 0 {
+            return;
+        }
+        let consumer_q = queue_id_for_kind(consumer_kind);
+        let syncs: Vec<(QueueId, u64)> = {
+            let map = fence_signals().read().unwrap_or_else(|e| e.into_inner());
+            map.get(&fence_addr)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter(|&&(v, producer_q, _)| v >= fence_val && producer_q != consumer_q)
+                        .map(|&(_, producer_q, host_sub)| (producer_q, host_sub))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let rt = runtime();
+        for (producer_q, host_sub) in syncs {
+            rt.coherence
+                .record_queue_sync(producer_q, host_sub, consumer_q);
+        }
+    }
+
+    /// Records that the current queue waited on the internal copy queue
+    /// (`Host::wait_ahead`) through `host_submission`.
+    pub(crate) fn note_copy_queue_sync(host_submission: u64) {
+        if !super::on() || host_submission == 0 {
+            return;
+        }
+        let consumer_q = current_submit_queue();
+        if consumer_q != QueueId::COPY {
+            runtime()
+                .coherence
+                .record_queue_sync(QueueId::COPY, host_submission, consumer_q);
+        }
+    }
+
+    /// Publishes an actual submitted GPU write (`Step::Placed` or `Step::GpuWrite`)
+    /// into the global `CoherenceTracker` strictly in submission order on the
+    /// active queue with a concrete non-zero `submission_id` / fence (F-02, F-03).
+    pub(crate) fn record_submitted_gpu_write(
         shadow: &Arc<Shadow>,
         dst: u64,
         len: u64,
         submission_id: u64,
-        fence: u64,
+        kind: WriteKind,
     ) {
-        if !super::on() || len == 0 {
+        if !super::on() || len == 0 || submission_id == 0 {
             return;
         }
         let backing_id = ensure_backing_id(shadow);
         let (base, _) = shadow.span();
         let base_gpu = shadow.gpu(base);
-        runtime().coherence.record_gpu_write(
+        let queue = current_submit_queue();
+        runtime().coherence.record_gpu_write_on_queue(
+            queue,
             dst,
             len,
             backing_id,
             base,
             base_gpu,
             submission_id,
-            fence,
-            WriteKind::GpuShaderUav,
+            submission_id,
+            kind,
         );
     }
 
-    /// Binds pending in-list GPU write intervals to `submission_id` so they
-    /// retire automatically once `bury(submission_id)` runs after landing.
-    pub(crate) fn assign_submission_fence(submission_id: u64) {
-        if !super::on() {
+    /// Registers an active in-flight GPU reader (`Step::Refresh`) on the active
+    /// submission queue so cross-queue writes detect WAR hazards before
+    /// overwriting live reader data (F-02).
+    pub(crate) fn register_in_flight_reader(addr: u64, len: u64, submission_id: u64) {
+        if !super::on() || len == 0 || submission_id == 0 {
             return;
         }
-        runtime()
-            .coherence
-            .assign_fence(submission_id, submission_id);
+        runtime().coherence.register_in_flight_reader(
+            current_submit_queue(),
+            submission_id,
+            addr,
+            len,
+        );
     }
 
-    /// Records a CPU overwrite (`Step::Copy`), superseding older GPU write
-    /// intervals over `[dst, dst + len)`.
+    /// Returns `true` if refreshing `default` over `[address, address + len)` on
+    /// the current submission queue overlaps an active in-flight GPU write on a
+    /// distinct backing, an unsynchronized cross-queue producer, or multiple
+    /// overlapping writers — requiring an explicit settle before refresh (F-01, F-02).
+    pub(crate) fn submission_read_requires_sync(
+        address: u64,
+        len: u64,
+        default: &Arc<Shadow>,
+    ) -> bool {
+        if !super::on() || len == 0 {
+            return false;
+        }
+        let default_id = BackingId(default.id());
+        let queue = current_submit_queue();
+        match runtime()
+            .coherence
+            .resolve_draw_input_on_queue(address, len, default_id, queue)
+        {
+            InputResolution::UseDefault => false,
+            InputResolution::AliasToWriter(_) | InputResolution::RequiresSync { .. } => true,
+        }
+    }
+
+    /// Returns `true` if a GPU write to `[address, address + len)` on the current
+    /// submission queue overlaps an unsynchronized in-flight reader on another
+    /// queue (cross-queue WAR hazard, F-02).
+    pub(crate) fn submission_write_has_reader_hazard(address: u64, len: u64) -> bool {
+        if !super::on() || len == 0 {
+            return false;
+        }
+        let queue = current_submit_queue();
+        !runtime()
+            .coherence
+            .overlapping_in_flight_readers(address, len, Some(queue))
+            .is_empty()
+    }
+
+    /// Records a CPU overwrite (`Step::Copy` or write-watch detected CPU store
+    /// in `Shadow::copy_stale`), superseding older GPU write intervals over
+    /// `[dst, dst + len)` (F-02).
     pub(crate) fn record_cpu_copy(dst: u64, len: u64) {
         if !super::on() || len == 0 {
             return;
@@ -393,6 +531,17 @@ mod win {
         }
         runtime().coherence.invalidate_remap(start, len);
         notify_overlapping_shadows_stale(None, start as usize, start.saturating_add(len) as usize);
+    }
+
+    /// Notes a same-list multi-write draw-input alias hit.
+    pub(crate) fn note_draw_input_alias() {
+        COUNTS[1].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Notes an explicit `RequiresSync` GPU subrange merge or submission
+    /// coherence settle (F-01).
+    pub(crate) fn note_sync_merge() {
+        COUNTS[13].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Notes that a guest read encountered a transient unmapped/remapping page
@@ -433,40 +582,6 @@ mod win {
     /// its compact command stream upon re-execution.
     pub(crate) fn note_rematerialized() {
         COUNTS[12].fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Resolves draw input `[address, address + len)` against the unified
-    /// `CoherenceTracker` across in-list and cross-list GPU producers.
-    ///
-    /// Returns `Some(writer_shadow)` if a distinct, live, published GPU writer
-    /// backing holds the authoritative bytes for the full range.
-    pub(crate) fn resolve_draw_input_alias(
-        address: u64,
-        len: u64,
-        default: &Arc<Shadow>,
-    ) -> Option<Arc<Shadow>> {
-        if !super::on() || len == 0 || default.in_place() {
-            return None;
-        }
-        let default_id = ensure_backing_id(default);
-        match runtime()
-            .coherence
-            .resolve_draw_input(address, len, default_id)
-        {
-            InputResolution::AliasToWriter(writer) => {
-                let candidate = shadows_map()
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&writer.backing_id)
-                    .and_then(Weak::upgrade)?;
-                if Arc::ptr_eq(&candidate, default) || !candidate.current_draw_input() {
-                    return None;
-                }
-                COUNTS[1].fetch_add(1, Ordering::Relaxed);
-                Some(candidate)
-            }
-            InputResolution::UseDefault | InputResolution::RequiresSync { .. } => None,
-        }
     }
 
     /// Compiles a closed command list's deferred operations into an immutable
@@ -533,14 +648,26 @@ mod win {
         ok
     }
 
-    /// Retires completed GPU fences in the global `PrebuildRuntime` and prunes
-    /// any dead weak shadow entries from both `SHADOWS` and `SPAN_INDEX`.
+    /// Retires completed GPU fences unconditionally in the global
+    /// `CoherenceTracker`, updates per-queue completion watermarks, prunes
+    /// landed fence signal edges, and sweeps dead weak shadows (F-02, F-07).
     pub(crate) fn on_fence_landed(finished_fence: u64) {
         if !super::on() {
             return;
         }
         let rt = runtime();
+        let _ = rt.coherence.retire_through(finished_fence);
+        rt.coherence.retire_queue_through(QueueId::DIRECT, finished_fence);
+        rt.coherence.retire_queue_through(QueueId::COMPUTE, finished_fence);
+        rt.coherence.retire_queue_through(QueueId::COPY, finished_fence);
         let _ = rt.on_fence_complete(finished_fence, false);
+        if let Some(map) = FENCE_SIGNALS.get() {
+            let mut map = map.write().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, entries| {
+                entries.retain(|&(_, _, host_sub)| host_sub > finished_fence);
+                !entries.is_empty()
+            });
+        }
         if finished_fence.is_multiple_of(64) {
             let mut dead = Vec::new();
             shadows_map()
@@ -566,7 +693,7 @@ mod win {
 
     /// Snapshot of current counters (for unit tests and diagnostics).
     #[cfg(test)]
-    pub(crate) fn counts_snapshot() -> [u64; 13] {
+    pub(crate) fn counts_snapshot() -> [u64; 14] {
         COUNTS.each_ref().map(|a| a.load(Ordering::Relaxed))
     }
 
@@ -591,12 +718,14 @@ mod win {
             (idx.loose_count(), idx.named_count(), idx.loose_bytes())
         };
         tracing::info!(
-            "prebuild v2 per frame (VICTORY_PREBUILD_V2=1): {:.1} canonical loose lookups, {:.1} cross-list/multi-write aliases, \
-             {:.2} transient-zero pages kept stale, {:.1} templates compiled at close, {:.1} single-pass watch merges, \
-             {:.1} stall-free concurrent replays; retention: {:.1} compact retained, {:.1} idle evicted ({:.1} root windows / {:.1} MiB released), \
-             {:.1} rematerialized, {:.2} pinned(ext) / {:.2} pinned(released); tracked: {} loose ({} MiB) + {} named backings",
+            "prebuild v2 per frame (VICTORY_PREBUILD_V2=1): {:.1} canonical loose lookups, {:.1} multi-write aliases, \
+             {:.1} sync merges/settles, {:.2} transient-zero pages kept stale, {:.1} templates compiled at close, \
+             {:.1} single-pass watch merges, {:.1} stall-free concurrent replays; retention: {:.1} compact retained, \
+             {:.1} idle evicted ({:.1} root windows / {:.1} MiB released), {:.1} rematerialized, \
+             {:.2} pinned(ext) / {:.2} pinned(released); tracked: {} loose ({} MiB) + {} named backings",
             c[0],
             c[1],
+            c[13],
             c[2],
             c[3],
             c[4],

@@ -334,6 +334,9 @@ impl LeaseManager {
                 }
             }
         }
+        // Always retire coherence intervals & in-flight readers even when no
+        // standalone LeaseManager submissions were registered (F-02).
+        coherence.retire_through(completed_fence);
         if retired.is_empty() {
             return (0, 0);
         }
@@ -363,7 +366,6 @@ impl LeaseManager {
                 }
             }
         }
-        coherence.retire_through(completed_fence);
         (1, leases_released)
     }
 

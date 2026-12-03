@@ -453,11 +453,15 @@ fn resource_aliasing_multi_copy_cross_list_partial_cpu_split_and_remap() {
     let writer_b = rt
         .page_store
         .register_named_buffer(base + 0x4000, 0x1000, 0xBBBB_0000);
+    let writer_c = rt
+        .page_store
+        .register_named_buffer(base + 0x8000, 0x1000, 0xCCCC_0000);
     let loose_default = rt.page_store.get_or_create_loose_segment(base, mock_gpu_va);
 
-    // List 1 produces TWO disjoint exact GPU copies into writer_a and writer_b.
+    // List 1 produces TWO disjoint exact GPU copies (`writer_a`, `writer_c`)
+    // plus a coarse shader UAV write (`writer_b`).
     // (Legacy `host/draw_inputs.rs` only stored one `latest: Option<ExactWrite>`,
-    // losing writer_a as soon as writer_b was recorded!)
+    // losing writer_a as soon as another copy was recorded.)
     let mut prod = TemplateBuilder::new();
     prod.record_gpu_write(
         base + 0x1000,
@@ -471,11 +475,17 @@ fn resource_aliasing_multi_copy_cross_list_partial_cpu_split_and_remap() {
         WriteKind::GpuShaderUav,
         Some(writer_b.id),
     );
+    prod.record_gpu_write(
+        base + 0x8000,
+        0x1000,
+        WriteKind::ExactGpuCopy,
+        Some(writer_c.id),
+    );
     let list_producer = prod.finish();
 
     // List 2 (a separate command list!) draws using:
     // - slot 0: vertex buffer inside writer_a
-    // - slot 1: indirect args inside writer_b
+    // - slot 1: indirect args inside writer_b (coarse UAV -> RequiresSync!)
     // - slot 2: vertex buffer partially overlapping writer_a (0x1800..0x2800 -> partial!)
     let mut cons = TemplateBuilder::new();
     cons.record_binding(
@@ -501,16 +511,12 @@ fn resource_aliasing_multi_copy_cross_list_partial_cpu_split_and_remap() {
     );
     let list_consumer = cons.finish();
 
-    // Unregister named buffers from default lookup so default lookup returns loose_default
-    // (simulating an overlapping window vs separate writer backing).
-    // Wait: keep them in by_id by testing CoherenceTracker directly AND cross-list planning!
     let mut scratch = PlannerScratch::default();
     let batch = vec![Arc::clone(&list_producer), Arc::clone(&list_consumer)];
     let plan = rt.plan_submission(&batch, &watch, None, &mut scratch, mock_gpu_va);
 
-    // In `list_consumer` (execution 1):
-    // Slot 0 resolves to writer_a (already the named buffer backing, or aliased if different).
-    // Let's also verify explicit cross-backing aliasing when consumer's default is `loose_default`!
+    // Exact GPU copies (`writer_a` and `writer_c`) both alias cleanly, while
+    // coarse `GpuShaderUav` (`writer_b`) conservatively returns `RequiresSync` (F-03).
     let res_a = rt
         .coherence
         .resolve_draw_input(base + 0x1000, 0x800, loose_default.id);
@@ -518,12 +524,20 @@ fn resource_aliasing_multi_copy_cross_list_partial_cpu_split_and_remap() {
         res_a,
         victory_prebuild::InputResolution::AliasToWriter(w) if w.backing_id == writer_a.id
     ));
+    let res_c = rt
+        .coherence
+        .resolve_draw_input(base + 0x8200, 0x400, loose_default.id);
+    assert!(matches!(
+        res_c,
+        victory_prebuild::InputResolution::AliasToWriter(w) if w.backing_id == writer_c.id
+    ));
     let res_b = rt
         .coherence
         .resolve_draw_input(base + 0x4200, 0x400, loose_default.id);
     assert!(matches!(
         res_b,
-        victory_prebuild::InputResolution::AliasToWriter(w) if w.backing_id == writer_b.id
+        victory_prebuild::InputResolution::RequiresSync { ref overlapping }
+            if overlapping.len() == 1 && overlapping[0].backing_id == writer_b.id
     ));
     let res_partial = rt
         .coherence
@@ -885,7 +899,8 @@ fn overflow_bounds_and_cross_submission_coherence_persistence() {
         victory_prebuild::InputResolution::UseDefault
     );
 
-    // Submission 1 writes geometry via compute UAV into named buffer B_skin.
+    // Submission 1a: compute shader UAV write has unknown byte-level coverage ->
+    // MUST conservatively return `RequiresSync` (NEVER `AliasToWriter`, F-03).
     let skin_addr = 0x0C00_0000u64;
     let skin_buf = rt
         .page_store
@@ -913,18 +928,53 @@ fn overflow_bounds_and_cross_submission_coherence_persistence() {
     );
     let (c1, _) = rt.execute_and_commit(p1, &[Arc::clone(&tmpl_sub1)], &mem);
 
-    // Submission 2 (a DIFFERENT submission!) reads that geometry before fence 1 lands.
-    let res_before_retire =
+    let res_uav = rt
+        .coherence
+        .resolve_draw_input(skin_addr + 0x400, 0x800, loose_skin.id);
+    assert!(
+        matches!(
+            res_uav,
+            victory_prebuild::InputResolution::RequiresSync { ref overlapping }
+                if overlapping.len() == 1 && overlapping[0].backing_id == skin_buf.id && overlapping[0].fence == c1.fence
+        ),
+        "coarse shader UAV write must conservatively require sync, got {res_uav:?}"
+    );
+    rt.on_fence_complete(c1.fence, false);
+    assert_eq!(
         rt.coherence
-            .resolve_draw_input(skin_addr + 0x400, 0x800, loose_skin.id);
+            .resolve_draw_input(skin_addr + 0x400, 0x800, loose_skin.id),
+        victory_prebuild::InputResolution::UseDefault
+    );
+
+    // Submission 2: exact full-range GPU copy DOES alias across submissions until retired.
+    let mut b_sub2 = TemplateBuilder::new();
+    b_sub2.record_gpu_write(
+        skin_addr,
+        0x2000,
+        WriteKind::ExactGpuCopy,
+        Some(skin_buf.id),
+    );
+    let tmpl_sub2 = b_sub2.finish();
+    let p2 = rt.plan_submission(
+        &[Arc::clone(&tmpl_sub2)],
+        &watch,
+        None,
+        &mut scratch,
+        mock_gpu_va,
+    );
+    let (c2, _) = rt.execute_and_commit(p2, &[Arc::clone(&tmpl_sub2)], &mem);
+
+    let res_exact = rt
+        .coherence
+        .resolve_draw_input(skin_addr + 0x400, 0x800, loose_skin.id);
     assert!(matches!(
-        res_before_retire,
+        res_exact,
         victory_prebuild::InputResolution::AliasToWriter(w)
-            if w.backing_id == skin_buf.id && w.fence == c1.fence
+            if w.backing_id == skin_buf.id && w.fence == c2.fence
     ));
 
-    // After fence 1 completes and lands back into canonical memory, coherence retires cleanly.
-    rt.on_fence_complete(c1.fence, false);
+    // After fence 2 completes and lands back into canonical memory, coherence retires cleanly.
+    rt.on_fence_complete(c2.fence, false);
     assert_eq!(
         rt.coherence
             .resolve_draw_input(skin_addr + 0x400, 0x800, loose_skin.id),

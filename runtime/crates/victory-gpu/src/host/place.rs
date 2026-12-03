@@ -393,14 +393,15 @@ impl HostList {
         };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
-        to.gpu_writes(self, dst as u64, len as u64);
+        if exact && crate::prebuild_v2::on() {
+            to.gpu_writes_exact_copy(self, dst as u64, len as u64);
+        } else {
+            to.gpu_writes(self, dst as u64, len as u64);
+        }
         let mut deferred = self.deferred();
         deferred.title_written();
-        if exact && draw_inputs::on() {
+        if exact && (draw_inputs::on() || crate::prebuild_v2::on()) {
             self.exact_draw_input(&mut deferred, &to, dst as u64, len as u64);
-        }
-        if exact && crate::prebuild_v2::on() {
-            crate::prebuild_v2::record_exact_gpu_copy(&to, dst as u64, len as u64);
         }
         deferred.copies.push(Step::Placed(Placed {
             dst,
@@ -411,6 +412,53 @@ impl HostList {
         }));
         self.changed_something();
         true
+    }
+
+    /// Merges an overlapping GPU-copied subrange `[guest_addr, guest_addr + len)`
+    /// from `src` into `dst` directly on this open command list using targeted
+    /// buffer barriers (or global barrier fallback), resolving
+    /// `InputResolution::RequiresSync` explicitly instead of falling back to
+    /// stale bytes (F-01).
+    pub(super) fn merge_draw_input_subrange(
+        &self,
+        dst: &Shadow,
+        src: &Shadow,
+        guest_addr: u64,
+        len: u64,
+    ) -> bool {
+        if len == 0 || dst.buffer.as_raw() == src.buffer.as_raw() {
+            return false;
+        }
+        let Some(host) = host() else {
+            return false;
+        };
+        let (dst_off, src_off) = (dst.offset(guest_addr), src.offset(guest_addr));
+        if let Some(list) = targeted(host, &self.list) {
+            // SAFETY: open host list, live shadow buffers, offsets checked inside both spans.
+            unsafe {
+                barriers(&list, &[to_copy_source(&src.buffer), to_copy_dest(&dst.buffer)]);
+                self.list.CopyBufferRegion(&dst.buffer, dst_off, &src.buffer, src_off, len);
+                barriers(&list, &[from_copy_source(&src.buffer), from_copy_dest(&dst.buffer)]);
+            }
+        } else {
+            // SAFETY: open host list, live shadow buffers, ranges inside spans.
+            unsafe {
+                wait_for_all(host, &self.list);
+                self.list.CopyBufferRegion(&dst.buffer, dst_off, &src.buffer, src_off, len);
+                wait_for_all(host, &self.list);
+            }
+        }
+        true
+    }
+
+    /// Emits a conservative command-list barrier when a draw input overlaps a
+    /// non-exact GPU producer (`WriteKind::GpuShaderUav`) or unsynchronized
+    /// hazard (F-01, F-03).
+    pub(super) fn emit_coherence_barrier(&self) {
+        if let Some(host) = host() {
+            // SAFETY: open host list.
+            unsafe { wait_for_all(host, &self.list) };
+        }
     }
 
     /// [`HostList::place_copy`]'s copy with buffer barriers ([`states`]).

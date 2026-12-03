@@ -4693,7 +4693,30 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        list.invalidate_draw_inputs();
+        self.gpu_writes_inner(list, address, len, true);
+    }
+
+    /// Exact full-range GPU copy variant (`place_copy` / `RequiresSync` merge):
+    /// records the GPU write and disables concurrent replay (F-09), while
+    /// preserving earlier disjoint exact copies inside the list's V2 tracker.
+    pub(crate) fn gpu_writes_exact_copy(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.gpu_writes_inner(list, address, len, false);
+    }
+
+    fn gpu_writes_inner(
+        self: &Arc<Self>,
+        list: &HostList,
+        address: u64,
+        len: u64,
+        invalidate_exact: bool,
+    ) {
+        // Record GPU write capability BEFORE `self.place.is_some()` and
+        // `self.card_keeps()` early returns so concurrent replay safety (F-09)
+        // never misclassifies in-place or `VICTORY_WC_NO_BACK` UAV dispatches.
+        list.note_gpu_uav_write();
+        if invalidate_exact {
+            list.invalidate_draw_inputs();
+        }
         // Counted first: an indirect batch open over dispatches asks whether
         // any shader was recorded to write its arguments since
         // ([`Shadow::write_asks`]), in place and kept on the card too.
@@ -6139,8 +6162,8 @@ impl Shadow {
             crate::host::geomtrace::taking(runs.iter().copied());
         }
         let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
-        let run_spans: Vec<(usize, usize)> = if no_cache_zeros {
-            runs.iter().map(|&(a, b, _)| (a, b)).collect()
+        let run_spans: Vec<(usize, usize, bool)> = if no_cache_zeros {
+            runs.to_vec()
         } else {
             Vec::new()
         };
@@ -6149,7 +6172,7 @@ impl Shadow {
         if transient_zero {
             crate::prebuild_v2::note_transient_zero();
             let copied = &mut *copied;
-            for &(run_from, run_to) in &run_spans {
+            for &(run_from, run_to, _) in &run_spans {
                 victory_prebuild::transient_zero::invalidate_copied_state(
                     &mut copied.pages,
                     &mut copied.ranges,
@@ -6164,6 +6187,14 @@ impl Shadow {
                 from,
                 to,
             );
+        } else if crate::prebuild_v2::on() {
+            // Direct guest CPU stores detected by write-watch supersede older
+            // GPU write intervals in CoherenceTracker (F-02).
+            for &(run_from, run_to, known) in &run_spans {
+                if known && run_from < run_to {
+                    crate::prebuild_v2::record_cpu_copy(run_from as u64, (run_to - run_from) as u64);
+                }
+            }
         }
         // `VICTORY_SUBMIT_TAKE`: the pages captured at the submit, over what
         // was just read (after every part of the take is done).

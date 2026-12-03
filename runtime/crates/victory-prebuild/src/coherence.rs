@@ -389,20 +389,35 @@ impl CoherenceTracker {
         before - map.len()
     }
 
-    /// Stamps pending in-list writes (`submission_id == 0` or matching `submission_id`)
-    /// with the concrete `submission_id` and `fence` at submission time.
+    /// Clears all tracked intervals and in-flight readers (used for per-list
+    /// invalidation in `draw_inputs::Inputs`).
+    pub fn clear(&self) {
+        self.intervals
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.in_flight_readers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Stamps pending writes explicitly matching a non-zero `submission_id`
+    /// with `fence`. Never hijacks unrelated `submission_id == 0` entries (F-03).
     pub fn assign_fence(&self, submission_id: u64, fence: u64) {
+        if submission_id == 0 || fence == 0 {
+            return;
+        }
         let mut map = self.intervals.write().unwrap_or_else(|e| e.into_inner());
         for w in map.values_mut() {
-            if (w.submission_id == 0 || w.submission_id == submission_id) && w.fence == 0 {
-                w.submission_id = submission_id;
+            if w.submission_id == submission_id && w.fence == 0 {
                 w.fence = fence;
             }
         }
     }
 
     /// Resolves the authoritative backing for draw input `[address, address + len)`
-    /// on [`QueueId::DIRECT`].
+    /// against submitted global writes on [`QueueId::DIRECT`].
     pub fn resolve_draw_input(
         &self,
         address: u64,
@@ -412,15 +427,47 @@ impl CoherenceTracker {
         self.resolve_draw_input_on_queue(address, len, default_backing, QueueId::DIRECT)
     }
 
+    /// Resolves draw input `[address, address + len)` inside a **private per-list**
+    /// `CoherenceTracker` where pending `fence == 0` writes were recorded earlier
+    /// on this exact command list.
+    pub fn resolve_in_list_draw_input(
+        &self,
+        address: u64,
+        len: u64,
+        default_backing: BackingId,
+    ) -> InputResolution {
+        self.resolve_draw_input_in_context(address, len, default_backing, QueueId::DIRECT, true)
+    }
+
     /// Resolves the authoritative backing for draw input `[address, address + len)`
-    /// consumed by `consumer_queue`, verifying cross-queue fence ordering when
-    /// the producer ran on a different queue.
+    /// consumed by `consumer_queue` against submitted global writes (`fence > 0`),
+    /// verifying cross-queue fence ordering when the producer ran on another queue.
     pub fn resolve_draw_input_on_queue(
         &self,
         address: u64,
         len: u64,
         default_backing: BackingId,
         consumer_queue: QueueId,
+    ) -> InputResolution {
+        self.resolve_draw_input_in_context(address, len, default_backing, consumer_queue, false)
+    }
+
+    /// Core draw-input resolution:
+    ///
+    /// * Pending unsubmitted writes (`w.fence == 0`) are NEVER visible unless
+    ///   `allow_pending_unsubmitted` is explicitly true (per-list tracker only).
+    /// * Only [`WriteKind::ExactGpuCopy`] covering `[address, address + len)`
+    ///   may return [`InputResolution::AliasToWriter`].
+    /// * [`WriteKind::GpuShaderUav`] has unknown byte-level write coverage and
+    ///   always returns [`InputResolution::RequiresSync`] when targeting a
+    ///   non-default backing (F-03).
+    pub fn resolve_draw_input_in_context(
+        &self,
+        address: u64,
+        len: u64,
+        default_backing: BackingId,
+        consumer_queue: QueueId,
+        allow_pending_unsubmitted: bool,
     ) -> InputResolution {
         if len == 0 {
             return InputResolution::UseDefault;
@@ -439,12 +486,13 @@ impl CoherenceTracker {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let is_visible = |w: &AuthoritativeWrite| -> bool {
+            if w.fence == 0 {
+                // Pending unsubmitted writes are ONLY visible inside a private
+                // per-list tracker on the same queue (never globally across lists).
+                return allow_pending_unsubmitted && w.producer_queue == consumer_queue;
+            }
             if w.producer_queue == consumer_queue {
                 return true;
-            }
-            if w.fence == 0 {
-                // Pending unsubmitted write on another queue: never visible yet.
-                return false;
             }
             if completed
                 .get(&w.producer_queue)
@@ -463,14 +511,13 @@ impl CoherenceTracker {
             if w.backing_id == default_backing {
                 return InputResolution::UseDefault;
             }
-            if matches!(w.kind, WriteKind::ExactGpuCopy | WriteKind::GpuShaderUav)
-                && w.covers(address, len)
-            {
+            if w.kind == WriteKind::ExactGpuCopy && w.covers(address, len) {
                 return InputResolution::AliasToWriter(w);
             }
         }
-        // Multiple disjoint writers, unsynchronized cross-queue producer, or
-        // partial overlap with the default backing: caller must synchronize / merge.
+        // Multiple disjoint writers, coarse shader UAV writes with unknown
+        // byte coverage, unsynchronized cross-queue producers, or partial
+        // overlap with the default backing: caller must synchronize / merge.
         InputResolution::RequiresSync { overlapping }
     }
 

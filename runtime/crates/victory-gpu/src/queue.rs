@@ -44,6 +44,26 @@ struct Queue {
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
+/// Maps live guest `ID3D12CommandQueue` addresses to their D3D12 queue kind
+/// (`0` = DIRECT, `2` = COMPUTE, `3` = COPY) so background submission threads
+/// can look up real queue IDs without dereferencing guest queue pointers.
+#[cfg(windows)]
+fn queue_kinds() -> &'static std::sync::RwLock<std::collections::HashMap<usize, u32>> {
+    static KINDS: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<usize, u32>>> =
+        std::sync::OnceLock::new();
+    KINDS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+#[cfg(windows)]
+pub(super) fn queue_kind(addr: usize) -> u32 {
+    queue_kinds()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&addr)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// One thing a waiting queue holds back.
 #[cfg(windows)]
 enum Held {
@@ -162,8 +182,10 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
+        let _q = crate::prebuild_v2::enter_submit_queue(queue(this).kind);
         host.execute_late(taken, order);
     } else if first > 0 {
+        let _q = crate::prebuild_v2::enter_submit_queue(queue(this).kind);
         run_at_once(host, &lists[..first]);
     }
     if first < lists.len() {
@@ -249,6 +271,7 @@ fn submit_split(this: This, lists: &[This]) {
         )
     });
     if cut > 0 {
+        let _q = crate::prebuild_v2::enter_submit_queue(queue(this).kind);
         run_at_once(host, &lists[..cut]);
     }
     if cut < lists.len() {
@@ -340,7 +363,11 @@ pub(crate) fn release_held(all: bool) {
                     Some(_) => {}
                 }
                 match held.remove(0) {
-                    Held::Wait(..) => {}
+                    Held::Wait(fence, value) => {
+                        if !all {
+                            crate::prebuild_v2::note_queue_wait(queue_kind(q), fence, value);
+                        }
+                    }
                     Held::Value(wait) => {
                         // Passed at a present without being met: what the
                         // queue stood at.
@@ -378,6 +405,7 @@ pub(crate) fn release_held(all: bool) {
                             }
                         }
                         if let Some(host) = crate::host::host() {
+                            let _q = crate::prebuild_v2::enter_submit_queue(queue_kind(q));
                             if crate::host::late() {
                                 // The host keeps these uses until they land.
                                 host.execute_late(lists, order);
@@ -399,6 +427,12 @@ pub(crate) fn release_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
+                        crate::prebuild_v2::note_queue_signal(
+                            queue_kind(q),
+                            fence,
+                            value,
+                            crate::host::current_submission_id(),
+                        );
                         if !crate::host::late_signal(fence, value) {
                             crate::fence::set(fence as This, value);
                         }
@@ -542,7 +576,19 @@ pub(crate) extern "system" fn create(
         #[cfg(windows)]
         held: Default::default(),
     });
-    object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
+    let hr = object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out);
+    #[cfg(windows)]
+    if hr == S_OK && !out.is_null() {
+        // SAFETY: `hand_out` wrote the live COM pointer into `*out` on `S_OK`.
+        let addr = unsafe { *out } as usize;
+        if addr != 0 {
+            queue_kinds()
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(addr, desc.kind);
+        }
+    }
+    hr
 }
 
 /// The console's queue description: an engine or pipe and a queue on it
@@ -596,6 +642,10 @@ extern "system" fn release(this: This) -> u32 {
     #[cfg(windows)]
     if left == 0 {
         lock(&WAITING).retain(|&q| q != this as usize);
+        queue_kinds()
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(this as usize));
     }
     left
 }
@@ -672,7 +722,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         if kept {
             return;
         }
-        run_at_once(host, lists);
+        {
+            let kind = if this.is_null() { 0 } else { queue(this).kind };
+            let _q = crate::prebuild_v2::enter_submit_queue(kind);
+            run_at_once(host, lists);
+        }
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
         release_held(false);
@@ -781,6 +835,16 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if hold(this, || Held::Signal(fence as usize, value)) {
         return S_OK;
     }
+    #[cfg(windows)]
+    {
+        let kind = if this.is_null() { 0 } else { queue(this).kind };
+        crate::prebuild_v2::note_queue_signal(
+            kind,
+            fence as usize,
+            value,
+            crate::host::current_submission_id(),
+        );
+    }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
     #[cfg(windows)]
@@ -826,6 +890,9 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             }
             behind
         };
+        if !behind {
+            crate::prebuild_v2::note_queue_wait(queue(this).kind, fence as usize, value);
+        }
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {

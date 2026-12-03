@@ -119,6 +119,11 @@ fn retired() -> std::sync::MutexGuard<'static, RetiredPart> {
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Latest started host submission number (0 before any submission).
+pub(crate) fn current_submission_id() -> u64 {
+    STARTED.load(Ordering::Relaxed)
+}
+
 /// `VICTORY_WINDOWS_ORDERED`, for the line of the title's buffer copies:
 /// empty with the switch off.
 fn ordered_text(frames: f64) -> String {
@@ -2548,6 +2553,10 @@ pub(crate) struct HostList {
     last_late: std::sync::atomic::AtomicU64,
     /// Fast rejection for recordings that have never had an exact copy.
     has_draw_input_writer: std::sync::atomic::AtomicBool,
+    /// Set whenever any GPU write (`Shadow::gpu_writes` / `place_copy` /
+    /// `MergeSubranges`) touches this list, including in-place and
+    /// `VICTORY_WC_NO_BACK` targets that skip `Step::GpuWrite` (F-09).
+    has_gpu_uav_write: std::sync::atomic::AtomicBool,
     /// Cached result of replay immutability analysis computed once at `Close()`
     /// when `VICTORY_PREBUILD_V2=1` (always `false` when `VICTORY_PREBUILD_V2=0`).
     concurrent_replay_safe: std::sync::atomic::AtomicBool,
@@ -5970,6 +5979,56 @@ fn stale_under_flights(runs: &[&HostList], pipeline: bool) -> Vec<(std::sync::Ar
     stale_of_spans(spans, scanning)
 }
 
+/// Under `VICTORY_PREBUILD_V2=1`, checks whether any refresh or GPU write in
+/// `runs` conflicts with an active in-flight GPU write on a distinct backing,
+/// an unsynchronized cross-queue producer, or an unsynchronized cross-queue
+/// in-flight reader (F-01, F-02). Returns `false` immediately when V2 is off.
+fn submission_has_coherence_hazard(runs: &[&HostList], pipeline: bool) -> bool {
+    if !crate::prebuild_v2::on() {
+        return false;
+    }
+    let mut hazard = false;
+    fold::refreshes(runs, pipeline, |shadow, address, len| {
+        if !hazard
+            && crate::prebuild_v2::submission_read_requires_sync(
+                address as u64,
+                len as u64,
+                shadow,
+            )
+        {
+            hazard = true;
+        }
+    });
+    if hazard {
+        return true;
+    }
+    for list in runs {
+        let deferred = list.deferred();
+        for step in &deferred.copies {
+            match step {
+                Step::Placed(p) => {
+                    if crate::prebuild_v2::submission_write_has_reader_hazard(
+                        p.dst as u64,
+                        p.len as u64,
+                    ) {
+                        return true;
+                    }
+                }
+                Step::GpuWrite(_, address, len) => {
+                    if crate::prebuild_v2::submission_write_has_reader_hazard(
+                        *address as u64,
+                        *len as u64,
+                    ) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// Whether the copies shaders may be writing are gathered in the walk of the
 /// write-watch asking (`VICTORY_UNDER_IN_ASK=1`; off by default) instead of a
 /// walk of [`stale_under_flights`]' own: the run of 2026-11-29 00:35 walked
@@ -7360,6 +7419,7 @@ impl Host {
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 last_late: std::sync::atomic::AtomicU64::new(0),
                 has_draw_input_writer: std::sync::atomic::AtomicBool::new(false),
+                has_gpu_uav_write: std::sync::atomic::AtomicBool::new(false),
                 concurrent_replay_safe: std::sync::atomic::AtomicBool::new(false),
                 template: Mutex::default(),
                 _alive: Counted::new(),
@@ -9541,11 +9601,29 @@ impl Host {
                 self.settle_stale(&mut submitted, runs, stale, &ranges, pipeline);
                 settled += settling.elapsed();
                 xs.skip();
+            } else if behind && submission_has_coherence_hazard(runs, pipeline) {
+                // Explicit cross-backing / cross-queue coherence settle (F-01, F-02):
+                // an in-flight submission holds authoritative GPU bytes in a
+                // distinct backing or unsynchronized queue, or reads bytes this
+                // submission writes across queues.
+                xs.to(crate::xfer::Stage::Late);
+                let settling = std::time::Instant::now();
+                self.settle(&mut submitted, WHY_STALE);
+                crate::watch::ask_once(&ranges);
+                crate::prebuild_v2::note_sync_merge();
+                settled += settling.elapsed();
+                xs.skip();
             }
-        } else if behind && !stale_under_flights(runs, pipeline).is_empty() {
+        } else if behind
+            && (!stale_under_flights(runs, pipeline).is_empty()
+                || submission_has_coherence_hazard(runs, pipeline))
+        {
             xs.to(crate::xfer::Stage::Late);
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_STALE);
+            if crate::prebuild_v2::on() {
+                crate::prebuild_v2::note_sync_merge();
+            }
             settled += settling.elapsed();
             xs.skip();
         }
@@ -9569,7 +9647,12 @@ impl Host {
         // lists write over: the queue waits for them before the lists run.
         let mut ahead_waits: Vec<(ID3D12Fence, u64)> = Vec::new();
         for (_run, list) in runs.iter().enumerate() {
-            let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            let uploads = list.run_deferred(
+                &mut batch,
+                &air,
+                this_submission,
+                |i| own.as_ref().is_some_and(|own| own.takes(list, i)),
+            );
             ahead_waits.append(&mut list.deferred().ahead_waits);
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude(&uploads) {
@@ -9598,7 +9681,15 @@ impl Host {
         xs.to(crate::xfer::Stage::Steps);
         stage.next("submit: the last refreshes");
         batch.flush();
-        crate::prebuild_v2::assign_submission_fence(this_submission);
+        if crate::prebuild_v2::on() {
+            fold::refreshes(runs, pipeline, |_, address, len| {
+                crate::prebuild_v2::register_in_flight_reader(
+                    address as u64,
+                    len as u64,
+                    this_submission,
+                );
+            });
+        }
         crate::watch::ask_once_end();
         xs.to(crate::xfer::Stage::Last);
         #[cfg(feature = "diagnostics")]
@@ -9737,6 +9828,9 @@ impl Host {
             // A present handed to its own thread goes to the card first.
             wait_present();
             self.wait_ahead(&ahead_waits);
+            if !ahead_waits.is_empty() {
+                crate::prebuild_v2::note_copy_queue_sync(this_submission);
+            }
             let title_readers = descriptor_fence::lock_readers(&title_heaps);
             descriptor_fence::stamp_readers(&title_heaps, *submitted);
             // SAFETY: closed lists; the fence is ours.
@@ -9816,6 +9910,9 @@ impl Host {
         let mut fsr_color_signalled = !groups.is_empty();
         submitting(2, runs.len());
         self.wait_ahead(&ahead_waits);
+        if !ahead_waits.is_empty() {
+            crate::prebuild_v2::note_copy_queue_sync(this_submission);
+        }
         let mut title_readers = Some(descriptor_fence::lock_readers(&title_heaps));
         for (_i, &(group, _kind)) in groups.iter().enumerate() {
             *submitted += 1;
@@ -10627,13 +10724,29 @@ impl HostList {
             .map(|(_, tmpl)| std::sync::Arc::clone(tmpl))
     }
 
+    /// Marks that any GPU write (including in-place or `VICTORY_WC_NO_BACK`
+    /// targets that return early before `Step::GpuWrite`) touched this list,
+    /// disqualifying concurrent replay (F-09).
+    #[inline]
+    pub(crate) fn note_gpu_uav_write(&self) {
+        self.has_gpu_uav_write.store(true, Ordering::Release);
+    }
+
     /// Whether this closed host list owns per-list mutable prelude, twin,
-    /// readback, budget, shader-write, or scratch state that prevents
-    /// overlapping D3D12 replays.
+    /// readback, budget, shader-write, diagnostic query/capture, or scratch
+    /// state that prevents overlapping D3D12 replays (F-09).
     pub(super) fn has_mutable_replay_state(&self) -> bool {
-        if self.budget.get().is_some()
+        if self.has_gpu_uav_write.load(Ordering::Acquire)
+            || self.has_draw_input_writer.load(Ordering::Acquire)
+            || self.budget.get().is_some()
             || self.card_budget.get().is_some()
             || self.prelude.get().and_then(Option::as_ref).is_some()
+        {
+            return true;
+        }
+        #[cfg(feature = "diagnostics")]
+        if self.stamps.get().and_then(Option::as_ref).is_some()
+            || self.fsr_color.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         {
             return true;
         }
@@ -10648,6 +10761,7 @@ impl HostList {
             || !deferred.texture_backs.is_empty()
             || !deferred.textures.is_empty()
             || !deferred.writes.is_empty()
+            || !deferred.ahead_waits.is_empty()
             || deferred.budget_zeroed
             || deferred.copies.iter().any(|s| {
                 matches!(
@@ -10709,6 +10823,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         self.last_late.store(0, Ordering::Relaxed);
         self.has_draw_input_writer.store(false, Ordering::Relaxed);
+        self.has_gpu_uav_write.store(false, Ordering::Relaxed);
         self.concurrent_replay_safe.store(false, Ordering::Relaxed);
         if crate::prebuild_v2::on() {
             *self.template.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -11812,6 +11927,7 @@ impl HostList {
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
         let mut deferred = self.deferred();
+        self.cpu_copy_draw_input(&mut deferred, dst as u64, len as u64);
         COPIES_JOINED[0].fetch_add(1, Ordering::Relaxed);
         // A copy that goes on where the one recorded just before it ended,
         // source and destination both: with `join_copies` the two are one
@@ -12401,6 +12517,7 @@ impl HostList {
         &self,
         batch: &mut Batch,
         air: &[(usize, usize)],
+        submission_id: u64,
         taken: impl Fn(usize) -> bool,
     ) -> Vec<(crate::texture::PreludeUpload, bool)> {
         #[cfg(feature = "diagnostics")]
@@ -12505,6 +12622,13 @@ impl HostList {
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
+                    crate::prebuild_v2::record_submitted_gpu_write(
+                        &p.shadow,
+                        p.dst as u64,
+                        p.len as u64,
+                        submission_id,
+                        victory_prebuild::WriteKind::ExactGpuCopy,
+                    );
                     (started, p.len, 2)
                 }
                 Step::Refresh(shadow, address, len) => {
@@ -12581,13 +12705,12 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
                     shadow.writing(*address, *len);
-                    let sub_id = STARTED.load(Ordering::Relaxed);
-                    crate::prebuild_v2::record_shader_uav_write(
+                    crate::prebuild_v2::record_submitted_gpu_write(
                         shadow,
                         *address as u64,
                         *len as u64,
-                        sub_id,
-                        sub_id,
+                        submission_id,
+                        victory_prebuild::WriteKind::GpuShaderUav,
                     );
                     #[cfg(feature = "diagnostics")]
                     {

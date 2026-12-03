@@ -359,7 +359,7 @@ fn adversarial_multi_queue_producer_consumer_hazards_and_out_of_order_retirement
         .page_store
         .get_or_create_loose_segment(buf_addr, |b| 0x1000_0000_0000 + b);
 
-    // Compute queue writes [buf_addr, buf_addr + buf_len) on fence 10.
+    // Compute queue writes [buf_addr, buf_addr + buf_len) via exact GPU copy on fence 10.
     rt.coherence.record_gpu_write_on_queue(
         QueueId::COMPUTE,
         buf_addr,
@@ -369,7 +369,7 @@ fn adversarial_multi_queue_producer_consumer_hazards_and_out_of_order_retirement
         compute_buf.host_gpu_va,
         10,
         10,
-        WriteKind::GpuShaderUav,
+        WriteKind::ExactGpuCopy,
     );
 
     // Direct queue tries to read WITHOUT waiting on Compute fence 10 -> MUST RequireSync!
@@ -386,7 +386,7 @@ fn adversarial_multi_queue_producer_consumer_hazards_and_out_of_order_retirement
         other => panic!("expected RequiresSync before cross-queue fence wait, got {other:?}"),
     }
 
-    // Same queue (Compute -> Compute) is FIFO-ordered and immediately aliasable.
+    // Same queue (Compute -> Compute) is FIFO-ordered and immediately aliasable for ExactGpuCopy.
     match rt.coherence.resolve_draw_input_on_queue(
         buf_addr,
         buf_len,
@@ -1170,5 +1170,95 @@ fn adversarial_page_store_25_nested_cross_spans_and_named_sibling_gpu_fanout_f08
             .gpu_owner
             .is_some(),
         "GPU write on named buffer failed to fan out gpu_owner to overlapping sibling (F-08)"
+    );
+}
+
+/// Adversarial Test 11 (F-02, F-03):
+/// 1. `on_fence_complete` MUST retire `CoherenceTracker` intervals and in-flight
+///    readers even when `LeaseManager::in_flight` is completely empty (F-02).
+/// 2. Pending unsubmitted writes (`fence == 0`) MUST NEVER be visible in global
+///    `resolve_draw_input_on_queue` (even on the same queue), and `assign_fence`
+///    MUST NEVER hijack unrelated `submission_id == 0` entries (F-03).
+/// 3. `WriteKind::GpuShaderUav` MUST NEVER return `AliasToWriter` (F-03).
+#[test]
+fn adversarial_coherence_unconditional_retirement_and_strict_submission_ordering_f02_f03() {
+    let rt = PrebuildRuntime::new(PageStoreConfig {
+        allocate_cpu_storage: false,
+        idle_submission_threshold: 4,
+    });
+    let writer = victory_prebuild::BackingId(101);
+    let default = victory_prebuild::BackingId(202);
+    let addr = 0x3000_0000u64;
+
+    // 1. Unsubmitted `fence == 0` write MUST NOT be aliasable globally on the same queue.
+    rt.coherence.record_gpu_write_on_queue(
+        QueueId::DIRECT,
+        addr,
+        4096,
+        writer,
+        addr,
+        0x5000_0000,
+        0,
+        0,
+        WriteKind::ExactGpuCopy,
+    );
+    assert!(
+        matches!(
+            rt.coherence
+                .resolve_draw_input_on_queue(addr, 4096, default, QueueId::DIRECT),
+            InputResolution::RequiresSync { .. }
+        ),
+        "unsubmitted fence==0 write must not alias in global CoherenceTracker (F-03)"
+    );
+    // `assign_fence(5, 5)` MUST NOT hijack `submission_id == 0` intervals!
+    rt.coherence.assign_fence(5, 5);
+    assert!(
+        matches!(
+            rt.coherence
+                .resolve_draw_input_on_queue(addr, 4096, default, QueueId::DIRECT),
+            InputResolution::RequiresSync { .. }
+        ),
+        "assign_fence must never hijack submission_id == 0 entries (F-03)"
+    );
+    rt.coherence.clear();
+
+    // 2. Submitted coarse `GpuShaderUav` MUST conservatively return `RequiresSync`.
+    rt.coherence.record_gpu_write_on_queue(
+        QueueId::DIRECT,
+        addr,
+        4096,
+        writer,
+        addr,
+        0x5000_0000,
+        12,
+        12,
+        WriteKind::GpuShaderUav,
+    );
+    assert!(
+        matches!(
+            rt.coherence
+                .resolve_draw_input_on_queue(addr, 4096, default, QueueId::DIRECT),
+            InputResolution::RequiresSync { .. }
+        ),
+        "WriteKind::GpuShaderUav must conservatively return RequiresSync (F-03)"
+    );
+
+    // 3. Register an in-flight reader and retire with `LeaseManager::in_flight` EMPTY (F-02).
+    rt.coherence
+        .register_in_flight_reader(QueueId::DIRECT, 12, addr, 4096);
+    assert_eq!(rt.leases.in_flight_count(), 0);
+    assert_eq!(rt.coherence.active_interval_count(), 1);
+    assert_eq!(rt.coherence.active_reader_count(), 1);
+
+    let _ = rt.on_fence_complete(12, false);
+    assert_eq!(
+        rt.coherence.active_interval_count(),
+        0,
+        "on_fence_complete must retire CoherenceTracker even when LeaseManager::in_flight is empty (F-02)"
+    );
+    assert_eq!(
+        rt.coherence.active_reader_count(),
+        0,
+        "on_fence_complete must retire in-flight readers unconditionally (F-02)"
     );
 }

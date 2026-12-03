@@ -608,8 +608,8 @@ type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>
 
 /// What the title's queues put in the line.
 enum Job {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence (its address) to reach the value: `(queue_kind, fence, value)`.
+    Wait(u32, usize, u64),
     /// A part of a submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission, or a part of one: the lists' host sides and the order
@@ -621,8 +621,8 @@ enum Job {
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
     Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
-    /// A signal of the queue's.
-    Signal(usize, u64),
+    /// A signal of the queue's: `(queue_kind, fence, value)`.
+    Signal(u32, usize, u64),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
     Present(
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
@@ -650,7 +650,7 @@ impl Work for Job {
 
     fn ask(&self) -> Option<Ask> {
         match self {
-            &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
+            &Job::Wait(_, fence, value) => Some(Ask::Wait(fence, value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
             Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
             _ => None,
@@ -776,7 +776,7 @@ impl Work for Job {
                     return Err(next);
                 }
             }
-            &Job::Wait(fence, value) => {
+            &Job::Wait(_, fence, value) => {
                 let cpu_met = crate::fence::completed(fence as This) >= value;
                 if keep_rounds && cpu_met {
                     STATS[WAIT_SPLITS].fetch_add(1, Relaxed);
@@ -797,7 +797,7 @@ impl Work for Job {
             #[cfg(test)]
             Job::Test(..) => return Err(next),
         }
-        let taken = std::mem::replace(self, Job::Wait(0, 0));
+        let taken = std::mem::replace(self, Job::Wait(0, 0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
             Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
             Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
@@ -814,7 +814,8 @@ impl Work for Job {
                 lists.extend(more);
                 STATS[JOINED].fetch_add(1, Relaxed);
             }
-            Job::Signal(fence, value) => signals.push((fence, value)),
+            Job::Signal(_, fence, value) => signals.push((fence, value)),
+            Job::Wait(kind, fence, value) => crate::prebuild_v2::note_queue_wait(kind, fence, value),
             _ => {}
         }
         *self = Job::Joined(queue, lists, order, parts, signals);
@@ -839,11 +840,17 @@ impl Work for Job {
         }
         match self {
             // (A folded one is unfolded, never done.)
-            Job::Wait(..) | Job::Value(..) | Job::Lists(..) => {}
+            Job::Wait(kind, fence, value) => {
+                if !forced {
+                    crate::prebuild_v2::note_queue_wait(kind, fence, value);
+                }
+            }
+            Job::Value(..) | Job::Lists(..) => {}
             Job::Run(queue, lists, order) => {
-                let _ = queue;
+                let kind = super::queue_kind(queue);
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
+                let _queue_scope = crate::prebuild_v2::enter_submit_queue(kind);
                 match crate::host::host() {
                     Some(host) => host.execute_late(lists, order),
                     None => drop(lists),
@@ -851,24 +858,35 @@ impl Work for Job {
                 QUEUED.fetch_sub(1, Relaxed);
             }
             Job::Joined(queue, lists, order, parts, signals) => {
-                let _ = queue;
+                let kind = super::queue_kind(queue);
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || {
                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())
                 });
-                match crate::host::host() {
-                    Some(host) => host.execute_parts(lists, order, &parts),
-                    None => drop(lists),
+                {
+                    let _queue_scope = crate::prebuild_v2::enter_submit_queue(kind);
+                    match crate::host::host() {
+                        Some(host) => host.execute_parts(lists, order, &parts),
+                        None => drop(lists),
+                    }
                 }
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
+                let host_sub = crate::host::current_submission_id();
                 for (fence, value) in signals {
+                    crate::prebuild_v2::note_queue_signal(kind, fence, value, host_sub);
                     if !crate::host::late_signal(fence, value) {
                         crate::fence::set(fence as This, value);
                     }
                 }
             }
-            Job::Signal(fence, value) => {
+            Job::Signal(kind, fence, value) => {
+                crate::prebuild_v2::note_queue_signal(
+                    kind,
+                    fence,
+                    value,
+                    crate::host::current_submission_id(),
+                );
                 if !crate::host::late_signal(fence, value) {
                     crate::fence::set(fence as This, value);
                 }
@@ -1212,8 +1230,15 @@ fn jobs_of(this: This, lists: &[This], first: usize) -> Vec<Job> {
 /// A signal of queue `this`: behind what it has in the line; if that is
 /// nothing, behind the flights in the air, or now.
 pub(super) fn signal(this: This, fence: This, value: u64) {
+    let kind = super::queue(this).kind;
     let fence = fence as usize;
-    LANE.push_behind(this as usize, false, Job::Signal(fence, value), || {
+    LANE.push_behind(this as usize, false, Job::Signal(kind, fence, value), || {
+        crate::prebuild_v2::note_queue_signal(
+            kind,
+            fence,
+            value,
+            crate::host::current_submission_id(),
+        );
         if !crate::host::late_signal(fence, value) {
             crate::fence::set(fence as This, value);
         }
@@ -1223,8 +1248,12 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
 /// Queue `this` waits for `fence`: nothing if it has nothing in the line and
 /// the fence is there already.
 pub(super) fn wait(this: This, fence: This, value: u64) {
+    let kind = super::queue(this).kind;
+    let fence_addr = fence as usize;
     let always = crate::fence::completed(fence) < value;
-    LANE.push_behind(this as usize, always, Job::Wait(fence as usize, value), || {});
+    LANE.push_behind(this as usize, always, Job::Wait(kind, fence_addr, value), || {
+        crate::prebuild_v2::note_queue_wait(kind, fence_addr, value);
+    });
 }
 
 /// A present on queue `this` of `texture`, in the state the lists recorded so
