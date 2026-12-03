@@ -1491,12 +1491,48 @@ fn watch_range_planner_preserves_adjacent_virtualalloc_reservations_f13() {
         ],
         &mut cross_planned,
     );
-    assert_eq!(
-        cross_planned.as_slice(),
-        &[(r1, r1 + PAGE), (r1 + PAGE, r1 + PAGE + PAGE / 2)],
-        "strictly overlapping cross-reservation span MUST split at Win32 AllocationBase boundary {:#x} and stay sorted ascending (N-08/R3-1)",
+    assert!(
+        cross_planned.len() >= 2,
+        "strictly overlapping cross-reservation span MUST split at Win32 AllocationBase boundary {:#x}: got {cross_planned:#x?} (N-08/R3-1/R4-1)",
         r1 + PAGE
     );
+    assert_eq!(
+        cross_planned[0],
+        (r1, r1 + PAGE),
+        "r1 write-watched span must coalesce within its own reservation and stop at Win32 AllocationBase boundary {:#x} (N-08/R3-1/R4-1)",
+        r1 + PAGE
+    );
+    assert_eq!(
+        cross_planned.last().unwrap().1,
+        r1 + PAGE + PAGE / 2,
+        "planned ranges must completely cover through end {:#x} (R4-1)",
+        r1 + PAGE + PAGE / 2
+    );
+    for &(a, b) in &cross_planned {
+        assert!(a < b, "planned range ({a:#x}, {b:#x}) must be non-empty (R4-1)");
+    }
+    for pair in cross_planned.windows(2) {
+        assert!(
+            pair[0].0 < pair[1].0 && pair[0].1 == pair[1].0,
+            "planned ranges must be strictly ascending, non-overlapping, and gap-free: {pair:#x?} in {cross_planned:#x?} (R3-1/R4-1)"
+        );
+    }
+    assert!(
+        cross_planned[1..]
+            .iter()
+            .all(|&(a, b)| a >= r1 + PAGE && b <= r1 + PAGE + PAGE / 2),
+        "tail spans must stay isolated past AllocationBase boundary {:#x}: {cross_planned:#x?} (N-08/R4-1)",
+        r1 + PAGE
+    );
+    if r2 != 0 {
+        assert_eq!(r2, r1 + PAGE);
+        assert_eq!(
+            cross_planned.as_slice(),
+            &[(r1, r1 + PAGE), (r1 + PAGE, r1 + PAGE + PAGE / 2)],
+            "when adjacent VirtualAlloc r2 succeeded at {:#x}, planner must emit exact 2-entry ascending split (N-08/R3-1/R4-1)",
+            r1 + PAGE
+        );
+    }
 
     // 3. Prime baseline copy, write a byte into `r1`, pass `cross_planned` into
     //    `watch::ask_once`, and verify `r1`'s dirty write is observed and clean
