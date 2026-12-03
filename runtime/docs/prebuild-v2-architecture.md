@@ -1,24 +1,24 @@
-# VictoryX Prebuilding Architecture Overhaul (Prebuild v2 — Final Remediation Architecture)
+# VictoryX Prebuilding Architecture Overhaul (Prebuild v2 — Frozen Architecture)
 
-> **Status:** Experimental, startup-only, reversible via `VICTORY_PREBUILD_V2=1` (off by default; `VICTORY_PREBUILD_V2=0` preserves identical legacy behavior with zero added hot-path locking or raw queue dereferences). Standalone transient-zero correctness fix is independently reversible and A/B-capable via `VICTORY_NO_CACHE_ZEROS=1` (`VICTORY_AB=20,VICTORY_NO_CACHE_ZEROS` in diagnostics builds).
+> **Status:** Experimental, startup-only, reversible via `VICTORY_PREBUILD_V2=1` (off by default; `VICTORY_PREBUILD_V2=0` preserves identical legacy behavior with zero added hot-path locking or raw queue dereferences). Standalone transient-zero correctness fix is independently reversible and A/B-capable via `VICTORY_NO_CACHE_ZEROS=1` (`VICTORY_AB=20,VICTORY_NO_CACHE_ZEROS` in diagnostics builds). Architecture is frozen; Round 3 resolves only the four targeted correctness defects (`R3-1`–`R3-4`) identified in Review 3 (`911070a`, CI run `47141988258`).
 >
-> **Verification scope:** All 20 `victory-prebuild` unit, regression, adversarial, and CPU-only primitive microbenchmark suites ran and passed on Linux (`x86_64-unknown-linux-gnu`). All Windows D3D12 integration code and 21 non-`#[ignore]` production-path tests in `victory-gpu` cross-compiled cleanly with `x86_64-pc-windows-gnu` (default and `--features diagnostics`, `--tests`, `0` errors, `0` new warnings). **Native Windows CI / WARP execution, physical GPU measurements, and gameplay A/B runs have NOT yet been executed on this Linux VM** and are strictly required before Review 3 or hardware sign-off (see [prebuild-v2-remediation-ledger.md](prebuild-v2-remediation-ledger.md)).
+> **Verification scope:** All 20 `victory-prebuild` unit, regression, adversarial, and CPU-only primitive microbenchmark suites ran and passed on Linux (`x86_64-unknown-linux-gnu`). All Windows D3D12 integration code and **25 non-`#[ignore]` production-path tests** in `victory-gpu` cross-compiled cleanly with `x86_64-pc-windows-gnu` (default and `--features diagnostics`, `--tests`, `0` errors, `0` new warnings). **Native Windows CI execution of Round 3 commits (`792e767`..HEAD), physical GPU diagnostics runs, and gameplay A/B runs have NOT yet been executed on this Linux VM** and are strictly required before Review 4 sign-off or controlled hardware validation (see [prebuild-v2-remediation-ledger.md](prebuild-v2-remediation-ledger.md)).
 
 ---
 
 ## 1. Crate Boundary & Production Utilization
 
-Following Stage 5 (`F-12`) and Round 2 (`N-01`–`N-08`), `victory-prebuild/src/` contains **1,502 LOC across 5 focused production modules**, **every one of which is directly wired into and exercised by `victory-gpu`**:
+Following Stage 5 (`F-12`), Round 2 (`N-01`–`N-08`), and Round 3 (`R3-1`), `victory-prebuild/src/` contains **1,527 LOC across 5 focused production modules**, **every one of which is directly wired into and exercised by `victory-gpu`**:
 
 | Module (`victory-prebuild/src/`) | LOC | Production Responsibility | Active `victory-gpu` Call Sites |
 | :--- | :---: | :--- | :--- |
 | `backing.rs` | 304 | `BackingId`, `canonical_loose_span`, unbounded `SpanOverlapIndex` with dynamic max-span tracking | `prebuild_v2.rs` (`BackingRegistry`), `shadow.rs` (`loose`, `exact`, `served_within`, `note_landing`, `on_shadow_retired`) |
-| `coherence.rs` | 637 | Submission-ordered `CoherenceTracker`, multi-queue `QueueId` sync edges, `has_unsynchronized_cross_queue_write`, multi-interval `UseDefault`, conservative `GpuShaderUav -> RequiresSync`, CPU overwrite splitting, in-flight WAR reader hazards, unconditional fence retirement | `host/draw_inputs.rs` (`Inputs::v2_tracker`), `prebuild_v2.rs`, `host.rs` (`Host::submit`, `run_deferred`, `bury`), `queue.rs`, `queue/behind.rs`, `shadow.rs::copy_stale` |
+| `coherence.rs` | 637 | Submission-ordered `CoherenceTracker`, per-queue `QueueId` sync edges, `has_unsynchronized_cross_queue_write`, multi-interval `UseDefault`, conservative `GpuShaderUav -> RequiresSync`, CPU overwrite splitting, in-flight WAR reader hazards, unconditional fence retirement | `host/draw_inputs.rs` (`Inputs::v2_tracker`), `prebuild_v2.rs`, `host.rs` (`Host::submit`, `run_deferred`, `bury`), `queue.rs`, `queue/behind.rs`, `fence.rs`, `shadow.rs::copy_stale` |
 | `eviction.rs` | 247 | `AdaptiveEvictionPolicy`, reuse- and reconstruction-cost-aware (`word_count`) TTL backoff (`8` -> `240` frames), soft/hard pressure tightening, victim ranking, bounded per-sweep `sweep_budget()` | `list.rs` (`SubmittedRecording`, `sweep_idle_recordings`, `shed_idle`), `shadow.rs::let_go_idle` |
 | `transient_zero.rs` | 109 | `ranges_overlap`, `invalidate_overlapping_ranges`, `invalidate_copied_state` (clears both `copied.pages` and overlapping `copied.ranges`) | `shadow.rs` (`mark_pages_stale`, `copy_stale`), `host/send.rs::take` |
-| `watch_plan.rs` | 163 | Reusable `WatchRangePlanner` with Win32 `AllocationBase` region tagging (`push_in_region`), strict-overlap coalescing (`region != 0 && a < last.1`), and `copy_into` lock-free handoff | `prebuild_v2.rs::plan_watch_ranges_into`, `host.rs::Host::submit` Pass 1 |
+| `watch_plan.rs` | 188 | Reusable `WatchRangePlanner` with Win32 `AllocationBase` region tagging (`push_in_region`), strict-overlap coalescing (`region != 0 && a < last.1`), canonical ascending `(from, to)` output sorting (`R3-1`), and `copy_into` lock-free handoff | `prebuild_v2.rs::plan_watch_ranges_into`, `host.rs::Host::submit` Pass 1 |
 | `lib.rs` | 42 | Crate exports and shared constants (`PAGE_SIZE`, `SEGMENT_BYTES`) | All of the above |
-| **Total `src/`** | **1,502** | **5/5 modules actively wired into `victory-gpu`** | **Direct production integration** |
+| **Total `src/`** | **1,527** | **5/5 modules actively wired into `victory-gpu`** | **Direct production integration** |
 
 ---
 
@@ -49,59 +49,61 @@ Independently testable without enabling Prebuild v2 (`VICTORY_NO_CACHE_ZEROS=1`,
 
 ---
 
-## 4. Submission-Ordered GPU Coherence & Bounded Draw-Input Merging (`F-01`, `F-02`, `F-03`, `F-09`, `N-03`, `N-05`, `N-06`)
+## 4. Submission-Ordered GPU Coherence & Provenance-Safe Cross-Queue Sync (`F-01`, `F-02`, `F-03`, `F-09`, `N-03`, `N-05`, `N-06`, `R3-2`)
 
 1. **Per-list recording isolation & preserved tracking across known copies (`F-03`, `N-03`):**
    - Recording-time `HostList::draw_input` never mutates global `CoherenceTracker`; each `HostList` owns a private `Inputs::v2_tracker` honoring `can_alias_inputs(p)` via `DrawInputScope`.
    - `Deferred::title_written_caches()` clears refresh/fill caches and legacy single-writer state while preserving `v2_tracker` / `v2_writers` across known `place_copy` (`exact`) and `defer_copy` steps (`N-03`), whereas opaque `Step::Run` / unknown writers still call full `Deferred::title_written()`.
 2. **Bounded, state-safe `RequiresSync` subrange merges (`F-01`, `N-06`):**
-   - `HostList::merge_draw_input_subrange` validates `[guest_addr, guest_addr + len)` strictly inside both `dst.span()` and `src.span()` and requires Enhanced Barriers (`targeted(host, &self.list)`), returning `false` (falling back to `emit_coherence_barrier()`) rather than ever issuing an out-of-bounds copy or leaking legacy `D3D12_RESOURCE_STATE_COPY_DEST`.
-   - After merging subranges into `default`, `LocalResolution::MergeSubranges` marks `note_gpu_uav_write()` and updates `Inputs::v2_tracker` to point merged subranges at `default_id` without pushing redundant `Step::GpuWrite` write-backs; `CoherenceTracker::resolve_draw_input_in_context` resolves multiple visible intervals targeting `default_backing` directly to `InputResolution::UseDefault` (zero redundant merges on subsequent draws).
-3. **Exact per-queue fence synchronization & `VICTORY_RELAY=2` overlap (`F-02`, `N-05`):**
-   - `Host::submit` stamps per-queue `LAST_SUBMISSION_BY_QUEUE` under `self.submitted` (`note_queue_submitted`); `note_queue_signal` reads that producer queue's own last submission ID (never global `STARTED`).
-   - `note_queue_wait` synchronizes per producer queue strictly to the **earliest** (`min(host_sub)`) signal with `v >= fence_val`, preventing `Wait(F, 1)` from falsely granting authority for a later `Signal(F, 2)`.
-   - `queue/behind.rs::Job::take_along` splits `Job::Joined` on `Job::Wait` only when `has_cross_queue_signal` is true, applying real cross-queue waits in exact execution order inside `Job::go` without hurting same-queue batching.
-   - `submission_has_coherence_hazard(..., own.as_ref())` respects `own = self.card_steps(runs)` (`VICTORY_RELAY=2`): on `own.list()` it checks only unsynchronized cross-queue writes (`submission_read_requires_cross_queue_sync`), and on `runs` it skips steps taken via `own.takes(list, i)`.
-   - `Shadow::copy_stale` records CPU overwrites (`record_cpu_copy`) across all copied runs (both write-watched and unwatched/view buffers).
-   - `host.rs::bury` unconditionally retires fences across `DIRECT`/`COMPUTE`/`COPY` via `on_fence_landed`.
+   - `HostList::merge_draw_input_subrange` validates `[guest_addr, guest_addr + len)` strictly inside both `dst.span()` and `src.span()`, requires Enhanced Barriers (`targeted(host, &self.list)`), and defensively retains both `dst.buffer` and `src.buffer` via `self.keep(...)`, returning `false` (falling back to `emit_coherence_barrier()`) rather than issuing out-of-bounds copies or leaking legacy `COPY_DEST`.
+   - After merging subranges into `default`, `LocalResolution::MergeSubranges` marks `note_gpu_uav_write()` and updates `Inputs::v2_tracker` to point merged subranges at `default_id` without pushing redundant `Step::GpuWrite` write-backs; `CoherenceTracker::resolve_draw_input_in_context` resolves multiple visible intervals targeting `default_backing` directly to `InputResolution::UseDefault`.
+3. **Per-queue identity & strict fence provenance (`F-02`, `N-05`, `R3-2`):**
+   - `queue.rs` assigns every guest `ID3D12CommandQueue` a globally unique monotonic `u32` identity (`NEXT_QUEUE_ID >= 16`, reserving `0`/`2`/`3` for fallback/internal copy queue) via `queue_id(addr)` (zero locks/derefs when V2=0) and prunes it via `on_queue_released(id)` on release, cleanly isolating multiple queues of the same D3D12 type.
+   - `Host::submit` stamps per-queue `LAST_SUBMISSION_BY_QUEUE` under `self.submitted` (`note_queue_submitted`); `note_queue_signal` reads that producer queue's own last submission ID.
+   - `FENCE_SIGNALS` stores per-fence `FenceHistory { external_or_retired_max, live }`, folding non-zero initial fence values (`fence::create`), CPU `ID3D12Fence::Signal` (`fence::signal`), retired signals (`on_fence_landed`), idle-queue signals (`host_sub == 0`), and ring-evicted entries into `external_or_retired_max`, and removing entries on `fence::release`.
+   - `note_queue_wait(consumer_q, fence_addr, fence_val)` grants synchronization authority **only** when all four conditions hold: (1) `fence_val > external_or_retired_max`, (2) every live signal with `v >= fence_val` originates from one unambiguous `sole_producer` queue, (3) an exact `v == fence_val` signal from `sole_producer` is present (never syncing onto uncompleted future `v > fence_val`), and (4) `min(host_sub)` over `v == fence_val` is `> 0`. Any ambiguous provenance conservatively retains the hazard.
+   - `queue/behind.rs::Job::take_along` splits `Job::Joined` on `Job::Wait` only when `has_cross_queue_signal` is true; `submission_has_coherence_hazard(..., own.as_ref())` preserves `VICTORY_RELAY=2` overlap where hazards are demonstrably cleared; `Shadow::copy_stale` records CPU overwrites across all copied runs; `host.rs::bury` unconditionally retires completed fences via `on_fence_landed`.
 4. **Hardened concurrent replay classification (`F-09`, `F-14`):**
    - `HostList::note_gpu_uav_write()` runs at the top of `Shadow::gpu_writes_inner` before `self.place.is_some()` and `self.card_keeps()` early returns; `HostList::is_concurrent_replay_safe()` reads an `AtomicBool` with zero mutex locks.
 
 ---
 
-## 5. Guest-Safe, UAF-Safe Compact Lifetime & Bounded `frame::current()` Eviction (`F-04`, `F-05`, `F-10`, `N-01`, `N-02`)
+## 5. Sound Compact Lifetime, Unconditional Barrier & Shared Pending Ownership (`F-04`, `F-05`, `F-10`, `N-01`, `N-02`, `R3-3`, `R3-4`)
 
-1. **Zero COM pinning & concurrent-release UAF protection (`F-04`, `N-01`):**
-   - `CompactRecording` holds zero guest COM references (`add_ref_alive` deleted); weak `COMPACT_WATCHERS` invalidate immediately on `refs: 1 -> 0` in `object::release_with` (using a lock-free `OnceLock::get()` fast path when V2 is off).
-   - Every synchronous and asynchronous `CompactRecording::rematerialize()` acquires an RAII `RematerializeBarrier` (synthetic `UNTRANSLATED` token, `SeqCst`) **before** checking `is_invalidated()`, aborts `translate()` on mid-flight invalidation, and re-checks `is_invalidated()` post-translate and inside `SubmittedRecording::rematerialize_into()` before publishing `*guard = Some(rebuilt)`.
-   - `CompactRecording::build` strips dead overwritten `RESET`/`SET_PIPELINE` PSOs and validates `TARGETS`/`CLEAR_RTV`/`CLEAR_DSV` resources through authoritative `resource::is_live_resource()` / `shadow::is_live_buffer()` registries instead of raw pointer probing.
-   - `PendingSubmitLease` (RAII `pending_submits` counter on `SubmittedRecording`) is acquired in `thin::submitted()` before checking `needs_rematerialization` and carried inside `queue/behind.rs::Job::Lists` until `Job::unfold()` increments `active_flights`, preventing eviction—even under `hard_pressure`—between scheduling, prewarming, and execution.
-2. **Fail-loud rematerialization (`F-05`):**
+1. **Zero COM pinning & lookup-to-dereference soundness (`F-04`, `N-01`, `R3-3`):**
+   - `resource::hand_out_resource` and `descriptor::create_heap` validate `object::is(iid, ...)` and `!out.is_null()` **before** allocating or inserting into `textures()`, `TARGETS_AT`, `shadow::BUFFERS`, `LIVE_RESOURCES`, or `SHADER_HEAPS` so `S_FALSE` capability probes and bad IIDs never publish transient pointers outside `UNTRANSLATED`.
+   - `resource::is_live_resource(this)` checks **exclusively** `LIVE_RESOURCES`.
+   - `CompactRecording` holds zero guest COM references (`add_ref_alive` deleted); `object::release_with` executes `live_resources_remove(address)` and `on_guest_object_released(address)` (`compact.invalidated.store(true, SeqCst)`) strictly **before** checking `retire_by_owner() || rematerialize_barrier_active()` and `untranslated()`.
+   - Both `CompactRecording::build()` and `CompactRecording::rematerialize()` hold an RAII `RematerializeBarrier` (`OLDEST <= N` then `ACTIVE_BARRIERS += 1`, `SeqCst`; `translated(N)` then `ACTIVE_BARRIERS -= 1` on drop), unconditionally deferring `drop_boxed::<T>` even if `VICTORY_AB` toggles `VICTORY_RETIRE_BY_OWNER=0`, and re-checking `is_invalidated()` (`SeqCst`) mid-translate, post-translate, post-extract, and under `materialized.lock()` before publishing.
+2. **Unconditional pending-submission ownership (`N-01`, `R3-4`):**
+   - `PendingSubmitState` (`count: AtomicUsize`, `last_used_frame: AtomicU64`) is owned via `OnceLock<Arc<PendingSubmitState>>` on `thin::Recording` (zero allocation when V2=0) and shared with `List::compact` -> `SubmittedRecording` and every RAII `PendingSubmitLease`.
+   - `thin::submitted()` unconditionally acquires a `PendingSubmitLease` for every recording whenever `VICTORY_PREBUILD_V2=1` — protecting repeated submissions arriving while `rematerializing == true` (`done == false`) and multiple early submissions arriving before the first `Job::unfold()` creates `SubmittedRecording` — while `Job::Lists` carries the leases until `detach()` acquires `active_flights` (or releases them automatically on cancellation/drop).
+3. **Fail-loud rematerialization (`F-05`):**
    - `RematerializeError` (`Invalidated`, `NoHost`, `HostListAllocFailed`, `EmptyOrInvalidStream`) propagates explicitly; `acquire_materialized()` retries once after bounded `shed_idle_host_lists()` on `HostListAllocFailed`; unrecoverable errors invoke `crate::host::fail(...)`.
-3. **Real `frame::current()` bounded cost-aware eviction (`F-10`, `N-02`):**
+4. **Real `frame::current()` bounded cost-aware eviction (`F-10`, `N-02`):**
    - `SubmittedRecording` uses zero-overhead `RecordingBody::Pinned` when V2=0.
-   - Under V2=1, all eviction timestamps use `crate::frame::current()` (never packed `host::moment()`); `prewarm()` stamps `last_used_frame = crate::frame::current()`.
-   - `AdaptiveEvictionPolicy` incorporates reconstruction cost (`word_count` scaling via `cost_scale_words`) into TTL backoff (`8` -> `240` frames) and returns a bounded per-sweep `(max_evictions, target_bytes)` `sweep_budget()` so `list::sweep_idle_recordings()` evicts highest-`victim_score()` candidates incrementally without frame-time spikes.
+   - Under V2=1, all eviction timestamps use `crate::frame::current()`; `AdaptiveEvictionPolicy` scales TTL (`8` -> `240` frames) by `word_count` (`cost_scale_words`) and bounds each sweep via `sweep_budget()`.
 
 ---
 
-## 6. Unified Close-Time Prep & Win32 `AllocationBase` Watch Planning (`F-11`, `F-13`, `N-08`)
+## 6. Unified Close-Time Prep & Sorted Win32 `AllocationBase` Watch Planning (`F-11`, `F-13`, `N-08`, `R3-1`)
 
 - **Single close-time summary (`F-11`):** `host/fold.rs::on()` includes `prebuild_v2::on()` so one close-time `Fold` accelerates all 4 `Host::submit` passes.
-- **Win32 `AllocationBase`-aware non-blocking watch planning (`F-13`, `N-08`):** `Host::submit` Pass 1 calls `prebuild_v2::plan_watch_ranges_into(spans.into_values(), &mut ranges)`, which:
+- **Sorted Win32 `AllocationBase`-aware non-blocking watch planning (`F-13`, `N-08`, `R3-1`):** `Host::submit` Pass 1 calls `prebuild_v2::plan_watch_ranges_into(spans.into_values(), &mut ranges)`, which:
   1. Uses a zero-syscall fast path when sorted spans do not strictly overlap.
-  2. When spans strictly overlap, splits each overlapping span along actual Win32 `VirtualQuery` (`AllocationBase` + `RegionSize` + `MEM_COMMIT`) boundaries and tags each piece with its `AllocationBase` (`region_id`) in `WatchRangePlanner::push_in_region`, ensuring a cross-reservation loose span (`S_cross`) can **never** merge with and poison a valid write-watched neighbor (`S_valid`).
-  3. Copies planned ranges into the caller's stack-owned `Vec<(usize, usize)>` and drops the scratch mutex immediately before `watch::ask_once` or GPU `settle()` waits.
+  2. When spans strictly overlap, splits each overlapping span along actual Win32 `VirtualQuery` (`AllocationBase` + `RegionSize` + `MEM_COMMIT`) boundaries and tags each piece with its `AllocationBase` (`region_id`) in `WatchRangePlanner::push_in_region`, ensuring a cross-reservation loose span (`S_cross`) never merges with and poisons a valid write-watched neighbor (`S_valid`).
+  3. Sorts `self.output` in `WatchRangePlanner::finish()` (`self.output.sort_unstable()`) to guarantee canonical ascending `(from, to)` address order even when mixing `region_id == 0` and `region_id > 0` (`R3-1`).
+  4. Copies planned ranges into the caller's stack-owned `Vec<(usize, usize)>` and drops the scratch mutex immediately before `watch::ask_once` or GPU `settle()` waits.
 
 ---
 
 ## 7. CPU-Only Primitive Microbenchmarks (NOT Windows D3D12 Runtime Performance)
 
-> **Explicit Scope Disclaimer (`F-12`):** Measured by `cargo run --release -p victory-prebuild --example prebuild_bench` on Linux (`x86_64-unknown-linux-gnu`) after fixing `out.clear()` in Benchmark 1 (`ff8408f`). These numbers measure **only** pure-Rust CPU primitive overhead and do **NOT** represent Win32 `GetWriteWatch`, D3D12 submission latency, WDDM commit, or gameplay frame times.
+> **Explicit Scope Disclaimer (`F-12`):** Measured by `cargo run --release -p victory-prebuild --example prebuild_bench` on Linux (`x86_64-unknown-linux-gnu`). These numbers measure **only** pure-Rust CPU primitive overhead and do **NOT** represent Win32 `GetWriteWatch`, D3D12 submission latency, WDDM commit, or gameplay frame times.
 
 | Primitive Benchmarked (`victory-prebuild`) | Workload | Linux CPU Median (Release) | Corresponding `victory-gpu` Call Site |
 | :--- | :--- | :---: | :--- |
-| `canonical_loose_span` + `SpanOverlapIndex` | 10,000 lookups over 128 backings (`out.clear()` fixed) | `647.6 us` (`64.8 ns/op`) | `shadow.rs::loose` / `served_within` / `note_landing` |
+| `canonical_loose_span` + `SpanOverlapIndex` | 10,000 lookups over 128 backings | `647.6 us` (`64.8 ns/op`) | `shadow.rs::loose` / `served_within` / `note_landing` |
 | `WatchRangePlanner` (reused scratch) | 200 submissions x 256 spans | `341.1 us` (`1.71 us/submit`) | `host.rs::Host::submit` Pass 1 (`plan_watch_ranges_into`) |
 | `CoherenceTracker` | 1,000 writes + 1,000 resolves + fence retire | `483.0 us` | `host/draw_inputs.rs`, `host.rs::run_deferred` / `bury` |
 | `AdaptiveEvictionPolicy` sweep | 500 closed recordings | `2.36 us` | `list.rs::sweep_idle_recordings` |
@@ -111,7 +113,6 @@ Independently testable without enabling Prebuild v2 (`VICTORY_NO_CACHE_ZEROS=1`,
 
 ## 8. Validation Roadmap (Required Before Hardware Sign-Off)
 
-1. **Tier 3 — Full Native Windows CI & WARP Execution:** Run all commands in [prebuild-v2-remediation-ledger.md Section 5](prebuild-v2-remediation-ledger.md#5-exact-native-windows-ci--warp-verification-commands) until `Format`, `Clippy`, `Tests`, and `Tests (diagnostics)` are 100% green with zero new exemptions.
-2. **Review 3 — Independent Adversarial Audit:** Re-audit `arch/prebuilding-overhaul` against `F-01`–`F-17` and `N-01`–`N-08` once Windows CI is green.
-3. **Tier 4A — Standalone `VICTORY_NO_CACHE_ZEROS=1` Hardware A/B:** Validate `VICTORY_AB=20,VICTORY_NO_CACHE_ZEROS` independently on live streaming/traversal scenes.
-4. **Tier 4B — Controlled Startup-Only `VICTORY_PREBUILD_V2` Hardware A/B:** Measure `VICTORY_PREBUILD_V2=0` vs `=1` on native Windows hardware (submitting-thread `ms/frame`, duplicate copies, `idle evicted` / `rematerialized`, WDDM commit peak, P99/0.1% lows, visual correctness).
+1. **Tier 3 — Full Native Windows CI & WARP Execution:** Run all commands in [prebuild-v2-remediation-ledger.md Section 6](prebuild-v2-remediation-ledger.md#6-exact-native-windows-ci--warp-verification-commands) until all **8 CI jobs** (`Format`, `Clippy`, `Launcher`, `Restricted content`, `Package (dry run)`, `Tests`, `Tests (diagnostics)`, `CI result`) are 100% green with zero new exemptions.
+2. **Review 4 — Focused Independent Verification:** Verify `R3-1`–`R3-4` corrections and green 8-job CI run.
+3. **Tier 4 — Controlled Physical GPU Diagnostics Build:** Prepare a diagnostics build for controlled physical GPU validation (standalone `VICTORY_AB=20,VICTORY_NO_CACHE_ZEROS`, then startup-only `VICTORY_PREBUILD_V2=0` vs `=1` measuring submitting-thread `ms/frame`, duplicate copies, `idle evicted` / `rematerialized`, WDDM commit peak, P99/0.1% lows, and visual correctness).
