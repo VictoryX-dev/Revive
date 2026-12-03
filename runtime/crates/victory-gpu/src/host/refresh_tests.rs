@@ -1111,14 +1111,11 @@ fn watch_range_planner_preserves_adjacent_virtualalloc_reservations_f13() {
         ],
         &mut cross_planned,
     );
-    assert!(
-        cross_planned.iter().all(|&(a, b)| !(a < r1 + PAGE && b > r1 + PAGE)),
-        "strictly overlapping cross-reservation span MUST be split at Win32 AllocationBase boundary {:#x}, got {cross_planned:x?}",
+    assert_eq!(
+        cross_planned.as_slice(),
+        &[(r1, r1 + PAGE), (r1 + PAGE, r1 + PAGE + PAGE / 2)],
+        "strictly overlapping cross-reservation span MUST split at Win32 AllocationBase boundary {:#x} and stay sorted ascending (N-08/R3-1)",
         r1 + PAGE
-    );
-    assert!(
-        cross_planned.contains(&(r1, r1 + PAGE)),
-        "valid write-watched region [r1, r1 + PAGE) must stay intact after cross-boundary split: {cross_planned:x?}"
     );
 
     // 3. Prime baseline copy, write a byte into `r1`, pass `cross_planned` into

@@ -83,6 +83,10 @@ impl WatchRangePlanner {
             }
         }
         self.output.push((cur_from, cur_to));
+        // Restore canonical ascending `(from, to)` address order after
+        // region-scoped coalescing so mixed `region_id == 0` / `region_id > 0`
+        // spans are emitted monotonically (R3-1).
+        self.output.sort_unstable();
         &self.output
     }
 
@@ -155,9 +159,30 @@ mod tests {
         planner.push_in_region(0x1_003D_0000, 0x1_003F_0000, 0x1_0000_0000);
         // Cross-reservation / unsplit span (region_id = 0) overlapping R1 | V2 MUST NOT merge!
         planner.push_in_region(0x1_003F_0000, 0x1_0041_0000, 0);
-        let out = planner.finish();
-        assert_eq!(out.len(), 2);
-        assert!(out.contains(&(0x1_003D_0000, 0x1_0040_0000)));
-        assert!(out.contains(&(0x1_003F_0000, 0x1_0041_0000)));
+        // Output MUST be strictly sorted in ascending `(from, to)` order even when
+        // mixing `region_id == 0` with `region_id > 0` (R3-1).
+        assert_eq!(
+            planner.finish(),
+            &[
+                (0x1_003D_0000, 0x1_0040_0000),
+                (0x1_003F_0000, 0x1_0041_0000),
+            ],
+            "region-scoped coalescing must return ranges in exact ascending address order (R3-1)"
+        );
+
+        // Exact reproduction of CI failure R3-1: overlapping ranges in R1 (`region_id > 0`)
+        // followed by a touching non-overlapping range in R2 (`region_id == 0`).
+        planner.begin();
+        planner.push_in_region(0x2_0000_0000, 0x2_0000_A000, 0x2_0000_0000);
+        planner.push_in_region(0x2_0000_6000, 0x2_0001_0000, 0x2_0000_0000);
+        planner.push_in_region(0x2_0001_0000, 0x2_0002_0000, 0);
+        assert_eq!(
+            planner.finish(),
+            &[
+                (0x2_0000_0000, 0x2_0001_0000),
+                (0x2_0001_0000, 0x2_0002_0000),
+            ],
+            "mixed region_id > 0 and region_id == 0 touching spans must stay in ascending order (R3-1)"
+        );
     }
 }
