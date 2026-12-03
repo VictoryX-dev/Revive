@@ -19,14 +19,22 @@ $REPO = 'VictoryX-dev/VictoryX'
 
 | Setting | State |
 | :--- | :--- |
-| Branch protection for `main` | ⚪ Not applied |
-| Actions: read-only token, allowed actions | ⚪ Not applied |
-| Approval for first-time contributors' workflow runs | ⚪ Not applied |
-| Environment `stable-release` with required reviewers | ⚪ Not applied |
-| Tag rules for `v*` and `dev-*` | ⚪ Not applied |
-| Secrets and variables for CI and releases | ⚪ Not applied |
-| Discussions and labels | ⚪ Not applied |
-| CODEOWNERS teams | ⚪ Placeholder `@VictoryX-dev/maintainers` |
+| Branch protection for `main` | 🟢 Applied 2026-12-03, with the single-maintainer review settings below |
+| Actions: read-only token, allowed actions | 🟢 Applied 2026-12-03 |
+| Approval for first-time contributors' workflow runs | 🟢 Applied 2026-12-03 |
+| Environment `stable-release` with a required reviewer | 🟢 Applied 2026-12-03 (reviewer: the repository owner) |
+| Tag rules for `v*` and `dev-*` | 🟢 Applied 2026-12-03 |
+| Secrets and variables for CI and releases | 🟢 Applied 2026-12-03 |
+| Discussions and labels | 🟢 Enabled; the discussion categories are set in the web interface |
+| CODEOWNERS | 🟢 `@VictoryX-dev`, the repository owner |
+
+### As applied with one maintainer
+
+The repository belongs to a user account with a single maintainer, and GitHub does not let an author approve their own pull request. Until a second maintainer joins, three settings therefore differ from the target written out below:
+
+- `main`: pull requests only, all eight checks required, linear history, no force pushes, administrators included, but `required_approving_review_count` is `0`, with `require_code_owner_reviews` and `require_last_push_approval` off. Raise the count to `1` and turn both on when a second maintainer can review.
+- Environment `stable-release`: the reviewer is the repository owner (a user, not a team), with `prevent_self_review` off, so the owner approves a stable release they started.
+- There are no teams on a user account: wherever a section below says "maintainers team", read "the repository owner and the collaborators with write access".
 
 ## 1. Branch protection for `main`
 

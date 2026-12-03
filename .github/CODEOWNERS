@@ -1,21 +1,19 @@
-# Code owners: reviews from these teams are requested automatically, and
-# required where branch protection asks for code-owner review (docs/GOVERNANCE.md).
-#
-# PLACEHOLDER: replace @VictoryX-dev/maintainers (and the narrower teams below)
-# with the organisation's real teams before enabling code-owner review. Use team
-# handles, not personal user names.
+# Code owners: a review from the owner is requested automatically on every
+# pull request (docs/GOVERNANCE.md). The repository belongs to the VictoryX-dev
+# account, its one maintainer today; add further maintainers' handles to the
+# lines below as they join.
 
-*                               @VictoryX-dev/maintainers
+*                               @VictoryX-dev
 
 # Build, CI, release and the restricted-content rules: changes here change what
 # is published.
-/.github/                       @VictoryX-dev/maintainers
-/scripts/                       @VictoryX-dev/maintainers
-/packaging/                     @VictoryX-dev/maintainers
+/.github/                       @VictoryX-dev
+/scripts/                       @VictoryX-dev
+/packaging/                     @VictoryX-dev
 
 # GPU translation and synchronization.
-/runtime/crates/victory-gpu/    @VictoryX-dev/maintainers
-/runtime/crates/victory-shader/ @VictoryX-dev/maintainers
+/runtime/crates/victory-gpu/    @VictoryX-dev
+/runtime/crates/victory-shader/ @VictoryX-dev
 
 # The launcher.
-/launcher/                      @VictoryX-dev/maintainers
+/launcher/                      @VictoryX-dev
