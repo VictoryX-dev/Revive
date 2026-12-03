@@ -1388,7 +1388,7 @@ fn collect_op_objects(op: u64, w: &[u64], out: &mut std::collections::HashSet<us
             }
         }
         CLEAR_RTV => {
-            if 1 + RECORD <= w.len()
+            if w.len() > RECORD
                 && let Some(rec) = crate::descriptor::rtv_record(w[1..].as_ptr() as u64)
             {
                 note(rec.resource as u64);

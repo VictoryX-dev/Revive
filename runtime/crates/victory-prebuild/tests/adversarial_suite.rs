@@ -197,12 +197,24 @@ fn adversarial_cross_4mib_segment_views_overlap_single_cells_without_truncation_
     let mut b1 = TemplateBuilder::new();
     b1.record_binding(vb_addr, vb_len, false, AccessKind::VertexBuffer, None);
     b1.record_binding(ib_addr, ib_len, false, AccessKind::IndexBuffer, None);
-    b1.record_binding(indirect_addr, indirect_len, false, AccessKind::IndirectArgs, None);
+    b1.record_binding(
+        indirect_addr,
+        indirect_len,
+        false,
+        AccessKind::IndirectArgs,
+        None,
+    );
     b1.record_binding(root_addr, root_len, false, AccessKind::RootSrv, None);
     let t1 = b1.finish();
 
     let mut b2 = TemplateBuilder::new();
-    b2.record_binding(cell3 - PAGE_SIZE, 4096, false, AccessKind::VertexBuffer, None);
+    b2.record_binding(
+        cell3 - PAGE_SIZE,
+        4096,
+        false,
+        AccessKind::VertexBuffer,
+        None,
+    );
     b2.record_binding(cell3, 4096, false, AccessKind::RootSrv, None);
     let t2 = b2.finish();
 
@@ -239,7 +251,11 @@ fn adversarial_cross_4mib_segment_views_overlap_single_cells_without_truncation_
     // single-cell segments AND the 8 MiB cross-span being live!
     let p_before = (cell3 - PAGE_SIZE) / PAGE_SIZE;
     let p_after = cell3 / PAGE_SIZE;
-    assert_eq!(mem.reads_of(p_before), 1, "page before boundary read twice!");
+    assert_eq!(
+        mem.reads_of(p_before),
+        1,
+        "page before boundary read twice!"
+    );
     assert_eq!(mem.reads_of(p_after), 1, "page after boundary read twice!");
     assert_eq!(mem.total_reads.load(Ordering::Relaxed), 2);
 
@@ -280,8 +296,14 @@ fn adversarial_cross_4mib_segment_views_overlap_single_cells_without_truncation_
     let reused7 = rt
         .page_store
         .resolve_segment(cell7 + 4096, 4096, |b| 0x1000_0000_0000 + b);
-    assert_eq!(cross67.id, reused6.id, "single-cell ask should reuse covering cross-span");
-    assert_eq!(cross67.id, reused7.id, "single-cell ask should reuse covering cross-span");
+    assert_eq!(
+        cross67.id, reused6.id,
+        "single-cell ask should reuse covering cross-span"
+    );
+    assert_eq!(
+        cross67.id, reused7.id,
+        "single-cell ask should reuse covering cross-span"
+    );
 
     // Cross-boundary remap invalidates BOTH single-cell and cross-cell backings.
     rt.on_guest_remap(ib_addr, ib_len);
@@ -496,7 +518,13 @@ fn adversarial_eviction_vs_concurrent_replay_race_8_threads() {
             let base = SEGMENT_BYTES * (20 + (i % 4));
             if i % 4 == 3 {
                 // Cross-4 MiB boundary view.
-                b.record_binding(base + SEGMENT_BYTES - 8192, 16384, false, AccessKind::VertexBuffer, None);
+                b.record_binding(
+                    base + SEGMENT_BYTES - 8192,
+                    16384,
+                    false,
+                    AccessKind::VertexBuffer,
+                    None,
+                );
             } else {
                 b.record_binding(base + i * 4096, 8192, false, AccessKind::VertexBuffer, None);
                 b.record_binding(base + PAGE_SIZE * 2, 4096, false, AccessKind::RootSrv, None);
@@ -539,9 +567,10 @@ fn adversarial_eviction_vs_concurrent_replay_race_8_threads() {
                 if round.is_multiple_of(5) {
                     watch_w.bump();
                 }
-                let plan = rt_w.plan_submission(&batch, watch_w.as_ref(), None, &mut scratch, |b| {
-                    0x4000_0000_0000 + b
-                });
+                let plan =
+                    rt_w.plan_submission(&batch, watch_w.as_ref(), None, &mut scratch, |b| {
+                        0x4000_0000_0000 + b
+                    });
                 // Every binding MUST resolve to a live segment that covers its entire range!
                 for exec in &plan.executions {
                     for res in &exec.bindings {
@@ -553,7 +582,9 @@ fn adversarial_eviction_vs_concurrent_replay_race_8_threads() {
                         // Even if evicted a microsecond later after lease drops, our
                         // submission's `plan.leases` MUST hold `active_leases >= 1` right now!
                         assert!(
-                            plan.leases.iter().any(|l| l.segment().id == bid && l.segment().active_leases() >= 1),
+                            plan.leases
+                                .iter()
+                                .any(|l| l.segment().id == bid && l.segment().active_leases() >= 1),
                             "planned binding {bid:?} was not leased!"
                         );
                     }
@@ -575,8 +606,14 @@ fn adversarial_eviction_vs_concurrent_replay_race_8_threads() {
     let _ = rt.on_fence_complete(u64::MAX, true);
     let m = rt.page_store.metrics();
     assert_eq!(m.active_leased_segments, 0, "leaked active segment leases!");
-    assert_eq!(m.live_loose_segments, 0, "idle loose segments failed to reclaim!");
-    assert_eq!(m.live_cross_segments, 0, "idle cross segments failed to reclaim!");
+    assert_eq!(
+        m.live_loose_segments, 0,
+        "idle loose segments failed to reclaim!"
+    );
+    assert_eq!(
+        m.live_cross_segments, 0,
+        "idle cross segments failed to reclaim!"
+    );
 }
 
 /// Adversarial Test 4:
@@ -602,9 +639,27 @@ fn adversarial_rematerialization_storm_evict_remap_gpu_write_cpu_split_replay() 
     // plus a mixed span crossing middle+right [96K..160K).
     let mut b = TemplateBuilder::new();
     b.record_binding(base, PAGE_SIZE, false, AccessKind::VertexBuffer, None);
-    b.record_binding(base + PAGE_SIZE, PAGE_SIZE, false, AccessKind::VertexBuffer, None);
-    b.record_binding(base + PAGE_SIZE * 2, PAGE_SIZE, false, AccessKind::VertexBuffer, None);
-    b.record_binding(base + PAGE_SIZE + 32768, PAGE_SIZE, false, AccessKind::IndexBuffer, None);
+    b.record_binding(
+        base + PAGE_SIZE,
+        PAGE_SIZE,
+        false,
+        AccessKind::VertexBuffer,
+        None,
+    );
+    b.record_binding(
+        base + PAGE_SIZE * 2,
+        PAGE_SIZE,
+        false,
+        AccessKind::VertexBuffer,
+        None,
+    );
+    b.record_binding(
+        base + PAGE_SIZE + 32768,
+        PAGE_SIZE,
+        false,
+        AccessKind::IndexBuffer,
+        None,
+    );
     let tmpl = b.finish();
 
     for round in 1..=50u64 {
@@ -624,7 +679,8 @@ fn adversarial_rematerialization_storm_evict_remap_gpu_write_cpu_split_replay() 
             round * 10,
             WriteKind::ExactGpuCopy,
         );
-        rt.coherence.record_cpu_overwrite(base + PAGE_SIZE, PAGE_SIZE);
+        rt.coherence
+            .record_cpu_overwrite(base + PAGE_SIZE, PAGE_SIZE);
 
         // 3. Replay closed template (without rebuilding it!).
         let plan = rt.plan_submission(&[Arc::clone(&tmpl)], &watch, None, &mut scratch, |addr| {
@@ -701,9 +757,13 @@ fn adversarial_transient_zero_parallel_worker_isolation_and_recovery() {
                 b.record_read(addr, PAGE_SIZE);
                 let t = b.finish();
                 let mut scratch = PlannerScratch::default();
-                let plan = rt_t.plan_submission(&[Arc::clone(&t)], watch_t.as_ref(), None, &mut scratch, |a| {
-                    0x6000_0000_0000 + a
-                });
+                let plan = rt_t.plan_submission(
+                    &[Arc::clone(&t)],
+                    watch_t.as_ref(),
+                    None,
+                    &mut scratch,
+                    |a| 0x6000_0000_0000 + a,
+                );
                 let (committed, (complete, tz, _)) =
                     rt_t.execute_and_commit(plan, &[t], mem_t.as_ref());
                 if i % 2 == 1 {
@@ -761,7 +821,11 @@ fn adversarial_transient_zero_parallel_worker_isolation_and_recovery() {
             let seg = rt.page_store.resolve_segment(addr, PAGE_SIZE, |a| a);
             assert_eq!(seg.read_storage(0, 8).unwrap(), vec![0x30 + i as u8; 8]);
         } else {
-            assert_eq!((complete, tz), (0, 0), "even shadow {i} performed redundant copy!");
+            assert_eq!(
+                (complete, tz),
+                (0, 0),
+                "even shadow {i} performed redundant copy!"
+            );
         }
     }
 }
@@ -787,7 +851,10 @@ fn adversarial_concurrent_replay_safety_matrix_all_mutable_hazards_serialized() 
     let mut uav = TemplateBuilder::new();
     uav.record_gpu_write(base + PAGE_SIZE, 4096, WriteKind::GpuShaderUav, None);
     let t_uav = uav.finish();
-    assert_eq!(t_uav.replay_capability, ReplayCapability::SerializedSharedTarget);
+    assert_eq!(
+        t_uav.replay_capability,
+        ReplayCapability::SerializedSharedTarget
+    );
 
     // 3. Exact GPU copy -> SerializedSharedTarget.
     let mut gpu_copy = TemplateBuilder::new();
@@ -803,7 +870,10 @@ fn adversarial_concurrent_replay_safety_matrix_all_mutable_hazards_serialized() 
     rb.record_read(base + PAGE_SIZE * 3, 4096);
     rb.mark_fixed_readback();
     let t_rb = rb.finish();
-    assert_eq!(t_rb.replay_capability, ReplayCapability::SerializedSharedTarget);
+    assert_eq!(
+        t_rb.replay_capability,
+        ReplayCapability::SerializedSharedTarget
+    );
 
     // 5. Indirect budget -> uses_indirect_budget = true.
     let mut budget = TemplateBuilder::new();
@@ -817,7 +887,12 @@ fn adversarial_concurrent_replay_safety_matrix_all_mutable_hazards_serialized() 
     let plan_ro = rt.plan_submission(&ro_batch, &watch, None, &mut scratch, |a| a);
     assert_eq!(plan_ro.concurrent_replays, 2);
     assert_eq!(plan_ro.serialized_replays, 0);
-    assert!(plan_ro.executions.iter().all(|e| e.required_prior_fence.is_none()));
+    assert!(
+        plan_ro
+            .executions
+            .iter()
+            .all(|e| e.required_prior_fence.is_none())
+    );
     let _ = rt.execute_and_commit(plan_ro, &ro_batch, &mem);
 
     for serialized in [t_uav, t_gpu_copy, t_rb] {
@@ -886,7 +961,11 @@ fn adversarial_boundary_arithmetic_and_zero_length_inputs() {
     let seg_a = rt.page_store.register_named_buffer(0x10_0000, 64, 0xA000);
     let seg_b = rt.page_store.register_named_buffer(0x20_0000, 64, 0xB000);
     for off in 0..16u64 {
-        let writer = if off.is_multiple_of(2) { &seg_a } else { &seg_b };
+        let writer = if off.is_multiple_of(2) {
+            &seg_a
+        } else {
+            &seg_b
+        };
         rt.coherence.record_gpu_write(
             0x30_0000 + off,
             1,
@@ -929,7 +1008,13 @@ fn adversarial_cross_segment_hint_validation_detects_second_cell_remap() {
     let hint = cross_seg.hint_for(cross_addr).expect("valid cross hint");
 
     let mut b = TemplateBuilder::new();
-    b.record_binding(cross_addr, cross_len, false, AccessKind::VertexBuffer, Some(hint));
+    b.record_binding(
+        cross_addr,
+        cross_len,
+        false,
+        AccessKind::VertexBuffer,
+        Some(hint),
+    );
     let tmpl = b.finish();
 
     // Before remap: hint is valid -> KeepBaked!

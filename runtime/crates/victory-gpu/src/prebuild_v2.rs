@@ -42,19 +42,16 @@ use std::sync::OnceLock;
 /// Whether Prebuilding Architecture v2 is enabled (`VICTORY_PREBUILD_V2=1`).
 ///
 /// Defaults to `false` so the existing public implementation remains intact as
-/// a rollback baseline. Supports live toggling via `VICTORY_AB` in diagnostics
-/// builds.
+/// a rollback baseline. Strictly startup-only (never toggled mid-run via
+/// `VICTORY_AB`, because V2 changes shadow keying, coherence tracking, and
+/// recording lifecycle invariants across submissions).
 pub fn on() -> bool {
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if let Some(active) = crate::ab::pick("VICTORY_PREBUILD_V2") {
-        return active;
-    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let enabled = crate::switch::on("VICTORY_PREBUILD_V2");
         if enabled {
             tracing::info!(
-                "VICTORY_PREBUILD_V2=1: canonical loose segments, compact idle eviction & rematerialization, close-time compiled templates, cross-list coherence, and transient-zero guard enabled"
+                "VICTORY_PREBUILD_V2=1: canonical loose segments, compact idle eviction & rematerialization, submission-ordered coherence, and transient-zero guard enabled"
             );
         }
         enabled
@@ -426,7 +423,6 @@ mod win {
     }
 
     /// Periodic telemetry line for the frame summary.
-    #[allow(dead_code)]
     pub(crate) fn line(frames: f64) {
         if !super::on() && !super::no_cache_zeros() {
             return;

@@ -585,7 +585,10 @@ impl PageStore {
                 return Arc::clone(existing);
             }
         }
-        let mut write = self.named_buffers.write().unwrap_or_else(|e| e.into_inner());
+        let mut write = self
+            .named_buffers
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = write.get(&key) {
             return Arc::clone(existing);
         }
@@ -699,16 +702,20 @@ impl PageStore {
             // Reuse an already-live covering cross-span if one exists so we do
             // not allocate a duplicate 4 MiB cell alongside it.
             {
-                let cross = self.cross_segments.read().unwrap_or_else(|e| e.into_inner());
-                if let Some((_, seg)) = cross
-                    .range(..=(span_start, u64::MAX))
-                    .rev()
-                    .take(16)
-                    .find(|(_, seg)| {
-                        !seg.is_evicted()
-                            && seg.base_addr <= address
-                            && seg.base_addr.saturating_add(seg.len) >= end
-                    })
+                let cross = self
+                    .cross_segments
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some((_, seg)) =
+                    cross
+                        .range(..=(span_start, u64::MAX))
+                        .rev()
+                        .take(16)
+                        .find(|(_, seg)| {
+                            !seg.is_evicted()
+                                && seg.base_addr <= address
+                                && seg.base_addr.saturating_add(seg.len) >= end
+                        })
                 {
                     return Arc::clone(seg);
                 }
@@ -719,24 +726,31 @@ impl PageStore {
         // Cross-segment path: check for an existing exact or covering cross-span.
         let key = (span_start, span_len);
         {
-            let cross = self.cross_segments.read().unwrap_or_else(|e| e.into_inner());
+            let cross = self
+                .cross_segments
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = cross.get(&key) {
                 return Arc::clone(existing);
             }
-            if let Some((_, covering)) = cross
-                .range(..=(span_start, u64::MAX))
-                .rev()
-                .take(16)
-                .find(|(_, seg)| {
-                    !seg.is_evicted()
-                        && seg.base_addr <= address
-                        && seg.base_addr.saturating_add(seg.len) >= end
-                })
+            if let Some((_, covering)) =
+                cross
+                    .range(..=(span_start, u64::MAX))
+                    .rev()
+                    .take(16)
+                    .find(|(_, seg)| {
+                        !seg.is_evicted()
+                            && seg.base_addr <= address
+                            && seg.base_addr.saturating_add(seg.len) >= end
+                    })
             {
                 return Arc::clone(covering);
             }
         }
-        let mut cross = self.cross_segments.write().unwrap_or_else(|e| e.into_inner());
+        let mut cross = self
+            .cross_segments
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = cross.get(&key) {
             return Arc::clone(existing);
         }
@@ -774,13 +788,14 @@ impl PageStore {
         let end = address.saturating_add(len.max(1));
         {
             let named = self.named_buffers.read().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, seg)) = named
-                .range(..=(address, u64::MAX))
-                .rev()
-                .take(64)
-                .find(|(_, seg)| {
-                    seg.base_addr <= address && seg.base_addr.saturating_add(seg.len) >= end
-                })
+            if let Some((_, seg)) =
+                named
+                    .range(..=(address, u64::MAX))
+                    .rev()
+                    .take(64)
+                    .find(|(_, seg)| {
+                        seg.base_addr <= address && seg.base_addr.saturating_add(seg.len) >= end
+                    })
             {
                 return Arc::clone(seg);
             }
@@ -810,7 +825,10 @@ impl PageStore {
             }
         }
         {
-            let cross = self.cross_segments.read().unwrap_or_else(|e| e.into_inner());
+            let cross = self
+                .cross_segments
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             for (_, seg) in cross.range(..=(page_addr, u64::MAX)).rev().take(16) {
                 if seg.id != primary_id
                     && !seg.is_evicted()
@@ -834,7 +852,11 @@ impl PageStore {
     }
 
     /// Acquires a fence-scoped [`ExecutionLease`] on `segment` for `submission_id`.
-    pub fn lease_segment(&self, segment: Arc<CanonicalSegment>, submission_id: u64) -> ExecutionLease {
+    pub fn lease_segment(
+        &self,
+        segment: Arc<CanonicalSegment>,
+        submission_id: u64,
+    ) -> ExecutionLease {
         ExecutionLease::acquire(segment, submission_id)
     }
 
@@ -868,7 +890,11 @@ impl PageStore {
 
     /// Validates whether a template's cached [`BackingHint`] still points to
     /// the live, non-evicted backing with a matching mapping generation.
-    pub fn validate_hint(&self, hint: BackingHint, guest_addr: u64) -> Option<Arc<CanonicalSegment>> {
+    pub fn validate_hint(
+        &self,
+        hint: BackingHint,
+        guest_addr: u64,
+    ) -> Option<Arc<CanonicalSegment>> {
         self.validate_hint_range(hint, guest_addr, 1)
     }
 
@@ -896,7 +922,10 @@ impl PageStore {
             seg.invalidate_remap(start, end, new_gen);
         }
         let cross_hits: Vec<Arc<CanonicalSegment>> = {
-            let read = self.cross_segments.read().unwrap_or_else(|e| e.into_inner());
+            let read = self
+                .cross_segments
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             read.values()
                 .filter(|s| s.base_addr < end && s.base_addr.saturating_add(s.len) > start)
                 .cloned()
@@ -953,7 +982,10 @@ impl PageStore {
             }
         }
         {
-            let mut write = self.cross_segments.write().unwrap_or_else(|e| e.into_inner());
+            let mut write = self
+                .cross_segments
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let candidates: Vec<(u64, u64)> = write
                 .iter()
                 .filter_map(|(&key, seg)| {
@@ -983,14 +1015,18 @@ impl PageStore {
             bytes = bytes.saturating_add(seg.len);
         }
         let count = evicted_segments.len();
-        self.total_evictions.fetch_add(count as u64, Ordering::Relaxed);
+        self.total_evictions
+            .fetch_add(count as u64, Ordering::Relaxed);
         (count, bytes)
     }
 
     /// Collects synchronized store accounting metrics.
     pub fn metrics(&self) -> PageStoreMetrics {
         let loose = self.segments.read().unwrap_or_else(|e| e.into_inner());
-        let cross = self.cross_segments.read().unwrap_or_else(|e| e.into_inner());
+        let cross = self
+            .cross_segments
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let named = self.named_buffers.read().unwrap_or_else(|e| e.into_inner());
         let mut total_loose_bytes = 0u64;
         let mut active_leased = 0usize;

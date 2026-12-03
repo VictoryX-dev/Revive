@@ -36,10 +36,7 @@ impl MockWatch {
 
     fn mark_dirty(&self, page_idx: u64) -> u64 {
         let gen_now = self.asking.fetch_add(1, Ordering::AcqRel) + 1;
-        self.dirty
-            .write()
-            .unwrap()
-            .insert(page_idx, gen_now);
+        self.dirty.write().unwrap().insert(page_idx, gen_now);
         gen_now
     }
 
@@ -148,14 +145,26 @@ fn closed_templates_retain_zero_backing_leases_and_rebind_after_eviction() {
         .get_or_create_loose_segment(guest_addr, mock_gpu_va);
     let hint = seg_initial.hint_for(guest_addr + 256).unwrap();
     let mut b = TemplateBuilder::new();
-    b.record_binding(guest_addr + 256, 4096, false, AccessKind::VertexBuffer, Some(hint));
+    b.record_binding(
+        guest_addr + 256,
+        4096,
+        false,
+        AccessKind::VertexBuffer,
+        Some(hint),
+    );
     let tmpl = b.finish();
     // Drop our local Arc; the template MUST NOT keep the segment leased.
     drop(seg_initial);
     assert_eq!(rt.page_store.metrics().active_leased_segments, 0);
 
     let mut scratch = PlannerScratch::default();
-    let plan1 = rt.plan_submission(&[Arc::clone(&tmpl)], &watch, None, &mut scratch, mock_gpu_va);
+    let plan1 = rt.plan_submission(
+        &[Arc::clone(&tmpl)],
+        &watch,
+        None,
+        &mut scratch,
+        mock_gpu_va,
+    );
     assert_eq!(rt.page_store.metrics().active_leased_segments, 1);
     assert!(matches!(
         plan1.executions[0].bindings[0],
@@ -181,7 +190,13 @@ fn closed_templates_retain_zero_backing_leases_and_rebind_after_eviction() {
 
     // Re-execute the exact same closed template after eviction: it cleanly rebinds!
     mem.fill_page(page_idx, 0x7E);
-    let plan2 = rt.plan_submission(&[Arc::clone(&tmpl)], &watch, None, &mut scratch, mock_gpu_va);
+    let plan2 = rt.plan_submission(
+        &[Arc::clone(&tmpl)],
+        &watch,
+        None,
+        &mut scratch,
+        mock_gpu_va,
+    );
     assert_eq!(plan2.executions[0].rebound_count, 1);
     assert!(matches!(
         plan2.executions[0].bindings[0],
@@ -218,7 +233,10 @@ fn repeated_command_list_execution_concurrent_and_serialized_modes() {
     let mut b = TemplateBuilder::new();
     b.record_binding(guest_addr, 8192, false, AccessKind::VertexBuffer, None);
     let concurrent_tmpl = b.finish();
-    assert_eq!(concurrent_tmpl.replay_capability, ReplayCapability::ConcurrentSafe);
+    assert_eq!(
+        concurrent_tmpl.replay_capability,
+        ReplayCapability::ConcurrentSafe
+    );
 
     let mut scratch = PlannerScratch::default();
     let batch = vec![
@@ -234,7 +252,12 @@ fn repeated_command_list_execution_concurrent_and_serialized_modes() {
     assert_ne!(slots1[0], slots1[1]);
     assert_ne!(slots1[1], slots1[2]);
     assert_ne!(slots1[0], slots1[2]);
-    assert!(plan1.executions.iter().all(|e| e.required_prior_fence.is_none()));
+    assert!(
+        plan1
+            .executions
+            .iter()
+            .all(|e| e.required_prior_fence.is_none())
+    );
     // Even though 3 copies of the template touch the same page, it is refreshed ONLY ONCE!
     assert_eq!(plan1.refresh_jobs.len(), 1);
     let (c1, _) = rt.execute_and_commit(plan1, &batch, &mem);
@@ -267,11 +290,23 @@ fn repeated_command_list_execution_concurrent_and_serialized_modes() {
         ReplayCapability::SerializedSharedTarget
     );
 
-    let sp1 = rt.plan_submission(&[Arc::clone(&serial_tmpl)], &watch, None, &mut scratch, mock_gpu_va);
+    let sp1 = rt.plan_submission(
+        &[Arc::clone(&serial_tmpl)],
+        &watch,
+        None,
+        &mut scratch,
+        mock_gpu_va,
+    );
     assert_eq!(sp1.executions[0].required_prior_fence, None);
     let (sc1, _) = rt.execute_and_commit(sp1, &[Arc::clone(&serial_tmpl)], &mem);
 
-    let sp2 = rt.plan_submission(&[Arc::clone(&serial_tmpl)], &watch, None, &mut scratch, mock_gpu_va);
+    let sp2 = rt.plan_submission(
+        &[Arc::clone(&serial_tmpl)],
+        &watch,
+        None,
+        &mut scratch,
+        mock_gpu_va,
+    );
     assert_eq!(sp2.serialized_replays, 1);
     assert_eq!(sp2.executions[0].required_prior_fence, Some(sc1.fence));
     let (sc2, _) = rt.execute_and_commit(sp2, &[Arc::clone(&serial_tmpl)], &mem);
@@ -321,7 +356,11 @@ fn overlapping_views_zero_duplication_and_subpage_tracking() {
     assert_eq!(plan.refresh_jobs.len(), 8);
     let (c1, (copied, _, _)) = rt.execute_and_commit(plan, &templates, &mem);
     assert_eq!(copied, 8);
-    assert_eq!(mem.copies(), 8, "each dirty page must be copied exactly once");
+    assert_eq!(
+        mem.copies(),
+        8,
+        "each dirty page must be copied exactly once"
+    );
 
     let metrics = rt.page_store.metrics();
     assert_eq!(metrics.live_loose_segments, 1);
@@ -352,7 +391,13 @@ fn overlapping_views_zero_duplication_and_subpage_tracking() {
     let mut b_lo = TemplateBuilder::new();
     b_lo.record_read(partial_addr, 4096); // subpage 0 only
     let t_lo = b_lo.finish();
-    let p_lo = rt.plan_submission(&[Arc::clone(&t_lo)], &watch, None, &mut scratch, mock_gpu_va);
+    let p_lo = rt.plan_submission(
+        &[Arc::clone(&t_lo)],
+        &watch,
+        None,
+        &mut scratch,
+        mock_gpu_va,
+    );
     assert_eq!(p_lo.refresh_jobs.len(), 1);
     assert_eq!(p_lo.refresh_jobs[0].subpage_mask, 0x0001);
     let (c_lo, _) = rt.execute_and_commit(p_lo, &[Arc::clone(&t_lo)], &mem);
@@ -361,7 +406,13 @@ fn overlapping_views_zero_duplication_and_subpage_tracking() {
     let mut b_hi = TemplateBuilder::new();
     b_hi.record_read(partial_addr + 4096, 4096); // subpage 1
     let t_hi = b_hi.finish();
-    let p_hi = rt.plan_submission(&[Arc::clone(&t_hi)], &watch, None, &mut scratch, mock_gpu_va);
+    let p_hi = rt.plan_submission(
+        &[Arc::clone(&t_hi)],
+        &watch,
+        None,
+        &mut scratch,
+        mock_gpu_va,
+    );
     assert_eq!(p_hi.refresh_jobs.len(), 1);
     assert_eq!(p_hi.refresh_jobs[0].subpage_mask, 0x0002);
     let (c_hi, _) = rt.execute_and_commit(p_hi, &[Arc::clone(&t_hi)], &mem);
@@ -370,7 +421,13 @@ fn overlapping_views_zero_duplication_and_subpage_tracking() {
     let mut b_both = TemplateBuilder::new();
     b_both.record_read(partial_addr, 8192);
     let t_both = b_both.finish();
-    let p_both = rt.plan_submission(&[Arc::clone(&t_both)], &watch, None, &mut scratch, mock_gpu_va);
+    let p_both = rt.plan_submission(
+        &[Arc::clone(&t_both)],
+        &watch,
+        None,
+        &mut scratch,
+        mock_gpu_va,
+    );
     assert_eq!(p_both.refresh_jobs.len(), 0);
     let (c_both, _) = rt.execute_and_commit(p_both, &[Arc::clone(&t_both)], &mem);
     rt.on_fence_complete(c_lo.fence.max(c_hi.fence).max(c_both.fence), false);
@@ -396,16 +453,24 @@ fn resource_aliasing_multi_copy_cross_list_partial_cpu_split_and_remap() {
     let writer_b = rt
         .page_store
         .register_named_buffer(base + 0x4000, 0x1000, 0xBBBB_0000);
-    let loose_default = rt
-        .page_store
-        .get_or_create_loose_segment(base, mock_gpu_va);
+    let loose_default = rt.page_store.get_or_create_loose_segment(base, mock_gpu_va);
 
     // List 1 produces TWO disjoint exact GPU copies into writer_a and writer_b.
     // (Legacy `host/draw_inputs.rs` only stored one `latest: Option<ExactWrite>`,
     // losing writer_a as soon as writer_b was recorded!)
     let mut prod = TemplateBuilder::new();
-    prod.record_gpu_write(base + 0x1000, 0x1000, WriteKind::ExactGpuCopy, Some(writer_a.id));
-    prod.record_gpu_write(base + 0x4000, 0x1000, WriteKind::GpuShaderUav, Some(writer_b.id));
+    prod.record_gpu_write(
+        base + 0x1000,
+        0x1000,
+        WriteKind::ExactGpuCopy,
+        Some(writer_a.id),
+    );
+    prod.record_gpu_write(
+        base + 0x4000,
+        0x1000,
+        WriteKind::GpuShaderUav,
+        Some(writer_b.id),
+    );
     let list_producer = prod.finish();
 
     // List 2 (a separate command list!) draws using:
@@ -666,7 +731,13 @@ fn dynamic_draw_inputs_isolated_snapshots_and_transient_zero_recovery() {
 
     // Frame 2 prepares normally without snapshot: canonical page is NOT poisoned with 0x11,
     // so it copies frame 2's real 0x22 bytes!
-    let plan2 = rt.plan_submission(&[Arc::clone(&tmpl)], &watch, None, &mut scratch, mock_gpu_va);
+    let plan2 = rt.plan_submission(
+        &[Arc::clone(&tmpl)],
+        &watch,
+        None,
+        &mut scratch,
+        mock_gpu_va,
+    );
     assert_eq!(plan2.refresh_jobs.len(), 1);
     let (c2, (copied2, _, _)) = rt.execute_and_commit(plan2, &[Arc::clone(&tmpl)], &mem);
     assert_eq!(copied2, 1);
@@ -685,7 +756,13 @@ fn dynamic_draw_inputs_isolated_snapshots_and_transient_zero_recovery() {
     b2.record_binding(remap_addr, 4096, false, AccessKind::VertexBuffer, None);
     let tmpl2 = b2.finish();
 
-    let p_zero = rt.plan_submission(&[Arc::clone(&tmpl2)], &watch, None, &mut scratch, mock_gpu_va);
+    let p_zero = rt.plan_submission(
+        &[Arc::clone(&tmpl2)],
+        &watch,
+        None,
+        &mut scratch,
+        mock_gpu_va,
+    );
     let (c_zero, (comp_z, tz_z, _)) = rt.execute_and_commit(p_zero, &[Arc::clone(&tmpl2)], &mem);
     assert_eq!(comp_z, 0);
     assert_eq!(tz_z, 1);
@@ -700,15 +777,19 @@ fn dynamic_draw_inputs_isolated_snapshots_and_transient_zero_recovery() {
 
     // Page becomes mapped with real geometry 0x99 — WITHOUT any new write-watch event!
     mem.fill_page(remap_page, 0x99);
-    let p_recover =
-        rt.plan_submission(&[Arc::clone(&tmpl2)], &watch, None, &mut scratch, mock_gpu_va);
+    let p_recover = rt.plan_submission(
+        &[Arc::clone(&tmpl2)],
+        &watch,
+        None,
+        &mut scratch,
+        mock_gpu_va,
+    );
     assert_eq!(
         p_recover.refresh_jobs.len(),
         1,
         "TransientZero page MUST NOT be cached fresh and must re-read automatically!"
     );
-    let (c_rec, (comp_r, tz_r, _)) =
-        rt.execute_and_commit(p_recover, &[Arc::clone(&tmpl2)], &mem);
+    let (c_rec, (comp_r, tz_r, _)) = rt.execute_and_commit(p_recover, &[Arc::clone(&tmpl2)], &mem);
     assert_eq!(comp_r, 1);
     assert_eq!(tz_r, 0);
     assert_eq!(seg2.read_storage(0, 16).unwrap(), vec![0x99; 16]);
@@ -799,7 +880,8 @@ fn overflow_bounds_and_cross_submission_coherence_persistence() {
         victory_prebuild::InputResolution::UseDefault
     );
     assert_eq!(
-        rt.coherence.resolve_draw_input(0x0040_0000, 0, seg_default.id),
+        rt.coherence
+            .resolve_draw_input(0x0040_0000, 0, seg_default.id),
         victory_prebuild::InputResolution::UseDefault
     );
 
@@ -813,17 +895,28 @@ fn overflow_bounds_and_cross_submission_coherence_persistence() {
         .get_or_create_loose_segment(skin_addr, mock_gpu_va);
 
     let mut b_sub1 = TemplateBuilder::new();
-    b_sub1.record_gpu_write(skin_addr, 0x2000, WriteKind::GpuShaderUav, Some(skin_buf.id));
+    b_sub1.record_gpu_write(
+        skin_addr,
+        0x2000,
+        WriteKind::GpuShaderUav,
+        Some(skin_buf.id),
+    );
     let tmpl_sub1 = b_sub1.finish();
 
     let mut scratch = PlannerScratch::default();
-    let p1 = rt.plan_submission(&[Arc::clone(&tmpl_sub1)], &watch, None, &mut scratch, mock_gpu_va);
+    let p1 = rt.plan_submission(
+        &[Arc::clone(&tmpl_sub1)],
+        &watch,
+        None,
+        &mut scratch,
+        mock_gpu_va,
+    );
     let (c1, _) = rt.execute_and_commit(p1, &[Arc::clone(&tmpl_sub1)], &mem);
 
     // Submission 2 (a DIFFERENT submission!) reads that geometry before fence 1 lands.
-    let res_before_retire = rt
-        .coherence
-        .resolve_draw_input(skin_addr + 0x400, 0x800, loose_skin.id);
+    let res_before_retire =
+        rt.coherence
+            .resolve_draw_input(skin_addr + 0x400, 0x800, loose_skin.id);
     assert!(matches!(
         res_before_retire,
         victory_prebuild::InputResolution::AliasToWriter(w)
@@ -838,4 +931,3 @@ fn overflow_bounds_and_cross_submission_coherence_persistence() {
         victory_prebuild::InputResolution::UseDefault
     );
 }
-

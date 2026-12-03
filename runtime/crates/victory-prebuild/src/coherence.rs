@@ -283,7 +283,10 @@ impl CoherenceTracker {
             return Vec::new();
         };
         let sync = self.queue_sync.read().unwrap_or_else(|e| e.into_inner());
-        let completed = self.queue_completed.read().unwrap_or_else(|e| e.into_inner());
+        let completed = self
+            .queue_completed
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let readers = self
             .in_flight_readers
             .read()
@@ -421,7 +424,10 @@ impl CoherenceTracker {
             return InputResolution::UseDefault;
         }
         let sync = self.queue_sync.read().unwrap_or_else(|e| e.into_inner());
-        let completed = self.queue_completed.read().unwrap_or_else(|e| e.into_inner());
+        let completed = self
+            .queue_completed
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let is_visible = |w: &AuthoritativeWrite| -> bool {
             if w.producer_queue == consumer_queue {
                 return true;

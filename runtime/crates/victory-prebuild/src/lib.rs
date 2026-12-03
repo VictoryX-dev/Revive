@@ -39,8 +39,8 @@ pub use page_store::{
 };
 pub use planner::{
     BindingResolution, CommittedSubmission, EphemeralSlotId, EphemeralSlotPool, ExecutionInstance,
-    GuestMemoryReader, LeaseManager, PageRefreshJob, PlannerScratch, RebindReason,
-    SubmissionPlan, SubmissionPlanner, SubmitSnapshot, WriteWatchSource,
+    GuestMemoryReader, LeaseManager, PageRefreshJob, PlannerScratch, RebindReason, SubmissionPlan,
+    SubmissionPlanner, SubmitSnapshot, WriteWatchSource,
 };
 pub use template::{
     AccessKind, CanonicalPageRange, CompiledCommandTemplate, CpuCopyOp, DynamicBinding, FillOp,
@@ -173,12 +173,17 @@ impl PrebuildRuntime {
 
     /// Retires all in-flight submissions through `completed_fence` and optionally
     /// reclaims idle unleased segments.
-    pub fn on_fence_complete(&self, completed_fence: u64, reclaim_idle: bool) -> (usize, usize, u64) {
+    pub fn on_fence_complete(
+        &self,
+        completed_fence: u64,
+        reclaim_idle: bool,
+    ) -> (usize, usize, u64) {
         let (_subs, leases_released) =
             self.leases
                 .retire_through(completed_fence, &self.slot_pool, &self.coherence);
         let (reclaimed_segs, reclaimed_bytes) = if reclaim_idle {
-            self.page_store.reclaim_idle(self.leases.completed_submission())
+            self.page_store
+                .reclaim_idle(self.leases.completed_submission())
         } else {
             (0, 0)
         };

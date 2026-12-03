@@ -516,9 +516,11 @@ impl SubmissionPlanner {
             for binding in &tmpl.dynamic_bindings {
                 let len = binding.len.max(1);
                 let end = binding.guest_addr.saturating_add(len);
-                let (_, span_len) = crate::page_store::canonical_loose_span(binding.guest_addr, end);
+                let (_, span_len) =
+                    crate::page_store::canonical_loose_span(binding.guest_addr, end);
                 if span_len > crate::page_store::SEGMENT_BYTES {
-                    let seg = page_store.resolve_segment(binding.guest_addr, len, &mut gpu_va_for_base);
+                    let seg =
+                        page_store.resolve_segment(binding.guest_addr, len, &mut gpu_va_for_base);
                     if scratch.leased_ids.insert(seg.id) {
                         leases.push(page_store.lease_segment(seg, submission_id));
                     }
@@ -543,15 +545,20 @@ impl SubmissionPlanner {
                 }
                 let local_page = ((guest_addr - seg.base_addr) / PAGE_SIZE) as usize;
                 let write_gen = watch.page_write_gen(page_idx);
-                let isolated_snapshot = submit_snapshot
-                    .and_then(|snap| snap.pages.get(&page_idx).cloned());
+                let isolated_snapshot =
+                    submit_snapshot.and_then(|snap| snap.pages.get(&page_idx).cloned());
                 let siblings = page_store.sibling_segments_for_page(page_idx, seg.id);
                 let sibling_needs_refresh = siblings.iter().any(|sib| {
                     let sib_local = ((guest_addr - sib.base_addr) / PAGE_SIZE) as usize;
                     sib.page_needs_refresh(sib_local, needed_mask, write_gen, current_mapping_gen)
                 });
                 let needs_refresh = isolated_snapshot.is_some()
-                    || seg.page_needs_refresh(local_page, needed_mask, write_gen, current_mapping_gen)
+                    || seg.page_needs_refresh(
+                        local_page,
+                        needed_mask,
+                        write_gen,
+                        current_mapping_gen,
+                    )
                     || sibling_needs_refresh;
                 if needs_refresh {
                     refresh_jobs.push(PageRefreshJob {
@@ -605,7 +612,9 @@ impl SubmissionPlanner {
                 if binding.kind.is_draw_input()
                     || matches!(
                         binding.kind,
-                        AccessKind::RootSrv | AccessKind::RootCbv | AccessKind::DescriptorTableBuffer
+                        AccessKind::RootSrv
+                            | AccessKind::RootCbv
+                            | AccessKind::DescriptorTableBuffer
                     )
                 {
                     match coherence.resolve_draw_input_on_queue(
@@ -617,7 +626,8 @@ impl SubmissionPlanner {
                         InputResolution::AliasToWriter(writer) => {
                             if let Some(writer_seg) = page_store.segment_by_id(writer.backing_id) {
                                 if scratch.leased_ids.insert(writer_seg.id) {
-                                    leases.push(page_store.lease_segment(writer_seg, submission_id));
+                                    leases
+                                        .push(page_store.lease_segment(writer_seg, submission_id));
                                 }
                                 let gpu_va = writer
                                     .gpu_va_for(binding.guest_addr)
@@ -712,7 +722,8 @@ impl SubmissionPlanner {
                             )
                         });
                     if scratch.leased_ids.insert(writer_seg.id) {
-                        leases.push(page_store.lease_segment(Arc::clone(&writer_seg), submission_id));
+                        leases
+                            .push(page_store.lease_segment(Arc::clone(&writer_seg), submission_id));
                     }
                     writer_seg.mark_gpu_written(
                         write.guest_start,

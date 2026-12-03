@@ -24,7 +24,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::coherence::WriteKind;
-use crate::page_store::{BackingHint, BackingId, FULL_SUBPAGE_MASK, PAGE_SIZE, subpage_mask_for_range};
+use crate::page_store::{
+    BackingHint, BackingId, FULL_SUBPAGE_MASK, PAGE_SIZE, subpage_mask_for_range,
+};
 
 /// Unique monotonic identifier for a compiled command template.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -436,16 +438,26 @@ impl TemplateBuilder {
     /// Compiles and freezes all recorded steps into an immutable [`CompiledCommandTemplate`].
     pub fn finish(mut self) -> Arc<CompiledCommandTemplate> {
         self.flush_phase();
-        let phases: Vec<PrepPhase> = self.phases.into_iter().map(PrepPhaseBuilder::finish).collect();
+        let phases: Vec<PrepPhase> = self
+            .phases
+            .into_iter()
+            .map(PrepPhaseBuilder::finish)
+            .collect();
         let mut all_reads = Vec::new();
         for phase in &phases {
             all_reads.extend_from_slice(&phase.reads);
         }
         let all_read_pages = coalesce_page_ranges(all_reads);
-        let unique_page_count: u64 = all_read_pages.iter().map(CanonicalPageRange::page_count).sum();
-        let has_mutable_ops = phases
+        let unique_page_count: u64 = all_read_pages
             .iter()
-            .any(|p| !p.gpu_writes.is_empty() || !p.cpu_copies.is_empty() || !p.fills.is_empty() || p.has_opaque_run);
+            .map(CanonicalPageRange::page_count)
+            .sum();
+        let has_mutable_ops = phases.iter().any(|p| {
+            !p.gpu_writes.is_empty()
+                || !p.cpu_copies.is_empty()
+                || !p.fills.is_empty()
+                || p.has_opaque_run
+        });
         let replay_capability = if self.has_fixed_readback
             || self.writes_guest_memory
             || self.uses_indirect_budget

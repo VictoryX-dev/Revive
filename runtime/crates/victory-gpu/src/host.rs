@@ -2548,6 +2548,9 @@ pub(crate) struct HostList {
     last_late: std::sync::atomic::AtomicU64,
     /// Fast rejection for recordings that have never had an exact copy.
     has_draw_input_writer: std::sync::atomic::AtomicBool,
+    /// Cached result of replay immutability analysis computed once at `Close()`
+    /// when `VICTORY_PREBUILD_V2=1` (always `false` when `VICTORY_PREBUILD_V2=0`).
+    concurrent_replay_safe: std::sync::atomic::AtomicBool,
     /// Persistent compiled template built at `Close()` when `VICTORY_PREBUILD_V2=1`,
     /// paired with the `Deferred::copies.len()` snapshot at compile time so any
     /// post-close step additions safely invalidate it (matching `fold::Fold::of_these`).
@@ -7357,6 +7360,7 @@ impl Host {
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 last_late: std::sync::atomic::AtomicU64::new(0),
                 has_draw_input_writer: std::sync::atomic::AtomicBool::new(false),
+                concurrent_replay_safe: std::sync::atomic::AtomicBool::new(false),
                 template: Mutex::default(),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
@@ -10542,6 +10546,14 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        if crate::prebuild_v2::on() {
+            let tmpl = self.compiled_template();
+            let safe = crate::prebuild_v2::can_concurrent_replay(
+                tmpl.as_ref(),
+                self.has_mutable_replay_state(),
+            );
+            self.concurrent_replay_safe.store(safe, Ordering::Release);
+        }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -10654,9 +10666,14 @@ impl HostList {
 
     /// Whether this closed host list is proven immutable and safe for
     /// overlapping / same-submission concurrent replay under `VICTORY_PREBUILD_V2=1`.
+    ///
+    /// Lock-free O(1): immediately returns `false` without touching any mutex
+    /// when `VICTORY_PREBUILD_V2=0`.
     pub(crate) fn is_concurrent_replay_safe(&self) -> bool {
-        let tmpl = self.compiled_template();
-        crate::prebuild_v2::can_concurrent_replay(tmpl.as_ref(), self.has_mutable_replay_state())
+        if !crate::prebuild_v2::on() {
+            return false;
+        }
+        self.concurrent_replay_safe.load(Ordering::Acquire)
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -10692,7 +10709,10 @@ impl HostList {
     pub(crate) fn reset(&self) {
         self.last_late.store(0, Ordering::Relaxed);
         self.has_draw_input_writer.store(false, Ordering::Relaxed);
-        *self.template.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.concurrent_replay_safe.store(false, Ordering::Relaxed);
+        if crate::prebuild_v2::on() {
+            *self.template.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         self.changed_something();
         crate::memory::results_list_reset(self);
         #[cfg(feature = "diagnostics")]
@@ -14890,6 +14910,7 @@ impl Meter {
             crate::shadow::exact_line(frames);
             #[cfg(feature = "diagnostics")]
             draw_inputs::line(frames);
+            crate::prebuild_v2::line(frames);
             crate::descriptor::sync_line(frames);
             descriptor_fence::vacate_line();
             late_line(frames);

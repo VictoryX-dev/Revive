@@ -652,3 +652,20 @@ fn frame_of_refreshes() {
     #[cfg(feature = "diagnostics")]
     println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
 }
+
+#[test]
+fn legacy_concurrent_replay_check_is_lock_free_when_prebuild_v2_is_off() {
+    if crate::prebuild_v2::on() {
+        return;
+    }
+    let Some(host) = super::host() else {
+        return;
+    };
+    let list = host.new_list().expect("allocate test host list");
+    list.close();
+    // Holding `list.deferred()` on the same thread proves `is_concurrent_replay_safe()`
+    // short-circuits immediately without acquiring `deferred`, `states`, `stencil_states`,
+    // `twins`, or `template` (F-14).
+    let _guard = list.deferred();
+    assert!(!list.is_concurrent_replay_safe());
+}

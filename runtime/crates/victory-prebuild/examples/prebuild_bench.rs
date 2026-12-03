@@ -234,10 +234,8 @@ fn bench_1_heavy_scene_frame_prep() {
     let mut v2_scratch = PlannerScratch::default();
 
     for round in 1..=ROUNDS as u64 {
-        let dirty_map: HashMap<u64, u64> = dirty_page_list
-            .iter()
-            .map(|&p| (p, round * 2))
-            .collect();
+        let dirty_map: HashMap<u64, u64> =
+            dirty_page_list.iter().map(|&p| (p, round * 2)).collect();
         let watch = BenchWatch {
             asking: AtomicU64::new(round * 2),
             dirty_pages: dirty_map,
@@ -341,11 +339,22 @@ fn bench_1_heavy_scene_frame_prep() {
         0.0
     };
 
-    println!("=== Benchmark 1: Heavy-Scene Frame Prep (200 lists, 28,000 steps, ~1,105 dirty pages) ===");
-    println!("  Close-time template compilation (200 lists, off submitting thread): {close_compile_ms:.3} ms total ({:.3} ms / 8 workers)", close_compile_ms / 8.0);
-    println!("  Legacy submitting-thread median : {leg_med:.3} ms | {legacy_copies_per_frame} page copies | {legacy_watch_queries} watch ranges");
-    println!("  Prebuild V2 submitting median   : {v2_med:.3} ms | {v2_copies_per_frame} page copies | {v2_watch_queries} watch ranges");
-    println!("  Improvement                     : {speedup:.2}x faster | {dup_pct:.1}% duplicate page copies eliminated\n");
+    println!(
+        "=== Benchmark 1: Heavy-Scene Frame Prep (200 lists, 28,000 steps, ~1,105 dirty pages) ==="
+    );
+    println!(
+        "  Close-time template compilation (200 lists, off submitting thread): {close_compile_ms:.3} ms total ({:.3} ms / 8 workers)",
+        close_compile_ms / 8.0
+    );
+    println!(
+        "  Legacy submitting-thread median : {leg_med:.3} ms | {legacy_copies_per_frame} page copies | {legacy_watch_queries} watch ranges"
+    );
+    println!(
+        "  Prebuild V2 submitting median   : {v2_med:.3} ms | {v2_copies_per_frame} page copies | {v2_watch_queries} watch ranges"
+    );
+    println!(
+        "  Improvement                     : {speedup:.2}x faster | {dup_pct:.1}% duplicate page copies eliminated\n"
+    );
 }
 
 fn bench_2_memory_footprint_and_idle_retention() {
@@ -373,7 +382,13 @@ fn bench_2_memory_footprint_and_idle_retention() {
             let off = rng.range(3) * (1 << 20);
             let w = legacy.lookup_loose(cell_base + off, 1 << 20, false);
             pinned.push(w);
-            b.record_binding(cell_base + off, 1 << 20, false, AccessKind::VertexBuffer, None);
+            b.record_binding(
+                cell_base + off,
+                1 << 20,
+                false,
+                AccessKind::VertexBuffer,
+                None,
+            );
         }
         for step in [2u64, 1u64] {
             let off = step * (512 << 10);
@@ -427,7 +442,9 @@ fn bench_2_memory_footprint_and_idle_retention() {
         }
     }
 
-    println!("=== Benchmark 2: Window Overlap & Closed-List Idle Retention (658 guest cells = 2,632 MiB union) ===");
+    println!(
+        "=== Benchmark 2: Window Overlap & Closed-List Idle Retention (658 guest cells = 2,632 MiB union) ==="
+    );
     println!(
         "  Legacy live windows             : {} windows | {} MiB allocated | {} MiB guest union | {} MiB overlap ({:.1}%)",
         legacy.windows.len(),
@@ -443,9 +460,7 @@ fn bench_2_memory_footprint_and_idle_retention() {
         v2_active_metrics.guest_union_bytes >> 20,
         v2_active_metrics.overlap_bytes >> 20,
     );
-    println!(
-        "  Idle retention (200 closed lists, never reset):"
-    );
+    println!("  Idle retention (200 closed lists, never reset):");
     println!(
         "    Legacy pinned by closed lists : {} windows ({} MiB non-reclaimable)",
         leg_pinned_ids.len(),
@@ -515,7 +530,9 @@ fn bench_3_repeated_execution() {
     let (committed, _) = rt.execute_and_commit(plan, &batch, &reader);
     rt.on_fence_complete(committed.fence, false);
 
-    println!("=== Benchmark 3: Repeated Command-List Execution (100 executions of 20 closed lists) ===");
+    println!(
+        "=== Benchmark 3: Repeated Command-List Execution (100 executions of 20 closed lists) ==="
+    );
     println!(
         "  Legacy model : {} batch splits + {} serialized fence stalls in replay::prepare",
         legacy_splits, legacy_splits
@@ -551,18 +568,28 @@ fn bench_4_traversal_streaming_and_aliasing() {
     let t0 = Instant::now();
     for area in 0..NEW_AREAS {
         let addr = base + area * SEGMENT_BYTES;
-        let writer_a = rt
-            .page_store
-            .register_named_buffer(addr + 0x1000, 0x1000, 0x9000_0000 + area * 0x4000);
-        let writer_b = rt
-            .page_store
-            .register_named_buffer(addr + 0x3000, 0x1000, 0x9000_2000 + area * 0x4000);
+        let writer_a =
+            rt.page_store
+                .register_named_buffer(addr + 0x1000, 0x1000, 0x9000_0000 + area * 0x4000);
+        let writer_b =
+            rt.page_store
+                .register_named_buffer(addr + 0x3000, 0x1000, 0x9000_2000 + area * 0x4000);
         let loose = rt.page_store.get_or_create_loose_segment(addr, |a| a);
 
         // Producer list records 2 disjoint GPU writes.
         let mut pb = TemplateBuilder::new();
-        pb.record_gpu_write(addr + 0x1000, 0x1000, WriteKind::ExactGpuCopy, Some(writer_a.id));
-        pb.record_gpu_write(addr + 0x3000, 0x1000, WriteKind::ExactGpuCopy, Some(writer_b.id));
+        pb.record_gpu_write(
+            addr + 0x1000,
+            0x1000,
+            WriteKind::ExactGpuCopy,
+            Some(writer_a.id),
+        );
+        pb.record_gpu_write(
+            addr + 0x3000,
+            0x1000,
+            WriteKind::ExactGpuCopy,
+            Some(writer_b.id),
+        );
         let prod = pb.finish();
 
         // Consumer list reads BOTH buffers (cross-list!).
@@ -604,15 +631,31 @@ fn bench_4_traversal_streaming_and_aliasing() {
     }
     let burst_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-    println!("=== Benchmark 4: Traversal Streaming Burst (64 new 4 MiB areas + remaps + cross-list aliasing) ===");
-    println!("  Total burst CPU planning + eviction time : {burst_ms:.3} ms ({:.3} ms / area)", burst_ms / NEW_AREAS as f64);
-    println!("  Legacy single-slot draw_inputs misses    : {legacy_single_slot_misses} / {} cross-list GPU draw inputs", NEW_AREAS * 2);
-    println!("  Prebuild V2 authoritative resolutions    : {alias_hits_v2} / {} (100% resolved cleanly)", NEW_AREAS * 2);
-    println!("  Final live loose segments after eviction : {}", rt.page_store.metrics().live_loose_segments);
+    println!(
+        "=== Benchmark 4: Traversal Streaming Burst (64 new 4 MiB areas + remaps + cross-list aliasing) ==="
+    );
+    println!(
+        "  Total burst CPU planning + eviction time : {burst_ms:.3} ms ({:.3} ms / area)",
+        burst_ms / NEW_AREAS as f64
+    );
+    println!(
+        "  Legacy single-slot draw_inputs misses    : {legacy_single_slot_misses} / {} cross-list GPU draw inputs",
+        NEW_AREAS * 2
+    );
+    println!(
+        "  Prebuild V2 authoritative resolutions    : {alias_hits_v2} / {} (100% resolved cleanly)",
+        NEW_AREAS * 2
+    );
+    println!(
+        "  Final live loose segments after eviction : {}",
+        rt.page_store.metrics().live_loose_segments
+    );
 }
 
 fn main() {
-    println!("VictoryX Prebuilding Architecture Overhaul — Synthetic CPU Benchmarks (release build)\n");
+    println!(
+        "VictoryX Prebuilding Architecture Overhaul — Synthetic CPU Benchmarks (release build)\n"
+    );
     bench_1_heavy_scene_frame_prep();
     bench_2_memory_footprint_and_idle_retention();
     bench_3_repeated_execution();
