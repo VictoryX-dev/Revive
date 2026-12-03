@@ -1,153 +1,116 @@
-# VictoryX Prebuilding Architecture Overhaul (Prebuild v2 — Phase 1 & Phase 2)
+# VictoryX Prebuilding Architecture Overhaul (Prebuild v2 — Post-Remediation Architecture)
 
-> **Status:** Experimental, reversible via `VICTORY_PREBUILD_V2=1` (off by default; `VICTORY_PREBUILD_V2=0` preserves identical legacy behavior). Standalone transient-zero correctness fix also independently reversible via `VICTORY_NO_CACHE_ZEROS=1` (off by default; A/B-capable in diagnostics builds).
+> **Status:** Experimental, startup-only, reversible via `VICTORY_PREBUILD_V2=1` (off by default; `VICTORY_PREBUILD_V2=0` preserves identical legacy behavior with zero added hot-path locking). Standalone transient-zero correctness fix is independently reversible and A/B-capable via `VICTORY_NO_CACHE_ZEROS=1` (`VICTORY_AB=20,VICTORY_NO_CACHE_ZEROS` in diagnostics builds).
 >
-> **Verification scope:** All `victory-prebuild` unit, regression, adversarial, and synthetic release benchmark suites ran on Linux (`x86_64-unknown-linux-gnu`). All Windows D3D12 integration code in `victory-gpu` was cross-checked with `x86_64-pc-windows-gnu` (both default and `--features diagnostics`, with `--tests`). Native Windows D3D12 / GPU hardware execution and idle-memory A/B measurements remain to be executed on Windows hardware (see Section 9).
+> **Verification scope:** All `victory-prebuild` unit, regression, adversarial, and CPU-only primitive microbenchmark suites ran on Linux (`x86_64-unknown-linux-gnu`). All Windows D3D12 integration code and 17 non-`#[ignore]` production-path tests in `victory-gpu` cross-compiled cleanly with `x86_64-pc-windows-gnu` (default and `--features diagnostics`, `--tests`, 0 errors, 0 new warnings). **Native Windows WARP execution, physical GPU measurements, and gameplay A/B runs have NOT yet been executed** and are gated on Windows CI + a follow-up independent adversarial review (see [prebuild-v2-remediation-ledger.md](prebuild-v2-remediation-ledger.md)).
 
 ---
 
-## 1. Strong-Reference Audit of Closed Idle Command Lists
+## 1. Crate Boundary & 100% Active Production Utilization
 
-Before Phase 2, a closed command list kept alive by the title (`List.submitted: Mutex<Option<Arc<SubmittedRecording>>>`) pinned every host D3D12 object and backing window until `List::reset()` or `List::drop()`, because baked D3D12 command lists hard-coded host GPU VAs and could not be re-recorded.
+Following Stage 5 remediation (`F-12`), all unintegrated standalone model code (`planner.rs`, `page_store.rs`, `template.rs`, ~2,490 LOC) was deleted. `victory-prebuild/src/` now contains **1,360 LOC across 5 focused production modules**, **every one of which is directly wired into and called by `victory-gpu`**:
 
-Every strong reference audited across `list.rs`, `host.rs`, `draw.rs`, `upload.rs`, `host/cmdalloc.rs`, and `descriptor/host.rs`:
-
-| Owner | Field | Concrete Type | What It Pins | Required While In-Flight? | Released On Idle Eviction (Phase 2)? |
-|---|---|---|---|---|---|
-| `SubmittedRecording` | `materialized` (`parts`) | `Vec<Arc<SubmittedPart>>` | One per cut part (`HostList`) | Yes (until GPU fence lands) | **Yes** (`guard.take()` once `active_flights == 0`) |
-| `SubmittedPart` | `host` | `Option<HostList>` | `ID3D12GraphicsCommandList`, `allocator`, `using`/`prelude_using` (`cmdalloc::Use`), `prelude` | Yes | **Yes** (`SubmittedPart::drop` calls `list.reset()` and returns `HostList` to `IDLE` pool; releases `cmdalloc::Use`!) |
-| `HostList` | `deferred.copies` | `Vec<Step>` (`Refresh(Arc<Shadow>,..)`, `GpuWrite(Arc<Shadow>,..)`, `Placed`, `Texture`) | Strong `Arc<Shadow>` for every loose window & buffer touched + texture staging | Yes | **Yes** (dropped in `HostList::reset`) |
-| `HostList` | `deferred.fold` | `Option<Fold>` (`all: Vec<(Arc<Shadow>, ..)>`) | Duplicate strong `Arc<Shadow>` per copy refreshed | During `Host::submit` | **Yes** (dropped in `HostList::reset`) |
-| `HostList` | `deferred.uploads` | `Vec<uppool::Held>` | Upload heap `ID3D12Resource`s | Yes | **Yes** (returned to `uppool` on `HostList::reset`) |
-| `HostList` | `deferred.kept` / `held` | `Vec<IUnknown>` / `Vec<Arc<dyn Any>>` | Pipelines, root sigs, heaps, barrier targets | Yes | **Yes** (dropped in `HostList::reset`) |
-| `HostList` | `deferred.backs` / `texture_backs` / `card_after_ahead` | `Vec<(ID3D12Resource, ..)>` / `Vec<Back>` / `Vec<Arc<HostTexture>>` | Readback buffers & texture targets | Until landing reads them back | **Yes** (returned to readback pool on `HostList::reset`) |
-| `HostList` | `title_heaps`, `states`, `stencil_states`, `twins` | `Arc<HostHeap>`, `Arc<HostTexture>`, `Arc<Twin>` | Bound descriptor heaps & tracked texture states | Yes | **Yes** (cleared in `HostList::reset`) |
-| `HostList` | `scratch` | `Mutex<Scratch>` | Upload scratch chunks (expanded vertices) | Yes | **Yes** (returned to `scratch_pool` on `HostList::reset`) |
-| `HostList` | `budget`, `card_budget`, `indirect_args`, `batch_args` | D3D12 `ID3D12Resource`s | Indirect clamping buffers (64 KiB+ each) | Yes | **Yes** (recycled with `HostList` / `batch_args` pool) |
-| `SubmittedRecording` | `_uploads` | `Arc<Vec<Upload>>` | Guest `allocate_upload` low-address arena blocks (`[4 GiB, 2^37)`) | **Always until `List::reset()` / `Drop`** (guest CPU wrote arbitrary bytes directly into those raw addresses) | **No — intentionally persistent** outside `Materialized`; holds zero `Arc<Shadow>`, `HostList`, or `HostHeap` refs |
-| `RecordingMemory` | `_state.descriptors` | `RecordingDescriptors` (`Vec<Arc<HostHeap>>` + `(heap, first, count)`) | Dynamic descriptor heap slots (`HostHeap::dynamic`) | Yes | **Yes** (`RecordingDescriptors::drop` calls `HostHeap::release(first, count)` immediately on eviction!) |
-| `RecordingMemory` | `_state.root_srv_slots`, `_state.root_uav_slots` | `RootSlots` (`HashMap<(usize, u64), (u32, Option<Arc<Shadow>>)>`) | **Primary idle window leak (`SENT_KEEPS` / `Holder::RootSent`)**: pins loose `Arc<Shadow>` windows | Yes | **Yes** (`RootSlots::drop` immediately decrements `Shadow::root_holds` and releases every `Arc<Shadow>`!) |
-| `RecordingMemory` | `_state.window`, `_state.batch`, `_state.fresh_tables` | Indirect clamping / dynamic table caches | Cached per-list draw state | Yes | **Yes** (dropped with `RecordingMemory`) |
+| Module (`victory-prebuild/src/`) | LOC | Production Responsibility | Active `victory-gpu` Call Sites |
+| :--- | :---: | :--- | :--- |
+| `backing.rs` | 304 | `BackingId`, `canonical_loose_span`, unbounded `SpanOverlapIndex` with dynamic max-span tracking | `prebuild_v2.rs`, `shadow.rs` (`loose`, `served_within`, `note_landing`, `on_shadow_retired`) |
+| `coherence.rs` | 597 | Submission-ordered `CoherenceTracker`, multi-queue `QueueId` sync edges, conservative `GpuShaderUav -> RequiresSync`, CPU overwrite splitting, in-flight WAR reader hazards, unconditional fence retirement | `host/draw_inputs.rs` (private per-list `Inputs::v2_tracker`), `prebuild_v2.rs`, `host.rs` (`Host::submit`, `run_deferred`, `bury`), `queue.rs`, `queue/behind.rs`, `shadow.rs::copy_stale` |
+| `eviction.rs` | 195 | `AdaptiveEvictionPolicy`, reuse-aware TTL backoff (`8` -> `240` frames), soft/hard pressure tightening, victim ranking | `list.rs` (`SubmittedRecording`, `sweep_idle_recordings`, `shed_idle`), `shadow.rs::let_go_idle` |
+| `transient_zero.rs` | 109 | `ranges_overlap`, `invalidate_overlapping_ranges`, `invalidate_copied_state` (invalidates both `copied.pages` and overlapping `copied.ranges`) | `shadow.rs` (`mark_pages_stale`, `copy_stale`), `host/send.rs::take` |
+| `watch_plan.rs` | 113 | Reusable `WatchRangePlanner` merging strictly overlapping spans (`a < last.1`) while preserving touching Win32 `VirtualAlloc` reservations (`a == last.1`) | `prebuild_v2.rs::plan_watch_ranges`, `host.rs::Host::submit` Pass 1 |
+| `lib.rs` | 42 | Crate exports and shared constants (`PAGE_SIZE`, `SEGMENT_BYTES`) | All of the above |
+| **Total `src/`** | **1,360** | **5/5 modules actively wired into `victory-gpu`** | **100% module utilization** |
 
 ---
 
-## 2. Compact Persistent Recording Retention, Idle Eviction & Safe Rematerialization
+## 2. Standalone Transient-Zero Guard (`VICTORY_NO_CACHE_ZEROS=1`)
 
-Implemented in `runtime/crates/victory-gpu/src/list/thin.rs` and `runtime/crates/victory-gpu/src/list.rs` behind `VICTORY_PREBUILD_V2=1`:
+Independently testable without enabling Prebuild v2 (`VICTORY_NO_CACHE_ZEROS=1`, registered in `ab::READ` for `VICTORY_AB` in diagnostics builds, and also implied when `VICTORY_PREBUILD_V2=1`):
 
-1. **Compact Capture (`thin::CompactRecording::build`)**:
-   - In `thin::Recording::run()`, when a thin stream reaches `CLOSE` under `VICTORY_PREBUILD_V2=1` (and was neither abandoned nor touched by `thin::for_external()`), `CompactRecording::build()` flattens the chunked `Vec<u64>` stream into an immutable `Arc<[u64]>`, stripping `UPLOAD` opcodes (because `SubmittedRecording::_uploads` owns guest `Upload` arenas persistently and must never re-run `Box::from_raw`).
-   - **COM Object Lifetime Safety (Zero Use-After-Free):** `CompactRecording::build()` executes **before** `thin::translated(self.number)` releases `UNTRANSLATED` protection and **before** `self.done` publishes the recording. It walks all 13 thin opcodes that can contain title COM `This` pointers (`RESET`, `SET_PIPELINE`, `HEAPS`, `BARRIER` transition/aliasing/UAV, `TARGETS` RTV+DSV `RtvRecord`s, `CLEAR_RTV`, `CLEAR_DSV`, `COPY_BUFFER`, `COPY_RESOURCE`, `COPY_RESOURCE_X`, `COPY_TEXTURE`, `RESOLVE`, `RESOLVE_QUERIES`, `EXECUTE_INDIRECT`) and pins each distinct non-null object via `crate::object::add_ref_alive()`.
-   - If **any** referenced COM object has already dropped to refcount `0` (waiting in `object::DEFERRED`), capture rolls back all taken refs, increments `pinned_released_object`, and leaves `compact = None` so the recording stays safely pinned with its materialized host state.
-   - If `thin::for_external()` recorded external host API commands (FSR/DLSS/Streamline) directly onto the back list, `external_touched` is set and the recording stays pinned (`pinned_external`), guaranteeing no external rendering command is ever dropped.
-   - Importantly, loose guest memory windows (`Shadow`, the source of 1.0–1.6 GB of `Holder::RootSent` retention) are addressed purely by raw 64-bit guest addresses (`u64`), NOT title COM objects — so `CompactRecording` retains **zero** `Arc<Shadow>`, **zero** `HostList`, **zero** `cmdalloc::Use`, and **zero** `RecordingDescriptors` slots.
-
-2. **Idle Host Eviction (`SubmittedRecording::release_flight`)**:
-   - `SubmittedRecording` separates persistent state (`_uploads`, `compact`, `is_cut`) from evictable host state (`materialized: Mutex<Option<Arc<Materialized>>>`), coordinated with an atomic `active_flights` counter.
-   - Both `Detached::release_tables()` (after GPU fence completion) and `Drop for Detached` (for synchronous or canceled queued uses) drop `Detached::memory` first and call `SubmittedRecording::release_flight()`.
-   - When `active_flights` transitions `1 -> 0` under `VICTORY_PREBUILD_V2=1` and `compact.is_some()`, `release_flight()` acquires `materialized.lock()`, re-verifies `active_flights == 0` (eliminating eviction-vs-replay races!), takes `evicted = guard.take()`, records telemetry (`note_idle_evicted(windows, bytes)`), and drops `evicted` outside the lock:
-     - `RecordingMemory` drops immediately (releasing every `RootSlots` `Arc<Shadow>` and returning every dynamic descriptor slot to `HostHeap::release`).
-     - `SubmittedRecording` drops its strong refs to `SubmittedPart`, so moments later when `list::recycle()` marks `part.ran = true` and drops `Detached`, `SubmittedPart::drop` calls `HostList::reset()` (dropping `Deferred::copies` `Arc<Shadow>`s, `Fold`, `states`, `twins`, `scratch`, `cmdalloc::Use`) and returns the `HostList` to `IDLE`.
-
-3. **Safe On-Demand Rematerialization (`SubmittedRecording::acquire_materialized` -> `CompactRecording::rematerialize`)**:
-   - If the title submits an evicted closed list again, `acquire_materialized()` sees `guard.is_none()` while holding `materialized.lock()`, calls `compact.rematerialize()` onto a temporary `List` lazily backed by `fresh_list()` from `IDLE`, replays `translate()` (re-binding every vertex/index/indirect/root/descriptor reference against the **current** canonical `PageStore` and `CoherenceTracker`, re-running `fold()` and `compile_prebuild_template()` at `CLOSE`), installs the new `Materialized`, atomically increments `active_flights`, and hands out `Detached` leases.
-
-> **Honesty note on idle memory claims:** Code inspection and Windows-target unit tests confirm that `Materialized` (holding `HostList`, `RootSlots`, `RecordingDescriptors`, and `Deferred` shadows) is actually dropped when `active_flights == 0` under `VICTORY_PREBUILD_V2=1` for eligible thin recordings. Actual Windows D3D12 commit/VRAM reduction under gameplay workloads has **not** yet been measured on Windows hardware and must be verified via controlled `VICTORY_WINDOW_HOLDS=1` A/B runs.
+1. **Preserving GPU / prior bytes on unmapped guest holes (`F-06`):**
+   - `host::copy_mapped_preserving_from(dst, src, fallback, len)` copies mapped guest bytes while preserving `fallback` bytes (authoritative GPU VRAM / prior shadow data) in any unmapped hole instead of overwriting with zeros, returning `true` when any hole occurred.
+   - Wired across `Shadow::take`, `take_landed`, `take_diff`, `copy`, `update_free`, `ordered_put`, `promote`, `copy_stale` (`shadow.rs`) and deferred reads in `host/send.rs::take`.
+2. **Exact per-worker isolation & page + range invalidation (`F-06`):**
+   - `host::copy_mapped` / `copy_mapped_preserving_from` increments a thread-local `THREAD_SOURCE_ZEROS` counter on `!title_dst` unmapped holes; `Shadow::take_all` tracks per-call / per-`wide_each` worker holes via a call-local `AtomicBool` (eliminating cross-shadow false positives under `VICTORY_PREP_PIPELINE=1`).
+   - On any hole under `no_cache_zeros()`, `transient_zero::invalidate_copied_state` clears **both** `copied.pages` and every overlapping cached whole-range entry in `copied.ranges` (preventing stale range freshness stamps from masking transient holes on subsequent refreshes).
 
 ---
 
-## 3. Cross-Segment Canonical Backing
+## 3. Unified Backing Identity & Cross-Segment Overlap Coherence (`F-07`, `F-08`)
 
-Single-cell loose requests (`[address, end)` inside one 4 MiB cell) collapse to one canonical 4 MiB `SegmentKind::CanonicalLoose` segment, eliminating sized-vs-tail overlap.
-
-For views crossing a 4 MiB boundary (vertex, index, indirect, or root buffers spanning cells `K` and `K+1`, which require one contiguous D3D12 `D3D12_GPU_VIRTUAL_ADDRESS` range):
-- `canonical_loose_span(address, end)` produces the contiguous 4 MiB-aligned multi-cell span `(cell_K, k * 4 MiB)`.
-- `PageStore::get_or_create_loose_span()` stores cross-cell spans in `cross_segments` (`SegmentKind::CanonicalCrossSpan`), reuses an already-live covering cross-span for subsequent single-cell asks (matching `shadow.rs::loose()` enabling `served_within` under `VICTORY_PREBUILD_V2=1`), invalidates both single-cell and cross-cell spans on `on_guest_remap()`, and reclaims both on `reclaim_idle()`.
-- `SubmissionPlanner::execute_refreshes()` reads each dirty 64 KiB guest page **at most once** and fans out the committed bytes/validity to any live sibling segment (`sibling_segments_for_page`), guaranteeing zero duplicate guest reads and zero byte divergence between single-cell and cross-cell views.
-- `PageStore::validate_hint_range()` checks `mapping_gen` across **every** 64 KiB page spanned by a binding, catching remaps affecting only the tail 4 MiB cell of a cross-segment view.
-
----
-
-## 4. Multi-Queue & Cross-Submission Coherence
-
-In `victory-gpu`, guest `DIRECT`, `COMPUTE`, and `COPY` queues serialize through `queue/behind.rs::Lane` (honoring `Job::Wait`, `Job::Signal`, and cut `Job::Value` memory waits) onto `Host::submit`, while texture uploads run on the async copy queue (`texture/ahead.rs`, synchronized via `ahead_waits`).
-
-In `victory-prebuild::CoherenceTracker`:
-- Every `AuthoritativeWrite` is tagged with `producer_queue: QueueId` (`DIRECT`, `COMPUTE`, `COPY`).
-- `resolve_draw_input_on_queue(addr, len, default, consumer_queue)` permits aliasing a cross-queue GPU writer **only** after an explicit `record_queue_sync(producer_queue, fence, consumer_queue)` or after `retire_queue_through(producer_queue, fence)` completes; unsynchronized cross-queue writes return `InputResolution::RequiresSync`.
-- `register_in_flight_reader()` and `overlapping_in_flight_readers()` detect concurrent writer hazards against active in-flight GPU readers on other queues or from the CPU.
-- `retire_queue_through()` supports independent out-of-order per-queue fence retirement.
+1. **Single authoritative ABA-free backing identity (`F-07`):**
+   - `BackingId(shadow.id())` wraps `Shadow::id()` (strictly monotonic process-wide `u64`), eliminating pointer-keyed ABA collisions and duplicate segment tables.
+   - `prebuild_v2.rs` holds only non-owning `Weak<Shadow>` in `SHADOWS` alongside `SPAN_INDEX: SpanOverlapIndex`.
+   - Every retirement path (`Drop for Shadow`, `shadow::let_go_idle`, `shadow::unregister`, `shadow::in_place_let_go_marked`, and loose replacement in `shadow::loose`) calls `prebuild_v2::on_shadow_retired(shadow.id())`, immediately pruning `SHADOWS`, `SPAN_INDEX`, and `CoherenceTracker`.
+2. **Canonical 4 MiB loose spans & unbounded cross-cell reuse (`F-08`):**
+   - Single-cell loose asks inside cell `K` collapse onto `(K * 4 MiB, 4 MiB)`. Cross-cell views spanning cells `K..=K+m` map via `canonical_loose_span(address, end)` onto one contiguous `(K * 4 MiB, (m + 1) * 4 MiB)` span.
+   - Under `VICTORY_PREBUILD_V2=1`, `shadow::served_within` scans back by `MAX_LOOSE_LEN` (removing the `.take(16)` truncation and single-cell limit), accepts `unsized_ask == true`, and gates both `within_came` deduplication and `within_counts` pruning on `within() || prebuild_v2::on()`.
+   - `shadow::note_landing` and `prebuild_v2::on_guest_remap` fan out `mark_pages_stale` to all overlapping live sibling shadows via `SpanOverlapIndex::overlapping_siblings`, maintaining explicit overlap coherence across partially overlapping multi-cell windows and named buffers.
 
 ---
 
-## 5. Concurrent Replay Safety Verification
+## 4. Submission-Ordered GPU Coherence & Same-List Draw-Input Routing (`F-01`, `F-02`, `F-03`, `F-09`)
 
-Every resource touched during repeated command-list execution was audited:
-
-| Resource | Hazard if Replayed Concurrently | Protection Enforced |
-|---|---|---|
-| `ID3D12CommandAllocator` (`cmdalloc::Use`) | Resetting allocator while prior flight runs | `SubmittedPart` stays alive via `Arc` in every in-flight `Detached`; `HostList::reset()` (dropping `using`/`prelude_using`) only runs in `SubmittedPart::drop` after all flights complete |
-| `RecordingDescriptors` (`HostHeap` dynamic slots) | Releasing dynamic slots while second flight runs | `Detached::memory` holds `Arc<RecordingMemory>` for every active flight; `SubmittedRecording` only evicts when `active_flights == 0` |
-| `HostList::prelude` / `states` / `stencil_states` / `twins` | Re-recording prelude transitions on the same `ListPrelude` while prior flight executes | `HostList::has_mutable_replay_state()` returns `true` whenever `prelude`, `states`, `stencil_states`, or `twins` is non-empty -> strictly serialized! |
-| `HostList::budget` / `card_budget` / `Step::Budget` | CPU zeroing mapped budget word while prior indirect clamp reads/writes it | Both `TemplateBuilder::finish()` (`uses_indirect_budget`) and `HostList::has_mutable_replay_state()` mark as serialized! |
-| `HostList::scratch` / `Step::Fill` | Re-filling scratch upload chunks while prior flight reads them | `TemplateBuilder::finish()` (`has_mutable_ops`) and `HostList::has_mutable_replay_state()` mark `Step::Fill` as serialized! |
-| GPU write-back (`Step::GpuWrite`, `Shadow::before`, `backs`, `texture_backs`) | Overlapping write-back snapshots or fixed readback buffers | Both `TemplateBuilder::finish()` (`writes_guest_memory || has_fixed_readback`) and `HostList::has_mutable_replay_state()` mark `Step::GpuWrite`, `Step::Copy`, `Step::Placed`, `Step::Texture`, `Step::Run`, `Step::Host`, `backs`, `texture_backs`, `writes` as serialized! |
-
-Only strictly immutable, read-only lists (`ReplayCapability::ConcurrentSafe && !has_mutable_replay_state()`) skip `replay::prepare` stalls and `list::execution_ends` batch splits.
-
----
-
-## 6. Compatibility with `VICTORY_PREP_PIPELINE` and Existing Validated Optimizations
-
-- **`VICTORY_PREP_PIPELINE=1` & `VICTORY_LIST_FOLD=1`**: `HostList::close()` executes `self.fold()` (producing `Fold` + `Compact` commit plan) followed by `self.compile_prebuild_template()`. `HostList::template` stores `(deferred.copies.len(), Arc<CompiledCommandTemplate>)` and validates step-count equality in `compiled_template()` — 100% parity with `Fold::of_these()`. On rematerialization, `close_list()` re-runs both `self.fold()` and `self.compile_prebuild_template()`.
-- **`VICTORY_ASK_BETWEEN=1`**: `Host::submit` passes `v2_ranges` directly into `watch::ask_once(&ranges)`, cooperating cleanly with between-submission watch resets.
-- **`VICTORY_THIN=1` & `VICTORY_ASYNC_SUBMIT=1`**: `CompactRecording` hooks directly into `thin::Recording::run()` off title threads and hands off before `self.done` wakes `queue/behind.rs`.
-- **`VICTORY_RELAY=2` & `VICTORY_SHARED_ALLOCATORS=1`**: Idle eviction in `release_tables()` + `recycle()` releases `cmdalloc::Use` as soon as flights land instead of pinning shared allocators until `List::reset()`.
-- **`VICTORY_RETIRE_BY_OWNER=1` & `VICTORY_RELEASE_LEAVE_ONCE=1`**: `CompactRecording::build()` uses `object::add_ref_alive()` prior to `thin::translated()` and never resurrects refcount-0 deferred objects.
-- **`VICTORY_INDIRECT_BATCH=2` & `VICTORY_INDIRECT_WINDOW=1`**: Any list with `budget`/`card_budget`/`Step::Budget` is strictly serialized and its `batch_args` recycle via `HostList::reset()`.
-- **`VICTORY_PREBUILD_V2=0`**: Every v2 hook short-circuits immediately; `compact` is `None`, `Materialized` is never evicted early, `shadow::loose` uses legacy keying, `replay` splits/stalls identically, and `VICTORY_NO_CACHE_ZEROS=0` leaves `copy_stale` untouched.
+1. **Zero recording-time mutation of global coherence (`F-03`):**
+   - Because 8 `victory-list-*` translator threads record command lists concurrently and out of submission order (and closed lists may be abandoned or replayed multiple frames later), recording-time `HostList::draw_input` **never queries or mutates the global `CoherenceTracker`**.
+   - Instead, each `HostList` owns a private per-list `Inputs::v2_tracker` (`host/draw_inputs.rs`) that tracks multiple disjoint same-list exact GPU copies (`Shadow::gpu_writes_exact_copy` in `host/place.rs`), splits intervals on same-list `defer_copy`, strictly enforces `can_alias_inputs(p)` via `DrawInputScope` / `invalidate_draw_inputs()`, and treats unknown shader UAV writes conservatively as `InputResolution::RequiresSync`.
+2. **Explicit `InputResolution::RequiresSync` handling (`F-01`):**
+   - On `RequiresSync` in `HostList::draw_input` (e.g., partial overlap or multiple same-list exact copies), `HostList::merge_draw_input_subrange` emits explicit D3D12 `CopyBufferRegion` subrange merges from each covering writer into the default backing followed by targeted/global barriers (`emit_coherence_barrier`).
+   - When `draw_input` successfully aliases to a writer (`aliased == true`), `draw.rs` skips redundant `shadow.refresh` calls on the default backing.
+3. **Submission-ordered global coherence, multi-queue sync, WAR hazards, and unconditional retirement (`F-02`):**
+   - Global `CoherenceTracker` is published strictly in actual submission order on `victory-submit` inside `Host::submit` -> `run_deferred`: `Step::Placed` publishes `ExactGpuCopy`, `Step::GpuWrite` publishes conservative `GpuShaderUav`, and `fold::refreshes` registers in-flight readers via `register_in_flight_reader`.
+   - Real queue kinds (`DIRECT`, `COMPUTE`, `COPY`) are scoped via `enter_submit_queue`; `queue.rs` and `queue/behind.rs` wire `note_queue_signal` and `note_queue_wait` into `CoherenceTracker::record_queue_sync`; `Host::wait_ahead` wires `note_copy_queue_sync`.
+   - Before refreshing in `Host::submit`, `submission_has_coherence_hazard` checks for cross-backing / unsynchronized cross-queue write-to-read hazards and cross-queue write-after-read (WAR) hazards against active in-flight readers, triggering an explicit `self.settle(...)` + `watch::ask_once(...)` when needed.
+   - Write-watch detected guest CPU writes in `Shadow::copy_stale` supersede GPU intervals via `record_cpu_copy`.
+   - `host.rs::bury` unconditionally retires completed fences in `prebuild_v2::on_fence_landed(finished)` across all queues (`retire_through`, `retire_queue_through` for `DIRECT`/`COMPUTE`/`COPY`), prunes landed fence signals, and sweeps expired weak shadows.
+4. **Hardened concurrent replay classification (`F-09`, `F-14`):**
+   - `HostList::mark_gpu_uav_write()` is called at the very top of `Shadow::gpu_writes_inner` **before** `self.place.is_some()` and `self.card_keeps()` early returns, so in-place and `VICTORY_WC_NO_BACK=1` UAV writers are never misclassified as concurrent-replay-safe.
+   - `HostList::close()` precomputes `concurrent_replay_safe = !self.has_mutable_replay_state()` once into an `AtomicBool` (checking `has_gpu_uav_write`, `has_draw_input_writer`, `deferred.ahead_waits`, `states`/`stencil_states`/`twins`/`prelude`, mutable `Step`s, readbacks, and diagnostics `stamps`/`fsr_color`).
+   - `HostList::is_concurrent_replay_safe()` checks `prebuild_v2::on()` and loads the `AtomicBool` with **zero mutex locks** — zero hot-path overhead when `VICTORY_PREBUILD_V2=0`.
 
 ---
 
-## 7. Independent Validation of the `TransientZero` Fix (`VICTORY_NO_CACHE_ZEROS=1`)
+## 5. Guest-Safe Compact Retention, Fail-Loud Rematerialization & Adaptive Off-Lane Eviction (`F-04`, `F-05`, `F-10`)
 
-The `TransientZero` fix (preventing failed guest reads during concurrent virtual-memory remaps from stamping zeroed pages as fresh) is completely orthogonal to the rest of Prebuild v2 and is exposed as a narrowly scoped, standalone switch:
-
-- **Switch:** `VICTORY_NO_CACHE_ZEROS=1` (off by default; A/B-capable via `VICTORY_AB=20,VICTORY_NO_CACHE_ZEROS` in diagnostics builds; also implied whenever `VICTORY_PREBUILD_V2=1`).
-- **Exact per-worker isolation:** `host::copy_mapped` increments a thread-local `THREAD_SOURCE_ZEROS` counter on `!title_dst` sparse fallbacks. `Shadow::take_all` checks `thread_source_zero_count()` per sequential loop or per `wide_each` worker chunk via a per-call `AtomicBool` — eliminating cross-shadow false positives when `VICTORY_PREP_PIPELINE=1` refreshes multiple shadows in parallel.
-- **Recommended standalone hardware A/B test:**
-  ```powershell
-  VICTORY_NO_CACHE_ZEROS=1 VICTORY_PREBUILD_V2=0
-  ```
-  (or `VICTORY_AB=20,VICTORY_NO_CACHE_ZEROS` during rapid area streaming/traversal where stretched/missing geometry spikes occur, monitoring `transient-zero pages kept stale` in logs).
-
----
-
-## 8. Benchmark-to-Windows-Code-Path Mapping
-
-Every synthetic benchmark in `runtime/crates/victory-prebuild/examples/prebuild_bench.rs` maps directly to a concrete Windows `victory-gpu` runtime code path, while clearly separating what is measured synthetically vs. what still requires Windows D3D12 hardware profiling:
-
-| Benchmark | Measured Synthetic Result (Linux CPU, release) | Exact Windows `victory-gpu` Code Path Implementing It | Hardware-Dependent Factors Not Measured on Linux |
-|---|---|---|---|
-| **Bench 1:** Heavy-Scene Frame Prep (200 lists, 28k steps, 1,105 dirty pages) | Submitting median `9.841 ms -> 4.245 ms` (`2.32x`), duplicate page copies `2,568 -> 1,105` (`-57.0%`), watch spans `512 -> 64`, close-time `5.121 ms` (`0.640 ms`/8 workers) | `host.rs::HostList::close` -> `compile_prebuild_template` (off submitting thread); `host.rs::Host::submit` -> `prebuild_v2::merge_watch_ranges` -> `watch::ask_once`; `shadow.rs::loose` -> `prebuild_v2::canonical_loose_key` eliminating duplicate overlapping shadow copies | Win32 `GetWriteWatch` syscall cost, `ReadProcessMemory` / `copy_mapped` memory bandwidth, `VICTORY_PREP_PIPELINE` helper wakeup overhead, PCIe staging upload throughput |
-| **Bench 2:** Window Overlap & Idle Retention (658 cells = 2,632 MiB union, 200 idle lists) | Overlap `53.9% (2,905 MiB) -> 0.0% (0 MiB)`; idle retention `1,644 MiB -> 0 MiB` (`106.5 KiB` metadata) | `shadow.rs::loose` canonical 4 MiB key + `served_within` cross-span reuse; `list/thin.rs::CompactRecording` + `list.rs::SubmittedRecording::release_flight` dropping `Materialized` (`HostList`, `RootSlots` `Arc<Shadow>`, `RecordingDescriptors`, `Deferred` shadows) when `active_flights == 0` | Real D3D12 `CreateCommittedResource` / WDDM commit charges, `shadow::let_go_idle` sweep latency, heap pass (`Holder::PassShown*`) holds outside `RootSlots`, actual gameplay ratio of compact-retained vs pinned lists |
-| **Bench 3:** Repeated Execution (100 runs of 20 closed lists) | `4` splits + `4` stalls -> `0` splits + `80` concurrent replays (`43.4 us` planning) | `list.rs::execution_ends` + `host/replay.rs::prepare` checking `HostList::is_concurrent_replay_safe()` (`CompiledCommandTemplate::replay_capability == ConcurrentSafe && !has_mutable_replay_state()`) | Actual percentage of repeated gameplay lists that are pure read-only vs mutable (`states`/`GpuWrite`/`Budget`), GPU queue stall latency when `replay::prepare` waits on `landed_through()` |
-| **Bench 4:** Traversal Streaming Burst (64 areas + remaps + cross-list aliasing) | `128/128` cross-list GPU draw inputs resolved (vs `0/128` legacy single-slot misses); `0.753 ms` CPU burst planning | `host/place.rs` (`record_exact_gpu_copy`), `host.rs` (`record_shader_uav_write`, `record_cpu_copy`, `assign_submission_fence`, `bury`), `host/draw_inputs.rs` (`resolve_draw_input_alias`), `shadow.rs` (`on_guest_remap`, `no_cache_zeros`) | Real game streaming patterns, GPU-to-GPU barrier timing, visual inspection for stretched geometry / corruption during rapid traversal |
+1. **Zero COM refcount pinning (`F-04`):**
+   - `CompactRecording` **never calls `AddRef` / `add_ref_alive` on guest COM objects**.
+   - Instead, `CompactRecording::build` (gated on `host::retire_by_owner()` and bounds-checked across all referenced thin opcodes including `BARRIER` and `resource::is_resource`-validated `RtvRecord`/`DsvRecord` entries) registers weak watchers in `COMPACT_WATCHERS` and verifies `references > 0` in Dekker order while `UNTRANSLATED` protects the stream.
+   - The instant a guest calls `Release()` and an object's refcount transitions `1 -> 0` in `object::release_with`, `thin::on_guest_object_released(address)` immediately marks watching compact recordings `invalidated = true` — preserving immediate guest `Release() == 0` unregistration from `shadow::BUFFERS` and `resource::TEXTURES`.
+   - `thin::Recording::drop` calls `list::clear_back_recording`, dropping `submitted`, `compact`, `uploads`, `earlier`, and `gate` before recycling `back` into `BACKS`.
+2. **Fail-loud rematerialization (`F-05`):**
+   - `CompactRecording::rematerialize()` returns `Result<Materialized, RematerializeError>` (`Invalidated`, `NoHost`, `HostListAllocFailed`, `EmptyOrInvalidStream`).
+   - `boxed_for_rematerialize()` initializes `host: None` (avoiding D3D12 `E_FAIL` on resetting an already-open list), translates the leading `RESET` opcode first, and verifies `temp.host.is_some()` immediately.
+   - `SubmittedRecording::acquire_materialized()` performs a bounded `shed_idle_host_lists()` + single retry on `HostListAllocFailed`; unrecoverable failures in `detach()` / `detach_parts()` invoke `crate::host::fail(...)` instead of silently discarding command lists.
+3. **Adaptive lazy eviction & off-lane rematerialization (`F-10`):**
+   - When `VICTORY_PREBUILD_V2=0`, `SubmittedRecording` uses `RecordingBody::Pinned` (zero eviction mutex or flight tracking overhead).
+   - When `VICTORY_PREBUILD_V2=1`, `SubmittedRecording::release_flight()` never evicts eagerly; it records `last_used_frame` so periodic sweeps (`list::sweep_idle_recordings`, wired into `shadow::let_go_idle()` and `list::shed_idle()`) evaluate `AdaptiveEvictionPolicy` (base idle TTL 8 frames, reused exponential backoff `16 << remat_count.min(4)` capped at 240 frames, soft pressure `/4`, hard pressure immediate, victim ranking by `root_bytes / (word_count + 1)`).
+   - When an evicted closed recording is submitted again, `thin::submitted()` dispatches rematerialization onto the 8-thread `victory-list-*` worker pool (protected by `begun`/`translated`) so `victory-submit` avoids synchronous full command-list re-translation.
 
 ---
 
-## 9. Windows Native Build & Controlled Hardware A/B Checklist
+## 6. Unified Close-Time Prep & Reservation-Safe Watch Planning (`F-11`, `F-13`)
 
-1. **Native Windows build & unit tests:**
-   ```powershell
-   cargo test -p victory-prebuild -- --nocapture
-   cargo test -p victory-gpu --lib prebuild_v2::tests
-   VICTORY_WINDOW_HOLDS=1 cargo test -p victory-gpu --lib list::tests::a_sent_recording_keeps_its_root_views_and_is_counted_when_its_last_submission_landed -- --exact --ignored --nocapture --test-threads=1
-   VICTORY_PREBUILD_V2=1 VICTORY_WINDOW_HOLDS=1 cargo test -p victory-gpu --lib list::tests::prebuild_v2_idle_eviction_releases_host_holds_and_rematerializes_on_replay -- --exact --ignored --nocapture --test-threads=1
-   ```
-2. **Narrowly scoped `TransientZero` A/B run (independent of Prebuild v2):**
-   - `VICTORY_AB=20,VICTORY_NO_CACHE_ZEROS` (or `VICTORY_NO_CACHE_ZEROS=1` vs `0`) during rapid area streaming.
-3. **Full Prebuild v2 controlled A/B run alongside validated defaults:**
-   - Baseline: `VICTORY_THIN=1 VICTORY_ASYNC_SUBMIT=1 VICTORY_RELAY=2 VICTORY_INDIRECT_BATCH=2 VICTORY_INDIRECT_WINDOW=1 VICTORY_SHARED_ALLOCATORS=1 VICTORY_RETIRE_BY_OWNER=1 VICTORY_WINDOW_HOLDS=1 VICTORY_PREBUILD_V2=0`
-   - Candidate: same flags + `VICTORY_PREBUILD_V2=1` (and separately with `+ VICTORY_PREP_PIPELINE=1 VICTORY_ASK_BETWEEN=1`).
-   - Compare: submitting-thread `ms/frame`, duplicate page copies, `Holder::RootSent` / `SENT_KEEPS` / `idle evicted` / `rematerialized` counts, WDDM commit peak, traversal 99th-percentile frame-time spikes, and visual rendering correctness.
+- **Single close-time summary (`F-11`):** `HostList::compile_prebuild_template()` and `HostList::template` were removed. `host/fold.rs::on()` now returns `crate::asked!("VICTORY_LIST_FOLD") || crate::prebuild_v2::on()`, so a single close-time `self.fold()` accelerates all 4 `Host::submit` passes with full `VICTORY_PREP_PIPELINE` parity.
+- **Reservation-safe dynamic watch planning (`F-13`):** In `Host::submit` Pass 1 (`watch::ask_once`), `fold::refreshes` dynamically evaluates `shadow.asked_ahead()` at submission time (so `GUARDED`/`NOT_WATCHED` transitions are never frozen stale at `Close()`). Under `VICTORY_PREBUILD_V2=1`, dynamic spans feed the reusable `WatchRangePlanner` (`prebuild_v2::plan_watch_ranges`), which coalesces strictly overlapping spans (`a < last.1`) with zero per-submission `Vec` reallocations while **never** merging merely touching 64 KiB spans (`a == last.1`) across distinct Win32 `VirtualAlloc` reservations.
+
+---
+
+## 7. CPU-Only Primitive Microbenchmarks (NOT Windows D3D12 Runtime Performance)
+
+> **Explicit Scope Disclaimer (`F-12`):** The numbers below were measured by `cargo run --release -p victory-prebuild --example prebuild_bench` on Linux (`x86_64-unknown-linux-gnu`). They measure **only** the pure-Rust CPU overhead of the 5 data-structure primitives in `victory-prebuild` to verify low algorithmic overhead. They do **NOT** measure Win32 `GetWriteWatch` syscall time, `copy_mapped` bandwidth, D3D12 submission latency, WDDM commit savings, or gameplay frame times.
+
+| Primitive Benchmarked (`victory-prebuild`) | Workload | Linux CPU Median (Release) | Corresponding `victory-gpu` Call Site |
+| :--- | :--- | :---: | :--- |
+| `canonical_loose_span` + `SpanOverlapIndex` | 10,000 lookups over 128 backings | `750.9 us` (`75.1 ns/op`) | `shadow.rs::loose` / `served_within` / `note_landing` |
+| `WatchRangePlanner` (reused scratch) | 200 submissions x 256 spans | `254.3 us` (`1.27 us/submit`) | `host.rs::Host::submit` Pass 1 (`plan_watch_ranges`) |
+| `CoherenceTracker` | 1,000 writes + 1,000 resolves + fence retire | `461.4 us` | `host/draw_inputs.rs`, `host.rs::run_deferred` / `bury` |
+| `AdaptiveEvictionPolicy` sweep | 500 closed recordings | `1.91 us` | `list.rs::sweep_idle_recordings` |
+| `transient_zero::invalidate_copied_state` | 1,000 page + range invalidations | `12.6 us` | `shadow.rs::mark_pages_stale` / `copy_stale` |
+
+---
+
+## 8. Validation Roadmap (Required Before Hardware Sign-Off)
+
+1. **Tier 3 — Native Windows CI & WARP Execution:** Run all commands in [prebuild-v2-remediation-ledger.md Section 4](prebuild-v2-remediation-ledger.md#4-exact-windows-ci--warp-verification-commands) (including all 17 non-`#[ignore]` `victory-gpu` remediation tests under default and `--features diagnostics`, plus `scripts/ci.ps1 -Step fmt`, `-Step clippy`, and `-Step test`).
+2. **Independent Follow-Up Adversarial Review:** Re-audit `arch/prebuilding-overhaul` against all 17 findings (`F-01`–`F-17`) before enabling physical GPU testing.
+3. **Tier 4A — Standalone `VICTORY_NO_CACHE_ZEROS=1` Hardware A/B:** Validate `VICTORY_AB=20,VICTORY_NO_CACHE_ZEROS` independently on streaming/traversal scenes, checking `transient-zero guard per frame` logs and visual geometry stability.
+4. **Tier 4B — Controlled Startup-Only `VICTORY_PREBUILD_V2` Hardware A/B:** Compare `VICTORY_PREBUILD_V2=0` vs `VICTORY_PREBUILD_V2=1` (alongside validated defaults `VICTORY_THIN=1 VICTORY_ASYNC_SUBMIT=1 VICTORY_RELAY=2 VICTORY_SHARED_ALLOCATORS=1 VICTORY_RETIRE_BY_OWNER=1 VICTORY_WINDOW_HOLDS=1`, and separately with `VICTORY_PREP_PIPELINE=1 VICTORY_ASK_BETWEEN=1`), measuring submitting-thread `ms/frame`, duplicate copies, `Holder::RootSent` / `idle evicted` / `rematerialized` telemetry, WDDM commit peak, P99/0.1% lows, and rendering correctness.
