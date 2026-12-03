@@ -208,27 +208,39 @@ mod win {
         TRACKER.get_or_init(CoherenceTracker::new)
     }
 
-    /// Non-owning lookup table mapping `BackingId(shadow.id())` -> `Weak<Shadow>`.
-    ///
-    /// Because `Shadow::id()` is globally unique and strictly monotonic across
-    /// the process lifetime, `BackingId(shadow.id())` is ABA-free by
-    /// construction with no secondary reverse table or duplicate segment store.
-    static SHADOWS: OnceLock<RwLock<HashMap<BackingId, Weak<Shadow>>>> = OnceLock::new();
+    /// Unified non-owning backing registry combining `BackingId(shadow.id()) -> Weak<Shadow>`
+    /// and [`SpanOverlapIndex`] under a **single** `RwLock` so registration,
+    /// retirement, overlap lookup, and periodic pruning are atomic with zero
+    /// lock-drop TOCTOU leaks (F-07, F-08, N-07).
+    #[derive(Default)]
+    struct BackingRegistry {
+        shadows: HashMap<BackingId, Weak<Shadow>>,
+        spans: SpanOverlapIndex,
+    }
 
-    /// Unbounded overlap index over live tracked shadows (loose windows AND
-    /// named buffers), pruned immediately in [`on_shadow_retired`].
-    static SPAN_INDEX: OnceLock<RwLock<SpanOverlapIndex>> = OnceLock::new();
+    static BACKINGS: OnceLock<RwLock<BackingRegistry>> = OnceLock::new();
+
+    /// Maps each producer `QueueId` to its own most recently submitted host
+    /// submission ID (updated strictly inside `Host::submit` under `self.submitted`),
+    /// preventing cross-queue `STARTED` misattribution on `Signal()` (N-05).
+    static LAST_SUBMISSION_BY_QUEUE: OnceLock<RwLock<HashMap<QueueId, u64>>> = OnceLock::new();
 
     /// Maps guest fence address -> recent `(fence_value, producer_queue, host_submission)`
-    /// signals so `queue::wait` can emit real cross-queue synchronization edges
+    /// signals so `queue::wait` can emit exact cross-queue synchronization edges
     /// into `CoherenceTracker::record_queue_sync`, pruned on `on_fence_landed`.
     static FENCE_SIGNALS: OnceLock<RwLock<HashMap<usize, Vec<(u64, QueueId, u64)>>>> =
         OnceLock::new();
 
-    /// Reusable reservation-safe [`WatchRangePlanner`] for `Host::submit` Pass 1
-    /// (`Host::submit` already serializes on `self.submitted`, so contention is
-    /// zero and per-submission `Vec` reallocations are eliminated — F-11, F-13).
-    static WATCH_PLANNER: OnceLock<Mutex<WatchRangePlanner>> = OnceLock::new();
+    /// Short-lived reusable scratch for [`plan_watch_ranges_into`] (`Host::submit`
+    /// Pass 1). The mutex is acquired ONLY during the microsecond sort/split pass
+    /// and dropped immediately before `watch::ask_once` or any GPU `settle()` (N-08).
+    #[derive(Default)]
+    struct WatchPlanScratch {
+        raw: Vec<(usize, usize)>,
+        planner: WatchRangePlanner,
+    }
+
+    static WATCH_PLANNER: OnceLock<Mutex<WatchPlanScratch>> = OnceLock::new();
 
     /// Diagnostics counters:
     /// [0] canonical loose lookups
@@ -247,36 +259,114 @@ mod win {
     /// [13] explicit RequiresSync GPU subrange merges & submission coherence settles
     static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
-    fn shadows_map() -> &'static RwLock<HashMap<BackingId, Weak<Shadow>>> {
-        SHADOWS.get_or_init(|| RwLock::new(HashMap::new()))
+    fn backings() -> &'static RwLock<BackingRegistry> {
+        BACKINGS.get_or_init(|| RwLock::new(BackingRegistry::default()))
     }
 
-    fn span_index() -> &'static RwLock<SpanOverlapIndex> {
-        SPAN_INDEX.get_or_init(|| RwLock::new(SpanOverlapIndex::new()))
+    fn last_submissions() -> &'static RwLock<HashMap<QueueId, u64>> {
+        LAST_SUBMISSION_BY_QUEUE.get_or_init(|| RwLock::new(HashMap::new()))
     }
 
     fn fence_signals() -> &'static RwLock<HashMap<usize, Vec<(u64, QueueId, u64)>>> {
         FENCE_SIGNALS.get_or_init(|| RwLock::new(HashMap::new()))
     }
 
-    /// Acquires the reusable reservation-safe [`WatchRangePlanner`] for
-    /// `Host::submit` Pass 1 (`watch::ask_once`), merging only strictly
-    /// overlapping dynamic spans (`a < last.1`) so distinct Win32
-    /// `VirtualAlloc` reservations never merge (`F-11`, `F-13`).
-    pub(crate) fn plan_watch_ranges(
+    /// Splits `[from, to)` along Win32 `VirtualQuery` `AllocationBase`
+    /// boundaries and pushes each committed sub-piece into `planner` tagged
+    /// with its `AllocationBase` (`region_id`), or `0` (non-merging) for
+    /// uncommitted / unqueryable spans so a cross-reservation span can never
+    /// poison a valid write-watched reservation (N-08).
+    fn push_span_win32_regions(planner: &mut WatchRangePlanner, from: usize, to: usize) {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        };
+        let mut cur = from;
+        while cur < to {
+            // SAFETY: `VirtualQuery` only queries OS virtual-memory metadata.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let got = unsafe { VirtualQuery(cur as *const _, &mut info, size_of_val(&info)) };
+            if got != size_of_val(&info) || info.RegionSize == 0 {
+                planner.push_in_region(cur, to, 0);
+                break;
+            }
+            let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+            let piece_end = region_end.min(to);
+            if piece_end <= cur {
+                planner.push_in_region(cur, to, 0);
+                break;
+            }
+            let region_id = if info.State == MEM_COMMIT {
+                info.AllocationBase as usize
+            } else {
+                0
+            };
+            planner.push_in_region(cur, piece_end, region_id);
+            cur = piece_end;
+        }
+    }
+
+    /// Plans reservation-safe write-watch ranges for `Host::submit` Pass 1
+    /// (`watch::ask_once`) into caller-owned `out`, releasing the planner scratch
+    /// lock immediately before returning (never held across `watch::ask_once` or
+    /// GPU `settle()`, N-08).
+    ///
+    /// * Disjoint/touching fast path: zero `VirtualQuery` syscalls.
+    /// * Strictly overlapping spans: split along actual Win32 `AllocationBase`
+    ///   boundaries so overlapping cross-reservation spans merge only within
+    ///   matching committed reservations and never poison valid `GetWriteWatch`
+    ///   reservations (`F-13`, `N-08`).
+    pub(crate) fn plan_watch_ranges_into(
         spans: impl IntoIterator<Item = (usize, usize)>,
-    ) -> std::sync::MutexGuard<'static, WatchRangePlanner> {
+        out: &mut Vec<(usize, usize)>,
+    ) {
         let mut guard = WATCH_PLANNER
-            .get_or_init(|| Mutex::new(WatchRangePlanner::new()))
+            .get_or_init(|| Mutex::new(WatchPlanScratch::default()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.begin();
+        let scratch = &mut *guard;
+        scratch.raw.clear();
         for (from, to) in spans {
-            guard.push(from, to);
+            if from < to {
+                scratch.raw.push((from, to));
+            }
         }
-        let _ = guard.finish();
         COUNTS[4].fetch_add(1, Ordering::Relaxed);
-        guard
+        if scratch.raw.len() <= 1 {
+            out.clear();
+            out.extend_from_slice(&scratch.raw);
+            return;
+        }
+        scratch.raw.sort_unstable();
+        let mut any_overlap = false;
+        let mut max_end = scratch.raw[0].1;
+        for &(from, to) in &scratch.raw[1..] {
+            if from < max_end {
+                any_overlap = true;
+                break;
+            }
+            max_end = max_end.max(to);
+        }
+        if !any_overlap {
+            out.clear();
+            out.extend_from_slice(&scratch.raw);
+            return;
+        }
+        scratch.planner.begin();
+        let len = scratch.raw.len();
+        let mut prefix_max_end = 0usize;
+        for i in 0..len {
+            let (from, to) = scratch.raw[i];
+            let overlaps_prev = from < prefix_max_end;
+            let overlaps_next = i + 1 < len && scratch.raw[i + 1].0 < to;
+            if overlaps_prev || overlaps_next {
+                push_span_win32_regions(&mut scratch.planner, from, to);
+            } else {
+                scratch.planner.push_in_region(from, to, 0);
+            }
+            prefix_max_end = prefix_max_end.max(to);
+        }
+        let _ = scratch.planner.finish();
+        scratch.planner.copy_into(out);
     }
 
     /// Maps any loose window request `[address, end)` onto the canonical 4 MiB
@@ -289,34 +379,32 @@ mod win {
     }
 
     /// Returns the authoritative ABA-free [`BackingId`] directly wrapping
-    /// `Shadow::id()`, registering `Weak<Shadow>` and its guest span in
-    /// [`SPAN_INDEX`] on first observation (zero secondary ID allocation and
-    /// zero duplicate `PageStore` segments — F-07).
+    /// `Shadow::id()`, atomically registering `Weak<Shadow>` and its guest span
+    /// in [`BACKINGS`] under a single write lock (zero lock-drop TOCTOU leak,
+    /// F-07, N-07).
     pub(crate) fn ensure_backing_id(shadow: &Arc<Shadow>) -> BackingId {
         let id = BackingId(shadow.id());
-        if shadows_map()
+        if backings()
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .shadows
             .contains_key(&id)
         {
             return id;
         }
         let (start, len) = shadow.span();
         let is_loose = shadow.window_bytes().is_some();
-        shadows_map()
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, Arc::downgrade(shadow));
-        span_index()
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, start, len, is_loose);
+        let mut reg = backings().write().unwrap_or_else(|e| e.into_inner());
+        if let std::collections::hash_map::Entry::Vacant(e) = reg.shadows.entry(id) {
+            e.insert(Arc::downgrade(shadow));
+            reg.spans.insert(id, start, len, is_loose);
+        }
         id
     }
 
-    /// Registers a newly published loose or named `Shadow` in [`SHADOWS`] and
-    /// [`SPAN_INDEX`] when `VICTORY_PREBUILD_V2=1` so overlapping multi-cell
-    /// windows maintain explicit overlap coherence (F-08).
+    /// Registers a newly published loose, named, or exact `Shadow` in
+    /// [`BACKINGS`] when `VICTORY_PREBUILD_V2=1` so overlapping multi-cell
+    /// windows maintain explicit overlap coherence (F-08, N-07).
     pub(crate) fn register_shadow(shadow: &Arc<Shadow>) {
         if !super::on() {
             return;
@@ -324,30 +412,28 @@ mod win {
         let _ = ensure_backing_id(shadow);
     }
 
-    /// Retires a shadow from [`SHADOWS`], [`SPAN_INDEX`], and `CoherenceTracker`
-    /// upon unregistration, idle eviction, replacement, or `Drop` (F-07).
+    /// Atomically retires a shadow from [`BACKINGS`] (`shadows` + `spans` under
+    /// one write lock) and `CoherenceTracker` upon unregistration, idle
+    /// eviction, replacement, or `Drop` (F-07, N-07).
     pub(crate) fn on_shadow_retired(shadow_id: u64) {
         if !super::on() {
             return;
         }
         let id = BackingId(shadow_id);
-        let removed = shadows_map()
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id)
-            .is_some();
+        let removed = {
+            let mut reg = backings().write().unwrap_or_else(|e| e.into_inner());
+            let had_shadow = reg.shadows.remove(&id).is_some();
+            let had_span = reg.spans.remove(id).is_some();
+            had_shadow || had_span
+        };
         if removed {
-            span_index()
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(id);
             let _ = coherence().invalidate_backing(id);
         }
     }
 
     /// Marks overlapping sibling shadows stale over `[from, to)` when a GPU
     /// write lands or a guest remap occurs, maintaining explicit coherence
-    /// across partially overlapping multi-cell spans and named buffers (F-08).
+    /// across partially overlapping multi-cell spans and named buffers (F-08, N-07).
     pub(crate) fn notify_overlapping_shadows_stale(
         exclude_shadow_id: Option<u64>,
         from: usize,
@@ -356,24 +442,18 @@ mod win {
         if !super::on() || from >= to {
             return;
         }
-        let mut sibling_ids = Vec::new();
-        span_index()
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .overlapping_siblings(
+        let live: Vec<Arc<Shadow>> = {
+            let reg = backings().read().unwrap_or_else(|e| e.into_inner());
+            let mut sibling_ids = Vec::new();
+            reg.spans.overlapping_siblings(
                 from as u64,
                 to as u64,
                 exclude_shadow_id.map(BackingId),
                 &mut sibling_ids,
             );
-        if sibling_ids.is_empty() {
-            return;
-        }
-        let live: Vec<Arc<Shadow>> = {
-            let map = shadows_map().read().unwrap_or_else(|e| e.into_inner());
             sibling_ids
                 .into_iter()
-                .filter_map(|id| map.get(&id).and_then(Weak::upgrade))
+                .filter_map(|id| reg.shadows.get(&id).and_then(Weak::upgrade))
                 .collect()
         };
         for sibling in live {
@@ -384,15 +464,44 @@ mod win {
     /// Test helper: returns `(shadows_map_len, span_index_len)`.
     #[cfg(test)]
     pub(crate) fn tracked_backing_counts() -> (usize, usize) {
-        let s = shadows_map().read().unwrap_or_else(|e| e.into_inner()).len();
-        let i = span_index().read().unwrap_or_else(|e| e.into_inner()).len();
-        (s, i)
+        let reg = backings().read().unwrap_or_else(|e| e.into_inner());
+        (reg.shadows.len(), reg.spans.len())
     }
 
-    /// Records a guest queue `Signal(fence, value)` in submission order so a
-    /// subsequent consumer queue `Wait(fence, value)` establishes a concrete
-    /// cross-queue synchronization edge in `CoherenceTracker` (F-02).
-    pub(crate) fn note_queue_signal(
+    /// Records that the active submission queue submitted `submission_id` inside
+    /// `Host::submit` (under `self.submitted`) so subsequent `Signal()` calls on
+    /// this queue attribute their exact producer submission ID rather than
+    /// global `STARTED` (N-05).
+    pub(crate) fn note_queue_submitted(submission_id: u64) {
+        if !super::on() || submission_id == 0 {
+            return;
+        }
+        let queue = current_submit_queue();
+        let mut map = last_submissions().write().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(queue).or_insert(0);
+        *entry = (*entry).max(submission_id);
+    }
+
+    /// Records a guest queue `Signal(fence, value)` attributed to that producer
+    /// queue's own most recent submitted host submission ID (N-05).
+    pub(crate) fn note_queue_signal(queue_kind: u32, fence_addr: usize, fence_val: u64) {
+        if !super::on() || fence_addr == 0 {
+            return;
+        }
+        let producer_q = queue_id_for_kind(queue_kind);
+        let host_submission = last_submissions()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&producer_q)
+            .copied()
+            .unwrap_or(0);
+        note_queue_signal_at(queue_kind, fence_addr, fence_val, host_submission);
+    }
+
+    /// Records a guest queue `Signal(fence, value)` at an explicit
+    /// `host_submission` ID for `queue_kind` (used by `note_queue_signal` and
+    /// deterministic unit tests, F-02, N-05).
+    pub(crate) fn note_queue_signal_at(
         queue_kind: u32,
         fence_addr: usize,
         fence_val: u64,
@@ -411,24 +520,47 @@ mod win {
         }
     }
 
-    /// Records a satisfied guest queue `Wait(fence, value)`, publishing the
-    /// corresponding cross-queue sync edge into `CoherenceTracker` (F-02).
+    /// Returns `true` if `FENCE_SIGNALS` currently holds any signal on
+    /// `fence_addr` produced by a queue other than `consumer_kind`, so
+    /// `Job::take_along` only splits `Job::Joined` on waits that carry a real
+    /// cross-queue synchronization edge (N-05).
+    pub(crate) fn has_cross_queue_signal(consumer_kind: u32, fence_addr: usize) -> bool {
+        if !super::on() || fence_addr == 0 {
+            return false;
+        }
+        let Some(map) = FENCE_SIGNALS.get() else {
+            return false;
+        };
+        let consumer_q = queue_id_for_kind(consumer_kind);
+        map.read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&fence_addr)
+            .is_some_and(|entries| entries.iter().any(|&(_, pq, _)| pq != consumer_q))
+    }
+
+    /// Records a satisfied guest queue `Wait(fence, value)`, publishing per
+    /// producer queue ONLY the **earliest** (`min(host_sub)`) signal with
+    /// `v >= fence_val` so waiting on `fence_val = 1` never falsely grants
+    /// synchronization authority for a later `Signal(fence, 2)` (F-02, N-05).
     pub(crate) fn note_queue_wait(consumer_kind: u32, fence_addr: usize, fence_val: u64) {
         if !super::on() || fence_addr == 0 {
             return;
         }
         let consumer_q = queue_id_for_kind(consumer_kind);
-        let syncs: Vec<(QueueId, u64)> = {
+        let syncs: HashMap<QueueId, u64> = {
             let map = fence_signals().read().unwrap_or_else(|e| e.into_inner());
-            map.get(&fence_addr)
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .filter(|&&(v, producer_q, _)| v >= fence_val && producer_q != consumer_q)
-                        .map(|&(_, producer_q, host_sub)| (producer_q, host_sub))
-                        .collect()
-                })
-                .unwrap_or_default()
+            let mut by_producer: HashMap<QueueId, u64> = HashMap::new();
+            if let Some(entries) = map.get(&fence_addr) {
+                for &(v, producer_q, host_sub) in entries {
+                    if v >= fence_val && producer_q != consumer_q {
+                        by_producer
+                            .entry(producer_q)
+                            .and_modify(|earliest| *earliest = (*earliest).min(host_sub))
+                            .or_insert(host_sub);
+                    }
+                }
+            }
+            by_producer
         };
         let coh = coherence();
         for (producer_q, host_sub) in syncs {
@@ -437,14 +569,24 @@ mod win {
     }
 
     /// Records that the current queue waited on the internal copy queue
-    /// (`Host::wait_ahead`) through `host_submission`.
-    pub(crate) fn note_copy_queue_sync(host_submission: u64) {
-        if !super::on() || host_submission == 0 {
+    /// (`Host::wait_ahead`), syncing up to the copy queue's actual last
+    /// submitted ID rather than the consumer queue's own ID (N-05).
+    pub(crate) fn note_copy_queue_sync() {
+        if !super::on() {
             return;
         }
         let consumer_q = current_submit_queue();
-        if consumer_q != QueueId::COPY {
-            coherence().record_queue_sync(QueueId::COPY, host_submission, consumer_q);
+        if consumer_q == QueueId::COPY {
+            return;
+        }
+        let copy_sub = last_submissions()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&QueueId::COPY)
+            .copied()
+            .unwrap_or(0);
+        if copy_sub != 0 {
+            coherence().record_queue_sync(QueueId::COPY, copy_sub, consumer_q);
         }
     }
 
@@ -506,6 +648,16 @@ mod win {
             InputResolution::UseDefault => false,
             InputResolution::AliasToWriter(_) | InputResolution::RequiresSync { .. } => true,
         }
+    }
+
+    /// Returns `true` if `[address, address + len)` overlaps an unsynchronized
+    /// cross-queue in-flight GPU write (used for `card_steps` `own.list()`,
+    /// where same-queue GPU ordering is already proven by `holder()`, N-05).
+    pub(crate) fn submission_read_requires_cross_queue_sync(address: u64, len: u64) -> bool {
+        if !super::on() || len == 0 {
+            return false;
+        }
+        coherence().has_unsynchronized_cross_queue_write(address, len, current_submit_queue())
     }
 
     /// Returns `true` if a GPU write to `[address, address + len)` on the current
@@ -616,11 +768,10 @@ mod win {
             });
         }
         if finished_fence.is_multiple_of(64) {
-            let mut dead = Vec::new();
-            shadows_map()
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|&id, w| {
+            let dead: Vec<BackingId> = {
+                let mut reg = backings().write().unwrap_or_else(|e| e.into_inner());
+                let mut dead = Vec::new();
+                reg.shadows.retain(|&id, w| {
                     if w.strong_count() > 0 {
                         true
                     } else {
@@ -628,12 +779,13 @@ mod win {
                         false
                     }
                 });
-            if !dead.is_empty() {
-                let mut idx = span_index().write().unwrap_or_else(|e| e.into_inner());
-                for id in dead {
-                    idx.remove(id);
-                    let _ = coh.invalidate_backing(id);
+                for &id in &dead {
+                    reg.spans.remove(id);
                 }
+                dead
+            };
+            for id in dead {
+                let _ = coh.invalidate_backing(id);
             }
         }
     }
@@ -661,8 +813,12 @@ mod win {
             return;
         }
         let (loose_count, named_count, loose_bytes) = {
-            let idx = span_index().read().unwrap_or_else(|e| e.into_inner());
-            (idx.loose_count(), idx.named_count(), idx.loose_bytes())
+            let reg = backings().read().unwrap_or_else(|e| e.into_inner());
+            (
+                reg.spans.loose_count(),
+                reg.spans.named_count(),
+                reg.spans.loose_bytes(),
+            )
         };
         tracing::info!(
             "prebuild v2 per frame (VICTORY_PREBUILD_V2=1): {:.1} canonical loose lookups, {:.1} multi-write aliases, \

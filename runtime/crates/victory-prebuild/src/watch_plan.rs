@@ -1,75 +1,109 @@
-//! Reservation-safe write-watch range planner (`F-11`, `F-13`).
+//! Reservation-safe write-watch range planner (`F-11`, `F-13`, `N-08`).
 //!
-//! Coalesces strictly overlapping write-watch spans (`a < last.1`) in-place
-//! using a reusable scratch buffer so `victory-gpu`'s `Host::submit` Pass 1
-//! avoids per-submission `Vec` churn while **never** merging merely touching
-//! ranges (`a == last.1`) across distinct Windows `VirtualAlloc` reservations
-//! (which `GetWriteWatch` refuses with `asking refused`).
+//! Coalesces strictly overlapping write-watch spans (`a < last.1`) **only** when
+//! they belong to the same non-zero Win32 `AllocationBase` (`region_id != 0`)
+//! using reusable scratch buffers so `victory-gpu`'s `Host::submit` Pass 1
+//! avoids per-submission `Vec` churn while **never** merging:
+//! * merely touching ranges (`a == last.1`), or
+//! * strictly overlapping spans from distinct Win32 `VirtualAlloc` / `MapViewOfFile`
+//!   allocations (`region_id_a != region_id_b` or `region_id == 0`), which would
+//!   poison a valid write-watched range into a refused `GetWriteWatch` call.
 
 /// Reusable reservation-safe write-watch range coalescer.
 #[derive(Debug, Default)]
 pub struct WatchRangePlanner {
-    ranges: Vec<(usize, usize)>,
+    entries: Vec<(usize, usize, usize)>, // (region_id, from, to)
+    output: Vec<(usize, usize)>,
 }
 
 impl WatchRangePlanner {
     pub const fn new() -> Self {
-        Self { ranges: Vec::new() }
+        Self {
+            entries: Vec::new(),
+            output: Vec::new(),
+        }
     }
 
-    /// Resets the scratch buffer for a new submission without releasing its
-    /// backing allocation.
+    /// Resets the scratch buffers for a new submission without releasing their
+    /// backing allocations.
     #[inline]
     pub fn begin(&mut self) {
-        self.ranges.clear();
+        self.entries.clear();
+        self.output.clear();
     }
 
-    /// Appends a candidate byte range `[from, to)` (empty/inverted ranges are
-    /// ignored).
+    /// Appends a candidate byte range `[from, to)` tagged with Win32
+    /// `AllocationBase` `region_id`.
+    ///
+    /// Pass `region_id = 0` for spans with unknown or mixed reservation
+    /// identity so they are emitted intact and **never** merged into any
+    /// neighboring span (`N-08`). Empty/inverted ranges are ignored.
+    #[inline]
+    pub fn push_in_region(&mut self, from: usize, to: usize, region_id: usize) {
+        if from < to {
+            self.entries.push((region_id, from, to));
+        }
+    }
+
+    /// Convenience wrapper tagging `[from, to)` into a single default region
+    /// (`region_id = 1`) for callers whose inputs are already known to share
+    /// one allocation or for strict-overlap boundary tests (`F-13`).
     #[inline]
     pub fn push(&mut self, from: usize, to: usize) {
-        if from < to {
-            self.ranges.push((from, to));
-        }
+        self.push_in_region(from, to, 1);
     }
 
-    /// Sorts and merges **strictly overlapping** ranges (`a < last.1`) in-place,
-    /// returning the coalesced slice.
+    /// Sorts and merges **strictly overlapping** ranges (`a < last.1`) that
+    /// share the same non-zero `region_id`, returning the coalesced slice.
     ///
-    /// Merely touching ranges (`a == last.1`) are intentionally kept separate
-    /// because two distinct Win32 `VirtualAlloc(..., MEM_WRITE_WATCH)`
-    /// reservations (or a write-watched reservation and a mapped section view)
-    /// may meet at a 64 KiB boundary; querying `GetWriteWatch` across both is
-    /// refused by the Windows kernel (`F-13`, matching `watch/between.rs`).
+    /// * Merely touching ranges (`a == last.1`) are kept separate (`F-13`).
+    /// * Overlapping ranges with different `region_id`s or `region_id == 0` are
+    ///   kept separate so a cross-reservation span can never poison a valid
+    ///   write-watched reservation (`N-08`).
     pub fn finish(&mut self) -> &[(usize, usize)] {
-        if self.ranges.len() <= 1 {
-            return &self.ranges;
+        self.output.clear();
+        if self.entries.is_empty() {
+            return &self.output;
         }
-        self.ranges.sort_unstable();
-        let mut write = 0usize;
-        for read in 1..self.ranges.len() {
-            let (a, b) = self.ranges[read];
-            if a < self.ranges[write].1 {
-                self.ranges[write].1 = self.ranges[write].1.max(b);
+        if self.entries.len() == 1 {
+            let (_, a, b) = self.entries[0];
+            self.output.push((a, b));
+            return &self.output;
+        }
+        self.entries.sort_unstable();
+        let (mut cur_region, mut cur_from, mut cur_to) = self.entries[0];
+        for &(region, from, to) in &self.entries[1..] {
+            if region != 0 && region == cur_region && from < cur_to {
+                cur_to = cur_to.max(to);
             } else {
-                write += 1;
-                self.ranges[write] = (a, b);
+                self.output.push((cur_from, cur_to));
+                cur_region = region;
+                cur_from = from;
+                cur_to = to;
             }
         }
-        self.ranges.truncate(write + 1);
-        &self.ranges
+        self.output.push((cur_from, cur_to));
+        &self.output
+    }
+
+    /// Copies the finalized spans into `dst` (reusing `dst`'s capacity) so
+    /// callers can release any planner borrow/lock before `watch::ask_once` or
+    /// GPU waits (`N-08`).
+    pub fn copy_into(&self, dst: &mut Vec<(usize, usize)>) {
+        dst.clear();
+        dst.extend_from_slice(&self.output);
     }
 
     /// Returns the currently prepared slice.
     #[inline]
     pub fn as_slice(&self) -> &[(usize, usize)] {
-        &self.ranges
+        &self.output
     }
 
     /// Current scratch capacity (for zero-allocation reuse tests).
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.ranges.capacity()
+        self.entries.capacity().min(self.output.capacity())
     }
 }
 
@@ -109,5 +143,21 @@ mod tests {
             ]
         );
         assert!(planner.capacity() >= cap_before);
+    }
+
+    #[test]
+    fn strictly_overlapping_cross_reservation_spans_never_poison_valid_region_n08() {
+        let mut planner = WatchRangePlanner::new();
+        planner.begin();
+        // Valid write-watched buffer wholly inside reservation R1 (AllocationBase 0x1_0000_0000).
+        planner.push_in_region(0x1_003E_0000, 0x1_0040_0000, 0x1_0000_0000);
+        // Overlapping sibling inside the SAME reservation R1 merges cleanly.
+        planner.push_in_region(0x1_003D_0000, 0x1_003F_0000, 0x1_0000_0000);
+        // Cross-reservation / unsplit span (region_id = 0) overlapping R1 | V2 MUST NOT merge!
+        planner.push_in_region(0x1_003F_0000, 0x1_0041_0000, 0);
+        let out = planner.finish();
+        assert_eq!(out.len(), 2);
+        assert!(out.contains(&(0x1_003D_0000, 0x1_0040_0000)));
+        assert!(out.contains(&(0x1_003F_0000, 0x1_0041_0000)));
     }
 }

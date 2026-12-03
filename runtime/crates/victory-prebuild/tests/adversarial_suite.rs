@@ -392,3 +392,85 @@ fn adversarial_adaptive_eviction_victim_ranking_and_concurrent_eval_f10() {
     // Confirm PAGE_SIZE constant matches Win32 64 KiB granularity.
     assert_eq!(PAGE_SIZE, 65_536);
 }
+
+#[test]
+fn multi_interval_default_backing_and_cross_queue_helper_n05_n06() {
+    let coh = CoherenceTracker::new();
+    let default_id = BackingId(500);
+    let base = 0x7000_0000u64;
+
+    // Two disjoint same-queue exact copies already targeting `default_id`
+    // (as after merging two subranges into default in `draw_inputs.rs`, N-06).
+    coh.record_gpu_write_on_queue(
+        QueueId::DIRECT,
+        base,
+        1024,
+        default_id,
+        base,
+        0x1_0000_0000,
+        0,
+        0,
+        WriteKind::ExactGpuCopy,
+    );
+    coh.record_gpu_write_on_queue(
+        QueueId::DIRECT,
+        base + 2048,
+        1024,
+        default_id,
+        base,
+        0x1_0000_0000,
+        0,
+        0,
+        WriteKind::ExactGpuCopy,
+    );
+    assert_eq!(
+        coh.resolve_in_list_draw_input(base, 4096, default_id),
+        InputResolution::UseDefault,
+        "multiple visible intervals already targeting default_backing must resolve to UseDefault without re-merging (N-06)"
+    );
+
+    // Unsynchronized cross-queue write on COMPUTE must still report hazard via
+    // BOTH `resolve_draw_input_on_queue` and `has_unsynchronized_cross_queue_write` (N-05).
+    let coh_q = CoherenceTracker::new();
+    coh_q.record_gpu_write_on_queue(
+        QueueId::COMPUTE,
+        base,
+        1024,
+        default_id,
+        base,
+        0x1_0000_0000,
+        10,
+        10,
+        WriteKind::ExactGpuCopy,
+    );
+    coh_q.record_gpu_write_on_queue(
+        QueueId::COMPUTE,
+        base + 2048,
+        1024,
+        default_id,
+        base,
+        0x1_0000_0000,
+        20,
+        20,
+        WriteKind::ExactGpuCopy,
+    );
+    assert!(coh_q.has_unsynchronized_cross_queue_write(base, 4096, QueueId::DIRECT));
+    assert!(!coh_q.has_unsynchronized_cross_queue_write(base, 4096, QueueId::COMPUTE));
+
+    // Syncing ONLY to Sub 10 must clear Sub 10 while keeping Sub 20 hazardous!
+    coh_q.record_queue_sync(QueueId::COMPUTE, 10, QueueId::DIRECT);
+    assert!(!coh_q.has_unsynchronized_cross_queue_write(base, 1024, QueueId::DIRECT));
+    assert!(coh_q.has_unsynchronized_cross_queue_write(base + 2048, 1024, QueueId::DIRECT));
+    assert!(matches!(
+        coh_q.resolve_draw_input_on_queue(base, 4096, default_id, QueueId::DIRECT),
+        InputResolution::RequiresSync { .. }
+    ));
+
+    // Syncing through Sub 20 resolves BOTH intervals on default_id -> UseDefault.
+    coh_q.record_queue_sync(QueueId::COMPUTE, 20, QueueId::DIRECT);
+    assert!(!coh_q.has_unsynchronized_cross_queue_write(base, 4096, QueueId::DIRECT));
+    assert_eq!(
+        coh_q.resolve_draw_input_on_queue(base, 4096, default_id, QueueId::DIRECT),
+        InputResolution::UseDefault
+    );
+}

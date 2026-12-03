@@ -781,9 +781,9 @@ impl Work for Job {
                     return Err(next);
                 }
             }
-            &Job::Wait(_, fence, value) => {
+            &Job::Wait(kind, fence, value) => {
                 let cpu_met = crate::fence::completed(fence as This) >= value;
-                if keep_rounds && cpu_met {
+                if (keep_rounds || crate::prebuild_v2::has_cross_queue_signal(kind, fence)) && cpu_met {
                     STATS[WAIT_SPLITS].fetch_add(1, Relaxed);
                     return Err(next);
                 }
@@ -820,7 +820,6 @@ impl Work for Job {
                 STATS[JOINED].fetch_add(1, Relaxed);
             }
             Job::Signal(_, fence, value) => signals.push((fence, value)),
-            Job::Wait(kind, fence, value) => crate::prebuild_v2::note_queue_wait(kind, fence, value),
             _ => {}
         }
         *self = Job::Joined(queue, lists, order, parts, signals);
@@ -878,21 +877,15 @@ impl Work for Job {
                 }
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
-                let host_sub = crate::host::current_submission_id();
                 for (fence, value) in signals {
-                    crate::prebuild_v2::note_queue_signal(kind, fence, value, host_sub);
+                    crate::prebuild_v2::note_queue_signal(kind, fence, value);
                     if !crate::host::late_signal(fence, value) {
                         crate::fence::set(fence as This, value);
                     }
                 }
             }
             Job::Signal(kind, fence, value) => {
-                crate::prebuild_v2::note_queue_signal(
-                    kind,
-                    fence,
-                    value,
-                    crate::host::current_submission_id(),
-                );
+                crate::prebuild_v2::note_queue_signal(kind, fence, value);
                 if !crate::host::late_signal(fence, value) {
                     crate::fence::set(fence as This, value);
                 }
@@ -1240,12 +1233,7 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
     let kind = super::queue_kind(this as usize);
     let fence = fence as usize;
     LANE.push_behind(this as usize, false, Job::Signal(kind, fence, value), || {
-        crate::prebuild_v2::note_queue_signal(
-            kind,
-            fence,
-            value,
-            crate::host::current_submission_id(),
-        );
+        crate::prebuild_v2::note_queue_signal(kind, fence, value);
         if !crate::host::late_signal(fence, value) {
             crate::fence::set(fence as This, value);
         }

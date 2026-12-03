@@ -57,6 +57,7 @@ fn main() {
                 let addr = base + (i % 64) * SEGMENT_BYTES + 0x1800;
                 let span = canonical_loose_span(addr, addr + 0x1000);
                 black_box(span);
+                out.clear();
                 idx.overlapping_siblings(
                     addr,
                     addr + 0x1000,

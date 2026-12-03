@@ -311,23 +311,55 @@ impl HostList {
                 Some((aliased, true))
             }
             LocalResolution::MergeSubranges(merges) => {
-                // Explicit F-01 `RequiresSync` handling: refresh default for
-                // non-overwritten bytes, then GPU-merge every overlapping exact
-                // copy subrange from its writer into `default` right on this list.
+                // Explicit F-01 / N-06 `RequiresSync` handling: refresh default
+                // for non-overwritten bytes, then GPU-merge every overlapping
+                // exact-copy subrange from its writer into `default` right on
+                // this list. Update per-list `v2_tracker` to point merged
+                // subranges at `default` so subsequent draws see `UseDefault`
+                // with zero redundant copies and zero duplicate `Step::GpuWrite`
+                // write-back (overlapping `src`'s `Step::Placed` landing).
                 default.refresh(self, address, len);
-                let mut merged_any = false;
+                let mut merged_spans: Vec<(u64, u64)> = Vec::new();
+                let mut fallback_needed = false;
                 for (src, lo, hi) in merges {
                     if !src.current_draw_input() || Arc::ptr_eq(&src, &default) || lo >= hi {
                         continue;
                     }
                     if self.merge_draw_input_subrange(&default, &src, lo, hi - lo) {
-                        default.gpu_writes_exact_copy(self, lo, hi - lo);
                         crate::prebuild_v2::note_sync_merge();
-                        merged_any = true;
+                        merged_spans.push((lo, hi));
+                    } else {
+                        fallback_needed = true;
                     }
                 }
+                let merged_any = !merged_spans.is_empty();
                 if merged_any {
+                    self.note_gpu_uav_write();
                     self.has_draw_input_writer.store(true, Ordering::Relaxed);
+                    let mut deferred = self.deferred();
+                    let default_id = victory_prebuild::BackingId(default.id());
+                    let (base, _) = default.span();
+                    let base_gpu = default.gpu(base);
+                    if let Some(inputs) = deferred.draw_inputs.as_mut() {
+                        if let Some(tracker) = &inputs.v2_tracker {
+                            for &(lo, hi) in &merged_spans {
+                                tracker.record_gpu_write(
+                                    lo,
+                                    hi - lo,
+                                    default_id,
+                                    base,
+                                    base_gpu,
+                                    0,
+                                    0,
+                                    victory_prebuild::WriteKind::ExactGpuCopy,
+                                );
+                            }
+                        }
+                        inputs.v2_writers.insert(default_id, default.clone());
+                    }
+                }
+                if fallback_needed {
+                    self.emit_coherence_barrier();
                 }
                 let _ = kind;
                 Some((default, merged_any))
@@ -456,23 +488,59 @@ mod tests {
             "same-list CPU defer_copy must supersede middle subrange (F-03)"
         );
 
-        // 4. F-01: Partial overlap (`[base, base+4096)` vs writer subranges
+        // 4. F-01 / N-06: Partial overlap (`[base, base+4096)` vs writer subranges
         // `[base, base+1024)` and `[base+1536, base+2048)`) triggers explicit
-        // `RequiresSync` GPU subrange merges into `default_shadow` instead of
-        // silently falling back to stale `default_shadow`.
+        // `RequiresSync` GPU subrange merges into `default_shadow` (when Enhanced
+        // Barriers are supported) and updates `v2_tracker` so a 2nd bind of the
+        // same range resolves to `UseDefault` with 0 additional merges.
+        let enhanced = list_a.supports_targeted(host);
         let merges_before = crate::prebuild_v2::counts_snapshot()[13];
         let (got_merged, merged) = list_a
             .draw_input(&allowed, base, LEN as u64, super::Kind::Vertex)
             .expect("partial overlap merge");
         let merges_after = crate::prebuild_v2::counts_snapshot()[13];
-        assert!(
-            merged && std::sync::Arc::ptr_eq(&got_merged, &default_shadow),
-            "partial overlap RequiresSync must explicitly GPU-merge into default_shadow (F-01)"
-        );
-        assert!(
-            merges_after >= merges_before + 2,
-            "expected >= 2 GPU subrange merges (before={merges_before}, after={merges_after})"
-        );
+        assert!(std::sync::Arc::ptr_eq(&got_merged, &default_shadow));
+        if enhanced {
+            assert!(
+                merged,
+                "partial overlap RequiresSync must explicitly GPU-merge into default_shadow (F-01)"
+            );
+            assert!(
+                merges_after >= merges_before + 2,
+                "expected >= 2 GPU subrange merges (before={merges_before}, after={merges_after})"
+            );
+            // Second bind of the exact same `[base, base+4096)` range MUST see
+            // `UseDefault` with ZERO redundant CopyBufferRegion merges (N-06).
+            {
+                let deferred = list_a.deferred();
+                let tracker = deferred
+                    .draw_inputs
+                    .as_ref()
+                    .and_then(|i| i.v2_tracker.as_ref())
+                    .expect("v2_tracker must exist");
+                assert_eq!(
+                    tracker.resolve_in_list_draw_input(
+                        base,
+                        LEN as u64,
+                        victory_prebuild::BackingId(default_shadow.id()),
+                    ),
+                    victory_prebuild::InputResolution::UseDefault,
+                    "v2_tracker must resolve post-merge span directly to UseDefault (N-06)"
+                );
+            }
+            let (got_second, merged_second) = list_a
+                .draw_input(&allowed, base, LEN as u64, super::Kind::Vertex)
+                .expect("second bind after merge");
+            assert!(
+                !merged_second && std::sync::Arc::ptr_eq(&got_second, &default_shadow),
+                "post-merge bind must resolve to UseDefault via updated v2_tracker with 0 redundant merges (N-06)"
+            );
+        } else {
+            assert!(
+                !merged,
+                "without Enhanced Barriers merge_draw_input_subrange must return false to avoid legacy COPY_DEST leak (N-06)"
+            );
+        }
 
         // 5. F-03: `invalidate_draw_inputs()` clears V2 per-list exact tracking.
         list_a.invalidate_draw_inputs();
@@ -493,5 +561,217 @@ mod tests {
         crate::shadow::unregister(obj_writer, base);
         // SAFETY: release our private test allocation.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn prebuild_v2_two_place_copies_merge_and_warp_readback_n03_n06() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        const LEN: usize = 4096;
+        const SUB: usize = 1024;
+        let Some(host) = super::host() else {
+            return;
+        };
+        let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+
+        // Allocate write-watched guest pages:
+        // - `base` (4 KiB, filled with 0x55) holds 3 overlapping named shadows:
+        //   `default_shadow` [0..4096), `sub1_shadow` [0..1024), `sub2_shadow` [2048..3072).
+        // - `src1` (CPU 0x11, GPU uploaded 0xAA) and `src2` (CPU 0x22, GPU uploaded 0xBB).
+        // Because CPU `src1`/`src2` differ from GPU `0xAA`/`0xBB`, WARP readback of
+        // `default_shadow` strictly proves GPU-side `place_copy` + `merge_draw_input_subrange`!
+        let alloc_page = |fill: u8| -> u64 {
+            // SAFETY: private 4 KiB write-watched test page.
+            let p = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    LEN,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                ) as *mut u8
+            };
+            assert!(!p.is_null());
+            // SAFETY: `LEN` committed bytes.
+            unsafe { std::ptr::write_bytes(p, fill, LEN) };
+            p as u64
+        };
+        let base = alloc_page(0x55);
+        let src1 = alloc_page(0x11);
+        let src2 = alloc_page(0x22);
+
+        // Object keys chosen so `peek(base, 1024)` selects `sub1_shadow` (`obj_sub1 > obj_default`),
+        // `peek(base + 2048, 1024)` selects `sub2_shadow`, and `find_any(base, 4096)` skips
+        // `sub1_shadow` (too short) and selects `default_shadow`.
+        let obj_default = (base as usize) | 0x1;
+        let obj_sub1 = (base as usize) | 0x3;
+        let obj_sub2 = ((base + 2048) as usize) | 0x5;
+        let obj_src1 = src1 as usize;
+        let obj_src2 = src2 as usize;
+
+        crate::shadow::register(obj_default, base, LEN as u64);
+        let default_shadow =
+            crate::shadow::find_any(base, LEN as u64).expect("default_shadow on WARP");
+        crate::shadow::register(obj_sub1, base, SUB as u64);
+        let sub1_shadow = crate::shadow::find_any(base, SUB as u64).expect("sub1_shadow on WARP");
+        crate::shadow::register(obj_sub2, base + 2048, SUB as u64);
+        let sub2_shadow =
+            crate::shadow::find_any(base + 2048, SUB as u64).expect("sub2_shadow on WARP");
+        crate::shadow::register(obj_src1, src1, SUB as u64);
+        let src1_shadow = crate::shadow::find_any(src1, SUB as u64).expect("src1_shadow on WARP");
+        crate::shadow::register(obj_src2, src2, SUB as u64);
+        let src2_shadow = crate::shadow::find_any(src2, SUB as u64).expect("src2_shadow on WARP");
+
+        assert!(!std::sync::Arc::ptr_eq(&default_shadow, &sub1_shadow));
+        assert!(!std::sync::Arc::ptr_eq(&default_shadow, &sub2_shadow));
+        assert!(std::sync::Arc::ptr_eq(
+            &crate::shadow::peek(base, SUB as u64).expect("peek sub1"),
+            &sub1_shadow
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &crate::shadow::peek(base + 2048, SUB as u64).expect("peek sub2"),
+            &sub2_shadow
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &crate::shadow::find_any(base, LEN as u64).expect("find_any default"),
+            &default_shadow
+        ));
+
+        let (up1, up1_ptr) = host.upload_buffer(SUB as u64).expect("upload buffer 1");
+        let (up2, up2_ptr) = host.upload_buffer(SUB as u64).expect("upload buffer 2");
+        let readback = host.read_back_buffer(LEN as u64).expect("readback buffer");
+        // SAFETY: `SUB` mapped upload bytes each.
+        unsafe {
+            std::ptr::write_bytes(up1_ptr, 0xAA, SUB);
+            std::ptr::write_bytes(up2_ptr, 0xBB, SUB);
+        }
+
+        let list = host.new_list().expect("warp list");
+        let enhanced = list.supports_targeted(host);
+
+        // N-06 bounds check: `sub1_shadow` is only 1024 bytes, so merging 4096 bytes
+        // into `sub1_shadow` MUST safely return `false` without issuing CopyBufferRegion.
+        assert!(
+            !list.merge_draw_input_subrange(&sub1_shadow, &default_shadow, base, LEN as u64),
+            "out-of-bounds dst span in merge_draw_input_subrange must return false (N-06)"
+        );
+        assert!(
+            !list.merge_draw_input_subrange(&default_shadow, &sub1_shadow, base, LEN as u64),
+            "out-of-bounds src span in merge_draw_input_subrange must return false (N-06)"
+        );
+
+        // Upload GPU-distinct patterns (0xAA, 0xBB) into src1_shadow / src2_shadow
+        // and mark both GPU-written so `place_copy` copies from GPU shadow directly.
+        list.test_upload_to_shadow(host, &src1_shadow, src1, &up1, SUB as u64);
+        src1_shadow.gpu_writes(&list, src1, SUB as u64);
+        list.test_upload_to_shadow(host, &src2_shadow, src2, &up2, SUB as u64);
+        src2_shadow.gpu_writes(&list, src2, SUB as u64);
+
+        // Record TWO actual `place_copy` calls to disjoint subranges [0..1024) and
+        // [2048..3072). Under N-03, `title_written_caches()` MUST preserve the first
+        // copy in `Inputs::v2_tracker` when the second `place_copy` runs!
+        assert!(
+            list.place_copy(base as usize, src1 as usize, SUB),
+            "first place_copy must succeed"
+        );
+        assert!(
+            list.place_copy((base + 2048) as usize, src2 as usize, SUB),
+            "second place_copy must succeed"
+        );
+
+        let scope = list.draw_input_writer(|| true);
+        let merges_before = crate::prebuild_v2::counts_snapshot()[13];
+        let (got, merged) = list
+            .draw_input(&scope, base, LEN as u64, super::Kind::Vertex)
+            .expect("draw_input over both place_copy subranges");
+        let merges_after = crate::prebuild_v2::counts_snapshot()[13];
+        assert!(std::sync::Arc::ptr_eq(&got, &default_shadow));
+
+        if enhanced {
+            assert!(
+                merged,
+                "two place_copy subranges must trigger GPU merge into default_shadow (N-03/N-06)"
+            );
+            assert!(
+                merges_after >= merges_before + 2,
+                "expected >= 2 subrange GPU merges (before={merges_before}, after={merges_after})"
+            );
+            // Per-list `v2_tracker` MUST now resolve [base, base+4096) directly to
+            // `UseDefault` with 0 redundant GPU merges on a second bind (N-06).
+            {
+                let deferred = list.deferred();
+                let tracker = deferred
+                    .draw_inputs
+                    .as_ref()
+                    .and_then(|i| i.v2_tracker.as_ref())
+                    .expect("v2_tracker must exist");
+                assert_eq!(
+                    tracker.resolve_in_list_draw_input(
+                        base,
+                        LEN as u64,
+                        victory_prebuild::BackingId(default_shadow.id()),
+                    ),
+                    victory_prebuild::InputResolution::UseDefault,
+                    "post-merge v2_tracker must resolve to UseDefault (N-06)"
+                );
+            }
+            let (got2, merged2) = list
+                .draw_input(&scope, base, LEN as u64, super::Kind::Vertex)
+                .expect("second draw_input bind");
+            assert!(
+                !merged2 && std::sync::Arc::ptr_eq(&got2, &default_shadow),
+                "second bind must resolve to UseDefault without re-copying (N-06)"
+            );
+
+            // Copy `default_shadow` into `readback`, execute on WARP, and verify GPU bytes!
+            list.test_copy_to_readback(host, &default_shadow, base, &readback, LEN as u64);
+            list.close();
+            host.execute(&[&list]);
+
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: `host.execute` waited for the fence; readback holds `LEN` bytes.
+            unsafe {
+                readback.Map(0, None, Some(&mut ptr)).expect("map WARP readback");
+                let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), LEN);
+                assert!(
+                    bytes[0..SUB].iter().all(|&b| b == 0xAA),
+                    "WARP readback [0..1024) must contain GPU-merged 0xAA from place_copy #1, got {:#x}",
+                    bytes[0]
+                );
+                assert!(
+                    bytes[SUB..2048].iter().all(|&b| b == 0x55),
+                    "WARP readback [1024..2048) must preserve guest CPU 0x55, got {:#x}",
+                    bytes[SUB]
+                );
+                assert!(
+                    bytes[2048..2048 + SUB].iter().all(|&b| b == 0xBB),
+                    "WARP readback [2048..3072) must contain GPU-merged 0xBB from place_copy #2, got {:#x}",
+                    bytes[2048]
+                );
+                assert!(
+                    bytes[2048 + SUB..LEN].iter().all(|&b| b == 0x55),
+                    "WARP readback [3072..4096) must preserve guest CPU 0x55, got {:#x}",
+                    bytes[2048 + SUB]
+                );
+                readback.Unmap(0, None);
+            }
+        } else {
+            assert!(!merged);
+            list.close();
+            host.execute(&[&list]);
+        }
+
+        crate::shadow::unregister(obj_src2, src2);
+        crate::shadow::unregister(obj_src1, src1);
+        crate::shadow::unregister(obj_sub2, base + 2048);
+        crate::shadow::unregister(obj_sub1, base);
+        crate::shadow::unregister(obj_default, base);
+        // SAFETY: release private test allocations after WARP execution finished.
+        unsafe {
+            VirtualFree(src2 as *mut _, 0, MEM_RELEASE);
+            VirtualFree(src1 as *mut _, 0, MEM_RELEASE);
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
     }
 }

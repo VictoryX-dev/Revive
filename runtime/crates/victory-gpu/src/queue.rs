@@ -431,12 +431,7 @@ pub(crate) fn release_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        crate::prebuild_v2::note_queue_signal(
-                            queue_kind(q),
-                            fence,
-                            value,
-                            crate::host::current_submission_id(),
-                        );
+                        crate::prebuild_v2::note_queue_signal(queue_kind(q), fence, value);
                         if !crate::host::late_signal(fence, value) {
                             crate::fence::set(fence as This, value);
                         }
@@ -844,12 +839,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     #[cfg(windows)]
     if crate::prebuild_v2::on() {
         let kind = queue_kind(this as usize);
-        crate::prebuild_v2::note_queue_signal(
-            kind,
-            fence as usize,
-            value,
-            crate::host::current_submission_id(),
-        );
+        crate::prebuild_v2::note_queue_signal(kind, fence as usize, value);
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.

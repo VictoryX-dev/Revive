@@ -119,11 +119,6 @@ fn retired() -> std::sync::MutexGuard<'static, RetiredPart> {
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Latest started host submission number (0 before any submission).
-pub(crate) fn current_submission_id() -> u64 {
-    STARTED.load(Ordering::Relaxed)
-}
-
 /// `VICTORY_WINDOWS_ORDERED`, for the line of the title's buffer copies:
 /// empty with the switch off.
 fn ordered_text(frames: f64) -> String {
@@ -5988,9 +5983,65 @@ fn stale_under_flights(runs: &[&HostList], pipeline: bool) -> Vec<(std::sync::Ar
 /// Under `VICTORY_PREBUILD_V2=1`, checks whether any refresh or GPU write in
 /// `runs` conflicts with an active in-flight GPU write on a distinct backing,
 /// an unsynchronized cross-queue producer, or an unsynchronized cross-queue
-/// in-flight reader (F-01, F-02). Returns `false` immediately when V2 is off.
-fn submission_has_coherence_hazard(runs: &[&HostList], pipeline: bool) -> bool {
+/// in-flight reader (F-01, F-02, N-05). Returns `false` immediately when V2 is
+/// off. When `own` (`VICTORY_RELAY=2` / `card_steps`) is `Some`, same-queue
+/// GPU ordering for `own.list()` and steps skipped via `own.takes(list, i)` is
+/// already proven on the card, so only unsynchronized cross-queue hazards and
+/// remaining non-taken steps are checked.
+fn submission_has_coherence_hazard(
+    runs: &[&HostList],
+    pipeline: bool,
+    own: Option<&card_steps::Taken>,
+) -> bool {
     if !crate::prebuild_v2::on() {
+        return false;
+    }
+    if let Some(taken) = own {
+        for list in runs {
+            let is_own = std::ptr::eq(taken.list(), *list);
+            let deferred = list.deferred();
+            for (i, step) in deferred.copies.iter().enumerate() {
+                if !is_own && taken.takes(list, i) {
+                    continue;
+                }
+                match step {
+                    Step::Refresh(shadow, address, len) => {
+                        let requires_sync = if is_own {
+                            crate::prebuild_v2::submission_read_requires_cross_queue_sync(
+                                *address as u64,
+                                *len as u64,
+                            )
+                        } else {
+                            crate::prebuild_v2::submission_read_requires_sync(
+                                *address as u64,
+                                *len as u64,
+                                shadow,
+                            )
+                        };
+                        if requires_sync {
+                            return true;
+                        }
+                    }
+                    Step::Placed(p) => {
+                        if crate::prebuild_v2::submission_write_has_reader_hazard(
+                            p.dst as u64,
+                            p.len as u64,
+                        ) {
+                            return true;
+                        }
+                    }
+                    Step::GpuWrite(_, address, len) => {
+                        if crate::prebuild_v2::submission_write_has_reader_hazard(
+                            *address as u64,
+                            *len as u64,
+                        ) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         return false;
     }
     let mut hazard = false;
@@ -9507,6 +9558,8 @@ impl Host {
         xs.to(crate::xfer::Stage::Sweep);
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        // Per-queue submission attribution for exact fence Signal/Wait tracking (N-05).
+        crate::prebuild_v2::note_queue_submitted(this_submission);
         // The results of the card these lists write land with this number.
         crate::memory::results_sent(runs, this_submission);
         // The ranges shaders write are counted for it (with the relay).
@@ -9568,27 +9621,18 @@ impl Host {
                     }
                 }
             });
-            enum WatchRanges {
-                Legacy(Vec<(usize, usize)>),
-                Planned(std::sync::MutexGuard<'static, victory_prebuild::WatchRangePlanner>),
-            }
-            impl WatchRanges {
-                fn as_slice(&self) -> &[(usize, usize)] {
-                    match self {
-                        Self::Legacy(v) => v.as_slice(),
-                        Self::Planned(g) => g.as_slice(),
-                    }
-                }
-            }
-            let ranges = if crate::prebuild_v2::on() {
-                WatchRanges::Planned(crate::prebuild_v2::plan_watch_ranges(spans.into_values()))
+            // Never hold the planner lock across `watch::ask_once` or GPU
+            // `settle()` waits; materialize into a stack-owned `Vec` (N-08).
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            if crate::prebuild_v2::on() {
+                crate::prebuild_v2::plan_watch_ranges_into(spans.into_values(), &mut ranges);
             } else {
-                WatchRanges::Legacy(spans.into_values().collect())
-            };
+                ranges.extend(spans.into_values());
+            }
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            crate::watch::ask_once(ranges.as_slice());
+            crate::watch::ask_once(&ranges);
             xs.to(crate::xfer::Stage::Ask);
             #[cfg(feature = "diagnostics")]
             split.part(0);
@@ -9611,25 +9655,25 @@ impl Host {
             if !stale.is_empty() {
                 xs.to(crate::xfer::Stage::Late);
                 let settling = std::time::Instant::now();
-                self.settle_stale(&mut submitted, runs, stale, ranges.as_slice(), pipeline);
+                self.settle_stale(&mut submitted, runs, stale, &ranges, pipeline);
                 settled += settling.elapsed();
                 xs.skip();
-            } else if behind && submission_has_coherence_hazard(runs, pipeline) {
-                // Explicit cross-backing / cross-queue coherence settle (F-01, F-02):
+            } else if behind && submission_has_coherence_hazard(runs, pipeline, own.as_ref()) {
+                // Explicit cross-backing / cross-queue coherence settle (F-01, F-02, N-05):
                 // an in-flight submission holds authoritative GPU bytes in a
                 // distinct backing or unsynchronized queue, or reads bytes this
                 // submission writes across queues.
                 xs.to(crate::xfer::Stage::Late);
                 let settling = std::time::Instant::now();
                 self.settle(&mut submitted, WHY_STALE);
-                crate::watch::ask_once(ranges.as_slice());
+                crate::watch::ask_once(&ranges);
                 crate::prebuild_v2::note_sync_merge();
                 settled += settling.elapsed();
                 xs.skip();
             }
         } else if behind
             && (!stale_under_flights(runs, pipeline).is_empty()
-                || submission_has_coherence_hazard(runs, pipeline))
+                || submission_has_coherence_hazard(runs, pipeline, own.as_ref()))
         {
             xs.to(crate::xfer::Stage::Late);
             let settling = std::time::Instant::now();
@@ -9842,7 +9886,7 @@ impl Host {
             wait_present();
             self.wait_ahead(&ahead_waits);
             if !ahead_waits.is_empty() {
-                crate::prebuild_v2::note_copy_queue_sync(this_submission);
+                crate::prebuild_v2::note_copy_queue_sync();
             }
             let title_readers = descriptor_fence::lock_readers(&title_heaps);
             descriptor_fence::stamp_readers(&title_heaps, *submitted);
@@ -9924,7 +9968,7 @@ impl Host {
         submitting(2, runs.len());
         self.wait_ahead(&ahead_waits);
         if !ahead_waits.is_empty() {
-            crate::prebuild_v2::note_copy_queue_sync(this_submission);
+            crate::prebuild_v2::note_copy_queue_sync();
         }
         let mut title_readers = Some(descriptor_fence::lock_readers(&title_heaps));
         for (_i, &(group, _kind)) in groups.iter().enumerate() {

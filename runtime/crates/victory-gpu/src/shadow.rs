@@ -4618,6 +4618,11 @@ impl Shadow {
         shadow
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_placed(placed: crate::inplace::Placed, start: u64, len: u64) -> Arc<Self> {
+        Arc::new(Self::placed(placed, start, len, false))
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
@@ -6195,10 +6200,10 @@ impl Shadow {
                 to,
             );
         } else if crate::prebuild_v2::on() {
-            // Direct guest CPU stores detected by write-watch supersede older
-            // GPU write intervals in CoherenceTracker (F-02).
-            for &(run_from, run_to, known) in &run_spans {
-                if known && run_from < run_to {
+            // Direct guest CPU stores (both write-watched and unwatched/view
+            // refreshes) supersede older GPU write intervals in CoherenceTracker (F-02).
+            for &(run_from, run_to, _) in &run_spans {
+                if run_from < run_to {
                     crate::prebuild_v2::record_cpu_copy(run_from as u64, (run_to - run_from) as u64);
                 }
             }
@@ -9665,6 +9670,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    crate::prebuild_v2::register_shadow(&shadow);
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
@@ -11133,6 +11139,76 @@ mod prebuild_v2_backing_tests {
 
         crate::prebuild_v2::on_shadow_retired(s_ab.id());
         crate::prebuild_v2::on_shadow_retired(s_bc.id());
+    }
+
+    #[test]
+    fn concurrent_backing_registration_and_retirement_has_zero_leak_n07() {
+        let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+        // Stress atomic single-lock BackingRegistry with 10,000 shadows across
+        // 4 paired register/retire threads (8 OS threads total) continuously
+        // racing `register_shadow` against `on_shadow_retired` on the same IDs.
+        const PAIRS: usize = 4;
+        const PER_PAIR: usize = 2_500;
+        let base_va = 0x5600_0000_0000u64;
+        let mut handles = Vec::with_capacity(PAIRS * 2);
+        for p in 0..PAIRS {
+            let (tx, rx) = std::sync::mpsc::channel::<(Arc<Shadow>, u64)>();
+            handles.push(std::thread::spawn(move || {
+                let _v2_reg = crate::prebuild_v2::ScopedPrebuildV2::enable();
+                for i in 0..PER_PAIR {
+                    let addr = base_va + ((p * PER_PAIR + i) as u64) * (PAGE as u64);
+                    let s = Shadow::unbacked(addr, std::ptr::null_mut(), PAGE as u64, false);
+                    let id = s.id();
+                    let _ = tx.send((Arc::clone(&s), id));
+                    crate::prebuild_v2::register_shadow(&s);
+                }
+            }));
+            handles.push(std::thread::spawn(move || {
+                let _v2_ret = crate::prebuild_v2::ScopedPrebuildV2::enable();
+                let mut ids = Vec::with_capacity(PER_PAIR);
+                while let Ok((_s, id)) = rx.recv() {
+                    crate::prebuild_v2::on_shadow_retired(id);
+                    ids.push(id);
+                }
+                // Second pass ensures any shadow whose `register_shadow` ran after
+                // the racing retire is also cleanly retired before exit.
+                for id in ids {
+                    crate::prebuild_v2::on_shadow_retired(id);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker panicked");
+        }
+        // Invariant: `shadows.len()` and `spans.len()` MUST ALWAYS stay strictly equal
+        // (zero orphaned SPAN_INDEX entries under concurrent register/retire, N-07).
+        let (shadows_len, spans_len) = crate::prebuild_v2::tracked_backing_counts();
+        assert_eq!(
+            shadows_len, spans_len,
+            "atomic BackingRegistry must never orphan SPAN_INDEX entries (shadows={shadows_len}, spans={spans_len}, N-07)"
+        );
+
+        // Also verify `shadow::exact` registers its created shadow in `BACKINGS` (N-07).
+        if crate::host::host().is_some() {
+            let exact_va = 0x5900_0000_0010u64;
+            if let Some(ex) = exact(exact_va, 4096) {
+                let (s_after, i_after) = crate::prebuild_v2::tracked_backing_counts();
+                assert_eq!(s_after, i_after);
+                assert!(
+                    s_after >= 1,
+                    "shadow::exact must register its shadow in BACKINGS (N-07)"
+                );
+                // Clean up from EXACT cache so Drop/retire is verified too.
+                EXACT
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .1
+                    .remove(&(exact_va, 4096));
+                drop(ex);
+                let (s_done, i_done) = crate::prebuild_v2::tracked_backing_counts();
+                assert_eq!(s_done, i_done);
+            }
+        }
     }
 }
 

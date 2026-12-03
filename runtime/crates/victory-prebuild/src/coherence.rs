@@ -503,13 +503,16 @@ impl CoherenceTracker {
             sync.get(&(consumer_queue, w.producer_queue))
                 .is_some_and(|&waited| waited >= w.fence)
         };
+        if overlapping
+            .iter()
+            .all(|w| is_visible(w) && w.backing_id == default_backing)
+        {
+            return InputResolution::UseDefault;
+        }
         if overlapping.len() == 1 {
             let w = overlapping[0];
             if !is_visible(&w) {
                 return InputResolution::RequiresSync { overlapping };
-            }
-            if w.backing_id == default_backing {
-                return InputResolution::UseDefault;
             }
             if w.kind == WriteKind::ExactGpuCopy && w.covers(address, len) {
                 return InputResolution::AliasToWriter(w);
@@ -519,6 +522,43 @@ impl CoherenceTracker {
         // byte coverage, unsynchronized cross-queue producers, or partial
         // overlap with the default backing: caller must synchronize / merge.
         InputResolution::RequiresSync { overlapping }
+    }
+
+    /// Returns `true` if `[address, address + len)` overlaps any active write
+    /// produced on a queue other than `consumer_queue` that has neither
+    /// completed nor been synchronized via `record_queue_sync` (N-05).
+    pub fn has_unsynchronized_cross_queue_write(
+        &self,
+        address: u64,
+        len: u64,
+        consumer_queue: QueueId,
+    ) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(end) = address.checked_add(len) else {
+            return false;
+        };
+        let map = self.intervals.read().unwrap_or_else(|e| e.into_inner());
+        let overlapping = Self::collect_overlapping(&map, address, end);
+        if overlapping.is_empty() {
+            return false;
+        }
+        let sync = self.queue_sync.read().unwrap_or_else(|e| e.into_inner());
+        let completed = self
+            .queue_completed
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        overlapping.iter().any(|w| {
+            w.producer_queue != consumer_queue
+                && (w.fence == 0
+                    || (!completed
+                        .get(&w.producer_queue)
+                        .is_some_and(|&done| w.fence <= done)
+                        && !sync
+                            .get(&(consumer_queue, w.producer_queue))
+                            .is_some_and(|&waited| waited >= w.fence)))
+        })
     }
 
     /// Returns the number of currently tracked active write intervals.

@@ -420,9 +420,13 @@ impl HostList {
 
     /// Merges an overlapping GPU-copied subrange `[guest_addr, guest_addr + len)`
     /// from `src` into `dst` directly on this open command list using targeted
-    /// buffer barriers (or global barrier fallback), resolving
-    /// `InputResolution::RequiresSync` explicitly instead of falling back to
-    /// stale bytes (F-01).
+    /// Enhanced Barriers (`to_copy_source`/`to_copy_dest` -> `CopyBufferRegion`
+    /// -> `from_copy_source`/`from_copy_dest`), resolving
+    /// `InputResolution::RequiresSync` explicitly (F-01, N-06).
+    ///
+    /// Returns `false` if `[guest_addr, guest_addr + len)` falls outside either
+    /// `dst.span()` or `src.span()`, or if Enhanced Barriers (`targeted()`) are
+    /// unavailable (preventing legacy `D3D12_RESOURCE_STATE_COPY_DEST` leaks).
     pub(super) fn merge_draw_input_subrange(
         &self,
         dst: &Shadow,
@@ -433,26 +437,98 @@ impl HostList {
         if len == 0 || dst.buffer.as_raw() == src.buffer.as_raw() {
             return false;
         }
+        let Some(end) = guest_addr.checked_add(len) else {
+            return false;
+        };
+        let (dst_start, dst_len) = dst.span();
+        let (src_start, src_len) = src.span();
+        let (Some(dst_end), Some(src_end)) =
+            (dst_start.checked_add(dst_len), src_start.checked_add(src_len))
+        else {
+            return false;
+        };
+        if guest_addr < dst_start || end > dst_end || guest_addr < src_start || end > src_end {
+            return false;
+        }
         let Some(host) = host() else {
             return false;
         };
+        let Some(list) = targeted(host, &self.list) else {
+            return false;
+        };
         let (dst_off, src_off) = (dst.offset(guest_addr), src.offset(guest_addr));
+        // SAFETY: open host list, live shadow buffers, `[guest_addr, end)` verified
+        // strictly inside both `dst.span()` and `src.span()`, and Enhanced Barriers
+        // cleanly restore both buffers from `COPY_SOURCE`/`COPY_DEST` back to common.
+        unsafe {
+            barriers(&list, &[to_copy_source(&src.buffer), to_copy_dest(&dst.buffer)]);
+            self.list.CopyBufferRegion(&dst.buffer, dst_off, &src.buffer, src_off, len);
+            barriers(&list, &[from_copy_source(&src.buffer), from_copy_dest(&dst.buffer)]);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn supports_targeted(&self, host: &Host) -> bool {
+        targeted(host, &self.list).is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_upload_to_shadow(
+        &self,
+        host: &Host,
+        dst: &Shadow,
+        guest_addr: u64,
+        upload: &ID3D12Resource,
+        len: u64,
+    ) {
+        self.keep(&dst.buffer);
+        self.keep(upload);
+        let dst_off = dst.offset(guest_addr);
         if let Some(list) = targeted(host, &self.list) {
-            // SAFETY: open host list, live shadow buffers, offsets checked inside both spans.
+            // SAFETY: open test command list, live upload and shadow buffers.
             unsafe {
-                barriers(&list, &[to_copy_source(&src.buffer), to_copy_dest(&dst.buffer)]);
-                self.list.CopyBufferRegion(&dst.buffer, dst_off, &src.buffer, src_off, len);
-                barriers(&list, &[from_copy_source(&src.buffer), from_copy_dest(&dst.buffer)]);
+                barriers(&list, &[to_copy_dest(&dst.buffer)]);
+                self.list.CopyBufferRegion(&dst.buffer, dst_off, upload, 0, len);
+                barriers(&list, &[from_copy_dest(&dst.buffer)]);
             }
         } else {
-            // SAFETY: open host list, live shadow buffers, ranges inside spans.
+            // SAFETY: open test command list, live upload and shadow buffers.
             unsafe {
                 wait_for_all(host, &self.list);
-                self.list.CopyBufferRegion(&dst.buffer, dst_off, &src.buffer, src_off, len);
+                self.list.CopyBufferRegion(&dst.buffer, dst_off, upload, 0, len);
                 wait_for_all(host, &self.list);
             }
         }
-        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_copy_to_readback(
+        &self,
+        host: &Host,
+        src: &Shadow,
+        guest_addr: u64,
+        readback: &ID3D12Resource,
+        len: u64,
+    ) {
+        self.keep(&src.buffer);
+        self.keep(readback);
+        let src_off = src.offset(guest_addr);
+        if let Some(list) = targeted(host, &self.list) {
+            // SAFETY: open test command list, live shadow and readback buffers.
+            unsafe {
+                barriers(&list, &[to_copy_source(&src.buffer)]);
+                self.list.CopyBufferRegion(readback, 0, &src.buffer, src_off, len);
+                barriers(&list, &[from_copy_source(&src.buffer)]);
+            }
+        } else {
+            // SAFETY: open test command list, live shadow and readback buffers.
+            unsafe {
+                wait_for_all(host, &self.list);
+                self.list.CopyBufferRegion(readback, 0, &src.buffer, src_off, len);
+                wait_for_all(host, &self.list);
+            }
+        }
     }
 
     /// Emits a conservative command-list barrier when a draw input overlaps a
