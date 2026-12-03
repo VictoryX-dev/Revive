@@ -179,6 +179,13 @@ fn release_with<T>(this: This, recorded: Option<fn(This) -> u64>) -> u32 {
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
             let address = this as usize;
+            #[cfg(windows)]
+            if crate::prebuild_v2::on() {
+                // Invalidate any `CompactRecording` watching this guest COM
+                // object BEFORE unregistration or free, without ever inflating
+                // `Object::refs` or blocking guest `Release() == 0` (F-04).
+                crate::list::thin::on_guest_object_released(address);
+            }
             let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
             {
                 let mut data = private_data();

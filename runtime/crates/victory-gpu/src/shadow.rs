@@ -4161,7 +4161,14 @@ pub(crate) fn let_go_idle() {
     // free (or commit headroom), the section locks asking, the window
     // budget past calm, or the shared memory past its line.
     SWEEP_IDLE_MS.store(idle_ms, Ordering::Relaxed);
-    spares_tick(idle_ms <= 2_000 || keep != u64::MAX || shared_past, idle_ms);
+    let pressured = idle_ms <= 2_000 || keep != u64::MAX || shared_past;
+    spares_tick(pressured, idle_ms);
+    if crate::prebuild_v2::on() {
+        // Evict eligible idle closed recordings BEFORE checking
+        // `Arc::strong_count(s) == 1` below so released `RootSlots` windows can
+        // be reclaimed in this same sweep (F-10).
+        crate::list::sweep_idle_recordings(crate::host::moment(), pressured, false);
+    }
     let gone = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.

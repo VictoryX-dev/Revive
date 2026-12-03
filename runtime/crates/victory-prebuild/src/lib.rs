@@ -22,6 +22,7 @@
 
 pub mod backing;
 pub mod coherence;
+pub mod eviction;
 pub mod page_store;
 pub mod planner;
 pub mod template;
@@ -37,6 +38,7 @@ pub use backing::{
 pub use coherence::{
     AuthoritativeWrite, CoherenceTracker, InFlightReader, InputResolution, QueueId, WriteKind,
 };
+pub use eviction::{AdaptiveEvictionPolicy, EvictionPolicyConfig, RecordingEvictionState};
 pub use page_store::{
     BackingHint, CanonicalPageState, CanonicalSegment, ExecutionLease, GpuPageOwner,
     PageCopyOutcome, PageStore, PageStoreConfig, PageStoreMetrics, PageValidity, SegmentKey,

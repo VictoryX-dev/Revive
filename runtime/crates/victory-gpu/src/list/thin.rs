@@ -394,6 +394,9 @@ pub(crate) struct Recording {
     /// [`for_external`]; such recordings cannot be rematerialized purely from
     /// the thin word stream and stay pinned.
     external_touched: AtomicBool,
+    /// Set while a `victory-list-*` worker thread is asynchronously
+    /// rematerializing an idle-evicted closed recording off `victory-submit` (F-10).
+    rematerializing: AtomicBool,
     /// `VICTORY_SUBMIT_TAKE`: every vertex and index view the recording set
     /// (`None`: too many to keep), for each of its submissions.
     geometry: Mutex<Option<Vec<(u64, u64)>>>,
@@ -425,6 +428,7 @@ impl Recording {
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
             external_touched: AtomicBool::new(false),
+            rematerializing: AtomicBool::new(false),
             geometry: Mutex::new(Some(Vec::new())),
         }
     }
@@ -446,8 +450,32 @@ impl Recording {
         held(&self.inner).back as This
     }
 
-    /// Translates what there is.
+    /// Translates what there is, or asynchronously rematerializes an evicted
+    /// closed recording off the submitting lane (F-10).
     fn run(&self) {
+        if self.rematerializing.load(Acquire) {
+            let back = self.back();
+            if !back.is_null() {
+                super::prewarm_rematerialized(back);
+            }
+            let num = self.number.swap(0, AcqRel);
+            {
+                let mut inner = held(&self.inner);
+                inner.scheduled = false;
+                self.rematerializing.store(false, Release);
+                self.done.store(true, Release);
+            }
+            self.moved.notify_all();
+            let wake_first = crate::object::leave_once();
+            if wake_first {
+                crate::queue::line_moved();
+            }
+            translated(num);
+            if !wake_first {
+                crate::queue::line_moved();
+            }
+            return;
+        }
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
@@ -512,7 +540,10 @@ impl Drop for Recording {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
-            super::clear_compact_recording(inner.back as This);
+            // Clear `submitted`, `compact`, `uploads`, `earlier`, and `gate`
+            // BEFORE returning `inner.back` to LIFO `BACKS` so released
+            // recordings never linger inside pooled back lists (F-04).
+            super::clear_back_recording(inner.back as This);
             if !inner.closed {
                 // Left in the middle.
                 STATS[3].fetch_add(1, Relaxed);
@@ -594,8 +625,12 @@ pub(crate) fn translating_here() -> bool {
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
-/// out).
+/// out). If an idle-evicted closed recording needs rematerialization under
+/// `VICTORY_PREBUILD_V2=1`, schedules rematerialization asynchronously on the
+/// `victory-list-*` worker pool so `victory-submit` never stalls on full
+/// D3D12 command reconstruction (F-10).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
+    let v2 = crate::prebuild_v2::on();
     lists
         .iter()
         .filter(|l| !l.is_null())
@@ -605,7 +640,30 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             front.close();
             front.submitted = true;
             front.give_geometry();
-            front.recording.clone()
+            let recording = front.recording.clone()?;
+            if v2 && recording.done() {
+                let back = recording.back();
+                if !back.is_null() && super::needs_rematerialization(back) {
+                    let schedule = {
+                        let mut inner = held(&recording.inner);
+                        if !inner.scheduled && !recording.rematerializing.load(Acquire) {
+                            recording.rematerializing.store(true, Release);
+                            let num = begun(&recording);
+                            recording.number.store(num, Release);
+                            recording.done.store(false, Release);
+                            inner.scheduled = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if schedule {
+                        held(&READY).push_back(Arc::clone(&recording));
+                        WORK.notify_one();
+                    }
+                }
+            }
+            Some(recording)
         })
         .collect()
 }
@@ -1158,66 +1216,144 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     (calls, closed)
 }
 
+/// Failure modes when rematerializing an idle-evicted [`CompactRecording`] (F-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RematerializeError {
+    /// A guest COM object referenced by the compact stream was released by the
+    /// title after capture (`object::release_with` invalidated the watcher).
+    Invalidated,
+    /// Host GPU device is unavailable.
+    NoHost,
+    /// Host command list allocation (`fresh_list()`) failed even after recovery.
+    HostListAllocFailed,
+    /// Compact stream is empty or malformed (missing leading `RESET` or trailing `CLOSE`).
+    EmptyOrInvalidStream,
+}
+
+impl std::fmt::Display for RematerializeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalidated => write!(f, "referenced guest COM object was released"),
+            Self::NoHost => write!(f, "host D3D12 device is unavailable"),
+            Self::HostListAllocFailed => write!(f, "host command list allocation failed"),
+            Self::EmptyOrInvalidStream => write!(f, "compact stream missing RESET/CLOSE framing"),
+        }
+    }
+}
+
+/// Non-owning watcher registry mapping live guest COM object addresses to weak
+/// [`CompactRecording`] observers.
+///
+/// Never calls `object::add_ref_alive` and never alters guest COM refcounts or
+/// address-table retirement (F-04). When a guest object's refcount reaches 0 in
+/// `object::release_with`, [`on_guest_object_released`] marks watching compact
+/// recordings invalidated BEFORE unregistration or free.
+static COMPACT_WATCHERS: OnceLock<
+    std::sync::RwLock<std::collections::HashMap<usize, Vec<std::sync::Weak<CompactRecording>>>>,
+> = OnceLock::new();
+
+fn compact_watchers() -> &'static std::sync::RwLock<
+    std::collections::HashMap<usize, Vec<std::sync::Weak<CompactRecording>>>,
+> {
+    COMPACT_WATCHERS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+/// Notifies all compact recordings watching `address` that the guest COM object
+/// has reached refcount 0 (called from `object::release_with` BEFORE
+/// unregistration or drop — never delays guest `Release() == 0` or
+/// `shadow::unregister`, F-04).
+pub(crate) fn on_guest_object_released(address: usize) {
+    let Some(table) = COMPACT_WATCHERS.get() else {
+        return;
+    };
+    let watchers = {
+        let mut map = table.write().unwrap_or_else(|e| e.into_inner());
+        map.remove(&address)
+    };
+    if let Some(watchers) = watchers {
+        for weak in watchers {
+            if let Some(compact) = weak.upgrade() {
+                compact.invalidated.store(true, Release);
+            }
+        }
+    }
+}
+
 /// Compact persistent representation of a closed thin recording retained under
 /// `VICTORY_PREBUILD_V2=1` so idle closed command lists can release their heavy
 /// D3D12 host materialization (`HostList`, `RootSlots`, `RecordingDescriptors`,
 /// `Deferred` shadows, shared allocator `Use`) and safely rematerialize on
 /// demand if executed again.
 ///
-/// Lifetime safety: every title COM object (`This`) named by `words` is pinned
-/// via [`crate::object::add_ref_alive`] during the initial translation while
-/// `thin::UNTRANSLATED` guarantees the object has not been freed. If any
-/// referenced object has already reached refcount 0 (waiting in `object::DEFERRED`),
-/// capture aborts and the recording stays pinned with its materialized host
-/// resources — eliminating any possibility of use-after-free on rematerialization.
+/// Guest COM lifetime separation (F-04):
+/// * Holds **zero** guest COM `AddRef`s (`Object::refs` is never inflated, so
+///   guest `Release()` returns `0` and unregisters from `shadow::BUFFERS` /
+///   `resource::TEXTURES` immediately).
+/// * Watches every referenced guest COM address via [`COMPACT_WATCHERS`]; if
+///   any watched object is released by the guest, `invalidated` flips to `true`
+///   immediately, preventing idle eviction of a live `Materialized` payload and
+///   preventing UAF rematerialization against freed pointers.
 pub(super) struct CompactRecording {
     kind: u32,
     /// Flattened thin command stream with `UPLOAD` opcodes omitted (because
     /// `SubmittedRecording` retains guest `Upload` arenas persistently).
     words: Arc<[u64]>,
-    /// Live title COM objects pinned for the lifetime of this compact stream
-    /// and released via COM vtable slot 2 (`IUnknown::Release`) on drop.
-    held_objects: Vec<usize>,
+    /// Deduplicated guest COM object addresses watched via [`COMPACT_WATCHERS`].
+    watched_objects: Box<[usize]>,
+    /// Set to `true` by [`on_guest_object_released`] the instant any watched
+    /// guest COM object reaches refcount 0.
+    invalidated: AtomicBool,
 }
 
-// SAFETY: `words` is an immutable `Arc<[u64]>`; `held_objects` are VictoryX
-// COM objects whose `IUnknown::Release` is atomic and thread-safe.
+// SAFETY: `words` and `watched_objects` are immutable; `invalidated` is atomic.
 unsafe impl Send for CompactRecording {}
 unsafe impl Sync for CompactRecording {}
 
 impl Drop for CompactRecording {
     fn drop(&mut self) {
-        for &ptr in &self.held_objects {
-            release_com_object(ptr as This);
+        if self.watched_objects.is_empty() {
+            return;
         }
-    }
-}
-
-/// Invokes COM `IUnknown::Release` (vtable slot 2) on a pinned VictoryX object.
-fn release_com_object(object: This) {
-    if object.is_null() {
-        return;
-    }
-    // SAFETY: `object` was pinned via `object::add_ref_alive` while live.
-    unsafe {
-        let table = *(object as *const *const extern "system" fn(This) -> u32);
-        (*table.add(2))(object);
+        let Some(table) = COMPACT_WATCHERS.get() else {
+            return;
+        };
+        let mut map = table.write().unwrap_or_else(|e| e.into_inner());
+        for &addr in &self.watched_objects {
+            let empty = if let Some(list) = map.get_mut(&addr) {
+                list.retain(|w| w.strong_count() > 0);
+                list.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                map.remove(&addr);
+            }
+        }
     }
 }
 
 impl CompactRecording {
     /// Captures a compact persistent stream from `chunks` while all referenced
-    /// title objects are still protected by `thin::UNTRANSLATED`.
+    /// title objects are still protected by `thin::UNTRANSLATED` and
+    /// `VICTORY_RETIRE_BY_OWNER` (F-04).
     ///
-    /// Returns `None` if `chunks` is empty or if any referenced title COM object
-    /// has already reached refcount 0.
+    /// Returns `None` if `retire_by_owner` is disabled, `chunks` lacks valid
+    /// `RESET`..`CLOSE` framing, any descriptor record points to an invalid
+    /// resource, or any referenced guest COM object has already reached refcount 0.
     pub(super) fn build(kind: u32, chunks: &[Vec<u64>]) -> Option<Arc<Self>> {
+        // Without `VICTORY_RETIRE_BY_OWNER`, guest objects may be freed before
+        // async translation finishes (F-04).
+        if !crate::host::retire_by_owner() {
+            return None;
+        }
         let total_words: usize = chunks.iter().map(Vec::len).sum();
         if total_words == 0 {
             return None;
         }
         let mut object_ptrs = std::collections::HashSet::new();
         let mut flat = Vec::with_capacity(total_words);
+        let mut first_op: Option<u64> = None;
+        let mut last_op: Option<u64> = None;
         for chunk in chunks {
             let mut i = 0;
             while i < chunk.len() {
@@ -1234,51 +1370,103 @@ impl CompactRecording {
                 if op == UPLOAD {
                     continue;
                 }
-                collect_op_objects(op, w, &mut object_ptrs);
+                if first_op.is_none() {
+                    first_op = Some(op);
+                }
+                last_op = Some(op);
+                if !collect_op_objects(op, w, &mut object_ptrs) {
+                    return None;
+                }
                 flat.push(header);
                 flat.extend_from_slice(w);
             }
         }
-        let mut held_objects = Vec::with_capacity(object_ptrs.len());
-        for ptr in object_ptrs {
-            if crate::object::add_ref_alive(ptr as This) {
-                held_objects.push(ptr);
-            } else {
-                // An object referenced by this recording already dropped to 0
-                // refs (waiting in `object::DEFERRED`); roll back and pin the
-                // materialized host recording instead of risking a UAF later.
-                for held in held_objects {
-                    release_com_object(held as This);
-                }
+        // Validate `RESET`..`CLOSE` framing (F-05).
+        if first_op != Some(RESET) || last_op != Some(CLOSE) {
+            return None;
+        }
+        let mut watched: Vec<usize> = object_ptrs.into_iter().collect();
+        watched.sort_unstable();
+        let compact = Arc::new(Self {
+            kind,
+            words: flat.into(),
+            watched_objects: watched.into_boxed_slice(),
+            invalidated: AtomicBool::new(false),
+        });
+        // Two-step Dekker-ordered watch registration (F-04):
+        // 1. Register `Weak<CompactRecording>` in `COMPACT_WATCHERS` FIRST.
+        if !compact.watched_objects.is_empty() {
+            let mut map = compact_watchers().write().unwrap_or_else(|e| e.into_inner());
+            for &addr in &compact.watched_objects {
+                map.entry(addr).or_default().push(Arc::downgrade(&compact));
+            }
+        }
+        // 2. Verify every watched guest COM object still has `refs > 0` AFTER
+        //    registration. Because `thin::UNTRANSLATED` still protects objects
+        //    during this call, dereferencing `object::references` is sound; if
+        //    any object already hit 0 (or raced with `release_with` before
+        //    registration), abort and leave the recording pinned.
+        for &addr in &compact.watched_objects {
+            if compact.invalidated.load(Acquire) || crate::object::references(addr as This) == 0 {
                 crate::prebuild_v2::note_pinned_released_object();
                 return None;
             }
         }
         crate::prebuild_v2::note_compact_retained();
-        Some(Arc::new(Self {
-            kind,
-            words: flat.into(),
-            held_objects,
-        }))
+        Some(compact)
+    }
+
+    /// Returns `true` if any guest COM object referenced by this compact stream
+    /// has been released since capture (F-04).
+    #[inline]
+    pub(super) fn is_invalidated(&self) -> bool {
+        self.invalidated.load(Acquire)
     }
 
     /// Replays this compact command stream onto a fresh pooled `HostList` and
-    /// `draw::State`, resolving all loose/named backings against the current
-    /// canonical `PageStore` and `CoherenceTracker`.
-    pub(super) fn rematerialize(&self) -> Option<(Vec<Part>, crate::draw::State)> {
+    /// `draw::State`, failing explicitly instead of silently dropping commands
+    /// if the host list cannot be allocated or any watched object was released
+    /// (F-04, F-05).
+    pub(super) fn rematerialize(&self) -> Result<(Vec<Part>, crate::draw::State), RematerializeError> {
+        if self.is_invalidated() {
+            return Err(RematerializeError::Invalidated);
+        }
+        if self.words.is_empty() {
+            return Err(RematerializeError::EmptyOrInvalidStream);
+        }
+        let first_hdr = self.words[0];
+        let first_op = first_hdr & 0xffff;
+        let first_len = (first_hdr >> 16) as usize;
+        if first_op != RESET || 1 + first_len > self.words.len() {
+            return Err(RematerializeError::EmptyOrInvalidStream);
+        }
         let mut temp = super::boxed_for_rematerialize(self.kind)?;
         let temp_this: This = std::ptr::from_mut(temp.as_mut()).cast_const().cast();
-        let (_, closed) = translate(temp_this, &self.words, || false);
-        if !closed {
+        // Execute leading RESET first and verify `fresh_list()` succeeded
+        // BEFORE translating any commands so allocation failure never silently
+        // no-ops the recording (F-05).
+        let split = 1 + first_len;
+        let (_, closed_first) = translate(temp_this, &self.words[..split], || false);
+        if temp.host.is_none() {
+            return Err(RematerializeError::HostListAllocFailed);
+        }
+        let (_, closed_rest) = if !closed_first && split < self.words.len() {
+            translate(temp_this, &self.words[split..], || false)
+        } else {
+            (0, closed_first)
+        };
+        if !closed_rest {
             super::close_list(temp_this);
         }
-        let extracted = super::extract_materialized(&mut temp)?;
+        let extracted = super::extract_materialized(&mut temp)
+            .ok_or(RematerializeError::HostListAllocFailed)?;
         crate::prebuild_v2::note_rematerialized();
-        Some(extracted)
+        Ok(extracted)
     }
 
-    /// Compact word count retained for this recording (diagnostics/tests).
-    #[allow(dead_code)]
+    /// Compact word count retained for this recording (used by adaptive eviction
+    /// victim scoring, F-10).
+    #[inline]
     pub(super) fn word_count(&self) -> usize {
         self.words.len()
     }
@@ -1289,13 +1477,95 @@ impl CompactRecording {
         Arc::new(Self {
             kind,
             words: vec![RESET | (1u64 << 16), 0, CLOSE].into(),
-            held_objects: Vec::new(),
+            watched_objects: Box::new([]),
+            invalidated: AtomicBool::new(false),
         })
+    }
+
+    /// Test-only helper constructing a malformed compact recording lacking `RESET` (F-05).
+    #[cfg(test)]
+    pub(super) fn test_malformed_compact(kind: u32) -> Arc<Self> {
+        Arc::new(Self {
+            kind,
+            words: vec![CLOSE].into(),
+            watched_objects: Box::new([]),
+            invalidated: AtomicBool::new(false),
+        })
+    }
+
+    /// Test-only helper exercising the real [`CompactRecording::build`] path
+    /// over a `RESET` + `COPY_BUFFER(dst, 0, src, 0, 64)` + `CLOSE` stream (F-04).
+    #[cfg(test)]
+    pub(super) fn test_build_copy_buffer_compact(dst: This, src: This) -> Option<Arc<Self>> {
+        let stream = vec![
+            RESET | (1u64 << 16),
+            0,
+            (Plain::COPY_BUFFER as u64) | (5u64 << 16),
+            dst as u64,
+            0,
+            src as u64,
+            0,
+            64,
+            CLOSE,
+        ];
+        Self::build(0, &[stream])
+    }
+
+    /// Test-only helper verifying [`CompactRecording::build`] rejects malformed
+    /// streams (missing `RESET`, OOB `BARRIER` count, invalid `Barrier::kind > 2`,
+    /// and bogus `RtvRecord` pointers) without UB/UAF (F-04, F-05).
+    #[cfg(test)]
+    pub(super) fn test_rejects_malformed_streams() {
+        // Missing leading RESET
+        assert!(Self::build(0, &[vec![CLOSE]]).is_none());
+        // Missing trailing CLOSE
+        assert!(Self::build(0, &[vec![RESET | (1u64 << 16), 0]]).is_none());
+        // OOB BARRIER count (`n = 10` but only 2 payload words)
+        let oob_barrier = vec![
+            RESET | (1u64 << 16),
+            0,
+            BARRIER | (2u64 << 16),
+            10,
+            0,
+            CLOSE,
+        ];
+        assert!(Self::build(0, &[oob_barrier]).is_none());
+        // Invalid Barrier::kind == 99 (> 2)
+        let b = Barrier {
+            kind: 99,
+            flags: 0,
+            first: std::ptr::null(),
+            second: 0,
+            last: 0,
+        };
+        let mut bad_kind = vec![
+            RESET | (1u64 << 16),
+            0,
+            BARRIER | (((1 + size_of::<Barrier>().div_ceil(8)) as u64) << 16),
+            1,
+        ];
+        let bw = size_of::<Barrier>().div_ceil(8);
+        let at = bad_kind.len();
+        bad_kind.resize(at + bw, 0);
+        // SAFETY: copying POD `Barrier` bytes into freshly sized word buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                std::ptr::from_ref(&b).cast::<u8>(),
+                bad_kind.as_mut_ptr().add(at).cast::<u8>(),
+                size_of::<Barrier>(),
+            );
+        }
+        bad_kind.push(CLOSE);
+        assert!(Self::build(0, &[bad_kind]).is_none());
     }
 }
 
 /// Collects every non-null title COM `This` pointer referenced by opcode `op`.
-fn collect_op_objects(op: u64, w: &[u64], out: &mut std::collections::HashSet<usize>) {
+///
+/// Returns `false` if an opcode has malformed bounds or a copied `RtvRecord` /
+/// `DsvRecord` contains a stale non-resource handle (aborting compact capture
+/// cleanly without dereferencing invalid pointers — F-04).
+fn collect_op_objects(op: u64, w: &[u64], out: &mut std::collections::HashSet<usize>) -> bool {
     let mut note = |ptr: u64| {
         if ptr != 0 {
             out.insert(ptr as usize);
@@ -1345,18 +1615,32 @@ fn collect_op_objects(op: u64, w: &[u64], out: &mut std::collections::HashSet<us
             }
         }
         HEAPS => {
+            if 1usize.checked_add(n).is_none_or(|need| need > w.len()) {
+                return false;
+            }
             for &heap in w.iter().skip(1).take(n) {
                 note(heap);
             }
         }
         BARRIER => {
+            let barrier_words = size_of::<Barrier>().div_ceil(8);
+            let Some(need) = n.checked_mul(barrier_words).and_then(|m| m.checked_add(1)) else {
+                return false;
+            };
+            if need > w.len() {
+                return false;
+            }
             let ptr = at_or::<Barrier>(w, 1);
             if n > 0 && !ptr.is_null() {
-                // SAFETY: `BARRIER` wrote `n` `Barrier` structs starting at `w[1..]`.
+                // SAFETY: `1 + n * barrier_words <= w.len()` verified above.
                 let barriers = unsafe { std::slice::from_raw_parts(ptr, n) };
                 for b in barriers {
+                    // Only D3D12 transition (0), aliasing (1), and UAV (2)
+                    // barriers store resource pointers in `first`/`second` (F-04).
+                    if b.kind > 2 {
+                        return false;
+                    }
                     note(b.first as u64);
-                    // Aliasing barrier (`kind == 1`) holds a second resource pointer in `second`.
                     if b.kind == 1 {
                         note(b.second);
                     }
@@ -1372,7 +1656,11 @@ fn collect_op_objects(op: u64, w: &[u64], out: &mut std::collections::HashSet<us
                         let start = 3 + k * RECORD;
                         if start + RECORD <= w.len()
                             && let Some(rec) = crate::descriptor::rtv_record(w[start..].as_ptr() as u64)
+                            && !rec.resource.is_null()
                         {
+                            if !crate::resource::is_resource(rec.resource) {
+                                return false;
+                            }
                             note(rec.resource as u64);
                         }
                     }
@@ -1381,7 +1669,11 @@ fn collect_op_objects(op: u64, w: &[u64], out: &mut std::collections::HashSet<us
                     let start = 3 + n * RECORD;
                     if start + RECORD <= w.len()
                         && let Some(rec) = crate::descriptor::dsv_record(w[start..].as_ptr() as u64)
+                        && !rec.resource.is_null()
                     {
+                        if !crate::resource::is_resource(rec.resource) {
+                            return false;
+                        }
                         note(rec.resource as u64);
                     }
                 }
@@ -1390,14 +1682,22 @@ fn collect_op_objects(op: u64, w: &[u64], out: &mut std::collections::HashSet<us
         CLEAR_RTV => {
             if w.len() > RECORD
                 && let Some(rec) = crate::descriptor::rtv_record(w[1..].as_ptr() as u64)
+                && !rec.resource.is_null()
             {
+                if !crate::resource::is_resource(rec.resource) {
+                    return false;
+                }
                 note(rec.resource as u64);
             }
         }
         CLEAR_DSV => {
             if 3 + RECORD <= w.len()
                 && let Some(rec) = crate::descriptor::dsv_record(w[3..].as_ptr() as u64)
+                && !rec.resource.is_null()
             {
+                if !crate::resource::is_resource(rec.resource) {
+                    return false;
+                }
                 note(rec.resource as u64);
             }
         }
@@ -1413,6 +1713,7 @@ fn collect_op_objects(op: u64, w: &[u64], out: &mut std::collections::HashSet<us
         }
         _ => {}
     }
+    true
 }
 
 /// The table of a list whose calls are written down: that of the others with
