@@ -343,7 +343,9 @@ impl CanonicalSegment {
         outcome: PageCopyOutcome,
         bytes: Option<&[u8]>,
     ) -> u64 {
-        if let (Some(storage), Some(src)) = (&self.storage, bytes) {
+        if outcome == PageCopyOutcome::Complete
+            && let (Some(storage), Some(src)) = (&self.storage, bytes)
+        {
             let offset = local_page * PAGE_SIZE as usize;
             let mut dst = storage.lock().unwrap_or_else(|e| e.into_inner());
             let end = (offset + src.len()).min(dst.len());

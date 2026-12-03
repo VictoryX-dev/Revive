@@ -5725,13 +5725,61 @@ impl Shadow {
             tracing::warn!("VICTORY_WINDOWS_ORDERED: a submission's sends had no memory; its windows' bytes were written directly");
         });
         let data = self.data.load(Ordering::Acquire);
+        let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
         for &(a, b) in ranges.iter().filter(|r| r.0 < r.1 && r.1 <= self.len as usize) {
             ORDERED[6].fetch_add(1, Ordering::Relaxed);
             ORDERED[7].fetch_add((b - a) as u64, Ordering::Relaxed);
             // SAFETY: inside the window's mapping; title memory that is
-            // not there reads as zeros.
-            crate::host::copy_mapped(unsafe { data.add(a) }, (self.start as usize + a) as *const u8, b - a, false);
+            // not there reads as zeros (or preserves existing bytes under
+            // `VICTORY_NO_CACHE_ZEROS=1`).
+            let dst = unsafe { data.add(a) };
+            let src = (self.start as usize + a) as *const u8;
+            if no_cache_zeros {
+                if crate::host::copy_mapped_preserving_from(dst, src, dst.cast_const(), b - a) {
+                    crate::prebuild_v2::note_transient_zero();
+                    self.mark_pages_stale(self.start as usize + a, self.start as usize + b);
+                }
+            } else {
+                crate::host::copy_mapped(dst, src, b - a, false);
+            }
         }
+    }
+
+    /// Invalidates both per-page freshness stamps and cached whole-range
+    /// freshness entries covering guest byte interval `[from, to)`.
+    pub(crate) fn mark_pages_stale(&self, from: usize, to: usize) {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return;
+        }
+        let base = start / PAGE;
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let copied = &mut *copied;
+        victory_prebuild::transient_zero::invalidate_copied_state(
+            &mut copied.pages,
+            &mut copied.ranges,
+            base,
+            PAGE,
+            from,
+            to,
+        );
+    }
+
+    /// Returns a readable pointer to this ordered window's previous host bytes
+    /// at `[offset, offset + len)` so deferred `send::take` reads can preserve
+    /// prior bytes in unmapped holes under `VICTORY_NO_CACHE_ZEROS=1`.
+    pub(crate) fn ordered_fallback_ptr(&self, offset: usize, len: usize) -> Option<*const u8> {
+        if !self.ordered() || offset.saturating_add(len) > self.len as usize {
+            return None;
+        }
+        let data = self.data.load(Ordering::Acquire);
+        if data.is_null() {
+            return None;
+        }
+        // SAFETY: `offset + len <= self.len` and `self.ordered()` windows own
+        // a persistently mapped host buffer of `self.len` bytes.
+        Some(unsafe { data.add(offset).cast_const() })
     }
 
     /// Whether the window's bytes go up in the order of the submissions
@@ -5844,8 +5892,18 @@ impl Shadow {
             crate::host::geomtrace::took(self, Some((from, to)));
         }
         // Kept for its stores: compared, not copied whole (`VICTORY_UAV_KEEP`).
+        let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
+        let before_zeros = if no_cache_zeros {
+            crate::host::thread_source_zero_count()
+        } else {
+            0
+        };
         if self.keeps_card_stores() {
-            return self.take(from, to, true);
+            let n = self.take(from, to, true);
+            if no_cache_zeros && crate::host::thread_source_zero_count() != before_zeros {
+                crate::prebuild_v2::note_transient_zero();
+            }
+            return n;
         }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -5853,6 +5911,9 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         let traced = crate::late_refresh::before(self.read_here());
         self.copy(from, to);
+        if no_cache_zeros && crate::host::thread_source_zero_count() != before_zeros {
+            crate::prebuild_v2::note_transient_zero();
+        }
         #[cfg(feature = "diagnostics")]
         if let Some(before) = traced {
             crate::late_refresh::after(before, &[(from, to)]);
@@ -6075,16 +6136,32 @@ impl Shadow {
         if crate::host::geomtrace::on() {
             crate::host::geomtrace::taking(runs.iter().copied());
         }
+        let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
+        let run_spans: Vec<(usize, usize)> = if no_cache_zeros {
+            runs.iter().map(|&(a, b, _)| (a, b)).collect()
+        } else {
+            Vec::new()
+        };
         let (bytes, had_transient_zero) = self.take_all(runs);
-        let transient_zero = crate::prebuild_v2::no_cache_zeros() && had_transient_zero;
+        let transient_zero = no_cache_zeros && had_transient_zero;
         if transient_zero {
             crate::prebuild_v2::note_transient_zero();
-            for page in from / PAGE..=last {
-                let i = page - base;
-                if copied.pages.get(i).copied() == Some(now) {
-                    copied.pages[i] = 0;
-                }
+            let copied = &mut *copied;
+            for &(run_from, run_to) in &run_spans {
+                victory_prebuild::transient_zero::invalidate_copied_state(
+                    &mut copied.pages,
+                    &mut copied.ranges,
+                    base,
+                    PAGE,
+                    run_from,
+                    run_to,
+                );
             }
+            victory_prebuild::transient_zero::invalidate_overlapping_ranges(
+                &mut copied.ranges,
+                from,
+                to,
+            );
         }
         // `VICTORY_SUBMIT_TAKE`: the pages captured at the submit, over what
         // was just read (after every part of the take is done).
@@ -6252,6 +6329,7 @@ impl Shadow {
                 at = next;
             }
         }
+        let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
@@ -6259,8 +6337,20 @@ impl Shadow {
                     continue;
                 }
                 title.resize(to - from, 0);
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                // (Pages that are not there read as zeros, or preserve `held`
+                // bytes under `VICTORY_NO_CACHE_ZEROS=1` so VRAM is not clobbered.)
+                if no_cache_zeros {
+                    // SAFETY: `[from, to)` lies inside the copy's CPU side.
+                    let held_base = unsafe { self.twin().add(from - start).cast_const() };
+                    crate::host::copy_mapped_preserving_from(
+                        title.as_mut_ptr(),
+                        from as *const u8,
+                        held_base,
+                        to - from,
+                    );
+                } else {
+                    crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                }
                 let mut at = from;
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
@@ -6331,6 +6421,7 @@ impl Shadow {
         // CPU's side and the card's began as zeros both, and a shader may have
         // written the card's since.)
         let whole = !known && !self.keeps_card_stores() && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
@@ -6338,15 +6429,27 @@ impl Shadow {
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
                 let title = &mut title[..n];
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
                 // SAFETY: inside the mapping of the copy's CPU side, which
                 // nothing else reads or writes there (the card copies from
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.twin().add(at - start), n) };
+                // (Pages that are not there read as zeros, or preserve `held`
+                // bytes under `VICTORY_NO_CACHE_ZEROS=1` so unmapped holes
+                // never trigger `card_changed_runs` of zeros over GPU VRAM.)
+                let had_hole = if no_cache_zeros {
+                    crate::host::copy_mapped_preserving_from(
+                        title.as_mut_ptr(),
+                        at as *const u8,
+                        held.as_ptr(),
+                        n,
+                    )
+                } else {
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                    false
+                };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { refresh_runs(at, held, title) };
+                let runs = if whole && !had_hole { vec![(0, n)] } else { refresh_runs(at, held, title) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
@@ -6396,18 +6499,32 @@ impl Shadow {
         let mut n = [0u64; 4];
         // Offsets of the parts written (for the card with `2`).
         let mut wrote: Vec<(usize, usize)> = Vec::new();
+        let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
+        let mut any_hole = false;
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
             while at < to {
                 let len = (PAGE - at % PAGE).min(to - at);
                 let title = &mut title[..len];
-                // (Pages that are not there read as zeros, as in `copy`.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, len, false);
                 // SAFETY: inside the mapping of the copy's CPU side, which
                 // nothing else writes there (no shader's range holds it, and
                 // the parts of a refresh lie apart).
                 let held = unsafe { std::slice::from_raw_parts_mut(self.twin().add(at - start), len) };
+                // (Pages that are not there read as zeros, or preserve `held`
+                // under `VICTORY_NO_CACHE_ZEROS=1`.)
+                if no_cache_zeros {
+                    if crate::host::copy_mapped_preserving_from(
+                        title.as_mut_ptr(),
+                        at as *const u8,
+                        held.as_ptr(),
+                        len,
+                    ) {
+                        any_hole = true;
+                    }
+                } else {
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, len, false);
+                }
                 let parts = differing_parts(at, title, held);
                 n[0] += len as u64;
                 let differ: usize = parts.iter().map(|&(a, b)| b - a).sum();
@@ -6430,8 +6547,8 @@ impl Shadow {
         // (A snapshot taken meanwhile is told as before: it is cheap, and a
         // part left alone did not change.)
         self.changed(from - start, to - start);
-        if mode == GuardDiff::Card {
-            // Only what changed goes up (see the switch).
+        if mode == GuardDiff::Card || (any_hole && mode != GuardDiff::Audit) {
+            // Only what changed goes up (see the switch, or preserving holes).
             let sent: u64 = wrote.iter().map(|r| (r.1 - r.0) as u64).sum();
             GUARD_DIFF[4].fetch_add((to - from) as u64 - sent, Ordering::Relaxed);
             self.card_changed_runs(wrote.into_iter());
@@ -6483,13 +6600,26 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.twin().add(from - start) };
+        let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
                 // SAFETY: inside the mapping, as above.
-                crate::host::copy_mapped(unsafe { self.twin().add(a) }, (start + a) as *const u8, b - a, false);
+                let dst = unsafe { self.twin().add(a) };
+                if no_cache_zeros {
+                    crate::host::copy_mapped_preserving_from(
+                        dst,
+                        (start + a) as *const u8,
+                        dst.cast_const(),
+                        b - a,
+                    );
+                } else {
+                    crate::host::copy_mapped(dst, (start + a) as *const u8, b - a, false);
+                }
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
+        } else if no_cache_zeros {
+            crate::host::copy_mapped_preserving_from(at, from as *const u8, at.cast_const(), to - from);
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }
@@ -6693,7 +6823,17 @@ impl Shadow {
             return self.data.load(Ordering::Acquire);
         };
         crate::host::name(&buffer, || format!("title buffer {:#x}+{:#x} (made on its first write)", self.start, self.len));
+        let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
+        let before_zeros = if no_cache_zeros {
+            crate::host::thread_source_zero_count()
+        } else {
+            0
+        };
         crate::host::copy_mapped(data, self.start as usize as *const u8, self.len as usize, false);
+        if no_cache_zeros && crate::host::thread_source_zero_count() != before_zeros {
+            crate::prebuild_v2::note_transient_zero();
+            self.mark_pages_stale(self.start as usize, (self.start + self.len) as usize);
+        }
         // The pointer first, then the buffer: whoever finds the buffer finds
         // the pointer too.
         self.data.store(data, Ordering::Release);

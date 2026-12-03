@@ -829,7 +829,6 @@ impl SubmissionPlanner {
                     complete += 1;
                 }
                 PageCopyOutcome::TransientZero => {
-                    buf.fill(0);
                     page_store.note_transient_zero();
                     job.segment.commit_page_refresh(
                         job.local_page,
@@ -837,7 +836,7 @@ impl SubmissionPlanner {
                         job.watch_gen,
                         job.mapping_gen,
                         PageCopyOutcome::TransientZero,
-                        Some(&buf),
+                        None,
                     );
                     for sib in &siblings {
                         let sib_local = ((page_addr - sib.base_addr) / PAGE_SIZE) as usize;
@@ -847,7 +846,7 @@ impl SubmissionPlanner {
                             job.watch_gen,
                             job.mapping_gen,
                             PageCopyOutcome::TransientZero,
-                            Some(&buf),
+                            None,
                         );
                     }
                     transient_zero += 1;

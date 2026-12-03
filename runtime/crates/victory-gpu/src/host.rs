@@ -13852,18 +13852,45 @@ pub(crate) fn copy_into_title(writer: crate::writes::Writer, dst: *mut u8, src: 
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    let _ = copy_mapped_impl(dst, src, len, title_dst, None);
+}
+
+/// Like [`copy_mapped`] for host destinations (`!title_dst`), except when a
+/// whole bulk read fails because some guest pages are unmapped or concurrently
+/// remapped, unmapped regions/4 KiB holes preserve bytes from `fallback` (or
+/// leave `dst` untouched in place when `fallback == dst`) instead of writing
+/// zeros over authoritative GPU or prior CPU data.
+///
+/// On the happy path (whole bulk read succeeds), performs zero extra copies.
+/// Returns `true` if the bulk read failed and fell back to sparse/piece reads.
+pub(crate) fn copy_mapped_preserving_from(
+    dst: *mut u8,
+    src: *const u8,
+    fallback: *const u8,
+    len: usize,
+) -> bool {
+    copy_mapped_impl(dst, src, len, false, Some(fallback))
+}
+
+fn copy_mapped_impl(
+    dst: *mut u8,
+    src: *const u8,
+    len: usize,
+    title_dst: bool,
+    fallback: Option<*const u8>,
+) -> bool {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
             // SAFETY: timing only: the caller vouches for the source.
             unsafe { std::ptr::copy(src, dst, len) };
-            return;
+            return false;
         }
-        2 => return,
+        2 => return false,
         _ => {}
     }
     if len == 0 {
-        return;
+        return false;
     }
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
@@ -13876,7 +13903,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let ask_first = title_dst
         && *ASK.get_or_init(|| std::env::var_os("VICTORY_COPY_ASK").is_some_and(|v| v == "1"));
     if ask_first && !crate::texture::committed(dst, len) {
-        return;
+        return false;
     }
     // The kernel writes the destination: it must not be guarded. With
     // `VICTORY_COPY_MEMORY_AS_COPY` it stays unguarded until the copy is done
@@ -13918,14 +13945,14 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {
-        return;
+        return false;
     }
     // The copy failed: a source page is not there, or the destination is
     // not all mapped. Then the destination stays as it is (the kernel may
     // have written its first pages).
     if title_dst && !ask_first && !crate::texture::committed(dst, len) {
         crate::watch::lost("a copy of the title's", dst as usize, len);
-        return;
+        return false;
     }
     if !title_dst {
         SOURCE_ZEROS.fetch_add(1, Ordering::Relaxed);
@@ -13935,9 +13962,10 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
     #[cfg(feature = "diagnostics")]
     let sparse = std::time::Instant::now();
-    read_unread(src, dst, len, title_dst);
+    read_unread_with_fallback(src, dst, len, title_dst, fallback);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+    !title_dst
 }
 
 /// Monotonic counter incremented whenever a source read (`!title_dst`) in
@@ -14004,11 +14032,22 @@ fn source_read_again(
 /// What [`copy_mapped`] reads when it could not read `len` bytes whole:
 /// what is there, zeros for the rest (a big source skips the holes Windows
 /// reports; others go piece by piece).
+#[cfg_attr(not(test), allow(dead_code))]
 fn read_unread(src: *const u8, dst: *mut u8, len: usize, title_dst: bool) {
+    read_unread_with_fallback(src, dst, len, title_dst, None);
+}
+
+fn read_unread_with_fallback(
+    src: *const u8,
+    dst: *mut u8,
+    len: usize,
+    title_dst: bool,
+    fallback: Option<*const u8>,
+) {
     if !title_dst && len >= 64 << 10 {
-        read_sparse(src, dst, len);
+        read_sparse(src, dst, len, fallback);
     } else {
-        read_pieces(src, dst, len);
+        read_pieces(src, dst, len, fallback);
     }
 }
 
@@ -14054,9 +14093,24 @@ fn source_reads_line(frames: f64) {
     );
 }
 
+/// Fills an unmapped hole `[to, to + n)` either from `fallback` at `offset`
+/// (leaving `to` untouched when `fallback == dst`) or with zeros.
+#[inline]
+fn fill_hole(to: *mut u8, offset: usize, n: usize, fallback: Option<*const u8>, dst: *mut u8) {
+    if let Some(fb) = fallback {
+        if fb != dst.cast_const() {
+            // SAFETY: caller guarantees `fallback` spans at least `len` readable
+            // bytes and `to` spans `n` writable host bytes.
+            unsafe { std::ptr::copy_nonoverlapping(fb.wrapping_add(offset), to, n) };
+        }
+    } else {
+        zero(to, n);
+    }
+}
+
 /// After a failed bulk read into host memory, skip contiguous holes. Never
 /// cache the query across copies: the title may remap the same address.
-fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
+fn read_sparse(src: *const u8, dst: *mut u8, len: usize, fallback: Option<*const u8>) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
     };
@@ -14065,40 +14119,50 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let at = src.wrapping_add(offset);
         let to = dst.wrapping_add(offset);
         let remaining = len - offset;
+        let sub_fallback = fallback.map(|fb| fb.wrapping_add(offset));
         // SAFETY: the query inspects an address and fills a local structure.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
             .saturating_sub(at as usize).min(remaining);
         if size != size_of_val(&info) || n == 0 {
-            read_pieces(at, to, remaining);
+            read_pieces(at, to, remaining, sub_fallback);
             break;
         }
         if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
-            // SAFETY: this path is only used with a writable host destination.
-            unsafe { to.write_bytes(0, n) };
+            if let Some(fb) = fallback {
+                if fb != dst.cast_const() {
+                    // SAFETY: `to` is a writable host destination and `fb` spans `len` bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(fb.wrapping_add(offset), to, n) };
+                }
+            } else {
+                // SAFETY: this path is only used with a writable host destination.
+                unsafe { to.write_bytes(0, n) };
+            }
         } else if !read(at, to, n) {
             // A mapping may change between query and read.
-            read_pieces(at, to, n);
+            read_pieces(at, to, n, sub_fallback);
         }
         offset += n;
     }
 }
 
-fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
+fn read_pieces(src: *const u8, dst: *mut u8, len: usize, fallback: Option<*const u8>) {
     // Something is unmapped: page by page (64 KiB, then 4 KiB in a piece
-    // that fails), zeros for what cannot be read.
+    // that fails), zeros (or `fallback` bytes) for what cannot be read.
     for_pieces(src as usize, len, 64 << 10, |at, n| {
-        let to = dst.wrapping_add(at - src as usize);
+        let off = at - src as usize;
+        let to = dst.wrapping_add(off);
         if !read(at as *const u8, to, n) {
             for_pieces(at, n, 4 << 10, |at, n| {
-                let to = dst.wrapping_add(at - src as usize);
+                let off = at - src as usize;
+                let to = dst.wrapping_add(off);
                 if !read(at as *const u8, to, n) {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
-                    zero(to, n);
+                    fill_hole(to, off, n, fallback, dst);
                 }
             });
         }

@@ -1045,3 +1045,59 @@ fn adversarial_cross_segment_hint_validation_detects_second_cell_remap() {
         plan2.executions[0].bindings[0]
     );
 }
+
+/// Adversarial Test 9 (F-06):
+/// Authoritative GPU-written bytes in a page MUST NOT be clobbered with zeros
+/// when a concurrent guest remap triggers `PageCopyOutcome::TransientZero`.
+#[test]
+fn adversarial_transient_zero_preserves_gpu_written_storage() {
+    let rt = PrebuildRuntime::new(PageStoreConfig {
+        allocate_cpu_storage: true,
+        idle_submission_threshold: 16,
+    });
+    let watch = TestWatch::new(1);
+    let mem = CountingGuestMem::new();
+    let addr = SEGMENT_BYTES * 60;
+    let page = addr / PAGE_SIZE;
+
+    // 1. Initial clean load + GPU write populating authoritative `0xEE` bytes.
+    let seg = rt
+        .page_store
+        .get_or_create_loose_segment(addr, |a| 0x8000_0000_0000 + a);
+    let gpu_bytes = vec![0xEEu8; PAGE_SIZE as usize];
+    seg.commit_page_refresh(
+        0,
+        victory_prebuild::FULL_SUBPAGE_MASK,
+        1,
+        0,
+        PageCopyOutcome::Complete,
+        Some(&gpu_bytes),
+    );
+    seg.mark_gpu_written(addr, addr + PAGE_SIZE, seg.id, 7, 7);
+    assert_eq!(seg.read_storage(0, 16).unwrap(), vec![0xEEu8; 16]);
+
+    // 2. Concurrent guest remap causes `TransientZero` on the page.
+    watch.mark_dirty_range(addr, PAGE_SIZE);
+    mem.set_transient(page, true);
+    let mut b = TemplateBuilder::new();
+    b.record_read(addr, PAGE_SIZE);
+    let tmpl = b.finish();
+    let mut scratch = PlannerScratch::default();
+    let plan = rt.plan_submission(&[Arc::clone(&tmpl)], &watch, None, &mut scratch, |a| {
+        0x8000_0000_0000 + a
+    });
+    let (_committed, (complete, tz, _)) = rt.execute_and_commit(plan, &[tmpl], &mem);
+    assert_eq!((complete, tz), (0, 1));
+
+    // Authoritative GPU bytes `0xEE` MUST remain intact (never overwritten with `0x00`),
+    // while validity is `TransientZero` so the next clean refresh will re-read.
+    assert_eq!(
+        seg.read_storage(0, 16).unwrap(),
+        vec![0xEEu8; 16],
+        "TransientZero overwrote authoritative GPU bytes with zeros (F-06)"
+    );
+    assert!(matches!(
+        seg.page_state(0).unwrap().validity,
+        PageValidity::TransientZero { .. }
+    ));
+}

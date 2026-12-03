@@ -397,14 +397,20 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut from_title: Vec<(usize, usize, usize)> = Vec::new();
+    let mut from_title: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for (((_, ranges), copy), &(from, direct)) in dirty.iter().zip(&copies).zip(&sources) {
-        let runs = copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n));
+    for (shadow_idx, (((_, ranges), copy), &(from, direct))) in
+        dirty.iter().zip(&copies).zip(&sources).enumerate()
+    {
         if direct {
-            from_title.extend(runs);
+            from_title.extend(
+                copy.runs
+                    .iter()
+                    .map(|&(a, to, n)| (shadow_idx, a, from + a, memory.data + to as usize, n)),
+            );
             continue;
         }
+        let runs = copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n));
         moves.extend(runs);
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
@@ -444,12 +450,30 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     // provenance. With the trace off nothing is gathered.
     #[cfg(feature = "diagnostics")]
     let traced = (!from_title.is_empty() && crate::late_refresh::on())
-        .then(|| from_title.iter().map(|&(from, _, n)| (from, from + n)).collect::<Vec<_>>())
+        .then(|| from_title.iter().map(|&(_, _, from, _, n)| (from, from + n)).collect::<Vec<_>>())
         .and_then(|runs| Some((crate::late_refresh::before(true)?, runs)));
     // (Title memory may have pages unmapped since: they read as zeros, as
-    // in a refresh.)
-    for (from, to, n) in from_title {
-        crate::host::copy_mapped(to as *mut u8, from as *const u8, n, false);
+    // in a refresh. Under `VICTORY_NO_CACHE_ZEROS=1`, ordered windows preserve
+    // their previous host bytes in unmapped holes and both `ordered()` and
+    // `card_direct()` copies invalidate their cached page & range freshness.)
+    let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
+    for (shadow_idx, offset_a, from, to, n) in from_title {
+        if no_cache_zeros {
+            let shadow = &dirty[shadow_idx].0;
+            let had_hole = if let Some(fallback) = shadow.ordered_fallback_ptr(offset_a, n) {
+                crate::host::copy_mapped_preserving_from(to as *mut u8, from as *const u8, fallback, n)
+            } else {
+                let before = crate::host::thread_source_zero_count();
+                crate::host::copy_mapped(to as *mut u8, from as *const u8, n, false);
+                crate::host::thread_source_zero_count() != before
+            };
+            if had_hole {
+                crate::prebuild_v2::note_transient_zero();
+                shadow.mark_pages_stale(from, from + n);
+            }
+        } else {
+            crate::host::copy_mapped(to as *mut u8, from as *const u8, n, false);
+        }
     }
     #[cfg(feature = "diagnostics")]
     if let Some((before, runs)) = traced {

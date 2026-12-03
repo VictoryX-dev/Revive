@@ -24,6 +24,7 @@ pub mod coherence;
 pub mod page_store;
 pub mod planner;
 pub mod template;
+pub mod transient_zero;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

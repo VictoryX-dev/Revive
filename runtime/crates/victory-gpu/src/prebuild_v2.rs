@@ -58,6 +58,32 @@ pub fn on() -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_NO_CACHE_ZEROS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// RAII thread-local override for [`no_cache_zeros`] in unit/integration tests
+/// so CI runs can exercise `VICTORY_NO_CACHE_ZEROS=1` without mutating process
+/// environment variables or racing with parallel test threads.
+#[cfg(test)]
+pub(crate) struct ScopedNoCacheZeros(Option<bool>);
+
+#[cfg(test)]
+impl ScopedNoCacheZeros {
+    pub(crate) fn enable() -> Self {
+        let prev = TEST_NO_CACHE_ZEROS.with(|c| c.replace(Some(true)));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedNoCacheZeros {
+    fn drop(&mut self) {
+        TEST_NO_CACHE_ZEROS.with(|c| c.set(self.0));
+    }
+}
+
 /// Whether transient zero-filled guest reads during concurrent remaps are
 /// prevented from being stamped fresh into shadow page tables
 /// (`VICTORY_NO_CACHE_ZEROS=1`, or implied by `VICTORY_PREBUILD_V2=1`).
@@ -67,6 +93,10 @@ pub fn on() -> bool {
 /// diagnostics builds so the transient-zero correctness fix can be validated
 /// independently of the broader Prebuild v2 architecture.
 pub fn no_cache_zeros() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_NO_CACHE_ZEROS.with(std::cell::Cell::get) {
+        return forced;
+    }
     if on() {
         return true;
     }
