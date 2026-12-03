@@ -26,11 +26,24 @@
 //!   - [`InputResolution::RequiresSync`] when a partial GPU write or mixed
 //!     producer range overlaps the consumer and requires synchronization/merge.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::page_store::BackingId;
+
+/// Logical command queue identity (Direct, Compute, Copy, or custom title queue).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct QueueId(pub u32);
+
+impl QueueId {
+    /// Primary graphics / direct queue (`D3D12_COMMAND_LIST_TYPE_DIRECT = 0`).
+    pub const DIRECT: Self = Self(0);
+    /// Async compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE = 2`).
+    pub const COMPUTE: Self = Self(2);
+    /// Copy / DMA queue (`D3D12_COMMAND_LIST_TYPE_COPY = 3`).
+    pub const COPY: Self = Self(3);
+}
 
 /// Classification of the producer that wrote a guest byte interval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +66,8 @@ pub struct AuthoritativeWrite {
     pub backing_gpu_va: u64,
     /// Monotonic version assigned when this write was recorded.
     pub write_version: u64,
+    /// Logical queue that produced this write.
+    pub producer_queue: QueueId,
     /// Submission that produced this write (0 if recorded in-list before submit).
     pub submission_id: u64,
     /// GPU fence at which this write lands and is merged back (0 if in-list / pending).
@@ -82,27 +97,46 @@ impl AuthoritativeWrite {
     }
 }
 
+/// An active in-flight GPU reader over `[guest_start, guest_end)` on `queue`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InFlightReader {
+    pub queue: QueueId,
+    pub fence: u64,
+    pub guest_start: u64,
+    pub guest_end: u64,
+}
+
 /// Resolution result for a draw or dispatch input `[guest_addr, guest_addr + len)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputResolution {
     /// No newer external GPU writer covers this range; use the default canonical backing.
     UseDefault,
-    /// An exact authoritative GPU writer backing covers the entire requested range.
+    /// An exact authoritative GPU writer backing covers the entire requested range
+    /// and is synchronized with the consuming queue.
     AliasToWriter(AuthoritativeWrite),
-    /// One or more GPU writes partially overlap this range or span multiple
-    /// distinct backings; synchronization/merge is required before reading.
+    /// One or more GPU writes partially overlap this range, span multiple
+    /// distinct backings, or originate from an unsynchronized producer queue;
+    /// synchronization/merge is required before reading.
     RequiresSync {
         overlapping: Vec<AuthoritativeWrite>,
     },
 }
 
-/// Interval-partitioned coherence table tracking authoritative GPU writes.
+/// Interval-partitioned coherence table tracking authoritative GPU writes,
+/// cross-queue synchronization watermarks, and active in-flight readers.
 ///
 /// Invariant: entries in `intervals` (keyed by `guest_start`) are strictly
 /// non-overlapping and non-empty (`guest_start < guest_end`).
 pub struct CoherenceTracker {
     next_version: AtomicU64,
     intervals: RwLock<BTreeMap<u64, AuthoritativeWrite>>,
+    /// Highest `producer_fence` on `producer_queue` that `consumer_queue` has
+    /// explicitly waited for via a queue fence wait (`(consumer_queue, producer_queue) -> fence`).
+    queue_sync: RwLock<HashMap<(QueueId, QueueId), u64>>,
+    /// Highest completed (landed) fence per queue.
+    queue_completed: RwLock<HashMap<QueueId, u64>>,
+    /// Active in-flight reader ranges for detecting reader/writer overlap hazards.
+    in_flight_readers: RwLock<Vec<InFlightReader>>,
 }
 
 impl Default for CoherenceTracker {
@@ -116,6 +150,9 @@ impl CoherenceTracker {
         Self {
             next_version: AtomicU64::new(1),
             intervals: RwLock::new(BTreeMap::new()),
+            queue_sync: RwLock::new(HashMap::new()),
+            queue_completed: RwLock::new(HashMap::new()),
+            in_flight_readers: RwLock::new(Vec::new()),
         }
     }
 
@@ -125,13 +162,42 @@ impl CoherenceTracker {
         self.next_version.load(Ordering::Acquire)
     }
 
-    /// Records a GPU write over `[start, start + len)` into `backing_id`.
+    /// Records a GPU write over `[start, start + len)` into `backing_id` on
+    /// [`QueueId::DIRECT`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_gpu_write(
+        &self,
+        start: u64,
+        len: u64,
+        backing_id: BackingId,
+        backing_base: u64,
+        backing_gpu_va: u64,
+        submission_id: u64,
+        fence: u64,
+        kind: WriteKind,
+    ) -> u64 {
+        self.record_gpu_write_on_queue(
+            QueueId::DIRECT,
+            start,
+            len,
+            backing_id,
+            backing_base,
+            backing_gpu_va,
+            submission_id,
+            fence,
+            kind,
+        )
+    }
+
+    /// Records a GPU write over `[start, start + len)` into `backing_id` on
+    /// `producer_queue`.
     ///
     /// Any existing intervals overlapping `[start, end)` are cleanly split or
     /// replaced so untouched neighboring bytes retain their prior writer.
     #[allow(clippy::too_many_arguments)]
-    pub fn record_gpu_write(
+    pub fn record_gpu_write_on_queue(
         &self,
+        producer_queue: QueueId,
         start: u64,
         len: u64,
         backing_id: BackingId,
@@ -159,12 +225,91 @@ impl CoherenceTracker {
                 backing_base,
                 backing_gpu_va,
                 write_version: version,
+                producer_queue,
                 submission_id,
                 fence,
                 kind,
             },
         );
         version
+    }
+
+    /// Records a cross-queue synchronization edge: `consumer_queue` has waited
+    /// on `producer_queue` through `producer_fence`, making all writes on
+    /// `producer_queue` with `fence <= producer_fence` visible to `consumer_queue`.
+    pub fn record_queue_sync(
+        &self,
+        producer_queue: QueueId,
+        producer_fence: u64,
+        consumer_queue: QueueId,
+    ) {
+        let mut sync = self.queue_sync.write().unwrap_or_else(|e| e.into_inner());
+        let entry = sync.entry((consumer_queue, producer_queue)).or_insert(0);
+        *entry = (*entry).max(producer_fence);
+    }
+
+    /// Registers an active in-flight GPU reader on `queue` for `[start, start + len)`.
+    pub fn register_in_flight_reader(&self, queue: QueueId, fence: u64, start: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let Some(end) = start.checked_add(len) else {
+            return;
+        };
+        self.in_flight_readers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(InFlightReader {
+                queue,
+                fence,
+                guest_start: start,
+                guest_end: end,
+            });
+    }
+
+    /// Returns all active in-flight readers overlapping `[start, start + len)`
+    /// that have not yet been synchronized with `writer_queue` (or any reader on
+    /// any queue when `writer_queue` is `None`, e.g., a CPU writer).
+    pub fn overlapping_in_flight_readers(
+        &self,
+        start: u64,
+        len: u64,
+        writer_queue: Option<QueueId>,
+    ) -> Vec<InFlightReader> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let Some(end) = start.checked_add(len) else {
+            return Vec::new();
+        };
+        let sync = self.queue_sync.read().unwrap_or_else(|e| e.into_inner());
+        let completed = self.queue_completed.read().unwrap_or_else(|e| e.into_inner());
+        let readers = self
+            .in_flight_readers
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        readers
+            .iter()
+            .copied()
+            .filter(|r| {
+                if r.guest_end <= start || r.guest_start >= end {
+                    return false;
+                }
+                if completed.get(&r.queue).is_some_and(|&done| r.fence <= done) {
+                    return false;
+                }
+                match writer_queue {
+                    // Same queue executes in FIFO order.
+                    Some(wq) if wq == r.queue => false,
+                    // Another queue that has already waited past the reader's fence.
+                    Some(wq) => sync
+                        .get(&(wq, r.queue))
+                        .is_none_or(|&waited| waited < r.fence),
+                    // CPU writer conflicts with any uncompleted GPU reader.
+                    None => true,
+                }
+            })
+            .collect()
     }
 
     /// Records a CPU overwrite (e.g. `Step::Copy` or write-watch dirtying after
@@ -191,12 +336,43 @@ impl CoherenceTracker {
         Self::carve_out(&mut map, start, end);
     }
 
-    /// Retires GPU write intervals whose producing fence has completed and been
-    /// landed back into canonical/title memory (`write.fence != 0 && write.fence <= completed_fence`).
+    /// Retires GPU write intervals and in-flight readers across all queues
+    /// whose fence has completed (`fence != 0 && fence <= completed_fence`).
     pub fn retire_through(&self, completed_fence: u64) -> usize {
+        {
+            let mut readers = self
+                .in_flight_readers
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            readers.retain(|r| r.fence == 0 || r.fence > completed_fence);
+        }
         let mut map = self.intervals.write().unwrap_or_else(|e| e.into_inner());
         let before = map.len();
         map.retain(|_, w| w.fence == 0 || w.fence > completed_fence);
+        before - map.len()
+    }
+
+    /// Retires GPU write intervals and in-flight readers on a specific `queue`
+    /// through `completed_fence` (supporting independent per-queue fence timelines).
+    pub fn retire_queue_through(&self, queue: QueueId, completed_fence: u64) -> usize {
+        {
+            let mut done = self
+                .queue_completed
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = done.entry(queue).or_insert(0);
+            *entry = (*entry).max(completed_fence);
+        }
+        {
+            let mut readers = self
+                .in_flight_readers
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            readers.retain(|r| r.queue != queue || r.fence == 0 || r.fence > completed_fence);
+        }
+        let mut map = self.intervals.write().unwrap_or_else(|e| e.into_inner());
+        let before = map.len();
+        map.retain(|_, w| w.producer_queue != queue || w.fence == 0 || w.fence > completed_fence);
         before - map.len()
     }
 
@@ -212,12 +388,26 @@ impl CoherenceTracker {
         }
     }
 
-    /// Resolves the authoritative backing for draw input `[address, address + len)`.
+    /// Resolves the authoritative backing for draw input `[address, address + len)`
+    /// on [`QueueId::DIRECT`].
     pub fn resolve_draw_input(
         &self,
         address: u64,
         len: u64,
         default_backing: BackingId,
+    ) -> InputResolution {
+        self.resolve_draw_input_on_queue(address, len, default_backing, QueueId::DIRECT)
+    }
+
+    /// Resolves the authoritative backing for draw input `[address, address + len)`
+    /// consumed by `consumer_queue`, verifying cross-queue fence ordering when
+    /// the producer ran on a different queue.
+    pub fn resolve_draw_input_on_queue(
+        &self,
+        address: u64,
+        len: u64,
+        default_backing: BackingId,
+        consumer_queue: QueueId,
     ) -> InputResolution {
         if len == 0 {
             return InputResolution::UseDefault;
@@ -230,31 +420,55 @@ impl CoherenceTracker {
         if overlapping.is_empty() {
             return InputResolution::UseDefault;
         }
+        let sync = self.queue_sync.read().unwrap_or_else(|e| e.into_inner());
+        let completed = self.queue_completed.read().unwrap_or_else(|e| e.into_inner());
+        let is_visible = |w: &AuthoritativeWrite| -> bool {
+            if w.producer_queue == consumer_queue {
+                return true;
+            }
+            if w.fence == 0 {
+                // Pending unsubmitted write on another queue: never visible yet.
+                return false;
+            }
+            if completed
+                .get(&w.producer_queue)
+                .is_some_and(|&done| w.fence <= done)
+            {
+                return true;
+            }
+            sync.get(&(consumer_queue, w.producer_queue))
+                .is_some_and(|&waited| waited >= w.fence)
+        };
         if overlapping.len() == 1 {
             let w = overlapping[0];
+            if !is_visible(&w) {
+                return InputResolution::RequiresSync { overlapping };
+            }
             if w.backing_id == default_backing {
                 return InputResolution::UseDefault;
             }
-            // Exact full GPU copy covering the entire consumer range can safely
-            // alias directly to the writer's backing without a CPU round-trip.
-            if w.kind == WriteKind::ExactGpuCopy && w.covers(address, len) {
-                return InputResolution::AliasToWriter(w);
-            }
-            // A full shader UAV write into another backing also makes that backing
-            // authoritative for the full range, provided the consumer range is
-            // wholly contained and no other backing wrote part of it.
-            if w.kind == WriteKind::GpuShaderUav && w.covers(address, len) {
+            if matches!(w.kind, WriteKind::ExactGpuCopy | WriteKind::GpuShaderUav)
+                && w.covers(address, len)
+            {
                 return InputResolution::AliasToWriter(w);
             }
         }
-        // Multiple disjoint writers or partial overlap with the default backing:
-        // caller must synchronize / merge rather than silently reading stale bytes.
+        // Multiple disjoint writers, unsynchronized cross-queue producer, or
+        // partial overlap with the default backing: caller must synchronize / merge.
         InputResolution::RequiresSync { overlapping }
     }
 
     /// Returns the number of currently tracked active write intervals.
     pub fn active_interval_count(&self) -> usize {
         self.intervals
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Returns the number of currently tracked active in-flight readers.
+    pub fn active_reader_count(&self) -> usize {
+        self.in_flight_readers
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .len()

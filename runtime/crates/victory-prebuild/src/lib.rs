@@ -28,7 +28,9 @@ pub mod template;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub use coherence::{AuthoritativeWrite, CoherenceTracker, InputResolution, WriteKind};
+pub use coherence::{
+    AuthoritativeWrite, CoherenceTracker, InFlightReader, InputResolution, QueueId, WriteKind,
+};
 pub use page_store::{
     BackingHint, BackingId, CanonicalPageState, CanonicalSegment, ExecutionLease,
     FULL_SUBPAGE_MASK, GpuPageOwner, PAGE_SIZE, PageCopyOutcome, PageStore, PageStoreConfig,
@@ -91,7 +93,8 @@ impl PrebuildRuntime {
         self.page_store.on_guest_remap(start, len)
     }
 
-    /// Plans a submission in a single pass and records telemetry counters.
+    /// Plans a submission on [`QueueId::DIRECT`] in a single pass and records
+    /// telemetry counters.
     pub fn plan_submission(
         &self,
         templates: &[Arc<CompiledCommandTemplate>],
@@ -100,7 +103,28 @@ impl PrebuildRuntime {
         scratch: &mut PlannerScratch,
         gpu_va_for_base: impl FnMut(u64) -> u64,
     ) -> SubmissionPlan {
-        let plan = self.planner.plan(
+        self.plan_submission_on_queue(
+            QueueId::DIRECT,
+            templates,
+            watch,
+            submit_snapshot,
+            scratch,
+            gpu_va_for_base,
+        )
+    }
+
+    /// Plans a submission on `queue` in a single pass and records telemetry counters.
+    pub fn plan_submission_on_queue(
+        &self,
+        queue: QueueId,
+        templates: &[Arc<CompiledCommandTemplate>],
+        watch: &dyn WriteWatchSource,
+        submit_snapshot: Option<&SubmitSnapshot>,
+        scratch: &mut PlannerScratch,
+        gpu_va_for_base: impl FnMut(u64) -> u64,
+    ) -> SubmissionPlan {
+        let plan = self.planner.plan_on_queue(
+            queue,
             templates,
             &self.page_store,
             &self.coherence,

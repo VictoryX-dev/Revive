@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::coherence::{AuthoritativeWrite, CoherenceTracker, InputResolution};
+use crate::coherence::{AuthoritativeWrite, CoherenceTracker, InputResolution, QueueId};
 use crate::page_store::{
     BackingId, CanonicalSegment, ExecutionLease, FULL_SUBPAGE_MASK, PAGE_SIZE, PageCopyOutcome,
     PageStore,
@@ -425,11 +425,43 @@ impl SubmissionPlanner {
         }
     }
 
-    /// Prepares a submission of one or more [`CompiledCommandTemplate`]s in a
-    /// single linear pass over their pre-compiled canonical page plans.
+    /// Prepares a submission of one or more [`CompiledCommandTemplate`]s on
+    /// [`QueueId::DIRECT`] in a single linear pass over their pre-compiled
+    /// canonical page plans.
     #[allow(clippy::too_many_arguments)]
     pub fn plan(
         &self,
+        templates: &[Arc<CompiledCommandTemplate>],
+        page_store: &PageStore,
+        coherence: &CoherenceTracker,
+        slot_pool: &EphemeralSlotPool,
+        leases_mgr: &LeaseManager,
+        watch: &dyn WriteWatchSource,
+        submit_snapshot: Option<&SubmitSnapshot>,
+        scratch: &mut PlannerScratch,
+        gpu_va_for_base: impl FnMut(u64) -> u64,
+    ) -> SubmissionPlan {
+        self.plan_on_queue(
+            QueueId::DIRECT,
+            templates,
+            page_store,
+            coherence,
+            slot_pool,
+            leases_mgr,
+            watch,
+            submit_snapshot,
+            scratch,
+            gpu_va_for_base,
+        )
+    }
+
+    /// Prepares a submission of one or more [`CompiledCommandTemplate`]s on
+    /// `queue` in a single linear pass, verifying cross-queue coherence edges
+    /// and registering active in-flight readers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_on_queue(
+        &self,
+        queue: QueueId,
         templates: &[Arc<CompiledCommandTemplate>],
         page_store: &PageStore,
         coherence: &CoherenceTracker,
@@ -459,13 +491,44 @@ impl SubmissionPlanner {
             .map(|r| (r.first_page * PAGE_SIZE, r.end_page * PAGE_SIZE))
             .collect();
 
+        // Register merged read ranges as active in-flight readers on `queue`.
+        for &(start, end) in &watch_queries {
+            coherence.register_in_flight_reader(queue, fence, start, end.saturating_sub(start));
+        }
+
         let mut leases = Vec::new();
         let mut refresh_jobs = Vec::new();
         let mut unique_pages_inspected = 0u64;
 
+        // Resolve per-template executions (supporting repeated templates in the same
+        // submission, concurrent in-flight executions across submissions, and
+        // cross-4MiB contiguous views!).
+        let mut executions = Vec::with_capacity(templates.len());
+        let mut ephemeral_slots = Vec::with_capacity(templates.len());
+        let mut seen_templates = HashSet::with_capacity(templates.len());
+        let mut serialized_replays = 0usize;
+        let mut concurrent_replays = 0usize;
+
+        // Ensure cross-segment dynamic bindings create/lease their contiguous
+        // backing BEFORE single-page inspection so page refreshes cover both
+        // single-cell and cross-cell backings with a single guest read.
+        for tmpl in templates {
+            for binding in &tmpl.dynamic_bindings {
+                let len = binding.len.max(1);
+                let end = binding.guest_addr.saturating_add(len);
+                let (_, span_len) = crate::page_store::canonical_loose_span(binding.guest_addr, end);
+                if span_len > crate::page_store::SEGMENT_BYTES {
+                    let seg = page_store.resolve_segment(binding.guest_addr, len, &mut gpu_va_for_base);
+                    if scratch.leased_ids.insert(seg.id) {
+                        leases.push(page_store.lease_segment(seg, submission_id));
+                    }
+                }
+            }
+        }
+
         // Deduplicated page inspection & lease acquisition: each canonical 64 KiB
         // page is checked and scheduled AT MOST ONCE per submission regardless of
-        // how many templates or overlapping views reference it.
+        // how many templates or overlapping single/cross-cell views reference it.
         for range in &merged_ranges {
             for page_idx in range.first_page..range.end_page {
                 if !scratch.seen_pages.insert(page_idx) {
@@ -482,8 +545,14 @@ impl SubmissionPlanner {
                 let write_gen = watch.page_write_gen(page_idx);
                 let isolated_snapshot = submit_snapshot
                     .and_then(|snap| snap.pages.get(&page_idx).cloned());
+                let siblings = page_store.sibling_segments_for_page(page_idx, seg.id);
+                let sibling_needs_refresh = siblings.iter().any(|sib| {
+                    let sib_local = ((guest_addr - sib.base_addr) / PAGE_SIZE) as usize;
+                    sib.page_needs_refresh(sib_local, needed_mask, write_gen, current_mapping_gen)
+                });
                 let needs_refresh = isolated_snapshot.is_some()
-                    || seg.page_needs_refresh(local_page, needed_mask, write_gen, current_mapping_gen);
+                    || seg.page_needs_refresh(local_page, needed_mask, write_gen, current_mapping_gen)
+                    || sibling_needs_refresh;
                 if needs_refresh {
                     refresh_jobs.push(PageRefreshJob {
                         page_idx,
@@ -497,14 +566,6 @@ impl SubmissionPlanner {
                 }
             }
         }
-
-        // Resolve per-template executions (supporting repeated templates in the same
-        // submission and concurrent in-flight executions across submissions!).
-        let mut executions = Vec::with_capacity(templates.len());
-        let mut ephemeral_slots = Vec::with_capacity(templates.len());
-        let mut seen_templates = HashSet::with_capacity(templates.len());
-        let mut serialized_replays = 0usize;
-        let mut concurrent_replays = 0usize;
 
         for (execution_index, tmpl) in templates.iter().enumerate() {
             let repeated_in_batch = !seen_templates.insert(tmpl.id);
@@ -547,7 +608,12 @@ impl SubmissionPlanner {
                         AccessKind::RootSrv | AccessKind::RootCbv | AccessKind::DescriptorTableBuffer
                     )
                 {
-                    match coherence.resolve_draw_input(binding.guest_addr, len, default_seg.id) {
+                    match coherence.resolve_draw_input_on_queue(
+                        binding.guest_addr,
+                        len,
+                        default_seg.id,
+                        queue,
+                    ) {
                         InputResolution::AliasToWriter(writer) => {
                             if let Some(writer_seg) = page_store.segment_by_id(writer.backing_id) {
                                 if scratch.leased_ids.insert(writer_seg.id) {
@@ -589,7 +655,8 @@ impl SubmissionPlanner {
                 let host_gpu_va = default_seg.host_gpu_va.saturating_add(offset);
                 match binding.hint {
                     Some(hint) => {
-                        if let Some(valid_seg) = page_store.validate_hint(hint, binding.guest_addr)
+                        if let Some(valid_seg) =
+                            page_store.validate_hint_range(hint, binding.guest_addr, len)
                             && valid_seg.id == default_seg.id
                         {
                             bindings.push(BindingResolution::KeepBaked {
@@ -654,7 +721,8 @@ impl SubmissionPlanner {
                         submission_id,
                         fence,
                     );
-                    coherence.record_gpu_write(
+                    coherence.record_gpu_write_on_queue(
+                        queue,
                         write.guest_start,
                         write.len,
                         writer_seg.id,
@@ -699,6 +767,11 @@ impl SubmissionPlanner {
 
     /// Executes the deduplicated [`PageRefreshJob`]s of a [`SubmissionPlan`].
     ///
+    /// Reads each dirty guest 64 KiB page **at most once** and fans out the
+    /// committed bytes to any sibling live segments (such as a contiguous
+    /// cross-4MiB span overlapping a single-cell segment) so single-cell and
+    /// cross-cell views remain byte-identical without duplicate guest reads.
+    ///
     /// Returns `(pages_copied_complete, pages_transient_zero, pages_from_snapshot)`.
     pub fn execute_refreshes(
         plan: &SubmissionPlan,
@@ -719,6 +792,8 @@ impl SubmissionPlanner {
                 continue;
             }
             let outcome = reader.read_page(job.page_idx, &mut buf);
+            let siblings = page_store.sibling_segments_for_page(job.page_idx, job.segment.id);
+            let page_addr = job.page_idx.saturating_mul(PAGE_SIZE);
             match outcome {
                 PageCopyOutcome::Complete => {
                     job.segment.commit_page_refresh(
@@ -729,6 +804,17 @@ impl SubmissionPlanner {
                         PageCopyOutcome::Complete,
                         Some(&buf),
                     );
+                    for sib in &siblings {
+                        let sib_local = ((page_addr - sib.base_addr) / PAGE_SIZE) as usize;
+                        sib.commit_page_refresh(
+                            sib_local,
+                            job.subpage_mask,
+                            job.watch_gen,
+                            job.mapping_gen,
+                            PageCopyOutcome::Complete,
+                            Some(&buf),
+                        );
+                    }
                     complete += 1;
                 }
                 PageCopyOutcome::TransientZero => {
@@ -742,6 +828,17 @@ impl SubmissionPlanner {
                         PageCopyOutcome::TransientZero,
                         Some(&buf),
                     );
+                    for sib in &siblings {
+                        let sib_local = ((page_addr - sib.base_addr) / PAGE_SIZE) as usize;
+                        sib.commit_page_refresh(
+                            sib_local,
+                            FULL_SUBPAGE_MASK,
+                            job.watch_gen,
+                            job.mapping_gen,
+                            PageCopyOutcome::TransientZero,
+                            Some(&buf),
+                        );
+                    }
                     transient_zero += 1;
                 }
             }

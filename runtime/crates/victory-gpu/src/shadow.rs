@@ -6075,9 +6075,8 @@ impl Shadow {
         if crate::host::geomtrace::on() {
             crate::host::geomtrace::taking(runs.iter().copied());
         }
-        let zeros_before = crate::host::source_zero_count();
-        let bytes = self.take_all(runs);
-        let transient_zero = crate::prebuild_v2::on() && crate::host::source_zero_count() != zeros_before;
+        let (bytes, had_transient_zero) = self.take_all(runs);
+        let transient_zero = crate::prebuild_v2::no_cache_zeros() && had_transient_zero;
         if transient_zero {
             crate::prebuild_v2::note_transient_zero();
             for page in from / PAGE..=last {
@@ -6162,15 +6161,20 @@ impl Shadow {
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
-    fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
+    ///
+    /// Returns `(bytes_copied, had_transient_zero)` with exact per-call /
+    /// per-worker isolation so concurrent refreshes on unrelated shadows never
+    /// produce false positives.
+    fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> (usize, bool) {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
+            let before = crate::host::thread_source_zero_count();
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
-            return bytes;
+            return (bytes, crate::host::thread_source_zero_count() != before);
         }
         let mut parts = Vec::with_capacity(bytes / PART + runs.len());
         for (from, to, known) in runs {
@@ -6183,14 +6187,20 @@ impl Shadow {
             }
         }
         let this = std::ptr::from_ref(self) as usize;
+        let had_zero = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let had_zero_worker = Arc::clone(&had_zero);
         wide_each(parts.len(), move |i| {
             // SAFETY: `wide_each` returns when every part is done, before
             // the borrow of `self` ends. The parts lie apart.
             let this = unsafe { &*(this as *const Shadow) };
             let (from, to, known) = parts[i];
+            let before = crate::host::thread_source_zero_count();
             this.take(from, to, known);
+            if crate::host::thread_source_zero_count() != before {
+                had_zero_worker.store(true, Ordering::Relaxed);
+            }
         });
-        bytes
+        (bytes, had_zero.load(Ordering::Relaxed))
     }
 
     /// What shaders wrote in `[from, to)` (offsets) was put into title memory.
@@ -8842,8 +8852,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
-    // (`VICTORY_WINDOW_WITHIN`: a live window that holds all of this one.)
-    if within()
+    // (`VICTORY_WINDOW_WITHIN` or `VICTORY_PREBUILD_V2`: reuse an already-live
+    // covering window, e.g. a contiguous cross-4 MiB span, instead of creating
+    // a duplicate 4 MiB cell alongside it.)
+    if (within() || prebuild_v2)
         && let Some(shadow) = served_within(&map, (start, len), unsized_ask)
     {
         note(&shadow);

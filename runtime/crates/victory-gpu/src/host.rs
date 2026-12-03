@@ -2548,8 +2548,10 @@ pub(crate) struct HostList {
     last_late: std::sync::atomic::AtomicU64,
     /// Fast rejection for recordings that have never had an exact copy.
     has_draw_input_writer: std::sync::atomic::AtomicBool,
-    /// Persistent compiled template built at `Close()` when `VICTORY_PREBUILD_V2=1`.
-    template: Mutex<Option<std::sync::Arc<victory_prebuild::CompiledCommandTemplate>>>,
+    /// Persistent compiled template built at `Close()` when `VICTORY_PREBUILD_V2=1`,
+    /// paired with the `Deferred::copies.len()` snapshot at compile time so any
+    /// post-close step additions safely invalidate it (matching `fold::Fold::of_these`).
+    template: Mutex<Option<(usize, std::sync::Arc<victory_prebuild::CompiledCommandTemplate>)>>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -10595,20 +10597,34 @@ impl HostList {
                 Step::Host(_, _) | Step::Texture(_) => {}
             }
         }
+        let step_count = deferred.copies.len();
         let has_fixed_readback = !deferred.backs.is_empty() || !deferred.texture_backs.is_empty();
         drop(deferred);
         let compiled = crate::prebuild_v2::compile_template(builder, has_fixed_readback, uses_budget);
-        *self.template.lock().unwrap_or_else(|e| e.into_inner()) = Some(compiled);
+        *self.template.lock().unwrap_or_else(|e| e.into_inner()) = Some((step_count, compiled));
     }
 
-    /// Returns the compiled persistent template for this list, if built.
+    /// Returns the compiled persistent template for this list if built and still
+    /// matching the current `Deferred::copies` step count (parity with `fold::Fold::of_these`).
     pub(super) fn compiled_template(&self) -> Option<std::sync::Arc<victory_prebuild::CompiledCommandTemplate>> {
-        self.template.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let current_steps = self.deferred().copies.len();
+        let guard = self.template.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .filter(|(steps, _)| *steps == current_steps)
+            .map(|(_, tmpl)| std::sync::Arc::clone(tmpl))
     }
 
     /// Whether this closed host list owns per-list mutable prelude, twin,
-    /// readback, or scratch state that prevents overlapping D3D12 replays.
+    /// readback, budget, shader-write, or scratch state that prevents
+    /// overlapping D3D12 replays.
     pub(super) fn has_mutable_replay_state(&self) -> bool {
+        if self.budget.get().is_some()
+            || self.card_budget.get().is_some()
+            || self.prelude.get().and_then(Option::as_ref).is_some()
+        {
+            return true;
+        }
         let has_states = !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
             || !self.stencil_states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
             || !self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
@@ -10620,7 +10636,27 @@ impl HostList {
             || !deferred.texture_backs.is_empty()
             || !deferred.textures.is_empty()
             || !deferred.writes.is_empty()
-            || deferred.copies.iter().any(|s| matches!(s, Step::Fill(..) | Step::Copy(..) | Step::Run(..) | Step::Host(..) | Step::Placed(..)))
+            || deferred.budget_zeroed
+            || deferred.copies.iter().any(|s| {
+                matches!(
+                    s,
+                    Step::Fill(..)
+                        | Step::Copy(..)
+                        | Step::Run(..)
+                        | Step::Host(..)
+                        | Step::Placed(..)
+                        | Step::GpuWrite(..)
+                        | Step::Budget(..)
+                        | Step::Texture(..)
+                )
+            })
+    }
+
+    /// Whether this closed host list is proven immutable and safe for
+    /// overlapping / same-submission concurrent replay under `VICTORY_PREBUILD_V2=1`.
+    pub(crate) fn is_concurrent_replay_safe(&self) -> bool {
+        let tmpl = self.compiled_template();
+        crate::prebuild_v2::can_concurrent_replay(tmpl.as_ref(), self.has_mutable_replay_state())
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -13873,6 +13909,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     if !title_dst {
         SOURCE_ZEROS.fetch_add(1, Ordering::Relaxed);
+        THREAD_SOURCE_ZEROS.with(|c| c.set(c.get().wrapping_add(1)));
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
@@ -13888,11 +13925,26 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
 /// unmapped or concurrently remapped pages.
 static SOURCE_ZEROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Current [`SOURCE_ZEROS`] count, used by `Shadow::copy_stale` under
-/// `VICTORY_PREBUILD_V2=1` to avoid stamping transient-zero pages as fresh.
+thread_local! {
+    /// Per-thread transient-zero counter so concurrent `wide_each` /
+    /// `VICTORY_PREP_PIPELINE` refresh workers on unrelated shadows never
+    /// produce false positives for each other.
+    static THREAD_SOURCE_ZEROS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Current [`SOURCE_ZEROS`] count across all threads (diagnostics).
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn source_zero_count() -> u64 {
     SOURCE_ZEROS.load(Ordering::Relaxed)
+}
+
+/// Current thread's transient-zero fallback count, used by `Shadow::take_all`
+/// under `VICTORY_NO_CACHE_ZEROS=1` / `VICTORY_PREBUILD_V2=1` for exact
+/// per-operation isolation without cross-shadow contention or false positives.
+#[inline]
+pub(crate) fn thread_source_zero_count() -> u64 {
+    THREAD_SOURCE_ZEROS.with(std::cell::Cell::get)
 }
 
 /// [`copy_mapped`] of a source (not a title destination) whose first read

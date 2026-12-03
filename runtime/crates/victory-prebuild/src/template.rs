@@ -443,7 +443,14 @@ impl TemplateBuilder {
         }
         let all_read_pages = coalesce_page_ranges(all_reads);
         let unique_page_count: u64 = all_read_pages.iter().map(CanonicalPageRange::page_count).sum();
-        let replay_capability = if self.has_fixed_readback {
+        let has_mutable_ops = phases
+            .iter()
+            .any(|p| !p.gpu_writes.is_empty() || !p.cpu_copies.is_empty() || !p.fills.is_empty() || p.has_opaque_run);
+        let replay_capability = if self.has_fixed_readback
+            || self.writes_guest_memory
+            || self.uses_indirect_budget
+            || has_mutable_ops
+        {
             ReplayCapability::SerializedSharedTarget
         } else {
             ReplayCapability::ConcurrentSafe

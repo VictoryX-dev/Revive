@@ -150,6 +150,10 @@ struct List {
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+    /// Under `VICTORY_PREBUILD_V2=1`, compact persistent command stream
+    /// captured at `Close()` for idle host eviction and safe rematerialization.
+    #[cfg(windows)]
+    compact: Mutex<Option<Arc<thin::CompactRecording>>>,
     /// Open for recording: made or reset, and not closed since
     /// (`crate::host::list_recording`: the quiet watch drops nothing retired
     /// while a list is).
@@ -247,20 +251,46 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     unsafe { (&*std::ptr::addr_of!((*this.cast::<List>()).host)).as_ref() }
 }
 
-/// The immutable commands of a closed recording and its retained allocations.
+/// The heavy host D3D12 materialization of a closed recording: host command
+/// lists, shared command allocators, `Deferred` shadow references, `RootSlots`
+/// window holds, and `RecordingDescriptors` dynamic heap slots.
+///
+/// Under `VICTORY_PREBUILD_V2=1`, eligible recordings drop this payload as soon
+/// as all in-flight executions land and rematerialize it on demand from
+/// [`SubmittedRecording::compact`] if executed again.
 #[cfg(windows)]
-struct SubmittedRecording {
+struct Materialized {
     parts: Vec<Arc<SubmittedPart>>,
     memory: Arc<RecordingMemory>,
 }
 
+/// The immutable commands of a closed recording and its retained allocations.
 #[cfg(windows)]
-struct RecordingMemory {
-    _uploads: Vec<Upload>,
-    _state: crate::draw::State,
+struct SubmittedRecording {
+    /// Guest `allocate_upload` memory arenas retained until `List::reset()` or
+    /// `List::drop()` (never released during idle host eviction so guest-written
+    /// upload data remains valid across rematerializations).
+    _uploads: Arc<Vec<Upload>>,
+    /// Compact persistent command stream enabling idle host eviction and safe
+    /// on-demand rematerialization (`None` when `VICTORY_PREBUILD_V2=0` or for
+    /// non-rematerializable recordings).
+    compact: Option<Arc<thin::CompactRecording>>,
+    /// Live host materialization (`Some`) or evicted compact-only idle state (`None`).
+    materialized: Mutex<Option<Arc<Materialized>>>,
+    /// Number of active in-flight [`Detached`] execution leases referencing the
+    /// current `Materialized` payload.
+    active_flights: std::sync::atomic::AtomicUsize,
+    /// Whether this closed recording has multiple parts or waits (cached so
+    /// `cut_list()` never triggers rematerialization while idle).
+    is_cut: bool,
     /// Counted once in [`SENT_KEEPS`]: every submission it was sent in has
     /// landed, and the title has not reset the list.
     landed: AtomicBool,
+}
+
+#[cfg(windows)]
+struct RecordingMemory {
+    _state: crate::draw::State,
 }
 
 #[cfg(windows)]
@@ -270,13 +300,139 @@ struct SubmittedPart {
     ran: AtomicBool,
 }
 
+#[cfg(windows)]
+impl SubmittedRecording {
+    /// Ensures a live [`Materialized`] payload is present (rematerializing from
+    /// [`Self::compact`] if previously evicted on idle) and atomically acquires
+    /// `count` execution flights under the `materialized` lock.
+    fn acquire_materialized<F>(&self, count_fn: F) -> Option<Arc<Materialized>>
+    where
+        F: FnOnce(&Materialized) -> usize,
+    {
+        let mut guard = self.materialized.lock().unwrap_or_else(|e| e.into_inner());
+        let mat = match guard.as_ref() {
+            Some(existing) => Arc::clone(existing),
+            None => {
+                let compact = self.compact.as_ref()?;
+                let (raw_parts, mut state) = compact.rematerialize()?;
+                state.root_phase(2);
+                let parts = raw_parts
+                    .into_iter()
+                    .map(|part| {
+                        Arc::new(SubmittedPart {
+                            waits: part.waits,
+                            host: Some(part.host),
+                            ran: AtomicBool::new(false),
+                        })
+                    })
+                    .collect();
+                let rebuilt = Arc::new(Materialized {
+                    parts,
+                    memory: Arc::new(RecordingMemory { _state: state }),
+                });
+                *guard = Some(Arc::clone(&rebuilt));
+                rebuilt
+            }
+        };
+        let count = count_fn(&mat);
+        if count > 0 {
+            self.active_flights.fetch_add(count, Ordering::AcqRel);
+        }
+        Some(mat)
+    }
+
+    /// Releases one in-flight execution lease. When the last in-flight
+    /// execution completes (`active_flights` transitions `1 -> 0`):
+    ///
+    /// * Updates `SENT_KEEPS` telemetry when `VICTORY_WINDOW_HOLDS=1` and the
+    ///   title list still retains this recording (`list_still_owns`).
+    /// * Under `VICTORY_PREBUILD_V2=1`, if a [`Self::compact`] stream is
+    ///   retained, **evicts `Materialized`** so all idle host `HostList`,
+    ///   `RootSlots` (`Arc<Shadow>`), `RecordingDescriptors` dynamic heap slots,
+    ///   and `Deferred` references are actually dropped while idle.
+    fn release_flight(&self, count_sent_keeps: bool, list_still_owns: bool) {
+        let prev = self.active_flights.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "active_flights underflow");
+        if prev != 1 {
+            return;
+        }
+        if count_sent_keeps
+            && list_still_owns
+            && crate::window_holds::on()
+            && !self.landed.swap(true, Ordering::Relaxed)
+        {
+            let guard = self.materialized.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mat) = guard.as_ref() {
+                let (windows, bytes) = mat.memory._state.root_windows();
+                SENT_KEEPS[0].fetch_add(1, Ordering::Relaxed);
+                SENT_KEEPS[1].fetch_add(windows, Ordering::Relaxed);
+                SENT_KEEPS[2].fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
+        // Under `VICTORY_PREBUILD_V2=1`, evict idle host materialization once
+        // zero GPU flights remain so idle closed lists stop pinning windows,
+        // host command lists, shared command allocators, and dynamic heap slots.
+        if self.compact.is_some() && crate::prebuild_v2::on() {
+            let evicted = {
+                let mut guard = self.materialized.lock().unwrap_or_else(|e| e.into_inner());
+                if self.active_flights.load(Ordering::Acquire) == 0 {
+                    guard.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(evicted) = evicted {
+                let (windows, bytes) = evicted.memory._state.root_windows();
+                crate::prebuild_v2::note_idle_evicted(windows, bytes);
+                drop(evicted);
+            }
+        }
+    }
+
+    /// Whether the heavy host materialization is currently evicted (for tests).
+    #[cfg(test)]
+    fn is_evicted(&self) -> bool {
+        self.materialized
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+    }
+}
+
 /// One submitted use of an immutable recording. A queue can retain this
 /// after the guest object has been reset or released.
 #[cfg(windows)]
-#[derive(Clone)]
 pub(crate) struct Detached {
     part: Arc<SubmittedPart>,
     memory: Option<Arc<RecordingMemory>>,
+    recording: Option<Arc<SubmittedRecording>>,
+}
+
+#[cfg(windows)]
+impl Clone for Detached {
+    fn clone(&self) -> Self {
+        if let Some(rec) = &self.recording {
+            rec.active_flights.fetch_add(1, Ordering::AcqRel);
+        }
+        Self {
+            part: Arc::clone(&self.part),
+            memory: self.memory.clone(),
+            recording: self.recording.clone(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Detached {
+    fn drop(&mut self) {
+        // Drop memory lease first so `RecordingMemory` drops immediately if
+        // `release_flight` evicts `Materialized`.
+        drop(self.memory.take());
+        if let Some(recording) = self.recording.take() {
+            let list_still_owns = Arc::strong_count(&recording) >= 2;
+            recording.release_flight(false, list_still_owns);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -286,24 +442,55 @@ impl Detached {
     }
 
     /// Releases this execution's allocation ownership after landing. The
-    /// closed guest recording and any other queued uses remain owners.
+    /// closed guest recording and any other queued uses remain owners; under
+    /// `VICTORY_PREBUILD_V2=1`, if this was the last in-flight execution of a
+    /// compact-retained recording, its idle host materialization is evicted now.
     pub(crate) fn release_tables(&mut self) {
-        let Some(memory) = self.memory.take() else { return };
-        // A count only (`VICTORY_WINDOW_HOLDS=1`): this was the last
-        // submission in flight of a recording the title's list still keeps
-        // (two owners: that list and this lease). Nothing is let go here:
-        // the recording's commands name its copies by address, and the
-        // title may send it again as it is ([`SENT_KEEPS`]).
-        if crate::window_holds::on()
-            && Arc::strong_count(&memory) == 2
-            && !memory.landed.swap(true, Ordering::Relaxed)
-        {
-            let (windows, bytes) = memory._state.root_windows();
-            SENT_KEEPS[0].fetch_add(1, Ordering::Relaxed);
-            SENT_KEEPS[1].fetch_add(windows, Ordering::Relaxed);
-            SENT_KEEPS[2].fetch_add(bytes, Ordering::Relaxed);
+        // Drop `memory` BEFORE `release_flight` so `Arc<RecordingMemory>` hits
+        // refcount 0 immediately when `SubmittedRecording` evicts `Materialized`.
+        let had_memory = self.memory.take().is_some();
+        if let Some(recording) = self.recording.take() {
+            let list_still_owns = Arc::strong_count(&recording) >= 2;
+            recording.release_flight(had_memory, list_still_owns);
         }
     }
+}
+
+/// Attaches a compact persistent recording captured by `thin::Recording::run()`
+/// to its back `List` before translation completes.
+#[cfg(windows)]
+fn set_compact_recording(this: This, compact: Arc<thin::CompactRecording>) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: `this` is a back `List` owned by the translating thread.
+    let slot = unsafe { &(*this.cast::<List>()).compact };
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(compact);
+}
+
+/// Clears any compact recording attached to a back `List` before reuse.
+#[cfg(windows)]
+fn clear_compact_recording(this: This) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: `this` is a back `List` owned by the caller.
+    let slot = unsafe { &(*this.cast::<List>()).compact };
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Extracts `(parts, state)` from a temporary rematerialized `List`.
+#[cfg(windows)]
+fn extract_materialized(list: &mut List) -> Option<(Vec<Part>, crate::draw::State)> {
+    let host = list.host.take()?;
+    let earlier = std::mem::take(&mut list.earlier);
+    let gate = std::mem::take(&mut list.gate);
+    let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+    let parts = earlier
+        .into_iter()
+        .chain(std::iter::once(Part { waits: gate, host }))
+        .collect();
+    Some((parts, state))
 }
 
 /// A host list that has run and waits to be used again, and the bytes of
@@ -580,7 +767,7 @@ pub(crate) fn cut_list(this: This) -> bool {
     let saved = unsafe { &(*list).submitted }
         .lock().unwrap_or_else(|e| e.into_inner());
     if let Some(saved) = &*saved {
-        return saved.parts.len() > 1 || !saved.parts[0].waits.is_empty();
+        return saved.is_cut;
     }
     unsafe { !(*list).earlier.is_empty() || !(*list).gate.is_empty() }
 }
@@ -596,7 +783,8 @@ pub(crate) fn recording_address(this: This) -> Option<usize> {
     let saved = unsafe { &(*list).submitted }
         .lock().unwrap_or_else(|e| e.into_inner());
     if let Some(saved) = &*saved {
-        return Some(std::ptr::from_ref(saved.parts.last()?.host.as_ref()?) as usize);
+        let guard = saved.materialized.lock().unwrap_or_else(|e| e.into_inner());
+        return Some(std::ptr::from_ref(guard.as_ref()?.parts.last()?.host.as_ref()?) as usize);
     }
     unsafe { (*list).host.as_ref().map(|list| std::ptr::from_ref(list) as usize) }
 }
@@ -618,16 +806,16 @@ pub(crate) static SENT_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// recordings whose every submission landed while the title's list still
 /// kept them (their holds stay until the list's reset or release); the
 /// windows their root views held then, each once a recording, and those
-/// windows' bytes; and recordings sent again after that. A recording's
-/// commands name its copies by their address on the card (vertex and index
-/// views, root views, indirect arguments), and a closed list cannot be
-/// written again: a copy let go at the fence could not be bound anew for a
-/// second execution, so none is let go.
+/// windows' bytes; and recordings sent again after that. Under legacy
+/// `VICTORY_PREBUILD_V2=0` none is let go; under `VICTORY_PREBUILD_V2=1`,
+/// compact-retained recordings evict their host materialization once idle and
+/// rematerialize safely on demand if submitted again.
 #[cfg(windows)]
 pub(crate) static SENT_KEEPS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Retain the closed recording once. Every execution gets a reference to
-/// the same immutable parts and a lease on their memory.
+/// the same immutable parts (or a freshly rematerialized copy after idle
+/// eviction under `VICTORY_PREBUILD_V2=1`) and a lease on their memory.
 #[cfg(windows)]
 fn submitted_recording(this: This) -> Option<Arc<SubmittedRecording>> {
     if this.is_null() {
@@ -641,12 +829,12 @@ fn submitted_recording(this: This) -> Option<Arc<SubmittedRecording>> {
     if let Some(saved) = &*submitted {
         // (For the holder line: a list sent again as it is, without a reset.)
         SENT_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if saved.memory.landed.load(Ordering::Relaxed) {
+        if saved.landed.load(Ordering::Relaxed) {
             SENT_KEEPS[3].fetch_add(1, Ordering::Relaxed);
         }
         return Some(Arc::clone(saved));
     }
-    let (host, earlier, gate, uploads, state) = unsafe {
+    let (host, earlier, gate, uploads, state, compact) = unsafe {
         if (*list).host.is_none() {
             return None;
         }
@@ -659,12 +847,13 @@ fn submitted_recording(this: This) -> Option<Arc<SubmittedRecording>> {
             std::mem::take(&mut (*list).gate),
             std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner())),
             std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner())),
+            (*list).compact.lock().unwrap_or_else(|e| e.into_inner()).take(),
         )
     };
-    // (The holder line: a sent list's, until its reset drops them.)
+    // (The holder line: a sent list's, until its reset drops them or idle eviction runs.)
     let mut state = state;
     state.root_phase(2);
-    let parts = earlier
+    let parts: Vec<Arc<SubmittedPart>> = earlier
         .into_iter()
         .chain(std::iter::once(Part { waits: gate, host }))
         .map(|part| {
@@ -675,9 +864,18 @@ fn submitted_recording(this: This) -> Option<Arc<SubmittedRecording>> {
             })
         })
         .collect();
-    let saved = Arc::new(SubmittedRecording {
+    let is_cut = parts.len() > 1 || parts.first().is_some_and(|p| !p.waits.is_empty());
+    let materialized = Arc::new(Materialized {
         parts,
-        memory: Arc::new(RecordingMemory { _uploads: uploads, _state: state, landed: AtomicBool::new(false) }),
+        memory: Arc::new(RecordingMemory { _state: state }),
+    });
+    let saved = Arc::new(SubmittedRecording {
+        _uploads: Arc::new(uploads),
+        compact,
+        materialized: Mutex::new(Some(materialized)),
+        active_flights: std::sync::atomic::AtomicUsize::new(0),
+        is_cut,
+        landed: AtomicBool::new(false),
     });
     *submitted = Some(Arc::clone(&saved));
     Some(saved)
@@ -690,7 +888,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     for &this in lists {
         let Some(saved) = submitted_recording(this) else { continue };
-        for part in &saved.parts {
+        let Some(mat) = saved.acquire_materialized(|m| m.parts.len()) else { continue };
+        for part in &mat.parts {
             if !part.waits.is_empty() {
                 parts.push((part.waits.clone(), Vec::new(), Vec::new()));
             }
@@ -698,7 +897,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             order.push(taken.len());
             taken.push(Detached {
                 part: Arc::clone(part),
-                memory: Some(Arc::clone(&saved.memory)),
+                memory: Some(Arc::clone(&mat.memory)),
+                recording: Some(Arc::clone(&saved)),
             });
         }
     }
@@ -721,7 +921,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             continue;
         }
         let Some(saved) = submitted_recording(this) else { continue };
-        let [part] = saved.parts.as_slice() else {
+        let Some(mat) = saved.acquire_materialized(|m| usize::from(m.parts.len() == 1)) else {
+            continue;
+        };
+        let [part] = mat.parts.as_slice() else {
             crate::host::fail(format_args!("a cut command list reached the uncut submission path"));
         };
         order.push(taken.len());
@@ -729,7 +932,8 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             this,
             Detached {
                 part: Arc::clone(part),
-                memory: Some(Arc::clone(&saved.memory)),
+                memory: Some(Arc::clone(&mat.memory)),
+                recording: Some(Arc::clone(&saved)),
             },
         ));
     }
@@ -737,7 +941,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
 }
 
 /// Reusing a host list also reuses its prelude, scratch and readbacks.
-/// Separate repeated executions before their preparation begins.
+/// Separate repeated executions before their preparation begins, unless
+/// `VICTORY_PREBUILD_V2=1` proves the closed recording is immutable and safe
+/// for concurrent replay without mutable per-execution state.
 #[cfg(windows)]
 pub(crate) fn execution_ends(lists: &[Detached], order: &[usize]) -> Vec<usize> {
     if order.len() < 2 {
@@ -748,6 +954,9 @@ pub(crate) fn execution_ends(lists: &[Detached], order: &[usize]) -> Vec<usize> 
     for (position, &index) in order.iter().enumerate() {
         let part = Arc::as_ptr(&lists[index].part);
         if !seen.insert(part) {
+            if lists[index].host().is_concurrent_replay_safe() {
+                continue;
+            }
             ends.push(position);
             seen.clear();
             seen.insert(part);
@@ -877,6 +1086,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         #[cfg(windows)]
         thin: Default::default(),
         #[cfg(windows)]
+        compact: Mutex::default(),
+        #[cfg(windows)]
         open: std::sync::atomic::AtomicBool::new(true),
         #[cfg(windows)]
         unsent: std::sync::atomic::AtomicBool::new(false),
@@ -889,6 +1100,39 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     #[cfg(not(windows))]
     let _ = pipeline;
     list
+}
+
+/// A temporary closed list backed lazily by the `IDLE` host-list pool, used
+/// exclusively by `thin::CompactRecording::rematerialize` to replay a compact
+/// stream without touching global title-list recording counts until `RESET`.
+#[cfg(windows)]
+fn boxed_for_rematerialize(kind: u32) -> Option<Box<List>> {
+    crate::host::host()?;
+    Some(Box::new(List {
+        object: if crate::device::newer() {
+            Object::new(&NEWER_LIST_FUNCTIONS)
+        } else {
+            Object::new(&LIST_FUNCTIONS)
+        },
+        kind,
+        put: [0; 5],
+        reserved: [0; 64],
+        graphics_root_headers: [0; 128],
+        compute_root_headers: [0; 128],
+        pipeline_shadow: [0; 8],
+        newer: [0; 256],
+        uploads: Default::default(),
+        host: None,
+        submitted: Mutex::default(),
+        state: std::sync::Mutex::new(crate::draw::State::default()),
+        earlier: Vec::new(),
+        gate: Vec::new(),
+        thin: Default::default(),
+        compact: Mutex::default(),
+        open: std::sync::atomic::AtomicBool::new(false),
+        unsent: std::sync::atomic::AtomicBool::new(false),
+        begun: std::sync::atomic::AtomicU64::new(0),
+    }))
 }
 
 extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -1173,6 +1417,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     #[cfg(windows)]
     let taken = {
         drop(list.submitted.get_mut().unwrap_or_else(|e| e.into_inner()).take());
+        drop(list.compact.get_mut().unwrap_or_else(|e| e.into_inner()).take());
         list.earlier.clear();
         list.gate.clear();
         // Its host list went with its submission ([`lazy_host`]): one that
@@ -3682,6 +3927,54 @@ mod tests {
         drop((first, second, third));
         drop(list);
         assert_eq!((std::sync::Arc::strong_count(&copy), copy.root_holds()), (2, [0; 3]), "given up with the list");
+    }
+
+    /// Under `VICTORY_PREBUILD_V2=1`, a closed recording with a compact stream
+    /// actually drops its `Materialized` payload (`HostList`, `RootSlots`
+    /// window holds, `RecordingDescriptors` dynamic slots) once its last
+    /// in-flight execution lands, and safely rematerializes on demand if
+    /// submitted again.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "native D3D12: requires VICTORY_PREBUILD_V2=1 VICTORY_WINDOW_HOLDS=1 on a host GPU (--exact --ignored --test-threads=1)"]
+    fn prebuild_v2_idle_eviction_releases_host_holds_and_rematerializes_on_replay() {
+        if crate::host::host().is_none() || !crate::prebuild_v2::on() {
+            println!("SKIPPED: requires host GPU and VICTORY_PREBUILD_V2=1");
+            return;
+        }
+        assert!(crate::window_holds::on(), "run with VICTORY_WINDOW_HOLDS=1");
+        let at = 0xe_4400_0000u64;
+        let copy = crate::shadow::find(at, 1).expect("a root view's window");
+        let mut list = boxed(0, std::ptr::null(), false);
+        assert!(list.host.is_some());
+        let this = std::ptr::from_mut(list.as_mut()) as This;
+        with_state(this, |_, state| state.test_root_view(at, copy.clone()));
+        set_compact_recording(this, thin::CompactRecording::test_empty_compact(0));
+        assert_eq!(close(this), S_OK);
+        // Two overlapping submissions keep Materialized alive until both land.
+        let (mut first, _) = detach(&[this]);
+        let (mut second, _) = detach(&[this]);
+        assert_eq!(copy.root_holds(), [0, 0, 1]);
+        let before = crate::prebuild_v2::counts_snapshot();
+        first[0].release_tables();
+        assert_eq!(copy.root_holds(), [0, 0, 1], "second flight is still active");
+        second[0].release_tables();
+        // Last flight landed: Materialized evicted IMMEDIATELY while closed `list` lives!
+        assert_eq!(copy.root_holds(), [0, 0, 0], "RootSlots hold released while list stays closed");
+        assert_eq!(std::sync::Arc::strong_count(&copy), 2, "only LOOSE table and test hold the shadow");
+        {
+            let saved = list.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(saved.as_ref().unwrap().is_evicted(), "Materialized must be evicted on idle");
+        }
+        let after_evict = crate::prebuild_v2::counts_snapshot();
+        assert!(after_evict[9] > before[9], "idle eviction counter incremented");
+        // Re-executing the same closed list rematerializes cleanly on demand!
+        let (mut third, _) = detach(&[this]);
+        let after_remat = crate::prebuild_v2::counts_snapshot();
+        assert!(after_remat[12] > after_evict[12], "rematerialization counter incremented");
+        third[0].release_tables();
+        drop((first, second, third));
+        drop(list);
     }
 
     #[cfg(windows)]

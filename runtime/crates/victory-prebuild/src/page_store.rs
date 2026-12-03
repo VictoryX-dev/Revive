@@ -174,6 +174,9 @@ impl Default for CanonicalPageState {
 pub enum SegmentKind {
     /// Canonical 4 MiB aligned loose segment.
     CanonicalLoose,
+    /// Canonical contiguous multi-4 MiB span for a view crossing a 4 MiB boundary
+    /// (vertex/index/indirect/root buffer requiring one contiguous D3D12 GPU VA range).
+    CanonicalCrossSpan,
     /// Registered named title buffer covering an explicit guest range.
     NamedBuffer,
 }
@@ -512,6 +515,7 @@ impl Default for PageStoreConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PageStoreMetrics {
     pub live_loose_segments: usize,
+    pub live_cross_segments: usize,
     pub live_named_buffers: usize,
     pub total_loose_bytes: u64,
     pub guest_union_bytes: u64,
@@ -530,6 +534,9 @@ pub struct PageStore {
     global_mapping_gen: AtomicU64,
     /// Canonical non-overlapping 4 MiB loose segments, keyed by aligned cell index.
     segments: RwLock<BTreeMap<SegmentKey, Arc<CanonicalSegment>>>,
+    /// Canonical contiguous multi-4 MiB spans for views crossing a 4 MiB boundary,
+    /// keyed by `(aligned_start, aligned_len)` with `aligned_len > SEGMENT_BYTES`.
+    cross_segments: RwLock<BTreeMap<(u64, u64), Arc<CanonicalSegment>>>,
     /// Registered named buffers keyed by `(start, len)`.
     named_buffers: RwLock<BTreeMap<(u64, u64), Arc<CanonicalSegment>>>,
     /// Secondary lookup by BackingId for fast hint validation and routing.
@@ -548,6 +555,7 @@ impl PageStore {
             next_backing_gen: AtomicU64::new(1),
             global_mapping_gen: AtomicU64::new(1),
             segments: RwLock::new(BTreeMap::new()),
+            cross_segments: RwLock::new(BTreeMap::new()),
             named_buffers: RwLock::new(BTreeMap::new()),
             by_id: RwLock::new(BTreeMap::new()),
             total_evictions: AtomicU64::new(0),
@@ -619,7 +627,7 @@ impl PageStore {
 
     /// Looks up or creates the canonical 4 MiB loose segment covering `guest_addr`.
     ///
-    /// Guarantees that every loose request inside `[cell, cell + 4 MiB)` —
+    /// Guarantees that every single-cell loose request inside `[cell, cell + 4 MiB)` —
     /// regardless of requested length or root-view tail offset — shares the
     /// exact same single [`CanonicalSegment`].
     pub fn get_or_create_loose_segment(
@@ -661,8 +669,102 @@ impl PageStore {
         seg
     }
 
+    /// Looks up or creates a canonical loose segment for an arbitrary `[address, address + len)`.
+    ///
+    /// * If `[address, address + len)` lies inside a single 4 MiB cell, returns
+    ///   either an existing live covering cross-span (avoiding redundant backing
+    ///   allocation when a cross-cell view already covers this cell) or the
+    ///   canonical 4 MiB [`SegmentKind::CanonicalLoose`] segment.
+    /// * If `[address, address + len)` crosses a 4 MiB boundary (e.g., a vertex,
+    ///   index, indirect, or root buffer spanning two adjacent 4 MiB cells),
+    ///   returns a single contiguous [`SegmentKind::CanonicalCrossSpan`] aligned
+    ///   to [`canonical_loose_span`] so D3D12 views are never truncated.
+    pub fn get_or_create_loose_span(
+        &self,
+        address: u64,
+        len: u64,
+        gpu_va_for_base: impl FnOnce(u64) -> u64,
+    ) -> Arc<CanonicalSegment> {
+        let end = address.saturating_add(len.max(1));
+        let (span_start, span_len) = canonical_loose_span(address, end);
+        if span_len <= SEGMENT_BYTES {
+            // Fast path: check single-cell canonical segment first.
+            let cell = SegmentKey::of_addr(address);
+            {
+                let read = self.segments.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = read.get(&cell) {
+                    return Arc::clone(existing);
+                }
+            }
+            // Reuse an already-live covering cross-span if one exists so we do
+            // not allocate a duplicate 4 MiB cell alongside it.
+            {
+                let cross = self.cross_segments.read().unwrap_or_else(|e| e.into_inner());
+                if let Some((_, seg)) = cross
+                    .range(..=(span_start, u64::MAX))
+                    .rev()
+                    .take(16)
+                    .find(|(_, seg)| {
+                        !seg.is_evicted()
+                            && seg.base_addr <= address
+                            && seg.base_addr.saturating_add(seg.len) >= end
+                    })
+                {
+                    return Arc::clone(seg);
+                }
+            }
+            return self.get_or_create_loose_segment(address, gpu_va_for_base);
+        }
+
+        // Cross-segment path: check for an existing exact or covering cross-span.
+        let key = (span_start, span_len);
+        {
+            let cross = self.cross_segments.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = cross.get(&key) {
+                return Arc::clone(existing);
+            }
+            if let Some((_, covering)) = cross
+                .range(..=(span_start, u64::MAX))
+                .rev()
+                .take(16)
+                .find(|(_, seg)| {
+                    !seg.is_evicted()
+                        && seg.base_addr <= address
+                        && seg.base_addr.saturating_add(seg.len) >= end
+                })
+            {
+                return Arc::clone(covering);
+            }
+        }
+        let mut cross = self.cross_segments.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cross.get(&key) {
+            return Arc::clone(existing);
+        }
+        let id = BackingId(self.next_backing_id.fetch_add(1, Ordering::Relaxed));
+        let backing_gen = self.next_backing_gen.fetch_add(1, Ordering::Relaxed);
+        let gpu_va = gpu_va_for_base(span_start);
+        let seg = Arc::new(CanonicalSegment::new(
+            id,
+            SegmentKind::CanonicalCrossSpan,
+            span_start,
+            span_len,
+            backing_gen,
+            gpu_va,
+            self.config.allocate_cpu_storage,
+        ));
+        cross.insert(key, Arc::clone(&seg));
+        drop(cross);
+        self.by_id
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, Arc::clone(&seg));
+        self.total_created.fetch_add(1, Ordering::Relaxed);
+        seg
+    }
+
     /// Resolves `[address, address + len)` to the innermost named buffer if one
-    /// covers it, otherwise to the canonical 4 MiB loose segment at `address`.
+    /// covers it, otherwise to the canonical loose segment (or contiguous
+    /// cross-segment span if `[address, address + len)` crosses a 4 MiB boundary).
     pub fn resolve_segment(
         &self,
         address: u64,
@@ -676,12 +778,50 @@ impl PageStore {
                 .range(..=(address, u64::MAX))
                 .rev()
                 .take(64)
-                .find(|(_, seg)| seg.base_addr <= address && seg.base_addr.saturating_add(seg.len) >= end)
+                .find(|(_, seg)| {
+                    seg.base_addr <= address && seg.base_addr.saturating_add(seg.len) >= end
+                })
             {
                 return Arc::clone(seg);
             }
         }
-        self.get_or_create_loose_segment(address, gpu_va_for_base)
+        self.get_or_create_loose_span(address, len, gpu_va_for_base)
+    }
+
+    /// Returns any additional live loose or cross-span segments that also cover
+    /// `page_idx` (excluding `primary_id`), so a single guest memory read can
+    /// fan out to all live backings covering that 64 KiB page without
+    /// duplicating guest reads or allowing single-cell / cross-cell divergence.
+    pub fn sibling_segments_for_page(
+        &self,
+        page_idx: u64,
+        primary_id: BackingId,
+    ) -> Vec<Arc<CanonicalSegment>> {
+        let page_addr = page_idx.saturating_mul(PAGE_SIZE);
+        let page_end = page_addr.saturating_add(PAGE_SIZE);
+        let mut out = Vec::new();
+        {
+            let single = self.segments.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(seg) = single.get(&SegmentKey::of_addr(page_addr))
+                && seg.id != primary_id
+                && !seg.is_evicted()
+            {
+                out.push(Arc::clone(seg));
+            }
+        }
+        {
+            let cross = self.cross_segments.read().unwrap_or_else(|e| e.into_inner());
+            for (_, seg) in cross.range(..=(page_addr, u64::MAX)).rev().take(16) {
+                if seg.id != primary_id
+                    && !seg.is_evicted()
+                    && seg.base_addr <= page_addr
+                    && seg.base_addr.saturating_add(seg.len) >= page_end
+                {
+                    out.push(Arc::clone(seg));
+                }
+            }
+        }
+        out
     }
 
     /// Looks up a live segment by its unique [`BackingId`].
@@ -699,27 +839,44 @@ impl PageStore {
     }
 
     /// Validates whether a template's cached [`BackingHint`] still points to
-    /// the live, non-evicted backing with a matching mapping generation.
-    pub fn validate_hint(&self, hint: BackingHint, guest_addr: u64) -> Option<Arc<CanonicalSegment>> {
+    /// the live, non-evicted backing with a matching mapping generation and
+    /// full coverage of `[guest_addr, guest_addr + len)`.
+    pub fn validate_hint_range(
+        &self,
+        hint: BackingHint,
+        guest_addr: u64,
+        len: u64,
+    ) -> Option<Arc<CanonicalSegment>> {
         let seg = self.segment_by_id(hint.backing_id)?;
         if seg.is_evicted() || seg.backing_gen != hint.backing_gen {
             return None;
         }
-        if guest_addr < seg.base_addr || guest_addr >= seg.base_addr.saturating_add(seg.len) {
+        let end = guest_addr.checked_add(len.max(1))?;
+        if guest_addr < seg.base_addr || end > seg.base_addr.saturating_add(seg.len) {
             return None;
         }
-        let local_page = ((guest_addr - seg.base_addr) / PAGE_SIZE) as usize;
-        let state = seg.page_state(local_page)?;
-        if state.mapping_gen != hint.mapping_gen {
-            return None;
+        let first_local = ((guest_addr - seg.base_addr) / PAGE_SIZE) as usize;
+        let last_local = ((end - 1 - seg.base_addr) / PAGE_SIZE) as usize;
+        for local_page in first_local..=last_local {
+            let state = seg.page_state(local_page)?;
+            if state.mapping_gen != hint.mapping_gen {
+                return None;
+            }
         }
         Some(seg)
+    }
+
+    /// Validates whether a template's cached [`BackingHint`] still points to
+    /// the live, non-evicted backing with a matching mapping generation.
+    pub fn validate_hint(&self, hint: BackingHint, guest_addr: u64) -> Option<Arc<CanonicalSegment>> {
+        self.validate_hint_range(hint, guest_addr, 1)
     }
 
     /// Notifies the store that guest virtual memory `[start, start + len)` was
     /// unmapped, remapped, or had its backing section changed.
     ///
     /// Bumps the mapping generation and invalidates all affected canonical pages
+    /// across single-cell loose segments, cross-segment spans, and named buffers
     /// so stale bytes or stale hints are never reused.
     pub fn on_guest_remap(&self, start: u64, len: u64) -> u64 {
         let new_gen = self.global_mapping_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -736,6 +893,16 @@ impl PageStore {
                 .collect()
         };
         for seg in loose_hits {
+            seg.invalidate_remap(start, end, new_gen);
+        }
+        let cross_hits: Vec<Arc<CanonicalSegment>> = {
+            let read = self.cross_segments.read().unwrap_or_else(|e| e.into_inner());
+            read.values()
+                .filter(|s| s.base_addr < end && s.base_addr.saturating_add(s.len) > start)
+                .cloned()
+                .collect()
+        };
+        for seg in cross_hits {
             seg.invalidate_remap(start, end, new_gen);
         }
         let named_hits: Vec<Arc<CanonicalSegment>> = {
@@ -756,9 +923,9 @@ impl PageStore {
         self.transient_zeros.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Reclaims all loose segments that have **zero active execution leases**
-    /// and have been idle for at least `idle_submission_threshold` submissions
-    /// relative to `completed_submission`.
+    /// Reclaims all loose and cross-span segments that have **zero active
+    /// execution leases** and have been idle for at least
+    /// `idle_submission_threshold` submissions relative to `completed_submission`.
     ///
     /// Returns the number of reclaimed segments and bytes freed.
     pub fn reclaim_idle(&self, completed_submission: u64) -> (usize, u64) {
@@ -767,6 +934,27 @@ impl PageStore {
         {
             let mut write = self.segments.write().unwrap_or_else(|e| e.into_inner());
             let candidates: Vec<SegmentKey> = write
+                .iter()
+                .filter_map(|(&key, seg)| {
+                    let leases = seg.active_leases.load(Ordering::Acquire);
+                    let last = seg.last_used_submission.load(Ordering::Acquire);
+                    (leases == 0 && last.saturating_add(threshold) <= completed_submission)
+                        .then_some(key)
+                })
+                .collect();
+            for key in candidates {
+                if let Some(seg) = write.get(&key)
+                    && seg.active_leases.load(Ordering::Acquire) == 0
+                    && let Some(removed) = write.remove(&key)
+                {
+                    removed.evicted.store(1, Ordering::Release);
+                    evicted_segments.push(removed);
+                }
+            }
+        }
+        {
+            let mut write = self.cross_segments.write().unwrap_or_else(|e| e.into_inner());
+            let candidates: Vec<(u64, u64)> = write
                 .iter()
                 .filter_map(|(&key, seg)| {
                     let leases = seg.active_leases.load(Ordering::Acquire);
@@ -802,13 +990,25 @@ impl PageStore {
     /// Collects synchronized store accounting metrics.
     pub fn metrics(&self) -> PageStoreMetrics {
         let loose = self.segments.read().unwrap_or_else(|e| e.into_inner());
+        let cross = self.cross_segments.read().unwrap_or_else(|e| e.into_inner());
         let named = self.named_buffers.read().unwrap_or_else(|e| e.into_inner());
         let mut total_loose_bytes = 0u64;
         let mut active_leased = 0usize;
-        // Because loose segments are keyed by disjoint 4 MiB SegmentKeys,
-        // guest union equals total loose bytes and overlap is identically 0.
+        let mut covered_cells = std::collections::BTreeSet::new();
         for seg in loose.values() {
             total_loose_bytes = total_loose_bytes.saturating_add(seg.len);
+            covered_cells.insert(SegmentKey::of_addr(seg.base_addr));
+            if seg.active_leases() > 0 {
+                active_leased += 1;
+            }
+        }
+        for seg in cross.values() {
+            total_loose_bytes = total_loose_bytes.saturating_add(seg.len);
+            let first = seg.base_addr / SEGMENT_BYTES;
+            let count = seg.len.div_ceil(SEGMENT_BYTES);
+            for c in first..first + count {
+                covered_cells.insert(SegmentKey(c));
+            }
             if seg.active_leases() > 0 {
                 active_leased += 1;
             }
@@ -818,12 +1018,15 @@ impl PageStore {
                 active_leased += 1;
             }
         }
+        let guest_union_bytes = (covered_cells.len() as u64).saturating_mul(SEGMENT_BYTES);
+        let overlap_bytes = total_loose_bytes.saturating_sub(guest_union_bytes);
         PageStoreMetrics {
             live_loose_segments: loose.len(),
+            live_cross_segments: cross.len(),
             live_named_buffers: named.len(),
             total_loose_bytes,
-            guest_union_bytes: total_loose_bytes,
-            overlap_bytes: 0,
+            guest_union_bytes,
+            overlap_bytes,
             active_leased_segments: active_leased,
             total_evictions: self.total_evictions.load(Ordering::Relaxed),
             total_segments_created: self.total_created.load(Ordering::Relaxed),

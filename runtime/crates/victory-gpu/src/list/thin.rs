@@ -390,6 +390,10 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// Set if an external host API recorded directly onto the back list via
+    /// [`for_external`]; such recordings cannot be rematerialized purely from
+    /// the thin word stream and stay pinned.
+    external_touched: AtomicBool,
     /// `VICTORY_SUBMIT_TAKE`: every vertex and index view the recording set
     /// (`None`: too many to keep), for each of its submissions.
     geometry: Mutex<Option<Vec<(u64, u64)>>>,
@@ -420,6 +424,7 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            external_touched: AtomicBool::new(false),
             geometry: Mutex::new(Some(Vec::new())),
         }
     }
@@ -467,9 +472,23 @@ impl Recording {
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
+                let back_ptr = inner.back as This;
+                let external = self.external_touched.load(Acquire);
+                let abandoned = self.abandoned.load(Acquire);
+                drop(inner);
+                // Under `VICTORY_PREBUILD_V2=1`, capture a compact persistent
+                // command stream BEFORE `translated(self.number)` can free any
+                // deferred COM object, and BEFORE `self.done` publishes the
+                // back list to the submission lane.
+                if crate::prebuild_v2::on() && !abandoned && !back_ptr.is_null() {
+                    if external {
+                        crate::prebuild_v2::note_pinned_external();
+                    } else if let Some(compact) = CompactRecording::build(self.kind, &kept) {
+                        super::set_compact_recording(back_ptr, compact);
+                    }
+                }
                 self.done.store(true, Release);
                 self.moved.notify_all();
-                drop(inner);
                 give_back(kept);
                 STATS[2].fetch_add(1, Relaxed);
                 // (`VICTORY_RELEASE_LEAVE_ONCE`: the line is woken before
@@ -493,6 +512,7 @@ impl Drop for Recording {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
+            super::clear_compact_recording(inner.back as This);
             if !inner.closed {
                 // Left in the middle.
                 STATS[3].fetch_add(1, Relaxed);
@@ -681,6 +701,7 @@ pub(crate) fn for_external(this: This) -> Option<This> {
     }
     front.hand_over();
     let recording = front.recording.as_ref()?;
+    recording.external_touched.store(true, Release);
     let mut inner = held(&recording.inner);
     if inner.scheduled {
         inner.waiting_for_back = true;
@@ -1135,6 +1156,263 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
     }
     (calls, closed)
+}
+
+/// Compact persistent representation of a closed thin recording retained under
+/// `VICTORY_PREBUILD_V2=1` so idle closed command lists can release their heavy
+/// D3D12 host materialization (`HostList`, `RootSlots`, `RecordingDescriptors`,
+/// `Deferred` shadows, shared allocator `Use`) and safely rematerialize on
+/// demand if executed again.
+///
+/// Lifetime safety: every title COM object (`This`) named by `words` is pinned
+/// via [`crate::object::add_ref_alive`] during the initial translation while
+/// `thin::UNTRANSLATED` guarantees the object has not been freed. If any
+/// referenced object has already reached refcount 0 (waiting in `object::DEFERRED`),
+/// capture aborts and the recording stays pinned with its materialized host
+/// resources — eliminating any possibility of use-after-free on rematerialization.
+pub(super) struct CompactRecording {
+    kind: u32,
+    /// Flattened thin command stream with `UPLOAD` opcodes omitted (because
+    /// `SubmittedRecording` retains guest `Upload` arenas persistently).
+    words: Arc<[u64]>,
+    /// Live title COM objects pinned for the lifetime of this compact stream
+    /// and released via COM vtable slot 2 (`IUnknown::Release`) on drop.
+    held_objects: Vec<usize>,
+}
+
+// SAFETY: `words` is an immutable `Arc<[u64]>`; `held_objects` are VictoryX
+// COM objects whose `IUnknown::Release` is atomic and thread-safe.
+unsafe impl Send for CompactRecording {}
+unsafe impl Sync for CompactRecording {}
+
+impl Drop for CompactRecording {
+    fn drop(&mut self) {
+        for &ptr in &self.held_objects {
+            release_com_object(ptr as This);
+        }
+    }
+}
+
+/// Invokes COM `IUnknown::Release` (vtable slot 2) on a pinned VictoryX object.
+fn release_com_object(object: This) {
+    if object.is_null() {
+        return;
+    }
+    // SAFETY: `object` was pinned via `object::add_ref_alive` while live.
+    unsafe {
+        let table = *(object as *const *const extern "system" fn(This) -> u32);
+        (*table.add(2))(object);
+    }
+}
+
+impl CompactRecording {
+    /// Captures a compact persistent stream from `chunks` while all referenced
+    /// title objects are still protected by `thin::UNTRANSLATED`.
+    ///
+    /// Returns `None` if `chunks` is empty or if any referenced title COM object
+    /// has already reached refcount 0.
+    pub(super) fn build(kind: u32, chunks: &[Vec<u64>]) -> Option<Arc<Self>> {
+        let total_words: usize = chunks.iter().map(Vec::len).sum();
+        if total_words == 0 {
+            return None;
+        }
+        let mut object_ptrs = std::collections::HashSet::new();
+        let mut flat = Vec::with_capacity(total_words);
+        for chunk in chunks {
+            let mut i = 0;
+            while i < chunk.len() {
+                let header = chunk[i];
+                let (op, len) = (header & 0xffff, (header >> 16) as usize);
+                if i + 1 + len > chunk.len() {
+                    return None;
+                }
+                let w = &chunk[i + 1..i + 1 + len];
+                i += 1 + len;
+                // `UPLOAD` hands a `Box<Upload>` pointer to `List::uploads` once
+                // during the first translation; `SubmittedRecording` keeps those
+                // `Upload` arenas persistently, so never replay `UPLOAD`.
+                if op == UPLOAD {
+                    continue;
+                }
+                collect_op_objects(op, w, &mut object_ptrs);
+                flat.push(header);
+                flat.extend_from_slice(w);
+            }
+        }
+        let mut held_objects = Vec::with_capacity(object_ptrs.len());
+        for ptr in object_ptrs {
+            if crate::object::add_ref_alive(ptr as This) {
+                held_objects.push(ptr);
+            } else {
+                // An object referenced by this recording already dropped to 0
+                // refs (waiting in `object::DEFERRED`); roll back and pin the
+                // materialized host recording instead of risking a UAF later.
+                for held in held_objects {
+                    release_com_object(held as This);
+                }
+                crate::prebuild_v2::note_pinned_released_object();
+                return None;
+            }
+        }
+        crate::prebuild_v2::note_compact_retained();
+        Some(Arc::new(Self {
+            kind,
+            words: flat.into(),
+            held_objects,
+        }))
+    }
+
+    /// Replays this compact command stream onto a fresh pooled `HostList` and
+    /// `draw::State`, resolving all loose/named backings against the current
+    /// canonical `PageStore` and `CoherenceTracker`.
+    pub(super) fn rematerialize(&self) -> Option<(Vec<Part>, crate::draw::State)> {
+        let mut temp = super::boxed_for_rematerialize(self.kind)?;
+        let temp_this: This = std::ptr::from_mut(temp.as_mut()).cast_const().cast();
+        let (_, closed) = translate(temp_this, &self.words, || false);
+        if !closed {
+            super::close_list(temp_this);
+        }
+        let extracted = super::extract_materialized(&mut temp)?;
+        crate::prebuild_v2::note_rematerialized();
+        Some(extracted)
+    }
+
+    /// Compact word count retained for this recording (diagnostics/tests).
+    #[allow(dead_code)]
+    pub(super) fn word_count(&self) -> usize {
+        self.words.len()
+    }
+
+    /// Test-only helper constructing a minimal closed compact recording (`RESET` + `CLOSE`).
+    #[cfg(test)]
+    pub(super) fn test_empty_compact(kind: u32) -> Arc<Self> {
+        Arc::new(Self {
+            kind,
+            words: vec![RESET | (1u64 << 16), 0, CLOSE].into(),
+            held_objects: Vec::new(),
+        })
+    }
+}
+
+/// Collects every non-null title COM `This` pointer referenced by opcode `op`.
+fn collect_op_objects(op: u64, w: &[u64], out: &mut std::collections::HashSet<usize>) {
+    let mut note = |ptr: u64| {
+        if ptr != 0 {
+            out.insert(ptr as usize);
+        }
+    };
+    let n = w.first().map_or(0, |&v| v as usize);
+    match op {
+        RESET => {
+            if let Some(&pipeline) = w.first() {
+                note(pipeline);
+            }
+        }
+        x if x == Plain::SET_PIPELINE as u64 => {
+            if let Some(&pipeline) = w.first() {
+                note(pipeline);
+            }
+        }
+        x if x == Plain::COPY_BUFFER as u64 => {
+            if w.len() >= 3 {
+                note(w[0]);
+                note(w[2]);
+            }
+        }
+        x if x == Plain::COPY_RESOURCE as u64 || x == Plain::COPY_RESOURCE_X as u64 => {
+            if w.len() >= 2 {
+                note(w[0]);
+                note(w[1]);
+            }
+        }
+        x if x == Plain::RESOLVE as u64 => {
+            if w.len() >= 3 {
+                note(w[0]);
+                note(w[2]);
+            }
+        }
+        x if x == Plain::RESOLVE_QUERIES as u64 => {
+            if w.len() >= 5 {
+                note(w[0]);
+                note(w[4]);
+            }
+        }
+        x if x == Plain::EXECUTE_INDIRECT as u64 => {
+            if w.len() >= 5 {
+                note(w[0]);
+                note(w[2]);
+                note(w[4]);
+            }
+        }
+        HEAPS => {
+            for &heap in w.iter().skip(1).take(n) {
+                note(heap);
+            }
+        }
+        BARRIER => {
+            let ptr = at_or::<Barrier>(w, 1);
+            if n > 0 && !ptr.is_null() {
+                // SAFETY: `BARRIER` wrote `n` `Barrier` structs starting at `w[1..]`.
+                let barriers = unsafe { std::slice::from_raw_parts(ptr, n) };
+                for b in barriers {
+                    note(b.first as u64);
+                    // Aliasing barrier (`kind == 1`) holds a second resource pointer in `second`.
+                    if b.kind == 1 {
+                        note(b.second);
+                    }
+                }
+            }
+        }
+        TARGETS => {
+            if w.len() >= 3 {
+                let present = w[1];
+                let has_depth = w[2] != 0;
+                for k in 0..n {
+                    if (present >> k) & 1 != 0 {
+                        let start = 3 + k * RECORD;
+                        if start + RECORD <= w.len()
+                            && let Some(rec) = crate::descriptor::rtv_record(w[start..].as_ptr() as u64)
+                        {
+                            note(rec.resource as u64);
+                        }
+                    }
+                }
+                if has_depth {
+                    let start = 3 + n * RECORD;
+                    if start + RECORD <= w.len()
+                        && let Some(rec) = crate::descriptor::dsv_record(w[start..].as_ptr() as u64)
+                    {
+                        note(rec.resource as u64);
+                    }
+                }
+            }
+        }
+        CLEAR_RTV => {
+            if 1 + RECORD <= w.len()
+                && let Some(rec) = crate::descriptor::rtv_record(w[1..].as_ptr() as u64)
+            {
+                note(rec.resource as u64);
+            }
+        }
+        CLEAR_DSV => {
+            if 3 + RECORD <= w.len()
+                && let Some(rec) = crate::descriptor::dsv_record(w[3..].as_ptr() as u64)
+            {
+                note(rec.resource as u64);
+            }
+        }
+        COPY_TEXTURE => {
+            let step = size_of::<CopyLocation>().div_ceil(8);
+            if 2 + 2 * step <= w.len() {
+                // SAFETY: `COPY_TEXTURE` wrote `dst` and `src` `CopyLocation` structs.
+                let dst = unsafe { &*at_or::<CopyLocation>(w, 2) };
+                let src = unsafe { &*at_or::<CopyLocation>(w, 2 + step) };
+                note(dst.resource as u64);
+                note(src.resource as u64);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The table of a list whose calls are written down: that of the others with
