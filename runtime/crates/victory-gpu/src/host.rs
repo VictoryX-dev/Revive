@@ -4588,13 +4588,23 @@ impl Deferred {
         self.uploads.push(held);
     }
 
-    /// The steps recorded last write title memory: what was brought up to
-    /// date before them is not any more.
-    fn title_written(&mut self) {
+    /// Clears refresh/fill caches and legacy single-slot draw input without
+    /// wiping `Inputs::v2_tracker`, used after known `place_copy` or
+    /// `defer_copy` steps that already updated/split `v2_tracker` (N-03).
+    fn title_written_caches(&mut self) {
         self.refreshed.clear();
         self.last_refresh.clear();
         self.gpu_written.clear();
         self.filled.clear();
+        if let Some(inputs) = self.draw_inputs.as_mut() {
+            inputs.invalidate_legacy();
+        }
+    }
+
+    /// The steps recorded last write title memory: what was brought up to
+    /// date before them is not any more.
+    fn title_written(&mut self) {
+        self.title_written_caches();
         if let Some(inputs) = self.draw_inputs.as_mut() {
             inputs.invalidate();
         }
@@ -11873,13 +11883,16 @@ impl HostList {
             COPIES_JOINED[1].fetch_add(1, Ordering::Relaxed);
             if join_copies() {
                 *n += len;
+                if let Some(inputs) = deferred.draw_inputs.as_mut() {
+                    inputs.invalidate_legacy();
+                }
                 return;
             }
         }
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
-        deferred.title_written();
+        deferred.title_written_caches();
         self.changed_something();
     }
 
@@ -13910,7 +13923,7 @@ pub(crate) fn copy_into_title(writer: crate::writes::Writer, dst: *mut u8, src: 
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
-    let _ = copy_mapped_impl(dst, src, len, title_dst, None);
+    let _ = copy_mapped_impl(dst, src, len, title_dst, None, None);
 }
 
 /// Like [`copy_mapped`] for host destinations (`!title_dst`), except when a
@@ -13927,7 +13940,22 @@ pub(crate) fn copy_mapped_preserving_from(
     fallback: *const u8,
     len: usize,
 ) -> bool {
-    copy_mapped_impl(dst, src, len, false, Some(fallback))
+    copy_mapped_impl(dst, src, len, false, Some(fallback), None)
+}
+
+/// Like [`copy_mapped_preserving_from`], returning `None` on the fast path when
+/// the whole bulk read succeeds (zero allocation), or `Some(mapped_runs)`
+/// containing the coalesced relative byte subranges `[a, b)` inside `0..len`
+/// that were actually mapped and read cleanly when a sparse/piece fallback ran.
+pub(crate) fn copy_mapped_valid_runs(
+    dst: *mut u8,
+    src: *const u8,
+    fallback: Option<*const u8>,
+    len: usize,
+) -> Option<Vec<(usize, usize)>> {
+    let mut valid = Vec::new();
+    let had_fallback = copy_mapped_impl(dst, src, len, false, fallback, Some(&mut valid));
+    had_fallback.then_some(valid)
 }
 
 fn copy_mapped_impl(
@@ -13936,6 +13964,7 @@ fn copy_mapped_impl(
     len: usize,
     title_dst: bool,
     fallback: Option<*const u8>,
+    mapped_runs: Option<&mut Vec<(usize, usize)>>,
 ) -> bool {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
@@ -14020,7 +14049,7 @@ fn copy_mapped_impl(
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
     #[cfg(feature = "diagnostics")]
     let sparse = std::time::Instant::now();
-    read_unread_with_fallback(src, dst, len, title_dst, fallback);
+    read_unread_with_fallback(src, dst, len, title_dst, fallback, mapped_runs);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
     !title_dst
@@ -14092,7 +14121,23 @@ fn source_read_again(
 /// reports; others go piece by piece).
 #[cfg_attr(not(test), allow(dead_code))]
 fn read_unread(src: *const u8, dst: *mut u8, len: usize, title_dst: bool) {
-    read_unread_with_fallback(src, dst, len, title_dst, None);
+    read_unread_with_fallback(src, dst, len, title_dst, None, None);
+}
+
+#[inline]
+fn push_mapped_run(out: &mut Option<&mut Vec<(usize, usize)>>, start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    if let Some(runs) = out.as_deref_mut() {
+        if let Some(last) = runs.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+        } else {
+            runs.push((start, end));
+        }
+    }
 }
 
 fn read_unread_with_fallback(
@@ -14101,11 +14146,12 @@ fn read_unread_with_fallback(
     len: usize,
     title_dst: bool,
     fallback: Option<*const u8>,
+    mut mapped_runs: Option<&mut Vec<(usize, usize)>>,
 ) {
     if !title_dst && len >= 64 << 10 {
-        read_sparse(src, dst, len, fallback);
+        read_sparse(src, dst, len, fallback, &mut mapped_runs);
     } else {
-        read_pieces(src, dst, len, fallback);
+        read_pieces(src, dst, len, fallback, 0, &mut mapped_runs);
     }
 }
 
@@ -14168,7 +14214,13 @@ fn fill_hole(to: *mut u8, offset: usize, n: usize, fallback: Option<*const u8>, 
 
 /// After a failed bulk read into host memory, skip contiguous holes. Never
 /// cache the query across copies: the title may remap the same address.
-fn read_sparse(src: *const u8, dst: *mut u8, len: usize, fallback: Option<*const u8>) {
+fn read_sparse(
+    src: *const u8,
+    dst: *mut u8,
+    len: usize,
+    fallback: Option<*const u8>,
+    mapped_runs: &mut Option<&mut Vec<(usize, usize)>>,
+) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
     };
@@ -14184,7 +14236,7 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize, fallback: Option<*const
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
             .saturating_sub(at as usize).min(remaining);
         if size != size_of_val(&info) || n == 0 {
-            read_pieces(at, to, remaining, sub_fallback);
+            read_pieces(at, to, remaining, sub_fallback, offset, mapped_runs);
             break;
         }
         if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
@@ -14199,25 +14251,38 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize, fallback: Option<*const
                 // SAFETY: this path is only used with a writable host destination.
                 unsafe { to.write_bytes(0, n) };
             }
-        } else if !read(at, to, n) {
+        } else if read(at, to, n) {
+            push_mapped_run(mapped_runs, offset, offset + n);
+        } else {
             // A mapping may change between query and read.
-            read_pieces(at, to, n, sub_fallback);
+            read_pieces(at, to, n, sub_fallback, offset, mapped_runs);
         }
         offset += n;
     }
 }
 
-fn read_pieces(src: *const u8, dst: *mut u8, len: usize, fallback: Option<*const u8>) {
+fn read_pieces(
+    src: *const u8,
+    dst: *mut u8,
+    len: usize,
+    fallback: Option<*const u8>,
+    base_offset: usize,
+    mapped_runs: &mut Option<&mut Vec<(usize, usize)>>,
+) {
     // Something is unmapped: page by page (64 KiB, then 4 KiB in a piece
     // that fails), zeros (or `fallback` bytes) for what cannot be read.
     for_pieces(src as usize, len, 64 << 10, |at, n| {
         let off = at - src as usize;
         let to = dst.wrapping_add(off);
-        if !read(at as *const u8, to, n) {
+        if read(at as *const u8, to, n) {
+            push_mapped_run(mapped_runs, base_offset + off, base_offset + off + n);
+        } else {
             for_pieces(at, n, 4 << 10, |at, n| {
                 let off = at - src as usize;
                 let to = dst.wrapping_add(off);
-                if !read(at as *const u8, to, n) {
+                if read(at as *const u8, to, n) {
+                    push_mapped_run(mapped_runs, base_offset + off, base_offset + off + n);
+                } else {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
                     fill_hole(to, off, n, fallback, dst);

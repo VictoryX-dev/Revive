@@ -6646,31 +6646,65 @@ impl Shadow {
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.twin().add(from - start) };
         let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
+        let mut partial_valid: Option<Vec<(usize, usize)>> = None;
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
+            let mut upcheck_runs: Vec<(usize, usize)> = Vec::new();
+            let mut upcheck_had_hole = false;
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
                 // SAFETY: inside the mapping, as above.
                 let dst = unsafe { self.twin().add(a) };
                 if no_cache_zeros {
-                    crate::host::copy_mapped_preserving_from(
+                    if let Some(runs) = crate::host::copy_mapped_valid_runs(
                         dst,
                         (start + a) as *const u8,
-                        dst.cast_const(),
+                        Some(dst.cast_const()),
                         b - a,
-                    );
+                    ) {
+                        upcheck_had_hole = true;
+                        upcheck_runs.extend(runs.into_iter().map(|(ra, rb)| (a + ra, a + rb)));
+                    } else {
+                        upcheck_runs.push((a, b));
+                    }
                 } else {
                     crate::host::copy_mapped(dst, (start + a) as *const u8, b - a, false);
                 }
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
+            if upcheck_had_hole {
+                partial_valid = Some(upcheck_runs);
+            }
         } else if no_cache_zeros {
-            crate::host::copy_mapped_preserving_from(at, from as *const u8, at.cast_const(), to - from);
+            if let Some(runs) = crate::host::copy_mapped_valid_runs(
+                at,
+                from as *const u8,
+                Some(at.cast_const()),
+                to - from,
+            ) {
+                let base_off = from - start;
+                partial_valid = Some(
+                    runs.into_iter()
+                        .map(|(ra, rb)| (base_off + ra, base_off + rb))
+                        .collect(),
+                );
+            }
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
-        self.changed(from - start, to - start);
-        self.card_changed(from - start, to - start);
+        // Under `VICTORY_NO_CACHE_ZEROS=1`, skip marking unmapped hole subranges
+        // as `card_changed` so existing VRAM bytes are never overwritten over holes.
+        if let Some(runs) = partial_valid {
+            for (ra, rb) in runs {
+                if ra < rb {
+                    self.changed(ra, rb);
+                    self.card_changed(ra, rb);
+                }
+            }
+        } else {
+            self.changed(from - start, to - start);
+            self.card_changed(from - start, to - start);
+        }
         to - from
     }
 

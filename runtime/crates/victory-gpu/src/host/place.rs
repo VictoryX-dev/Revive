@@ -399,7 +399,11 @@ impl HostList {
             to.gpu_writes(self, dst as u64, len as u64);
         }
         let mut deferred = self.deferred();
-        deferred.title_written();
+        if exact {
+            deferred.title_written_caches();
+        } else {
+            deferred.title_written();
+        }
         if exact && (draw_inputs::on() || crate::prebuild_v2::on()) {
             self.exact_draw_input(&mut deferred, &to, dst as u64, len as u64);
         }

@@ -74,6 +74,10 @@ pub(super) struct Inputs {
 }
 
 impl Inputs {
+    pub(super) fn invalidate_legacy(&mut self) {
+        self.latest = None;
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.latest = None;
         if let Some(tracker) = &self.v2_tracker {

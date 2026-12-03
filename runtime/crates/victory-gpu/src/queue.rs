@@ -56,6 +56,9 @@ fn queue_kinds() -> &'static std::sync::RwLock<std::collections::HashMap<usize, 
 
 #[cfg(windows)]
 pub(super) fn queue_kind(addr: usize) -> u32 {
+    if !crate::prebuild_v2::on() {
+        return 0;
+    }
     queue_kinds()
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -405,7 +408,8 @@ pub(crate) fn release_held(all: bool) {
                             }
                         }
                         if let Some(host) = crate::host::host() {
-                            let _q = crate::prebuild_v2::enter_submit_queue(queue_kind(q));
+                            let _q = crate::prebuild_v2::on()
+                                .then(|| crate::prebuild_v2::enter_submit_queue(queue_kind(q)));
                             if crate::host::late() {
                                 // The host keeps these uses until they land.
                                 host.execute_late(lists, order);
@@ -578,7 +582,7 @@ pub(crate) extern "system" fn create(
     });
     let hr = object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out);
     #[cfg(windows)]
-    if hr == S_OK && !out.is_null() {
+    if hr == S_OK && !out.is_null() && crate::prebuild_v2::on() {
         // SAFETY: `hand_out` wrote the live COM pointer into `*out` on `S_OK`.
         let addr = unsafe { *out } as usize;
         if addr != 0 {
@@ -642,10 +646,12 @@ extern "system" fn release(this: This) -> u32 {
     #[cfg(windows)]
     if left == 0 {
         lock(&WAITING).retain(|&q| q != this as usize);
-        queue_kinds()
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(this as usize));
+        if crate::prebuild_v2::on() {
+            queue_kinds()
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(this as usize));
+        }
     }
     left
 }
@@ -836,8 +842,8 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return S_OK;
     }
     #[cfg(windows)]
-    {
-        let kind = if this.is_null() { 0 } else { queue(this).kind };
+    if crate::prebuild_v2::on() {
+        let kind = queue_kind(this as usize);
         crate::prebuild_v2::note_queue_signal(
             kind,
             fence as usize,
@@ -2025,6 +2031,31 @@ mod tests {
         assert_eq!(send_classes(), [crate::late_refresh::Class::LateSameQueue]);
         #[cfg(feature = "diagnostics")]
         sends_apart(dst, len);
+    }
+
+    #[test]
+    fn behind_signal_and_wait_do_not_dereference_synthetic_queue_id_n04() {
+        const SYNTHETIC_QUEUE: usize = 0x777;
+        let mut fence = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut fence
+            ),
+            S_OK
+        );
+        assert_eq!(crate::fence::signal(fence, 2), S_OK);
+        // Must not dereference `SYNTHETIC_QUEUE` when VICTORY_PREBUILD_V2=0 (legacy path).
+        behind::wait(SYNTHETIC_QUEUE as This, fence, 1);
+        behind::signal(SYNTHETIC_QUEUE as This, fence, 2);
+        // Must also use safe `queue_kind` lookup when VICTORY_PREBUILD_V2=1.
+        let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+        behind::wait(SYNTHETIC_QUEUE as This, fence, 2);
+        behind::signal(SYNTHETIC_QUEUE as This, fence, 3);
+        assert!(crate::fence::completed(fence) >= 2);
     }
 }
 

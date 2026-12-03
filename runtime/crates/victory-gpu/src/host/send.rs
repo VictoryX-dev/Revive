@@ -457,15 +457,25 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     // their previous host bytes in unmapped holes and both `ordered()` and
     // `card_direct()` copies invalidate their cached page & range freshness.)
     let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
+    let mut trimmed_runs: Vec<(usize, usize, Vec<(usize, u64, usize)>)> = Vec::new();
     for (shadow_idx, offset_a, from, to, n) in from_title {
         if no_cache_zeros {
             let shadow = &dirty[shadow_idx].0;
             let had_hole = if let Some(fallback) = shadow.ordered_fallback_ptr(offset_a, n) {
                 crate::host::copy_mapped_preserving_from(to as *mut u8, from as *const u8, fallback, n)
+            } else if let Some(valid_runs) =
+                crate::host::copy_mapped_valid_runs(to as *mut u8, from as *const u8, None, n)
+            {
+                let base_to_off = (to - memory.data) as u64;
+                let replacement: Vec<(usize, u64, usize)> = valid_runs
+                    .into_iter()
+                    .filter(|&(ra, rb)| ra < rb)
+                    .map(|(ra, rb)| (offset_a + ra, base_to_off + ra as u64, rb - ra))
+                    .collect();
+                trimmed_runs.push((shadow_idx, offset_a, replacement));
+                true
             } else {
-                let before = crate::host::thread_source_zero_count();
-                crate::host::copy_mapped(to as *mut u8, from as *const u8, n, false);
-                crate::host::thread_source_zero_count() != before
+                false
             };
             if had_hole {
                 crate::prebuild_v2::note_transient_zero();
@@ -473,6 +483,14 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         } else {
             crate::host::copy_mapped(to as *mut u8, from as *const u8, n, false);
+        }
+    }
+    if !trimmed_runs.is_empty() {
+        for (shadow_idx, orig_offset_a, replacement) in trimmed_runs {
+            let runs = &mut copies[shadow_idx].runs;
+            if let Some(pos) = runs.iter().position(|&(a, _, _)| a == orig_offset_a) {
+                runs.splice(pos..=pos, replacement);
+            }
         }
     }
     #[cfg(feature = "diagnostics")]

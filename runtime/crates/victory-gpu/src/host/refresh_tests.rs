@@ -713,12 +713,27 @@ fn copy_mapped_preserving_keeps_fallback_bytes_in_unmapped_holes_f06() {
 
 #[test]
 fn transient_zero_preserves_shadow_bytes_and_invalidates_copied_ranges_f06() {
-    use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, VirtualProtect};
     let _no_cache = crate::prebuild_v2::ScopedNoCacheZeros::enable();
     let len = 2 * PAGE;
     let region = title(len, false);
     let data = memory(len);
     let shadow = Shadow::unbacked(region as u64, data, len as u64, false);
+
+    let nothing_new_in_ask = |expected: bool, what: &str| {
+        // Match `unchanged_ranges_are_known`: `watch::nothing_new()` requires an
+        // active `ask_once` window; retry briefly if a parallel test ended it.
+        let mut known = false;
+        for _ in 0..100 {
+            crate::watch::ask_once(&[(region, region + len)]);
+            known = shadow.nothing_new(region, len);
+            crate::watch::ask_once_end();
+            if known == expected {
+                break;
+            }
+        }
+        assert_eq!(known, expected, "{what}");
+    };
 
     // Step 1: initial clean refresh populates both `copied.pages` and `copied.ranges`.
     // SAFETY: `region` is a committed 2-page write-watched test allocation.
@@ -730,17 +745,23 @@ fn transient_zero_preserves_shadow_bytes_and_invalidates_copied_ranges_f06() {
     let host_bytes = unsafe { std::slice::from_raw_parts(data, len) };
     assert!(host_bytes[..PAGE].iter().all(|&b| b == 0xAA));
     assert!(host_bytes[PAGE..].iter().all(|&b| b == 0xBB));
-    assert!(
-        shadow.nothing_new(region, len),
-        "clean refresh must establish both page and whole-range freshness"
+    nothing_new_in_ask(
+        true,
+        "clean refresh must establish both page and whole-range freshness",
     );
 
-    // Step 2: write both pages, then transiently decommit page 1 before refresh.
-    // SAFETY: decommitting page 1 of our private test reservation simulates a remap hole.
+    // Step 2: write both pages (dirtying both in write-watch), then mark page 1
+    // `PAGE_NOACCESS` before refresh so `ReadProcessMemory` hits the `read_sparse`
+    // transient hole path while preserving write-watch dirty state deterministically.
+    // SAFETY: changing protection on page 1 of our private test reservation.
+    let mut old_protect = 0u32;
     unsafe {
         std::ptr::write_bytes(region as *mut u8, 0x55, PAGE);
         std::ptr::write_bytes((region + PAGE) as *mut u8, 0x77, PAGE);
-        assert_ne!(VirtualFree((region + PAGE) as *mut _, PAGE, MEM_DECOMMIT), 0);
+        assert_ne!(
+            VirtualProtect((region + PAGE) as *const _, PAGE, PAGE_NOACCESS, &mut old_protect),
+            0
+        );
     }
     submission(&[(shadow.clone(), region, len)], 1);
 
@@ -753,17 +774,26 @@ fn transient_zero_preserves_shadow_bytes_and_invalidates_copied_ranges_f06() {
         host_bytes[PAGE..].iter().all(|&b| b == 0xBB),
         "transiently unmapped page 1 must preserve prior bytes instead of caching zeros (F-06)"
     );
-    assert!(
-        !shadow.nothing_new(region, len),
-        "transient zero MUST invalidate both copied.pages and copied.ranges so nothing_new returns false (F-06)"
+    nothing_new_in_ask(
+        false,
+        "transient zero MUST invalidate both copied.pages and copied.ranges so nothing_new returns false (F-06)",
     );
 
-    // Step 3: re-commit page 1 with fresh bytes and verify clean automatic recovery.
-    // SAFETY: re-committing page 1 inside our private reservation.
+    // Step 3: restore access on page 1 (without writing yet — still stale from Step 2!),
+    // write fresh bytes, and verify clean automatic recovery.
+    // SAFETY: restoring PAGE_READWRITE on page 1 inside our private reservation.
     unsafe {
-        let recommitted =
-            VirtualAlloc((region + PAGE) as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) as usize;
-        assert_eq!(recommitted, region + PAGE);
+        assert_ne!(
+            VirtualProtect((region + PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old_protect),
+            0
+        );
+    }
+    nothing_new_in_ask(
+        false,
+        "page 1 must remain stale after protection restore until re-read cleanly (F-06)",
+    );
+    // SAFETY: page 1 is writable again.
+    unsafe {
         std::ptr::write_bytes((region + PAGE) as *mut u8, 0xCC, PAGE);
     }
     submission(&[(shadow.clone(), region, len)], 1);
@@ -772,13 +802,13 @@ fn transient_zero_preserves_shadow_bytes_and_invalidates_copied_ranges_f06() {
         host_bytes[PAGE..].iter().all(|&b| b == 0xCC),
         "page 1 must recover new guest bytes automatically once mapped"
     );
-    assert!(shadow.nothing_new(region, len));
+    nothing_new_in_ask(true, "remapped page 1 must re-establish freshness");
 
     // Step 4: deferred copy path (`host::send::take` / `ordered_put`) calls `mark_pages_stale`.
     shadow.mark_pages_stale(region + PAGE, region + len);
-    assert!(
-        !shadow.nothing_new(region, len),
-        "deferred transient-zero invalidation must clear both copied.pages and copied.ranges (F-06)"
+    nothing_new_in_ask(
+        false,
+        "deferred transient-zero invalidation must clear both copied.pages and copied.ranges (F-06)",
     );
 }
 
