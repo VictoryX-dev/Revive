@@ -833,7 +833,8 @@ fn coherence_on_fence_landed_retires_intervals_readers_and_queue_sync_f02() {
     // Use high private fence/submission IDs so parallel tests cannot collide.
     let sub1 = 900_000_010u64;
     let sub2 = 900_000_020u64;
-    let fence_addr = 0xDEAD_BEEF_1234usize;
+    let fence_id = 0xDEAD_BEEF_1234u64;
+    crate::prebuild_v2::on_fence_created(fence_id, 0);
 
     // 1. Producer executes Sub 10 on COMPUTE (kind = 2): publishes ExactGpuCopy
     //    at `base` and registers an in-flight reader on `[base + 0x2_0000, +len)`.
@@ -856,7 +857,7 @@ fn coherence_on_fence_landed_retires_intervals_readers_and_queue_sync_f02() {
         let _q = crate::prebuild_v2::enter_submit_queue(0);
         crate::prebuild_v2::note_queue_submitted(sub1 + 5);
     }
-    crate::prebuild_v2::note_queue_signal(2, fence_addr, 1);
+    crate::prebuild_v2::note_queue_signal(2, fence_id, 1);
 
     // Producer executes Sub 20 on COMPUTE (kind = 2) and signals `fence_val = 2`:
     // writes `[base + 0x1_0000, +len)` and reads `[base + 0x3_0000, +len)`.
@@ -872,7 +873,7 @@ fn coherence_on_fence_landed_retires_intervals_readers_and_queue_sync_f02() {
         );
         crate::prebuild_v2::register_in_flight_reader(base + 0x3_0000, len as u64, sub2);
     }
-    crate::prebuild_v2::note_queue_signal(2, fence_addr, 2);
+    crate::prebuild_v2::note_queue_signal(2, fence_id, 2);
 
     // 2. Consumer executes on DIRECT (kind = 0) BEFORE any Wait:
     //    MUST report hazards on BOTH Sub 10 and Sub 20 (RAW + WAR).
@@ -903,7 +904,7 @@ fn coherence_on_fence_landed_retires_intervals_readers_and_queue_sync_f02() {
     // 3. N-05 critical over-sync check: DIRECT waits ONLY on `fence_val = 1`!
     //    Must sync ONLY up to Sub 10 (`min(host_sub)` for `v >= 1`), NEVER
     //    granting sync authority for future Sub 20 (`fence_val = 2`)!
-    crate::prebuild_v2::note_queue_wait(0, fence_addr, 1);
+    crate::prebuild_v2::note_queue_wait(0, fence_id, 1);
     {
         let _q = crate::prebuild_v2::enter_submit_queue(0);
         assert!(
@@ -933,7 +934,7 @@ fn coherence_on_fence_landed_retires_intervals_readers_and_queue_sync_f02() {
     }
 
     // 4. Waiting on `fence_val = 2` now clears Sub 20 as well.
-    crate::prebuild_v2::note_queue_wait(0, fence_addr, 2);
+    crate::prebuild_v2::note_queue_wait(0, fence_id, 2);
     {
         let _q = crate::prebuild_v2::enter_submit_queue(0);
         assert!(
@@ -953,6 +954,7 @@ fn coherence_on_fence_landed_retires_intervals_readers_and_queue_sync_f02() {
     // 5. `on_fence_landed(sub2)` (actual `bury()` path) MUST unconditionally
     //    retire intervals and readers even when `LeaseManager::in_flight` is empty (F-02).
     crate::prebuild_v2::on_fence_landed(sub2);
+    crate::prebuild_v2::on_fence_released(fence_id);
     {
         let _q = crate::prebuild_v2::enter_submit_queue(0);
         assert!(
@@ -978,7 +980,8 @@ fn fence_provenance_retains_hazards_on_retired_multiproducer_cpu_repeated_and_sa
     {
         let w1 = mk(0);
         let w2 = mk(0x1_0000);
-        let f_retired = 0xFA01_0001usize;
+        let f_retired = 0xFA01_0001u64;
+        crate::prebuild_v2::on_fence_created(f_retired, 0);
         let sub10 = 910_000_010u64;
         let sub20 = 910_000_020u64;
         {
@@ -1042,7 +1045,8 @@ fn fence_provenance_retains_hazards_on_retired_multiproducer_cpu_repeated_and_sa
     {
         let w_copy = mk(0x3_0000);
         let w_comp = mk(0x4_0000);
-        let f_shared = 0xFA02_0002usize;
+        let f_shared = 0xFA02_0002u64;
+        crate::prebuild_v2::on_fence_created(f_shared, 0);
         let sub30 = 910_000_030u64;
         let sub40 = 910_000_040u64;
         {
@@ -1133,6 +1137,8 @@ fn fence_provenance_retains_hazards_on_retired_multiproducer_cpu_repeated_and_sa
             ),
             crate::object::S_OK
         );
+        let f_cpu_id = crate::fence::test_fence_id(f_cpu);
+        assert_ne!(f_cpu_id, 0);
         let sub50 = 910_000_050u64;
         {
             let _q = crate::prebuild_v2::enter_submit_queue(2);
@@ -1144,8 +1150,8 @@ fn fence_provenance_retains_hazards_on_retired_multiproducer_cpu_repeated_and_sa
                 victory_prebuild::WriteKind::ExactGpuCopy,
             );
         }
-        crate::prebuild_v2::note_queue_signal_at(2, f_cpu as usize, 5, sub50);
-        crate::prebuild_v2::note_queue_wait(0, f_cpu as usize, 5);
+        crate::prebuild_v2::note_queue_signal_at(2, f_cpu_id, 5, sub50);
+        crate::prebuild_v2::note_queue_wait(0, f_cpu_id, 5);
         {
             let _q = crate::prebuild_v2::enter_submit_queue(0);
             assert!(
@@ -1159,9 +1165,9 @@ fn fence_provenance_retains_hazards_on_retired_multiproducer_cpu_repeated_and_sa
         }
         // Real CPU ID3D12Fence::Signal(10) + GPU Signal(F, 10) & Signal(F, 12):
         assert_eq!(crate::fence::signal(f_cpu, 10), crate::object::S_OK);
-        crate::prebuild_v2::note_queue_signal_at(2, f_cpu as usize, 10, sub50);
-        crate::prebuild_v2::note_queue_signal_at(2, f_cpu as usize, 12, sub50);
-        crate::prebuild_v2::note_queue_wait(0, f_cpu as usize, 10);
+        crate::prebuild_v2::note_queue_signal_at(2, f_cpu_id, 10, sub50);
+        crate::prebuild_v2::note_queue_signal_at(2, f_cpu_id, 12, sub50);
+        crate::prebuild_v2::note_queue_wait(0, f_cpu_id, 10);
         {
             let _q = crate::prebuild_v2::enter_submit_queue(0);
             assert!(
@@ -1175,6 +1181,7 @@ fn fence_provenance_retains_hazards_on_retired_multiproducer_cpu_repeated_and_sa
         }
         crate::prebuild_v2::on_fence_landed(sub50);
         assert_eq!(com_release(f_cpu), 0);
+        assert!(!crate::prebuild_v2::test_has_fence_provenance(f_cpu_id));
         crate::prebuild_v2::on_shadow_retired(w_cpu.id());
     }
 
@@ -1183,7 +1190,8 @@ fn fence_provenance_retains_hazards_on_retired_multiproducer_cpu_repeated_and_sa
     {
         let w_rep1 = mk(0x6_0000);
         let w_rep2 = mk(0x7_0000);
-        let f_rep = 0xFA04_0004usize;
+        let f_rep = 0xFA04_0004u64;
+        crate::prebuild_v2::on_fence_created(f_rep, 0);
         let sub60 = 910_000_060u64;
         let sub65 = 910_000_065u64;
         {
@@ -1274,7 +1282,9 @@ fn fence_provenance_retains_hazards_on_retired_multiproducer_cpu_repeated_and_sa
         );
         let id1 = crate::queue::test_queue_id(q1 as usize);
         let id2 = crate::queue::test_queue_id(q2 as usize);
+        let fid = crate::fence::test_fence_id(fence);
         assert!(id1 >= 16 && id2 >= 16 && id1 != id2, "two DIRECT queues must get distinct IDs: {id1} vs {id2}");
+        assert_ne!(fid, 0);
 
         let w_q1 = mk(0x8_0000);
         let sub70 = 910_000_070u64;
@@ -1296,7 +1306,7 @@ fn fence_provenance_retains_hazards_on_retired_multiproducer_cpu_repeated_and_sa
             let _q = crate::prebuild_v2::enter_submit_queue(id2);
             crate::prebuild_v2::note_queue_submitted(sub75);
         }
-        crate::prebuild_v2::note_queue_signal(id1, fence as usize, 1);
+        crate::prebuild_v2::note_queue_signal(id1, fid, 1);
 
         // Before Wait, Q2 (same DIRECT type!) MUST see Q1's Sub 70 as an
         // unsynchronized cross-queue hazard (including RELAY=2 check)!
@@ -1319,7 +1329,7 @@ fn fence_provenance_retains_hazards_on_retired_multiproducer_cpu_repeated_and_sa
             );
         }
         // After Q2 executes Wait(F, 1), Q1 Sub 70 is synchronized on Q2!
-        crate::prebuild_v2::note_queue_wait(id2, fence as usize, 1);
+        crate::prebuild_v2::note_queue_wait(id2, fid, 1);
         {
             let _q = crate::prebuild_v2::enter_submit_queue(id2);
             assert!(

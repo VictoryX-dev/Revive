@@ -58,6 +58,11 @@ impl ScopedPrebuildV2 {
         let prev = TEST_PREBUILD_V2.with(|c| c.replace(Some(true)));
         Self(prev)
     }
+
+    pub(crate) fn disable() -> Self {
+        let prev = TEST_PREBUILD_V2.with(|c| c.replace(Some(false)));
+        Self(prev)
+    }
 }
 
 #[cfg(test)]
@@ -215,32 +220,30 @@ mod win {
 
     static BACKINGS: OnceLock<RwLock<BackingRegistry>> = OnceLock::new();
 
-    /// Maps each producer `QueueId` (per-queue handle) to its own most recently
-    /// submitted host submission ID (updated strictly inside `Host::submit`
-    /// under `self.submitted`), preventing cross-queue `STARTED` misattribution
-    /// on `Signal()` even across multiple queues of the same type (N-05, R3-2).
-    static LAST_SUBMISSION_BY_QUEUE: OnceLock<RwLock<HashMap<QueueId, u64>>> = OnceLock::new();
-
-    /// Provenance history for a single guest `ID3D12Fence` (R3-2).
-    ///
-    /// Tracks BOTH:
-    /// * `external_or_retired_max`: highest value reached via initial fence
-    ///   value, guest CPU `ID3D12Fence::Signal`, idle-queue signal (`host_sub == 0`),
-    ///   retired GPU signal (`host_sub <= finished_fence`), or ring eviction.
-    ///   Any `Wait(F, fence_val)` with `fence_val <= external_or_retired_max`
-    ///   could have been satisfied without waiting on any live GPU signal and
-    ///   MUST NOT grant synchronization authority for live in-flight work.
-    /// * `live`: currently unretired GPU signals `(fence_val, producer_queue, host_sub)`.
+    /// Provenance history for a single guest `ID3D12Fence` (R3-2, R4-2).
     #[derive(Default)]
     struct FenceHistory {
         external_or_retired_max: u64,
         live: Vec<(u64, QueueId, u64)>,
     }
 
-    /// Maps guest fence address -> [`FenceHistory`] so `queue::wait` emits
-    /// cross-queue synchronization edges ONLY when provenance is unambiguous
-    /// (F-02, N-05, R3-2).
-    static FENCE_SIGNALS: OnceLock<RwLock<HashMap<usize, FenceHistory>>> = OnceLock::new();
+    /// Unified atomic queue + fence provenance state combining:
+    /// * `last_submissions`: per-queue most recently submitted host submission ID
+    ///   (dynamic guest queues `>= 16` are explicitly inserted by `on_queue_created`
+    ///   and removed in `Drop for Queue -> on_queue_released`, so stale queued
+    ///   operations can NEVER republish metadata for a destroyed queue; static/reserved
+    ///   queues `< 16` are populated on demand).
+    /// * `fences`: live fence provenance histories keyed by strictly monotonic
+    ///   `fence_id: u64` (`Fence::v2_id`), inserted by `on_fence_created` and
+    ///   removed in `Drop for Fence -> on_fence_released`, immune to heap address
+    ///   recycling and stale delayed signals/waits (F-02, N-05, R3-2, R4-2).
+    #[derive(Default)]
+    struct QueueFenceProvenance {
+        last_submissions: HashMap<QueueId, u64>,
+        fences: HashMap<u64, FenceHistory>,
+    }
+
+    static PROVENANCE: OnceLock<RwLock<QueueFenceProvenance>> = OnceLock::new();
 
     /// Short-lived reusable scratch for [`plan_watch_ranges_into`] (`Host::submit`
     /// Pass 1). The mutex is acquired ONLY during the microsecond sort/split pass
@@ -274,12 +277,8 @@ mod win {
         BACKINGS.get_or_init(|| RwLock::new(BackingRegistry::default()))
     }
 
-    fn last_submissions() -> &'static RwLock<HashMap<QueueId, u64>> {
-        LAST_SUBMISSION_BY_QUEUE.get_or_init(|| RwLock::new(HashMap::new()))
-    }
-
-    fn fence_signals() -> &'static RwLock<HashMap<usize, FenceHistory>> {
-        FENCE_SIGNALS.get_or_init(|| RwLock::new(HashMap::new()))
+    fn provenance() -> &'static RwLock<QueueFenceProvenance> {
+        PROVENANCE.get_or_init(|| RwLock::new(QueueFenceProvenance::default()))
     }
 
     /// Splits `[from, to)` along Win32 `VirtualQuery` `AllocationBase`
@@ -479,100 +478,12 @@ mod win {
         (reg.shadows.len(), reg.spans.len())
     }
 
-    /// Records that the active submission queue submitted `submission_id` inside
-    /// `Host::submit` (under `self.submitted`) so subsequent `Signal()` calls on
-    /// this queue attribute their exact producer submission ID rather than
-    /// global `STARTED` (N-05).
-    pub(crate) fn note_queue_submitted(submission_id: u64) {
-        if !super::on() || submission_id == 0 {
-            return;
-        }
-        let queue = current_submit_queue();
-        let mut map = last_submissions().write().unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(queue).or_insert(0);
-        *entry = (*entry).max(submission_id);
-    }
-
-    /// Removes per-queue submission tracking when a guest `ID3D12CommandQueue`
-    /// is released (R3-2).
-    pub(crate) fn on_queue_released(queue_id: u32) {
-        if !super::on() {
-            return;
-        }
-        if let Some(map) = LAST_SUBMISSION_BY_QUEUE.get() {
-            map.write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&queue_id_for_kind(queue_id));
-        }
-    }
-
-    /// Records a non-zero initial fence value from `ID3D12Device::CreateFence`
-    /// so `Wait(F, v)` with `v <= initial` never falsely claims GPU sync (R3-2).
-    pub(crate) fn note_fence_initial_value(fence_addr: usize, initial: u64) {
-        if !super::on() || fence_addr == 0 || initial == 0 {
-            return;
-        }
-        let mut map = fence_signals().write().unwrap_or_else(|e| e.into_inner());
-        let history = map.entry(fence_addr).or_default();
-        history.external_or_retired_max = history.external_or_retired_max.max(initial);
-    }
-
-    /// Records a guest CPU `ID3D12Fence::Signal(value)` call so any subsequent
-    /// `Wait(F, v)` with `v <= value` conservatively retains GPU hazards (R3-2).
-    pub(crate) fn note_cpu_fence_signal(fence_addr: usize, value: u64) {
-        if !super::on() || fence_addr == 0 {
-            return;
-        }
-        let mut map = fence_signals().write().unwrap_or_else(|e| e.into_inner());
-        let history = map.entry(fence_addr).or_default();
-        history.external_or_retired_max = history.external_or_retired_max.max(value);
-    }
-
-    /// Removes provenance history when a guest `ID3D12Fence` is destroyed so a
-    /// recycled fence address never inherits stale history (R3-2).
-    pub(crate) fn on_fence_released(fence_addr: usize) {
-        if !super::on() || fence_addr == 0 {
-            return;
-        }
-        if let Some(map) = FENCE_SIGNALS.get() {
-            map.write().unwrap_or_else(|e| e.into_inner()).remove(&fence_addr);
-        }
-    }
-
-    /// Records a guest queue `Signal(fence, value)` attributed to that producer
-    /// queue's own most recent submitted host submission ID (N-05, R3-2).
-    pub(crate) fn note_queue_signal(queue_id: u32, fence_addr: usize, fence_val: u64) {
-        if !super::on() || fence_addr == 0 {
-            return;
-        }
-        let producer_q = queue_id_for_kind(queue_id);
-        let host_submission = last_submissions()
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&producer_q)
-            .copied()
-            .unwrap_or(0);
-        note_queue_signal_at(queue_id, fence_addr, fence_val, host_submission);
-    }
-
-    /// Records a guest queue `Signal(fence, value)` at an explicit
-    /// `host_submission` ID for `queue_id` (F-02, N-05, R3-2).
-    ///
-    /// If `host_submission == 0` (idle queue signaling before submitting GPU
-    /// work), bumps `external_or_retired_max` so a wait satisfied by this idle
-    /// signal never falsely grants sync authority for another live producer.
-    pub(crate) fn note_queue_signal_at(
-        queue_id: u32,
-        fence_addr: usize,
+    fn record_signal_in_history(
+        history: &mut FenceHistory,
+        producer_q: QueueId,
         fence_val: u64,
         host_submission: u64,
     ) {
-        if !super::on() || fence_addr == 0 {
-            return;
-        }
-        let producer_q = queue_id_for_kind(queue_id);
-        let mut map = fence_signals().write().unwrap_or_else(|e| e.into_inner());
-        let history = map.entry(fence_addr).or_default();
         if host_submission == 0 {
             history.external_or_retired_max = history.external_or_retired_max.max(fence_val);
             return;
@@ -587,32 +498,189 @@ mod win {
         }
     }
 
-    /// Returns `true` if `FENCE_SIGNALS` currently holds any live signal on
-    /// `fence_addr` produced by a queue other than `consumer_id`, so
+    /// Registers a newly created guest `ID3D12CommandQueue` (`queue_id >= 16`)
+    /// in [`PROVENANCE`] BEFORE `object::hand_out` publishes it (R4-2).
+    pub(crate) fn on_queue_created(queue_id: u32) {
+        if !super::on() || queue_id < 16 {
+            return;
+        }
+        provenance()
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_submissions
+            .insert(queue_id_for_kind(queue_id), 0);
+    }
+
+    /// Records that the active submission queue submitted `submission_id` inside
+    /// `Host::submit` (under `self.submitted`) so subsequent `Signal()` calls on
+    /// this queue attribute their exact producer submission ID rather than
+    /// global `STARTED` (N-05, R3-2, R4-2).
+    ///
+    /// For dynamic guest queues (`>= 16`), updates only if the queue is still
+    /// live in [`PROVENANCE`] — a delayed submission for a destroyed queue can
+    /// never republish stale metadata.
+    pub(crate) fn note_queue_submitted(submission_id: u64) {
+        if !super::on() || submission_id == 0 {
+            return;
+        }
+        let queue = current_submit_queue();
+        let mut prov = provenance().write().unwrap_or_else(|e| e.into_inner());
+        if queue.0 >= 16 {
+            if let Some(entry) = prov.last_submissions.get_mut(&queue) {
+                *entry = (*entry).max(submission_id);
+            }
+        } else {
+            let entry = prov.last_submissions.entry(queue).or_insert(0);
+            *entry = (*entry).max(submission_id);
+        }
+    }
+
+    /// Removes per-queue submission tracking and retires any live signals
+    /// produced by `queue_id` inside `Drop for Queue` strictly BEFORE
+    /// deallocation (R3-2, R4-2).
+    ///
+    /// Intentionally does not gate on `super::on()` so cleanup always runs if a
+    /// queue constructed with `v2_id != 0` drops after a scoped toggle exits;
+    /// when `VICTORY_PREBUILD_V2=0`, `Queue::v2_id == 0` skips calling this.
+    pub(crate) fn on_queue_released(queue_id: u32) {
+        if queue_id < 16 {
+            return;
+        }
+        let Some(lock) = PROVENANCE.get() else {
+            return;
+        };
+        let q = queue_id_for_kind(queue_id);
+        let mut prov = lock.write().unwrap_or_else(|e| e.into_inner());
+        prov.last_submissions.remove(&q);
+        for history in prov.fences.values_mut() {
+            history.live.retain(|&(v, pq, _)| {
+                if pq == q {
+                    history.external_or_retired_max = history.external_or_retired_max.max(v);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    /// Registers a newly created guest `ID3D12Fence` (`fence_id`) with its
+    /// initial value BEFORE `object::hand_out` publishes it (R3-2, R4-2).
+    pub(crate) fn on_fence_created(fence_id: u64, initial: u64) {
+        if !super::on() || fence_id == 0 {
+            return;
+        }
+        provenance().write().unwrap_or_else(|e| e.into_inner()).fences.insert(
+            fence_id,
+            FenceHistory {
+                external_or_retired_max: initial,
+                live: Vec::new(),
+            },
+        );
+    }
+
+    /// Records a guest CPU `ID3D12Fence::Signal(value)` call on a live fence so
+    /// any subsequent `Wait(F, v)` with `v <= value` conservatively retains GPU
+    /// hazards (R3-2, R4-2). Ignored if `fence_id` has already been destroyed.
+    pub(crate) fn note_cpu_fence_signal(fence_id: u64, value: u64) {
+        if !super::on() || fence_id == 0 {
+            return;
+        }
+        let mut prov = provenance().write().unwrap_or_else(|e| e.into_inner());
+        if let Some(history) = prov.fences.get_mut(&fence_id) {
+            history.external_or_retired_max = history.external_or_retired_max.max(value);
+        }
+    }
+
+    /// Removes provenance history inside `Drop for Fence` strictly BEFORE
+    /// deallocation so a recycled fence address can never inherit stale history
+    /// and delayed operations can never republish entries (R3-2, R4-2).
+    pub(crate) fn on_fence_released(fence_id: u64) {
+        if fence_id == 0 {
+            return;
+        }
+        let Some(lock) = PROVENANCE.get() else {
+            return;
+        };
+        lock.write().unwrap_or_else(|e| e.into_inner()).fences.remove(&fence_id);
+    }
+
+    /// Records a guest queue `Signal(fence, value)` attributed to that producer
+    /// queue's own most recent submitted host submission ID (N-05, R3-2, R4-2).
+    pub(crate) fn note_queue_signal(queue_id: u32, fence_id: u64, fence_val: u64) {
+        if !super::on() || fence_id == 0 {
+            return;
+        }
+        let producer_q = queue_id_for_kind(queue_id);
+        let mut prov = provenance().write().unwrap_or_else(|e| e.into_inner());
+        let host_submission = if queue_id < 16 {
+            prov.last_submissions.get(&producer_q).copied().unwrap_or(0)
+        } else if let Some(&sub) = prov.last_submissions.get(&producer_q) {
+            sub
+        } else {
+            // Producer queue already dropped: never add a dead queue to `live`,
+            // conservatively bump `external_or_retired_max` if `fence_id` is live.
+            0
+        };
+        if let Some(history) = prov.fences.get_mut(&fence_id) {
+            record_signal_in_history(history, producer_q, fence_val, host_submission);
+        }
+    }
+
+    /// Records a guest queue `Signal(fence, value)` at an explicit
+    /// `host_submission` ID for `queue_id` (F-02, N-05, R3-2, R4-2).
+    ///
+    /// If `host_submission == 0` (idle queue signaling before submitting GPU
+    /// work) or the dynamic producer queue was already released, bumps
+    /// `external_or_retired_max` without inserting into `live`, and ignores
+    /// destroyed fences.
+    #[cfg(test)]
+    pub(crate) fn note_queue_signal_at(
+        queue_id: u32,
+        fence_id: u64,
+        fence_val: u64,
+        host_submission: u64,
+    ) {
+        if !super::on() || fence_id == 0 {
+            return;
+        }
+        let producer_q = queue_id_for_kind(queue_id);
+        let mut prov = provenance().write().unwrap_or_else(|e| e.into_inner());
+        let queue_live = queue_id < 16 || prov.last_submissions.contains_key(&producer_q);
+        let effective_sub = if queue_live { host_submission } else { 0 };
+        if let Some(history) = prov.fences.get_mut(&fence_id) {
+            record_signal_in_history(history, producer_q, fence_val, effective_sub);
+        }
+    }
+
+    /// Returns `true` if `PROVENANCE` currently holds any live signal on
+    /// `fence_id` produced by a queue other than `consumer_id`, so
     /// `Job::take_along` only splits `Job::Joined` on waits that carry a real
-    /// cross-queue synchronization edge (N-05, R3-2).
-    pub(crate) fn has_cross_queue_signal(consumer_id: u32, fence_addr: usize) -> bool {
-        if !super::on() || fence_addr == 0 {
+    /// cross-queue synchronization edge (N-05, R3-2, R4-2).
+    pub(crate) fn has_cross_queue_signal(consumer_id: u32, fence_id: u64) -> bool {
+        if !super::on() || fence_id == 0 {
             return false;
         }
-        let Some(map) = FENCE_SIGNALS.get() else {
+        let Some(lock) = PROVENANCE.get() else {
             return false;
         };
         let consumer_q = queue_id_for_kind(consumer_id);
-        map.read()
+        lock.read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&fence_addr)
+            .fences
+            .get(&fence_id)
             .is_some_and(|h| h.live.iter().any(|&(_, pq, _)| pq != consumer_q))
     }
 
     /// Records a satisfied guest queue `Wait(fence, value)`, publishing a
     /// cross-queue synchronization edge into `CoherenceTracker` **ONLY** when
-    /// provenance is completely unambiguous (F-02, N-05, R3-2):
+    /// both fence and consumer queue are live and provenance is completely
+    /// unambiguous (F-02, N-05, R3-2, R4-2):
     ///
     /// 1. `fence_val > history.external_or_retired_max` (no initial value, CPU
     ///    `ID3D12Fence::Signal`, idle-queue signal, retired GPU signal, or
     ///    evicted history entry could have satisfied this wait independently).
-    /// 2. Every live signal on `fence_addr` with `v >= fence_val` belongs to
+    /// 2. Every live signal on `fence_id` with `v >= fence_val` belongs to
     ///    the **exact same single `producer_q`** (`!= consumer_q`), so no second
     ///    producer on a shared fence could have satisfied the wait out of order.
     /// 3. That unambiguous producer recorded an exact `v == fence_val` signal
@@ -622,15 +690,22 @@ mod win {
     ///    `v >= fence_val` signals (handling repeated values & later signals
     ///    conservatively).
     ///
-    /// Whenever provenance is ambiguous, conservatively retains the hazard.
-    pub(crate) fn note_queue_wait(consumer_id: u32, fence_addr: usize, fence_val: u64) {
-        if !super::on() || fence_addr == 0 {
+    /// Whenever provenance is ambiguous or either object was released,
+    /// conservatively retains the hazard.
+    pub(crate) fn note_queue_wait(consumer_id: u32, fence_id: u64, fence_val: u64) {
+        if !super::on() || fence_id == 0 {
             return;
         }
+        let Some(lock) = PROVENANCE.get() else {
+            return;
+        };
         let consumer_q = queue_id_for_kind(consumer_id);
         let sync: Option<(QueueId, u64)> = {
-            let map = fence_signals().read().unwrap_or_else(|e| e.into_inner());
-            map.get(&fence_addr).and_then(|history| {
+            let prov = lock.read().unwrap_or_else(|e| e.into_inner());
+            if consumer_id >= 16 && !prov.last_submissions.contains_key(&consumer_q) {
+                return;
+            }
+            prov.fences.get(&fence_id).and_then(|history| {
                 // Condition 1: any initial, CPU, idle, or retired signal >= fence_val
                 // could have satisfied this Wait without waiting on live GPU work.
                 if fence_val <= history.external_or_retired_max {
@@ -679,15 +754,50 @@ mod win {
         if consumer_q == QueueId::COPY {
             return;
         }
-        let copy_sub = last_submissions()
+        let Some(lock) = PROVENANCE.get() else {
+            return;
+        };
+        let copy_sub = lock
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .last_submissions
             .get(&QueueId::COPY)
             .copied()
             .unwrap_or(0);
         if copy_sub != 0 {
             coherence().record_queue_sync(QueueId::COPY, copy_sub, consumer_q);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_has_fence_provenance(fence_id: u64) -> bool {
+        PROVENANCE.get().is_some_and(|lock| {
+            lock.read()
+                .unwrap_or_else(|e| e.into_inner())
+                .fences
+                .contains_key(&fence_id)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_has_queue_submission(queue_id: u32) -> bool {
+        PROVENANCE.get().is_some_and(|lock| {
+            lock.read()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_submissions
+                .contains_key(&queue_id_for_kind(queue_id))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_fence_live_signal_count(fence_id: u64) -> usize {
+        PROVENANCE.get().map_or(0, |lock| {
+            lock.read()
+                .unwrap_or_else(|e| e.into_inner())
+                .fences
+                .get(&fence_id)
+                .map_or(0, |h| h.live.len())
+        })
     }
 
     /// Publishes an actual submitted GPU write (`Step::Placed` or `Step::GpuWrite`)
@@ -860,9 +970,9 @@ mod win {
         coh.retire_queue_through(QueueId::DIRECT, finished_fence);
         coh.retire_queue_through(QueueId::COMPUTE, finished_fence);
         coh.retire_queue_through(QueueId::COPY, finished_fence);
-        if let Some(map) = FENCE_SIGNALS.get() {
-            let mut map = map.write().unwrap_or_else(|e| e.into_inner());
-            for history in map.values_mut() {
+        if let Some(lock) = PROVENANCE.get() {
+            let mut prov = lock.write().unwrap_or_else(|e| e.into_inner());
+            for history in prov.fences.values_mut() {
                 history.live.retain(|&(v, _, host_sub)| {
                     if host_sub <= finished_fence {
                         history.external_or_retired_max = history.external_or_retired_max.max(v);
