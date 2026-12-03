@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::page_store::BackingId;
+use crate::backing::BackingId;
 
 /// Logical command queue identity (Direct, Compute, Copy, or custom title queue).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -337,6 +337,16 @@ impl CoherenceTracker {
         let end = start.saturating_add(len);
         let mut map = self.intervals.write().unwrap_or_else(|e| e.into_inner());
         Self::carve_out(&mut map, start, end);
+    }
+
+    /// Removes all authoritative write intervals targeting a retired/unregistered
+    /// `backing_id`, preventing stale intervals from ever referencing a destroyed
+    /// resource (F-07).
+    pub fn invalidate_backing(&self, backing_id: BackingId) -> usize {
+        let mut map = self.intervals.write().unwrap_or_else(|e| e.into_inner());
+        let before = map.len();
+        map.retain(|_, w| w.backing_id != backing_id);
+        before - map.len()
     }
 
     /// Retires GPU write intervals and in-flight readers across all queues

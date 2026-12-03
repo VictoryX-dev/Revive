@@ -20,6 +20,7 @@
 //!   scratch buffers, [`EphemeralSlotPool`] for stall-free concurrent replay of
 //!   closed lists, isolated [`SubmitSnapshot`]s, and fence-bound [`LeaseManager`].
 
+pub mod backing;
 pub mod coherence;
 pub mod page_store;
 pub mod planner;
@@ -29,14 +30,17 @@ pub mod transient_zero;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub use backing::{
+    BackingId, FULL_SUBPAGE_MASK, PAGE_SIZE, SEGMENT_BYTES, SEGMENT_PAGES, SUBPAGE_SIZE, SpanEntry,
+    SpanOverlapIndex, canonical_loose_span,
+};
 pub use coherence::{
     AuthoritativeWrite, CoherenceTracker, InFlightReader, InputResolution, QueueId, WriteKind,
 };
 pub use page_store::{
-    BackingHint, BackingId, CanonicalPageState, CanonicalSegment, ExecutionLease,
-    FULL_SUBPAGE_MASK, GpuPageOwner, PAGE_SIZE, PageCopyOutcome, PageStore, PageStoreConfig,
-    PageStoreMetrics, PageValidity, SEGMENT_BYTES, SEGMENT_PAGES, SUBPAGE_SIZE, SegmentKey,
-    SegmentKind, canonical_loose_span, subpage_mask_for_range,
+    BackingHint, CanonicalPageState, CanonicalSegment, ExecutionLease, GpuPageOwner,
+    PageCopyOutcome, PageStore, PageStoreConfig, PageStoreMetrics, PageValidity, SegmentKey,
+    SegmentKind, subpage_mask_for_range,
 };
 pub use planner::{
     BindingResolution, CommittedSubmission, EphemeralSlotId, EphemeralSlotPool, ExecutionInstance,

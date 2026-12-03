@@ -3213,6 +3213,7 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        crate::prebuild_v2::on_shadow_retired(self.id);
         if let Some((heap, _)) = &self.place {
             // The retirement audit: the heap goes with this, its last
             // holder, under a buffer something else still holds (F4b).
@@ -4265,6 +4266,7 @@ pub(crate) fn let_go_idle() {
     }
     for (shadow, early) in gone {
         placed_left(&shadow);
+        crate::prebuild_v2::on_shadow_retired(shadow.id);
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
         // One the pass over a heap's views kept no hold of, and nothing
@@ -6297,6 +6299,11 @@ impl Shadow {
             bits[page / 64] |= 1 << (page % 64);
         }
         self.landing.store(true, Ordering::Release);
+        crate::prebuild_v2::notify_overlapping_shadows_stale(
+            Some(self.id),
+            self.start as usize + from,
+            self.start as usize + to,
+        );
     }
 
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
@@ -7630,6 +7637,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     let gone = buffers().remove(&(start, resource));
     if let Some(shadow) = gone.and_then(|e| e.shadow) {
         placed_left(&shadow);
+        crate::prebuild_v2::on_shadow_retired(shadow.id);
     }
 }
 
@@ -7908,14 +7916,15 @@ pub(crate) fn in_place_let_go_marked(at: u64, len: u64) -> u64 {
     // after the look is missed either way (as before: making one does not
     // hold the mapping); what is found is taken out under the write lock.
     let in_window = |key: &(u64, u64), shadow: &Arc<Shadow>| shadow.place.is_some() && key.0 + key.1 > at;
+    let max_loose = MAX_LOOSE_LEN.load(Ordering::Acquire).max(WINDOW);
     let loose_has = {
         let _wait = timer(k::FREE_LOOSE_LOOK);
-        LOOSE.read().unwrap_or_else(|e| e.into_inner()).range((at.saturating_sub(WINDOW), 0)..(end, 0)).any(|(key, s)| in_window(key, s))
+        LOOSE.read().unwrap_or_else(|e| e.into_inner()).range((at.saturating_sub(max_loose), 0)..(end, 0)).any(|(key, s)| in_window(key, s))
     };
     if loose_has {
         let _held = timer(k::FREE_LOOSE_TAKE);
         let mut map = loose_write();
-        let keys: Vec<(u64, u64)> = map.range((at.saturating_sub(WINDOW), 0)..(end, 0)).filter(|(key, s)| in_window(key, s)).map(|(key, _)| *key).collect();
+        let keys: Vec<(u64, u64)> = map.range((at.saturating_sub(max_loose), 0)..(end, 0)).filter(|(key, s)| in_window(key, s)).map(|(key, _)| *key).collect();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
     // As `lookup` finds a buffer: among the 256 that start below.
@@ -7939,6 +7948,7 @@ pub(crate) fn in_place_let_go_marked(at: u64, len: u64) -> u64 {
     // there is in [`PLACED`].
     for shadow in &gone {
         placed_left(shadow);
+        crate::prebuild_v2::on_shadow_retired(shadow.id);
     }
     let missed = placed_missed(at, end);
     if !missed.is_empty() {
@@ -8094,6 +8104,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             carded(&shadow);
             entry.shadow = Some(shadow.clone());
             drop(map);
+            crate::prebuild_v2::register_shadow(&shadow);
             #[cfg(test)]
             test_pause(2);
             making.finish();
@@ -8816,11 +8827,27 @@ pub(crate) fn within_reach() -> (u64, u64) {
     within_reach_of(&keys)
 }
 
-/// With [`within`], for an ask whose window `named` is not in `map` (the
-/// windows, read-locked by the caller): the live window that serves it.
-/// The standing choice first, for any ask; a new choice only for an ask
-/// with a length (a root view's tail is chosen by [`longest_tail`]).
-fn served_within(map: &BTreeMap<(u64, u64), Arc<Shadow>>, named: (u64, u64), unsized_ask: bool) -> Option<Arc<Shadow>> {
+/// Maximum byte length of any loose window ever published in `LOOSE`
+/// (initially `WINDOW` = 4 MiB; grows dynamically when cross-4 MiB spans are
+/// inserted under `VICTORY_PREBUILD_V2=1` so `served_within` and
+/// `in_place_let_go_marked` scan back far enough without any arbitrary cap).
+static MAX_LOOSE_LEN: AtomicU64 = AtomicU64::new(WINDOW);
+
+/// With [`within`] (or `VICTORY_PREBUILD_V2=1`), for an ask whose window
+/// `named` is not in `map` (the windows, read-locked by the caller): the live
+/// window that serves it.
+///
+/// Under legacy `VICTORY_WINDOW_WITHIN=1` (`!prebuild_v2`), searches only the
+/// current 4 MiB cell and skips unsized asks (whose tails are handled by
+/// [`longest_tail`]). Under `VICTORY_PREBUILD_V2=1`, searches back by
+/// `MAX_LOOSE_LEN` so second-cell asks reuse covering multi-4 MiB spans, and
+/// allows unsized asks to reuse a live covering cross-span as well (F-08).
+fn served_within(
+    map: &BTreeMap<(u64, u64), Arc<Shadow>>,
+    named: (u64, u64),
+    unsized_ask: bool,
+    prebuild_v2: bool,
+) -> Option<Arc<Shadow>> {
     let standing = WITHIN.read().unwrap_or_else(|e| e.into_inner()).get(&named).copied();
     if let Some(outer) = standing
         && let Some(shadow) = map.get(&outer)
@@ -8828,7 +8855,7 @@ fn served_within(map: &BTreeMap<(u64, u64), Arc<Shadow>>, named: (u64, u64), uns
         WITHIN_COUNTS[2].fetch_add(1, Ordering::Relaxed);
         return Some(shadow.clone());
     }
-    if standing.is_none() && unsized_ask {
+    if standing.is_none() && unsized_ask && !prebuild_v2 {
         return None;
     }
     // Chosen under the table's own lock: one choice for a window, whichever
@@ -8843,11 +8870,16 @@ fn served_within(map: &BTreeMap<(u64, u64), Arc<Shadow>>, named: (u64, u64), uns
         table.remove(&named);
         WITHIN_COUNTS[3].fetch_add(1, Ordering::Relaxed);
     }
-    if unsized_ask {
+    if unsized_ask && !prebuild_v2 {
         return None;
     }
-    let (cell, _) = window_of(named.0, named.0 + named.1, WINDOW);
-    let outer = within_of(map.range((cell, 0)..=(named.0, u64::MAX)).map(|(key, _)| *key), named)?;
+    let scan_low = if prebuild_v2 {
+        let max_len = MAX_LOOSE_LEN.load(Ordering::Acquire).max(WINDOW);
+        named.0.saturating_sub(max_len)
+    } else {
+        window_of(named.0, named.0 + named.1, WINDOW).0
+    };
+    let outer = within_of(map.range((scan_low, 0)..=(named.0, u64::MAX)).map(|(key, _)| *key), named)?;
     let shadow = map.get(&outer)?.clone();
     table.insert(named, outer);
     WITHIN_COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -8855,10 +8887,10 @@ fn served_within(map: &BTreeMap<(u64, u64), Arc<Shadow>>, named: (u64, u64), uns
     Some(shadow)
 }
 
-/// With [`within`], under the windows' write lock, before the window `key`
-/// just made is put into `map`: whether a choice came for it meanwhile
-/// (the window made is then given up). A choice whose window went is ended
-/// here, so that the window made is the only answer.
+/// With [`within`] (or `VICTORY_PREBUILD_V2=1`), under the windows' write lock,
+/// before the window `key` just made is put into `map`: whether a choice came
+/// for it meanwhile (the window made is then given up). A choice whose window
+/// went is ended here, so that the window made is the only answer.
 fn within_came(map: &BTreeMap<(u64, u64), Arc<Shadow>>, key: (u64, u64)) -> bool {
     let mut table = WITHIN.write().unwrap_or_else(|e| e.into_inner());
     match table.get(&key).copied() {
@@ -8877,7 +8909,7 @@ fn within_came(map: &BTreeMap<(u64, u64), Arc<Shadow>>, key: (u64, u64)) -> bool
 /// went and that nothing asked for again are ended here.
 pub(crate) fn within_counts() -> ([u64; 5], u64) {
     let counts = std::array::from_fn(|i| WITHIN_COUNTS[i].load(Ordering::Relaxed));
-    if !within() {
+    if !within() && !crate::prebuild_v2::on() {
         return (counts, 0);
     }
     let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
@@ -8996,7 +9028,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // covering window, e.g. a contiguous cross-4 MiB span, instead of creating
     // a duplicate 4 MiB cell alongside it.)
     if (within() || prebuild_v2)
-        && let Some(shadow) = served_within(&map, (start, len), unsized_ask)
+        && let Some(shadow) = served_within(&map, (start, len), unsized_ask, prebuild_v2)
     {
         note(&shadow);
         return Some(shadow);
@@ -9026,9 +9058,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         placed_add(shadow, len, true);
     }
     making_end(&making);
-    // (`VICTORY_WINDOW_WITHIN`: an ask chose a longer window for this one
-    // while it was made, and its slot shows that one: this one is given up.)
-    if within() && made.is_some() && within_came(&map, (start, len)) {
+    // (`VICTORY_WINDOW_WITHIN` or `VICTORY_PREBUILD_V2`: an ask chose a longer
+    // window for this one while it was made, and its slot shows that one: this
+    // one is given up.)
+    if (within() || prebuild_v2) && made.is_some() && within_came(&map, (start, len)) {
         drop(map);
         if let Some(shadow) = &made {
             placed_left(shadow);
@@ -9060,10 +9093,17 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     carded(&shadow);
     ordered_candidate(&shadow);
     note(&shadow);
+    if len > WINDOW {
+        MAX_LOOSE_LEN.fetch_max(len, Ordering::Release);
+    }
     if let Some(old) = map.insert((start, len), shadow.clone()) {
         placed_left(&old);
+        crate::prebuild_v2::on_shadow_retired(old.id);
     }
     drop(map);
+    if prebuild_v2 {
+        crate::prebuild_v2::register_shadow(&shadow);
+    }
     #[cfg(test)]
     test_pause(1);
     making.finish();
@@ -10865,3 +10905,148 @@ pub(crate) fn bench_clear() -> Vec<Arc<Shadow>> {
     }
     all
 }
+
+#[cfg(test)]
+mod prebuild_v2_backing_tests {
+    use super::*;
+
+    #[test]
+    fn backing_identity_is_aba_free_and_pruned_on_unregister_and_drop_f07() {
+        let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+        // Part 1: unregister path (no GPU required) on a unique virtual address.
+        let addr = 0x4200_0000_0000u64;
+        let resource1 = 0x1111_0001usize;
+        let resource2 = 0x1111_0002usize;
+        let s1 = Shadow::unbacked(addr, std::ptr::null_mut(), PAGE as u64, false);
+        let id1 = crate::prebuild_v2::ensure_backing_id(&s1);
+        assert_eq!(id1, victory_prebuild::BackingId(s1.id()));
+        {
+            let mut map = buffers();
+            map.insert(
+                (addr, resource1),
+                Entry {
+                    end: addr + PAGE as u64,
+                    shadow: Some(Arc::clone(&s1)),
+                },
+            );
+        }
+        let (before_s, before_i) = crate::prebuild_v2::tracked_backing_counts();
+        assert!(before_s >= 1 && before_i >= 1);
+
+        // Unregister S1 -> immediately removes S1 from SHADOWS + SPAN_INDEX.
+        unregister(resource1, addr);
+        let (after_s, after_i) = crate::prebuild_v2::tracked_backing_counts();
+        assert!(
+            after_s < before_s && after_i < before_i,
+            "shadow::unregister must prune prebuild_v2 metadata (F-07)"
+        );
+
+        // Re-create S2 at the exact same guest VA -> strictly distinct BackingId (zero ABA!).
+        let s2 = Shadow::unbacked(addr, std::ptr::null_mut(), PAGE as u64, false);
+        let id2 = crate::prebuild_v2::ensure_backing_id(&s2);
+        assert_ne!(id1, id2, "recreated shadow at reused guest VA must get distinct BackingId (F-07)");
+        {
+            let mut map = buffers();
+            map.insert(
+                (addr, resource2),
+                Entry {
+                    end: addr + PAGE as u64,
+                    shadow: Some(Arc::clone(&s2)),
+                },
+            );
+        }
+        unregister(resource2, addr);
+
+        // Part 2: real WARP D3D12 resource Drop path.
+        if let Some(host) = crate::host::host()
+            && let Some((buf, data)) = host.shared_buffer(PAGE as u64)
+        {
+            // SAFETY: live WARP buffer.
+            let gpu = unsafe { buf.GetGPUVirtualAddress() };
+            let real_shadow = Arc::new(Shadow::new(buf, data, gpu, addr + 0x10_0000, PAGE as u64));
+            let _ = crate::prebuild_v2::ensure_backing_id(&real_shadow);
+            let (with_real_s, with_real_i) = crate::prebuild_v2::tracked_backing_counts();
+            drop(real_shadow);
+            let (after_drop_s, after_drop_i) = crate::prebuild_v2::tracked_backing_counts();
+            assert!(
+                after_drop_s < with_real_s && after_drop_i < with_real_i,
+                "Drop for Shadow must prune prebuild_v2 metadata (F-07)"
+            );
+        }
+    }
+
+    #[test]
+    fn served_within_reuses_cross_cell_span_for_second_cell_and_unsized_ask_f08() {
+        let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+        let cell0 = 0x5100_0000_0000u64;
+        let cell1 = cell0 + WINDOW;
+        let cross = Shadow::unbacked(cell0, std::ptr::null_mut(), 2 * WINDOW, false);
+        let mut map = BTreeMap::new();
+        map.insert((cell0, 2 * WINDOW), Arc::clone(&cross));
+        MAX_LOOSE_LEN.fetch_max(2 * WINDOW, Ordering::Release);
+
+        // (a) Second-cell sized ask inside cell1 MUST reuse `(cell0, 2 * WINDOW)`.
+        let hit_cell1 = served_within(&map, (cell1, WINDOW), false, true)
+            .expect("second-cell ask must reuse covering cross-cell span (F-08)");
+        assert!(Arc::ptr_eq(&hit_cell1, &cross));
+
+        // (b) Unsized root-view ask inside cell0 MUST reuse `(cell0, 2 * WINDOW)`.
+        let hit_unsized = served_within(&map, (cell0, WINDOW), true, true)
+            .expect("unsized ask must reuse covering cross-cell span under V2 (F-08)");
+        assert!(Arc::ptr_eq(&hit_unsized, &cross));
+
+        // (c) `within_counts()` must prune stale `WITHIN` entries under V2 even if
+        // `VICTORY_WINDOW_WITHIN=0` (`(cell0, 2*WINDOW)` is not in global `LOOSE`).
+        let _ = within_counts();
+        let table = WITHIN.read().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !table.contains_key(&(cell1, WINDOW)) && !table.contains_key(&(cell0, WINDOW)),
+            "within_counts() must prune dead entries under VICTORY_PREBUILD_V2=1 (F-08)"
+        );
+    }
+
+    #[test]
+    fn partial_overlap_gpu_landing_invalidates_sibling_shadow_freshness_f08() {
+        let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+        let base = 0x5200_0000_0000u64;
+        let len = 2 * PAGE as u64;
+        // Overlapping pair sharing middle page `[base + PAGE, base + 2*PAGE)`:
+        // s_ab covers [base, base + 2*PAGE), s_bc covers [base + PAGE, base + 3*PAGE).
+        let s_ab = Shadow::unbacked(base, std::ptr::null_mut(), len, false);
+        let s_bc = Shadow::unbacked(base + PAGE as u64, std::ptr::null_mut(), len, false);
+        crate::prebuild_v2::register_shadow(&s_ab);
+        crate::prebuild_v2::register_shadow(&s_bc);
+
+        // Stamp `s_bc` fresh (both `copied.pages` and `copied.ranges`).
+        {
+            let mut copied = s_bc.copied.lock().unwrap_or_else(|e| e.into_inner());
+            copied.pages.fill(9);
+            copied.ranges[0] = ((base + PAGE as u64) as usize, (base + 3 * PAGE as u64) as usize, 9);
+        }
+
+        // GPU write lands in `s_ab` over the shared middle page `[PAGE, 2*PAGE)`.
+        s_ab.note_landing(PAGE, 2 * PAGE);
+
+        // Sibling `s_bc` MUST have its overlapping page 0 AND cached range invalidated!
+        {
+            let copied = s_bc.copied.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                copied.pages[0], 0,
+                "overlapping page on sibling shadow must be marked stale on GPU landing (F-08)"
+            );
+            assert_eq!(
+                copied.pages[1], 9,
+                "non-overlapping page on sibling shadow should remain fresh"
+            );
+            assert_eq!(
+                copied.ranges[0],
+                (0, 0, 0),
+                "overlapping cached whole-range freshness on sibling must be cleared (F-08)"
+            );
+        }
+
+        crate::prebuild_v2::on_shadow_retired(s_ab.id());
+        crate::prebuild_v2::on_shadow_retired(s_bc.id());
+    }
+}
+

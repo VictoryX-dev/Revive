@@ -28,23 +28,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-/// Write-watch / shadow page granularity (64 KiB, matching `victory-gpu::watch::PAGE`).
-pub const PAGE_SIZE: u64 = 64 << 10;
-/// OS virtual memory page granularity (4 KiB; 16 subpages per 64 KiB page).
-pub const SUBPAGE_SIZE: u64 = 4 << 10;
-/// Number of 64 KiB pages in one canonical aligned segment (4 MiB, matching `shadow::WINDOW`).
-pub const SEGMENT_PAGES: usize = 64;
-/// Canonical aligned loose segment size in bytes (4 MiB).
-pub const SEGMENT_BYTES: u64 = PAGE_SIZE * SEGMENT_PAGES as u64;
-/// Bitmask representing all 16 4 KiB subpages inside a 64 KiB page.
-pub const FULL_SUBPAGE_MASK: u16 = u16::MAX;
-
-/// Monotonic, ABA-free identity for a host backing allocation.
-///
-/// Unlike raw `Arc::as_ptr` or COM interface pointers, a [`BackingId`] is never
-/// reused after eviction or destruction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BackingId(pub u64);
+pub use crate::backing::{
+    BackingId, FULL_SUBPAGE_MASK, PAGE_SIZE, SEGMENT_BYTES, SEGMENT_PAGES, SUBPAGE_SIZE,
+    canonical_loose_span,
+};
 
 /// Canonical 4 MiB aligned cell index (`guest_addr / SEGMENT_BYTES`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -62,20 +49,6 @@ impl SegmentKey {
     pub const fn base_addr(self) -> u64 {
         self.0.saturating_mul(SEGMENT_BYTES)
     }
-}
-
-/// Computes the canonical loose-window `(start, len)` aligned to [`SEGMENT_BYTES`].
-///
-/// Both sized requests and lengthless root-view requests inside the same 4 MiB
-/// cell map to the exact same canonical `(start, len)` key, eliminating
-/// overlapping sized/tail window allocations.
-#[inline]
-pub fn canonical_loose_span(address: u64, end: u64) -> (u64, u64) {
-    let clamped_end = end.max(address.saturating_add(1));
-    let start = address & !(SEGMENT_BYTES - 1);
-    let aligned_end = clamped_end.saturating_add(SEGMENT_BYTES - 1) & !(SEGMENT_BYTES - 1);
-    let len = aligned_end.saturating_sub(start).max(SEGMENT_BYTES);
-    (start, len)
 }
 
 /// Computes the 16-bit 4 KiB subpage mask covered by `[from, to)` inside 64 KiB `page_idx`.
@@ -543,6 +516,8 @@ pub struct PageStore {
     named_buffers: RwLock<BTreeMap<(u64, u64), Arc<CanonicalSegment>>>,
     /// Secondary lookup by BackingId for fast hint validation and routing.
     by_id: RwLock<BTreeMap<BackingId, Arc<CanonicalSegment>>>,
+    max_cross_span_len: AtomicU64,
+    max_named_len: AtomicU64,
     total_evictions: AtomicU64,
     total_created: AtomicU64,
     transient_zeros: AtomicU64,
@@ -560,6 +535,8 @@ impl PageStore {
             cross_segments: RwLock::new(BTreeMap::new()),
             named_buffers: RwLock::new(BTreeMap::new()),
             by_id: RwLock::new(BTreeMap::new()),
+            max_cross_span_len: AtomicU64::new(0),
+            max_named_len: AtomicU64::new(0),
             total_evictions: AtomicU64::new(0),
             total_created: AtomicU64::new(0),
             transient_zeros: AtomicU64::new(0),
@@ -606,6 +583,7 @@ impl PageStore {
             self.config.allocate_cpu_storage,
         ));
         write.insert(key, Arc::clone(&seg));
+        self.max_named_len.fetch_max(aligned_len, Ordering::Release);
         drop(write);
         self.by_id
             .write()
@@ -692,6 +670,7 @@ impl PageStore {
     ) -> Arc<CanonicalSegment> {
         let end = address.saturating_add(len.max(1));
         let (span_start, span_len) = canonical_loose_span(address, end);
+        let max_cross = self.max_cross_span_len.load(Ordering::Acquire);
         if span_len <= SEGMENT_BYTES {
             // Fast path: check single-cell canonical segment first.
             let cell = SegmentKey::of_addr(address);
@@ -703,16 +682,16 @@ impl PageStore {
             }
             // Reuse an already-live covering cross-span if one exists so we do
             // not allocate a duplicate 4 MiB cell alongside it.
-            {
+            if max_cross > 0 {
+                let low = span_start.saturating_sub(max_cross);
                 let cross = self
                     .cross_segments
                     .read()
                     .unwrap_or_else(|e| e.into_inner());
                 if let Some((_, seg)) =
                     cross
-                        .range(..=(span_start, u64::MAX))
+                        .range((low, 0)..=(span_start, u64::MAX))
                         .rev()
-                        .take(16)
                         .find(|(_, seg)| {
                             !seg.is_evicted()
                                 && seg.base_addr <= address
@@ -735,18 +714,19 @@ impl PageStore {
             if let Some(existing) = cross.get(&key) {
                 return Arc::clone(existing);
             }
-            if let Some((_, covering)) =
-                cross
-                    .range(..=(span_start, u64::MAX))
+            if max_cross > 0 {
+                let low = span_start.saturating_sub(max_cross);
+                if let Some((_, covering)) = cross
+                    .range((low, 0)..=(span_start, u64::MAX))
                     .rev()
-                    .take(16)
                     .find(|(_, seg)| {
                         !seg.is_evicted()
                             && seg.base_addr <= address
                             && seg.base_addr.saturating_add(seg.len) >= end
                     })
-            {
-                return Arc::clone(covering);
+                {
+                    return Arc::clone(covering);
+                }
             }
         }
         let mut cross = self
@@ -769,6 +749,8 @@ impl PageStore {
             self.config.allocate_cpu_storage,
         ));
         cross.insert(key, Arc::clone(&seg));
+        self.max_cross_span_len
+            .fetch_max(span_len, Ordering::Release);
         drop(cross);
         self.by_id
             .write()
@@ -788,13 +770,14 @@ impl PageStore {
         gpu_va_for_base: impl FnOnce(u64) -> u64,
     ) -> Arc<CanonicalSegment> {
         let end = address.saturating_add(len.max(1));
-        {
+        let max_named = self.max_named_len.load(Ordering::Acquire);
+        if max_named > 0 {
+            let low = address.saturating_sub(max_named);
             let named = self.named_buffers.read().unwrap_or_else(|e| e.into_inner());
             if let Some((_, seg)) =
                 named
-                    .range(..=(address, u64::MAX))
+                    .range((low, 0)..=(address, u64::MAX))
                     .rev()
-                    .take(64)
                     .find(|(_, seg)| {
                         seg.base_addr <= address && seg.base_addr.saturating_add(seg.len) >= end
                     })
@@ -805,10 +788,10 @@ impl PageStore {
         self.get_or_create_loose_span(address, len, gpu_va_for_base)
     }
 
-    /// Returns any additional live loose or cross-span segments that also cover
-    /// `page_idx` (excluding `primary_id`), so a single guest memory read can
-    /// fan out to all live backings covering that 64 KiB page without
-    /// duplicating guest reads or allowing single-cell / cross-cell divergence.
+    /// Returns any additional live loose, cross-span, or named segments that
+    /// also cover `page_idx` (excluding `primary_id`), so a single guest memory
+    /// read or GPU write can fan out to all live backings covering that 64 KiB
+    /// page without duplicating guest reads or allowing backing divergence.
     pub fn sibling_segments_for_page(
         &self,
         page_idx: u64,
@@ -826,16 +809,32 @@ impl PageStore {
                 out.push(Arc::clone(seg));
             }
         }
-        {
+        let max_cross = self.max_cross_span_len.load(Ordering::Acquire);
+        if max_cross > 0 {
+            let low = page_addr.saturating_sub(max_cross);
             let cross = self
                 .cross_segments
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
-            for (_, seg) in cross.range(..=(page_addr, u64::MAX)).rev().take(16) {
+            for (_, seg) in cross.range((low, 0)..=(page_addr, u64::MAX)) {
                 if seg.id != primary_id
                     && !seg.is_evicted()
                     && seg.base_addr <= page_addr
                     && seg.base_addr.saturating_add(seg.len) >= page_end
+                {
+                    out.push(Arc::clone(seg));
+                }
+            }
+        }
+        let max_named = self.max_named_len.load(Ordering::Acquire);
+        if max_named > 0 {
+            let low = page_addr.saturating_sub(max_named);
+            let named = self.named_buffers.read().unwrap_or_else(|e| e.into_inner());
+            for (_, seg) in named.range((low, 0)..(page_end, 0)) {
+                if seg.id != primary_id
+                    && !seg.is_evicted()
+                    && seg.base_addr < page_end
+                    && seg.base_addr.saturating_add(seg.len) > page_addr
                 {
                     out.push(Arc::clone(seg));
                 }

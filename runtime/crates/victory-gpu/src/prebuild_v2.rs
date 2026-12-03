@@ -39,6 +39,32 @@
 
 use std::sync::OnceLock;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PREBUILD_V2: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// RAII thread-local override for [`on`] in unit/integration tests so CI runs
+/// can exercise `VICTORY_PREBUILD_V2=1` production paths without mutating
+/// process environment variables or racing with parallel test threads.
+#[cfg(test)]
+pub(crate) struct ScopedPrebuildV2(Option<bool>);
+
+#[cfg(test)]
+impl ScopedPrebuildV2 {
+    pub(crate) fn enable() -> Self {
+        let prev = TEST_PREBUILD_V2.with(|c| c.replace(Some(true)));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedPrebuildV2 {
+    fn drop(&mut self) {
+        TEST_PREBUILD_V2.with(|c| c.set(self.0));
+    }
+}
+
 /// Whether Prebuilding Architecture v2 is enabled (`VICTORY_PREBUILD_V2=1`).
 ///
 /// Defaults to `false` so the existing public implementation remains intact as
@@ -46,6 +72,10 @@ use std::sync::OnceLock;
 /// `VICTORY_AB`, because V2 changes shadow keying, coherence tracking, and
 /// recording lifecycle invariants across submissions).
 pub fn on() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_PREBUILD_V2.with(std::cell::Cell::get) {
+        return forced;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let enabled = crate::switch::on("VICTORY_PREBUILD_V2");
@@ -124,14 +154,13 @@ mod win {
 
     use victory_prebuild::{
         BackingId, CanonicalPageRange, CompiledCommandTemplate, InputResolution, PageStoreConfig,
-        PrebuildRuntime, ReplayCapability, TemplateBuilder, WriteKind, canonical_loose_span,
-        coalesce_page_ranges,
+        PrebuildRuntime, ReplayCapability, SpanOverlapIndex, TemplateBuilder, WriteKind,
+        canonical_loose_span, coalesce_page_ranges,
     };
 
     use crate::shadow::Shadow;
 
-    /// Global `PrebuildRuntime` coordinating `PageStore`, `CoherenceTracker`,
-    /// `EphemeralSlotPool`, `LeaseManager`, and `SubmissionPlanner`.
+    /// Global `PrebuildRuntime` coordinating `CoherenceTracker` and metadata.
     pub(crate) fn runtime() -> &'static PrebuildRuntime {
         static RT: OnceLock<PrebuildRuntime> = OnceLock::new();
         RT.get_or_init(|| {
@@ -143,12 +172,16 @@ mod win {
         })
     }
 
-    /// Non-owning lookup table mapping `BackingId` -> `Weak<Shadow>` so
-    /// `CoherenceTracker` can route draw inputs across lists without ever
-    /// pinning idle shadows in memory.
+    /// Non-owning lookup table mapping `BackingId(shadow.id())` -> `Weak<Shadow>`.
+    ///
+    /// Because `Shadow::id()` is globally unique and strictly monotonic across
+    /// the process lifetime, `BackingId(shadow.id())` is ABA-free by
+    /// construction with no secondary reverse table or duplicate segment store.
     static SHADOWS: OnceLock<RwLock<HashMap<BackingId, Weak<Shadow>>>> = OnceLock::new();
-    /// Reverse index mapping `Shadow::id()` -> `BackingId`.
-    static SHADOW_TO_BACKING: OnceLock<RwLock<HashMap<u64, BackingId>>> = OnceLock::new();
+
+    /// Unbounded overlap index over live tracked shadows (loose windows AND
+    /// named buffers), pruned immediately in [`on_shadow_retired`].
+    static SPAN_INDEX: OnceLock<RwLock<SpanOverlapIndex>> = OnceLock::new();
 
     /// Diagnostics counters:
     /// [0] canonical loose lookups
@@ -170,8 +203,8 @@ mod win {
         SHADOWS.get_or_init(|| RwLock::new(HashMap::new()))
     }
 
-    fn shadow_to_backing() -> &'static RwLock<HashMap<u64, BackingId>> {
-        SHADOW_TO_BACKING.get_or_init(|| RwLock::new(HashMap::new()))
+    fn span_index() -> &'static RwLock<SpanOverlapIndex> {
+        SPAN_INDEX.get_or_init(|| RwLock::new(SpanOverlapIndex::new()))
     }
 
     /// Maps any loose window request `[address, end)` onto the canonical 4 MiB
@@ -183,36 +216,105 @@ mod win {
         canonical_loose_span(address, end)
     }
 
-    /// Registers a `Shadow` in the canonical `PageStore` (if not already
-    /// registered) and returns its stable ABA-free [`BackingId`].
+    /// Returns the authoritative ABA-free [`BackingId`] directly wrapping
+    /// `Shadow::id()`, registering `Weak<Shadow>` and its guest span in
+    /// [`SPAN_INDEX`] on first observation (zero secondary ID allocation and
+    /// zero duplicate `PageStore` segments — F-07).
     pub(crate) fn ensure_backing_id(shadow: &Arc<Shadow>) -> BackingId {
-        let shadow_id = shadow.id();
-        if let Some(&id) = shadow_to_backing()
+        let id = BackingId(shadow.id());
+        if shadows_map()
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&shadow_id)
+            .contains_key(&id)
         {
             return id;
         }
         let (start, len) = shadow.span();
-        let gpu_va = shadow.gpu(start);
-        let rt = runtime();
-        let seg = if shadow.window_bytes().is_some() {
-            rt.page_store
-                .get_or_create_loose_span(start, len, |_| gpu_va)
-        } else {
-            rt.page_store.register_named_buffer(start, len, gpu_va)
-        };
-        let id = seg.id;
-        shadow_to_backing()
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(shadow_id, id);
+        let is_loose = shadow.window_bytes().is_some();
         shadows_map()
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, Arc::downgrade(shadow));
+        span_index()
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, start, len, is_loose);
         id
+    }
+
+    /// Registers a newly published loose `Shadow` in [`SHADOWS`] and
+    /// [`SPAN_INDEX`] when `VICTORY_PREBUILD_V2=1` so overlapping multi-cell
+    /// windows maintain explicit overlap coherence (F-08).
+    pub(crate) fn register_shadow(shadow: &Arc<Shadow>) {
+        if !super::on() {
+            return;
+        }
+        let _ = ensure_backing_id(shadow);
+    }
+
+    /// Retires a shadow from [`SHADOWS`], [`SPAN_INDEX`], and `CoherenceTracker`
+    /// upon unregistration, idle eviction, replacement, or `Drop` (F-07).
+    pub(crate) fn on_shadow_retired(shadow_id: u64) {
+        if !super::on() {
+            return;
+        }
+        let id = BackingId(shadow_id);
+        let removed = shadows_map()
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id)
+            .is_some();
+        if removed {
+            span_index()
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+            let _ = runtime().coherence.invalidate_backing(id);
+        }
+    }
+
+    /// Marks overlapping sibling shadows stale over `[from, to)` when a GPU
+    /// write lands or a guest remap occurs, maintaining explicit coherence
+    /// across partially overlapping multi-cell spans and named buffers (F-08).
+    pub(crate) fn notify_overlapping_shadows_stale(
+        exclude_shadow_id: Option<u64>,
+        from: usize,
+        to: usize,
+    ) {
+        if !super::on() || from >= to {
+            return;
+        }
+        let mut sibling_ids = Vec::new();
+        span_index()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .overlapping_siblings(
+                from as u64,
+                to as u64,
+                exclude_shadow_id.map(BackingId),
+                &mut sibling_ids,
+            );
+        if sibling_ids.is_empty() {
+            return;
+        }
+        let live: Vec<Arc<Shadow>> = {
+            let map = shadows_map().read().unwrap_or_else(|e| e.into_inner());
+            sibling_ids
+                .into_iter()
+                .filter_map(|id| map.get(&id).and_then(Weak::upgrade))
+                .collect()
+        };
+        for sibling in live {
+            sibling.mark_pages_stale(from, to);
+        }
+    }
+
+    /// Test helper: returns `(shadows_map_len, span_index_len)`.
+    #[cfg(test)]
+    pub(crate) fn tracked_backing_counts() -> (usize, usize) {
+        let s = shadows_map().read().unwrap_or_else(|e| e.into_inner()).len();
+        let i = span_index().read().unwrap_or_else(|e| e.into_inner()).len();
+        (s, i)
     }
 
     /// Records an exact full-range GPU copy (`place_copy` / `CopyBufferRegion`)
@@ -283,13 +385,14 @@ mod win {
         runtime().coherence.record_cpu_overwrite(dst, len);
     }
 
-    /// Propagates guest virtual-memory remaps/unmaps to `PageStore` and
-    /// `CoherenceTracker`.
+    /// Propagates guest virtual-memory remaps/unmaps to `CoherenceTracker`
+    /// and invalidates cached freshness on any overlapping tracked shadows.
     pub(crate) fn on_guest_remap(start: u64, len: u64) {
         if !super::on() || len == 0 {
             return;
         }
-        runtime().on_guest_remap(start, len);
+        runtime().coherence.invalidate_remap(start, len);
+        notify_overlapping_shadows_stale(None, start as usize, start.saturating_add(len) as usize);
     }
 
     /// Notes that a guest read encountered a transient unmapped/remapping page
@@ -431,7 +534,7 @@ mod win {
     }
 
     /// Retires completed GPU fences in the global `PrebuildRuntime` and prunes
-    /// dead weak shadow entries periodically.
+    /// any dead weak shadow entries from both `SHADOWS` and `SPAN_INDEX`.
     pub(crate) fn on_fence_landed(finished_fence: u64) {
         if !super::on() {
             return;
@@ -439,10 +542,25 @@ mod win {
         let rt = runtime();
         let _ = rt.on_fence_complete(finished_fence, false);
         if finished_fence.is_multiple_of(64) {
+            let mut dead = Vec::new();
             shadows_map()
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .retain(|_, w| w.strong_count() > 0);
+                .retain(|&id, w| {
+                    if w.strong_count() > 0 {
+                        true
+                    } else {
+                        dead.push(id);
+                        false
+                    }
+                });
+            if !dead.is_empty() {
+                let mut idx = span_index().write().unwrap_or_else(|e| e.into_inner());
+                for id in dead {
+                    idx.remove(id);
+                    let _ = rt.coherence.invalidate_backing(id);
+                }
+            }
         }
     }
 
@@ -468,12 +586,15 @@ mod win {
             }
             return;
         }
-        let metrics = runtime().page_store.metrics();
+        let (loose_count, named_count, loose_bytes) = {
+            let idx = span_index().read().unwrap_or_else(|e| e.into_inner());
+            (idx.loose_count(), idx.named_count(), idx.loose_bytes())
+        };
         tracing::info!(
             "prebuild v2 per frame (VICTORY_PREBUILD_V2=1): {:.1} canonical loose lookups, {:.1} cross-list/multi-write aliases, \
              {:.2} transient-zero pages kept stale, {:.1} templates compiled at close, {:.1} single-pass watch merges, \
              {:.1} stall-free concurrent replays; retention: {:.1} compact retained, {:.1} idle evicted ({:.1} root windows / {:.1} MiB released), \
-             {:.1} rematerialized, {:.2} pinned(ext) / {:.2} pinned(released); store: {} loose + {} cross segments ({} MiB, {} MiB overlap)",
+             {:.1} rematerialized, {:.2} pinned(ext) / {:.2} pinned(released); tracked: {} loose ({} MiB) + {} named backings",
             c[0],
             c[1],
             c[2],
@@ -487,10 +608,9 @@ mod win {
             c[12],
             c[7],
             c[8],
-            metrics.live_loose_segments,
-            metrics.live_cross_segments,
-            metrics.total_loose_bytes >> 20,
-            metrics.overlap_bytes >> 20,
+            loose_count,
+            loose_bytes >> 20,
+            named_count,
         );
     }
 }

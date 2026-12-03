@@ -549,7 +549,7 @@ impl SubmissionPlanner {
                     submit_snapshot.and_then(|snap| snap.pages.get(&page_idx).cloned());
                 let siblings = page_store.sibling_segments_for_page(page_idx, seg.id);
                 let sibling_needs_refresh = siblings.iter().any(|sib| {
-                    let sib_local = ((guest_addr - sib.base_addr) / PAGE_SIZE) as usize;
+                    let sib_local = (guest_addr.saturating_sub(sib.base_addr) / PAGE_SIZE) as usize;
                     sib.page_needs_refresh(sib_local, needed_mask, write_gen, current_mapping_gen)
                 });
                 let needs_refresh = isolated_snapshot.is_some()
@@ -725,13 +725,30 @@ impl SubmissionPlanner {
                         leases
                             .push(page_store.lease_segment(Arc::clone(&writer_seg), submission_id));
                     }
+                    let write_end = write.guest_start.saturating_add(write.len);
                     writer_seg.mark_gpu_written(
                         write.guest_start,
-                        write.guest_start.saturating_add(write.len),
+                        write_end,
                         writer_seg.id,
                         submission_id,
                         fence,
                     );
+                    if write.len > 0 {
+                        let first_page = write.guest_start / PAGE_SIZE;
+                        let last_page = write_end.saturating_sub(1) / PAGE_SIZE;
+                        for page_idx in first_page..=last_page {
+                            for sib in page_store.sibling_segments_for_page(page_idx, writer_seg.id)
+                            {
+                                sib.mark_gpu_written(
+                                    write.guest_start,
+                                    write_end,
+                                    writer_seg.id,
+                                    submission_id,
+                                    fence,
+                                );
+                            }
+                        }
+                    }
                     coherence.record_gpu_write_on_queue(
                         queue,
                         write.guest_start,
@@ -816,15 +833,29 @@ impl SubmissionPlanner {
                         Some(&buf),
                     );
                     for sib in &siblings {
-                        let sib_local = ((page_addr - sib.base_addr) / PAGE_SIZE) as usize;
-                        sib.commit_page_refresh(
-                            sib_local,
-                            job.subpage_mask,
-                            job.watch_gen,
-                            job.mapping_gen,
-                            PageCopyOutcome::Complete,
-                            Some(&buf),
-                        );
+                        if let Some(off) = page_addr.checked_sub(sib.base_addr) {
+                            let sib_local = (off / PAGE_SIZE) as usize;
+                            sib.commit_page_refresh(
+                                sib_local,
+                                job.subpage_mask,
+                                job.watch_gen,
+                                job.mapping_gen,
+                                PageCopyOutcome::Complete,
+                                Some(&buf),
+                            );
+                        } else {
+                            let slice_start = (sib.base_addr - page_addr) as usize;
+                            let slice_len =
+                                (sib.len as usize).min(buf.len().saturating_sub(slice_start));
+                            sib.commit_page_refresh(
+                                0,
+                                job.subpage_mask,
+                                job.watch_gen,
+                                job.mapping_gen,
+                                PageCopyOutcome::Complete,
+                                (slice_len > 0).then(|| &buf[slice_start..slice_start + slice_len]),
+                            );
+                        }
                     }
                     complete += 1;
                 }
@@ -839,7 +870,8 @@ impl SubmissionPlanner {
                         None,
                     );
                     for sib in &siblings {
-                        let sib_local = ((page_addr - sib.base_addr) / PAGE_SIZE) as usize;
+                        let sib_local =
+                            (page_addr.saturating_sub(sib.base_addr) / PAGE_SIZE) as usize;
                         sib.commit_page_refresh(
                             sib_local,
                             FULL_SUBPAGE_MASK,

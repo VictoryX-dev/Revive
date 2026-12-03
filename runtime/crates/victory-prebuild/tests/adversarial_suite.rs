@@ -1101,3 +1101,74 @@ fn adversarial_transient_zero_preserves_gpu_written_storage() {
         PageValidity::TransientZero { .. }
     ));
 }
+
+/// Adversarial Test 10 (F-08):
+/// More than 16 smaller cross-spans nested inside a wide covering cross-span
+/// MUST NOT truncate lookup or sibling discovery, named buffers MUST be
+/// included in sibling discovery, and GPU writes MUST fan out to siblings.
+#[test]
+fn adversarial_page_store_25_nested_cross_spans_and_named_sibling_gpu_fanout_f08() {
+    let rt = PrebuildRuntime::new(PageStoreConfig {
+        allocate_cpu_storage: true,
+        idle_submission_threshold: 16,
+    });
+    let watch = TestWatch::new(1);
+    let s = SEGMENT_BYTES;
+
+    // Create a wide 30-cell cross-span at cell 100..130.
+    let base = s * 100;
+    let wide = rt
+        .page_store
+        .get_or_create_loose_span(base, s * 30, |a| 0x9000_0000_0000 + a);
+    assert_eq!(wide.kind, SegmentKind::CanonicalCrossSpan);
+
+    // Insert 25 staggered 2-cell cross-spans starting at cells 101..=125 (beyond former .take(16) cap!).
+    for i in 1..=25u64 {
+        let _ = rt
+            .page_store
+            .get_or_create_loose_span(base + s * i, s * 2, |a| 0x9000_0000_0000 + a);
+    }
+
+    // Asking inside cell 128 MUST reuse `wide` (not create a duplicate 4 MiB cell!).
+    let reused = rt
+        .page_store
+        .get_or_create_loose_span(base + s * 28 + 0x1000, 4096, |a| 0x9000_0000_0000 + a);
+    assert_eq!(
+        reused.id, wide.id,
+        "25 nested cross-spans truncated covering cross-span lookup (F-08)"
+    );
+
+    // Register a named buffer inside cell 128 and verify sibling discovery includes it.
+    let named_addr = base + s * 28 + 0x20000;
+    let named = rt
+        .page_store
+        .register_named_buffer(named_addr, PAGE_SIZE, 0xA000_0000_0000);
+    let page_idx = named_addr / PAGE_SIZE;
+    let sibs_of_wide = rt.page_store.sibling_segments_for_page(page_idx, wide.id);
+    assert!(
+        sibs_of_wide.iter().any(|seg| seg.id == named.id),
+        "named buffer missing from sibling_segments_for_page (F-08)"
+    );
+
+    // GPU write targeting `named` MUST fan out `gpu_owner` to overlapping sibling `wide`.
+    let mut b = TemplateBuilder::new();
+    b.record_gpu_write(
+        named_addr,
+        PAGE_SIZE,
+        WriteKind::GpuShaderUav,
+        Some(named.id),
+    );
+    let tmpl = b.finish();
+    let mut scratch = PlannerScratch::default();
+    let _plan = rt.plan_submission(&[tmpl], &watch, None, &mut scratch, |a| {
+        0x9000_0000_0000 + a
+    });
+    let wide_local_page = ((named_addr - wide.base_addr) / PAGE_SIZE) as usize;
+    assert!(
+        wide.page_state(wide_local_page)
+            .unwrap()
+            .gpu_owner
+            .is_some(),
+        "GPU write on named buffer failed to fan out gpu_owner to overlapping sibling (F-08)"
+    );
+}
