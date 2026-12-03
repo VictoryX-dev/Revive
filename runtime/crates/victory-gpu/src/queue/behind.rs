@@ -854,7 +854,7 @@ impl Work for Job {
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
                 let _queue_scope = crate::prebuild_v2::on()
-                    .then(|| crate::prebuild_v2::enter_submit_queue(super::queue_kind(queue)));
+                    .then(|| crate::prebuild_v2::enter_submit_queue(super::queue_id(queue)));
                 match crate::host::host() {
                     Some(host) => host.execute_late(lists, order),
                     None => drop(lists),
@@ -862,7 +862,7 @@ impl Work for Job {
                 QUEUED.fetch_sub(1, Relaxed);
             }
             Job::Joined(queue, lists, order, parts, signals) => {
-                let kind = super::queue_kind(queue);
+                let kind = super::queue_id(queue);
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || {
                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())
@@ -1230,7 +1230,7 @@ fn jobs_of(this: This, lists: &[This], first: usize) -> Vec<Job> {
 /// A signal of queue `this`: behind what it has in the line; if that is
 /// nothing, behind the flights in the air, or now.
 pub(super) fn signal(this: This, fence: This, value: u64) {
-    let kind = super::queue_kind(this as usize);
+    let kind = super::queue_id(this as usize);
     let fence = fence as usize;
     LANE.push_behind(this as usize, false, Job::Signal(kind, fence, value), || {
         crate::prebuild_v2::note_queue_signal(kind, fence, value);
@@ -1243,7 +1243,7 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
 /// Queue `this` waits for `fence`: nothing if it has nothing in the line and
 /// the fence is there already.
 pub(super) fn wait(this: This, fence: This, value: u64) {
-    let kind = super::queue_kind(this as usize);
+    let kind = super::queue_id(this as usize);
     let fence_addr = fence as usize;
     let always = crate::fence::completed(fence) < value;
     LANE.push_behind(this as usize, always, Job::Wait(kind, fence_addr, value), || {

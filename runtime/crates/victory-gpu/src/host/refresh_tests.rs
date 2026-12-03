@@ -960,6 +960,379 @@ fn coherence_on_fence_landed_retires_intervals_readers_and_queue_sync_f02() {
 }
 
 #[test]
+fn fence_provenance_retains_hazards_on_retired_multiproducer_cpu_repeated_and_same_kind_queues_r3_2() {
+    let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+    let len = PAGE;
+    let base = 0x5C00_0000_0000u64;
+    let mk = |off: u64| Shadow::unbacked(base + off, memory(len), len as u64, false);
+
+    // Case A (R3-2a): Retired prior Signal(F, 1) (Sub 10) + future in-flight Signal(F, 2) (Sub 20)
+    // -> Wait(F, 1) MUST NOT grant synchronization authority for Sub 20!
+    {
+        let w1 = mk(0);
+        let w2 = mk(0x1_0000);
+        let f_retired = 0xFA01_0001usize;
+        let sub10 = 910_000_010u64;
+        let sub20 = 910_000_020u64;
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(2);
+            crate::prebuild_v2::note_queue_submitted(sub10);
+            crate::prebuild_v2::record_submitted_gpu_write(
+                &w1,
+                base,
+                len as u64,
+                sub10,
+                victory_prebuild::WriteKind::ExactGpuCopy,
+            );
+        }
+        crate::prebuild_v2::note_queue_signal(2, f_retired, 1);
+        // Sub 10 lands and retires Signal(F, 1), recording external_or_retired_max = 1.
+        crate::prebuild_v2::on_fence_landed(sub10);
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(2);
+            crate::prebuild_v2::note_queue_submitted(sub20);
+            crate::prebuild_v2::record_submitted_gpu_write(
+                &w2,
+                base + 0x1_0000,
+                len as u64,
+                sub20,
+                victory_prebuild::WriteKind::ExactGpuCopy,
+            );
+            crate::prebuild_v2::register_in_flight_reader(base + 0x2_0000, len as u64, sub20);
+        }
+        crate::prebuild_v2::note_queue_signal(2, f_retired, 2);
+
+        // DIRECT executes Wait(F, 1) (already satisfied by retired Sub 10):
+        // Sub 20 MUST remain hazardous for BOTH RAW (including RELAY=2 cross-queue) AND WAR!
+        crate::prebuild_v2::note_queue_wait(0, f_retired, 1);
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(0);
+            assert!(
+                crate::prebuild_v2::submission_read_requires_sync(base + 0x1_0000, len as u64, &w2),
+                "Wait(F, 1) after retired Signal(F, 1) MUST NOT clear future Sub 20 RAW hazard (R3-2)"
+            );
+            assert!(
+                crate::prebuild_v2::submission_read_requires_cross_queue_sync(
+                    base + 0x1_0000,
+                    len as u64
+                ),
+                "RELAY=2 cross-queue check MUST retain hazard for uncompleted Sub 20 (R3-2)"
+            );
+            assert!(
+                crate::prebuild_v2::submission_write_has_reader_hazard(base + 0x2_0000, len as u64),
+                "Wait(F, 1) after retired Signal(F, 1) MUST NOT clear future Sub 20 WAR hazard (R3-2)"
+            );
+        }
+        crate::prebuild_v2::on_fence_landed(sub20);
+        crate::prebuild_v2::on_fence_released(f_retired);
+        crate::prebuild_v2::on_shadow_retired(w1.id());
+        crate::prebuild_v2::on_shadow_retired(w2.id());
+    }
+
+    // Case B (R3-2b): Multi-producer shared fence: COPY Signal(F, 1) Sub 30 +
+    // COMPUTE Signal(F, 2) Sub 40 -> DIRECT Wait(F, 1) is ambiguous (either
+    // producer could satisfy >= 1 out of order) and MUST retain BOTH hazards!
+    {
+        let w_copy = mk(0x3_0000);
+        let w_comp = mk(0x4_0000);
+        let f_shared = 0xFA02_0002usize;
+        let sub30 = 910_000_030u64;
+        let sub40 = 910_000_040u64;
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(3);
+            crate::prebuild_v2::record_submitted_gpu_write(
+                &w_copy,
+                base + 0x3_0000,
+                len as u64,
+                sub30,
+                victory_prebuild::WriteKind::ExactGpuCopy,
+            );
+        }
+        crate::prebuild_v2::note_queue_signal_at(3, f_shared, 1, sub30);
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(2);
+            crate::prebuild_v2::record_submitted_gpu_write(
+                &w_comp,
+                base + 0x4_0000,
+                len as u64,
+                sub40,
+                victory_prebuild::WriteKind::ExactGpuCopy,
+            );
+        }
+        crate::prebuild_v2::note_queue_signal_at(2, f_shared, 2, sub40);
+
+        crate::prebuild_v2::note_queue_wait(0, f_shared, 1);
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(0);
+            assert!(
+                crate::prebuild_v2::submission_read_requires_sync(
+                    base + 0x4_0000,
+                    len as u64,
+                    &w_comp
+                ),
+                "multi-producer Wait(F, 1) MUST NOT falsely sync COMPUTE Sub 40 (R3-2)"
+            );
+            assert!(
+                crate::prebuild_v2::submission_read_requires_sync(
+                    base + 0x3_0000,
+                    len as u64,
+                    &w_copy
+                ),
+                "ambiguous multi-producer Wait(F, 1) must conservatively retain COPY Sub 30 hazard (R3-2)"
+            );
+        }
+        // Unambiguous Wait(F, 2) only matches COMPUTE (sole live producer with v >= 2):
+        crate::prebuild_v2::note_queue_wait(0, f_shared, 2);
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(0);
+            assert!(
+                !crate::prebuild_v2::submission_read_requires_sync(
+                    base + 0x4_0000,
+                    len as u64,
+                    &w_comp
+                ),
+                "unambiguous Wait(F, 2) must sync COMPUTE Sub 40"
+            );
+        }
+        crate::prebuild_v2::on_fence_landed(sub40);
+        crate::prebuild_v2::on_fence_released(f_shared);
+        crate::prebuild_v2::on_shadow_retired(w_copy.id());
+        crate::prebuild_v2::on_shadow_retired(w_comp.id());
+    }
+
+    // Helper invoking COM IUnknown::Release (vtable slot 2) on a live Victory COM object.
+    let com_release = |obj: crate::object::This| -> u32 {
+        // SAFETY: `obj` is a live Victory COM object created via `queue::create`/`fence::create`.
+        unsafe {
+            let vtbl = *(obj.cast::<*const *const ()>());
+            let rel: extern "system" fn(crate::object::This) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            rel(obj)
+        }
+    };
+
+    // Case C (R3-2c): Real `fence::create(..., initial = 5, ...)` AND real CPU
+    // `fence::signal(fence, 10)` -> Wait(F, 5) and Wait(F, 10) MUST NOT sync GPU Sub 50!
+    {
+        let w_cpu = mk(0x5_0000);
+        let mut f_cpu: crate::object::This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                5, // non-zero initial value!
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut f_cpu,
+            ),
+            crate::object::S_OK
+        );
+        let sub50 = 910_000_050u64;
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(2);
+            crate::prebuild_v2::record_submitted_gpu_write(
+                &w_cpu,
+                base + 0x5_0000,
+                len as u64,
+                sub50,
+                victory_prebuild::WriteKind::ExactGpuCopy,
+            );
+        }
+        crate::prebuild_v2::note_queue_signal_at(2, f_cpu as usize, 5, sub50);
+        crate::prebuild_v2::note_queue_wait(0, f_cpu as usize, 5);
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(0);
+            assert!(
+                crate::prebuild_v2::submission_read_requires_sync(
+                    base + 0x5_0000,
+                    len as u64,
+                    &w_cpu
+                ),
+                "non-zero initial fence value 5 makes Wait(F, 5) ambiguous; MUST retain Sub 50 hazard (R3-2)"
+            );
+        }
+        // Real CPU ID3D12Fence::Signal(10) + GPU Signal(F, 10) & Signal(F, 12):
+        assert_eq!(crate::fence::signal(f_cpu, 10), crate::object::S_OK);
+        crate::prebuild_v2::note_queue_signal_at(2, f_cpu as usize, 10, sub50);
+        crate::prebuild_v2::note_queue_signal_at(2, f_cpu as usize, 12, sub50);
+        crate::prebuild_v2::note_queue_wait(0, f_cpu as usize, 10);
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(0);
+            assert!(
+                crate::prebuild_v2::submission_read_requires_sync(
+                    base + 0x5_0000,
+                    len as u64,
+                    &w_cpu
+                ),
+                "CPU Fence::Signal(10) makes Wait(F, 10) provenance ambiguous; MUST retain Sub 50 hazard (R3-2)"
+            );
+        }
+        crate::prebuild_v2::on_fence_landed(sub50);
+        assert_eq!(com_release(f_cpu), 0);
+        crate::prebuild_v2::on_shadow_retired(w_cpu.id());
+    }
+
+    // Case D: Repeated fence value Signal(F, 1) at Sub 60 AND Sub 65 on same
+    // producer -> Wait(F, 1) syncs ONLY at most Sub 60, keeping Sub 65 hazardous!
+    {
+        let w_rep1 = mk(0x6_0000);
+        let w_rep2 = mk(0x7_0000);
+        let f_rep = 0xFA04_0004usize;
+        let sub60 = 910_000_060u64;
+        let sub65 = 910_000_065u64;
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(2);
+            crate::prebuild_v2::record_submitted_gpu_write(
+                &w_rep1,
+                base + 0x6_0000,
+                len as u64,
+                sub60,
+                victory_prebuild::WriteKind::ExactGpuCopy,
+            );
+            crate::prebuild_v2::record_submitted_gpu_write(
+                &w_rep2,
+                base + 0x7_0000,
+                len as u64,
+                sub65,
+                victory_prebuild::WriteKind::ExactGpuCopy,
+            );
+        }
+        crate::prebuild_v2::note_queue_signal_at(2, f_rep, 1, sub60);
+        crate::prebuild_v2::note_queue_signal_at(2, f_rep, 1, sub65);
+        crate::prebuild_v2::note_queue_wait(0, f_rep, 1);
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(0);
+            assert!(
+                !crate::prebuild_v2::submission_read_requires_sync(
+                    base + 0x6_0000,
+                    len as u64,
+                    &w_rep1
+                ),
+                "Wait(F, 1) must sync earliest repeated Signal(F, 1) Sub 60"
+            );
+            assert!(
+                crate::prebuild_v2::submission_read_requires_sync(
+                    base + 0x7_0000,
+                    len as u64,
+                    &w_rep2
+                ),
+                "Wait(F, 1) MUST NOT falsely sync later repeated Signal(F, 1) Sub 65 (R3-2)"
+            );
+        }
+        crate::prebuild_v2::on_fence_landed(sub65);
+        crate::prebuild_v2::on_fence_released(f_rep);
+        crate::prebuild_v2::on_shadow_retired(w_rep1.id());
+        crate::prebuild_v2::on_shadow_retired(w_rep2.id());
+    }
+
+    // Case E: Two distinct guest queues of the SAME D3D12 type (two DIRECT queues)
+    // created via `queue::create` MUST receive distinct queue identities, isolate
+    // `LAST_SUBMISSION_BY_QUEUE`, and retain cross-queue hazards until waited!
+    {
+        let desc = crate::queue::QueueDesc {
+            kind: 0, // D3D12_COMMAND_LIST_TYPE_DIRECT
+            priority: 0,
+            flags: 0,
+            nodes: 1,
+        };
+        let mut q1: crate::object::This = std::ptr::null();
+        let mut q2: crate::object::This = std::ptr::null();
+        let mut fence: crate::object::This = std::ptr::null();
+        assert_eq!(
+            crate::queue::create(
+                std::ptr::null(),
+                &desc,
+                &crate::queue::QUEUE_IIDS[0],
+                &mut q1,
+            ),
+            crate::object::S_OK
+        );
+        assert_eq!(
+            crate::queue::create(
+                std::ptr::null(),
+                &desc,
+                &crate::queue::QUEUE_IIDS[0],
+                &mut q2,
+            ),
+            crate::object::S_OK
+        );
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut fence,
+            ),
+            crate::object::S_OK
+        );
+        let id1 = crate::queue::test_queue_id(q1 as usize);
+        let id2 = crate::queue::test_queue_id(q2 as usize);
+        assert!(id1 >= 16 && id2 >= 16 && id1 != id2, "two DIRECT queues must get distinct IDs: {id1} vs {id2}");
+
+        let w_q1 = mk(0x8_0000);
+        let sub70 = 910_000_070u64;
+        let sub75 = 910_000_075u64;
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(id1);
+            crate::prebuild_v2::note_queue_submitted(sub70);
+            crate::prebuild_v2::record_submitted_gpu_write(
+                &w_q1,
+                base + 0x8_0000,
+                len as u64,
+                sub70,
+                victory_prebuild::WriteKind::ExactGpuCopy,
+            );
+        }
+        // Second DIRECT queue submits Sub 75 before Q1 signals -> Q1's Signal(F, 1)
+        // must still be attributed to Q1's own Sub 70!
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(id2);
+            crate::prebuild_v2::note_queue_submitted(sub75);
+        }
+        crate::prebuild_v2::note_queue_signal(id1, fence as usize, 1);
+
+        // Before Wait, Q2 (same DIRECT type!) MUST see Q1's Sub 70 as an
+        // unsynchronized cross-queue hazard (including RELAY=2 check)!
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(id2);
+            assert!(
+                crate::prebuild_v2::submission_read_requires_sync(
+                    base + 0x8_0000,
+                    len as u64,
+                    &w_q1
+                ),
+                "two distinct DIRECT queues without fence Wait must report cross-queue hazard (R3-2)"
+            );
+            assert!(
+                crate::prebuild_v2::submission_read_requires_cross_queue_sync(
+                    base + 0x8_0000,
+                    len as u64
+                ),
+                "RELAY=2 cross-queue check must separate distinct DIRECT queues (R3-2)"
+            );
+        }
+        // After Q2 executes Wait(F, 1), Q1 Sub 70 is synchronized on Q2!
+        crate::prebuild_v2::note_queue_wait(id2, fence as usize, 1);
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(id2);
+            assert!(
+                !crate::prebuild_v2::submission_read_requires_sync(
+                    base + 0x8_0000,
+                    len as u64,
+                    &w_q1
+                ),
+                "after Wait(F, 1), Q2 must be synchronized with Q1 Sub 70 (R3-2)"
+            );
+        }
+        crate::prebuild_v2::on_fence_landed(sub75);
+        crate::prebuild_v2::on_shadow_retired(w_q1.id());
+        assert_eq!(com_release(fence), 0);
+        assert_eq!(com_release(q2), 0);
+        assert_eq!(com_release(q1), 0);
+    }
+}
+
+#[test]
 fn concurrent_replay_safe_rejects_uav_writes_before_early_returns_f09() {
     use windows::Win32::Graphics::Direct3D12::*;
     let Some(host) = super::host() else {

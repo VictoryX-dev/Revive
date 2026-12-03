@@ -456,10 +456,13 @@ impl HostList {
         let Some(list) = targeted(host, &self.list) else {
             return false;
         };
+        self.keep(&dst.buffer);
+        self.keep(&src.buffer);
         let (dst_off, src_off) = (dst.offset(guest_addr), src.offset(guest_addr));
-        // SAFETY: open host list, live shadow buffers, `[guest_addr, end)` verified
-        // strictly inside both `dst.span()` and `src.span()`, and Enhanced Barriers
-        // cleanly restore both buffers from `COPY_SOURCE`/`COPY_DEST` back to common.
+        // SAFETY: open host list, live shadow buffers retained via `self.keep`,
+        // `[guest_addr, end)` verified strictly inside both `dst.span()` and
+        // `src.span()`, and Enhanced Barriers cleanly restore both buffers from
+        // `COPY_SOURCE`/`COPY_DEST` back to common.
         unsafe {
             barriers(&list, &[to_copy_source(&src.buffer), to_copy_dest(&dst.buffer)]);
             self.list.CopyBufferRegion(&dst.buffer, dst_off, &src.buffer, src_off, len);

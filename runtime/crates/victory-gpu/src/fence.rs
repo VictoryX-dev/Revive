@@ -59,7 +59,16 @@ pub(crate) extern "system" fn create(
         flags,
         waiters: Mutex::new(Vec::new()),
     });
-    object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
+    let hr = object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out);
+    #[cfg(windows)]
+    if hr == S_OK && !out.is_null() && initial > 0 && crate::prebuild_v2::on() {
+        // SAFETY: `hand_out` wrote the live COM pointer into `*out` on `S_OK`.
+        let addr = unsafe { *out } as usize;
+        if addr != 0 {
+            crate::prebuild_v2::note_fence_initial_value(addr, initial);
+        }
+    }
+    hr
 }
 
 fn set_event(event: usize) {
@@ -81,7 +90,12 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Fence>(this)
+    let left = object::release_boxed::<Fence>(this);
+    #[cfg(windows)]
+    if left == 0 && crate::prebuild_v2::on() {
+        crate::prebuild_v2::on_fence_released(this as usize);
+    }
+    left
 }
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
@@ -227,13 +241,22 @@ pub(crate) fn set(this: This, value: u64) {
         unsafe { windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast()) };
     }
 }
-pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+/// Signals `this` on behalf of a command queue (`queue::signal` fallback)
+/// without recording a CPU `ID3D12Fence::Signal` origin (R3-2).
+pub(crate) fn signal_from_queue(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     #[cfg(windows)]
     crate::queue::release_held(false);
     S_OK
+}
+pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+    #[cfg(windows)]
+    if crate::prebuild_v2::on() {
+        crate::prebuild_v2::note_cpu_fence_signal(this as usize, value);
+    }
+    signal_from_queue(this, value)
 }
 
 extern "system" fn creation_flags(this: This) -> u32 {

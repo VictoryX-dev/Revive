@@ -10,7 +10,7 @@ use crate::resource::PAGEABLE_IIDS;
 #[cfg(windows)]
 mod behind;
 
-const QUEUE_IIDS: [Iid; 4] = [
+pub(crate) const QUEUE_IIDS: [Iid; 4] = [
     guid(
         0x0ec870a6,
         0x5d7e,
@@ -25,10 +25,10 @@ const QUEUE_IIDS: [Iid; 4] = [
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct QueueDesc {
-    kind: u32,
-    priority: i32,
-    flags: u32,
-    nodes: u32,
+    pub(crate) kind: u32,
+    pub(crate) priority: i32,
+    pub(crate) flags: u32,
+    pub(crate) nodes: u32,
 }
 
 /// The title reads the list type right after the header.
@@ -44,27 +44,36 @@ struct Queue {
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
-/// Maps live guest `ID3D12CommandQueue` addresses to their D3D12 queue kind
-/// (`0` = DIRECT, `2` = COMPUTE, `3` = COPY) so background submission threads
-/// can look up real queue IDs without dereferencing guest queue pointers.
+/// Maps live guest `ID3D12CommandQueue` addresses to globally unique monotonic
+/// queue identities (`>= 16`; `0`/`2`/`3` remain reserved for fallback/internal
+/// copy queues) so background submission threads distinguish multiple queues of
+/// the same D3D12 type without dereferencing guest queue pointers (N-04, R3-2).
 #[cfg(windows)]
-fn queue_kinds() -> &'static std::sync::RwLock<std::collections::HashMap<usize, u32>> {
-    static KINDS: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<usize, u32>>> =
+fn queue_identities() -> &'static std::sync::RwLock<std::collections::HashMap<usize, u32>> {
+    static IDS: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<usize, u32>>> =
         std::sync::OnceLock::new();
-    KINDS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+    IDS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
 }
 
 #[cfg(windows)]
-pub(super) fn queue_kind(addr: usize) -> u32 {
+static NEXT_QUEUE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
+
+#[cfg(windows)]
+pub(super) fn queue_id(addr: usize) -> u32 {
     if !crate::prebuild_v2::on() {
         return 0;
     }
-    queue_kinds()
+    queue_identities()
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(&addr)
         .copied()
         .unwrap_or(0)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_queue_id(addr: usize) -> u32 {
+    queue_id(addr)
 }
 
 /// One thing a waiting queue holds back.
@@ -185,10 +194,12 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        let _q = crate::prebuild_v2::enter_submit_queue(queue(this).kind);
+        let _q = crate::prebuild_v2::on()
+            .then(|| crate::prebuild_v2::enter_submit_queue(queue_id(this as usize)));
         host.execute_late(taken, order);
     } else if first > 0 {
-        let _q = crate::prebuild_v2::enter_submit_queue(queue(this).kind);
+        let _q = crate::prebuild_v2::on()
+            .then(|| crate::prebuild_v2::enter_submit_queue(queue_id(this as usize)));
         run_at_once(host, &lists[..first]);
     }
     if first < lists.len() {
@@ -274,7 +285,8 @@ fn submit_split(this: This, lists: &[This]) {
         )
     });
     if cut > 0 {
-        let _q = crate::prebuild_v2::enter_submit_queue(queue(this).kind);
+        let _q = crate::prebuild_v2::on()
+            .then(|| crate::prebuild_v2::enter_submit_queue(queue_id(this as usize)));
         run_at_once(host, &lists[..cut]);
     }
     if cut < lists.len() {
@@ -368,7 +380,7 @@ pub(crate) fn release_held(all: bool) {
                 match held.remove(0) {
                     Held::Wait(fence, value) => {
                         if !all {
-                            crate::prebuild_v2::note_queue_wait(queue_kind(q), fence, value);
+                            crate::prebuild_v2::note_queue_wait(queue_id(q), fence, value);
                         }
                     }
                     Held::Value(wait) => {
@@ -409,7 +421,7 @@ pub(crate) fn release_held(all: bool) {
                         }
                         if let Some(host) = crate::host::host() {
                             let _q = crate::prebuild_v2::on()
-                                .then(|| crate::prebuild_v2::enter_submit_queue(queue_kind(q)));
+                                .then(|| crate::prebuild_v2::enter_submit_queue(queue_id(q)));
                             if crate::host::late() {
                                 // The host keeps these uses until they land.
                                 host.execute_late(lists, order);
@@ -431,7 +443,7 @@ pub(crate) fn release_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        crate::prebuild_v2::note_queue_signal(queue_kind(q), fence, value);
+                        crate::prebuild_v2::note_queue_signal(queue_id(q), fence, value);
                         if !crate::host::late_signal(fence, value) {
                             crate::fence::set(fence as This, value);
                         }
@@ -581,10 +593,11 @@ pub(crate) extern "system" fn create(
         // SAFETY: `hand_out` wrote the live COM pointer into `*out` on `S_OK`.
         let addr = unsafe { *out } as usize;
         if addr != 0 {
-            queue_kinds()
+            let id = NEXT_QUEUE_ID.fetch_add(1, Ordering::Relaxed).max(16);
+            queue_identities()
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(addr, desc.kind);
+                .insert(addr, id);
         }
     }
     hr
@@ -642,10 +655,13 @@ extern "system" fn release(this: This) -> u32 {
     if left == 0 {
         lock(&WAITING).retain(|&q| q != this as usize);
         if crate::prebuild_v2::on() {
-            queue_kinds()
+            let removed = queue_identities()
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&(this as usize));
+            if let Some(id) = removed {
+                crate::prebuild_v2::on_queue_released(id);
+            }
         }
     }
     left
@@ -724,8 +740,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             return;
         }
         {
-            let kind = if this.is_null() { 0 } else { queue(this).kind };
-            let _q = crate::prebuild_v2::enter_submit_queue(kind);
+            let _q = crate::prebuild_v2::on()
+                .then(|| crate::prebuild_v2::enter_submit_queue(queue_id(this as usize)));
             run_at_once(host, lists);
         }
         // What the lists wrote at the bottom of the pipe may be a fence
@@ -838,8 +854,8 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     #[cfg(windows)]
     if crate::prebuild_v2::on() {
-        let kind = queue_kind(this as usize);
-        crate::prebuild_v2::note_queue_signal(kind, fence as usize, value);
+        let qid = queue_id(this as usize);
+        crate::prebuild_v2::note_queue_signal(qid, fence as usize, value);
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
@@ -848,7 +864,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return S_OK;
     }
     let _ = this;
-    crate::fence::signal(fence, value)
+    crate::fence::signal_from_queue(fence, value)
 }
 /// From here on the queue runs nothing it is given until `fence` reaches
 /// `value`: how the console orders work between queues (the title's
@@ -886,8 +902,8 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             }
             behind
         };
-        if !behind {
-            crate::prebuild_v2::note_queue_wait(queue(this).kind, fence as usize, value);
+        if !behind && crate::prebuild_v2::on() {
+            crate::prebuild_v2::note_queue_wait(queue_id(this as usize), fence as usize, value);
         }
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
