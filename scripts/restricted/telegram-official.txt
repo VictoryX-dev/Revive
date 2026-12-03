@@ -1,0 +1,6 @@
+# The ONE Telegram link the project may carry: the official VictoryX community channel.
+# scripts/check-restricted.ps1 fails on every other t.me / telegram.me / telegram.dog link,
+# in text and in the strings of built binaries (the launcher), packages included.
+# One non-comment line: the full URL (https://t.me/<channel>). If it reads
+# FILL-IN-AT-MERGE instead, every Telegram link fails.
+https://t.me/victoryx_updates

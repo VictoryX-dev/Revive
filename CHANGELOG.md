@@ -1,0 +1,82 @@
+<div align="center">
+
+# Changelog
+
+![Format](https://img.shields.io/badge/Format-Keep%20a%20Changelog-6552FE?style=for-the-badge)
+![Status](https://img.shields.io/badge/Status-Experimental-F59E0B?style=for-the-badge)
+
+</div>
+
+All notable milestones in VictoryX are documented in this file.
+
+This changelog follows the spirit of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and groups development history by engineering milestone. Every measurement is explicitly labelled as **confirmed in gameplay** or **synthetic fixture / experimental (unmeasured in gameplay)**.
+
+---
+
+## [Unreleased] — Experimental Architecture & Diagnostics
+
+### Added (Experimental — off by default, unmeasured in gameplay)
+- **`VICTORY_DEPTH_READ_SAMPLED`:** transitions read-only depth planes sampled by shaders to `DEPTH_READ | SHADER_RESOURCE` so HTILE decompresses cleanly. *Synthetic RX 9070 XT fixture: reads `z = 0.875` vs `0.373` without it; 22 depth fixtures pass off and on.*
+- **`VICTORY_DRAW_INPUT_ALIAS`:** routes indirect draw/dispatch inputs to the GPU writer's backing when the same recording performed an exact full GPU overwrite earlier in the list. *Synthetic RX 9070 XT fixture passes.*
+- **`VICTORY_SUBMIT_TAKE=2` (audit-only):** diagnostic counter tracking vertex and index pages written by the title after submission. *Synthetic fixture passes; rule mode `1` is unreviewed and unsafe.*
+- **`VICTORY_PREP_PIPELINE`:** parallelizes large submission refresh fronts (textures and buffer refreshes) on helper threads and folds compact command-list refresh plans at close. *Synthetic real-mix probe: `7.40 ms → 5.56 ms`.*
+- **`VICTORY_ASK_BETWEEN`:** moves write-watch query resets onto a helper thread between submissions. *Synthetic cost test: `5.8–6.0 ms → 4.0–4.1 ms`.*
+- **`VICTORY_TEXTURE_HOST_WRITTEN_UNQUEUED`:** skips queueing host-written textures (RTV/DSV/UAV) into the index-picked title-texture pass. *Synthetic stand-mix fixture: saves ~0.12 µs per look and ~0.08 µs per write.*
+
+### Added (Diagnostics & Documentation)
+- **Memory split census (`memory split`):** unconditionally splits process private bytes into GPU/card-side commit charge versus host RAM-side components alongside `memory breakdown`, clarifying why ~23 GB private commit contains ~10 GB of card-charged pages.
+- **Submission-lane stage timers and texture look-end counters:** fine-grained breakdown of submitting-thread phases and index-picked texture pass outcomes.
+- **Public contributor documentation:** project `README.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `docs/` guides and SVG visual identity under `assets/`.
+
+---
+
+## Post-RC3 (Iteration 2) — Pacing Defaults, Overlap & CPU Submission Profiling
+
+### Changed (Confirmed in gameplay — Series S reference AMD system)
+- Promoted **`VICTORY_SWEEP_SLICES`** (sliced per-frame texture sweeps) and **`VICTORY_RELEASE_LEAVE_ONCE`** (single table-leave on deferred resource retirement) to **default-on**, delivering the measured frame-pacing improvements below.
+- Verified steady heavy-scene Series S performance around **~40 FPS without Frame Generation** (~39.4–40.1 FPS at ~5,080–5,670 draws/frame, FSR Quality 720p→1080p).
+
+### Added (Experimental / Diagnostic)
+- **`VICTORY_WINDOW_WITHIN`:** reuses a longer live buffer window inside the same 4 MiB cell (kept off by default; saved ~0.6–1.1 GB private bytes when combined with ordered windows, unmeasured standalone).
+- **`VICTORY_WINDOW_HOLDS`:** diagnostic accounting of idle buffer windows, root-view holds and lists re-executed without reset.
+- **`VICTORY_WINDOWS_ORDERED`, `VICTORY_LIST_FOLD`, `VICTORY_TAKE_ONCE`, `VICTORY_TEXTURE_PASS_MS`:** evaluated in gameplay A/B checkpoints and kept **off by default** after showing no net improvement or unacceptable trade-offs (documented in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)).
+
+### Measured Diagnostics (Confirmed in gameplay)
+- Profiled a representative 25.7 ms frame showing ~22.2 ms of submitting-lane CPU work (~19.9 ms command preparation).
+- Measured ~42% duplicated stale-page refreshes per frame (468 of 1,105) and ~1,358 MB of ~3,431 MB duplicated across overlapping buffer windows, motivating the shared page-store redesign.
+- Measured traversal streaming spikes (P99 55.5–86 ms, 1% low 15.3 FPS) as an open optimization target.
+
+---
+
+## Post-RC3 (Iteration 1) — Frame-Pacing & Resource-Ownership Hardening
+
+### Added & Improved (Confirmed in gameplay — Series S reference AMD system)
+- **Sliced texture sweeps (`VICTORY_SWEEP_SLICES`)** and **single-leave deferred retirement (`VICTORY_RELEASE_LEAVE_ONCE`)**:
+  - P99 frame time: `46.4 ms → 35.1 ms` (−24.4%)
+  - P99.9 frame time: `54.9 ms → 39.0 ms` (−29.0%)
+  - 1% low FPS: `20.0 → 27.0` (+35.0%)
+  - Texture sweep cost: `9.0 ms → 0.85 ms` (−90.6%)
+  - Longest deferred-release burst: `19.2 ms → 1.5 ms` (−92.2%)
+  - Card-memory-tight warnings: `17 → 5`
+- **Ownership-based retirement (`VICTORY_RETIRE_BY_OWNER`, default-on)** and opt-in hardening switches (`VICTORY_HOLD_NAMED`, `VICTORY_TILES_BY_RESOURCE`, `VICTORY_INPLACE_HEAP_HELD`, `VICTORY_NUMBERS_WAIT_LISTS`, `VICTORY_RETIRE_AUDIT`).
+- **Indirect batching and window clamping (`VICTORY_INDIRECT_BATCH=2`, `VICTORY_INDIRECT_WINDOW=1`):** reduced heavy-scene frame mean from `65–73 ms` to `25.4–25.7 ms` and P99 from `95–105 ms` to `46–50 ms` in A/B diagnostics with zero proven stale reads.
+
+---
+
+## RC3 — Rendering Correctness, Memory Stability & Launcher
+
+### Fixed & Improved (Confirmed in gameplay)
+- Near-elimination of widespread texture sparkles and rainbow facial artifacts in observed RC3 gameplay checkpoints.
+- Zero GPU device removals across RC3 checkpoint launches.
+- Submission-ordered card texture level tracking (`VICTORY_CARD_LEVELS=1`, default-on), quiet-pause sweeps (`VICTORY_SWEEP_WATCH`, default-on), shared-memory pressure line (`VICTORY_SHARED_LINE_PCT=90`) and idle window reuse (`VICTORY_WINDOW_REUSE_MB`).
+- Dedicated desktop launcher (`victoryx`) with hardware detection, profile selection, native shader/pipeline pre-build gating and live logging.
+
+---
+
+## RC2 — Runtime Foundations
+
+### Added
+- Native in-process x86-64 title loading (`victory-loader`), TLS redirection, crash unwinding and console OS HLE (`victory-hle`).
+- Direct3D 12 command-stream translation (`victory-gpu`), shadow-buffer management, write-watch tracking, asynchronous submission lane (`VICTORY_ASYNC_SUBMIT`), thin command lists (`VICTORY_THIN`) and relay readbacks.
+- Native console shader IR lifter, structurizer and host DXIL emitter (`victory-shader`) with content-addressed pipeline and shader caches (`victory-pipeline`).
+- Automated asset-policy checker (`xtask`), synthetic unit tests and hardware D3D12 regression fixtures (`scripts/run-regression.ps1`).

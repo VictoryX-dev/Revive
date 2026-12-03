@@ -1,0 +1,40 @@
+# Restricted-content rules, public part. Read by scripts/check-restricted.ps1.
+# One rule a line: family<TAB>kind<TAB>level<TAB>case<TAB>regex (.NET syntax).
+#   kind   path    the file's relative path (forward slashes)
+#          content the text of a text file
+#          binary  the printable strings a binary embeds (and text files too)
+#          commit  commit messages (with -CommitRange)
+#   level  fail    fails the check;  review  listed, does not fail
+#   case   i       case-insensitive; cs  case-sensitive
+# Families that would spell a restricted name are NOT here: they are supplied
+# privately (RESTRICTED_PATTERNS, RESTRICTED_TOKEN_SHA256); see docs/DEVELOPMENT.md.
+# Exemptions by path: scripts/restricted/allow.txt.
+
+# Executables, libraries, archives, dumps and captures committed to the tree.
+committed-binary	path	fail	i	\.(?:exe|dll|sys|pdb|lib|obj|msi|zip|7z|rar|gz|tgz|xz|zst|cab|nupkg|iso|img)$
+dump-or-capture	path	fail	i	\.(?:dmp|mdmp|etl|wpix|pix|rdc|log|csv)$
+# Key, certificate and credential files.
+key-file	path	fail	i	\.(?:pfx|p12|pem|key|cer|crt|der|p7b|snk|keystore|jks|ppk|kdbx)$
+key-file	path	fail	i	(?:^|/)(?:id_rsa|id_ed25519|id_ecdsa|\.netrc|\.npmrc|\.pypirc|credentials(?:\.json)?|\.env(?:\.[a-z]+)?)$
+# Internal process material that is never published.
+internal-report	path	fail	i	(?:^|/)executor-report-[^/]*\.md$
+# Shader and pipeline caches.
+shader-cache	path	fail	i	(?:^|/)(?:known-shaders|pipelines?|shader-cache)[^/]*\.(?:bin|cache|db)$
+
+# Secrets in text.
+private-key	content	fail	cs	-----BEGIN [A-Z ]*(?:PRIVATE KEY|CERTIFICATE)-----
+github-token	content	fail	cs	\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b
+github-token	content	fail	cs	\bgithub_pat_[A-Za-z0-9_]{20,}
+api-key	content	fail	cs	\bsk-[A-Za-z0-9_-]{20,}
+aws-key	content	fail	cs	\bAKIA[0-9A-Z]{16}\b
+slack-token	content	fail	cs	\bxox[abprs]-[A-Za-z0-9-]{10,}
+assigned-secret	content	review	i	(?:password|passwd|api[_-]?key|secret|token)\s*[:=]\s*["']?[A-Za-z0-9+/_.-]{12,}
+
+# User-profile and machine paths (text, binaries and commit messages).
+user-path	binary	fail	i	[a-z]:\\+users\\+(?!u\\|public\\|default\\|\.\.|<|%|\{|\$)[^\\\s"'<>]+
+user-path	binary	fail	i	(?:^|[\s"'(=])/(?:users|home)/(?!runner/|<|\$|\{)[a-z0-9._-]+/
+temp-path	content	review	i	appdata\\+local\\+temp\\+
+
+# Title image addresses and long byte runs: listed for review (the owner has
+# stated the rights for the compatibility code; prose must not carry them).
+image-address	content	review	i	\b0x14[0-9a-f]{7}\b

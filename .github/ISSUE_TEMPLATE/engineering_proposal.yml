@@ -1,0 +1,42 @@
+name: ⚪ Feature or engineering proposal
+description: A new capability, or a design change to a subsystem (memory backing, synchronization, command preparation...).
+labels: ["proposal"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ![VictoryX](https://img.shields.io/badge/V%20I%20C%20T%20O%20R%20Y%20X-Proposal-6552FE?style=for-the-badge)
+
+        For open-ended questions and ideas use Discussions first. A proposal here should be concrete enough to review.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: The defect, cost or missing capability, with evidence (file:line, log lines, measurements).
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The approach, the data structures or synchronization it changes, and the fallback (a VICTORY_* switch off by default).
+    validations:
+      required: true
+  - type: textarea
+    id: effect
+    attributes:
+      label: Expected effect and how it will be shown
+      description: Expected end-to-end effect (ms a frame, MB, a visible result), labelled as a target, and the test, fixture or measurement that will show it.
+    validations:
+      required: true
+  - type: textarea
+    id: risks
+    attributes:
+      label: Risks and alternatives
+      description: GPU resource lifetimes, re-executed command lists, ordering, compatibility.
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contribution
+      options:
+        - label: I would like to implement this myself.

@@ -1,0 +1,34 @@
+# Dependency updates. Every update is a pull request through the full CI;
+# crates are grouped to keep the number of pull requests small. A new crate
+# needs a licence review (GPL-3.0-or-later compatible; THIRD_PARTY_NOTICES.md).
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /runtime
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    labels: ["dependencies"]
+    groups:
+      runtime-minor-and-patch:
+        update-types: ["minor", "patch"]
+  - package-ecosystem: cargo
+    directory: /launcher
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    labels: ["dependencies"]
+    groups:
+      launcher-minor-and-patch:
+        update-types: ["minor", "patch"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    labels: ["dependencies", "ci"]
+    groups:
+      actions:
+        patterns: ["*"]

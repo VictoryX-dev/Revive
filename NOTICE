@@ -1,0 +1,40 @@
+VictoryX
+Copyright (C) 2026 VictoryX contributors
+
+VictoryX is a compatibility runtime for Xbox Series titles on Windows, with a
+launcher. It is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. See LICENSE.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+Modified work
+-------------
+The runtime (runtime/) is a modified fork of VIctory
+(https://github.com/Marvisak/VIctory, GPL-3.0) and of several of its forks.
+It was imported on 2026-11-27 from the a-publier branch of
+Belobug/VIctory-Belobug-AMD and modified by the VictoryX contributors from
+2026-11-27 to 2026-12-03 (this snapshot). Parts were taken from other forks
+and projects afterwards; each is named in CREDITS.md and, where it is used,
+in a comment in the source. The launcher (launcher/), the scripts (scripts/)
+and the packaging (packaging/) were written for VictoryX.
+
+Third-party material
+--------------------
+Code and data from other projects keep their own copyright and licence
+notices, in the files concerned and in THIRD_PARTY_NOTICES.md. This includes:
+- code from XCL (https://github.com/ivall/xcl, GPL-2.0-only), used under a
+  collaborative agreement with XCL's developers (see docs/PERMISSIONS.md);
+- AMD's address library (addrlib, MIT);
+- code and tables derived from FFmpeg (LGPL-2.1-or-later);
+- the BCPack format tables (see docs/PERMISSIONS.md);
+- the Rust crates the build uses, each under its own licence.
+
+Release packages may also contain AMD FidelityFX and Microsoft D3D12 Agility
+SDK binaries, unmodified and under their own licences (THIRD_PARTY_NOTICES.md).
+
+Not affiliated with or endorsed by Microsoft, AMD, NVIDIA or any title's
+developer or publisher. No game files are part of VictoryX.

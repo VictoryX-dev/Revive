@@ -1,0 +1,382 @@
+//! Child processes: started with the plan's environment (inherited
+//! `VICTORY_*` cleared as play.ps1 does), output streamed line by line, put in
+//! a job object so that a cancel ends the whole tree (`warm` starts processes
+//! of its own).
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+
+use crate::profile::KEPT_PATH_VARS;
+
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+pub fn no_wake() -> Wake {
+    Arc::new(|| {})
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Line(String),
+    Exit(Option<i32>),
+}
+
+pub struct Running {
+    pub rx: Receiver<Event>,
+    pub discarded: Vec<String>,
+    job: Arc<Job>,
+}
+
+impl Running {
+    /// Ends the process and everything it started.
+    pub fn cancel(&self) {
+        self.job.terminate();
+    }
+}
+
+/// Removes ANSI escape sequences (the runtime's log is coloured).
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' {
+            if it.peek() == Some(&'[') {
+                it.next();
+                for d in it.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&d) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Inherited `VICTORY_*` names that a child does not get (everything but where files are).
+pub fn inherited_to_clear() -> Vec<String> {
+    std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|k| {
+            k.to_ascii_uppercase().starts_with("VICTORY_") && !KEPT_PATH_VARS.contains(&k.to_ascii_uppercase().as_str())
+        })
+        .collect()
+}
+
+pub struct Spec<'a> {
+    pub program: &'a Path,
+    pub args: &'a [String],
+    pub workdir: Option<&'a Path>,
+    pub env: &'a BTreeMap<String, String>,
+    /// End the tree when the launcher exits (pre-build); a game keeps running.
+    pub kill_on_close: bool,
+    pub log_file: Option<PathBuf>,
+}
+
+pub fn spawn(spec: Spec, wake: Wake) -> anyhow::Result<Running> {
+    let mut cmd = Command::new(spec.program);
+    cmd.args(spec.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(w) = spec.workdir {
+        cmd.current_dir(w);
+    }
+    let discarded: Vec<String> = inherited_to_clear()
+        .into_iter()
+        .filter(|k| !spec.env.contains_key(k))
+        .collect();
+    for k in inherited_to_clear() {
+        cmd.env_remove(k);
+    }
+    cmd.envs(spec.env);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("starting {}: {e}", spec.program.display()))?;
+    let job = Arc::new(Job::new(spec.kill_on_close));
+    job.assign(&child);
+    let (tx, rx) = channel();
+    let log: Option<Arc<Mutex<std::fs::File>>> = spec.log_file.as_ref().and_then(|p| {
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .ok()
+            .map(|f| Arc::new(Mutex::new(f)))
+    });
+    if let Some(log) = &log {
+        let mut f = log.lock().unwrap();
+        let _ = writeln!(
+            f,
+            "> {} {}  (in {})",
+            spec.program.display(),
+            spec.args.join(" "),
+            spec.workdir.map_or("-".into(), |w| w.display().to_string())
+        );
+        for (k, v) in spec.env {
+            let _ = writeln!(f, "  {k}={v}");
+        }
+    }
+    let mut readers = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        readers.push(reader(out, tx.clone(), log.clone(), wake.clone()));
+    }
+    if let Some(err) = child.stderr.take() {
+        readers.push(reader(err, tx.clone(), log.clone(), wake.clone()));
+    }
+    std::thread::spawn(move || {
+        let status = child.wait().ok().and_then(|s| s.code());
+        for r in readers {
+            let _ = r.join();
+        }
+        if let Some(log) = &log {
+            let _ = writeln!(log.lock().unwrap(), "exit code: {status:?}");
+        }
+        let _ = tx.send(Event::Exit(status));
+        wake();
+    });
+    Ok(Running { rx, discarded, job })
+}
+
+fn reader(
+    pipe: impl Read + Send + 'static,
+    tx: Sender<Event>,
+    log: Option<Arc<Mutex<std::fs::File>>>,
+    wake: Wake,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut r = BufReader::new(pipe);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match r.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let text = String::from_utf8_lossy(&buf);
+                    for part in text.split(['\r', '\n']).filter(|p| !p.trim().is_empty()) {
+                        let line = strip_ansi(part);
+                        if let Some(log) = &log {
+                            let _ = writeln!(log.lock().unwrap(), "{line}");
+                        }
+                        if tx.send(Event::Line(line)).is_err() {
+                            return;
+                        }
+                    }
+                    wake();
+                }
+            }
+        }
+    })
+}
+
+/// Runs a command to completion and returns its stdout + stderr (for `--help` probes).
+pub fn output(program: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    Some(strip_ansi(&s))
+}
+
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+struct Job(windows::Win32::Foundation::HANDLE);
+
+// SAFETY: a job handle may be used from any thread.
+#[cfg(windows)]
+unsafe impl Send for Job {}
+#[cfg(windows)]
+unsafe impl Sync for Job {}
+
+#[cfg(windows)]
+impl Job {
+    fn new(kill_on_close: bool) -> Self {
+        use windows::Win32::System::JobObjects::*;
+        // SAFETY: an unnamed job with default security; the limit structure is sized.
+        unsafe {
+            let Ok(h) = CreateJobObjectW(None, windows::core::PCWSTR::null()) else {
+                return Job(windows::Win32::Foundation::HANDLE::default());
+            };
+            if kill_on_close {
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let _ = SetInformationJobObject(
+                    h,
+                    JobObjectExtendedLimitInformation,
+                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+            }
+            Job(h)
+        }
+    }
+
+    fn assign(&self, child: &std::process::Child) {
+        use std::os::windows::io::AsRawHandle;
+        if self.0.is_invalid() {
+            return;
+        }
+        // SAFETY: both handles are live.
+        unsafe {
+            let _ = windows::Win32::System::JobObjects::AssignProcessToJobObject(
+                self.0,
+                windows::Win32::Foundation::HANDLE(child.as_raw_handle()),
+            );
+        }
+    }
+
+    fn terminate(&self) {
+        if self.0.is_invalid() {
+            return;
+        }
+        // SAFETY: a live job handle.
+        unsafe {
+            let _ = windows::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Job {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: closed once, here.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct Job;
+#[cfg(not(windows))]
+impl Job {
+    fn new(_: bool) -> Self {
+        Job
+    }
+    fn assign(&self, _: &std::process::Child) {}
+    fn terminate(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    fn batch(name: &str, body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("victoryx-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    #[cfg(windows)]
+    fn collect(r: &Running) -> (Vec<String>, Option<i32>) {
+        let mut lines = Vec::new();
+        loop {
+            match r
+                .rx
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("child timed out")
+            {
+                Event::Line(l) => lines.push(l),
+                Event::Exit(c) => return (lines, c),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn streams_lines_sets_env_clears_inherited_and_reports_exit() {
+        // SAFETY: a name no other test reads or writes.
+        unsafe { std::env::set_var("VICTORY_ZZ_INHERITED_TEST", "leak") };
+        let p = batch(
+            "echo.cmd",
+            "@echo off\r\necho hello\r\necho in=[%VICTORY_ZZ_INHERITED_TEST%]\r\necho set=[%VICTORY_PANEL%]\r\nexit /b 3\r\n",
+        );
+        let mut env = BTreeMap::new();
+        env.insert("VICTORY_PANEL".to_owned(), "1".to_owned());
+        let log = p.with_extension("log");
+        let r = spawn(
+            Spec {
+                program: &p,
+                args: &[],
+                workdir: None,
+                env: &env,
+                kill_on_close: true,
+                log_file: Some(log.clone()),
+            },
+            no_wake(),
+        )
+        .unwrap();
+        assert!(r.discarded.contains(&"VICTORY_ZZ_INHERITED_TEST".to_owned()));
+        let (lines, code) = collect(&r);
+        assert_eq!(code, Some(3));
+        assert_eq!(lines, vec!["hello", "in=[]", "set=[1]"]);
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("set=[1]") && logged.contains("exit code: Some(3)"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancel_ends_the_tree() {
+        let p = batch(
+            "wait.cmd",
+            "@echo off\r\necho started\r\nping -n 30 127.0.0.1 >nul\r\necho never\r\n",
+        );
+        let env = BTreeMap::new();
+        let r = spawn(
+            Spec {
+                program: &p,
+                args: &[],
+                workdir: None,
+                env: &env,
+                kill_on_close: true,
+                log_file: None,
+            },
+            no_wake(),
+        )
+        .unwrap();
+        assert_eq!(
+            r.rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(),
+            Event::Line("started".into())
+        );
+        let t = std::time::Instant::now();
+        r.cancel();
+        let (lines, _) = collect(&r);
+        assert!(!lines.contains(&"never".to_owned()));
+        assert!(t.elapsed().as_secs() < 10);
+    }
+
+    #[test]
+    fn ansi_is_stripped() {
+        assert_eq!(
+            strip_ansi("\u{1b}[2m2026\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m x"),
+            "2026  INFO x"
+        );
+        assert_eq!(strip_ansi("plain"), "plain");
+    }
+}

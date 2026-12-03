@@ -1,0 +1,211 @@
+# VictoryX releases.
+#
+# Development pre-releases: automatically, after CI passed for a push to main
+# (workflow_run of "CI", conclusion success, this repository only; never for
+# pull requests or forks). Tagged dev-YYYY.MM.DD-<run_number>-<short sha>;
+# a re-run of the same run reuses its tag when it points at the same commit
+# and fails when it does not.
+#
+# Stable releases: by hand (workflow_dispatch with a version) or by pushing a
+# tag vX.Y.Z; the publishing job waits for a maintainer's approval in the
+# "stable-release" environment, and the commit must be on main with CI passed.
+#
+# The build job reads only; only the publishing jobs may write contents.
+# GPU hardware fixtures are not run here (docs/DEVELOPMENT.md); the notes say
+# whether hardware validation results exist for the build.
+name: Release
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Stable version, vMAJOR.MINOR.PATCH (built from the head of main)'
+        required: true
+        type: string
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.workflow_run.head_sha || github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: Build release packages
+    if: >-
+      (github.event_name == 'workflow_run'
+        && github.event.workflow_run.conclusion == 'success'
+        && github.event.workflow_run.event == 'push'
+        && github.event.workflow_run.head_branch == 'main'
+        && github.event.workflow_run.head_repository.full_name == github.repository)
+      || github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    runs-on: windows-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      channel: ${{ steps.what.outputs.channel }}
+      sha: ${{ steps.what.outputs.sha }}
+      version: ${{ steps.build.outputs.version }}
+    steps:
+      - name: What to build
+        id: what
+        shell: pwsh
+        env:
+          EVENT: ${{ github.event_name }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          switch ($env:EVENT) {
+            'workflow_run' { $channel = 'dev'; $sha = $env:RUN_SHA; $version = '' }
+            'workflow_dispatch' {
+              if ($env:REF -ne 'refs/heads/main') { throw "stable releases are built from main, not $env:REF" }
+              $channel = 'stable'; $sha = $env:SHA; $version = $env:INPUT_VERSION
+            }
+            'push' { $channel = 'stable'; $sha = $env:SHA; $version = $env:REF_NAME }
+          }
+          if ($channel -eq 'stable' -and $version -notmatch '^v\d+\.\d+\.\d+$') { throw "a stable version is vMAJOR.MINOR.PATCH, not '$version'" }
+          "channel=$channel" >> $env:GITHUB_OUTPUT
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.what.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Stable only - the commit is on main and CI passed for it
+        if: steps.what.outputs.channel == 'stable'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.what.outputs.sha }}
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor $env:SHA origin/main
+          if ($LASTEXITCODE -ne 0) { throw "$env:SHA is not on main" }
+          $runs = gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=$($env:SHA)&status=success&event=push" --jq '.total_count'
+          if ([int]$runs -lt 1) { throw "CI has not passed for $env:SHA on a push" }
+      - name: Rust toolchain (runtime/rust-toolchain.toml)
+        shell: powershell
+        run: ./scripts/ci-toolchain.ps1
+      - name: Third-party runtime binaries (pinned in packaging/third-party.txt)
+        id: third
+        shell: powershell
+        env:
+          FIDELITYFX_SDK_URL: ${{ vars.FIDELITYFX_SDK_URL }}
+          AGILITY_SDK_VERSION: ${{ vars.AGILITY_SDK_VERSION }}
+        run: ./scripts/fetch-third-party.ps1 -OutDir "$env:RUNNER_TEMP\third-party"
+      - name: Build Release and Diagnostic packages
+        id: build
+        shell: powershell
+        env:
+          RESTRICTED_PATTERNS: ${{ secrets.RESTRICTED_PATTERNS }}
+          RESTRICTED_TOKEN_SHA256: ${{ secrets.RESTRICTED_TOKEN_SHA256 }}
+          FIDELITYFX_SDK_RELEASE: ${{ vars.FIDELITYFX_SDK_RELEASE }}
+        run: |
+          $a = @{
+            Configuration = 'Both'; OutDir = 'out/release'; RunNumber = ${{ github.run_number }}
+            WithFidelityFx = $true; FidelityFxDir = '${{ steps.third.outputs.fidelityfx_dir }}'
+            WithAgilitySdk = $true; AgilitySdkDir = '${{ steps.third.outputs.agility_dir }}'
+            RequireNotices = $true; RequirePrivateRules = $true
+          }
+          if ('${{ steps.what.outputs.version }}') { $a.Version = '${{ steps.what.outputs.version }}' }
+          ./scripts/build-release.ps1 @a
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-packages
+          path: |
+            out/release/*.zip
+            out/release/*.sha256
+            out/release/SHA256SUMS.txt
+            out/release/build-summary.txt
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload the summary on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-build-logs
+          path: out/release/build-summary.txt
+          if-no-files-found: ignore
+
+  publish-prerelease:
+    name: Publish development pre-release
+    needs: build
+    if: needs.build.outputs.channel == 'dev'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.build.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-packages
+          path: out/release
+      - name: Validate the packages again
+        shell: powershell
+        run: |
+          ./scripts/build-release.ps1 -WithFidelityFx -WithAgilitySdk -Validate (Get-ChildItem out/release/*.zip).FullName -OutDir out/validate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.version }}
+          SHA: ${{ needs.build.outputs.sha }}
+        run: ./scripts/publish-release.ps1 -Tag $env:TAG -Sha $env:SHA -Channel dev -PackageDir out/release
+
+  publish-stable:
+    name: Publish stable release
+    needs: build
+    if: needs.build.outputs.channel == 'stable'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    # Required reviewers are set on this environment (docs/GOVERNANCE.md).
+    environment: stable-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.build.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-packages
+          path: out/release
+      - name: Validate the packages again
+        shell: powershell
+        run: |
+          ./scripts/build-release.ps1 -WithFidelityFx -WithAgilitySdk -Validate (Get-ChildItem out/release/*.zip).FullName -OutDir out/validate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.version }}
+          SHA: ${{ needs.build.outputs.sha }}
+        run: ./scripts/publish-release.ps1 -Tag $env:TAG -Sha $env:SHA -Channel stable -PackageDir out/release

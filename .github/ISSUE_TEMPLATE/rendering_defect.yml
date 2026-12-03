@@ -1,0 +1,69 @@
+name: 🟡 Rendering defect
+description: Wrong geometry, corrupted textures, sparkles, flicker, black or missing surfaces.
+labels: ["rendering", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ![VictoryX](https://img.shields.io/badge/V%20I%20C%20T%20O%20R%20Y%20X-Rendering%20defect-6552FE?style=for-the-badge)
+
+        Describe the defect in neutral terms (what kind of surface, where on screen, when it appears). Do **not** attach screenshots or captures of game content, or name the game. A diagnostics build's log lines and switch A/B results are the most useful evidence.
+  - type: input
+    id: version
+    attributes:
+      label: VictoryX version
+      placeholder: dev-2026.12.03-42-abc1234
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind of defect
+      options:
+        - Stretched or exploded geometry
+        - Texture corruption or sparkles
+        - Black, missing or wrong-coloured surfaces
+        - Flicker or temporal instability
+        - Upscaling or frame-generation artefact
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: How often
+      options: ["Always", "Often", "Sometimes", "Once"]
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What it looks like, where and when; distance or camera dependence; whether it persists.
+    validations:
+      required: true
+  - type: textarea
+    id: ab
+    attributes:
+      label: Switches tried (A/B)
+      description: VICTORY_* switches you turned on or off and whether the defect changed.
+      render: text
+  - type: textarea
+    id: system
+    attributes:
+      label: System
+      description: GPU and driver version, OS build, upscaler and its quality mode, frame generation on or off.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log excerpt (diagnostics build)
+      render: text
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Checks
+      options:
+        - label: The report contains no game content, game names, firmware, keys or personal data.
+          required: true

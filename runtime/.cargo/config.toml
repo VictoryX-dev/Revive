@@ -1,0 +1,9 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+# x86-64-v3 (AVX2, FMA, BMI1/2, LZCNT, MOVBE, F16C): `victory run` already
+# refuses a CPU without AVX2 (Xbox Series titles are compiled for Zen 2 and
+# need it), and every CPU with AVX2 has the rest. The compiler may then use
+# them in all of our code, not only in the hand-written AVX2 loops.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

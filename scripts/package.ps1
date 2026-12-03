@@ -1,0 +1,269 @@
+# Builds a shareable VictoryX package: <OutDir>\<Name>\ and <OutDir>\<Name>.zip
+#
+#   scripts\package.ps1 -Version 1.0                                  # no third-party binaries
+#   scripts\package.ps1 -Version 1.0 -WithFidelityFx -FidelityFxDir <sdk> `
+#                        -WithAgilitySdk -AgilitySdkDir <nuget>       # with them, and their notices
+#   scripts\package.ps1 -Version 1.0 -Diagnostic                      # --features diagnostics
+#
+# scripts\build-release.ps1 calls this for releases (names, checksums, validation);
+# this script is the one packaging procedure.
+#
+# It contains the launcher, the runtime, a guide, the licence and notices, and
+# the exact source (the GPL requires the source to go with a shared build).
+# Third-party runtime binaries go in only when asked for with a switch:
+# -WithFidelityFx: AMD's signed FidelityFX DLLs from -FidelityFxDir into
+#   fidelityfx\ unchanged, with AMD's licence file;
+# -WithAgilitySdk: Microsoft's D3D12 Agility SDK runtime (D3D12Core.dll, from the
+#   unpacked Microsoft.Direct3D.D3D12 NuGet package in -AgilitySdkDir or
+#   $env:VICTORYX_AGILITY_SDK) into D3D12\ with Microsoft's licence: Windows 10's
+#   in-box D3D12 runtime refuses every pipeline without it, and victory.exe
+#   exports D3D12SDKVersion/D3D12SDKPath so Windows loads it from there.
+# Without them the runtime still starts: without D3D12\D3D12Core.dll it uses the
+# in-box D3D12 runtime (agility.rs), which a current Windows 11 may provide;
+# FSR needs the FidelityFX DLLs and says so when they are missing.
+# THIRD-PARTY-BINARIES.txt in the package says which are in it.
+# No game files, nothing derived from the game, and no AMD or Microsoft DLLs ever
+# go into the repository itself.
+param(
+    [string]$Version = '1.0',
+    # The package's folder and ZIP name (default VictoryX-AMD-<Version>-<commit>).
+    [string]$Name,
+    # Where the package goes (default dist\ at the repository root).
+    [string]$OutDir,
+    # The runtime with --features diagnostics (a plain release build otherwise).
+    [switch]$Diagnostic,
+    [switch]$WithFidelityFx,
+    [string]$FidelityFxDir = $env:VICTORYX_FIDELITYFX_DIR,
+    # AMD's SDK release the DLLs came from (default: from a folder named like
+    # FidelityFX-SDK-2.4.0); the DLLs' own file versions differ from it.
+    [string]$SdkRelease,
+    [switch]$WithAgilitySdk,
+    # The unpacked Microsoft.Direct3D.D3D12 NuGet package (the D3D12 Agility
+    # SDK) whose version runtime\apps\victory\src\agility.rs declares.
+    [string]$AgilitySdkDir = $env:VICTORYX_AGILITY_SDK,
+    [switch]$NoBuild
+)
+$ErrorActionPreference = 'Stop'
+$root = Resolve-Path (Join-Path $PSScriptRoot '..')
+Set-Location $root
+. (Join-Path $PSScriptRoot 'pe-exports.ps1')
+
+$dlls = 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_upscaler_dx12.dll',
+        'amd_fidelityfx_framegeneration_dx12.dll', 'amd_fidelityfx_denoiser_dx12.dll'
+$ffxVersion = 'not included in this package'
+if ($WithFidelityFx) {
+    if (-not $FidelityFxDir) { throw '-WithFidelityFx needs -FidelityFxDir (or VICTORYX_FIDELITYFX_DIR): the folder with AMD''s signed FidelityFX DLLs and LICENSE-AMD-FidelityFX.md' }
+    # AMD's DLLs: all four present, signed by AMD, plus AMD's license text.
+    $license = Join-Path $FidelityFxDir 'LICENSE-AMD-FidelityFX.md'
+    foreach ($d in $dlls) {
+        $p = Join-Path $FidelityFxDir $d
+        if (-not (Test-Path $p)) { throw "missing $p" }
+        $sig = Get-AuthenticodeSignature $p
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Advanced Micro Devices') {
+            throw "$d is not validly signed by AMD ($($sig.Status))"
+        }
+    }
+    if (-not (Test-Path $license)) {
+        throw "missing $license (AMD's Kits/FidelityFX/docs/license.md from the same SDK release)"
+    }
+    if (-not $SdkRelease) {
+        $leaf = Split-Path $FidelityFxDir -Leaf
+        $SdkRelease = if ($leaf -match '(\d+\.\d+\.\d+)') { $Matches[1] } else { 'unknown' }
+    }
+    $up = (Get-Item (Join-Path $FidelityFxDir 'amd_fidelityfx_upscaler_dx12.dll')).VersionInfo.FileVersion
+    $fg = (Get-Item (Join-Path $FidelityFxDir 'amd_fidelityfx_framegeneration_dx12.dll')).VersionInfo.FileVersion
+    $ffxVersion = "v$SdkRelease; upscaler $up, frame generation $fg"
+}
+
+$agilityVersion = 'not included in this package'
+if ($WithAgilitySdk) {
+    # Microsoft's D3D12 Agility SDK runtime: signed by Microsoft, and the SDK
+    # version victory.exe declares (D3D12SDKVersion), or Windows ignores it.
+    if (-not $AgilitySdkDir) {
+        throw '-WithAgilitySdk needs -AgilitySdkDir (the unpacked Microsoft.Direct3D.D3D12 NuGet package) or VICTORYX_AGILITY_SDK'
+    }
+    $agilityBin = Join-Path $AgilitySdkDir 'build\native\bin\x64'
+    $agilityCore = Join-Path $agilityBin 'D3D12Core.dll'
+    $agilityLicense = Join-Path $AgilitySdkDir 'LICENSE.txt'
+    foreach ($p in $agilityCore, $agilityLicense) {
+        if (-not (Test-Path $p)) { throw "missing $p (-AgilitySdkDir must be the unpacked Microsoft.Direct3D.D3D12 NuGet package)" }
+    }
+    $sig = Get-AuthenticodeSignature $agilityCore
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+        throw "D3D12Core.dll is not validly signed by Microsoft ($($sig.Status))"
+    }
+    $declared = Select-String -Path (Join-Path $root 'runtime\apps\victory\src\agility.rs') -Pattern 'pub const SDK_VERSION: u32 = (\d+);'
+    if (-not $declared) { throw 'runtime\apps\victory\src\agility.rs declares no SDK_VERSION' }
+    $declared = [uint32]$declared.Matches[0].Groups[1].Value
+    # The DLL's own D3D12SDKVersion export, read from its export table (the file
+    # is only read, never loaded): Get-PeExportU32.
+    $shipped = Get-PeExportU32 $agilityCore 'D3D12SDKVersion'
+    if ($shipped -ne $declared) {
+        throw "D3D12Core.dll in $AgilitySdkDir is SDK version $shipped but victory.exe declares $declared (agility.rs): use the matching Agility SDK, or change SDK_VERSION with it"
+    }
+    $agilityVersion = "$((Get-Item $agilityCore).VersionInfo.ProductVersion -replace '^(\d+\.\d+\.\d+).*', '$1'), SDK version $shipped"
+}
+
+if (git status --porcelain --untracked-files=no -- launcher runtime packaging scripts) {
+    throw 'launcher/, runtime/, packaging/ or scripts/ has uncommitted changes: commit first, so the source matches the build'
+}
+# Untracked notes don't change the build; untracked source files would.
+$untracked = git ls-files --others --exclude-standard -- launcher runtime packaging scripts |
+    Where-Object { $_ -match '\.(rs|toml|lock|ps1|hlsl|wgsl)$' }
+if ($untracked) {
+    throw "untracked source files would change the build: $($untracked -join ', ')"
+}
+$hash = git rev-parse --short HEAD
+# The in-game overlay's header shows them (runtime/crates/victory-gpu/src/runinfo.rs).
+$env:VICTORYX_VERSION = $Version
+$env:VICTORYX_COMMIT = $hash
+# Where cargo put them (CARGO_TARGET_DIR and [build] target-dir honoured).
+function Get-TargetDir([string]$workspace) {
+    $manifest = Join-Path $root "$workspace\Cargo.toml"
+    $meta = cmd /c "cargo metadata --format-version 1 --no-deps --manifest-path `"$manifest`" 2>nul" | ConvertFrom-Json
+    if (-not $meta.target_directory) { throw "cargo metadata gave no target directory for $workspace" }
+    $meta.target_directory
+}
+# The flags of runtime\.cargo\config.toml's [target.x86_64-pc-windows-msvc]
+# rustflags: CARGO_ENCODED_RUSTFLAGS replaces them, so they are carried over.
+function Get-ConfigRustflags {
+    $config = Join-Path $root 'runtime\.cargo\config.toml'
+    if (-not (Test-Path $config)) { return @() }
+    $text = [IO.File]::ReadAllText($config)
+    $m = [regex]::Match($text, '(?ms)^\[target\.x86_64-pc-windows-msvc\][^\[]*?^rustflags\s*=\s*\[(.*?)\]')
+    if (-not $m.Success) { return @() }
+    @([regex]::Matches($m.Groups[1].Value, '"([^"]*)"') | ForEach-Object { $_.Groups[1].Value })
+}
+# Release executables must not embed the builder's machine paths (panic
+# locations and debug info name source files). Always on: the user's home,
+# then (more specific, so they win: rustc applies the last matching prefix)
+# the repository, cargo's and rustup's homes (registry and toolchain sources)
+# and the target folder become neutral names; the linker writes only the
+# PDB's file name into the executable. A path with a space survives because
+# the flags are passed encoded (0x1f-separated).
+function Set-Remap([string]$workspace, [string[]]$base) {
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
+    $flags = @($base)
+    if ($env:USERPROFILE) { $flags += "--remap-path-prefix=$($env:USERPROFILE)=~" }
+    $flags += @(
+        "--remap-path-prefix=$root=victoryx"
+        "--remap-path-prefix=$cargoHome=cargo"
+        "--remap-path-prefix=$rustupHome=rustup"
+        "--remap-path-prefix=$(Get-TargetDir $workspace)=target"
+        '-Clink-arg=/PDBALTPATH:%_PDB%'
+    )
+    $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
+}
+
+$features = if ($Diagnostic) { '--features diagnostics' } else { '' }
+if (-not $NoBuild) {
+    # cargo reports progress on stderr: Windows PowerShell 5.1 would turn that
+    # into errors under 'Stop', so judge the builds by their exit codes.
+    try {
+        Set-Remap 'runtime' (Get-ConfigRustflags)
+        Push-Location runtime; cmd /c "cargo build --release --locked -p victory $features 2>&1"; $code = $LASTEXITCODE; Pop-Location
+        if ($code -ne 0) { throw 'runtime build failed' }
+        Set-Remap 'launcher' @()
+        Push-Location launcher; cmd /c 'cargo build --release --locked 2>&1'; $code = $LASTEXITCODE; Pop-Location
+        if ($code -ne 0) { throw 'launcher build failed' }
+    } finally {
+        Remove-Item Env:\CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+    }
+}
+$runtimeExe = Join-Path (Get-TargetDir 'runtime') 'release\victory.exe'
+$launcherExe = Join-Path (Get-TargetDir 'launcher') 'release\victoryx.exe'
+foreach ($e in $runtimeExe, $launcherExe) { if (-not (Test-Path $e)) { throw "missing ${e}: build it (without -NoBuild)" } }
+# The runtime must be the one built from this revision, as a release build
+# with the asked-for features: what it says it was built from (victory
+# build-info), with -NoBuild too.
+$info = @{}
+cmd /c "`"$runtimeExe`" build-info 2>nul" | ForEach-Object { $k, $v = $_ -split '=', 2; if ($k) { $info[$k] = $v } }
+$expected = [ordered]@{ version = $Version; commit = $hash; profile = 'release'; features = $(if ($Diagnostic) { 'diagnostics' } else { 'none' }) }
+foreach ($k in $expected.Keys) {
+    if ($info[$k] -ne $expected[$k]) {
+        throw "$runtimeExe was built with $k=$($info[$k]); this package needs $k=$($expected[$k]): build it again (without -NoBuild)"
+    }
+}
+
+if (-not $Name) { $Name = "VictoryX-AMD-$Version-$hash" }
+if (-not $OutDir) { $OutDir = Join-Path $root 'dist' }
+New-Item -ItemType Directory -Force $OutDir | Out-Null
+$out = Join-Path (Resolve-Path $OutDir) $Name
+if (Test-Path $out) { throw "$out exists already" }
+if (Test-Path "$out.zip") { throw "$out.zip exists already" }
+New-Item -ItemType Directory -Force $out | Out-Null
+# The long form of the path: MANIFEST.txt's relative names are cut from it.
+$out = (Get-Item -LiteralPath $out).FullName
+
+Copy-Item $runtimeExe, $launcherExe $out
+# The project's licence (the root LICENSE once it is there), and the notices
+# and credits the repository carries.
+$licence = @('LICENSE', 'runtime\LICENSE') | Where-Object { Test-Path (Join-Path $root $_) } | Select-Object -First 1
+if (-not $licence) { throw 'no LICENSE at the repository root or in runtime\' }
+Copy-Item (Join-Path $root $licence) "$out\LICENSE.txt"
+$notices = @()
+foreach ($n in 'NOTICE', 'CREDITS.md', 'THIRD_PARTY_NOTICES.md') {
+    if (Test-Path (Join-Path $root $n)) { Copy-Item (Join-Path $root $n) $out; $notices += $n }
+}
+git archive --format=zip -o "$out\source-$hash.zip" HEAD
+if ($WithFidelityFx) {
+    New-Item -ItemType Directory -Force "$out\fidelityfx" | Out-Null
+    foreach ($d in $dlls) { Copy-Item (Join-Path $FidelityFxDir $d) "$out\fidelityfx\" }
+    Copy-Item $license "$out\fidelityfx\"
+}
+if ($WithAgilitySdk) {
+    New-Item -ItemType Directory -Force "$out\D3D12" | Out-Null
+    Copy-Item $agilityCore "$out\D3D12\"
+    Copy-Item $agilityLicense "$out\D3D12\LICENSE-Microsoft-D3D12-Agility-SDK.txt"
+    # The exe must declare what is shipped: read back from the built exe.
+    $exported = Get-PeExportU32 "$out\victory.exe" 'D3D12SDKVersion'
+    if ($exported -ne $shipped) { throw "victory.exe exports D3D12SDKVersion $exported, the package ships $shipped" }
+}
+$binaries = @(
+    'Third-party runtime binaries in this package'
+    ''
+    "AMD FidelityFX DLLs (fidelityfx\)   : $(if ($WithFidelityFx) { "included, unchanged, $ffxVersion; licence: fidelityfx\LICENSE-AMD-FidelityFX.md" } else { 'NOT included. FSR upscaling and frame generation need them: put AMD''s signed amd_fidelityfx_*_dx12.dll files from the AMD FidelityFX SDK into a fidelityfx folder beside victory.exe.' })"
+    "Microsoft D3D12 Agility SDK (D3D12\) : $(if ($WithAgilitySdk) { "included, unchanged, $agilityVersion; licence: D3D12\LICENSE-Microsoft-D3D12-Agility-SDK.txt" } else { 'NOT included. Without D3D12\D3D12Core.dll the in-box D3D12 runtime is used: a current Windows 11 may suffice; Windows 10 refuses every pipeline. Put D3D12Core.dll from the matching Microsoft.Direct3D.D3D12 NuGet package into a D3D12 folder beside victory.exe.' })"
+)
+Set-Content -Encoding utf8 "$out\THIRD-PARTY-BINARIES.txt" $binaries
+$guide = [IO.File]::ReadAllText((Join-Path $root 'packaging\READ-ME-FIRST.txt'))
+$guide = $guide.Replace('{HASH}', $hash).Replace('{FFX_VERSION}', $ffxVersion).Replace('{AGILITY_VERSION}', $agilityVersion)
+[IO.File]::WriteAllText("$out\READ-ME-FIRST.txt", $guide)
+# What the package is, for anyone checking it later: the source, how it was
+# built, and the SHA-256 of every file in it.
+$lines = @(
+    "VictoryX package $Name"
+    "source       $(git rev-parse HEAD)"
+    "version      $($info.version)"
+    "profile      $($info.profile)"
+    "features     $($info.features)"
+    "compiler     $($info.rustc)"
+    "paths        remapped"
+    "fidelityfx   $ffxVersion"
+    "agility sdk  $agilityVersion"
+    "notices      $(if ($notices) { $notices -join ', ' } else { 'none in the repository yet' })"
+    ''
+    'sha256'
+)
+foreach ($f in Get-ChildItem $out -Recurse -File | Sort-Object FullName) {
+    $lines += '{0}  {1}' -f (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower(), $f.FullName.Substring($out.Length + 1)
+}
+Set-Content -Encoding utf8 "$out\MANIFEST.txt" $lines
+
+# Entry by entry, named with forward slashes: Windows PowerShell 5.1's
+# Compress-Archive and its .NET Framework ZipFile.CreateFromDirectory write
+# backslashes, which other unzip tools take literally.
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+$zipStream = [IO.File]::Open("$out.zip", [IO.FileMode]::CreateNew)
+$archive = New-Object IO.Compression.ZipArchive($zipStream, [IO.Compression.ZipArchiveMode]::Create)
+try {
+    foreach ($f in Get-ChildItem $out -Recurse -File | Sort-Object FullName) {
+        $entry = "$Name/" + $f.FullName.Substring($out.Length + 1).Replace('\', '/')
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $f.FullName, $entry, [IO.Compression.CompressionLevel]::Optimal)
+    }
+} finally {
+    $archive.Dispose()
+    $zipStream.Dispose()
+}
+Get-Item "$out.zip" | ForEach-Object { '{0}  {1:N1} MB' -f $_.FullName, ($_.Length / 1MB) }

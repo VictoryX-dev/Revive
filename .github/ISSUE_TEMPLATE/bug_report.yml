@@ -1,0 +1,73 @@
+name: 🔴 Bug report
+description: A crash, hang, wrong behaviour or error in the runtime or the launcher.
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ![VictoryX](https://img.shields.io/badge/V%20I%20C%20T%20O%20R%20Y%20X-Bug%20report-6552FE?style=for-the-badge)
+
+        Thanks for reporting. Please keep the report **title-neutral**: no game names, file or asset names from a game, and no screenshots of game content. Never attach game files, dumps of a game, firmware or keys. For a rendering defect use the *Rendering defect* form; for speed or pacing, *Performance report*. Security problems: see SECURITY.md, not a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: VictoryX version
+      description: The package name or `victory build-info` output (version and commit).
+      placeholder: dev-2026.12.03-42-abc1234
+    validations:
+      required: true
+  - type: dropdown
+    id: build
+    attributes:
+      label: Build
+      options: ["Release package", "Diagnostic package", "Built from source"]
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Console profile
+      options: ["Series S", "Series X", "Not applicable"]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: "1. ...\n2. ..."
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: System
+      description: OS and build (winver), CPU, GPU and driver version, RAM.
+    validations:
+      required: true
+  - type: textarea
+    id: switches
+    attributes:
+      label: VICTORY_* switches and settings changed from the defaults
+      render: text
+  - type: textarea
+    id: log
+    attributes:
+      label: Log excerpt
+      description: The relevant lines of the runtime log. Remove user names and paths from your machine.
+      render: text
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Checks
+      options:
+        - label: I searched the existing issues.
+          required: true
+        - label: The report contains no game files, game content, firmware, keys or personal data.
+          required: true

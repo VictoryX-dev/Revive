@@ -1,0 +1,57 @@
+name: 🟢 Performance report
+description: Frame rate, frame pacing, stutter, memory use or load times, measured.
+labels: ["performance", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ![VictoryX](https://img.shields.io/badge/V%20I%20C%20T%20O%20R%20Y%20X-Performance%20report-6552FE?style=for-the-badge)
+
+        Numbers make a performance report useful: say how they were measured, over how long, and compare like with like (same place, same settings). Label estimates as estimates. Keep it title-neutral.
+  - type: input
+    id: version
+    attributes:
+      label: VictoryX version
+      placeholder: dev-2026.12.03-42-abc1234
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Console profile
+      options: ["Series S", "Series X"]
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: ["Average frame rate", "Frame pacing / stutter", "Traversal or streaming spikes", "Memory use", "Load or pre-build time", "Other"]
+    validations:
+      required: true
+  - type: textarea
+    id: numbers
+    attributes:
+      label: Measurements
+      description: The tool, the duration, average and percentiles (p1 / p99 frame times) where you have them, and the comparison.
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings
+      description: Output and internal resolution, upscaler and quality mode, frame generation, VICTORY_* switches changed.
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: System
+      description: CPU, GPU and driver, RAM, OS build, storage.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Runtime log lines (meter lines)
+      render: text

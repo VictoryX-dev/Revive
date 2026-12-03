@@ -1,0 +1,11 @@
+﻿target/
+**/target/
+# Other target folders (target-diag of the diagnostics package, benchmarks).
+**/target-*/
+*.log
+victory.toml
+launcher.toml
+.vs/
+dist/
+# Release packages (scripts/build-release.ps1's default -OutDir).
+/out/

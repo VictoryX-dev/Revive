@@ -1,0 +1,17 @@
+# Third-party runtime binaries a release package may carry, pinned by SHA-256.
+# Read by scripts/fetch-third-party.ps1. One file a line:
+#   component<TAB-or-2+spaces>file name<...>sha256
+# The hashes are of the files as AMD and Microsoft ship them (AMD FidelityFX SDK
+# 2.4.0, Kits/FidelityFX/signedbin and docs/license.md; Microsoft.Direct3D.D3D12
+# NuGet package 1.620.2, build/native/bin/x64 and LICENSE.txt). Changing a
+# version: change the source (FIDELITYFX_SDK_URL, AGILITY_SDK_VERSION) and these
+# lines together, and SDK_VERSION in runtime/apps/victory/src/agility.rs with the
+# Agility SDK.
+
+fidelityfx  amd_fidelityfx_loader_dx12.dll           e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb
+fidelityfx  amd_fidelityfx_upscaler_dx12.dll         aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace
+fidelityfx  amd_fidelityfx_framegeneration_dx12.dll  e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6
+fidelityfx  amd_fidelityfx_denoiser_dx12.dll         4ca5182d5c8a855441e0c82673716e4776f9afcfadfdb4225d2fc6113b0f853c
+fidelityfx  license.md                               32357259b965d6a8001e9e508ba60eda6034027c5923a7d226ffbaff813c2bfb
+agility     D3D12Core.dll                            70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0
+agility     LICENSE.txt                              c30b054818f141f016901bbb6260069bed3bdb0ee30bbad52f389258ec1a50af

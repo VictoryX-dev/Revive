@@ -1,0 +1,31 @@
+# What a VictoryX package may hold, read by scripts/build-release.ps1.
+# Paths are relative to the package folder, with forward slashes, compared
+# without regard to case. A line is an exact path, or "re:" and a regex that
+# must match the whole path. Anything else in a package fails the build:
+# add a file here only together with the change that ships it.
+
+# Built from this repository.
+victory.exe
+victoryx.exe
+# The exact source of the build (git archive of the commit).
+re:source-[0-9a-f]{7,12}\.zip
+
+# Text the packaging writes or copies.
+READ-ME-FIRST.txt
+MANIFEST.txt
+THIRD-PARTY-BINARIES.txt
+LICENSE.txt
+NOTICE
+CREDITS.md
+THIRD_PARTY_NOTICES.md
+
+# AMD FidelityFX SDK (with -WithFidelityFx): AMD's signed DLLs, unchanged, and AMD's licence.
+fidelityfx/amd_fidelityfx_loader_dx12.dll
+fidelityfx/amd_fidelityfx_upscaler_dx12.dll
+fidelityfx/amd_fidelityfx_framegeneration_dx12.dll
+fidelityfx/amd_fidelityfx_denoiser_dx12.dll
+fidelityfx/LICENSE-AMD-FidelityFX.md
+
+# Microsoft D3D12 Agility SDK (with -WithAgilitySdk): the runtime DLL, unchanged, and Microsoft's licence.
+D3D12/D3D12Core.dll
+D3D12/LICENSE-Microsoft-D3D12-Agility-SDK.txt

@@ -1,0 +1,235 @@
+# VictoryX continuous integration. Every check runs a script that runs the
+# same way locally (scripts/ci.ps1, scripts/check-restricted.ps1,
+# scripts/build-release.ps1); what is gated and which tests are quarantined is
+# in .github/ci-exceptions.psd1. The job names below are the required status
+# checks of docs/GOVERNANCE.md: rename one only together with that list.
+# GPU hardware fixtures never run here (docs/DEVELOPMENT.md).
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, development]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  format:
+    name: Format
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (runtime/rust-toolchain.toml)
+        shell: powershell
+        run: ./scripts/ci-toolchain.ps1
+      - name: cargo fmt --check
+        shell: powershell
+        run: ./scripts/ci.ps1 -Step fmt
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-format
+          path: logs/
+          retention-days: 14
+
+  clippy:
+    name: Clippy
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (runtime/rust-toolchain.toml)
+        shell: powershell
+        run: ./scripts/ci-toolchain.ps1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runtime -> target
+          shared-key: clippy
+          save-if: ${{ github.event_name == 'push' }}
+      - name: cargo clippy -D warnings (gated packages)
+        shell: powershell
+        run: ./scripts/ci.ps1 -Step clippy
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-clippy
+          path: logs/
+          retention-days: 14
+
+  test:
+    name: Tests
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (runtime/rust-toolchain.toml)
+        shell: powershell
+        run: ./scripts/ci-toolchain.ps1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runtime -> target
+          shared-key: test
+          save-if: ${{ github.event_name == 'push' }}
+      # CPU tests, and the software-renderer (WARP) tests, which run on the
+      # runner's WARP adapter. GPU hardware fixtures are #[ignore]d.
+      - name: cargo test --workspace (CPU and WARP)
+        shell: powershell
+        run: ./scripts/ci.ps1 -Step test
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-test
+          path: logs/
+          retention-days: 14
+
+  test-diagnostics:
+    name: Tests (diagnostics)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (runtime/rust-toolchain.toml)
+        shell: powershell
+        run: ./scripts/ci-toolchain.ps1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runtime -> target
+          shared-key: test-diagnostics
+          save-if: ${{ github.event_name == 'push' }}
+      - name: cargo test --workspace --all-features (one thread)
+        shell: powershell
+        run: ./scripts/ci.ps1 -Step test-diagnostics
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-test-diagnostics
+          path: logs/
+          retention-days: 14
+
+  launcher:
+    name: Launcher
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (runtime/rust-toolchain.toml)
+        shell: powershell
+        run: ./scripts/ci-toolchain.ps1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher -> target
+          shared-key: launcher
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Build and test the launcher
+        shell: powershell
+        run: ./scripts/ci.ps1 -Step launcher
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-launcher
+          path: logs/
+          retention-days: 14
+
+  restricted:
+    name: Restricted content
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # The public rules (scripts/restricted/patterns.txt), on every event.
+      - name: Scan the tree (public rules)
+        shell: powershell
+        run: ./scripts/check-restricted.ps1
+      - name: Scan the pull request's commit messages (public rules)
+        if: github.event_name == 'pull_request'
+        shell: powershell
+        run: ./scripts/check-restricted.ps1 -CommitRange "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+      # The private name rules come from repository secrets, which pull
+      # requests never receive: only pushes to this repository's branches.
+      - name: Scan the tree (private rules)
+        if: github.event_name == 'push'
+        shell: powershell
+        env:
+          RESTRICTED_PATTERNS: ${{ secrets.RESTRICTED_PATTERNS }}
+          RESTRICTED_TOKEN_SHA256: ${{ secrets.RESTRICTED_TOKEN_SHA256 }}
+        run: ./scripts/check-restricted.ps1 -RequirePrivate
+
+  package:
+    name: Package (dry run)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (runtime/rust-toolchain.toml)
+        shell: powershell
+        run: ./scripts/ci-toolchain.ps1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            runtime -> target
+            launcher -> target
+          shared-key: package
+          save-if: ${{ github.event_name == 'push' }}
+      # A Release package without third-party binaries, validated against
+      # packaging/allowlist.txt and the restricted-content rules. Not uploaded.
+      - name: Build and validate a package (no third-party binaries)
+        shell: powershell
+        run: ./scripts/build-release.ps1 -Configuration Release -RunNumber ${{ github.run_number }} -OutDir out/dry
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-package
+          path: |
+            out/dry/build-summary.txt
+            logs/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  result:
+    name: CI result
+    if: always()
+    needs: [format, clippy, test, test-diagnostics, launcher, restricted, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS"
+          if echo "$RESULTS" | grep -q '"result": "\(failure\|cancelled\|skipped\)"'; then
+            echo "A required job did not pass." >&2
+            exit 1
+          fi
