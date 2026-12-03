@@ -2560,10 +2560,6 @@ pub(crate) struct HostList {
     /// Cached result of replay immutability analysis computed once at `Close()`
     /// when `VICTORY_PREBUILD_V2=1` (always `false` when `VICTORY_PREBUILD_V2=0`).
     concurrent_replay_safe: std::sync::atomic::AtomicBool,
-    /// Persistent compiled template built at `Close()` when `VICTORY_PREBUILD_V2=1`,
-    /// paired with the `Deferred::copies.len()` snapshot at compile time so any
-    /// post-close step additions safely invalidate it (matching `fold::Fold::of_these`).
-    template: Mutex<Option<(usize, std::sync::Arc<victory_prebuild::CompiledCommandTemplate>)>>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -7421,7 +7417,6 @@ impl Host {
                 has_draw_input_writer: std::sync::atomic::AtomicBool::new(false),
                 has_gpu_uav_write: std::sync::atomic::AtomicBool::new(false),
                 concurrent_replay_safe: std::sync::atomic::AtomicBool::new(false),
-                template: Mutex::default(),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -9535,47 +9530,55 @@ impl Host {
         if crate::watch::once() {
             let under_in_ask = behind && under_in_ask();
             let mut pending: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-            let v2_ranges = if crate::prebuild_v2::on() && !under_in_ask {
-                let templates: Vec<Option<std::sync::Arc<victory_prebuild::CompiledCommandTemplate>>> =
-                    runs.iter().map(|list| list.compiled_template()).collect();
-                let refs: Vec<Option<&std::sync::Arc<victory_prebuild::CompiledCommandTemplate>>> =
-                    templates.iter().map(Option::as_ref).collect();
-                crate::prebuild_v2::merge_watch_ranges(&refs)
-            } else {
-                None
-            };
-            let ranges: Vec<(usize, usize)> = match v2_ranges {
-                Some(ranges) => ranges,
-                None => {
-                    let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
-                    let mut places: ByCopy<Option<usize>> = ByCopy::default();
-                    // (`VICTORY_LIST_FOLD`: of a list folded at its close each copy
-                    // comes once, with the span of its refreshes.)
-                    fold::refreshes(runs, pipeline, |shadow, address, len| {
-                        if shadow.asked_ahead() {
-                            let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((address, address + len));
-                            *span = (span.0.min(address), span.1.max(address + len));
-                        }
-                        if under_in_ask {
-                            let place = places.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| {
-                                shadow.writes_pending().then(|| {
-                                    pending.push((shadow.clone(), address, address + len));
-                                    pending.len() - 1
-                                })
-                            });
-                            if let Some(i) = *place {
-                                let s = &mut pending[i];
-                                (s.1, s.2) = (s.1.min(address), s.2.max(address + len));
-                            }
-                        }
-                    });
-                    spans.into_values().collect()
+            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+            let mut places: ByCopy<Option<usize>> = ByCopy::default();
+            // (`VICTORY_LIST_FOLD` / `VICTORY_PREBUILD_V2`: of a list folded at
+            // its close each copy comes once with the span of its refreshes,
+            // dynamically checking `shadow.asked_ahead()` at submit time so
+            // `GUARDED`/`NOT_WATCHED` transitions are never stale — F-11, F-13.)
+            fold::refreshes(runs, pipeline, |shadow, address, len| {
+                if shadow.asked_ahead() {
+                    let span = spans
+                        .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                        .or_insert((address, address + len));
+                    *span = (span.0.min(address), span.1.max(address + len));
                 }
+                if under_in_ask {
+                    let place = places
+                        .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                        .or_insert_with(|| {
+                            shadow.writes_pending().then(|| {
+                                pending.push((shadow.clone(), address, address + len));
+                                pending.len() - 1
+                            })
+                        });
+                    if let Some(i) = *place {
+                        let s = &mut pending[i];
+                        (s.1, s.2) = (s.1.min(address), s.2.max(address + len));
+                    }
+                }
+            });
+            enum WatchRanges {
+                Legacy(Vec<(usize, usize)>),
+                Planned(std::sync::MutexGuard<'static, victory_prebuild::WatchRangePlanner>),
+            }
+            impl WatchRanges {
+                fn as_slice(&self) -> &[(usize, usize)] {
+                    match self {
+                        Self::Legacy(v) => v.as_slice(),
+                        Self::Planned(g) => g.as_slice(),
+                    }
+                }
+            }
+            let ranges = if crate::prebuild_v2::on() {
+                WatchRanges::Planned(crate::prebuild_v2::plan_watch_ranges(spans.into_values()))
+            } else {
+                WatchRanges::Legacy(spans.into_values().collect())
             };
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            crate::watch::ask_once(&ranges);
+            crate::watch::ask_once(ranges.as_slice());
             xs.to(crate::xfer::Stage::Ask);
             #[cfg(feature = "diagnostics")]
             split.part(0);
@@ -9598,7 +9601,7 @@ impl Host {
             if !stale.is_empty() {
                 xs.to(crate::xfer::Stage::Late);
                 let settling = std::time::Instant::now();
-                self.settle_stale(&mut submitted, runs, stale, &ranges, pipeline);
+                self.settle_stale(&mut submitted, runs, stale, ranges.as_slice(), pipeline);
                 settled += settling.elapsed();
                 xs.skip();
             } else if behind && submission_has_coherence_hazard(runs, pipeline) {
@@ -9609,7 +9612,7 @@ impl Host {
                 xs.to(crate::xfer::Stage::Late);
                 let settling = std::time::Instant::now();
                 self.settle(&mut submitted, WHY_STALE);
-                crate::watch::ask_once(&ranges);
+                crate::watch::ask_once(ranges.as_slice());
                 crate::prebuild_v2::note_sync_merge();
                 settled += settling.elapsed();
                 xs.skip();
@@ -10630,10 +10633,9 @@ impl HostList {
         self.take_coming();
         audit::closing(self);
         // (Behind everything the close puts among the steps.)
+        // Unified close-time fold (`VICTORY_LIST_FOLD` or `VICTORY_PREBUILD_V2`)
+        // accelerates all 4 submission passes with zero duplicate template work (F-11).
         self.fold();
-        if crate::prebuild_v2::on() {
-            self.compile_prebuild_template();
-        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -10644,11 +10646,7 @@ impl HostList {
             }
         }
         if crate::prebuild_v2::on() {
-            let tmpl = self.compiled_template();
-            let safe = crate::prebuild_v2::can_concurrent_replay(
-                tmpl.as_ref(),
-                self.has_mutable_replay_state(),
-            );
+            let safe = !self.has_mutable_replay_state();
             self.concurrent_replay_safe.store(safe, Ordering::Release);
         }
         // SAFETY: our list.
@@ -10662,66 +10660,6 @@ impl HostList {
         if let Some(using) = self.using.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             using.closed(calls);
         }
-    }
-
-    /// Compiles this closed recording's deferred steps into a persistent
-    /// [`victory_prebuild::CompiledCommandTemplate`] off the submitting thread.
-    fn compile_prebuild_template(&self) {
-        let deferred = self.deferred();
-        let mut builder = victory_prebuild::TemplateBuilder::new();
-        let mut uses_budget = false;
-        for step in &deferred.copies {
-            match step {
-                Step::Refresh(shadow, address, len) => {
-                    if shadow.asked_ahead() && *len > 0 {
-                        builder.record_read(*address as u64, *len as u64);
-                    }
-                }
-                Step::GpuWrite(shadow, address, len) => {
-                    let hint = Some(crate::prebuild_v2::ensure_backing_id(shadow));
-                    builder.record_gpu_write(
-                        *address as u64,
-                        *len as u64,
-                        victory_prebuild::WriteKind::GpuShaderUav,
-                        hint,
-                    );
-                }
-                Step::Copy(dst, src, len) => {
-                    builder.record_cpu_copy(*dst as u64, *src as u64, *len as u64);
-                }
-                Step::Fill(_, src, len, _) => {
-                    builder.record_fill(*src as u64, *len as u64);
-                }
-                Step::Run(_) => builder.record_opaque_run(),
-                Step::Budget(_, _) => uses_budget = true,
-                Step::Placed(p) => {
-                    let hint = Some(crate::prebuild_v2::ensure_backing_id(&p.shadow));
-                    builder.record_gpu_write(
-                        p.dst as u64,
-                        p.len as u64,
-                        victory_prebuild::WriteKind::ExactGpuCopy,
-                        hint,
-                    );
-                }
-                Step::Host(_, _) | Step::Texture(_) => {}
-            }
-        }
-        let step_count = deferred.copies.len();
-        let has_fixed_readback = !deferred.backs.is_empty() || !deferred.texture_backs.is_empty();
-        drop(deferred);
-        let compiled = crate::prebuild_v2::compile_template(builder, has_fixed_readback, uses_budget);
-        *self.template.lock().unwrap_or_else(|e| e.into_inner()) = Some((step_count, compiled));
-    }
-
-    /// Returns the compiled persistent template for this list if built and still
-    /// matching the current `Deferred::copies` step count (parity with `fold::Fold::of_these`).
-    pub(super) fn compiled_template(&self) -> Option<std::sync::Arc<victory_prebuild::CompiledCommandTemplate>> {
-        let current_steps = self.deferred().copies.len();
-        let guard = self.template.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .as_ref()
-            .filter(|(steps, _)| *steps == current_steps)
-            .map(|(_, tmpl)| std::sync::Arc::clone(tmpl))
     }
 
     /// Marks that any GPU write (including in-place or `VICTORY_WC_NO_BACK`
@@ -10825,9 +10763,6 @@ impl HostList {
         self.has_draw_input_writer.store(false, Ordering::Relaxed);
         self.has_gpu_uav_write.store(false, Ordering::Relaxed);
         self.concurrent_replay_safe.store(false, Ordering::Relaxed);
-        if crate::prebuild_v2::on() {
-            *self.template.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        }
         self.changed_something();
         crate::memory::results_list_reset(self);
         #[cfg(feature = "diagnostics")]

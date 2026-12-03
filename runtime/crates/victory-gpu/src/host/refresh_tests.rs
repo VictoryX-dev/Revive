@@ -894,3 +894,107 @@ fn concurrent_replay_safe_rejects_uav_writes_before_early_returns_f09() {
     list.close();
     assert!(list.is_concurrent_replay_safe());
 }
+
+#[test]
+fn watch_range_planner_preserves_adjacent_virtualalloc_reservations_f13() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+
+    // Allocate a 64 KiB write-watched reservation `r1` and try to place a second
+    // distinct reservation `r2` (WITHOUT `MEM_WRITE_WATCH`) directly adjacent at
+    // `r1 + PAGE`. Even if the OS places `r2` elsewhere, test BOTH the planner's
+    // strict non-merging invariant at an exact 64 KiB boundary AND live
+    // `watch::ask_once` over `[r1, r1 + PAGE)` + touching `[r1 + PAGE, r1 + 2 * PAGE)`.
+    // SAFETY: private 64 KiB test allocation.
+    let r1 = unsafe {
+        VirtualAlloc(
+            std::ptr::null(),
+            PAGE,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+        ) as usize
+    };
+    assert_ne!(r1, 0);
+    // Attempt an exact adjacent non-write-watched reservation at `r1 + PAGE`.
+    // SAFETY: hint address only; OS returns null if occupied.
+    let r2 = unsafe {
+        VirtualAlloc(
+            (r1 + PAGE) as *const _,
+            PAGE,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+        ) as usize
+    };
+
+    // 1. Planner MUST keep touching 64 KiB ranges separate (`a == last.1`) while
+    //    still coalescing strictly overlapping ranges (`a < last.1`) inside `r1`.
+    let planned = crate::prebuild_v2::plan_watch_ranges([
+        (r1, r1 + 4096 * 10),
+        (r1 + 4096 * 6, r1 + PAGE),
+        (r1 + PAGE, r1 + 2 * PAGE),
+    ]);
+    assert_eq!(
+        planned.as_slice(),
+        &[(r1, r1 + PAGE), (r1 + PAGE, r1 + 2 * PAGE)],
+        "WatchRangePlanner must merge strictly overlapping ranges inside r1 without merging across the r1|r2 64 KiB boundary (F-13)"
+    );
+
+    // 2. Prime baseline copy, then write a byte into `r1`, pass the reservation-safe
+    //    planned slice into `watch::ask_once`, and verify `r1`'s write is observed and
+    //    subsequent clean poll copies 0 bytes (write-watch did not degrade).
+    let data = memory(PAGE);
+    let shadow = Shadow::unbacked(r1 as u64, data, PAGE as u64, false);
+    shadow.update(r1, PAGE);
+    // SAFETY: `r1` is a committed 64 KiB write-watched page.
+    unsafe { (r1 as *mut u8).write_volatile(0xA5) };
+    crate::watch::ask_once(planned.as_slice());
+    let copied = shadow.update(r1, PAGE);
+    crate::watch::ask_once_end();
+    assert!(copied > 0, "dirty page in r1 must be copied (F-13)");
+    // SAFETY: `data` holds `PAGE` bytes refreshed from `r1`.
+    assert_eq!(
+        unsafe { *data },
+        0xA5,
+        "write-watch ask_once over reservation-safe planned ranges must succeed for r1 without GetWriteWatch refusal (F-13)"
+    );
+    crate::watch::ask_once(planned.as_slice());
+    let clean_copied = shadow.update(r1, PAGE);
+    crate::watch::ask_once_end();
+    assert_eq!(
+        clean_copied, 0,
+        "clean second poll over r1 must stay write-watched and copy 0 bytes (F-13)"
+    );
+    drop(planned);
+
+    // SAFETY: release private test allocations.
+    if r2 != 0 {
+        unsafe { VirtualFree(r2 as *mut _, 0, MEM_RELEASE) };
+    }
+    unsafe { VirtualFree(r1 as *mut _, 0, MEM_RELEASE) };
+}
+
+#[test]
+fn fold_unifies_close_time_prep_under_prebuild_v2_f11() {
+    let Some(host) = super::host() else {
+        return;
+    };
+    let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+    assert!(
+        super::fold::on(),
+        "VICTORY_PREBUILD_V2=1 must activate unified close-time Fold so all 4 Host::submit passes share one summary (F-11)"
+    );
+    let len = PAGE;
+    let region = title(len, false);
+    let data = memory(len);
+    let shadow = Shadow::unbacked(region as u64, data, len as u64, false);
+    let list = host.new_list().expect("host list");
+    shadow.refresh(&list, region as u64, 4096);
+    shadow.refresh(&list, (region + 4096) as u64, 4096);
+    list.close();
+    assert!(
+        list.deferred().fold.is_some(),
+        "HostList::close() must populate unified Fold once under VICTORY_PREBUILD_V2=1 (F-11)"
+    );
+}

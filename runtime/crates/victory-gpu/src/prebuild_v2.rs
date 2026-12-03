@@ -1,41 +1,43 @@
 //! Reversible integration bridge for VictoryX Prebuilding Architecture v2
 //! (`VICTORY_PREBUILD_V2=1`; off by default to preserve the existing public
-//! implementation as a rollback baseline; A/B-capable in diagnostics builds).
+//! implementation as a rollback baseline; strictly startup-only).
 //!
 //! Also hosts the narrowly scoped standalone correctness switch
-//! `VICTORY_NO_CACHE_ZEROS=1` (independently A/B-able, and automatically active
-//! under `VICTORY_PREBUILD_V2=1`) which prevents transient guest remap/unmap
-//! zero-reads from being stamped fresh into shadow page tables.
+//! `VICTORY_NO_CACHE_ZEROS=1` (independently A/B-capable via `VICTORY_AB` in
+//! diagnostics builds, and automatically active under `VICTORY_PREBUILD_V2=1`)
+//! which prevents transient guest remap/unmap zero-reads from overwriting
+//! authoritative GPU/prior bytes or stamping pages/ranges fresh.
 //!
-//! Connects [`victory_prebuild`] into `victory-gpu`'s live D3D12 command
-//! recording, shadow-backing, draw-input routing, submission preparation,
-//! repeated execution, compact recording eviction/rematerialization, and
-//! fence-retirement paths:
+//! Connects [`victory_prebuild`]'s 5 production primitives into `victory-gpu`:
 //!
-//! 1. **Canonical loose segments & cross-segment spans (`shadow.rs`)**: Maps
-//!    overlapping sized and lengthless loose window asks inside the same 4 MiB
-//!    cell onto one canonical 4 MiB aligned key, and maps cross-4 MiB views
-//!    onto contiguous canonical multi-cell spans without truncation.
-//! 2. **Transient-zero protection (`shadow.rs`, `host.rs`)**: Exact per-call /
-//!    per-worker `thread_source_zero_count()` isolation prevents failed guest
-//!    reads during concurrent remaps from stamping pages as fresh.
-//! 3. **Cross-list & multi-write coherence (`host/draw_inputs.rs`, `host/place.rs`, `host.rs`)**:
-//!    Replaces the single-slot `Option<ExactWrite>` with `CoherenceTracker`,
-//!    tracking multiple disjoint GPU copies and shader UAV writes across lists
-//!    and superseding them on CPU overwrites or remaps, holding only `Weak<Shadow>`.
-//! 4. **Close-time compiled templates & single-pass submission prep (`host.rs`)**:
-//!    Compiles a `CompiledCommandTemplate` at `HostList::close()` (off the
-//!    submitting thread) and merges pre-sorted canonical page spans in one
-//!    linear pass at `Host::submit()`, preserving full parity with
-//!    `VICTORY_PREP_PIPELINE` and `VICTORY_LIST_FOLD`.
-//! 5. **Compact persistent recording retention, idle eviction & rematerialization (`list/thin.rs`, `list.rs`)**:
-//!    Retains eligible closed thin recordings as compact word streams with
-//!    verified COM object refcounts, actually drops idle `HostList`, `RootSlots`,
-//!    `RecordingDescriptors`, and `Deferred` strong references once all in-flight
-//!    executions land, and safely rematerializes on demand if executed again.
-//! 6. **Stall-free concurrent replay for immutable lists (`host/replay.rs`)**:
-//!    Allows immutable, readback-free, prelude-free recordings to re-execute
-//!    without stalling the submission lane waiting for `landed_through()`.
+//! 1. **Unified backing identity & cross-segment overlap coherence (`shadow.rs`, `backing.rs`)**:
+//!    Uses `BackingId(shadow.id())` directly with `SpanOverlapIndex` (pruned on
+//!    every shadow retirement path), canonical 4 MiB loose spans and contiguous
+//!    multi-cell spans, unbounded `served_within` lookup, and overlap stale fan-out.
+//! 2. **Transient-zero protection (`shadow.rs`, `host.rs`, `host/send.rs`, `transient_zero.rs`)**:
+//!    Preserves fallback GPU/prior bytes on unmapped guest holes and invalidates
+//!    both `copied.pages` and overlapping `copied.ranges` across direct and
+//!    deferred paths using exact per-worker `thread_source_zero_count()`.
+//! 3. **Submission-ordered GPU coherence (`host/draw_inputs.rs`, `host/place.rs`, `host.rs`, `queue.rs`, `coherence.rs`)**:
+//!    Recording-time draw-input aliasing uses strictly per-list state honoring
+//!    `can_alias_inputs(p)` and explicit `RequiresSync` GPU subrange merges;
+//!    global `CoherenceTracker` publishes in submission order with real queue
+//!    sync edges, cross-queue WAR reader hazard checks, and unconditional fence
+//!    retirement in `on_fence_landed`.
+//! 4. **Unified close-time prep & reservation-safe watch planning (`host/fold.rs`, `host.rs`, `watch_plan.rs`)**:
+//!    Enables `fold::on()` at `HostList::close()` (accelerating all 4 submission
+//!    passes without a duplicate template pass) and coalesces dynamic
+//!    `shadow.asked_ahead()` spans through reusable `WatchRangePlanner` without
+//!    merging touching Win32 `VirtualAlloc` reservations.
+//! 5. **Guest-safe compact recording retention, adaptive eviction & off-lane rematerialization (`list/thin.rs`, `list.rs`, `eviction.rs`)**:
+//!    Retains eligible closed thin recordings via weak watcher invalidation
+//!    (never `AddRef`-ing guest COM objects), fails loudly on rematerialization
+//!    errors instead of dropping lists, evicts lazily via `AdaptiveEvictionPolicy`,
+//!    and schedules rematerialization off `victory-submit` onto `victory-list-*`.
+//! 6. **Stall-free concurrent replay for immutable lists (`host/replay.rs`, `host.rs`)**:
+//!    Precomputes lock-free `AtomicBool` replay safety at `HostList::close()`
+//!    (disqualifying any GPU UAV write even on in-place/`VICTORY_WC_NO_BACK` early
+//!    returns) with zero hot-path overhead when `VICTORY_PREBUILD_V2=0`.
 
 use std::sync::OnceLock;
 
@@ -151,12 +153,11 @@ mod win {
     use std::cell::Cell;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, OnceLock, RwLock, Weak};
+    use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
     use victory_prebuild::{
-        BackingId, CanonicalPageRange, CompiledCommandTemplate, InputResolution, PageStoreConfig,
-        PrebuildRuntime, QueueId, ReplayCapability, SpanOverlapIndex, TemplateBuilder, WriteKind,
-        canonical_loose_span, coalesce_page_ranges,
+        BackingId, CoherenceTracker, InputResolution, QueueId, SpanOverlapIndex, WatchRangePlanner,
+        WriteKind, canonical_loose_span,
     };
 
     use crate::shadow::Shadow;
@@ -201,16 +202,10 @@ mod win {
         queue_id_for_kind(CURRENT_SUBMIT_QUEUE.with(Cell::get))
     }
 
-    /// Global `PrebuildRuntime` coordinating `CoherenceTracker` and metadata.
-    pub(crate) fn runtime() -> &'static PrebuildRuntime {
-        static RT: OnceLock<PrebuildRuntime> = OnceLock::new();
-        RT.get_or_init(|| {
-            PrebuildRuntime::new(PageStoreConfig {
-                // Host D3D12 resources own the real memory; no duplicate CPU Vec needed.
-                allocate_cpu_storage: false,
-                idle_submission_threshold: 4,
-            })
-        })
+    /// Global submission-ordered [`CoherenceTracker`].
+    pub(crate) fn coherence() -> &'static CoherenceTracker {
+        static TRACKER: OnceLock<CoherenceTracker> = OnceLock::new();
+        TRACKER.get_or_init(CoherenceTracker::new)
     }
 
     /// Non-owning lookup table mapping `BackingId(shadow.id())` -> `Weak<Shadow>`.
@@ -230,13 +225,18 @@ mod win {
     static FENCE_SIGNALS: OnceLock<RwLock<HashMap<usize, Vec<(u64, QueueId, u64)>>>> =
         OnceLock::new();
 
+    /// Reusable reservation-safe [`WatchRangePlanner`] for `Host::submit` Pass 1
+    /// (`Host::submit` already serializes on `self.submitted`, so contention is
+    /// zero and per-submission `Vec` reallocations are eliminated — F-11, F-13).
+    static WATCH_PLANNER: OnceLock<Mutex<WatchRangePlanner>> = OnceLock::new();
+
     /// Diagnostics counters:
     /// [0] canonical loose lookups
     /// [1] same-list multi-write draw input aliases
     /// [2] transient-zero pages kept stale
-    /// [3] templates compiled at close
-    /// [4] single-pass watch-range merges
-    /// [5] concurrent replays without stall
+    /// [3] unused (retained slot for stable index numbering)
+    /// [4] reservation-safe watch-range merges
+    /// [5] stall-free concurrent replays avoided
     /// [6] compact persistent recordings retained
     /// [7] recordings pinned (external host API touched)
     /// [8] recordings pinned (referenced COM object already released)
@@ -257,6 +257,26 @@ mod win {
 
     fn fence_signals() -> &'static RwLock<HashMap<usize, Vec<(u64, QueueId, u64)>>> {
         FENCE_SIGNALS.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    /// Acquires the reusable reservation-safe [`WatchRangePlanner`] for
+    /// `Host::submit` Pass 1 (`watch::ask_once`), merging only strictly
+    /// overlapping dynamic spans (`a < last.1`) so distinct Win32
+    /// `VirtualAlloc` reservations never merge (`F-11`, `F-13`).
+    pub(crate) fn plan_watch_ranges(
+        spans: impl IntoIterator<Item = (usize, usize)>,
+    ) -> std::sync::MutexGuard<'static, WatchRangePlanner> {
+        let mut guard = WATCH_PLANNER
+            .get_or_init(|| Mutex::new(WatchRangePlanner::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.begin();
+        for (from, to) in spans {
+            guard.push(from, to);
+        }
+        let _ = guard.finish();
+        COUNTS[4].fetch_add(1, Ordering::Relaxed);
+        guard
     }
 
     /// Maps any loose window request `[address, end)` onto the canonical 4 MiB
@@ -321,7 +341,7 @@ mod win {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(id);
-            let _ = runtime().coherence.invalidate_backing(id);
+            let _ = coherence().invalidate_backing(id);
         }
     }
 
@@ -410,10 +430,9 @@ mod win {
                 })
                 .unwrap_or_default()
         };
-        let rt = runtime();
+        let coh = coherence();
         for (producer_q, host_sub) in syncs {
-            rt.coherence
-                .record_queue_sync(producer_q, host_sub, consumer_q);
+            coh.record_queue_sync(producer_q, host_sub, consumer_q);
         }
     }
 
@@ -425,9 +444,7 @@ mod win {
         }
         let consumer_q = current_submit_queue();
         if consumer_q != QueueId::COPY {
-            runtime()
-                .coherence
-                .record_queue_sync(QueueId::COPY, host_submission, consumer_q);
+            coherence().record_queue_sync(QueueId::COPY, host_submission, consumer_q);
         }
     }
 
@@ -448,7 +465,7 @@ mod win {
         let (base, _) = shadow.span();
         let base_gpu = shadow.gpu(base);
         let queue = current_submit_queue();
-        runtime().coherence.record_gpu_write_on_queue(
+        coherence().record_gpu_write_on_queue(
             queue,
             dst,
             len,
@@ -468,12 +485,7 @@ mod win {
         if !super::on() || len == 0 || submission_id == 0 {
             return;
         }
-        runtime().coherence.register_in_flight_reader(
-            current_submit_queue(),
-            submission_id,
-            addr,
-            len,
-        );
+        coherence().register_in_flight_reader(current_submit_queue(), submission_id, addr, len);
     }
 
     /// Returns `true` if refreshing `default` over `[address, address + len)` on
@@ -490,10 +502,7 @@ mod win {
         }
         let default_id = BackingId(default.id());
         let queue = current_submit_queue();
-        match runtime()
-            .coherence
-            .resolve_draw_input_on_queue(address, len, default_id, queue)
-        {
+        match coherence().resolve_draw_input_on_queue(address, len, default_id, queue) {
             InputResolution::UseDefault => false,
             InputResolution::AliasToWriter(_) | InputResolution::RequiresSync { .. } => true,
         }
@@ -507,8 +516,7 @@ mod win {
             return false;
         }
         let queue = current_submit_queue();
-        !runtime()
-            .coherence
+        !coherence()
             .overlapping_in_flight_readers(address, len, Some(queue))
             .is_empty()
     }
@@ -520,7 +528,7 @@ mod win {
         if !super::on() || len == 0 {
             return;
         }
-        runtime().coherence.record_cpu_overwrite(dst, len);
+        coherence().record_cpu_overwrite(dst, len);
     }
 
     /// Propagates guest virtual-memory remaps/unmaps to `CoherenceTracker`
@@ -529,13 +537,18 @@ mod win {
         if !super::on() || len == 0 {
             return;
         }
-        runtime().coherence.invalidate_remap(start, len);
+        coherence().invalidate_remap(start, len);
         notify_overlapping_shadows_stale(None, start as usize, start.saturating_add(len) as usize);
     }
 
     /// Notes a same-list multi-write draw-input alias hit.
     pub(crate) fn note_draw_input_alias() {
         COUNTS[1].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Notes a stall-free concurrent replay avoided in `replay::prepare`.
+    pub(crate) fn note_concurrent_replay() {
+        COUNTS[5].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Notes an explicit `RequiresSync` GPU subrange merge or submission
@@ -548,7 +561,6 @@ mod win {
     /// and substituted zeros; the caller must NOT stamp that page fresh.
     pub(crate) fn note_transient_zero() {
         COUNTS[2].fetch_add(1, Ordering::Relaxed);
-        runtime().page_store.note_transient_zero();
     }
 
     /// Notes that a closed recording retained a compact command stream for
@@ -570,8 +582,8 @@ mod win {
     }
 
     /// Notes that an idle closed recording evicted its host materialization
-    /// (`HostList`, `RootSlots`, `RecordingDescriptors`) after its last flight
-    /// landed, releasing `root_windows` strong window holds (`root_bytes` bytes).
+    /// (`HostList`, `RootSlots`, `RecordingDescriptors`) via adaptive eviction,
+    /// releasing `root_windows` strong window holds (`root_bytes` bytes).
     pub(crate) fn note_idle_evicted(root_windows: u64, root_bytes: u64) {
         COUNTS[9].fetch_add(1, Ordering::Relaxed);
         COUNTS[10].fetch_add(root_windows, Ordering::Relaxed);
@@ -584,70 +596,6 @@ mod win {
         COUNTS[12].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Compiles a closed command list's deferred operations into an immutable
-    /// [`CompiledCommandTemplate`] off the submitting thread.
-    pub(crate) fn compile_template(
-        mut builder: TemplateBuilder,
-        has_fixed_readback: bool,
-        uses_indirect_budget: bool,
-    ) -> Arc<CompiledCommandTemplate> {
-        if has_fixed_readback {
-            builder.mark_fixed_readback();
-        }
-        if uses_indirect_budget {
-            builder.mark_uses_indirect_budget();
-        }
-        COUNTS[3].fetch_add(1, Ordering::Relaxed);
-        builder.finish()
-    }
-
-    /// Merges pre-compiled canonical page spans across a submission's templates
-    /// into one minimal coalesced list of `(start_byte, end_byte)` write-watch
-    /// ranges without walking raw per-step arrays.
-    pub(crate) fn merge_watch_ranges(
-        templates: &[Option<&Arc<CompiledCommandTemplate>>],
-    ) -> Option<Vec<(usize, usize)>> {
-        if !super::on() || templates.is_empty() || templates.iter().any(Option::is_none) {
-            return None;
-        }
-        let mut all: Vec<CanonicalPageRange> = Vec::new();
-        for tmpl in templates.iter().flatten() {
-            all.extend_from_slice(&tmpl.all_read_pages);
-        }
-        let merged = coalesce_page_ranges(all);
-        COUNTS[4].fetch_add(1, Ordering::Relaxed);
-        let page_bytes = victory_prebuild::PAGE_SIZE;
-        Some(
-            merged
-                .into_iter()
-                .map(|r| {
-                    (
-                        (r.first_page * page_bytes) as usize,
-                        (r.end_page * page_bytes) as usize,
-                    )
-                })
-                .collect(),
-        )
-    }
-
-    /// Returns true if a closed recording is immutable and safe for concurrent
-    /// replay without stalling the submission lane in `replay::prepare`.
-    pub(crate) fn can_concurrent_replay(
-        template: Option<&Arc<CompiledCommandTemplate>>,
-        has_mutable_prelude_or_readback: bool,
-    ) -> bool {
-        if !super::on() || has_mutable_prelude_or_readback {
-            return false;
-        }
-        let ok = template.is_some_and(|t| {
-            t.replay_capability == ReplayCapability::ConcurrentSafe && !t.uses_indirect_budget
-        });
-        if ok {
-            COUNTS[5].fetch_add(1, Ordering::Relaxed);
-        }
-        ok
-    }
-
     /// Retires completed GPU fences unconditionally in the global
     /// `CoherenceTracker`, updates per-queue completion watermarks, prunes
     /// landed fence signal edges, and sweeps dead weak shadows (F-02, F-07).
@@ -655,12 +603,11 @@ mod win {
         if !super::on() {
             return;
         }
-        let rt = runtime();
-        let _ = rt.coherence.retire_through(finished_fence);
-        rt.coherence.retire_queue_through(QueueId::DIRECT, finished_fence);
-        rt.coherence.retire_queue_through(QueueId::COMPUTE, finished_fence);
-        rt.coherence.retire_queue_through(QueueId::COPY, finished_fence);
-        let _ = rt.on_fence_complete(finished_fence, false);
+        let coh = coherence();
+        let _ = coh.retire_through(finished_fence);
+        coh.retire_queue_through(QueueId::DIRECT, finished_fence);
+        coh.retire_queue_through(QueueId::COMPUTE, finished_fence);
+        coh.retire_queue_through(QueueId::COPY, finished_fence);
         if let Some(map) = FENCE_SIGNALS.get() {
             let mut map = map.write().unwrap_or_else(|e| e.into_inner());
             map.retain(|_, entries| {
@@ -685,7 +632,7 @@ mod win {
                 let mut idx = span_index().write().unwrap_or_else(|e| e.into_inner());
                 for id in dead {
                     idx.remove(id);
-                    let _ = rt.coherence.invalidate_backing(id);
+                    let _ = coh.invalidate_backing(id);
                 }
             }
         }
@@ -719,15 +666,14 @@ mod win {
         };
         tracing::info!(
             "prebuild v2 per frame (VICTORY_PREBUILD_V2=1): {:.1} canonical loose lookups, {:.1} multi-write aliases, \
-             {:.1} sync merges/settles, {:.2} transient-zero pages kept stale, {:.1} templates compiled at close, \
-             {:.1} single-pass watch merges, {:.1} stall-free concurrent replays; retention: {:.1} compact retained, \
-             {:.1} idle evicted ({:.1} root windows / {:.1} MiB released), {:.1} rematerialized, \
-             {:.2} pinned(ext) / {:.2} pinned(released); tracked: {} loose ({} MiB) + {} named backings",
+             {:.1} sync merges/settles, {:.2} transient-zero pages kept stale, {:.1} reservation-safe watch merges, \
+             {:.1} stall-free concurrent replays; retention: {:.1} compact retained, {:.1} idle evicted \
+             ({:.1} root windows / {:.1} MiB released), {:.1} rematerialized, {:.2} pinned(ext) / {:.2} pinned(released); \
+             tracked: {} loose ({} MiB) + {} named backings",
             c[0],
             c[1],
             c[13],
             c[2],
-            c[3],
             c[4],
             c[5],
             c[6],
