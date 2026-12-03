@@ -1316,7 +1316,34 @@ pub(crate) fn submissions() -> (u64, u64) {
 ///   translated, which does not ask the switch, and recordings are counted
 ///   whatever it says, so a release after it turns on finds them.
 pub(crate) fn retire_by_owner() -> bool {
+    #[cfg(test)]
+    if TEST_RETIRE_BY_OWNER_OFF.with(std::cell::Cell::get) {
+        return false;
+    }
     crate::toggled!("VICTORY_RETIRE_BY_OWNER")
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RETIRE_BY_OWNER_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct ScopedRetireByOwnerOff(bool);
+
+#[cfg(test)]
+impl ScopedRetireByOwnerOff {
+    pub(crate) fn disable() -> Self {
+        let prev = TEST_RETIRE_BY_OWNER_OFF.with(|c| c.replace(true));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedRetireByOwnerOff {
+    fn drop(&mut self) {
+        TEST_RETIRE_BY_OWNER_OFF.with(|c| c.set(self.0));
+    }
 }
 
 /// Since the start, for the memory line ([`retire_by_owner`]): objects

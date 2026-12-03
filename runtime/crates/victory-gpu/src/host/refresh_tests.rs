@@ -812,8 +812,14 @@ fn transient_zero_preserves_shadow_bytes_and_invalidates_copied_ranges_f06() {
     );
 }
 
+/// Serializes tests mutating global `COHERENCE` / `on_fence_landed` with high
+/// synthetic submission IDs so parallel tests cannot retire each other's
+/// in-flight intervals or share `queue_sync` entries mid-test.
+static TEST_COHERENCE_GLOBAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn coherence_on_fence_landed_retires_intervals_readers_and_queue_sync_f02() {
+    let _coh_guard = TEST_COHERENCE_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
     let len = PAGE;
     let base = 0x5A00_0000_0000u64;
@@ -961,6 +967,7 @@ fn coherence_on_fence_landed_retires_intervals_readers_and_queue_sync_f02() {
 
 #[test]
 fn fence_provenance_retains_hazards_on_retired_multiproducer_cpu_repeated_and_same_kind_queues_r3_2() {
+    let _coh_guard = TEST_COHERENCE_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
     let len = PAGE;
     let base = 0x5C00_0000_0000u64;

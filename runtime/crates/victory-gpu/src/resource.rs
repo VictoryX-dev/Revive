@@ -4901,11 +4901,23 @@ pub(crate) fn is_resource(this: This) -> bool {
 static LIVE_RESOURCES: std::sync::OnceLock<std::sync::RwLock<std::collections::HashSet<usize>>> =
     std::sync::OnceLock::new();
 
+#[cfg(all(test, windows))]
+thread_local! {
+    static TEST_LIVE_REGISTER_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_live_register_calls() -> u64 {
+    TEST_LIVE_REGISTER_CALLS.with(std::cell::Cell::get)
+}
+
 #[cfg(windows)]
 fn live_resources_register(addr: usize) {
     if !crate::prebuild_v2::on() || addr == 0 {
         return;
     }
+    #[cfg(test)]
+    TEST_LIVE_REGISTER_CALLS.with(|c| c.set(c.get() + 1));
     LIVE_RESOURCES
         .get_or_init(|| std::sync::RwLock::new(std::collections::HashSet::new()))
         .write()
@@ -4914,26 +4926,25 @@ fn live_resources_register(addr: usize) {
 }
 
 #[cfg(windows)]
-fn live_resources_remove(addr: usize) {
+pub(crate) fn live_resources_remove(addr: usize) {
     if let Some(set) = LIVE_RESOURCES.get() {
         set.write().unwrap_or_else(|e| e.into_inner()).remove(&addr);
     }
 }
 
-/// Returns `true` iff `this` is currently registered in the runtime's
-/// authoritative live resource registries (never probes raw heap memory, N-01).
+/// Returns `true` iff `this` is currently registered in the authoritative
+/// [`LIVE_RESOURCES`] registry (never probes raw heap memory and never falls
+/// back to tables updated after `object::release_with`'s deferral check,
+/// N-01, R3-3).
 #[cfg(windows)]
 pub(crate) fn is_live_resource(this: This) -> bool {
     let addr = this as usize;
     if addr == 0 {
         return false;
     }
-    if let Some(set) = LIVE_RESOURCES.get()
-        && set.read().unwrap_or_else(|e| e.into_inner()).contains(&addr)
-    {
-        return true;
-    }
-    textures().contains(&addr) || crate::shadow::is_live_buffer(addr)
+    LIVE_RESOURCES
+        .get()
+        .is_some_and(|set| set.read().unwrap_or_else(|e| e.into_inner()).contains(&addr))
 }
 
 /// A title texture's host copy, shared, for a list to hold.
@@ -5278,6 +5289,17 @@ fn hand_out_resource(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    // Validate requested interface and non-null output pointer BEFORE
+    // constructing `Box<Resource>` or publishing its address into `textures()`,
+    // `TARGETS_AT`, `shadow::BUFFERS`, or `LIVE_RESOURCES` so D3D12 capability
+    // probes (`out == NULL` -> `S_FALSE`) and bad IIDs never expose a transient
+    // pointer that drops outside `UNTRANSLATED` (R3-3).
+    if !object::is(iid, &RESOURCE_IIDS) {
+        return object::answer(RESOURCE, iid, None, out);
+    }
+    if out.is_null() {
+        return object::S_FALSE;
+    }
     #[cfg(not(windows))]
     let _ = (state, clear);
     let resource = Box::new(Resource {
@@ -6368,6 +6390,69 @@ pub(crate) fn test_buffer(width: u64) -> This {
     );
     assert_eq!(hr, S_OK);
     out
+}
+
+/// Test-only helper calling real `create_committed` for a buffer or Texture2D
+/// with a null output pointer (D3D12 capability probe -> `S_FALSE`) or an
+/// invalid IID (`E_NOINTERFACE` + zeroed `out`) to verify `hand_out_resource`
+/// never publishes transient pointers into global registries (R3-3).
+#[cfg(all(test, windows))]
+pub(crate) fn test_probe_committed_resource(
+    is_texture: bool,
+    bad_iid: bool,
+    null_out: bool,
+) -> (HRESULT, This) {
+    let heap = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 0,
+        visible_nodes: 0,
+    };
+    let desc = if is_texture {
+        ResourceDesc {
+            dimension: 3, // TEXTURE2D
+            alignment: 0,
+            width: 16,
+            height: 16,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28, // DXGI_FORMAT_R8G8B8A8_UNORM
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        }
+    } else {
+        ResourceDesc {
+            dimension: BUFFER,
+            alignment: 0,
+            width: 64,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1,
+            flags: 0,
+        }
+    };
+    let bad = [0xFFu8; 16];
+    let iid = if bad_iid { &bad } else { &RESOURCE_IIDS[0] };
+    let mut out = 0x1usize as This;
+    let out_ptr = if null_out { std::ptr::null_mut() } else { &mut out };
+    let hr = create_committed(
+        std::ptr::null(),
+        &heap,
+        0,
+        &desc,
+        0,
+        std::ptr::null(),
+        iid,
+        out_ptr,
+    );
+    (hr, out)
 }
 
 #[cfg(test)]

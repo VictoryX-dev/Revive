@@ -7641,20 +7641,6 @@ pub(crate) fn buffers_changed() -> [u64; 2] {
     [BUFFERS_CHANGED.load(Ordering::Relaxed), BUFFERS_CHANGED_IN_GO.load(Ordering::Relaxed)]
 }
 
-/// Returns `true` iff guest buffer COM pointer `resource` is currently
-/// registered in [`BUFFERS`] (authoritative live check without raw pointer
-/// probing, N-01).
-pub(crate) fn is_live_buffer(resource: usize) -> bool {
-    if resource == 0 {
-        return false;
-    }
-    BUFFERS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .keys()
-        .any(|&(_, r)| r == resource)
-}
-
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 1024;
 

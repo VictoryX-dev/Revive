@@ -376,6 +376,21 @@ pub(crate) fn oldest_untranslated() -> u64 {
     OLDEST.load(SeqCst)
 }
 
+/// Count of currently active [`RematerializeBarrier`] guards across
+/// [`CompactRecording::build`] and [`CompactRecording::rematerialize`].
+///
+/// Checked unconditionally by `object::release_with` so concurrent guest
+/// `Release()` NEVER frees watched COM objects mid-build or mid-rematerialize
+/// even if `VICTORY_AB` toggles `VICTORY_RETIRE_BY_OWNER=0` (R3-3).
+static ACTIVE_BARRIERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Returns `true` if at least one [`RematerializeBarrier`] is currently active
+/// (`CompactRecording::build` or `CompactRecording::rematerialize`, R3-3).
+pub(crate) fn rematerialize_barrier_active() -> bool {
+    ACTIVE_BARRIERS.load(SeqCst) != 0
+}
+
 /// One recording of a title list: what was written of it and not translated
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
@@ -397,6 +412,13 @@ pub(crate) struct Recording {
     /// Set while a `victory-list-*` worker thread is asynchronously
     /// rematerializing an idle-evicted closed recording off `victory-submit` (F-10).
     rematerializing: AtomicBool,
+    /// Shared pending-submission counter handed to `List::compact` ->
+    /// `SubmittedRecording` under `VICTORY_PREBUILD_V2=1` so EVERY queued
+    /// submission — including repeated submissions while `rematerializing == true`
+    /// or before the first `Job::unfold` creates `SubmittedRecording` — holds an
+    /// eviction-blocking `PendingSubmitLease` (N-01, R3-4).
+    /// Zero heap allocation when `VICTORY_PREBUILD_V2=0`.
+    pending_submits: OnceLock<Arc<super::PendingSubmitState>>,
     /// `VICTORY_SUBMIT_TAKE`: every vertex and index view the recording set
     /// (`None`: too many to keep), for each of its submissions.
     geometry: Mutex<Option<Vec<(u64, u64)>>>,
@@ -429,8 +451,21 @@ impl Recording {
             abandoned: AtomicBool::new(false),
             external_touched: AtomicBool::new(false),
             rematerializing: AtomicBool::new(false),
+            pending_submits: OnceLock::new(),
             geometry: Mutex::new(Some(Vec::new())),
         }
+    }
+
+    /// Lazily initializes and returns the shared pending-submission state for
+    /// this recording (only called when `VICTORY_PREBUILD_V2=1`, R3-4).
+    fn pending_state(&self) -> &Arc<super::PendingSubmitState> {
+        self.pending_submits.get_or_init(super::PendingSubmitState::new)
+    }
+
+    /// Acquires an eviction-blocking [`super::PendingSubmitLease`] for one
+    /// queued submission of this recording (N-01, R3-4).
+    fn acquire_pending_submit_lease(&self) -> super::PendingSubmitLease {
+        self.pending_state().acquire()
     }
 
     pub(crate) fn done(&self) -> bool {
@@ -512,7 +547,11 @@ impl Recording {
                     if external {
                         crate::prebuild_v2::note_pinned_external();
                     } else if let Some(compact) = CompactRecording::build(self.kind, &kept) {
-                        super::set_compact_recording(back_ptr, compact);
+                        super::set_compact_recording_with_pending(
+                            back_ptr,
+                            compact,
+                            Arc::clone(self.pending_state()),
+                        );
                     }
                 }
                 self.done.store(true, Release);
@@ -625,11 +664,18 @@ pub(crate) fn translating_here() -> bool {
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
-/// out), paired with pending-submission leases pinning each already-registered
-/// recording against idle eviction until `Job::unfold` -> `detach()` acquires
-/// `active_flights` (N-01). If an idle-evicted closed recording needs
-/// rematerialization under `VICTORY_PREBUILD_V2=1`, schedules rematerialization
-/// asynchronously on the `victory-list-*` worker pool off `victory-submit` (F-10).
+/// out), paired with pending-submission leases pinning each recording against
+/// idle eviction until `Job::unfold` -> `detach()` acquires `active_flights`
+/// (N-01, R3-4).
+///
+/// Under `VICTORY_PREBUILD_V2=1`, EVERY queued submission acquires a
+/// [`super::PendingSubmitLease`] from `recording`'s shared
+/// [`super::PendingSubmitState`] — including repeated submissions arriving while
+/// `rematerializing == true` (`done == false`) and multiple submissions arriving
+/// before the first `Job::unfold()` creates `SubmittedRecording`. If an
+/// idle-evicted closed recording needs rematerialization, schedules
+/// rematerialization asynchronously on the `victory-list-*` worker pool off
+/// `victory-submit` (F-10).
 pub(crate) fn submitted(lists: &[This]) -> (Arc<[Arc<Recording>]>, Vec<super::PendingSubmitLease>) {
     let v2 = crate::prebuild_v2::on();
     let mut pending_leases = Vec::new();
@@ -643,16 +689,15 @@ pub(crate) fn submitted(lists: &[This]) -> (Arc<[Arc<Recording>]>, Vec<super::Pe
             front.submitted = true;
             front.give_geometry();
             let recording = front.recording.clone()?;
-            if v2 && recording.done() {
-                let back = recording.back();
-                if !back.is_null() {
-                    // Acquire pending-submission ownership FIRST so no sweep or
-                    // `shed_idle()` can evict this recording between here,
-                    // `prewarm_rematerialized`, and `Job::unfold` -> `detach()` (N-01).
-                    if let Some(lease) = super::acquire_pending_submit(back) {
-                        pending_leases.push(lease);
-                    }
-                    if super::needs_rematerialization(back) {
+            if v2 {
+                // Acquire pending-submission ownership UNCONDITIONALLY FIRST so
+                // neither repeated submissions while `rematerializing == true`
+                // nor multiple submissions prior to first `Job::unfold()` can
+                // lose eviction protection (N-01, R3-4).
+                pending_leases.push(recording.acquire_pending_submit_lease());
+                if recording.done() {
+                    let back = recording.back();
+                    if !back.is_null() && super::needs_rematerialization(back) {
                         let schedule = {
                             let mut inner = held(&recording.inner);
                             if !inner.scheduled && !recording.rematerializing.load(Acquire) {
@@ -677,6 +722,65 @@ pub(crate) fn submitted(lists: &[This]) -> (Arc<[Arc<Recording>]>, Vec<super::Pe
         })
         .collect();
     (recordings, pending_leases)
+}
+
+/// Test-only helper attaching a closed [`Recording`] backed by `back` (without
+/// returning `back` to `BACKS` on drop — caller calls [`test_detach_back`]
+/// before dropping) so unit tests can exercise the real [`submitted`] and
+/// [`Recording::run`] paths deterministically (R3-4).
+#[cfg(test)]
+pub(super) fn test_attach_closed_front(
+    front: &mut Front,
+    back: This,
+    done: bool,
+) -> (Arc<Recording>, Arc<super::PendingSubmitState>) {
+    let rec = Arc::new(Recording::new(0));
+    {
+        let mut inner = held(&rec.inner);
+        inner.back = back as usize;
+        inner.closed = true;
+    }
+    rec.done.store(done, Release);
+    let pending = Arc::clone(rec.pending_state());
+    front.recording = Some(Arc::clone(&rec));
+    front.closed = true;
+    (rec, pending)
+}
+
+#[cfg(test)]
+pub(super) fn test_set_recording_done(rec: &Recording, done: bool) {
+    rec.done.store(done, Release);
+}
+
+#[cfg(test)]
+pub(super) fn test_recording_rematerializing(rec: &Recording) -> bool {
+    rec.rematerializing.load(Acquire)
+}
+
+#[cfg(test)]
+pub(super) fn test_detach_back(rec: &Recording) {
+    held(&rec.inner).back = 0;
+}
+
+/// Test-only helper draining and executing `target` if queued on [`READY`],
+/// running the real `Recording::run()` async prewarm and `translated(num)`
+/// cleanup without spawning background worker threads (R3-4).
+#[cfg(test)]
+pub(super) fn test_run_ready(target: &Arc<Recording>) -> bool {
+    let found = {
+        let mut ready = held(&READY);
+        if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, target)) {
+            ready.remove(pos)
+        } else {
+            None
+        }
+    };
+    if let Some(rec) = found {
+        rec.run();
+        true
+    } else {
+        false
+    }
 }
 
 /// For the frame-rate line.
@@ -1284,7 +1388,10 @@ pub(crate) fn on_guest_object_released(address: usize) {
     if let Some(watchers) = watchers {
         for weak in watchers {
             if let Some(compact) = weak.upgrade() {
-                compact.invalidated.store(true, Release);
+                // SeqCst pairs with `RematerializeBarrier` (`OLDEST`/`ACTIVE_BARRIERS`
+                // SeqCst) and `is_invalidated()` (SeqCst) for formal SC-DRF Dekker
+                // synchronization (R3-3).
+                compact.invalidated.store(true, SeqCst);
             }
         }
     }
@@ -1343,10 +1450,11 @@ impl Drop for CompactRecording {
     }
 }
 
-/// RAII barrier inserting a synthetic `UNTRANSLATED` token for the duration of
-/// any synchronous or asynchronous [`CompactRecording::rematerialize`] call so
-/// concurrent guest `Release()` defers `drop_boxed::<T>` until `translate()`
-/// exits (eliminating UAF on `victory-submit` or `victory-list-*`, N-01).
+/// RAII barrier inserting a synthetic `UNTRANSLATED` token and incrementing
+/// [`ACTIVE_BARRIERS`] for the duration of [`CompactRecording::build`] and
+/// [`CompactRecording::rematerialize`] so concurrent guest `Release()` ALWAYS
+/// defers `drop_boxed::<T>` until all raw COM accesses exit — even if
+/// `VICTORY_AB` toggles `VICTORY_RETIRE_BY_OWNER=0` (N-01, R3-3).
 struct RematerializeBarrier(u64);
 
 impl RematerializeBarrier {
@@ -1358,13 +1466,21 @@ impl RematerializeBarrier {
             untranslated.first_key_value().map_or(u64::MAX, |(&n, _)| n),
             SeqCst,
         );
+        // Publish `ACTIVE_BARRIERS` strictly AFTER `BEGUN` and `OLDEST` (SeqCst)
+        // so any `object::release_with` observing `rematerialize_barrier_active()`
+        // is guaranteed to see `OLDEST <= number` and `BEGUN >= number` (R3-3).
+        ACTIVE_BARRIERS.fetch_add(1, SeqCst);
         Self(number)
     }
 }
 
 impl Drop for RematerializeBarrier {
     fn drop(&mut self) {
+        // Decrement `ACTIVE_BARRIERS` strictly AFTER `translated(self.0)` so no
+        // concurrent `release_with` can observe `ACTIVE_BARRIERS == 0` while
+        // `self.0` is still protecting live accesses (R3-3).
         translated(self.0);
+        ACTIVE_BARRIERS.fetch_sub(1, SeqCst);
     }
 }
 
@@ -1397,8 +1513,8 @@ fn op_uses_pipeline(op: u64) -> bool {
 
 impl CompactRecording {
     /// Captures a compact persistent stream from `chunks` while all referenced
-    /// title objects are still protected by `thin::UNTRANSLATED` and
-    /// `VICTORY_RETIRE_BY_OWNER` (F-04).
+    /// title objects are still protected by `thin::UNTRANSLATED` and an active
+    /// [`RematerializeBarrier`] (F-04, R3-3).
     ///
     /// Returns `None` if `retire_by_owner` is disabled, `chunks` lacks valid
     /// `RESET`..`CLOSE` framing, any descriptor record points to an invalid
@@ -1409,6 +1525,11 @@ impl CompactRecording {
         if !crate::host::retire_by_owner() {
             return None;
         }
+        // Hold an unconditional `RematerializeBarrier` across the entire build
+        // pass (`is_live_resource` -> `COMPACT_WATCHERS` -> `object::references`)
+        // so concurrent guest `Release()` defers freeing any observed live
+        // resource even if `VICTORY_AB` flips `VICTORY_RETIRE_BY_OWNER=0` (R3-3).
+        let _barrier = RematerializeBarrier::acquire();
         let total_words: usize = chunks.iter().map(Vec::len).sum();
         if total_words == 0 {
             return None;
@@ -1520,12 +1641,12 @@ impl CompactRecording {
             }
         }
         // 2. Verify every watched guest COM object still has `refs > 0` AFTER
-        //    registration. Because `thin::UNTRANSLATED` still protects objects
+        //    registration. Because `RematerializeBarrier` protects objects
         //    during this call, dereferencing `object::references` is sound; if
         //    any object already hit 0 (or raced with `release_with` before
         //    registration), abort and leave the recording pinned.
         for &addr in &compact.watched_objects {
-            if compact.invalidated.load(Acquire) || crate::object::references(addr as This) == 0 {
+            if compact.invalidated.load(SeqCst) || crate::object::references(addr as This) == 0 {
                 crate::prebuild_v2::note_pinned_released_object();
                 return None;
             }
@@ -1535,10 +1656,10 @@ impl CompactRecording {
     }
 
     /// Returns `true` if any guest COM object referenced by this compact stream
-    /// has been released since capture (F-04).
+    /// has been released since capture (F-04, R3-3).
     #[inline]
     pub(super) fn is_invalidated(&self) -> bool {
-        self.invalidated.load(Acquire)
+        self.invalidated.load(SeqCst)
     }
 
     /// Replays this compact command stream onto a fresh pooled `HostList` and
