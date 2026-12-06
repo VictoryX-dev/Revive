@@ -5,8 +5,8 @@ ships as `victory.exe` beside it. It detects the PC's hardware, builds the envir
 for a run the way the reference launcher (`bin\launch.ps1`) does, edits the game's settings files, imports
 saves and the pipeline cache of an existing earlier install, and starts the game with live logging.
 
-The launcher contains no game files and nothing derived from them (see
-`../runtime/docs/asset-policy.md`). Every path it uses points to your own files outside this
+The launcher contains no game files and nothing derived from them (see `../CONTRIBUTING.md`
+and `../docs/DEVELOPMENT.md`). Every path it uses points to your own files outside this
 repository. It is its own Cargo workspace and is not a member of `runtime/`'s workspace, but it
 compiles one runtime source file into itself: `runtime/crates/vx-game/src/settings.rs`, the
 runtime's table of game settings (it has no dependencies), so the runtime sources must be beside it.

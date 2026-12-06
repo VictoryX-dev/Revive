@@ -2,120 +2,80 @@
 
 # Benchmarking & Measurement Guide
 
-![Build](https://img.shields.io/badge/Benchmarks-Release%20Package%20Only-6552FE?style=for-the-badge)
-![Methodology](https://img.shields.io/badge/Validation-A%2FB%20%2B%20Matched%20Routes-22A06B?style=for-the-badge)
+![Build](https://img.shields.io/badge/Benchmarks-Release%20Build%20Only-6552FE?style=for-the-badge)
+![Methodology](https://img.shields.io/badge/Validation-Fixed%20Scenes%20%2B%20Repeated%20Runs-22A06B?style=for-the-badge)
 
 </div>
 
-VictoryX holds performance claims to a strict bar: **every number must state its evidence class, hardware, profile and workload**, and **never mix synthetic micro-benchmarks with gameplay results**.
+VictoryX holds performance claims to a strict bar: **every number states its evidence class, hardware, profile and workload**, and **synthetic tests are never mixed with gameplay results**.
 
 ---
 
-## 1. Use the release package for definitive numbers
+## 1. Use a release build
 
-| Build type | How it is built | Use for definitive benchmarks? |
+| Build | How | For definitive numbers? |
 | :--- | :--- | :---: |
-| **Release package** | `scripts\package.ps1` (`--release`, thin LTO, 1 codegen unit, no `diagnostics` feature) | **Yes** |
-| **Development build** | `scripts\dev-build.ps1` (`fast` profile: 64 codegen units, incremental) | **No** (rapid iteration only; ~2–3% slower on CPU benchmarks, uncalibrated in gameplay) |
-| **Diagnostics build** | `scripts\dev-build.ps1 -Diag` (`diag` profile + `--features diagnostics`) | **A/B & profiling only** (adds tracing/counters and `VICTORY_AB` overhead) |
+| **Release package** | `scripts\package.ps1` (`cargo build --release -p victory`, no features) | **Yes** |
+| **Release build** | `cargo build --release -p victory` in `runtime/` | Yes, if `build-info` says `profile=release`, `features=none` |
+| **Diagnostics build** | `--profile diag --features diagnostics` | No: debug-level logs and debugging switches, not what players run |
+| **Profiling build** | `--profile tracy --features tracy` | No: for Tracy captures only |
 
-Always verify the build header printed at startup (`victory build ...`) or via `victory.exe build-info` (`version`, `commit`, `profile=release`, `features=none`).
+Check the build with `victory.exe build-info` (`version`, `commit`, `profile`, `features`, `rustc`).
 
-### Required context for any benchmark report
+Run through the launcher, or set what it sets ([RUNTIME_SWITCHES.md](RUNTIME_SWITCHES.md)); in particular `VICTORYX_WARM_FROM_BLOBS=1`, so no pipeline is compiled during a measurement. Measure only after the first-start compile has finished.
 
-Include all of the following when reporting gameplay measurements in an issue or pull request:
+### Required context for any report
 
-1. **Hardware:** CPU, GPU + VRAM, system RAM, Windows version and GPU driver version.
-2. **Build:** exact commit hash and `victory build-info` output.
-3. **Profile & display settings:** console profile (`series-s` or `series-x`), upscaler preset (e.g., FSR Quality), output resolution, VSync/VRR state, and whether Frame Generation, Ray Tracing and Ray Regeneration are disabled.
-4. **Workload type:** steady scene vs traversal route (never compare a static camera window against a high-speed traversal window).
-5. **Switches:** exact `VICTORY_*` overrides beyond launcher defaults.
-
----
-
-## 2. Reading frame-cadence lines (`VICTORY_FRAME_METRICS=1`)
-
-Enable `VICTORY_FRAME_METRICS=1` (works in release builds) to measure **native application `Present` intervals**, independent of host presentation pacing or Frame Generation.
-
-Every **1,200 presents**, the runtime emits two log lines (`runtime/crates/victory-gpu/src/frame_metrics.rs`):
-
-### Line 1: `application present cadence (VICTORY_FRAME_METRICS)`
-
-| Field | Meaning |
-| :--- | :--- |
-| `first_present` / `last_present` | Present sequence range covered by this 1,200-frame window |
-| `mean_us` | Mean inter-present interval in microseconds |
-| `p50_us`, `p95_us`, `p99_us`, `p99_9_us`, `max_us` | Nearest-rank percentiles and worst single frame in microseconds |
-| `app_present_fps` | `1_000_000 / mean_us` (native application FPS, excluding Frame Generation) |
-| `low_1pct_fps` / `low_0_1pct_fps` | FPS corresponding to the mean of the slowest 1% (12 frames) and 0.1% (2 frames) |
-| `misses` | Frames exceeding 16.667 ms (60 FPS budget) |
-| `misses_45_fps` | Frames exceeding 22.222 ms (45 FPS budget) |
-| `over_two_budgets` | Frames exceeding 33.334 ms (missed 30 FPS budget) |
-
-### Line 2: Tail-frame attribution (`frames over 1.8 times their window's median`)
-
-Immediately after the cadence line, VictoryX contrasts average subsystem costs on **heavy frames (> 1.8× window median)** against normal frames (e.g., texture sweep time, deferred release bursts, index-picked texture/view passes). Use this line to identify *what* caused P99 / P99.9 spikes rather than guessing.
-
-### Per-frame CSV export (`VICTORY_FRAME_SAMPLES`)
-
-Set `VICTORY_FRAME_SAMPLES=<new-csv-path>` to record every individual native `Present` interval to a CSV file (plus a `.status.json` summary at shutdown) for offline percentile or time-series plotting.
+1. **Hardware:** CPU, GPU and video memory, RAM, Windows version, graphics driver version.
+2. **Build:** commit and `build-info` output.
+3. **Settings:** console profile (Series X or S), output resolution, upscaler and quality, ray tracing on or off, frame generation on or off, frame cap.
+4. **Workload:** the harness config or scene list, and the number of runs.
+5. **Variables:** every `VICTORYX_*` set beyond the launcher's defaults.
 
 ---
 
-## 3. Reading memory lines (`memory breakdown` and `memory split`)
+## 2. The benchmark harness (`VICTORYX_BENCH`)
 
-Every `VICTORY_MEM_LINE_S` seconds (default `10`; set `0` to disable), release and diagnostics builds emit two complementary lines:
+The harness is described in full in [runtime/docs/benchmark-harness.md](../runtime/docs/benchmark-harness.md). With `VICTORYX_BENCH=<path.toml>` (or `builtin:smoke`, `builtin:cruise`) the runtime:
 
-### `memory breakdown` (`membreak.rs`)
-Breaks down tracked runtime allocations:
-- **Title memory (`xmem`):** CPU-only, GPU-visible cached, GPU-visible write-combined and physical-page section views (shared commit, not private bytes).
-- **Shadow copies & windows:** host copies of title buffers, 4 MiB address windows, CPU staging sides of card buffers, pre-write `before` twins and the snapshot pool.
-- **Upload staging & command allocators:** texture staging, staging pool blocks, live/idle host command lists and command allocators.
-- **Shader/pipeline store & DXGI shared/local usage:** adapter VRAM usage vs DXGI budget, shared system-memory usage vs `VICTORY_SHARED_LINE_PCT` (default `90%`).
+1. waits for the player to be in the world (pressing through the menus; time while pipelines are still being made is not counted), then lets the camera settle;
+2. locks time of day and weather;
+3. for each `[[spot]]`: teleports there, measures `<spot>_idle`, then glides along the spot's heading and measures `<spot>_cruise`;
+4. saves the pipeline cache and exits with code 0.
 
-### `memory split` (`memcensus.rs`)
-Splits Windows **process private bytes** into:
-1. **GPU/card memory charge:** On Windows with D3D12 discrete GPUs (verified on RX 9070 XT), VRAM allocations are charged 1:1 (or more) to the process's private commit even though they do not reside in physical RAM.
-2. **Host PC-side private memory:** title memory committed up front, console-address backing, live-tracked system-memory D3D12 heaps (upload, custom write-back committed, placed/tiled custom heaps, read-back), process heap, thread stacks and unattributed remainder.
-3. **Shared commit (mapped views & images):** reported separately from private bytes.
+Each measured spot logs one line to stderr:
 
-> **Important:** Do not read raw Task Manager "Commit / Private bytes" (e.g. ~23 GB) as physical RAM usage — always check `memory split` to separate the ~10 GB GPU charge from host RAM-side usage.
-
-> **Note on `VICTORY_MEM_CENSUS_S`:** Full address-space `QueryWorkingSetEx` walks default to **`0` (off)** because each walk stalls title memory calls for 450–600 ms. Do not enable `VICTORY_MEM_CENSUS_S` during frame-pacing benchmarks.
-
----
-
-## 4. Reading submission and copy lines (`VICTORY_XFER`)
-
-`VICTORY_XFER` defaults to `1` in release builds and logs `xfer per frame` every 5 seconds (`2` adds per-path breakdown and upload arena details; `0` disables). It reports:
-- Megabytes copied and compared between title memory and host shadow buffers per frame.
-- Submitting-lane stage timings (front, helper wait, steps, write-watch, card copies, late, heaps, tail).
-- Stale pages refreshed and duplicated across overlapping windows.
-
----
-
-## 5. Live in-session A/B testing (`VICTORY_AB`)
-
-To eliminate scene-to-scene variance when evaluating a switch, **diagnostics builds** (`scripts\dev-build.ps1 -Diag`) support live alternating A/B testing via `runtime/crates/victory-gpu/src/ab.rs`:
-
-```powershell
-$env:VICTORY_AB = "20,VICTORY_PREP_PIPELINE"
+```text
+BENCH_FRAMES spot=<name> frames=<n> avg_fps=<x> low1_fps=<x> low01_fps=<x> p50_ms=<x> p95_ms=<x> p99_ms=<x> max_ms=<x>
 ```
 
-### How `VICTORY_AB` works
-- Format: `VICTORY_AB=<seconds>,<SWITCH_0>[,<SWITCH_1>...]` (interval > 1 s; up to 8 switches).
-- Every `<seconds>` at a `Present` boundary, the runtime advances to the next bitmask phase (`0..2^k - 1`) and cycles repeatedly.
-- The **first 1 second** of each phase is discarded as warm-up.
-- At the end of each phase, an `A/B phase ...` line logs: frame count, mean, median, P90, P95, P99, `% over 33.3 ms`, draws/frame, GPU memory in use, private bytes and per-phase subsystem deltas (sweep slices, deferred releases, indirect batch/stale counts, index-picked texture passes).
-- **Startup check:** At the first `Present`, `ab.rs` logs whether every requested switch is in its live-readable `READ` list. If a switch prints `NOT read while running`, its phases will not differ — test it via separate matched release runs instead.
+`frames` counts the title's own frames (with frame generation, generated frames are not counted). `avg_fps` is 1000 / mean frame time; `low1_fps` and `low01_fps` are 1000 / mean of the slowest 1% and 0.1%; percentiles are nearest-rank.
 
-### Validating an A/B result
-1. Run at least 3–4 full alternating rounds in a steady camera scene (and separately on a repeatable traversal route if relevant).
-2. Confirm the effect is consistent across **every** alternating round, not just a single transient phase.
-3. **Never ship a switch to default-on from diagnostics A/B alone:** confirm the win (and verify zero regressions in memory, P99.9 or rendering correctness) in a matched **release-package** run (`scripts\package.ps1`, `features=none`).
+- **Bookmarks:** `VICTORYX_BENCH_COORDS=1` logs the player's position every 5 s and appends a `[[spot]]` to `%LOCALAPPDATA%\VictoryX\bench_bookmarks.toml` on **Ctrl+F11**.
+- **Ray tracing on and off:** `VICTORYX_RT=0` turns host ray tracing off for comparison.
+- **No cap:** the launcher sets `VICTORYX_FRAME_RATE=60` by default; add `VICTORYX_FRAME_RATE=1000` as a test switch for uncapped numbers.
+- With both harness variables unset, nothing of the harness runs and the title is not patched for it.
 
 ---
 
-## 6. Synthetic micro-benchmarks and hardware regression timing
+## 3. The reference result
 
-When isolating a single subsystem without a title, use the synthetic benchmarks built into `scripts\run-regression.ps1 -Benchmark` or targeted `cargo test --release` fixtures (such as `victory-formats` `bcpack_paths_bench`, `victory-gpu` `bench_indirect_draw_barriers`, `guarded_alias_stress_cost`, `host::prep_pipeline` probes and `watch::ask_costs`). Always label these results explicitly as **Synthetic fixtures**.
+🟢 **Confirmed in gameplay**, build 2026.12.06-r4, mean of two runs: Ryzen 9 9950X3D, RX 9070 XT 16 GB, 32 GB, Windows 11, Series X profile, 3840x2160 output, FSR 4 Quality, ray tracing on, no frame generation, no cap. Seven fixed scenes (standing, shooting, driving, flying), started through the launcher: **35.2 FPS on average**. The per-scene table is in [README.md](../README.md#performance).
+
+The previous core ran the same scenes at 7–19 FPS with ray tracing and 13–22 FPS without.
+
+---
+
+## 4. Comparing builds
+
+1. Same machine, same settings, same harness config, same cache state (first-start compile done for both builds).
+2. At least two full runs per build; report the mean and say how far the runs differ.
+3. Report averages and 1% lows per scene; standing and traversal scenes behave very differently ([KNOWN_ISSUES.md](KNOWN_ISSUES.md) §2), so never merge them into one number without the per-scene table.
+4. Label anything else, such as a micro-benchmark or a `#[ignore = "benchmark"]` test, as **Synthetic fixtures**.
+
+---
+
+## 5. In-game observation
+
+- **F9 performance panel** (`VICTORYX_PERF_OVERLAY=1` from the start): frame rate and time over the last second, 1% and 0.1% lows and the longest frame of the last minute, card load, memory per pool, pipelines made. Useful for spotting problems; use the harness for numbers.
+- **Tracy:** a `tracy` build is a Tracy client on 127.0.0.1 (port 8086, `TRACY_PORT`); `VICTORYX_TRACY_FINE=1` adds zones on very hot paths. See `runtime/crates/vx-tracy/src/lib.rs`.

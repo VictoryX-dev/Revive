@@ -13,7 +13,31 @@ This changelog follows the spirit of [Keep a Changelog](https://keepachangelog.c
 
 ---
 
-## [Unreleased] — Experimental Architecture & Diagnostics
+## [2026.12.06-r4] — New Runtime Core, Launcher and In-Game UI
+
+### Changed (Confirmed in gameplay — Series X, reference AMD system, 4K output, FSR 4 Quality, ray tracing on, no frame generation)
+- **New runtime core.** The renderer follows the title's own memory and texture events (heap feed, texture events, pager) instead of watching memory page by page, with no per-frame GPU readbacks; a set of the title's shaders is replaced by hand-written ones. The seven benchmark scenes run at **35.2 FPS on average** (driving 31, standing 37–38), against **7–19 FPS** with the previous core.
+- **Every pipeline is made at the start** while input is held (`VICTORYX_WARM_FROM_BLOBS`, set by the launcher): no compile stalls after loading into the world. The first start compiles them all once (about 15 minutes, with a counter); later starts are short.
+- **Ray tracing** costs much less than with the previous core.
+- Layout: crates `runtime/crates/vx-*`, front end `runtime/apps/victory` (`victory.exe`), environment variables `VICTORYX_*` ([runtime/docs/environment-variables.md](runtime/docs/environment-variables.md)). The previous core's `VICTORY_*` switches are gone.
+
+### Added
+- In-game **F10** settings menu and **F9** performance panel in the VictoryX look.
+- **Launcher:** the in-game menu's look; *Game settings* with every option and start option; *First start* page (the one-time compile, importing an earlier install's saves and cache, *Rebuild pipelines*); launching blocked with instructions when the compiled replacement shaders are missing; the game at high process priority.
+- AMD FSR 4 (RX 9000) or FSR 3.1 upscaling and FSR frame generation; DualSense over USB and Bluetooth; remappable keyboard and mouse.
+- Benchmark harness `VICTORYX_BENCH` ([runtime/docs/benchmark-harness.md](runtime/docs/benchmark-harness.md)).
+
+### Packaging and CI
+- Packages carry the compiled replacement shaders, FidelityFX, the D3D12 Agility SDK and the Visual C++ runtime, and no builder paths; a package to ship cannot be made without the shaders.
+- CI gates `cargo fmt` and `clippy` on `vx-pe` and `vx-pipeline`; the other crates are reported.
+
+### Breaking
+- **Saves from earlier builds do not load.**
+- Data lives in `%LOCALAPPDATA%\VictoryX\game`.
+
+---
+
+## [dev-2026.12.03] — Experimental Architecture & Diagnostics (previous runtime core)
 
 ### Added (Experimental — off by default, unmeasured in gameplay)
 - **`VICTORY_DEPTH_READ_SAMPLED`:** transitions read-only depth planes sampled by shaders to `DEPTH_READ | SHADER_RESOURCE` so HTILE decompresses cleanly. *Synthetic RX 9070 XT fixture: reads `z = 0.875` vs `0.373` without it; 22 depth fixtures pass off and on.*
