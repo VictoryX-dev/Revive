@@ -188,15 +188,16 @@ function Get-ConfigRustflags {
 function Set-Remap([string]$workspace, [string[]]$base) {
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
     $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
-    $flags = @($base)
-    if ($env:USERPROFILE) { $flags += "--remap-path-prefix=$($env:USERPROFILE)=~" }
-    $flags += @(
-        "--remap-path-prefix=$root=victoryx"
-        "--remap-path-prefix=$cargoHome=cargo"
-        "--remap-path-prefix=$rustupHome=rustup"
-        "--remap-path-prefix=$(Get-TargetDir $workspace)=target"
-        '-Clink-arg=/PDBALTPATH:%_PDB%'
-    )
+    # A list, not `@($base) +=`: with no base flags (a $null $base) PowerShell
+    # joins the first += into one string and rustc gets a single bad remap.
+    $flags = New-Object System.Collections.Generic.List[string]
+    foreach ($b in @($base)) { if ($b) { $flags.Add($b) } }
+    if ($env:USERPROFILE) { $flags.Add("--remap-path-prefix=$($env:USERPROFILE)=~") }
+    $flags.Add("--remap-path-prefix=$root=victoryx")
+    $flags.Add("--remap-path-prefix=$cargoHome=cargo")
+    $flags.Add("--remap-path-prefix=$rustupHome=rustup")
+    $flags.Add("--remap-path-prefix=$(Get-TargetDir $workspace)=target")
+    $flags.Add('-Clink-arg=/PDBALTPATH:%_PDB%')
     $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
 }
 
