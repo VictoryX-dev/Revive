@@ -3,7 +3,7 @@ name = "victoryx"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "VictoryX Launcher: a desktop launcher for the VIctory runtime"
+description = "VictoryX Launcher: a desktop launcher for the VictoryX runtime"
 publish = false
 
 # Its own workspace: deliberately not a member of runtime/'s.

@@ -1,83 +1,76 @@
 # Third-party notices
 
 VictoryX is licensed GPL-3.0-or-later (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
-It contains, derives from or ships the third-party material below, each under its
-own licence. Credits by project and contributor are in [CREDITS.md](CREDITS.md);
-permissions the maintainer holds are recorded in
-[docs/PERMISSIONS.md](docs/PERMISSIONS.md).
+Its runtime is larp (GPL-3.0-or-later; see [CREDITS.md](CREDITS.md)). It contains, derives
+from or ships the third-party material below, each under its own licence.
 
 Contents:
-1. Code and data in the source tree
+1. Code in the source tree
 2. Fonts embedded in the launcher
 3. Rust crates (both lock files)
-4. Binaries in release packages: AMD FidelityFX, Microsoft D3D12 Agility SDK
+4. Binaries in release packages: AMD FidelityFX, Microsoft D3D12 Agility SDK, Microsoft Visual C++ runtime
 
-## 1. Code and data in the source tree
+## 1. Code in the source tree
 
-### XCL (https://github.com/ivall/xcl)
+### D3D12 Memory Allocator (AMD)
 
-- Files: `runtime/crates/victory-loader/src/console_insn_decode.rs` (XCL's `insn.rs`,
-  unchanged) and `runtime/crates/victory-loader/src/console_insn.rs` (ported from
-  XCL's `eh.rs`).
-- XCL's published licence: **GPL-2.0-only**. The files keep that notice.
-- Used under a collaborative agreement between VictoryX and XCL's developers:
-  VictoryX may incorporate XCL's code, provided XCL's work is properly credited
-  and VictoryX contributes towards strengthening the community both projects are
-  part of. No relicensing of XCL's code under GPL-3.0-or-later is stated.
-  A clarification on licence compatibility has been requested from XCL and is
-  pending (docs/PERMISSIONS.md).
-
-### AMD address library (addrlib)
-
-- File: `runtime/crates/victory-formats/src/texture.rs` (algorithms and tables
-  from `gfx10addrlib.cpp`, `addrlib2.cpp` and `gfx10SwizzlePattern.h`, as
-  shipped in Mesa under `src/amd/addrlib`).
-- Licence: MIT. The notice, as the file carries it:
+- Files: `runtime/crates/vx-gpu/d3d12ma/` (its notices: `NOTICES.txt` in that folder).
+- Licence: MIT, as the folder's `LICENSE.txt` gives it:
 
 ```
-Copyright (C) 2007-2026 Advanced Micro Devices, Inc. All rights reserved.
-SPDX-License-Identifier: MIT
+Copyright (c) 2019-2026 Advanced Micro Devices, Inc. All rights reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a
-copy of this software and associated documentation files (the
-"Software"), to deal in the Software without restriction, including
-without limitation the rights to use, copy, modify, merge, publish,
-distribute, sublicense, and/or sell copies of the Software, and to permit
-persons to whom the Software is furnished to do so, subject to the
-following conditions: the above copyright notice and this permission
-notice shall be included in all copies or substantial portions of the
-Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 ```
 
-### FFmpeg
+### NVIDIA Image Scaling (NIS)
 
-- Files: `runtime/crates/victory-formats/src/xma.rs` (the frame decoder follows
-  `libavcodec/wmaprodec.c`) and `runtime/crates/victory-formats/src/xma/tables.rs`
-  (tables converted from `libavcodec/wmaprodata.h`).
-- Licence: **LGPL-2.1-or-later** (FFmpeg, https://ffmpeg.org). Section 3 of the
-  LGPL-2.1 lets these files be used under the GNU GPL version 2 or later instead,
-  and so they are used here under GPL-3.0-or-later, as part of VictoryX. The
-  LGPL-2.1 text is at https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html.
+- Files: `runtime/crates/vx-gpu/src/nis/`.
+- Licence: MIT, as the folder's `LICENSE.txt` gives it:
 
-### BCPack format tables
-
-- File: `runtime/crates/victory-formats/src/bcpack-tables.bin` (77,982 bytes):
-  the constant tables of the BCPack format (entropy models, index rank tables,
-  BC7 control codes, per-format dictionaries). Read by
-  `runtime/crates/victory-formats/src/bcpack.rs`.
-- They arrived with the VIctory baseline. They are not VictoryX's work, and
-  VictoryX's licence does not cover them (`runtime/docs/asset-policy.md`). They
-  are published by the maintainer's statement of permission recorded in
-  docs/PERMISSIONS.md.
+```
+// The MIT License(MIT)
+// 
+// Copyright(c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// 
+// Permission is hereby granted, free of charge, to any person obtaining a copy of
+// this software and associated documentation files(the "Software"), to deal in
+// the Software without restriction, including without limitation the rights to
+// use, copy, modify, merge, publish, distribute, sublicense, and / or sell copies of
+// the Software, and to permit persons to whom the Software is furnished to do so,
+// subject to the following conditions :
+// 
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+// 
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+// FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.IN NO EVENT SHALL THE AUTHORS OR
+// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+// IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
 
 ### Interfaces written from public headers
 
-- NVIDIA Streamline: `runtime/crates/victory-gpu/src/streamline/abi.rs` declares,
-  by hand, the part of the Streamline SDK 2.14 C ABI it calls. No NVIDIA header or
-  binary is in this repository. Streamline: https://github.com/NVIDIA-RTX/Streamline.
-- AMD FidelityFX API: `runtime/crates/victory-hle/src/modules/fidelityfx.rs`
-  serves the FidelityFX SDK's API (MIT; see section 4).
+- AMD FidelityFX API, NVIDIA NGX/Streamline API: the runtime calls the vendors' DLLs through
+  declarations written from their public headers; no vendor header or binary is in this repository.
 
 ## 2. Fonts embedded in the launcher
 
@@ -361,11 +354,9 @@ The license is that of emoji-icon-font.ttf: see emoji-icon-font-mit-license.txt.
 
 ## 3. Rust crates
 
-Every crate in `runtime/Cargo.lock` and `launcher/Cargo.lock` that comes from
-crates.io, with the licence its manifest declares. No crate is vendored, patched
-or taken from git. The licence texts are in each crate's package; where a crate
-offers a choice, VictoryX uses it under a licence compatible with
-GPL-3.0-or-later (MIT or Apache-2.0 where offered).
+Every crate in `runtime/Cargo.lock` and `launcher/Cargo.lock` that comes from crates.io, with the
+licence its manifest declares. No crate is vendored, patched or taken from git; where a crate offers
+a choice, VictoryX uses it under a licence compatible with GPL-3.0-or-later.
 
 To regenerate (offline, from the cargo cache), in `runtime/` and in `launcher/`:
 
@@ -376,11 +367,7 @@ cargo metadata --format-version 1 --locked --offline |
   Sort-Object name, version | ForEach-Object { "| $($_.name) | $($_.version) | $($_.license) |" }
 ```
 
-Crates marked "not in the local cache" are only used on Linux or macOS (window
-system backends) and are not built for Windows; their licences were not read
-when this list was made.
-
-### runtime/Cargo.lock (89 crates)
+### runtime/Cargo.lock (70 crates)
 
 | Crate | Version | Licence |
 |---|---|---|
@@ -392,7 +379,6 @@ when this list was made.
 | anstyle-wincon | 3.0.11 | MIT OR Apache-2.0 |
 | anyhow | 1.0.104 | MIT OR Apache-2.0 |
 | arrayvec | 0.7.8 | MIT OR Apache-2.0 |
-| bitflags | 2.13.2 | MIT OR Apache-2.0 |
 | blake3 | 1.8.7 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception |
 | cc | 1.11.3 | MIT OR Apache-2.0 |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 |
@@ -403,18 +389,12 @@ when this list was made.
 | colorchoice | 1.0.5 | MIT OR Apache-2.0 |
 | constant_time_eq | 0.4.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | cpufeatures | 0.3.1 | MIT OR Apache-2.0 |
-| equivalent | 1.0.3 | Apache-2.0 OR MIT |
-| errno | 0.3.15 | MIT OR Apache-2.0 |
-| fastrand | 2.5.0 | Apache-2.0 OR MIT |
 | find-msvc-tools | 0.1.15 | MIT OR Apache-2.0 |
-| getrandom | 0.4.3 | MIT OR Apache-2.0 |
-| hashbrown | 0.17.2 | MIT OR Apache-2.0 |
 | heck | 0.5.0 | MIT OR Apache-2.0 |
-| indexmap | 2.14.2 | Apache-2.0 OR MIT |
+| iced-x86 | 1.22.0 | MIT |
 | is_terminal_polyfill | 1.70.2 | MIT OR Apache-2.0 |
 | lazy_static | 1.5.1 | MIT OR Apache-2.0 |
 | libc | 0.2.191 | MIT OR Apache-2.0 |
-| linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | log | 0.4.35 | MIT OR Apache-2.0 |
 | matchers | 0.2.0 | MIT |
 | memchr | 2.8.3 | Unlicense OR MIT |
@@ -426,29 +406,18 @@ when this list was made.
 | pin-project-lite | 0.2.18 | Apache-2.0 OR MIT |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
 | quote | 1.0.47 | MIT OR Apache-2.0 |
-| r-efi | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
 | regex-automata | 0.4.19 | MIT OR Apache-2.0 |
 | regex-syntax | 0.8.12 | MIT OR Apache-2.0 |
-| rustix | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | same-file | 1.0.6 | Unlicense/MIT |
-| serde | 1.0.229 | MIT OR Apache-2.0 |
-| serde_core | 1.0.229 | MIT OR Apache-2.0 |
-| serde_derive | 1.0.229 | MIT OR Apache-2.0 |
-| serde_spanned | 1.1.3 | MIT OR Apache-2.0 |
 | sharded-slab | 0.1.7 | MIT |
 | shlex | 2.0.1 | MIT OR Apache-2.0 |
 | smallvec | 1.16.6 | MIT OR Apache-2.0 |
 | strsim | 0.11.1 | MIT |
 | syn | 2.0.119 | MIT OR Apache-2.0 |
 | syn | 3.0.10 | MIT OR Apache-2.0 |
-| tempfile | 3.27.0 | MIT OR Apache-2.0 |
 | thiserror | 2.0.21 | MIT OR Apache-2.0 |
 | thiserror-impl | 2.0.21 | MIT OR Apache-2.0 |
 | thread_local | 1.1.10 | MIT OR Apache-2.0 |
-| toml | 1.2.2+spec-1.1.0 | MIT OR Apache-2.0 |
-| toml_datetime | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 |
-| toml_parser | 1.1.6+spec-1.1.0 | MIT OR Apache-2.0 |
-| toml_writer | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 |
 | tracing | 0.1.44 | MIT |
 | tracing-attributes | 0.1.31 | MIT |
 | tracing-core | 0.1.36 | MIT |
@@ -471,7 +440,6 @@ when this list was made.
 | windows-strings | 0.5.1 | MIT OR Apache-2.0 |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 |
 | windows-threading | 0.2.1 | MIT OR Apache-2.0 |
-| winnow | 1.0.5 | MIT |
 | zlib-rs | 0.6.8 | Zlib |
 
 ### launcher/Cargo.lock (282 crates)
@@ -499,11 +467,11 @@ when this list was made.
 | byteorder-lite | 0.1.0 | Unlicense OR MIT |
 | bytes | 1.12.2 | MIT |
 | calloop | 0.13.0 | MIT |
-| calloop | 0.14.5 | not in the local cache (non-Windows target) |
-| calloop-wayland-source | 0.4.1 | not in the local cache (non-Windows target) |
+| calloop | 0.14.5 | MIT |
+| calloop-wayland-source | 0.4.1 | MIT |
 | cc | 1.12.0 | MIT OR Apache-2.0 |
-| cfg-if | 1.0.5 | MIT OR Apache-2.0 |
 | cfg_aliases | 0.2.2 | MIT |
+| cfg-if | 1.0.5 | MIT OR Apache-2.0 |
 | cgl | 0.3.2 | MIT / Apache-2.0 |
 | clipboard-win | 5.4.1 | BSL-1.0 |
 | color | 0.3.3 | Apache-2.0 OR MIT |
@@ -517,7 +485,7 @@ when this list was made.
 | cpufeatures | 0.3.1 | MIT OR Apache-2.0 |
 | crc32fast | 1.5.6 | MIT OR Apache-2.0 |
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 |
-| crunchy | 0.2.4 | not in the local cache (non-Windows target) |
+| crunchy | 0.2.4 | MIT |
 | cursor-icon | 1.2.0 | MIT OR Apache-2.0 OR Zlib |
 | dispatch | 0.2.0 | MIT |
 | dispatch2 | 0.3.1 | Zlib OR Apache-2.0 OR MIT |
@@ -528,8 +496,8 @@ when this list was made.
 | ecolor | 0.37.0 | MIT OR Apache-2.0 |
 | eframe | 0.37.0 | MIT OR Apache-2.0 |
 | egui | 0.37.0 | MIT OR Apache-2.0 |
-| egui-winit | 0.37.0 | MIT OR Apache-2.0 |
 | egui_glow | 0.37.0 | MIT OR Apache-2.0 |
+| egui-winit | 0.37.0 | MIT OR Apache-2.0 |
 | either | 1.19.0 | MIT OR Apache-2.0 |
 | emath | 0.37.0 | MIT OR Apache-2.0 |
 | epaint | 0.37.0 | MIT OR Apache-2.0 |
@@ -551,15 +519,15 @@ when this list was made.
 | futures-core | 0.3.34 | MIT OR Apache-2.0 |
 | futures-task | 0.3.34 | MIT OR Apache-2.0 |
 | futures-util | 0.3.34 | MIT OR Apache-2.0 |
-| gethostname | 1.1.0 | not in the local cache (non-Windows target) |
+| gethostname | 1.1.0 | Apache-2.0 |
 | getrandom | 0.4.3 | MIT OR Apache-2.0 |
 | gl_generator | 0.14.0 | Apache-2.0 |
 | glifo | 0.3.0 | Apache-2.0 OR MIT |
 | glow | 0.17.0 | MIT OR Apache-2.0 OR Zlib |
 | glutin | 0.32.3 | Apache-2.0 |
-| glutin-winit | 0.5.0 | MIT |
 | glutin_egl_sys | 0.7.1 | Apache-2.0 |
 | glutin_wgl_sys | 0.6.1 | Apache-2.0 |
+| glutin-winit | 0.5.0 | MIT |
 | guillotiere | 0.7.0 | MIT/Apache-2.0 |
 | half | 2.7.1 | MIT OR Apache-2.0 |
 | harfrust | 0.12.0 | MIT |
@@ -588,7 +556,7 @@ when this list was made.
 | lock_api | 0.4.14 | MIT OR Apache-2.0 |
 | log | 0.4.35 | MIT OR Apache-2.0 |
 | memchr | 2.8.3 | Unlicense OR MIT |
-| memmap2 | 0.9.12 | not in the local cache (non-Windows target) |
+| memmap2 | 0.9.12 | MIT OR Apache-2.0 |
 | miniz_oxide | 0.8.9 | MIT OR Zlib OR Apache-2.0 |
 | miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 |
 | moxcms | 0.8.1 | BSD-3-Clause OR Apache-2.0 |
@@ -596,10 +564,9 @@ when this list was made.
 | ndk-context | 0.1.1 | MIT OR Apache-2.0 |
 | ndk-sys | 0.6.0+11769913 | MIT OR Apache-2.0 |
 | nohash-hasher | 0.2.0 | Apache-2.0 OR MIT |
-| num-traits | 0.2.19 | MIT OR Apache-2.0 |
 | num_enum | 0.7.6 | BSD-3-Clause OR MIT OR Apache-2.0 |
 | num_enum_derive | 0.7.6 | BSD-3-Clause OR MIT OR Apache-2.0 |
-| objc-sys | 0.3.5 | MIT |
+| num-traits | 0.2.19 | MIT OR Apache-2.0 |
 | objc2 | 0.5.3 | MIT |
 | objc2 | 0.6.5 | MIT |
 | objc2-app-kit | 0.2.2 | MIT |
@@ -608,13 +575,13 @@ when this list was made.
 | objc2-contacts | 0.2.2 | MIT |
 | objc2-core-data | 0.2.2 | MIT |
 | objc2-core-foundation | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
-| objc2-core-graphics | 0.3.2 | not in the local cache (non-Windows target) |
+| objc2-core-graphics | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-core-image | 0.2.2 | MIT |
 | objc2-core-location | 0.2.2 | MIT |
 | objc2-encode | 4.1.0 | MIT |
 | objc2-foundation | 0.2.2 | MIT |
 | objc2-foundation | 0.3.2 | MIT |
-| objc2-io-surface | 0.3.2 | not in the local cache (non-Windows target) |
+| objc2-io-surface | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-link-presentation | 0.2.2 | MIT |
 | objc2-metal | 0.2.2 | MIT |
 | objc2-quartz-core | 0.2.2 | MIT |
@@ -624,6 +591,7 @@ when this list was made.
 | objc2-uniform-type-identifiers | 0.2.2 | MIT |
 | objc2-uniform-type-identifiers | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-user-notifications | 0.2.2 | MIT |
+| objc-sys | 0.3.5 | MIT |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 |
 | orbclient | 0.3.55 | MIT |
 | parking_lot | 0.12.5 | MIT OR Apache-2.0 |
@@ -639,19 +607,19 @@ when this list was made.
 | polling | 3.11.0 | Apache-2.0 OR MIT |
 | pollster | 1.0.3 | MIT OR Apache-2.0 |
 | polycool | 0.4.0 | MIT OR Apache-2.0 |
-| proc-macro-crate | 3.5.0 | MIT OR Apache-2.0 |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
+| proc-macro-crate | 3.5.0 | MIT OR Apache-2.0 |
 | profiling | 1.0.18 | MIT OR Apache-2.0 |
 | pxfm | 0.1.30 | BSD-3-Clause OR Apache-2.0 |
 | quick-error | 2.0.1 | MIT/Apache-2.0 |
 | quick-xml | 0.41.0 | MIT |
 | quote | 1.0.47 | MIT OR Apache-2.0 |
-| r-efi | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
 | raw-window-handle | 0.6.2 | MIT OR Apache-2.0 OR Zlib |
 | read-fonts | 0.41.0 | MIT OR Apache-2.0 |
 | redox_syscall | 0.4.1 | MIT |
 | redox_syscall | 0.5.18 | MIT |
 | redox_syscall | 0.9.5 | MIT |
+| r-efi | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
 | rfd | 0.18.0 | MIT |
 | rustc_version | 0.4.1 | MIT OR Apache-2.0 |
 | rustix | 0.38.44 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
@@ -669,15 +637,15 @@ when this list was made.
 | serde_json | 1.0.154 | MIT OR Apache-2.0 |
 | serde_spanned | 1.1.3 | MIT OR Apache-2.0 |
 | shlex | 2.0.1 | MIT OR Apache-2.0 |
-| simd-adler32 | 0.3.10 | MIT |
 | simd_cesu8 | 1.2.0 | Apache-2.0 OR MIT |
+| simd-adler32 | 0.3.10 | MIT |
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 |
 | skrifa | 0.44.0 | MIT OR Apache-2.0 |
 | slab | 0.4.12 | MIT |
 | slotmap | 1.1.1 | Zlib |
 | smallvec | 1.16.6 | MIT OR Apache-2.0 |
-| smithay-client-toolkit | 0.20.0 | not in the local cache (non-Windows target) |
-| smithay-clipboard | 0.7.3 | not in the local cache (non-Windows target) |
+| smithay-client-toolkit | 0.20.0 | MIT |
+| smithay-clipboard | 0.7.3 | MIT |
 | smol_str | 0.2.2 | MIT OR Apache-2.0 |
 | static_assertions | 1.1.0 | MIT OR Apache-2.0 |
 | syn | 2.0.119 | MIT OR Apache-2.0 |
@@ -711,12 +679,12 @@ when this list was made.
 | wasm-bindgen-shared | 0.2.130 | MIT OR Apache-2.0 |
 | wayland-backend | 0.3.17 | MIT |
 | wayland-client | 0.31.15 | MIT |
-| wayland-csd-frame | 0.3.0 | not in the local cache (non-Windows target) |
-| wayland-cursor | 0.31.14 | not in the local cache (non-Windows target) |
+| wayland-csd-frame | 0.3.0 | MIT |
+| wayland-cursor | 0.31.14 | MIT |
 | wayland-protocols | 0.32.13 | MIT |
-| wayland-protocols-experimental | 20250721.0.1 | not in the local cache (non-Windows target) |
-| wayland-protocols-misc | 0.3.12 | not in the local cache (non-Windows target) |
-| wayland-protocols-wlr | 0.3.12 | not in the local cache (non-Windows target) |
+| wayland-protocols-experimental | 20250721.0.1 | MIT |
+| wayland-protocols-misc | 0.3.12 | MIT |
+| wayland-protocols-wlr | 0.3.12 | MIT |
 | wayland-scanner | 0.31.11 | MIT |
 | wayland-sys | 0.31.11 | MIT |
 | web-sys | 0.3.107 | MIT OR Apache-2.0 |
@@ -724,6 +692,14 @@ when this list was made.
 | weezl | 0.1.12 | MIT OR Apache-2.0 |
 | winapi-util | 0.1.11 | Unlicense OR MIT |
 | windows | 0.62.2 | MIT OR Apache-2.0 |
+| windows_aarch64_gnullvm | 0.52.6 | MIT OR Apache-2.0 |
+| windows_aarch64_msvc | 0.52.6 | MIT OR Apache-2.0 |
+| windows_i686_gnu | 0.52.6 | MIT OR Apache-2.0 |
+| windows_i686_gnullvm | 0.52.6 | MIT OR Apache-2.0 |
+| windows_i686_msvc | 0.52.6 | MIT OR Apache-2.0 |
+| windows_x86_64_gnu | 0.52.6 | MIT OR Apache-2.0 |
+| windows_x86_64_gnullvm | 0.52.6 | MIT OR Apache-2.0 |
+| windows_x86_64_msvc | 0.52.6 | MIT OR Apache-2.0 |
 | windows-collections | 0.3.2 | MIT OR Apache-2.0 |
 | windows-core | 0.62.2 | MIT OR Apache-2.0 |
 | windows-future | 0.3.2 | MIT OR Apache-2.0 |
@@ -738,19 +714,11 @@ when this list was made.
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 |
 | windows-targets | 0.52.6 | MIT OR Apache-2.0 |
 | windows-threading | 0.2.1 | MIT OR Apache-2.0 |
-| windows_aarch64_gnullvm | 0.52.6 | MIT OR Apache-2.0 |
-| windows_aarch64_msvc | 0.52.6 | MIT OR Apache-2.0 |
-| windows_i686_gnu | 0.52.6 | MIT OR Apache-2.0 |
-| windows_i686_gnullvm | 0.52.6 | MIT OR Apache-2.0 |
-| windows_i686_msvc | 0.52.6 | MIT OR Apache-2.0 |
-| windows_x86_64_gnu | 0.52.6 | MIT OR Apache-2.0 |
-| windows_x86_64_gnullvm | 0.52.6 | MIT OR Apache-2.0 |
-| windows_x86_64_msvc | 0.52.6 | MIT OR Apache-2.0 |
 | winit | 0.30.13 | Apache-2.0 |
 | winnow | 1.0.5 | MIT |
-| x11rb | 0.13.2 | not in the local cache (non-Windows target) |
-| x11rb-protocol | 0.13.2 | not in the local cache (non-Windows target) |
-| xcursor | 0.3.11 | not in the local cache (non-Windows target) |
+| x11rb | 0.13.2 | MIT OR Apache-2.0 |
+| x11rb-protocol | 0.13.2 | MIT OR Apache-2.0 |
+| xcursor | 0.3.11 | MIT |
 | xkbcommon-dl | 0.4.2 | MIT |
 | xkeysym | 0.2.1 | MIT OR Apache-2.0 OR Zlib |
 | xml-rs | 0.8.29 | MIT |
@@ -775,13 +743,13 @@ Files: `fidelityfx/amd_fidelityfx_loader_dx12.dll`,
 files (`Kits\FidelityFX\signedbin\...`) under the following licence:
 
 ```
-Copyright (C)  Advanced Micro Devices, Inc. All rights reserved. 
+Copyright (C)Ă˘â‚¬Ĺ»Ă˘â‚¬Ĺ»Advanced Micro Devices, Inc. All rights reserved. 
 
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions: 
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the Ă˘â‚¬Ĺ›SoftwareĂ˘â‚¬ĹĄ), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions: 
 
 The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software. 
 
-THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+THE SOFTWARE IS PROVIDED Ă˘â‚¬Ĺ›AS ISĂ˘â‚¬ĹĄ, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
 ### Microsoft DirectX 12 Agility SDK 1.620.2
@@ -811,7 +779,7 @@ Corporation (or one of its affiliates). They apply to the software named
 above and any Microsoft services or software updates (except to the
 extent such services or updates are accompanied by new or additional
 terms, in which case those different terms apply prospectively and do
-not alter your or Microsoft’s rights relating to pre-updated software or
+not alter your or MicrosoftĂ˘â‚¬â„˘s rights relating to pre-updated software or
 services). IF YOU COMPLY WITH THESE LICENSE TERMS, YOU HAVE THE RIGHTS
 BELOW. BY USING THE SOFTWARE, YOU ACCEPT THESE TERMS.
 
@@ -821,13 +789,13 @@ General. Subject to the terms of this agreement, you may install and use any num
 
 Included Microsoft Applications. The software may include other Microsoft applications. These license terms apply to those included applications, if any, unless other license terms are provided with the other Microsoft applications.
 
-Microsoft Platforms. The software may include components from Microsoft Windows. These components are governed by separate agreements and their own product support policies, as described in the license terms found in the installation directory for that component or in the “Licenses” folder accompanying the software.
+Microsoft Platforms. The software may include components from Microsoft Windows. These components are governed by separate agreements and their own product support policies, as described in the license terms found in the installation directory for that component or in the Ă˘â‚¬Ĺ›LicensesĂ˘â‚¬ĹĄ folder accompanying the software.
 
 Third Party Components. The software may include third party components with separate legal notices or governed by other agreements, as may be described in the ThirdPartyNotices file(s) accompanying the software.
 
 DATA. 
 
-Data Collection. The software may collect information about you and your use of the software, and send that to Microsoft. Microsoft may use this information to provide services and improve our products and services. You may opt-out of many of these scenarios, but not all, as described in the product documentation.  There are also some features in the software that may enable you to collect data from users of your applications. If you use these features to enable data collection in your applications, you must comply with applicable law, including providing appropriate notices to users of your applications. You can learn more about data collection and use in the help documentation and the privacy statement at https://aka.ms/privacy. Your use of the software operates as your consent to these practices.
+Data Collection. The software may collect information about you and your use of the software, and send that to Microsoft. Microsoft may use this information to provide services and improve our products and services. You may opt-out of many of these scenarios, but not all, as described in the product documentation.Ă‚Â  There are also some features in the software that may enable you to collect data from users of your applications. If you use these features to enable data collection in your applications, you must comply with applicable law, including providing appropriate notices to users of your applications. You can learn more about data collection and use in the help documentation and the privacy statement at https://aka.ms/privacy. Your use of the software operates as your consent to these practices.
 
 Processing of Personal Data. To the extent Microsoft is a processor or subprocessor of personal data in connection with the software, Microsoft makes the commitments in the European Union General Data Protection Regulation Terms of the Online Services Terms to all customers effective May 25, 2018, at https://docs.microsoft.com/en-us/legal/gdpr.
 
@@ -845,11 +813,11 @@ i. add significant primary functionality to it in your applications;
 
 ii.  require distributors and external end users to agree to terms that protect it and Microsoft at least as much as this agreement; and
 
-iii. indemnify, defend, and hold harmless Microsoft from any claims, including attorneys’ fees, related to the distribution or use of your applications, except to the extent that any claim is based solely on the unmodified distributable code.
+iii. indemnify, defend, and hold harmless Microsoft from any claims, including attorneysĂ˘â‚¬â„˘ fees, related to the distribution or use of your applications, except to the extent that any claim is based solely on the unmodified distributable code.
 
 Distribution Restrictions. You may not:
 
-use Microsoft’s trademarks or trade dress in your application in any way that suggests your application comes from or is endorsed by Microsoft; or modify or distribute the source code of any distributable code so that any part of it becomes subject to any license that requires that the distributable code, any other part of the software, or any of Microsoft’s other intellectual property be disclosed or distributed in source code form, or that others have the right to modify it.
+use MicrosoftĂ˘â‚¬â„˘s trademarks or trade dress in your application in any way that suggests your application comes from or is endorsed by Microsoft; or modify or distribute the source code of any distributable code so that any part of it becomes subject to any license that requires that the distributable code, any other part of the software, or any of MicrosoftĂ˘â‚¬â„˘s other intellectual property be disclosed or distributed in source code form, or that others have the right to modify it.
 
 SCOPE OF LICENSE. The software is licensed, not sold. Microsoft reserves all other rights. Unless applicable law gives you more rights despite this limitation, you will not (and have no right to):
 
@@ -865,7 +833,7 @@ share, publish, distribute, or lease the software (except for any distributable 
 
 EXPORT RESTRICTIONS. You must comply with all domestic and international export laws and regulations that apply to the software, which include restrictions on destinations, end users, and end use. For further information on export restrictions, visit https://aka.ms/exporting.
 
-SUPPORT SERVICES. Microsoft is not obligated under this agreement to provide any support services for the software. Any support provided is “as is”, “with all faults”, and without warranty of any kind.
+SUPPORT SERVICES. Microsoft is not obligated under this agreement to provide any support services for the software. Any support provided is Ă˘â‚¬Ĺ›as isĂ˘â‚¬ĹĄ, Ă˘â‚¬Ĺ›with all faultsĂ˘â‚¬ĹĄ, and without warranty of any kind.
 
 UPDATES. The software may periodically check for updates, and download and install them for you. You may obtain updates only from Microsoft or authorized sources. Microsoft may need to update your system to provide you with updates. You agree to receive these automatic updates without any additional notice. Updates may not include or support all existing software features, services, or peripheral devices.
 
@@ -901,7 +869,7 @@ c.  Germany and Austria.
 
 Subject to the foregoing clause ii., Microsoft will only be liable for slight negligence if Microsoft is in breach of such material contractual obligations, the fulfillment of which facilitate the due performance of this agreement, the breach of which would endanger the purpose of this agreement and the compliance with which a party may constantly trust in (so-called "cardinal obligations"). In other cases of slight negligence, Microsoft will not be liable for slight negligence.
 
-DISCLAIMER OF WARRANTY. THE SOFTWARE IS LICENSED “AS IS.” YOU BEAR THE RISK OF USING IT. MICROSOFT GIVES NO EXPRESS WARRANTIES, GUARANTEES, OR CONDITIONS. TO THE EXTENT PERMITTED UNDER APPLICABLE LAWS, MICROSOFT EXCLUDES ALL IMPLIED WARRANTIES, INCLUDING MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT.
+DISCLAIMER OF WARRANTY. THE SOFTWARE IS LICENSED Ă˘â‚¬Ĺ›AS IS.Ă˘â‚¬ĹĄ YOU BEAR THE RISK OF USING IT. MICROSOFT GIVES NO EXPRESS WARRANTIES, GUARANTEES, OR CONDITIONS. TO THE EXTENT PERMITTED UNDER APPLICABLE LAWS, MICROSOFT EXCLUDES ALL IMPLIED WARRANTIES, INCLUDING MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT.
 
 LIMITATION ON AND EXCLUSION OF DAMAGES. IF YOU HAVE ANY BASIS FOR RECOVERING DAMAGES DESPITE THE PRECEDING DISCLAIMER OF WARRANTY, YOU CAN RECOVER FROM MICROSOFT AND ITS SUPPLIERS ONLY DIRECT DAMAGES UP TO U.S. $5.00. YOU CANNOT RECOVER ANY OTHER DAMAGES, INCLUDING CONSEQUENTIAL, LOST PROFITS, SPECIAL, INDIRECT, OR INCIDENTAL DAMAGES.
 
@@ -920,44 +888,51 @@ exclusion or limitation of incidental, consequential, or other damages.
 Please note: As this software is distributed in Canada, some of the
 clauses in this agreement are provided below in French.
 
-Remarque: Ce logiciel étant distribué au Canada, certaines des clauses
-dans ce contrat sont fournies ci-dessous en français.
+Remarque: Ce logiciel Ä‚Â©tant distribuÄ‚Â© au Canada, certaines des clauses
+dans ce contrat sont fournies ci-dessous en franÄ‚Â§ais.
 
-EXONÉRATION DE GARANTIE. Le logiciel visé par une licence est offert «
-tel quel ». Toute utilisation de ce logiciel est à votre seule risque et
-péril. Microsoft n’accorde aucune autre garantie expresse. Vous pouvez
-bénéficier de droits additionnels en vertu du droit local sur la
+EXONÄ‚â€°RATION DE GARANTIE. Le logiciel visÄ‚Â© par une licence est offert Ă‚Â«
+tel quel Ă‚Â». Toute utilisation de ce logiciel est Ä‚Â  votre seule risque et
+pÄ‚Â©ril. Microsoft nĂ˘â‚¬â„˘accorde aucune autre garantie expresse. Vous pouvez
+bÄ‚Â©nÄ‚Â©ficier de droits additionnels en vertu du droit local sur la
 protection des consommateurs, que ce contrat ne peut modifier. La ou
 elles sont permises par le droit locale, les garanties implicites de
-qualité marchande, d’adéquation à un usage particulier et d’absence de
-contrefaçon sont exclues.
+qualitÄ‚Â© marchande, dĂ˘â‚¬â„˘adÄ‚Â©quation Ä‚Â  un usage particulier et dĂ˘â‚¬â„˘absence de
+contrefaÄ‚Â§on sont exclues.
 
-LIMITATION DES DOMMAGES-INTÉRÊTS ET EXCLUSION DE RESPONSABILITÉ POUR LES
+LIMITATION DES DOMMAGES-INTÄ‚â€°RÄ‚Ĺ TS ET EXCLUSION DE RESPONSABILITÄ‚â€° POUR LES
 DOMMAGES. Vous pouvez obtenir de Microsoft et de ses fournisseurs une
-indemnisation en cas de dommages directs uniquement à hauteur de 5,00 $
-US. Vous ne pouvez prétendre à aucune indemnisation pour les autres
-dommages, y compris les dommages spéciaux, indirects ou accessoires et
-pertes de bénéfices.
+indemnisation en cas de dommages directs uniquement Ä‚Â  hauteur de 5,00 $
+US. Vous ne pouvez prÄ‚Â©tendre Ä‚Â  aucune indemnisation pour les autres
+dommages, y compris les dommages spÄ‚Â©ciaux, indirects ou accessoires et
+pertes de bÄ‚Â©nÄ‚Â©fices.
 
 Cette limitation concerne:
 
-• tout ce qui est relié au logiciel, aux services ou au contenu (y
+Ă˘â‚¬Ë tout ce qui est reliÄ‚Â© au logiciel, aux services ou au contenu (y
 compris le code) figurant sur des sites Internet tiers ou dans des
 programmes tiers; et
 
-• les réclamations au titre de violation de contrat ou de garantie, ou
-au titre de responsabilité stricte, de négligence ou d’une autre faute
-dans la limite autorisée par la loi en vigueur.
+Ă˘â‚¬Ë les rÄ‚Â©clamations au titre de violation de contrat ou de garantie, ou
+au titre de responsabilitÄ‚Â© stricte, de nÄ‚Â©gligence ou dĂ˘â‚¬â„˘une autre faute
+dans la limite autorisÄ‚Â©e par la loi en vigueur.
 
-Elle s’applique également, même si Microsoft connaissait ou devrait
-connaître l’éventualité d’un tel dommage. Si votre pays n’autorise pas
-l’exclusion ou la limitation de responsabilité pour les dommages
+Elle sĂ˘â‚¬â„˘applique Ä‚Â©galement, mÄ‚Ĺžme si Microsoft connaissait ou devrait
+connaÄ‚Â®tre lĂ˘â‚¬â„˘Ä‚Â©ventualitÄ‚Â© dĂ˘â‚¬â„˘un tel dommage. Si votre pays nĂ˘â‚¬â„˘autorise pas
+lĂ˘â‚¬â„˘exclusion ou la limitation de responsabilitÄ‚Â© pour les dommages
 indirects, accessoires ou de quelque nature que ce soit, il se peut que
-la limitation ou l’exclusion ci-dessus ne s’appliquera pas à votre
-égard.
+la limitation ou lĂ˘â‚¬â„˘exclusion ci-dessus ne sĂ˘â‚¬â„˘appliquera pas Ä‚Â  votre
+Ä‚Â©gard.
 
-EFFET JURIDIQUE. Le présent contrat décrit certains droits juridiques.
-Vous pourriez avoir d’autres droits prévus par les lois de votre pays.
-Le présent contrat ne modifie pas les droits que vous confèrent les lois
+EFFET JURIDIQUE. Le prÄ‚Â©sent contrat dÄ‚Â©crit certains droits juridiques.
+Vous pourriez avoir dĂ˘â‚¬â„˘autres droits prÄ‚Â©vus par les lois de votre pays.
+Le prÄ‚Â©sent contrat ne modifie pas les droits que vous confÄ‚Â¨rent les lois
 de votre pays si celles-ci ne le permettent pas.
 ```
+
+### Microsoft Visual C++ runtime (14.44)
+
+Files: `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll` (signed by Microsoft), from Visual Studio's
+redistributable folder (`VC\Redist\MSVC\<version>\x64\Microsoft.VC143.CRT`), redistributed unmodified as
+Distributable Code under the Visual Studio licence terms. The same files are installed by the Microsoft
+Visual C++ 2015-2022 Redistributable.

@@ -1,36 +1,38 @@
 //! The launcher window (eframe/egui).
 //!
 //! Launch page layout, top to bottom:
-//! - the launch bar: the launch button and the state at a glance (pre-build store, paths,
-//!   the profile it resolves to, warnings, the game), with the game's output under it;
-//! - left: the everyday choices (console, FSR, frame generation, frame rate, overlay, CPU,
-//!   memory), the test switches editor, then the rest folded away by subject;
-//! - right: the system, the VICTORY_* variables (grouped, searchable) and the command.
+//! - the launch bar: the launch button and the state at a glance (the first start, paths,
+//!   what the profile comes to, warnings, the game), with the game's output under it;
+//! - left: the everyday choices (console, stream budget, frame rate, window, overlay, input),
+//!   the test switches editor, then paths and diagnostics folded away;
+//! - right: the system, the VICTORYX_* variables (grouped, searchable) and the command.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Color32, CornerRadius, RichText, Sense, Stroke, StrokeKind, collapsing_header::CollapsingState,
+    self, Color32, CornerRadius, RichText, Sense, Stroke, collapsing_header::CollapsingState,
 };
 
 use crate::extra::{self, Line};
 use crate::hw::{self, HardwareInfo};
-use crate::prebuild::{Prebuild, RunnerState, State, StoreStatus};
+use crate::gamedata::{CopyJob, CopyItem};
 use crate::process::{Event, Running, Wake};
 use crate::session::{self, Derived, HashCache};
+use crate::shot::{Shot, write_png};
 use crate::settings::{
-    self, Check, ConsoleChoice, FsrChoice, PlacementChoice, Tri, UserSettings, check_cache_dir, check_fidelityfx,
-    check_game_exe, check_runtime_exe,
+    self, BudgetChoice, Check, ConsoleChoice, DisplayChoice, FRAME_RATES, Pick, PromptsChoice, UserSettings,
+    check_dir, check_dlss, check_fidelityfx, check_game_exe, check_runtime_exe,
 };
-use crate::theme::{self, BORDER, BRAND, FAINT, GREEN, LABEL, MUTED, ORANGE, RED, SURFACE, SURFACE_HI, WHITE, YELLOW};
+use crate::state::State;
+use crate::theme::{self, BRAND, FAINT, GREEN, LABEL, MUTED, ORANGE, RED, WHITE, YELLOW};
 
-pub fn run(auto_prebuild: bool) -> anyhow::Result<()> {
+pub fn run(shot: Option<Shot>) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("VictoryX Launcher")
             .with_icon(Arc::new(theme::window_icon(64)))
-            .with_inner_size([1240.0, 820.0])
+            .with_inner_size(shot.as_ref().and_then(|s| s.size).unwrap_or([1240.0, 820.0]))
             .with_min_inner_size([980.0, 620.0]),
         ..Default::default()
     };
@@ -41,7 +43,7 @@ pub fn run(auto_prebuild: bool) -> anyhow::Result<()> {
             theme::apply(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
             let wake: Wake = Arc::new(move || ctx.request_repaint());
-            Ok(Box::new(LauncherApp::new(wake, auto_prebuild)))
+            Ok(Box::new(LauncherApp::new(wake, shot)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
@@ -50,14 +52,15 @@ pub fn run(auto_prebuild: bool) -> anyhow::Result<()> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Launch,
-    Prebuild,
+    Game,
+    FirstStart,
     Hardware,
     Contact,
 }
 
-/// The walkthrough's pages: welcome, paths, pre-build, settings, play.
+/// The walkthrough's pages: welcome, paths, the first start, settings, play.
 const GUIDE_PAGES: usize = 5;
-const GUIDE_PREBUILD: usize = 2;
+const GUIDE_FIRST_START: usize = 2;
 
 struct LauncherApp {
     hw: HardwareInfo,
@@ -68,22 +71,12 @@ struct LauncherApp {
     d: Derived,
     tab: Tab,
     wake: Wake,
-    prebuild: Option<Prebuild>,
-    launch_after_prebuild: bool,
-    auto_prebuild: bool,
-    auto_checked: bool,
     game: Option<Running>,
     game_log: Vec<String>,
     game_log_file: Option<PathBuf>,
     game_exit: Option<Option<i32>>,
-    /// `(loaded, compiled)` pipelines of the last game run, from its last
-    /// line: many compiled in game offer the pipelines' pre-build.
-    run_pipelines: Option<(u64, u64)>,
-    /// "I know, launch anyway": this session only.
-    override_gate: bool,
     message: Option<(String, Color32)>,
     runtimes: Vec<PathBuf>,
-    known_dlls: Vec<String>,
     /// The Paste button asked the system for its text (in this pass); it arrives as an `Event::Paste`.
     paste_pending: Option<u64>,
     /// What Clear removed, for Undo (this session only).
@@ -94,6 +87,22 @@ struct LauncherApp {
     reveal_paths: bool,
     /// The walkthrough's page, while it is open.
     guide: Option<usize>,
+    /// The earlier install to import from (suggested from Downloads, or picked).
+    install_folder: Option<PathBuf>,
+    /// A copy from it, running or just finished.
+    copy: Option<CopyJob>,
+    /// The Game settings tab (its unsaved changes are saved at a launch).
+    game_page: crate::gamepage::GamePage,
+    /// The offer to import saves and settings from an earlier install is open.
+    import_offer: bool,
+    /// With it, the cache too.
+    import_cache: bool,
+    /// The offer started a copy: it closes when the copy has finished.
+    import_started: bool,
+    /// First start: "Rebuild pipelines" was clicked, its confirmation is open.
+    rebuild_confirm: bool,
+    /// `--screenshot`: the picture to take, the frames drawn, whether it was saved.
+    shot: Option<(Shot, u32, Arc<std::sync::atomic::AtomicBool>)>,
 }
 
 /// The editor text kept in the settings, unless the variables were changed elsewhere
@@ -105,7 +114,7 @@ fn sync_extra_text(user: &mut UserSettings) {
 }
 
 impl LauncherApp {
-    fn new(wake: Wake, auto_prebuild: bool) -> Self {
+    fn new(wake: Wake, shot: Option<Shot>) -> Self {
         let hw = hw::detect();
         let mut user = UserSettings::load();
         sync_extra_text(&mut user);
@@ -114,6 +123,39 @@ impl LauncherApp {
         let d = session::derive(&hw, &user, &mut state, &mut hashes);
         // The first start: the walkthrough from its first page.
         let guide = (!user.walkthrough_seen).then_some(0);
+        // No saves yet: offer those of a earlier install (after the walkthrough).
+        let mut import_offer = !user.import_offer_answered && !crate::gamedata::has_saves(&d.facts.paths.data_dir);
+        let mut guide = guide;
+        let mut tab = Tab::Launch;
+        let mut game_page = crate::gamepage::GamePage::default();
+        let mut message = None;
+        let mut rebuild_confirm = false;
+        // Cache folders an earlier "Rebuild pipelines" set aside and did not finish deleting.
+        crate::gamedata::remove_set_aside(&d.facts.paths.cache_dir);
+        if let Some(s) = &shot {
+            // The picture shows the page asked for, with no dialog unless one is asked for.
+            guide = (s.dialog.as_deref() == Some("guide")).then_some(0);
+            import_offer = s.dialog.as_deref() == Some("import");
+            if s.dialog.as_deref() == Some("combo") {
+                game_page.shot_open = Some("upscaler_mode");
+            }
+            rebuild_confirm = s.dialog.as_deref() == Some("rebuild");
+            if s.dialog.as_deref() == Some("message") {
+                message = Some((
+                    "Game started. The first start compiles every pipeline before you can play (7-15 min, the \
+                     counter at the top of its window): leave it running."
+                        .to_owned(),
+                    GREEN,
+                ));
+            }
+            tab = match s.tab.as_str() {
+                "settings" | "game" => Tab::Game,
+                "first-start" => Tab::FirstStart,
+                "hardware" => Tab::Hardware,
+                "contact" => Tab::Contact,
+                _ => Tab::Launch,
+            };
+        }
         LauncherApp {
             saved: toml::to_string(&user).unwrap_or_default(),
             hw,
@@ -121,26 +163,27 @@ impl LauncherApp {
             state,
             hashes,
             d,
-            tab: Tab::Launch,
+            tab,
             wake,
-            prebuild: None,
-            launch_after_prebuild: false,
-            auto_prebuild,
-            auto_checked: false,
             game: None,
             game_log: Vec::new(),
             game_log_file: None,
             game_exit: None,
-            run_pipelines: None,
-            override_gate: false,
-            message: None,
+            message,
             runtimes: settings::discover_runtimes(),
-            known_dlls: crate::addon::known_dlls(),
             paste_pending: None,
             cleared_extra: None,
             var_filter: String::new(),
             reveal_paths: false,
             guide,
+            install_folder: None,
+            copy: None,
+            game_page,
+            import_offer,
+            import_cache: true,
+            import_started: false,
+            rebuild_confirm,
+            shot: shot.map(|s| (s, 0, Arc::default())),
         }
     }
 
@@ -148,100 +191,66 @@ impl LauncherApp {
         self.d = session::derive(&self.hw, &self.user, &mut self.state, &mut self.hashes);
     }
 
-    fn store_status(&self) -> Option<StoreStatus> {
-        self.d.key.as_ref().map(|k| self.state.status(k))
+    /// Whether the runtime's cache already holds pipelines (else the first start makes them all).
+    fn cache_filled(&self) -> bool {
+        crate::gamedata::cache_filled(&self.d.facts.paths.cache_dir)
     }
 
-    fn store_complete(&self) -> bool {
-        self.store_status().is_some_and(|s| s.is_complete())
-    }
-
-    fn start_prebuild(&mut self, rebuild: bool) {
-        self.start_prebuild_redoing(rebuild, None);
-    }
-
-    /// With `redo`, that step runs again although it was done.
-    fn start_prebuild_redoing(&mut self, rebuild: bool, redo: Option<crate::prebuild::StepKind>) {
-        let (Some(runtime), Some(key)) = (self.d.facts.paths.runtime_exe.clone(), self.d.key.clone()) else {
-            self.message = Some((
-                "No runtime victory.exe: pick one under Paths on the Launch page.".into(),
-                RED,
-            ));
-            return;
+    fn game_page_ui(&mut self, ui: &mut egui::Ui) {
+        let fixed = crate::gamepage::Fixed {
+            env: &self.d.plan.env,
+            args: &self.d.plan.args,
         };
-        if self.d.steps.is_empty() {
-            self.message = Some((
-                "No game exe: pick your dump under Paths on the Launch page.".into(),
-                RED,
-            ));
-            return;
+        if let Some(m) = self.game_page.ui(ui, &self.d.facts.paths.data_dir, &fixed, self.game.is_some()) {
+            self.message = Some(m);
+            // The start options feed the plan (console, stream budget).
+            self.rederive();
         }
-        let mut pb = Prebuild::new(
-            runtime,
-            self.d.plan.workdir.clone(),
-            self.d.plan.prebuild_env(),
-            key,
-            self.d.steps.clone(),
-            &self.state,
-            rebuild,
-            self.wake.clone(),
-        );
-        if let Some(kind) = redo {
-            pb.redo(kind);
-        }
-        pb.start(&mut self.state);
-        self.prebuild = Some(pb);
-        self.tab = Tab::Prebuild;
     }
 
     fn start_game(&mut self) {
-        match session::start_launch(&self.d, &self.user, self.wake.clone()) {
+        // Game settings not saved yet go with this launch.
+        if self.game_page.dirty() {
+            if let Err(e) = self.game_page.save(&self.d.facts.paths.data_dir) {
+                self.message = Some((format!("Game settings not saved: {e}"), RED));
+                return;
+            }
+            self.rederive();
+        }
+        match session::start_launch(&self.d, self.wake.clone()) {
             Ok((r, log, notes)) => {
                 self.game_log.clear();
                 self.game_log.extend(notes);
-                self.game_log.push(format!(
-                    "> {}",
-                    self.d.plan.preview().lines().last().unwrap_or_default()
-                ));
+                self.game_log.push(format!("> {}", self.d.plan.command()));
                 if !r.discarded.is_empty() {
                     self.game_log
                         .push(format!("Discarded inherited values for {}.", r.discarded.join(", ")));
                 }
                 self.game_log_file = Some(log);
                 self.game_exit = None;
-                self.run_pipelines = None;
                 self.game = Some(r);
                 self.state.launches += 1;
                 let _ = self.state.save();
-                self.message = Some(("Game started.".into(), GREEN));
+                self.message = Some((
+                    if self.cache_filled() {
+                        "Game started.".into()
+                    } else {
+                        "Game started. The first start compiles every pipeline before you can play (7-15 min, the \
+                         counter at the top of its window): leave it running."
+                            .into()
+                    },
+                    GREEN,
+                ));
             }
             Err(e) => self.message = Some((format!("Launch failed: {e}"), RED)),
         }
     }
 
     fn poll(&mut self) {
-        if let Some(pb) = &mut self.prebuild {
-            pb.poll(&mut self.state);
-            if let RunnerState::Done { complete } = pb.state
-                && self.launch_after_prebuild
-            {
-                self.launch_after_prebuild = false;
-                if complete {
-                    self.rederive();
-                    self.start_game();
-                    self.tab = Tab::Launch;
-                }
-            }
-        }
         if let Some(g) = &self.game {
             while let Ok(ev) = g.rx.try_recv() {
                 match ev {
-                    Event::Line(l) => {
-                        if let Some(p) = crate::prebuild::pipelines_of_run(&l) {
-                            self.run_pipelines = Some(p);
-                        }
-                        self.game_log.push(l);
-                    }
+                    Event::Line(l) => self.game_log.push(l),
                     Event::Exit(code) => self.game_exit = Some(code),
                 }
             }
@@ -253,76 +262,120 @@ impl LauncherApp {
             && self.game.is_some()
         {
             self.game = None;
-            self.message = Some(match self.compiled_in_game() {
-                Some(n) => (
-                    format!(
-                        "Game exited with code {}. It compiled {n} shader pipelines itself: that is the stutter and \
-                         the low frame rate. Run the native pre-build before the next launch.",
-                        exit_text(code)
-                    ),
-                    ORANGE,
-                ),
-                None => (
-                    format!("Game exited with code {}", exit_text(code)),
-                    if code == Some(0) { GREEN } else { ORANGE },
-                ),
-            });
+            self.message = Some((
+                format!("Game exited with code {}", exit_text(code)),
+                if code == Some(0) { GREEN } else { ORANGE },
+            ));
+            // The game menu may have changed its start options.
+            self.rederive();
         }
-        // Offer / auto-run the pre-build before the first launch when the runtime or driver changed.
-        if !self.auto_checked {
-            self.auto_checked = true;
-            if !self.store_complete() && self.d.key.is_some() && !self.d.steps.is_empty() {
-                if self.guide.is_none() {
-                    self.guide = Some(GUIDE_PREBUILD);
+        if let Some(job) = &self.copy
+            && let Some(done) = job.progress().done
+        {
+            self.message = Some(match done {
+                Ok(what) => (format!("{} imported: {what}.", job.what), GREEN),
+                Err(e) => (format!("{} not imported: {e}", job.what), ORANGE),
+            });
+            self.copy = None;
+            self.rederive();
+        }
+    }
+
+    fn copying(&self) -> bool {
+        self.copy.as_ref().is_some_and(|j| !j.finished())
+    }
+
+    /// Starts a copy, unless one runs or the game does.
+    fn start_copy(&mut self, what: &str, items: Vec<CopyItem>) {
+        if self.copying() || self.game.is_some() {
+            return;
+        }
+        self.copy = Some(CopyJob::start(what, items, self.wake.clone()));
+    }
+
+    /// The earlier install to import from: a path field, Browse, and what the folder is.
+    /// The root of the earlier install, or why not.
+    fn install_folder_row(&mut self, ui: &mut egui::Ui) -> Result<PathBuf, String> {
+        ui.label(RichText::new("Earlier install (the folder with bin\\ and data\\)").color(MUTED));
+        let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(theme::small("Browse…")).clicked() {
+                let mut dlg = rfd::FileDialog::new();
+                let start = self.install_folder.clone().or_else(|| {
+                    std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Downloads"))
+                });
+                if let Some(s) = start.filter(|s| s.is_dir()) {
+                    dlg = dlg.set_directory(s);
                 }
-                if self.auto_prebuild && self.user.auto_prebuild {
-                    self.message = Some((
-                        "Native pre-build started: the store is not complete for this runtime + driver.".into(),
-                        YELLOW,
-                    ));
-                    self.start_prebuild(false);
-                } else {
-                    self.message = Some((
-                        "The native pre-build is not complete: run it before launching.".into(),
-                        YELLOW,
-                    ));
+                if let Some(p) = dlg.pick_folder() {
+                    self.install_folder = Some(p);
                 }
             }
+            let mut text = self.install_folder.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+            let w = ui.available_width();
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut text)
+                        .hint_text("pick its folder with Browse, or paste its path")
+                        .desired_width(w),
+                )
+                .changed()
+            {
+                self.install_folder = (!text.trim().is_empty()).then(|| PathBuf::from(text.trim()));
+            }
+        });
+        let root = match &self.install_folder {
+            Some(p) => crate::gamedata::install_root(p),
+            None => Err("no folder chosen".into()),
+        };
+        match &root {
+            Ok(r) => check_label(ui, &Check::Ok(format!("earlier install at {}", r.display()))),
+            Err(e) => check_label(ui, &Check::Warn(e.clone())),
         }
+        root
     }
 
-    /// Pipelines the last game run compiled itself, when that many that the
-    /// pre-build is offered.
-    fn compiled_in_game(&self) -> Option<u64> {
-        self.run_pipelines
-            .map(|(_, compiled)| compiled)
-            .filter(|&n| n >= crate::prebuild::IN_GAME_COMPILES_OFFER)
-    }
-
-    /// The pre-build after a run that compiled many pipelines in game: all
-    /// of it when the store is not complete, else its pipelines' step again
-    /// (`warm --all` makes the ones the run recorded).
-    fn prebuild_after_run(&mut self) {
-        self.run_pipelines = None;
-        if self.store_complete() {
-            self.start_prebuild_redoing(false, Some(crate::prebuild::StepKind::Warm));
+    /// The running copy's progress bar and Cancel, if one runs.
+    fn copy_progress(&mut self, ui: &mut egui::Ui) {
+        let Some(job) = &self.copy else { return };
+        let p = job.progress();
+        let text = if p.bytes_total == 0 && p.done.is_none() {
+            "counting the files…".to_owned()
         } else {
-            self.start_prebuild(false);
-        }
+            format!(
+                "{}: {} of {} files, {:.1} of {:.1} GB",
+                job.what,
+                p.files_done,
+                p.files_total,
+                p.bytes_done as f64 / (1u64 << 30) as f64,
+                p.bytes_total as f64 / (1u64 << 30) as f64
+            )
+        };
+        ui.add(
+            egui::ProgressBar::new(p.fraction())
+                .text(RichText::new(text).monospace())
+                .fill(if p.bytes_total == 0 { theme::BAR_FILL_LO } else { theme::BAR_FILL_HI })
+                .corner_radius(0)
+                .desired_height(20.0)
+                .animate(p.bytes_total == 0),
+        );
+        ui.horizontal(|ui| {
+            if ui.add(theme::button_in("Cancel", RED)).clicked() {
+                job.cancel();
+            }
+            ui.add(egui::Label::new(RichText::new(&p.current).small().monospace().color(FAINT)).truncate());
+        });
     }
 
-    fn prebuild_running(&self) -> bool {
-        self.prebuild.as_ref().is_some_and(Prebuild::is_running)
-    }
-
-    /// The path checks, in the Paths section's order.
-    fn path_checks(&self) -> [Check; 4] {
+    /// The path checks, in the Paths section's order: game, runtime, FidelityFX, data, cache.
+    fn path_checks(&self) -> [Check; 5] {
         let p = &self.d.facts.paths;
         [
             check_game_exe(p.game_exe.as_deref()),
-            check_runtime_exe(p.runtime_exe.as_deref()),
-            check_fidelityfx(p.fidelityfx_dir.as_deref()).0,
-            check_cache_dir(&p.effective_cache_dir()),
+            check_runtime_exe(p.runtime_exe.as_deref(), self.d.runtime_version.as_deref()),
+            check_fidelityfx(p.fidelityfx_dir.as_deref()).check,
+            check_dir(&p.data_dir),
+            check_dir(&p.cache_dir),
         ]
     }
 
@@ -333,6 +386,32 @@ impl LauncherApp {
     }
 }
 
+impl LauncherApp {
+    /// `--screenshot`: a few frames for the layout to settle, the picture, then close.
+    fn take_shot(&mut self, ctx: &egui::Context) {
+        let Some((shot, frames, saved)) = &mut self.shot else {
+            return;
+        };
+        *frames += 1;
+        ctx.request_repaint();
+        if *frames == 30 {
+            let (path, saved, wake) = (shot.path.clone(), saved.clone(), ctx.clone());
+            ctx.request_screenshot(move |img| {
+                let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                match write_png(&path, img.size[0], img.size[1], &rgba) {
+                    Ok(()) => println!("saved {}", path.display()),
+                    Err(e) => eprintln!("{}: {e}", path.display()),
+                }
+                saved.store(true, std::sync::atomic::Ordering::SeqCst);
+                wake.request_repaint();
+            });
+        }
+        if saved.load(std::sync::atomic::Ordering::SeqCst) || *frames > 600 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
 fn exit_text(code: Option<i32>) -> String {
     code.map_or("?".into(), |c| format!("{c} (0x{:08X})", c as u32))
 }
@@ -340,65 +419,64 @@ fn exit_text(code: Option<i32>) -> String {
 impl eframe::App for LauncherApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
-        if self.prebuild_running() || self.game.is_some() {
+        if self.game.is_some() || self.copying() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
 
+        theme::paint_ground(ui.ctx());
+
         egui::Panel::top("top")
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::GRAPH_BG)
-                    .stroke(Stroke::new(1.0, BORDER))
-                    .inner_margin(egui::Margin::symmetric(14, 8)),
-            )
+            .show_separator_line(false)
+            .frame(egui::Frame::new().inner_margin(egui::Margin {
+                left: 22,
+                right: 18,
+                top: 14,
+                bottom: 10,
+            }))
             .show(ui, |ui| self.header(ui));
 
         egui::Panel::bottom("status")
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::GRAPH_BG)
-                    .inner_margin(egui::Margin::symmetric(14, 4)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| match &self.message {
-                    Some((m, c)) => {
-                        ui.label(RichText::new(m).color(*c));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✖").on_hover_text("Dismiss").clicked() {
-                                self.message = None;
-                            }
-                        });
-                    }
-                    None => {
-                        ui.label(
-                            RichText::new(format!("settings: {}", settings::settings_path().display()))
-                                .small()
-                                .color(FAINT),
-                        );
-                    }
-                });
-            });
+            .show_separator_line(false)
+            .frame(egui::Frame::new().inner_margin(egui::Margin {
+                left: 22,
+                right: 18,
+                top: 8,
+                bottom: 10,
+            }))
+            .show(ui, |ui| self.footer(ui));
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::same(12)))
+            .frame(egui::Frame::new().inner_margin(egui::Margin {
+                left: 22,
+                right: 18,
+                top: 6,
+                bottom: 0,
+            }))
             .show(ui, |ui| match self.tab {
                 Tab::Launch => self.launch_page(ui),
-                Tab::Prebuild => self.prebuild_page(ui),
+                Tab::Game => self.game_page_ui(ui),
+                Tab::FirstStart => self.first_start_page(ui),
                 Tab::Hardware => self.hardware_page(ui),
                 Tab::Contact => self.contact_page(ui),
             });
         let ctx = ui.ctx().clone();
         self.guide_window(&ctx);
+        if self.guide.is_none() {
+            self.import_window(&ctx);
+        }
 
         // Persist and re-plan on any change.
         let now = toml::to_string(&self.user).unwrap_or_default();
         if now != self.saved {
             self.saved = now;
-            if let Err(e) = self.user.save() {
+            if self.shot.is_none()
+                && let Err(e) = self.user.save()
+            {
                 self.message = Some((format!("Saving settings failed: {e}"), RED));
             }
             self.rederive();
         }
+        self.take_shot(&ctx);
     }
 }
 
@@ -415,11 +493,6 @@ fn check_color(c: &Check) -> Color32 {
 
 fn guide_text(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).color(WHITE)).wrap());
-    ui.add_space(4.0);
-}
-
-fn guide_warning(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(RichText::new(format!("⚠ {text}")).color(ORANGE)).wrap());
     ui.add_space(4.0);
 }
 
@@ -442,13 +515,13 @@ fn path_row(
     let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
     ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if ui
-            .small_button("auto")
+            .add(theme::small("auto"))
             .on_hover_text("Use the discovered path")
             .clicked()
         {
             *value = None;
         }
-        if ui.small_button("Browse…").clicked() {
+        if ui.add(theme::small("Browse…")).clicked() {
             let mut dlg = rfd::FileDialog::new();
             if let Some(start) = value.as_ref().or(discovered) {
                 let dir = if folder {
@@ -488,20 +561,20 @@ fn segmented<T: PartialEq + Copy>(
 ) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let last = options.len().saturating_sub(1);
         for (i, v) in options.iter().copied().enumerate() {
             let sel = *value == v;
-            let r = 5;
-            let corners = CornerRadius {
-                nw: if i == 0 { r } else { 0 },
-                sw: if i == 0 { r } else { 0 },
-                ne: if i == last { r } else { 0 },
-                se: if i == last { r } else { 0 },
-            };
-            let button = egui::Button::new(RichText::new(label(v)).color(if sel { WHITE } else { MUTED }))
-                .fill(if sel { BRAND } else { SURFACE_HI })
-                .stroke(Stroke::new(1.0, if sel { BRAND } else { BORDER }))
-                .corner_radius(corners);
+            if i > 0 {
+                ui.add_space(2.0);
+            }
+            let button = egui::Button::new(
+                RichText::new(label(v).to_uppercase())
+                    .font(theme::cond(15.0))
+                    .color(if sel { WHITE } else { theme::LILAC }),
+            )
+            .fill(if sel { BRAND } else { theme::veil(12) })
+            .stroke(Stroke::new(1.0, if sel { BRAND } else { theme::veil(26) }))
+            .corner_radius(CornerRadius::ZERO)
+            .min_size(egui::vec2(34.0, 0.0));
             let mut resp = ui.add(button);
             if !hint(v).is_empty() {
                 resp = resp.on_hover_text(hint(v));
@@ -513,31 +586,23 @@ fn segmented<T: PartialEq + Copy>(
     });
 }
 
-fn tri_segmented(ui: &mut egui::Ui, value: &mut Tri) {
-    segmented(ui, value, &Tri::ALL, Tri::label, |_| "");
-}
-
-fn fsr_hint(c: FsrChoice) -> &'static str {
-    match c {
-        FsrChoice::Auto => "The profile picks for this card and monitor.",
-        FsrChoice::Native1440 => "The title's 1440p at 1440p: FSR as anti-aliasing only, no upscale.",
-        _ => "",
-    }
-}
-
-fn placement_hint(c: PlacementChoice) -> &'static str {
-    match c {
-        PlacementChoice::Auto => "The launcher decides: vcache on a part with one V-Cache CCD, else not set.",
-        PlacementChoice::Runtime => "VICTORY_CPU_PLACEMENT=auto: the runtime decides.",
-        PlacementChoice::Vcache => "VICTORY_CPU_PLACEMENT=vcache",
-        PlacementChoice::Off => "VICTORY_CPU_PLACEMENT=off",
+fn frame_rate_label(r: u32) -> &'static str {
+    match r {
+        0 => "game menu",
+        30 => "30",
+        40 => "40",
+        60 => "60",
+        120 => "120",
+        240 => "240",
+        _ => "other",
     }
 }
 
 /// An on/off switch with its label (both clickable).
 fn switch(ui: &mut egui::Ui, on: &mut bool, label: impl Into<egui::WidgetText>) -> egui::Response {
     ui.horizontal(|ui| {
-        let size = egui::vec2(34.0, 18.0);
+        // The menu's switch: a capsule, red when on, the knob at that end.
+        let size = egui::vec2(38.0, 19.0);
         let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
         let text = ui.add(egui::Label::new(label).sense(Sense::click()));
         if resp.clicked() || text.clicked() {
@@ -548,16 +613,16 @@ fn switch(ui: &mut egui::Ui, on: &mut bool, label: impl Into<egui::WidgetText>) 
             let t = ui.ctx().animate_bool_responsive(resp.id, *on);
             let enabled = ui.is_enabled();
             let radius = rect.height() / 2.0;
-            let fill = if *on { BRAND } else { SURFACE_HI };
-            let fill = if enabled { fill } else { fill.gamma_multiply(0.5) };
             let hovered = resp.hovered() || text.hovered();
+            let fill = if *on {
+                BRAND
+            } else if hovered {
+                Color32::from_rgb(0x80, 0x80, 0x8C)
+            } else {
+                Color32::from_rgb(0x6A, 0x6A, 0x76)
+            };
+            let fill = if enabled { fill } else { fill.gamma_multiply(0.5) };
             ui.painter().rect_filled(rect, radius, fill);
-            ui.painter().rect_stroke(
-                rect,
-                radius,
-                Stroke::new(1.0, if *on || hovered { BRAND } else { BORDER }),
-                StrokeKind::Inside,
-            );
             let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
             ui.painter().circle_filled(
                 egui::pos2(x, rect.center().y),
@@ -570,35 +635,38 @@ fn switch(ui: &mut egui::Ui, on: &mut bool, label: impl Into<egui::WidgetText>) 
     .inner
 }
 
-/// A small pill: state at a glance. Clickable when `clickable`.
+/// A small tag: state at a glance, in its colour. Clickable when `clickable`.
 fn chip(ui: &mut egui::Ui, text: &str, color: Color32, clickable: bool) -> egui::Response {
-    let button = egui::Button::new(RichText::new(text).color(color).size(12.5))
-        .fill(color.gamma_multiply(0.12))
-        .stroke(Stroke::new(1.0, color.gamma_multiply(0.55)))
-        .corner_radius(11)
+    let button = egui::Button::new(RichText::new(text).color(color).size(12.0))
+        .fill(color.gamma_multiply(0.10))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.6)))
+        .corner_radius(0)
         .sense(if clickable { Sense::click() } else { Sense::hover() });
     ui.add(button)
 }
 
 /// A label column of fixed width, then the control(s).
 fn setting_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(118.0, ui.spacing().interact_size.y), Sense::hover());
+    let row = ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(132.0, ui.spacing().interact_size.y), Sense::hover());
         ui.painter().text(
             rect.left_center(),
             egui::Align2::LEFT_CENTER,
             label,
-            egui::FontId::proportional(13.5),
-            MUTED,
+            egui::FontId::proportional(12.5),
+            Color32::from_rgb(206, 207, 216),
         );
         add(ui);
     });
+    // The menu's thin line under the row.
+    let y = row.response.rect.bottom() + ui.spacing().item_spacing.y / 2.0;
+    ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, theme::veil(18)));
 }
 
 /// What `auto` (or the plan) came to, after a control.
 fn resolved(ui: &mut egui::Ui, text: impl Into<String>) {
     ui.add_space(6.0);
-    ui.label(RichText::new(format!("→ {}", text.into())).small().color(FAINT));
+    ui.label(RichText::new(format!("→ {}", text.into())).small().color(MUTED));
 }
 
 /// A folding card: a full-width clickable header with a one-line summary, the body under it.
@@ -617,14 +685,9 @@ fn fold(
     if force_open {
         state.set_open(true);
     }
-    let frame = egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(12, 6));
-    let inner = frame.show(ui, |ui| {
+    let inner = theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::click());
         if resp.clicked() {
             state.toggle(ui);
         }
@@ -646,7 +709,7 @@ fn fold(
             egui::pos2(rect.left() + 18.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             title.to_uppercase(),
-            egui::FontId::proportional(12.5),
+            theme::cond(21.0),
             WHITE,
         );
         // The summary, right-aligned and clipped so that it never runs into the title.
@@ -669,10 +732,11 @@ fn fold(
             ui.add_space(4.0);
         });
     });
+    theme::red_edge(ui, inner.response.rect);
     if force_open {
         inner.response.scroll_to_me(Some(egui::Align::TOP));
     }
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 }
 
 fn summary_color(s: &str) -> Color32 {
@@ -689,10 +753,9 @@ fn summary_color(s: &str) -> Color32 {
 
 fn log_view(ui: &mut egui::Ui, id: &str, lines: &[String], height: f32) {
     egui::Frame::new()
-        .fill(theme::GRAPH_BG)
-        .stroke(Stroke::new(1.0, BORDER))
+        .fill(theme::shade(150))
+        .stroke(Stroke::new(1.0, theme::veil(18)))
         .inner_margin(egui::Margin::same(6))
-        .corner_radius(4)
         .show(ui, |ui| {
             let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
             egui::ScrollArea::both()
@@ -708,7 +771,7 @@ fn log_view(ui: &mut egui::Ui, id: &str, lines: &[String], height: f32) {
                         } else if low.contains(" warn") {
                             YELLOW
                         } else if l.starts_with('>') {
-                            LABEL
+                            WHITE
                         } else {
                             Color32::from_rgb(200, 202, 212)
                         };
@@ -723,70 +786,118 @@ fn log_view(ui: &mut egui::Ui, id: &str, lines: &[String], height: f32) {
 
 impl LauncherApp {
     fn header(&mut self, ui: &mut egui::Ui) {
+        // The menu's title row: the mark, the name in condensed capitals; the build, the guide
+        // and the card at the right.
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(46.0, 24.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(46.0, 23.0), Sense::hover());
             theme::paint_mark(ui.painter(), rect);
             ui.add_space(4.0);
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.label(RichText::new("Victory").size(19.0).strong().color(WHITE));
-            ui.label(RichText::new("X").size(19.0).strong().color(BRAND));
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.add_space(28.0);
-            let store = self.store_status();
-            let store_dot = match &store {
-                Some(s) if s.is_complete() => GREEN,
-                Some(_) if self.prebuild_running() => YELLOW,
-                Some(_) => ORANGE,
-                None => RED,
-            };
-            for (tab, label) in [
-                (Tab::Launch, "Launch"),
-                (Tab::Prebuild, "Native pre-build"),
-                (Tab::Hardware, "Hardware"),
-                (Tab::Contact, "Contact"),
-            ] {
-                let sel = self.tab == tab;
-                let resp = ui.add(
-                    egui::Button::new(RichText::new(label).size(14.0).color(if sel { WHITE } else { MUTED }))
-                        .frame(false)
-                        .min_size(egui::vec2(0.0, 30.0)),
-                );
-                if sel {
-                    let r = resp.rect;
-                    ui.painter().hline(
-                        r.left() + 4.0..=r.right() - 4.0,
-                        r.bottom() + 5.0,
-                        Stroke::new(2.0, BRAND),
-                    );
-                }
-                if tab == Tab::Prebuild {
-                    // The store's state as a dot on its tab.
-                    let p = egui::pos2(resp.rect.right() - 1.0, resp.rect.top() + 7.0);
-                    ui.painter().circle_filled(p, 3.5, store_dot);
-                }
-                if resp.clicked() {
-                    self.tab = tab;
-                }
-                ui.add_space(6.0);
-            }
+            ui.label(RichText::new("VICTORYX LAUNCHER").font(theme::cond(31.0)).color(WHITE));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(settings::build_text()).color(MUTED))
+                ui.label(RichText::new(settings::build_text().to_uppercase()).font(theme::cond(16.0)).color(MUTED))
                     .on_hover_text("This launcher's build. Say it when you report a problem.");
+                ui.add_space(4.0);
                 if ui
-                    .button("Guide")
-                    .on_hover_text("The walkthrough: paths, the native pre-build, settings, play.")
+                    .add(theme::button("GUIDE"))
+                    .on_hover_text("The walkthrough: paths, the first start, settings, play.")
                     .clicked()
                 {
                     self.guide = Some(0);
                 }
+                ui.add_space(4.0);
                 if let Some(g) = self.hw.gpu() {
-                    ui.label(RichText::new(&g.name).color(FAINT));
+                    ui.label(RichText::new(&g.name).small().color(FAINT));
                 }
                 if self.game.is_some() {
                     chip(ui, "● Game running", GREEN, false);
                 }
             });
         });
+        ui.add_space(8.0);
+        // The menu's tab strip. Whether the cache holds pipelines yet, as a dot on First start.
+        let first_dot = if self.cache_filled() { GREEN } else { ORANGE };
+        let tabs = [
+            (Tab::Launch, "Launch"),
+            (Tab::Game, "Game settings"),
+            (Tab::FirstStart, "First start"),
+            (Tab::Hardware, "Hardware"),
+            (Tab::Contact, "Contact"),
+        ];
+        let strip: Vec<(&str, Option<String>, Option<Color32>)> = tabs
+            .iter()
+            .map(|&(t, label)| (label, None, (t == Tab::FirstStart).then_some(first_dot)))
+            .collect();
+        let active = tabs.iter().position(|&(t, _)| t == self.tab).unwrap_or(0);
+        if let Some(i) = theme::tab_strip(ui, &strip, active, 19.0, 27.0) {
+            self.tab = tabs[i].0;
+        }
+    }
+
+    /// The menu's foot: what just happened at the left (or where the settings are kept), the
+    /// state as key hints at the right.
+    fn footer(&mut self, ui: &mut egui::Ui) {
+        // As high as last frame's (a long message wraps), so that the hints sit in its middle.
+        let id = ui.scope_id().with("foot-height");
+        let height = ui.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(24.0).max(24.0);
+        let row = egui::vec2(ui.available_width(), height);
+        let shown = ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let blockers = session::launch_blockers(&self.d);
+            let (word, color, tip) = if self.game.is_some() {
+                ("running", GREEN, "The game is running.".to_owned())
+            } else if blockers.is_empty() {
+                ("ready", WHITE, "LAUNCH starts it.".to_owned())
+            } else {
+                ("blocked", RED, format!("Cannot launch: {}", blockers.join("; ")))
+            };
+            theme::key_hint(ui, "Game", word, color).on_hover_text(tip);
+            ui.add_space(22.0);
+            let checks = self.path_checks();
+            let bad = checks.iter().filter(|c| matches!(c, Check::Bad(_))).count();
+            let warn = checks.iter().filter(|c| matches!(c, Check::Warn(_))).count();
+            let (word, color) = match (bad, warn) {
+                (0, 0) => ("found".to_owned(), WHITE),
+                (0, w) => (format!("{w} to check"), YELLOW),
+                (b, _) => (format!("{b} missing"), RED),
+            };
+            theme::key_hint(ui, "Paths", &word, color)
+                .on_hover_text(checks.iter().map(Check::text).collect::<Vec<_>>().join("\n"));
+            ui.add_space(22.0);
+            let (word, color) = if self.cache_filled() {
+                ("cached", WHITE)
+            } else {
+                ("first start", ORANGE)
+            };
+            theme::key_hint(ui, "Pipelines", word, color)
+                .on_hover_text(format!("The runtime's cache: {}", self.d.facts.paths.cache_dir.display()));
+            ui.add_space(22.0);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| match &self.message {
+                Some((m, c)) => {
+                    let room = egui::vec2((ui.available_width() - 34.0).max(80.0), 0.0);
+                    ui.allocate_ui_with_layout(room, egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.add(egui::Label::new(RichText::new(m).color(*c)).wrap());
+                    });
+                    if ui
+                        .add(egui::Button::new(RichText::new("✖").color(MUTED)).frame(false))
+                        .on_hover_text("Dismiss")
+                        .clicked()
+                    {
+                        self.message = None;
+                    }
+                }
+                None => {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("settings: {}", settings::settings_path().display()))
+                                .small()
+                                .color(FAINT),
+                        )
+                        .truncate(),
+                    );
+                }
+            });
+        });
+        let used = shown.response.rect.height();
+        ui.ctx().data_mut(|d| d.insert_temp(id, used));
     }
 }
 
@@ -830,11 +941,7 @@ impl LauncherApp {
                 .show(ui, |ui| {
                     self.quick_card(ui);
                     self.extra_card(ui);
-                    self.graphics_fold(ui);
-                    self.input_fold(ui);
-                    self.prebuild_fold(ui);
                     self.paths_fold(ui);
-                    self.addon_fold(ui);
                     self.diagnostics_fold(ui);
                 });
         });
@@ -844,41 +951,29 @@ impl LauncherApp {
 
     fn launch_bar(&mut self, ui: &mut egui::Ui) {
         let blockers = session::launch_blockers(&self.d);
-        let status = self.store_status();
-        let complete = status.as_ref().is_some_and(StoreStatus::is_complete);
         let running = self.game.is_some();
-        let can_paths = blockers.is_empty() && !running && !self.prebuild_running();
+        let can = blockers.is_empty() && !running;
+        let first = !self.cache_filled();
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
                 // The one big button.
-                let (label, enabled, hint) = if running {
-                    ("■  GAME RUNNING", false, "The game is running.")
-                } else if complete || self.override_gate {
-                    ("▶  LAUNCH", can_paths, "Start the game with the settings below.")
+                let (label, hint) = if running {
+                    ("■  GAME RUNNING", "The game is running.")
                 } else {
-                    (
-                        "▶  PRE-BUILD, THEN LAUNCH",
-                        can_paths && !self.d.steps.is_empty(),
-                        "Launch is blocked until the pre-built store is complete for this runtime exe and GPU driver; \
-                         this runs the native pre-build and starts the game when it completes.",
-                    )
+                    ("▶  LAUNCH", "Start the game with the settings below.")
                 };
-                let button = egui::Button::new(RichText::new(label).size(17.0).strong().color(WHITE))
-                    .fill(if enabled { BRAND } else { SURFACE_HI })
-                    .stroke(Stroke::new(1.0, if enabled { BRAND } else { BORDER }))
-                    .corner_radius(6)
-                    .min_size(egui::vec2(230.0, 46.0));
-                let mut resp = ui.add_enabled(enabled, button).on_hover_text(hint);
+                let button = theme::primary(label, 26.0).min_size(egui::vec2(230.0, 48.0));
+                let mut resp = ui.add_enabled(can, button).on_hover_text(hint);
                 if !blockers.is_empty() {
                     resp = resp.on_disabled_hover_text(format!("Cannot launch: {}", blockers.join("; ")));
                 }
                 let launch = resp.clicked();
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
-                    ui.horizontal_wrapped(|ui| self.state_chips(ui, &status, complete));
+                    ui.horizontal_wrapped(|ui| self.state_chips(ui));
                     ui.horizontal(|ui| {
                         if running
-                            && ui.button(RichText::new("■ Stop game").color(RED)).clicked()
+                            && ui.add(theme::button_in("■ Stop game", RED)).clicked()
                             && let Some(g) = &self.game
                         {
                             g.cancel();
@@ -890,57 +985,24 @@ impl LauncherApp {
                                     .color(if code == Some(0) { GREEN } else { ORANGE }),
                             );
                         }
-                        if self.override_gate && !complete {
+                        if first && !running {
                             ui.label(
-                                RichText::new("launching without a complete pre-build (override on)")
-                                    .small()
-                                    .color(ORANGE),
+                                RichText::new(
+                                    "first start: every pipeline is compiled before play (7-15 min, the counter at \
+                                     the top of the game's window)",
+                                )
+                                .small()
+                                .color(YELLOW),
                             );
                         }
                     });
                 });
                 if launch {
-                    if complete || self.override_gate {
-                        self.start_game();
-                    } else {
-                        self.launch_after_prebuild = true;
-                        self.start_prebuild(false);
-                    }
+                    self.start_game();
                 }
             });
             for b in &blockers {
                 ui.label(RichText::new(format!("✖ cannot launch: {b}")).color(RED));
-            }
-            if let Some(n) = self.compiled_in_game()
-                && !running
-                && !self.prebuild_running()
-            {
-                let mut go = false;
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "⚠ The last run compiled {n} shader pipelines in game (the stutter and the low frame \
-                             rate). The native pre-build makes them before the next launch."
-                        ))
-                        .color(ORANGE),
-                    );
-                    go = ui
-                        .add_enabled(
-                            can_paths && !self.d.steps.is_empty(),
-                            egui::Button::new(RichText::new("Run native pre-build").strong()),
-                        )
-                        .on_hover_text(
-                            "The whole pre-build when it is not complete for this runtime and driver; else its \
-                             pipelines' step again, which makes the pipelines the run recorded.",
-                        )
-                        .clicked();
-                    if ui.small_button("Dismiss").clicked() {
-                        self.run_pipelines = None;
-                    }
-                });
-                if go {
-                    self.prebuild_after_run();
-                }
             }
             if !self.d.plan.warnings.is_empty() {
                 let id = ui.make_persistent_id("warnings");
@@ -979,7 +1041,7 @@ impl LauncherApp {
                     {
                         st.toggle(ui);
                     }
-                    if ui.small_button("Copy").on_hover_text("Copy the whole output").clicked() {
+                    if ui.add(theme::small("Copy")).on_hover_text("Copy the whole output").clicked() {
                         ui.ctx().copy_text(self.game_log.join("\n"));
                         self.message = Some(("Game output copied.".into(), GREEN));
                     }
@@ -992,22 +1054,21 @@ impl LauncherApp {
         });
     }
 
-    fn state_chips(&mut self, ui: &mut egui::Ui, status: &Option<StoreStatus>, complete: bool) {
-        // The pre-built store.
-        let (t, c) = match status {
-            Some(_) if complete => ("✔ Store ready".to_owned(), GREEN),
-            Some(_) if self.prebuild_running() => ("◌ Pre-building…".to_owned(), YELLOW),
-            Some(_) => ("● Store incomplete".to_owned(), ORANGE),
-            None => ("✖ No runtime".to_owned(), RED),
+    fn state_chips(&mut self, ui: &mut egui::Ui) {
+        // The runtime's cache: the first start fills it.
+        let (t, c) = if self.cache_filled() {
+            ("✔ Pipelines cached".to_owned(), GREEN)
+        } else {
+            ("● First start ahead".to_owned(), ORANGE)
         };
-        let tip = status
-            .as_ref()
-            .map_or("No runtime victory.exe: pick one under Paths.".into(), |s| s.text());
         if chip(ui, &t, c, true)
-            .on_hover_text(format!("Native pre-build: {tip}\nClick for the pre-build page."))
+            .on_hover_text(format!(
+                "The runtime's cache: {}\nClick for the first start page (and importing a cache).",
+                self.d.facts.paths.cache_dir.display()
+            ))
             .clicked()
         {
-            self.tab = Tab::Prebuild;
+            self.tab = Tab::FirstStart;
         }
         // Paths.
         let checks = self.path_checks();
@@ -1027,24 +1088,16 @@ impl LauncherApp {
         }
         // What the profile came to.
         let d = &self.d.plan.decisions;
-        let mut profile = vec![console_name(self.d.plan.console.arg()).to_owned()];
-        profile.push(d.fsr.map_or("FSR off".into(), |p| format!("FSR {}", p.name())));
-        if d.frame_generation {
-            profile.push("frame gen".into());
+        let mut profile = vec![d.console.name().to_owned()];
+        if let Some(mb) = d.stream_budget {
+            profile.push(format!("stream {mb} MB"));
         }
-        if self.user.overlay {
-            profile.push("overlay".into());
-        }
-        chip(ui, &profile.join(" · "), LABEL, false)
+        profile.push(match self.user.frame_rate {
+            0 => "fps: game menu".to_owned(),
+            n => format!("{n} fps"),
+        });
+        chip(ui, &profile.join(" · "), WHITE, false)
             .on_hover_text("What the settings come to for this PC (auto resolved).");
-    }
-}
-
-fn console_name(arg: &str) -> &str {
-    match arg {
-        "series-x" => "Series X",
-        "series-s" => "Series S",
-        other => other,
     }
 }
 
@@ -1060,34 +1113,19 @@ enum LineEdit {
 impl LauncherApp {
     fn quick_card(&mut self, ui: &mut egui::Ui) {
         let d = &self.d.plan.decisions;
-        let console_res = console_name(self.d.plan.console.arg()).to_owned();
-        let series_s_note = self
-            .d
-            .plan
-            .notes
-            .iter()
-            .find(|n| n.starts_with("Series S (low-end)"))
-            .cloned();
-        let fsr_res = match (d.fsr, d.fsr_output) {
-            (Some(p), Some((w, h))) => format!("FSR {} to {w}x{h}", p.name()),
-            (Some(p), None) => format!("FSR {}", p.name()),
-            (None, _) => "off".into(),
+        let console_res = match (self.user.console, d.console_arg) {
+            (ConsoleChoice::Auto, None) if self.d.facts.start.contains_key("console") => {
+                format!("{} (the game menu's choice)", d.console.name())
+            }
+            _ => d.console.name().to_owned(),
         };
-        let fsr_on = d.fsr.is_some();
-        let fg_res = d.frame_generation;
-        let low_mem_res = d.low_memory;
-        let mem_budget_res = d.mem_budget;
-        let nvidia = crate::profile::nvidia(&self.hw);
-        let dlss_res = if !self.d.facts.streamline_dll {
-            "off: no Streamline folder (Paths)"
-        } else if !fsr_on {
-            "off: needs FSR on"
-        } else {
-            "takes FSR's upscalings"
+        let budget_res = match d.stream_budget {
+            Some(mb) => format!("--stream-budget {mb}"),
+            None if self.user.stream_budget == BudgetChoice::Auto && self.d.facts.start.contains_key("stream_budget") => {
+                "the game menu's start option".to_owned()
+            }
+            None => format!("the console's own ({} MB)", d.console.own_stream_budget()),
         };
-        let placement_res = d
-            .placement
-            .map_or("not set".to_owned(), |p| format!("VICTORY_CPU_PLACEMENT={p}"));
         let u = &mut self.user;
         theme::card(ui, |ui| {
             theme::heading(ui, "Play");
@@ -1101,93 +1139,64 @@ impl LauncherApp {
                 );
                 resolved(ui, console_res);
             });
-            if let Some(note) = series_s_note {
-                ui.horizontal(|ui| {
-                    ui.add_space(126.0);
-                    ui.add(egui::Label::new(RichText::new(note).small().color(MUTED)).wrap());
-                });
-            }
-            setting_row(ui, "FSR", |ui| {
-                segmented(ui, &mut u.fsr, &FsrChoice::ALL, FsrChoice::label, fsr_hint);
-            });
-            setting_row(ui, "", |ui| resolved(ui, fsr_res));
-            setting_row(ui, "Frame gen", |ui| {
-                ui.add_enabled_ui(!u.addon_amdnr, |ui| {
-                    switch(ui, &mut u.frame_generation, "FSR frame generation");
-                })
-                .response
-                .on_disabled_hover_text(
-                    "Forced off while the AMD-NR add-on is on: it brings its own frame generation, and the two would \
-                     fight over the swap chain.",
-                );
-                if u.frame_generation && !fsr_on {
-                    resolved(ui, "off: needs FSR on");
-                } else {
-                    resolved(ui, if fg_res { "on" } else { "off" });
+            setting_row(ui, "Stream budget", |ui| {
+                segmented(ui, &mut u.stream_budget, &BudgetChoice::ALL, BudgetChoice::label, BudgetChoice::hint);
+                if u.stream_budget == BudgetChoice::Custom {
+                    ui.add_space(6.0);
+                    ui.add(egui::DragValue::new(&mut u.stream_budget_mb).range(500..=6236).speed(50.0).suffix(" MB"));
                 }
+                resolved(ui, budget_res);
             });
-            setting_row(ui, "Frame rate", |ui| {
-                switch(ui, &mut u.frame_interval_60, "Above 30 fps (16.667 ms interval)");
-            });
-            setting_row(ui, "Startup", |ui| {
-                switch(ui, &mut u.skip_intro, "Skip the startup videos (not cutscenes)").on_hover_text(
-                    "Reaches the world about 20 s sooner. In the runs of 2026-11-29 the first minutes in the world \
-                     stuttered 2-3x more with it on (the same memory work, Windows' mapping calls 3-4x slower), \
-                     so it is off by default.",
-                );
-            });
-            if nvidia {
-                setting_row(ui, "NVIDIA", |ui| {
-                    switch(ui, &mut u.nvidia_water_light_off, "Water light off (no dark tiles, faster)");
-                });
-                setting_row(ui, "", |ui| {
-                    switch(ui, &mut u.nvidia_loops_wave, "Wave32 loop fix (experimental)");
-                });
-                setting_row(ui, "", |ui| {
-                    switch(ui, &mut u.nvidia_dlss, "DLSS upscaling (experimental)").on_hover_text(
-                        "DLSS Super Resolution through NVIDIA Streamline does FSR's upscalings (FSR stays on as the                          fallback). Needs the Streamline SDK's bin\x64 folder (Paths).",
-                    );
-                    if u.nvidia_dlss || u.nvidia_dlss_framegen {
-                        resolved(ui, dlss_res);
+            setting_row(ui, "Frame-rate cap", |ui| {
+                segmented(ui, &mut u.frame_rate, &FRAME_RATES, frame_rate_label, |r| {
+                    if r == 0 {
+                        "VICTORYX_FRAME_RATE not set: the cap chosen in the game menu (F10)."
+                    } else {
+                        "VICTORYX_FRAME_RATE: wins over the game menu's cap. 60 by default."
                     }
                 });
-                setting_row(ui, "", |ui| {
-                    switch(ui, &mut u.nvidia_dlss_framegen, "DLSS frame generation (RTX 40+, experimental)")
-                        .on_hover_text("DLSS Frame Generation in place of FSR's, fed from the same upscalings.");
+            });
+            setting_row(ui, "Intro", |ui| {
+                switch(ui, &mut u.intro_video, "Keep the game's intro video").on_hover_text(
+                    "Off: the title gets -skipToIIS, as the default start passes it. VICTORYX_SKIP_INTRO is never set: runs \
+                     with it froze the card after the world loaded.",
+                );
+            });
+            setting_row(ui, "Window", |ui| {
+                segmented(ui, &mut u.display_mode, &DisplayChoice::ALL, DisplayChoice::label, |c| match c {
+                    DisplayChoice::Game => "Not set: as the game menu (F10) left it; Alt+Enter switches in game.",
+                    _ => "VICTORYX_DISPLAY_MODE at the start.",
                 });
-            }
-            setting_row(ui, "Overlay", |ui| {
-                switch(ui, &mut u.overlay, "Performance overlay (F3 toggles in game)");
             });
-            ui.add_space(2.0);
-            ui.separator();
-            ui.add_space(2.0);
-            setting_row(ui, "CPU placement", |ui| {
-                segmented(
-                    ui,
-                    &mut u.cpu_placement,
-                    &PlacementChoice::ALL,
-                    PlacementChoice::label,
-                    placement_hint,
-                );
+            setting_row(ui, "Perf overlay", |ui| {
+                segmented(ui, &mut u.perf_overlay, &Pick::ALL, Pick::label, |p| match p {
+                    Pick::Game => "Not set: the game menu's start option (F10). F9 shows it in game.",
+                    _ => "VICTORYX_PERF_OVERLAY: the performance panel from the start.",
+                });
             });
-            setting_row(ui, "", |ui| resolved(ui, placement_res));
-            setting_row(ui, "Low-memory", |ui| {
-                tri_segmented(ui, &mut u.low_memory);
-                resolved(
-                    ui,
-                    format!("{} (auto: on below 48 GB RAM)", if low_mem_res { "on" } else { "off" }),
-                );
+            // Input apart from the picture: a gap, as between the menu's groups.
+            ui.add_space(12.0);
+            setting_row(ui, "Button prompts", |ui| {
+                segmented(ui, &mut u.prompts, &PromptsChoice::ALL, PromptsChoice::label, |p| match p {
+                    PromptsChoice::Game => "Not set: the game menu's start option (F10).",
+                    PromptsChoice::Auto => {
+                        "Key caps without a pad, PlayStation symbols with a DualSense, else Xbox (the default)."
+                    }
+                    _ => "VICTORYX_PROMPTS: these pictures whatever is plugged in.",
+                });
             });
-            setting_row(ui, "Memory budget", |ui| {
-                tri_segmented(ui, &mut u.mem_budget);
-                resolved(
-                    ui,
-                    if mem_budget_res {
-                        "VICTORY_MEM_BUDGET=auto"
-                    } else {
-                        "not set"
-                    },
+            setting_row(ui, "DualSense", |ui| {
+                segmented(ui, &mut u.ds_triggers, &Pick::ALL, Pick::label, |p| match p {
+                    Pick::Game => "Not set: the game menu's start option (F10).",
+                    Pick::On => "VICTORYX_DS_TRIGGERS=1: adaptive triggers over USB and Bluetooth (the default).",
+                    Pick::Off => "VICTORYX_DS_TRIGGERS=0",
+                });
+                resolved(ui, "adaptive triggers");
+            });
+            setting_row(ui, "Mods", |ui| {
+                switch(ui, &mut u.trainer, "Trainer page (VICTORYX_TRAINER)").on_hover_text(
+                    "Mod menus (Z-ROX) get the controller page they share, and controller input in their menu is \
+                     held back from the game. On by default.",
                 );
             });
         });
@@ -1287,22 +1296,22 @@ impl LauncherApp {
                 ui.label(RichText::new(count).small().color(if bad > 0 { RED } else { FAINT }));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if can_undo {
-                        undo = ui.button("Undo clear").clicked();
+                        undo = ui.add(theme::button("Undo clear")).clicked();
                     } else {
                         clear = ui
-                            .add_enabled(has_text, egui::Button::new("Clear"))
+                            .add_enabled(has_text, theme::button("Clear"))
                             .on_hover_text("Remove every line (Undo brings them back)")
                             .clicked();
                     }
                     copy = ui
-                        .add_enabled(has_text, egui::Button::new("Copy"))
+                        .add_enabled(has_text, theme::button("Copy"))
                         .on_hover_text("Copy every line")
                         .clicked();
                     paste = ui
-                        .button(RichText::new("Paste").color(WHITE))
+                        .add(theme::button("Paste"))
                         .on_hover_text(
                             "Add the clipboard's lines at the end; a variable already in the list is replaced in \
-                             place. Takes NAME=value, set NAME=value, $env:NAME=\"value\" and play.ps1's \
+                             place. Takes NAME=value, set NAME=value, $env:NAME=\"value\" and PowerShell's \
                              @{NAME='value'}. Ctrl+V in the box works too.",
                         )
                         .clicked();
@@ -1311,8 +1320,8 @@ impl LauncherApp {
             ui.add(
                 egui::Label::new(
                     RichText::new(
-                        "Extra variables, one NAME=value per line, like play.ps1 -More: they win over everything. \
-                         Start a line with # to switch it off.",
+                        "Extra variables, one NAME=value per line, as if set before the game starts: they win over \
+                         everything. Start a line with # to switch it off.",
                     )
                     .small()
                     .color(MUTED),
@@ -1326,7 +1335,7 @@ impl LauncherApp {
                     .code_editor()
                     .desired_rows(5)
                     .desired_width(f32::INFINITY)
-                    .hint_text("VICTORY_PANEL=0\n# VICTORY_LOG=debug      (switched off)"),
+                    .hint_text("VICTORYX_HDR=1\n# VICTORYX_LOG=debug      (switched off)"),
             );
             if resp.changed() {
                 // A table pasted here is spread out, and the variable of the line it landed
@@ -1415,155 +1424,6 @@ impl LauncherApp {
         }
     }
 
-    fn graphics_fold(&mut self, ui: &mut egui::Ui) {
-        let u = &mut self.user;
-        let mut on = Vec::new();
-        if u.smart_lighting {
-            on.push("smart lighting");
-        }
-        if u.ray_tracing {
-            on.push("ray tracing");
-            if u.ray_regeneration {
-                on.push("ray regeneration");
-            }
-        }
-        if u.renderer_patches {
-            on.push("renderer patches");
-        }
-        let summary = if on.is_empty() {
-            "all off".to_owned()
-        } else {
-            on.join(" · ")
-        };
-        fold(
-            ui,
-            "fold-graphics",
-            "Graphics & lighting",
-            &summary,
-            false,
-            false,
-            |ui| {
-                switch(
-                    ui,
-                    &mut u.smart_lighting,
-                    "Smart lighting (ambient estimate, settle, air)",
-                );
-                switch(
-                    ui,
-                    &mut u.ray_tracing,
-                    RichText::new("Ray tracing (experimental, ~1/3 slower)").color(ORANGE),
-                );
-                if u.ray_tracing {
-                    ui.horizontal(|ui| {
-                        ui.add_space(24.0);
-                        switch(
-                        ui,
-                        &mut u.ray_regeneration,
-                        RichText::new("FSR Ray Regeneration (AMD's ray denoiser; needs FSR on)").color(ORANGE),
-                    )
-                    .on_hover_text(
-                        "VICTORY_FSR_RR=1: amd_fidelityfx_denoiser_dx12.dll from the FidelityFX folder denoises the \
-                         title's traced indirect light, with the FSR upscaler's motion vectors. Experimental.",
-                    );
-                    });
-                }
-                switch(
-                    ui,
-                    &mut u.renderer_patches,
-                    RichText::new("Renderer patches VICTORY_PORT_* (experimental)").color(ORANGE),
-                );
-            },
-        );
-    }
-
-    fn input_fold(&mut self, ui: &mut egui::Ui) {
-        let u = &mut self.user;
-        let summary = if u.kbm_gta {
-            format!(
-                "GTA keyboard + mouse · sensitivity {:.2}{}",
-                u.mouse_sens,
-                if u.mouse_invert_y { " · invert Y" } else { "" }
-            )
-        } else {
-            "keyboard + mouse mapping off".to_owned()
-        };
-        fold(ui, "fold-input", "Input", &summary, false, false, |ui| {
-            switch(
-                ui,
-                &mut u.kbm_gta,
-                "GTA-style keyboard + mouse (F2 / ` locks mouse-look)",
-            );
-            if u.kbm_gta {
-                ui.horizontal(|ui| {
-                    ui.add_space(42.0);
-                    ui.add(
-                        egui::Slider::new(&mut u.mouse_sens, 0.1..=5.0)
-                            .text("sensitivity")
-                            .step_by(0.05),
-                    );
-                    ui.checkbox(&mut u.mouse_invert_y, "invert Y");
-                });
-            }
-        });
-    }
-
-    fn prebuild_fold(&mut self, ui: &mut egui::Ui) {
-        let u = &mut self.user;
-        let mut parts = Vec::new();
-        if self.override_gate {
-            parts.push("⚠ launch anyway is on");
-        }
-        if u.safe_mode {
-            parts.push("safe mode");
-        }
-        if u.prebuilt_only {
-            parts.push("pre-built only");
-        }
-        if u.pipeline_book {
-            parts.push("recording pipelines");
-        }
-        if u.auto_prebuild {
-            parts.push("auto pre-build");
-        }
-        let summary = parts.join(" · ");
-        let override_gate = &mut self.override_gate;
-        fold(
-            ui,
-            "fold-prebuild",
-            "Pre-build & safety",
-            &summary,
-            false,
-            false,
-            |ui| {
-                switch(
-                    ui,
-                    &mut u.prebuilt_only,
-                    "Pre-built only: nothing translated or compiled in game",
-                );
-                switch(ui, &mut u.pipeline_book, "Record new pipelines for the next pre-build");
-                switch(
-                    ui,
-                    &mut u.auto_prebuild,
-                    "Auto pre-build: start it by itself when the runtime or driver changed",
-                );
-                switch(
-                    ui,
-                    &mut u.safe_mode,
-                    "Safe mode: without the newer, faster ways (play.ps1 -Safe)",
-                );
-                switch(
-                    ui,
-                    override_gate,
-                    RichText::new(
-                        "I know, launch anyway (without a complete native pre-build; may stutter or miss shaders)",
-                    )
-                    .color(ORANGE),
-                )
-                .on_hover_text("This session only.");
-            },
-        );
-    }
-
     fn paths_fold(&mut self, ui: &mut egui::Ui) {
         let checks = self.path_checks();
         let bad = checks.iter().filter(|c| matches!(c, Check::Bad(_))).count();
@@ -1579,7 +1439,7 @@ impl LauncherApp {
         });
     }
 
-    fn paths_body(&mut self, ui: &mut egui::Ui, checks: &[Check; 4]) {
+    fn paths_body(&mut self, ui: &mut egui::Ui, checks: &[Check; 5]) {
         let p = self.d.facts.paths.clone();
         let disc_game = settings::discover_game_exe();
         path_row(
@@ -1610,8 +1470,7 @@ impl LauncherApp {
                     .selected_text("found…")
                     .show_ui(ui, |ui| {
                         for r in self.runtimes.clone() {
-                            if ui
-                                .selectable_label(p.runtime_exe.as_ref() == Some(&r), r.display().to_string())
+                            if theme::option(ui, p.runtime_exe.as_ref() == Some(&r), r.display().to_string())
                                 .clicked()
                             {
                                 self.user.runtime_exe = Some(r);
@@ -1630,10 +1489,11 @@ impl LauncherApp {
         }
         ui.add_space(4.0);
 
-        let disc_ffx = settings::discover_fidelityfx();
+        let beside = p.workdir();
+        let disc_ffx = settings::discover_fidelityfx(beside.as_deref());
         path_row(
             ui,
-            "FidelityFX DLL folder",
+            "FidelityFX folder (VICTORYX_FSR_PATH)",
             &mut self.user.fidelityfx_dir,
             disc_ffx.as_ref(),
             true,
@@ -1642,205 +1502,57 @@ impl LauncherApp {
         check_label(ui, &checks[2]);
         ui.add_space(4.0);
 
-        if crate::profile::nvidia(&self.hw) {
-            let env_sl = std::env::var_os("VICTORY_STREAMLINE_DIR").map(PathBuf::from);
-            path_row(ui, "Streamline folder (DLSS)", &mut self.user.streamline_dir, env_sl.as_ref(), true, None);
-            let (sl_check, sl_found) = settings::check_streamline(self.user.streamline_folder().as_deref());
-            check_label(ui, &sl_check);
-            let get = ui
-                .small_button(if sl_found { "Get a newer Streamline…" } else { "Get Streamline…" })
-                .on_hover_text(format!(
-                    "Opens NVIDIA's Streamline releases ({}) in your browser. Download the latest release zip there \
-                     (you accept NVIDIA's licence), unzip it, and pick its bin\\x64 folder above. VictoryX ships \
-                     nothing of NVIDIA's.",
-                    settings::STREAMLINE_RELEASES_URL
-                ));
-            if get.clicked() {
-                self.message = Some(match settings::open_in_browser(settings::STREAMLINE_RELEASES_URL) {
-                    Ok(()) => (
-                        "NVIDIA's Streamline releases opened in your browser: download the zip, unzip it, then pick \
-                         its bin\\x64 folder as the Streamline folder."
-                            .into(),
-                        GREEN,
-                    ),
-                    Err(e) => (
-                        format!(
-                            "Could not open the browser ({e}): open {} yourself.",
-                            settings::STREAMLINE_RELEASES_URL
-                        ),
-                        ORANGE,
-                    ),
-                });
-            }
+        if self.hw.gpu().is_some_and(|g| g.vendor_id == crate::hw::VENDOR_NVIDIA) {
+            let disc_dlss = settings::discover_dlss(beside.as_deref());
+            path_row(ui, "DLSS folder (VICTORYX_DLSS_PATH)", &mut self.user.dlss_dir, disc_dlss.as_ref(), true, None);
+            check_label(ui, &check_dlss(p.dlss_dir.as_deref()).0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "NVIDIA's nvngx_dlss.dll (and nvngx_dlssg.dll for its frame generation) in a dlss folder \
+                         beside victory.exe. VictoryX ships nothing of NVIDIA's.",
+                    )
+                    .small()
+                    .color(FAINT),
+                )
+                .wrap(),
+            );
             ui.add_space(4.0);
         }
 
-        let default_cache = settings::default_cache_dir();
+        let default_data = settings::default_data_dir();
         path_row(
             ui,
-            "Cache folder",
-            &mut self.user.cache_dir,
-            Some(&default_cache),
+            "Data folder: saves and settings (VICTORYX_DATA_DIR)",
+            &mut self.user.game_data_dir,
+            Some(&default_data),
             true,
             None,
         );
         check_label(ui, &checks[3]);
-    }
+        ui.add_space(4.0);
 
-    fn addon_fold(&mut self, ui: &mut egui::Ui) {
-        let summary = if self.user.addon_amdnr {
-            "⚠ AMD-NR on: FSR frame generation forced off".to_owned()
-        } else {
-            "off".to_owned()
-        };
-        fold(
-            ui,
-            "fold-addon",
-            "Add-on (external, injected)",
-            &summary,
-            false,
-            false,
-            |ui| {
-                self.addon_body(ui);
-            },
-        );
-    }
-
-    fn addon_body(&mut self, ui: &mut egui::Ui) {
-        use crate::addon;
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "Not native and experimental: injected into a separate copy of victory.exe as a proxy DLL. It may \
-                     not work under VIctory. Download and extract it yourself; the launcher never downloads it.",
-                )
-                .small()
-                .color(ORANGE),
-            )
-            .wrap(),
-        );
-        let u = &mut self.user;
-        switch(ui, &mut u.addon_amdnr, addon::ADDON_NAME);
-        if !u.addon_amdnr && u.addon_amdnr_dir.is_none() {
-            return;
-        }
+        let default_cache = settings::default_cache_dir();
         path_row(
             ui,
-            "AMD-NR folder (extracted by you)",
-            &mut u.addon_amdnr_dir,
-            None,
+            "Cache folder (VICTORYX_CACHE_DIR)",
+            &mut self.user.game_cache_dir,
+            Some(&default_cache),
             true,
             None,
         );
-        let check = addon::check_folder(u.addon_amdnr_dir.as_deref());
-        check_label(
-            ui,
-            &if check.ok() {
-                Check::Ok(check.text())
-            } else if u.addon_amdnr {
-                Check::Bad(check.text())
-            } else {
-                Check::Warn(check.text())
-            },
-        );
-        if !check.files.is_empty() {
-            egui::CollapsingHeader::new(RichText::new(format!("{} files found", check.files.len())).small())
-                .id_salt("addon-files")
-                .show(ui, |ui| {
-                    for f in check.files.iter().take(200) {
-                        ui.label(RichText::new(f).small().monospace().color(MUTED));
-                    }
-                });
-        }
-        let offered = addon::available_proxies(&self.known_dlls);
-        ui.horizontal(|ui| {
-            ui.label("Load OptiScaler.dll as");
-            egui::ComboBox::from_id_salt("proxy")
-                .width(110.0)
-                .selected_text(u.addon_proxy.clone())
-                .show_ui(ui, |ui| {
-                    for p in &offered {
-                        ui.selectable_value(&mut u.addon_proxy, (*p).to_owned(), *p);
-                    }
-                });
-        });
-        let blocked: Vec<&str> = addon::PROXY_NAMES
-            .iter()
-            .copied()
-            .filter(|p| !offered.contains(p))
-            .collect();
-        if !blocked.is_empty() {
-            ui.label(
-                RichText::new(format!(
-                    "not offered (KnownDLLs, would load from System32): {}",
-                    blocked.join(", ")
-                ))
-                .small()
-                .color(MUTED),
-            );
-        }
-        if !offered.iter().any(|p| p.eq_ignore_ascii_case(&u.addon_proxy)) {
-            ui.label(RichText::new(format!("{} cannot be used here: pick another", u.addon_proxy)).color(RED));
-        }
-        if u.addon_amdnr {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "FSR frame generation is forced off while this is on (AMD-NR brings its own; the two would \
-                         fight over the swap chain). Native FSR upscaling stays as set.",
-                    )
-                    .small()
-                    .color(YELLOW),
-                )
-                .wrap(),
-            );
-        }
-        let run = addon::run_dir();
-        ui.label(
-            RichText::new(format!("run folder: {}", run.display()))
-                .small()
-                .monospace()
-                .color(FAINT),
-        );
-        let can_clean = self.game.is_none() && run.exists();
-        if ui
-            .add_enabled(can_clean, egui::Button::new("Clean add-on folder"))
-            .clicked()
-        {
-            self.message = Some(match addon::clean(&run) {
-                Ok(()) => ("Add-on run folder removed.".into(), GREEN),
-                Err(e) => (format!("Cleaning failed: {e}"), RED),
-            });
-        }
+        check_label(ui, &checks[4]);
     }
 
     fn diagnostics_fold(&mut self, ui: &mut egui::Ui) {
         let u = &mut self.user;
-        let summary = format!(
-            "adapter {} · log {}",
-            u.adapter_override.as_deref().unwrap_or("auto"),
-            u.log_level.as_deref().unwrap_or("default")
-        );
-        let hint = self.d.plan.decisions.adapter.clone().unwrap_or_default();
+        let summary = format!("log {}", u.log_level.as_deref().unwrap_or("default"));
         fold(ui, "fold-diag", "Diagnostics", &summary, false, false, |ui| {
             egui::Grid::new("adv-grid")
                 .num_columns(2)
                 .spacing([12.0, 6.0])
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Adapter override").color(MUTED));
-                    let mut a = u.adapter_override.clone().unwrap_or_default();
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut a)
-                                .hint_text(format!("auto: {hint}"))
-                                .desired_width(200.0),
-                        )
-                        .changed()
-                    {
-                        u.adapter_override = (!a.trim().is_empty()).then(|| a.trim().to_owned());
-                    }
-                    ui.end_row();
-                    ui.label(RichText::new("VICTORY_LOG").monospace().color(MUTED));
+                    ui.label(RichText::new("VICTORYX_LOG").monospace().color(MUTED));
                     let mut l = u.log_level.clone().unwrap_or_default();
                     if ui
                         .add(
@@ -1869,7 +1581,7 @@ impl LauncherApp {
             summary.push(g.name.clone());
         }
         summary.push(hw::gib(self.hw.memory.total_bytes));
-        summary.push(format!("tier {}", d.gpu_tier.label()));
+        summary.push(d.console.name().to_owned());
         let summary = summary.join(" · ");
         let hw_ = &self.hw;
         let plan = &self.d.plan;
@@ -1887,13 +1599,7 @@ impl LauncherApp {
                         row(
                             ui,
                             "GPU",
-                            format!(
-                                "{} ({}, {}) tier {}",
-                                g.name,
-                                g.family.label(),
-                                hw::gib(g.dedicated_vram),
-                                d.gpu_tier.label()
-                            ),
+                            format!("{} ({}, {})", g.name, g.family.label(), hw::gib(g.dedicated_vram)),
                         );
                         row(ui, "FSR", g.family.fsr_label().to_owned());
                         row(ui, "Driver", g.driver_version.clone().unwrap_or_default());
@@ -1906,30 +1612,15 @@ impl LauncherApp {
                         "CPU",
                         format!("{} ({}C/{}T)", c.name, c.physical_cores, c.logical_processors),
                     );
-                    row(
-                        ui,
-                        "V-Cache",
-                        c.vcache().map_or("none".into(), |v| {
-                            format!("{} MB on LP {}", v.size_bytes >> 20, hw::ranges(&v.logical))
-                        }),
-                    );
-                    row(
-                        ui,
-                        "RAM",
-                        format!(
-                            "{} ({})",
-                            hw::gib(hw_.memory.total_bytes),
-                            if d.low_ram { "low-memory tier" } else { "normal tier" }
-                        ),
-                    );
+                    row(ui, "RAM", hw::gib(hw_.memory.total_bytes));
                     if let Some(m) = hw_.monitor {
                         row(ui, "Monitor", format!("{}x{} @ {} Hz", m.width, m.height, m.refresh_hz));
                     }
-                    row(ui, "Console", plan.console.arg().to_owned());
+                    row(ui, "Console", d.console.name().to_owned());
                     row(
                         ui,
-                        "Upscaler",
-                        d.fsr.map_or("off".into(), |p| format!("FSR {}", p.name())),
+                        "Stream budget",
+                        d.stream_budget.map_or("the console's own".into(), |mb| format!("{mb} MB")),
                     );
                 });
             if !plan.notes.is_empty() {
@@ -1960,7 +1651,7 @@ impl LauncherApp {
                 ui.label(RichText::new(format!("{total} set")).small().color(FAINT));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     copy = ui
-                        .button("Copy all")
+                        .add(theme::button("Copy all"))
                         .on_hover_text("Every NAME=value line and the command")
                         .clicked();
                 });
@@ -1975,19 +1666,19 @@ impl LauncherApp {
                 if !var_filter.is_empty() && ui.small_button("✖").on_hover_text("Clear the filter").clicked() {
                     var_filter.clear();
                 }
-                if ui.small_button("Expand").on_hover_text("Open every group").clicked() {
+                if ui.add(theme::small("Expand")).on_hover_text("Open every group").clicked() {
                     set_all = Some(true);
                 }
-                if ui.small_button("Collapse").on_hover_text("Close every group").clicked() {
+                if ui.add(theme::small("Collapse")).on_hover_text("Close every group").clicked() {
                     set_all = Some(false);
                 }
             });
             ui.add(
                 egui::Label::new(
                     RichText::new(format!(
-                        "Inherited VICTORY_* are cleared except {}. Hover a row for why. Yellow: set by your test \
-                         switches; orange: a switch being added on another branch.",
-                        crate::profile::KEPT_PATH_VARS.join(", ")
+                        "Every inherited {}* is cleared, so only the launcher's own choices apply. Hover a row for why. Yellow: \
+                         set by your test switches.",
+                        crate::profile::PREFIX
                     ))
                     .small()
                     .color(FAINT),
@@ -2018,14 +1709,17 @@ impl LauncherApp {
                     st.set_open(open);
                 }
                 let open = !filter.is_empty() || st.is_open();
-                let pending = rows.iter().any(|r| r.pending);
                 let title = if *g == "extra" { "extra (your test switches)" } else { g };
                 let head = ui
                     .horizontal(|ui| {
                         let arrow = if open { "▾" } else { "▸" };
                         let r = ui.add(
-                            egui::Label::new(RichText::new(format!("{arrow} {title}")).color(WHITE))
-                                .sense(Sense::click()),
+                            egui::Label::new(
+                                RichText::new(format!("{arrow} {}", title.to_uppercase()))
+                                    .font(theme::cond(16.0))
+                                    .color(WHITE),
+                            )
+                            .sense(Sense::click()),
                         );
                         let count = if filter.is_empty() {
                             rows.len().to_string()
@@ -2033,10 +1727,6 @@ impl LauncherApp {
                             format!("{} of {}", shown.len(), rows.len())
                         };
                         ui.label(RichText::new(count).small().color(FAINT));
-                        if pending {
-                            ui.label(RichText::new("●").small().color(ORANGE))
-                                .on_hover_text("Holds a switch being added on another branch");
-                        }
                         r
                     })
                     .inner;
@@ -2046,8 +1736,7 @@ impl LauncherApp {
                 st.store(ui.ctx());
                 if open {
                     egui::Frame::new()
-                        .fill(theme::GRAPH_BG)
-                        .corner_radius(4)
+                        .fill(theme::shade(110))
                         .inner_margin(egui::Margin::symmetric(8, 4))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -2057,12 +1746,8 @@ impl LauncherApp {
                                 .show(ui, |ui| {
                                     for r in &shown {
                                         let mine = r.why.starts_with("your extra variable");
-                                        let mut why = format!("[{}] {}", r.group, r.why);
-                                        if r.pending {
-                                            why.push_str(" (pending: being added to the runtime on another branch)");
-                                        }
-                                        let name_col = if r.pending { ORANGE } else { LABEL };
-                                        ui.label(RichText::new(&r.name).monospace().color(name_col))
+                                        let why = format!("[{}] {}", r.group, r.why);
+                                        ui.label(RichText::new(&r.name).monospace().color(LABEL))
                                             .on_hover_text(&why);
                                         ui.add(
                                             egui::Label::new(RichText::new(&r.value).monospace().color(if mine {
@@ -2091,16 +1776,16 @@ impl LauncherApp {
     }
 
     fn command_card(&mut self, ui: &mut egui::Ui) {
-        let line = self.d.plan.preview().lines().last().unwrap_or_default().to_owned();
+        let line = self.d.plan.command();
         let mut copy = false;
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
                 theme::heading(ui, "Command");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    copy = ui.button("Copy").clicked();
+                    copy = ui.add(theme::button("Copy")).clicked();
                 });
             });
-            ui.add(egui::Label::new(RichText::new(&line).monospace().color(GREEN)).wrap());
+            ui.add(egui::Label::new(RichText::new(&line).monospace().color(WHITE)).wrap());
             if let Some(w) = &self.d.plan.workdir {
                 ui.add(
                     egui::Label::new(
@@ -2124,222 +1809,192 @@ impl LauncherApp {
 // The other pages.
 
 impl LauncherApp {
-    fn prebuild_page(&mut self, ui: &mut egui::Ui) {
-        let status = self.store_status();
-        let running = self.prebuild_running();
-        let can = !running && self.game.is_none() && !self.d.steps.is_empty();
-        let (mut start, mut rebuild, mut cancel) = (false, false, false);
-        theme::card(ui, |ui| {
-            theme::heading(ui, "Native pre-build");
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "Every shader is translated and every known pipeline compiled before the game starts, so that \
-                         nothing is translated or compiled while it runs. Needed once per runtime build and GPU driver; \
-                         it can be stopped and goes on later.",
-                    )
-                    .color(MUTED),
-                )
-                .wrap(),
-            );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Store").color(MUTED));
-                match &status {
-                    Some(s) => {
-                        let c = if s.is_complete() { GREEN } else { ORANGE };
-                        chip(ui, &s.text(), c, false);
-                    }
-                    None => {
-                        chip(ui, "no runtime exe", RED, false);
-                    }
-                }
-            });
-            if let (Some(k), Some(c)) = (&self.d.key, &self.d.caps) {
-                ui.label(
-                    RichText::new(format!(
-                        "runtime {}  driver {}  {}  cache {}",
-                        &k.runtime_hash[..16],
-                        k.driver_version,
-                        k.adapter,
-                        k.cache_dir
-                    ))
-                    .small()
-                    .monospace()
-                    .color(FAINT),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "runtime has: verify-store {}, warm --all {}",
-                        if c.verify_store {
-                            "yes"
-                        } else {
-                            "no (older build: coverage from step results)"
-                        },
-                        if c.warm_all { "yes" } else { "no (--used instead)" }
-                    ))
-                    .small()
-                    .color(FAINT),
-                );
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                start = ui
-                    .add_enabled(
-                        can,
-                        egui::Button::new(RichText::new("▶  START / RESUME").strong().color(WHITE))
-                            .fill(if can { BRAND } else { SURFACE_HI })
-                            .min_size(egui::vec2(170.0, 32.0)),
-                    )
-                    .clicked();
-                rebuild = ui
-                    .add_enabled(can, egui::Button::new("Rebuild all").min_size(egui::vec2(0.0, 32.0)))
-                    .clicked();
-                cancel = ui
-                    .add_enabled(
-                        running,
-                        egui::Button::new(RichText::new("Cancel").color(RED)).min_size(egui::vec2(0.0, 32.0)),
-                    )
-                    .clicked();
-                if self.launch_after_prebuild {
-                    ui.label(RichText::new("the game starts when it completes").color(YELLOW));
-                }
-            });
-        });
-        if start {
-            self.start_prebuild(false);
-        }
-        if rebuild {
-            self.start_prebuild(true);
-        }
-        if cancel && let Some(pb) = &mut self.prebuild {
-            pb.cancel();
-            self.launch_after_prebuild = false;
-        }
-
-        match &self.prebuild {
-            Some(pb) => {
-                ui.add(
-                    egui::ProgressBar::new(pb.overall())
-                        .text(RichText::new(format!("overall {:.0}%", pb.overall() * 100.0)).monospace())
-                        .fill(theme::BAR_FILL_HI),
-                );
-                for (i, (s, p)) in pb.steps.iter().zip(&pb.progress).enumerate() {
-                    ui.add_space(3.0);
-                    let active = pb.state == RunnerState::Running(i);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("{}. {}", i + 1, s.kind.label()))
-                                .monospace()
-                                .color(if active { WHITE } else { MUTED }),
-                        );
-                        ui.label(
-                            RichText::new(format!("victory {}", s.args.join(" ")))
-                                .small()
-                                .monospace()
-                                .color(FAINT),
-                        );
-                    });
-                    let frac = p.fraction(s.kind, pb.shader_total());
-                    let counter = match (s.kind, p.total) {
-                        (crate::prebuild::StepKind::Shaders, None) => format!("{} / ~{}", p.count, pb.shader_total()),
-                        (_, Some(t)) => format!("{} / {}", p.count, t),
-                        (_, None) => String::new(),
-                    };
-                    let text = if p.finished {
-                        format!("done  {counter}")
-                    } else if active {
-                        counter
-                    } else {
-                        "waiting".into()
-                    };
+    fn first_start_page(&mut self, ui: &mut egui::Ui) {
+        let filled = self.cache_filled();
+        let cache = self.d.facts.paths.cache_dir.clone();
+        egui::ScrollArea::vertical()
+            .id_salt("first-start")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                theme::card(ui, |ui| {
+                    theme::heading(ui, "The first start");
                     ui.add(
-                        egui::ProgressBar::new(frac.unwrap_or(0.0))
-                            .text(RichText::new(text).monospace())
-                            .fill(if p.finished {
-                                Color32::from_rgb(70, 140, 40)
-                            } else {
-                                theme::BAR_FILL_LO
-                            })
-                            .animate(active && frac.is_none()),
+                        egui::Label::new(
+                            RichText::new(
+                                "There is nothing to pre-build. At its first start the runtime compiles every \
+                                 pipeline of the game and keeps them in its cache: the game's window shows a counter \
+                                 at its top and holds your input until the counter is done. On an empty cache that \
+                                 takes 7 to 15 minutes, longer on CPUs with fewer cores; later starts load the cache \
+                                 in moments.",
+                            )
+                            .color(WHITE),
+                        )
+                        .wrap(),
                     );
-                    if !p.status.is_empty() {
-                        ui.label(RichText::new(&p.status).small().monospace().color(MUTED));
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Leave the window open while the counter runs: closing it throws the work away. \
+                                 After a graphics driver update or a new VictoryX build the pipelines are compiled \
+                                 again, the same way.",
+                            )
+                            .color(MUTED),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Cache").color(MUTED));
+                        if filled {
+                            chip(ui, "✔ pipelines from an earlier start", GREEN, false);
+                        } else {
+                            chip(ui, "● empty: the next start compiles them all", ORANGE, false);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(cache.display().to_string()).small().monospace().color(FAINT));
+                        if ui.add(theme::small("Open")).clicked() {
+                            let _ = std::fs::create_dir_all(&cache);
+                            if let Err(e) = std::process::Command::new("explorer.exe").arg(&cache).spawn() {
+                                self.message = Some((format!("Could not open {}: {e}", cache.display()), ORANGE));
+                            }
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                theme::card(ui, |ui| self.rebuild_card(ui, filled));
+                ui.add_space(8.0);
+                theme::card(ui, |ui| self.cache_import_card(ui));
+                ui.add_space(8.0);
+                theme::card(ui, |ui| {
+                    theme::heading(ui, "Saves and settings from an earlier install");
+                    let has = crate::gamedata::has_saves(&self.d.facts.paths.data_dir);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(if has {
+                                "VictoryX's data folder has saves. Importing again replaces those with the same names."
+                            } else {
+                                "VictoryX's data folder has no saves yet."
+                            })
+                            .color(MUTED),
+                        )
+                        .wrap(),
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.copying() && self.game.is_none(),
+                            theme::button("Import saves and settings from an earlier install…"),
+                        )
+                        .clicked()
+                    {
+                        self.import_offer = true;
                     }
-                    if s.kind == crate::prebuild::StepKind::Verify && p.finished {
-                        ui.label(
-                            RichText::new(format!("coverage: {}", p.coverage.text()))
-                                .monospace()
-                                .color(GREEN),
-                        );
-                    }
-                }
-                ui.add_space(4.0);
-                let (t, c) = match &pb.state {
-                    RunnerState::Idle => ("idle".to_owned(), MUTED),
-                    RunnerState::Running(i) => (format!("running step {}", i + 1), YELLOW),
-                    RunnerState::Done { complete: true } => ("complete: launch is unblocked".to_owned(), GREEN),
-                    RunnerState::Done { complete: false } => {
-                        ("finished, but verify-store reports gaps".to_owned(), ORANGE)
-                    }
-                    RunnerState::Failed(e) => (format!("failed: {e}"), RED),
-                    RunnerState::Cancelled => ("cancelled: Start / Resume goes on from here".to_owned(), ORANGE),
-                };
-                ui.label(RichText::new(t).monospace().color(c));
-                ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("log: {}", pb.log_file.display()))
+                        RichText::new(self.d.facts.paths.data_dir.display().to_string())
                             .small()
+                            .monospace()
                             .color(FAINT),
                     );
-                    if ui.small_button("Copy log").clicked() {
-                        ui.ctx().copy_text(pb.lines.join("\n"));
-                    }
                 });
-                let h = ui.available_height() - 8.0;
-                log_view(ui, "pblog", &pb.lines, h.max(120.0));
+            });
+    }
+
+    /// Rebuild the pipelines: the cache's shaders and pipelines are deleted, the next
+    /// start compiles them all again. Asked once more before anything is deleted.
+    fn rebuild_card(&mut self, ui: &mut egui::Ui, filled: bool) {
+        theme::heading(ui, "Rebuild the pipelines");
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Every start already warms the pipelines from the cache (the short counter before you can play). \
+                     If the game stutters, shows broken shaders or crashes while compiling, rebuild them: VictoryX's \
+                     compiled shaders and pipelines are deleted and the next start compiles all of them again \
+                     (7 to 15 minutes). Saves, settings and the streaming cache are not touched.",
+                )
+                .color(MUTED),
+            )
+            .wrap(),
+        );
+        ui.add_space(4.0);
+        let can = !self.copying() && self.game.is_none();
+        if !self.rebuild_confirm {
+            if ui
+                .add_enabled(can && filled, theme::button("Rebuild pipelines…"))
+                .on_disabled_hover_text(if filled {
+                    "Close the game (and wait for the copy) first."
+                } else {
+                    "The cache has no pipelines: the next start compiles them all anyway."
+                })
+                .clicked()
+            {
+                self.rebuild_confirm = true;
             }
-            None => {
-                theme::card(ui, |ui| {
-                    theme::heading(ui, "Steps");
-                    for s in &self.d.steps {
-                        ui.label(
-                            RichText::new(format!("> victory {}", s.args.join(" ")))
-                                .monospace()
-                                .color(LABEL),
-                        );
-                    }
-                    if let Some(k) = &self.d.key
-                        && let Some(rec) = self.state.record(k)
-                    {
-                        ui.add_space(4.0);
-                        for (kind, r) in &rec.steps {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{:?}: {} (exit {:?}, {} done{}, {} failed)",
-                                    kind,
-                                    if r.done { "done" } else { "not done" },
-                                    r.exit_code,
-                                    r.count,
-                                    r.total.map(|t| format!(" of {t}")).unwrap_or_default(),
-                                    r.failed
-                                ))
-                                .small()
-                                .monospace()
-                                .color(MUTED),
-                            );
-                        }
-                        if let Some(c) = &rec.coverage {
-                            ui.label(
-                                RichText::new(format!("coverage: {}", c.text()))
-                                    .monospace()
-                                    .color(GREEN),
-                            );
-                        }
-                    }
-                });
-            }
+            return;
         }
+        ui.label(
+            RichText::new(
+                "Delete the compiled shaders and pipelines? The next start takes 7 to 15 minutes. This cannot be undone.",
+            )
+            .color(YELLOW),
+        );
+        ui.horizontal(|ui| {
+            if ui.add_enabled(can, theme::button_in("Delete and rebuild", RED)).clicked() {
+                self.rebuild_confirm = false;
+                let cache = self.d.facts.paths.cache_dir.clone();
+                self.message = Some(match crate::gamedata::clear_compiled(&cache) {
+                    Ok(_) => (
+                        "Pipelines deleted: the next start compiles them all again (7-15 min, the counter at the top \
+                         of the game's window)."
+                            .to_owned(),
+                        GREEN,
+                    ),
+                    Err(e) => (format!("Pipelines not deleted: {e}"), RED),
+                });
+                self.rederive();
+            }
+            if ui.add(theme::button("Cancel")).clicked() {
+                self.rebuild_confirm = false;
+            }
+        });
+    }
+
+    /// Import an existing cache: its compiled pipelines into the runtime's cache.
+    fn cache_import_card(&mut self, ui: &mut egui::Ui) {
+        theme::heading(ui, "Import an existing cache");
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Played with an earlier install on this PC? Its cache folder holds the pipelines it compiled. \
+                     Copied into VictoryX's cache, the first start loads them instead of compiling most of them again. \
+                     Pipelines of another runtime build or another graphics driver are compiled again by the runtime, \
+                     so nothing breaks when they do not match. Files already in VictoryX's cache are replaced.",
+                )
+                .color(MUTED),
+            )
+            .wrap(),
+        );
+        ui.add_space(4.0);
+        let root = self.install_folder_row(ui);
+        let cache = self.d.facts.paths.cache_dir.clone();
+        let items = root.as_ref().map_err(Clone::clone).and_then(|r| crate::gamedata::cache_import(r, &cache));
+        if let (Ok(_), Err(e)) = (&root, &items) {
+            check_label(ui, &Check::Bad(e.clone()));
+        }
+        ui.add_space(4.0);
+        let can = items.is_ok() && !self.copying() && self.game.is_none();
+        let go = ui
+            .horizontal(|ui| {
+                ui.add_enabled(can, theme::primary("Import cache", 18.0).min_size(egui::vec2(170.0, 32.0)))
+                    .on_disabled_hover_text("Pick an earlier install that has a cache folder, and close the game.")
+                    .on_hover_text(format!("Copies its cache\\ into {}", cache.display()))
+                    .clicked()
+            })
+            .inner;
+        if go && let Ok(items) = items {
+            self.start_copy("the cache", items);
+        }
+        self.copy_progress(ui);
     }
 
     fn contact_page(&mut self, ui: &mut egui::Ui) {
@@ -2364,10 +2019,10 @@ impl LauncherApp {
                                 ui.label(RichText::new(what).color(LABEL));
                                 ui.label(RichText::new(url).monospace().color(WHITE));
                                 ui.horizontal(|ui| {
-                                    if ui.button("Open").clicked() {
+                                    if ui.add(theme::button("Open")).clicked() {
                                         self.open_link(url);
                                     }
-                                    if ui.button("Copy").clicked() {
+                                    if ui.add(theme::button("Copy")).clicked() {
                                         ui.ctx().copy_text(url.to_owned());
                                         self.message = Some((format!("Copied {url}"), GREEN));
                                     }
@@ -2389,16 +2044,16 @@ impl LauncherApp {
                     );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        let logs = crate::prebuild::logs_dir();
+                        let logs = crate::state::logs_dir();
                         ui.label(RichText::new(logs.display().to_string()).monospace().color(FAINT));
-                        if ui.button("Open logs folder").clicked()
+                        if ui.add(theme::button("Open logs folder")).clicked()
                             && let Err(e) = std::process::Command::new("explorer.exe").arg(&logs).spawn()
                         {
                             self.message = Some((format!("Could not open {}: {e}", logs.display()), ORANGE));
                         }
                     });
                     ui.add_space(4.0);
-                    if ui.button("Show the walkthrough again").clicked() {
+                    if ui.add(theme::button("Show the walkthrough again")).clicked() {
                         self.guide = Some(0);
                     }
                 });
@@ -2411,6 +2066,107 @@ impl LauncherApp {
         }
     }
 
+    // --- The first run's import ---------------------------------------------
+
+    /// No saves in the data folder yet: take those of a earlier install the user picks.
+    fn import_window(&mut self, ctx: &egui::Context) {
+        if !self.import_offer {
+            return;
+        }
+        let mut close = false;
+        let mut start: Option<Vec<CopyItem>> = None;
+        let shown = egui::Window::new("Bring your saves?")
+            .id(egui::Id::unique("import-offer"))
+            .title_bar(false)
+            .frame(theme::dialog_frame(ctx))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                ui.set_width(560.0);
+                theme::dialog_title(ui, "Bring your saves?");
+                guide_text(
+                    ui,
+                    "VictoryX keeps the game's saves and settings in a folder of its own, and it has none yet. If \
+                     you played with an earlier install, its saves, storage, game settings, menu options and \
+                     controls.ini can be copied over: that folder itself is left as it is.",
+                );
+                let data = self.d.facts.paths.data_dir.clone();
+                let runtime_dir = self.d.facts.paths.workdir();
+                let cache = self.d.facts.paths.cache_dir.clone();
+                let root = self.install_folder_row(ui);
+                let has_cache = root.as_ref().is_ok_and(|r| r.join("cache").is_dir());
+                ui.add_enabled_ui(has_cache, |ui| {
+                    switch(
+                        ui,
+                        &mut self.import_cache,
+                        "Its cache too (the pipelines it compiled: a shorter first start)",
+                    );
+                });
+                let items = root.as_ref().map_err(Clone::clone).and_then(|r| {
+                    crate::gamedata::saves_import(
+                        r,
+                        &data,
+                        runtime_dir.as_deref(),
+                        (self.import_cache && has_cache).then_some(cache.as_path()),
+                    )
+                });
+                match &items {
+                    Ok(list) => {
+                        let names: Vec<String> = list
+                            .iter()
+                            .filter_map(|i| i.from.file_name().map(|n| n.to_string_lossy().into_owned()))
+                            .collect();
+                        ui.label(RichText::new(format!("copies: {}", names.join(", "))).small().color(MUTED));
+                    }
+                    Err(e) if root.is_ok() => check_label(ui, &Check::Bad(e.clone())),
+                    Err(_) => {}
+                }
+                if runtime_dir.is_none() {
+                    ui.label(
+                        RichText::new("No runtime found yet: controls.ini is left out (it goes beside victory.exe).")
+                            .small()
+                            .color(YELLOW),
+                    );
+                }
+                self.copy_progress(ui);
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(theme::button("No, start fresh"))
+                        .on_hover_text("Not asked again; the First start page offers it later.")
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can = items.as_ref().is_ok_and(|l| !l.is_empty()) && !self.copying() && self.game.is_none();
+                        if ui
+                            .add_enabled(can, theme::primary("Import", 17.0).min_size(egui::vec2(110.0, 28.0)))
+                            .clicked()
+                            && let Ok(l) = &items
+                        {
+                            start = Some(l.clone());
+                        }
+                    });
+                });
+            });
+        theme::dialog_edge(ctx, shown.as_ref().map(|s| &s.response));
+        if let Some(items) = start {
+            self.start_copy("saves and settings", items);
+            self.import_started = true;
+            self.user.import_offer_answered = true;
+        }
+        // Closed once its copy has finished (the result goes to the status bar).
+        if close || (self.import_started && self.copy.is_none()) {
+            self.import_offer = false;
+            self.import_started = false;
+            self.user.import_offer_answered = true;
+        }
+    }
+
     // --- The walkthrough ---------------------------------------------------
 
     fn guide_window(&mut self, ctx: &egui::Context) {
@@ -2420,36 +2176,36 @@ impl LauncherApp {
         let page = page.min(GUIDE_PAGES - 1);
         let mut close = false;
         let mut go = None;
-        egui::Window::new(
-            RichText::new(format!("Getting started · {} of {GUIDE_PAGES}", page + 1))
-                .strong()
-                .color(WHITE),
-        )
+        let title = format!("Getting started · {} of {GUIDE_PAGES}", page + 1);
+        let shown = egui::Window::new(title.as_str())
         .id(egui::Id::unique("walkthrough"))
+        .title_bar(false)
+        .frame(theme::dialog_frame(ctx))
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(540.0)
         .show(ctx, |ui| {
             ui.set_width(540.0);
+            theme::dialog_title(ui, &title);
             match page {
                 0 => self.guide_welcome(ui),
                 1 => self.guide_paths(ui),
-                GUIDE_PREBUILD => self.guide_prebuild(ui),
+                GUIDE_FIRST_START => self.guide_first_start(ui),
                 3 => self.guide_settings(ui),
                 _ => self.guide_play(ui),
             }
             ui.add_space(10.0);
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("Close").on_hover_text("Open it again with Guide, top right.").clicked() {
+                if ui.add(theme::button("Close")).on_hover_text("Open it again with Guide, top right.").clicked() {
                     close = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let last = page + 1 == GUIDE_PAGES;
                     let label = if last { "Done" } else { "Next ▶" };
                     if ui
-                        .add(egui::Button::new(RichText::new(label).strong().color(WHITE)).fill(BRAND))
+                        .add(theme::primary(label, 17.0).min_size(egui::vec2(110.0, 28.0)))
                         .clicked()
                     {
                         if last {
@@ -2458,12 +2214,13 @@ impl LauncherApp {
                             go = Some(page + 1);
                         }
                     }
-                    if page > 0 && ui.button("◀ Back").clicked() {
+                    if page > 0 && ui.add(theme::button("◀ Back")).clicked() {
                         go = Some(page - 1);
                     }
                 });
             });
         });
+        theme::dialog_edge(ctx, shown.as_ref().map(|s| &s.response));
         if close {
             self.guide = None;
             self.user.walkthrough_seen = true;
@@ -2476,19 +2233,11 @@ impl LauncherApp {
         theme::heading(ui, "Welcome to VictoryX");
         guide_text(
             ui,
-            "VictoryX runs your Xbox Series dump of the game on this PC. Before the first launch it needs one \
-             thing done: the native pre-build, which translates the game's shaders and compiles them for your \
-             graphics card and driver.",
+            "VictoryX runs your Xbox Series dump of the game on this PC with the VictoryX runtime (victory.exe, next to \
+             this launcher). The launcher finds your files, picks the console and memory settings for your graphics \
+             card, and starts the game the known-stable way.",
         );
-        guide_text(
-            ui,
-            "Four short steps: your paths, the pre-build, the settings, and playing.",
-        );
-        guide_warning(
-            ui,
-            "Launched without the pre-build, the game compiles thousands of shaders while you play: a few frames \
-             a second and long stutters for the first runs. That is not the build being bad: run the pre-build.",
-        );
+        guide_text(ui, "Four short steps: your paths, the first start, the settings, and playing.");
     }
 
     fn guide_paths(&mut self, ui: &mut egui::Ui) {
@@ -2499,62 +2248,43 @@ impl LauncherApp {
              launcher). Most are found by themselves; a red line below needs you to pick it.",
         );
         ui.add_space(4.0);
-        for (what, c) in ["Game", "Runtime", "FidelityFX (FSR)", "Cache"].into_iter().zip(self.path_checks()) {
+        for (what, c) in ["Game", "Runtime", "FidelityFX (FSR)", "Saves and settings", "Cache"]
+            .into_iter()
+            .zip(self.path_checks())
+        {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(what).color(LABEL));
                 check_label(ui, &c);
             });
         }
         ui.add_space(4.0);
-        if ui.button("Open Paths").clicked() {
+        if ui.add(theme::button("Open Paths")).clicked() {
             self.tab = Tab::Launch;
             self.reveal_paths = true;
         }
     }
 
-    fn guide_prebuild(&mut self, ui: &mut egui::Ui) {
-        theme::heading(ui, "2 · The native pre-build");
+    fn guide_first_start(&mut self, ui: &mut egui::Ui) {
+        theme::heading(ui, "2 · The first start");
         guide_text(
             ui,
-            "It translates every shader of the game (about 26,000) and compiles each pipeline with your graphics \
-             driver, once, into the cache folder. It takes a while, longer on CPUs with fewer cores: leave it \
-             running, the progress is on the Native pre-build page.",
+            "At its first start the game compiles every shader pipeline for your graphics card: a counter runs at \
+             the top of its window and your input waits until it is done. On an empty cache that is 7 to 15 \
+             minutes. Leave it running; later starts take moments.",
         );
         guide_text(
             ui,
-            "Needed again after every new VictoryX build and every graphics driver update: the launcher notices \
-             and asks. After a run that had to compile many shaders itself, it offers it too.",
+            "It happens again after a graphics driver update or a new VictoryX build. Already played with an earlier install? The First \
+             start page imports its cache, which can save most of that wait.",
         );
         ui.add_space(4.0);
-        let status = self.store_status();
-        match &status {
-            Some(s) if s.is_complete() => {
-                ui.label(RichText::new("✔ Done for this build and driver: nothing to do.").color(GREEN));
-            }
-            Some(_) if self.prebuild_running() => {
-                if let Some(pb) = &self.prebuild {
-                    ui.add(egui::ProgressBar::new(pb.overall()).show_percentage().fill(BRAND));
-                }
-                ui.label(RichText::new("Running: you can close this guide meanwhile.").color(YELLOW));
-            }
-            Some(s) => {
-                ui.label(RichText::new(format!("● {}", s.text())).color(ORANGE));
-                ui.add_space(4.0);
-                if ui
-                    .add_enabled(
-                        !self.d.steps.is_empty() && self.game.is_none(),
-                        egui::Button::new(RichText::new("Start the native pre-build").strong().color(WHITE))
-                            .fill(BRAND),
-                    )
-                    .on_disabled_hover_text("Pick your game exe first (step 1), and close the game.")
-                    .clicked()
-                {
-                    self.start_prebuild(false);
-                }
-            }
-            None => {
-                ui.label(RichText::new("✖ No runtime (victory.exe): pick it in step 1.").color(RED));
-            }
+        if self.cache_filled() {
+            ui.label(RichText::new("✔ The cache holds pipelines from an earlier start.").color(GREEN));
+        } else {
+            ui.label(RichText::new("● The cache is empty: the next start compiles them all.").color(ORANGE));
+        }
+        if ui.add(theme::button("Open the First start page")).clicked() {
+            self.tab = Tab::FirstStart;
         }
     }
 
@@ -2562,15 +2292,17 @@ impl LauncherApp {
         theme::heading(ui, "3 · Settings");
         guide_text(
             ui,
-            "What runs best on most PCs. Change them any time on the Launch page.",
+            "The defaults are the known-stable start, the combination known to run \
+             well. The console and the stream budget follow your card. Change them any time on the Launch page; the \
+             picture (upscaler, frame generation, quality) is set in the game's menu, F10.",
         );
         ui.add_space(4.0);
         let u = &self.user;
         let rows = [
-            ("FSR: quality", u.fsr == FsrChoice::Quality, "the sharpest picture; the card has the room"),
-            ("FSR frame generation: on", u.frame_generation, "twice the frames shown"),
-            ("Above 30 fps: on", u.frame_interval_60, "else the game stays at 30"),
-            ("Skip intro: off", !u.skip_intro, "on made stutter 2-3x worse in testing"),
+            ("Console: auto", u.console == ConsoleChoice::Auto, "Series S on a card under 12 GB"),
+            ("Stream budget: auto", u.stream_budget == BudgetChoice::Auto, "lower on a card with less memory"),
+            ("Frame-rate cap: 60", u.frame_rate == 60, "the default"),
+            ("Intro video: skipped", !u.intro_video, "straight to the game"),
         ];
         for (what, ok, why) in rows {
             ui.horizontal(|ui| {
@@ -2580,12 +2312,16 @@ impl LauncherApp {
             });
         }
         ui.add_space(4.0);
-        if ui.button("Use these settings").clicked() {
+        if ui.add(theme::button("Use these settings")).clicked() {
+            let d = UserSettings::default();
             let u = &mut self.user;
-            u.fsr = FsrChoice::Quality;
-            u.frame_generation = true;
-            u.frame_interval_60 = true;
-            u.skip_intro = false;
+            u.console = d.console;
+            u.stream_budget = d.stream_budget;
+            u.frame_rate = d.frame_rate;
+            u.intro_video = d.intro_video;
+            u.trainer = d.trainer;
+            u.ds_triggers = d.ds_triggers;
+            u.prompts = d.prompts;
         }
     }
 
@@ -2593,7 +2329,7 @@ impl LauncherApp {
         theme::heading(ui, "4 · Play");
         guide_text(
             ui,
-            "Press LAUNCH on the Launch page. The first load into the world takes longer than later ones.",
+            "Press LAUNCH on the Launch page. In the game, F10 opens its settings menu and F9 the performance panel.",
         );
         guide_text(
             ui,
@@ -2601,7 +2337,7 @@ impl LauncherApp {
              (top right). Updates, new builds and help: the Contact tab.",
         );
         ui.add_space(4.0);
-        if ui.button("Open Contact").clicked() {
+        if ui.add(theme::button("Open Contact")).clicked() {
             self.tab = Tab::Contact;
         }
     }
@@ -2616,7 +2352,7 @@ impl LauncherApp {
                     ui.horizontal(|ui| {
                         theme::heading(ui, "Hardware");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            again = ui.button("Detect again").clicked();
+                            again = ui.add(theme::button("Detect again")).clicked();
                         });
                     });
                     egui::Grid::new("hw")

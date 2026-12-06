@@ -1,4 +1,4 @@
-//! The "Extra variables" editor's text (play.ps1 `-More`): one `NAME=value` per line.
+//! The "Extra variables" editor's text (added to a run last, as a line of a launch script): one `NAME=value` per line.
 //!
 //! Only the lines that are on reach the plan, as `UserSettings::extra_env`; the text itself
 //! is kept so that lines switched off with `#` survive. Forgiving about what gets pasted:
@@ -138,9 +138,9 @@ fn table_span(line: &str) -> Option<(usize, usize)> {
 /// text's: from the start as far as it goes, then from the end.
 ///
 /// With nothing selected, a piece that begins like the rest of the line it went in front of
-/// fits a few characters further on as well, in the middle of that line (`VICTORY_X=1` and a
-/// line break in front of `VICTORY_A=1` reads as `X=1`, the break and `VICTORY_` put in
-/// after `VICTORY_`). Found in the middle of a line, it is read as far back in that line as
+/// fits a few characters further on as well, in the middle of that line (`VICTORYX_X=1` and a
+/// line break in front of `VICTORYX_A=1` reads as `X=1`, the break and `VICTORYX_` put in
+/// after `VICTORYX_`). Found in the middle of a line, it is read as far back in that line as
 /// it fits: at the line's start where it can, which cuts no line of the old text in two.
 fn put_in(old: &str, new: &str) -> (usize, usize) {
     let mut head = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
@@ -221,7 +221,7 @@ pub fn after_edit(old: &str, new: &str) -> String {
         let before = if whole && from > ls { &new[ls..from] } else { "" };
         let after = if whole && to < le { &new[to..le] } else { "" };
         // A piece put into a line with nothing taken out: the two parts are that line.
-        // Over a selection they never were one line (`VICTORY_A=1` in front and a `1`
+        // Over a selection they never were one line (`VICTORYX_A=1` in front and a `1`
         // after, left of a clipboard that ended like the selection, are not `=11`).
         let kept = if added_only {
             vec![format!("{before}{after}")]
@@ -326,216 +326,216 @@ mod tests {
 
     #[test]
     fn reads_the_usual_forms() {
-        assert_eq!(parse_line("VICTORY_PANEL=0"), var("VICTORY_PANEL", "0", true));
-        assert_eq!(parse_line("  VICTORY_LOG = debug  "), var("VICTORY_LOG", "debug", true));
-        assert_eq!(parse_line("set VICTORY_A=1"), var("VICTORY_A", "1", true));
-        assert_eq!(parse_line("SET \"VICTORY_A=1\""), var("VICTORY_A", "1", true));
-        assert_eq!(parse_line("export VICTORY_A=1"), var("VICTORY_A", "1", true));
-        assert_eq!(parse_line("$env:VICTORY_A = \"x y\""), var("VICTORY_A", "x y", true));
-        assert_eq!(parse_line("VICTORY_A='1'"), var("VICTORY_A", "1", true));
+        assert_eq!(parse_line("VICTORYX_PANEL=0"), var("VICTORYX_PANEL", "0", true));
+        assert_eq!(parse_line("  VICTORYX_LOG = debug  "), var("VICTORYX_LOG", "debug", true));
+        assert_eq!(parse_line("set VICTORYX_A=1"), var("VICTORYX_A", "1", true));
+        assert_eq!(parse_line("SET \"VICTORYX_A=1\""), var("VICTORYX_A", "1", true));
+        assert_eq!(parse_line("export VICTORYX_A=1"), var("VICTORYX_A", "1", true));
+        assert_eq!(parse_line("$env:VICTORYX_A = \"x y\""), var("VICTORYX_A", "x y", true));
+        assert_eq!(parse_line("VICTORYX_A='1'"), var("VICTORYX_A", "1", true));
         // A value may hold '='.
-        assert_eq!(parse_line("VICTORY_A=b=c"), var("VICTORY_A", "b=c", true));
-        assert_eq!(parse_line("VICTORY_A="), var("VICTORY_A", "", true));
+        assert_eq!(parse_line("VICTORYX_A=b=c"), var("VICTORYX_A", "b=c", true));
+        assert_eq!(parse_line("VICTORYX_A="), var("VICTORYX_A", "", true));
     }
 
     #[test]
     fn hash_switches_off_and_notes_stay_notes() {
-        assert_eq!(parse_line("# VICTORY_PANEL=0"), var("VICTORY_PANEL", "0", false));
-        assert_eq!(parse_line("#VICTORY_PANEL=0"), var("VICTORY_PANEL", "0", false));
+        assert_eq!(parse_line("# VICTORYX_PANEL=0"), var("VICTORYX_PANEL", "0", false));
+        assert_eq!(parse_line("#VICTORYX_PANEL=0"), var("VICTORYX_PANEL", "0", false));
         assert_eq!(parse_line("# try this next"), Line::Note);
         assert_eq!(parse_line("   "), Line::Blank);
-        assert!(matches!(parse_line("VICTORY_PANEL"), Line::Bad(_)));
+        assert!(matches!(parse_line("VICTORYX_PANEL"), Line::Bad(_)));
         assert!(matches!(parse_line("=1"), Line::Bad(_)));
         assert!(matches!(parse_line("MY VAR=1"), Line::Bad(_)));
     }
 
     #[test]
     fn active_is_what_the_old_editor_gave_for_plain_lines() {
-        let text = "VICTORY_A=1\n\nVICTORY_B = 2\n# VICTORY_C=3\nVICTORY_A=4";
+        let text = "VICTORYX_A=1\n\nVICTORYX_B = 2\n# VICTORYX_C=3\nVICTORYX_A=4";
         let m = active(text);
         assert_eq!(m.len(), 2);
-        assert_eq!(m["VICTORY_A"], "4");
-        assert_eq!(m["VICTORY_B"], "2");
+        assert_eq!(m["VICTORYX_A"], "4");
+        assert_eq!(m["VICTORYX_B"], "2");
         assert_eq!(active(&from_map(&m)), m);
     }
 
     #[test]
     fn tables_spread_and_merge_replaces_in_place() {
         assert_eq!(
-            spread_tables("-More @{VICTORY_PANEL='1'; VICTORY_LOG='debug'}"),
-            "VICTORY_PANEL='1'\nVICTORY_LOG='debug'"
+            spread_tables("-More @{VICTORYX_PANEL='1'; VICTORYX_LOG='debug'}"),
+            "VICTORYX_PANEL='1'\nVICTORYX_LOG='debug'"
         );
         assert!(has_table("@{A=1}"));
         assert!(!has_table("A=1"));
-        let merged = merge("VICTORY_A=1\n# VICTORY_B=2\n", "VICTORY_B=5\nVICTORY_C=6\n\n");
-        assert_eq!(merged, "VICTORY_A=1\nVICTORY_B=5\nVICTORY_C=6");
+        let merged = merge("VICTORYX_A=1\n# VICTORYX_B=2\n", "VICTORYX_B=5\nVICTORYX_C=6\n\n");
+        assert_eq!(merged, "VICTORYX_A=1\nVICTORYX_B=5\nVICTORYX_C=6");
     }
 
     #[test]
     fn a_pasted_value_goes_into_the_line_the_plan_reads() {
         // A switched-off variant above the live line: the live one takes the value.
         let merged = merge(
-            "# VICTORY_WINDOW_KB=4096\nVICTORY_WINDOW_KB=1024",
-            "VICTORY_WINDOW_KB=2048",
+            "# VICTORYX_WINDOW_KB=4096\nVICTORYX_WINDOW_KB=1024",
+            "VICTORYX_WINDOW_KB=2048",
         );
-        assert_eq!(merged, "# VICTORY_WINDOW_KB=4096\nVICTORY_WINDOW_KB=2048");
-        assert_eq!(active(&merged)["VICTORY_WINDOW_KB"], "2048");
+        assert_eq!(merged, "# VICTORYX_WINDOW_KB=4096\nVICTORYX_WINDOW_KB=2048");
+        assert_eq!(active(&merged)["VICTORYX_WINDOW_KB"], "2048");
         // Two live lines of one name: the later one, which wins.
-        let merged = merge("VICTORY_A=1\nVICTORY_B=2\nVICTORY_A=4", "VICTORY_A=7");
-        assert_eq!(merged, "VICTORY_A=1\nVICTORY_B=2\nVICTORY_A=7");
-        assert_eq!(active(&merged)["VICTORY_A"], "7");
+        let merged = merge("VICTORYX_A=1\nVICTORYX_B=2\nVICTORYX_A=4", "VICTORYX_A=7");
+        assert_eq!(merged, "VICTORYX_A=1\nVICTORYX_B=2\nVICTORYX_A=7");
+        assert_eq!(active(&merged)["VICTORYX_A"], "7");
         // The live line first, its variant below: still the live one.
-        let merged = merge("VICTORY_A=1\n# VICTORY_A=9", "VICTORY_A=2");
-        assert_eq!(merged, "VICTORY_A=2\n# VICTORY_A=9");
+        let merged = merge("VICTORYX_A=1\n# VICTORYX_A=9", "VICTORYX_A=2");
+        assert_eq!(merged, "VICTORYX_A=2\n# VICTORYX_A=9");
         // Switched off everywhere: the first of that name, now on.
-        let merged = merge("# VICTORY_A=1\n# VICTORY_A=2", "VICTORY_A=3");
-        assert_eq!(merged, "VICTORY_A=3\n# VICTORY_A=2");
-        assert_eq!(active(&merged)["VICTORY_A"], "3");
+        let merged = merge("# VICTORYX_A=1\n# VICTORYX_A=2", "VICTORYX_A=3");
+        assert_eq!(merged, "VICTORYX_A=3\n# VICTORYX_A=2");
+        assert_eq!(active(&merged)["VICTORYX_A"], "3");
     }
 
     #[test]
     fn a_pasted_switched_off_line_leaves_the_live_line() {
         // A live line with its alternative under it comes back as it was copied.
-        let copied = "VICTORY_A=1\n# VICTORY_A=9";
+        let copied = "VICTORYX_A=1\n# VICTORYX_A=9";
         assert_eq!(merge("", copied), copied);
-        assert_eq!(merge("VICTORY_A=5", copied), copied);
-        assert_eq!(active(&merge("VICTORY_A=5", copied))["VICTORY_A"], "1");
+        assert_eq!(merge("VICTORYX_A=5", copied), copied);
+        assert_eq!(active(&merge("VICTORYX_A=5", copied))["VICTORYX_A"], "1");
         // The alternative takes the place of the switched-off line, not of the live one.
         assert_eq!(
-            merge("# VICTORY_A=0\nVICTORY_A=5", copied),
-            "# VICTORY_A=9\nVICTORY_A=1"
+            merge("# VICTORYX_A=0\nVICTORYX_A=5", copied),
+            "# VICTORYX_A=9\nVICTORYX_A=1"
         );
         // Alone, it is added: what the plan reads stays.
-        let merged = merge("VICTORY_A=1\nVICTORY_A=2", "# VICTORY_A=7");
-        assert_eq!(merged, "VICTORY_A=1\nVICTORY_A=2\n# VICTORY_A=7");
-        assert_eq!(active(&merged)["VICTORY_A"], "2");
+        let merged = merge("VICTORYX_A=1\nVICTORYX_A=2", "# VICTORYX_A=7");
+        assert_eq!(merged, "VICTORYX_A=1\nVICTORYX_A=2\n# VICTORYX_A=7");
+        assert_eq!(active(&merged)["VICTORYX_A"], "2");
     }
 
     #[test]
     fn pasted_lines_of_one_name_all_come_back() {
         // The alternative above its live line: both, with nothing in the box to replace.
-        let copied = "# VICTORY_WINDOW_KB=4096\nVICTORY_WINDOW_KB=1024";
+        let copied = "# VICTORYX_WINDOW_KB=4096\nVICTORYX_WINDOW_KB=1024";
         assert_eq!(merge("", copied), copied);
         // Two that are on, two that are off: as copied.
-        assert_eq!(merge("", "VICTORY_A=1\nVICTORY_A=2"), "VICTORY_A=1\nVICTORY_A=2");
+        assert_eq!(merge("", "VICTORYX_A=1\nVICTORYX_A=2"), "VICTORYX_A=1\nVICTORYX_A=2");
         assert_eq!(
-            merge("", "# VICTORY_A=1\n# VICTORY_A=2"),
-            "# VICTORY_A=1\n# VICTORY_A=2"
+            merge("", "# VICTORYX_A=1\n# VICTORYX_A=2"),
+            "# VICTORYX_A=1\n# VICTORYX_A=2"
         );
         // Over a box that has the variable: the first takes its line, the second goes below
         // it, where the plan reads it.
-        let merged = merge("VICTORY_A=0\nVICTORY_B=5", "VICTORY_A=1\nVICTORY_A=2");
-        assert_eq!(merged, "VICTORY_A=1\nVICTORY_B=5\nVICTORY_A=2");
-        assert_eq!(active(&merged)["VICTORY_A"], "2");
+        let merged = merge("VICTORYX_A=0\nVICTORYX_B=5", "VICTORYX_A=1\nVICTORYX_A=2");
+        assert_eq!(merged, "VICTORYX_A=1\nVICTORYX_B=5\nVICTORYX_A=2");
+        assert_eq!(active(&merged)["VICTORYX_A"], "2");
         // The box's own text pasted into it leaves what the plan reads.
-        let text = "VICTORY_A=1\nVICTORY_A=2\n# VICTORY_B=3\nVICTORY_B=4";
+        let text = "VICTORYX_A=1\nVICTORYX_A=2\n# VICTORYX_B=3\nVICTORYX_B=4";
         assert_eq!(active(&merge(text, text)), active(text));
     }
 
     #[test]
     fn a_table_pasted_into_the_box_leaves_its_line() {
-        let table = "-More @{VICTORY_LOG='debug'; VICTORY_STALL_MS='0'}";
-        let old = "VICTORY_PANEL=0\nVICTORY_WINDOW_KB=4096";
-        let below = "VICTORY_PANEL=0\nVICTORY_WINDOW_KB=4096\nVICTORY_LOG='debug'\nVICTORY_STALL_MS='0'";
+        let table = "-More @{VICTORYX_LOG='debug'; VICTORYX_STALL_MS='0'}";
+        let old = "VICTORYX_PANEL=0\nVICTORYX_WINDOW_KB=4096";
+        let below = "VICTORYX_PANEL=0\nVICTORYX_WINDOW_KB=4096\nVICTORYX_LOG='debug'\nVICTORYX_STALL_MS='0'";
         // At the end of a line and in the middle of one: the line, then the variables.
         assert_eq!(after_edit(old, &format!("{old}{table}")), below);
         assert_eq!(
-            after_edit(old, &format!("VICTORY_PANEL=0\nVICTORY_WIN{table}DOW_KB=4096")),
+            after_edit(old, &format!("VICTORYX_PANEL=0\nVICTORYX_WIN{table}DOW_KB=4096")),
             below
         );
         // At the start of a line too: what was pasted is below it, and is what the plan reads.
         assert_eq!(
             after_edit(old, &format!("{table}{old}")),
-            "VICTORY_PANEL=0\nVICTORY_LOG='debug'\nVICTORY_STALL_MS='0'\nVICTORY_WINDOW_KB=4096"
+            "VICTORYX_PANEL=0\nVICTORYX_LOG='debug'\nVICTORYX_STALL_MS='0'\nVICTORYX_WINDOW_KB=4096"
         );
         let pasted = after_edit(
-            "VICTORY_LOG=info\nVICTORY_PANEL=0",
-            "-More @{VICTORY_LOG='debug'}VICTORY_LOG=info\nVICTORY_PANEL=0",
+            "VICTORYX_LOG=info\nVICTORYX_PANEL=0",
+            "-More @{VICTORYX_LOG='debug'}VICTORYX_LOG=info\nVICTORYX_PANEL=0",
         );
-        assert_eq!(pasted, "VICTORY_LOG=info\nVICTORY_LOG='debug'\nVICTORY_PANEL=0");
-        assert_eq!(active(&pasted)["VICTORY_LOG"], "debug");
+        assert_eq!(pasted, "VICTORYX_LOG=info\nVICTORYX_LOG='debug'\nVICTORYX_PANEL=0");
+        assert_eq!(active(&pasted)["VICTORYX_LOG"], "debug");
         // Words typed in front of the table are not a line to keep.
-        assert_eq!(after_edit("-More ", "-More @{VICTORY_A='1'}"), "VICTORY_A='1'");
+        assert_eq!(after_edit("-More ", "-More @{VICTORYX_A='1'}"), "VICTORYX_A='1'");
         // More than the table on the clipboard: the line it landed on still stays whole.
         assert_eq!(
             after_edit(
-                "VICTORY_PANEL=0",
-                "VICTORY_PANEL=0.\\play.ps1 -Build release -More @{VICTORY_LOG='debug'}\n"
+                "VICTORYX_PANEL=0",
+                "VICTORYX_PANEL=0.\\play.ps1 -Build release -More @{VICTORYX_LOG='debug'}\n"
             ),
-            "VICTORY_PANEL=0\nVICTORY_LOG='debug'"
+            "VICTORYX_PANEL=0\nVICTORYX_LOG='debug'"
         );
         // The pasted lines stay where they were pasted: at the end they are what the plan reads.
         let pasted = after_edit(
-            "VICTORY_LOG=info\nVICTORY_PANEL=0",
-            "VICTORY_LOG=info\nVICTORY_PANEL=0-More @{VICTORY_LOG='debug'}",
+            "VICTORYX_LOG=info\nVICTORYX_PANEL=0",
+            "VICTORYX_LOG=info\nVICTORYX_PANEL=0-More @{VICTORYX_LOG='debug'}",
         );
-        assert_eq!(pasted, "VICTORY_LOG=info\nVICTORY_PANEL=0\nVICTORY_LOG='debug'");
-        assert_eq!(active(&pasted)["VICTORY_LOG"], "debug");
+        assert_eq!(pasted, "VICTORYX_LOG=info\nVICTORYX_PANEL=0\nVICTORYX_LOG='debug'");
+        assert_eq!(active(&pasted)["VICTORYX_LOG"], "debug");
         // Over a selection: what was selected goes, the rest stays.
         assert_eq!(
-            after_edit("VICTORY_A=1\nVICTORY_B=2", "VICTORY_A=1\n@{VICTORY_C='3'}"),
-            "VICTORY_A=1\nVICTORY_C='3'"
+            after_edit("VICTORYX_A=1\nVICTORYX_B=2", "VICTORYX_A=1\n@{VICTORYX_C='3'}"),
+            "VICTORYX_A=1\nVICTORYX_C='3'"
         );
         assert_eq!(
-            after_edit("VICTORY_A=1\nVICTORY_B=2", "VICTORY_A=1-More @{VICTORY_C='3'}"),
-            "VICTORY_A=1\nVICTORY_C='3'"
+            after_edit("VICTORYX_A=1\nVICTORYX_B=2", "VICTORYX_A=1-More @{VICTORYX_C='3'}"),
+            "VICTORYX_A=1\nVICTORYX_C='3'"
         );
         // A table typed by hand is spread when its brace closes, as before.
-        assert_eq!(after_edit("@{VICTORY_A='1'", "@{VICTORY_A='1'}"), "VICTORY_A='1'");
-        assert_eq!(after_edit("-More @{", "-More @{VICTORY_A='1'}"), "VICTORY_A='1'");
+        assert_eq!(after_edit("@{VICTORYX_A='1'", "@{VICTORYX_A='1'}"), "VICTORYX_A='1'");
+        assert_eq!(after_edit("-More @{", "-More @{VICTORYX_A='1'}"), "VICTORYX_A='1'");
     }
 
     /// Plain lines on the clipboard beside the table, beginning or ending like the text
     /// they meet: every line comes out whole.
     #[test]
     fn plain_lines_pasted_with_a_table_stay_whole() {
-        let old = "VICTORY_A=1\nVICTORY_B=2";
-        // Over everything (Ctrl+A): both begin with VICTORY_, or end with =2.
+        let old = "VICTORYX_A=1\nVICTORYX_B=2";
+        // Over everything (Ctrl+A): both begin with VICTORYX_, or end with =2.
         assert_eq!(
-            after_edit(old, "VICTORY_PANEL=0\n-More @{VICTORY_C='3'}"),
-            "VICTORY_PANEL=0\nVICTORY_C='3'"
+            after_edit(old, "VICTORYX_PANEL=0\n-More @{VICTORYX_C='3'}"),
+            "VICTORYX_PANEL=0\nVICTORYX_C='3'"
         );
         assert_eq!(
-            after_edit(old, "-More @{VICTORY_C='3'}\nVICTORY_D=2"),
-            "VICTORY_C='3'\nVICTORY_D=2"
+            after_edit(old, "-More @{VICTORYX_C='3'}\nVICTORYX_D=2"),
+            "VICTORYX_C='3'\nVICTORYX_D=2"
         );
         // Over the second line.
         assert_eq!(
-            after_edit(old, "VICTORY_A=1\nVICTORY_X=9\n-More @{VICTORY_C='3'}"),
-            "VICTORY_A=1\nVICTORY_X=9\nVICTORY_C='3'"
+            after_edit(old, "VICTORYX_A=1\nVICTORYX_X=9\n-More @{VICTORYX_C='3'}"),
+            "VICTORYX_A=1\nVICTORYX_X=9\nVICTORYX_C='3'"
         );
         // In front of everything, with and without a line break at the clipboard's end.
         assert_eq!(
-            after_edit(old, &format!("VICTORY_LOG=debug\n-More @{{VICTORY_C='3'}}\n{old}")),
-            "VICTORY_LOG=debug\nVICTORY_C='3'\nVICTORY_A=1\nVICTORY_B=2"
+            after_edit(old, &format!("VICTORYX_LOG=debug\n-More @{{VICTORYX_C='3'}}\n{old}")),
+            "VICTORYX_LOG=debug\nVICTORYX_C='3'\nVICTORYX_A=1\nVICTORYX_B=2"
         );
         assert_eq!(
-            after_edit(old, &format!("VICTORY_LOG=debug\n-More @{{VICTORY_C='3'}}{old}")),
-            "VICTORY_LOG=debug\nVICTORY_A=1\nVICTORY_C='3'\nVICTORY_B=2"
+            after_edit(old, &format!("VICTORYX_LOG=debug\n-More @{{VICTORYX_C='3'}}{old}")),
+            "VICTORYX_LOG=debug\nVICTORYX_A=1\nVICTORYX_C='3'\nVICTORYX_B=2"
         );
         // In front of the second line.
         assert_eq!(
             after_edit(
                 old,
-                "VICTORY_A=1\nVICTORY_LOG=debug\n-More @{VICTORY_C='3'}\nVICTORY_B=2"
+                "VICTORYX_A=1\nVICTORYX_LOG=debug\n-More @{VICTORYX_C='3'}\nVICTORYX_B=2"
             ),
-            "VICTORY_A=1\nVICTORY_LOG=debug\nVICTORY_C='3'\nVICTORY_B=2"
+            "VICTORYX_A=1\nVICTORYX_LOG=debug\nVICTORYX_C='3'\nVICTORYX_B=2"
         );
         // A table's line that begins like the line it went in front of.
         assert_eq!(
             after_edit(
-                "$env:VICTORY_A = \"1\"",
-                "$env:VICTORY_PANEL='0'; .\\play.ps1 -More @{VICTORY_C='3'}\n$env:VICTORY_A = \"1\""
+                "$env:VICTORYX_A = \"1\"",
+                "$env:VICTORYX_PANEL='0'; .\\play.ps1 -More @{VICTORYX_C='3'}\n$env:VICTORYX_A = \"1\""
             ),
-            "VICTORY_C='3'\n$env:VICTORY_A = \"1\""
+            "VICTORYX_C='3'\n$env:VICTORYX_A = \"1\""
         );
         // Between `$env:` and the name: the name stays with its value.
         assert_eq!(
             after_edit(
-                "$env:VICTORY_A = \"1\"",
-                "$env:VICTORY_PANEL=0\n-More @{VICTORY_C='3'}VICTORY_A = \"1\""
+                "$env:VICTORYX_A = \"1\"",
+                "$env:VICTORYX_PANEL=0\n-More @{VICTORYX_C='3'}VICTORYX_A = \"1\""
             ),
-            "$env:VICTORY_PANEL=0\nVICTORY_A = \"1\"\nVICTORY_C='3'"
+            "$env:VICTORYX_PANEL=0\nVICTORYX_A = \"1\"\nVICTORYX_C='3'"
         );
     }
 
@@ -544,52 +544,52 @@ mod tests {
     /// they share are no line at all.
     #[test]
     fn a_table_pasted_over_a_selection_joins_no_lines() {
-        let old = "VICTORY_A=1\nVICTORY_A=1\nVICTORY_B=2";
-        let play = ".\\play.ps1 -More @{VICTORY_C='3'} -Panel 1";
+        let old = "VICTORYX_A=1\nVICTORYX_A=1\nVICTORYX_B=2";
+        let play = ".\\play.ps1 -More @{VICTORYX_C='3'} -Panel 1";
         // From the end of the first line to the end of the second (both end with `1`).
-        let pasted = after_edit(old, &format!("VICTORY_A=1{play}\nVICTORY_B=2"));
-        assert_eq!(pasted, "VICTORY_A=1\nVICTORY_C='3'\nVICTORY_B=2");
+        let pasted = after_edit(old, &format!("VICTORYX_A=1{play}\nVICTORYX_B=2"));
+        assert_eq!(pasted, "VICTORYX_A=1\nVICTORYX_C='3'\nVICTORYX_B=2");
         // The second line and both its line breaks: the first and the third stay two lines.
         assert_eq!(
-            after_edit(old, "VICTORY_A=1-More @{VICTORY_C='3'}VICTORY_B=2"),
-            "VICTORY_A=1\nVICTORY_B=2\nVICTORY_C='3'"
+            after_edit(old, "VICTORYX_A=1-More @{VICTORYX_C='3'}VICTORYX_B=2"),
+            "VICTORYX_A=1\nVICTORYX_B=2\nVICTORYX_C='3'"
         );
         // A note's line and its line break under a clipboard that begins with `#` too: the
         // next line is not switched off.
         assert_eq!(
-            after_edit("# note\nVICTORY_B=2", "# -More @{VICTORY_C='3'}VICTORY_B=2"),
-            "VICTORY_B=2\nVICTORY_C='3'"
+            after_edit("# note\nVICTORYX_B=2", "# -More @{VICTORYX_C='3'}VICTORYX_B=2"),
+            "VICTORYX_B=2\nVICTORYX_C='3'"
         );
         // Over everything, with a first line that begins like the box did.
         assert_eq!(
             after_edit(
-                "$env:VICTORY_A = \"1\"",
-                "$env:VICTORY_PANEL='0'; .\\play.ps1 -More @{VICTORY_C='3'}"
+                "$env:VICTORYX_A = \"1\"",
+                "$env:VICTORYX_PANEL='0'; .\\play.ps1 -More @{VICTORYX_C='3'}"
             ),
-            "VICTORY_C='3'"
+            "VICTORYX_C='3'"
         );
     }
 
     #[test]
     fn other_edits_are_left_as_typed() {
         // Any other edit is left as typed, text beyond ASCII included.
-        assert_eq!(after_edit("VICTORY_A=1", "VICTORY_A=12"), "VICTORY_A=12");
+        assert_eq!(after_edit("VICTORYX_A=1", "VICTORYX_A=12"), "VICTORYX_A=12");
         assert_eq!(
-            after_edit("# árvíz\nVICTORY_A=1", "# árvíztűrő\nVICTORY_A=1"),
-            "# árvíztűrő\nVICTORY_A=1"
+            after_edit("# árvíz\nVICTORYX_A=1", "# árvíztűrő\nVICTORYX_A=1"),
+            "# árvíztűrő\nVICTORYX_A=1"
         );
         assert_eq!(after_edit("# é", "# è"), "# è");
         assert_eq!(after_edit("# Ā", "# ŀ"), "# ŀ");
-        assert_eq!(after_edit("VICTORY_A=1", ""), "");
+        assert_eq!(after_edit("VICTORYX_A=1", ""), "");
     }
 
     #[test]
     fn switch_lines_on_off_and_remove() {
-        let t = "VICTORY_A=1\nVICTORY_B=2";
+        let t = "VICTORYX_A=1\nVICTORYX_B=2";
         let off = set_on(t, 1, false);
-        assert_eq!(off, "VICTORY_A=1\n# VICTORY_B=2");
+        assert_eq!(off, "VICTORYX_A=1\n# VICTORYX_B=2");
         assert_eq!(set_on(&off, 1, true), t);
         assert_eq!(set_on(t, 0, true), t);
-        assert_eq!(remove(t, 0), "VICTORY_B=2");
+        assert_eq!(remove(t, 0), "VICTORYX_B=2");
     }
 }

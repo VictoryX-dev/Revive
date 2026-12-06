@@ -1,24 +1,28 @@
-//! `victory`: the command-line front end.
+//! `VictoryX`: the command-line front end.
 //!
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
-#[cfg(windows)]
+mod advisor;
 mod agility;
-mod bvh_check;
 mod census;
+mod copyback;
+mod heap_events;
+mod hooks;
+mod host_name;
+mod hud_virtual;
 mod inspect;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod replay;
+mod mips;
+mod mods;
+#[cfg(windows)]
+mod nvprofile;
+mod pieces;
 mod run;
 mod shader;
+mod subrender;
 mod translate;
-#[cfg(windows)]
-mod verify;
-#[cfg(windows)]
-mod warm;
+mod ziplogs;
 
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -26,17 +30,19 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(
-    name = "victory",
+    name = "victoryx-runtime",
     version,
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
+    /// Display language (e.g. en, de, fr, es, pl, pt-BR, tr, zh-CN, zh-TW, auto).
+    #[arg(long, global = true, value_name = "TAG")]
+    lang: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
-#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
@@ -49,8 +55,8 @@ enum Command {
         exports: bool,
     },
     /// Aggregate the imports of every PE image under the given paths and
-    /// show which ones our runtime covers. Defaults to the configured
-    /// game and test-title directories.
+    /// show which ones our runtime covers. Defaults to the game directory
+    /// (`VICTORYX_GAME_DIR`).
     Census {
         paths: Vec<PathBuf>,
         /// Do not count host pass-through as covered.
@@ -71,8 +77,8 @@ enum Command {
     /// archives, if uncompressed) and report their layout.
     ShaderInfo {
         paths: Vec<PathBuf>,
-        /// Print one line per container found and show why paths were skipped.
-        #[arg(short, long)]
+        /// Print one line per container found.
+        #[arg(long)]
         verbose: bool,
         /// Also list the decoded native instructions (implies --verbose).
         #[arg(long)]
@@ -80,14 +86,9 @@ enum Command {
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
-    ///
-    /// VICTORY_HOST_WAVE overrides the host wave width, including with --warm.
-    /// VICTORY_HOST_MAX_WAVE is a compatibility alias. When both values are
-    /// valid, VICTORY_HOST_WAVE takes precedence. Zero means unknown width.
-    /// For ordinary translation, VICTORY_HOST_RDNA=1 selects RDNA float settings.
     Translate {
         paths: Vec<PathBuf>,
-        /// Check emitted DXIL with dxil.dll's validator (`VICTORY_DXIL`,
+        /// Check emitted DXIL with dxil.dll's validator (`VICTORYX_DXIL`,
         /// else the newest Windows SDK's).
         #[arg(long)]
         validate: bool,
@@ -98,87 +99,9 @@ enum Command {
         #[arg(long)]
         list: bool,
         /// Worker threads (default: every logical core).
-        #[arg(long, value_parser = parse_jobs)]
+        #[arg(long)]
         jobs: Option<usize>,
-        /// Warm the run's shader cache: a file of shader hashes (the 16
-        /// hex digits a run's log names a shader by, anywhere in a line);
-        /// the containers with those hashes are translated into the
-        /// cache and nothing else is done. Set `VICTORY_HOST_WAVE` and
-        /// `VICTORY_VIEW_LIMIT` to what the run's log says of the host.
-        #[arg(long)]
-        warm: Option<PathBuf>,
     },
-    /// Translate every shader found (as `translate` finds them) into the
-    /// shader cache, so that no run has to: a few minutes, once per version
-    /// of the translator. Translations an earlier build of the same version
-    /// cached are made again, and those that came out different counted.
-    /// In diagnostics builds, VICTORY_LOG=debug shows skipped paths.
-    Shaders {
-        paths: Vec<PathBuf>,
-        /// Worker threads (default: every logical core).
-        #[arg(long, value_parser = parse_jobs)]
-        jobs: Option<usize>,
-        /// Also write every shader that does not translate to this file,
-        /// one line each: hash, where it was found, why.
-        #[arg(long)]
-        list: Option<PathBuf>,
-    },
-    /// Make the host pipelines of every pipeline the title ever created
-    /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
-    /// driver's cache on disk has them before a run needs one: once per change
-    /// of the translator or the driver. Goes on where it was stopped.
-    ///
-    /// Pipelines that crash or hang the compiler are listed in `warm-bad.txt`
-    /// with the current fingerprint and retried automatically after a driver
-    /// or translator change. Set `VICTORY_WARM_BAD=0` to ignore `warm-bad.txt`
-    /// for this invocation.
-    #[cfg(windows)]
-    Warm {
-        /// Processes at once (default: two thirds of the logical cores).
-        #[arg(long, value_parser = parse_jobs)]
-        jobs: Option<usize>,
-        /// At most this many pipelines.
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Retry pipelines already made or listed in `warm-bad.txt` too.
-        #[arg(long)]
-        again: bool,
-        /// Only the pipelines earlier runs drew with.
-        #[arg(long)]
-        used: bool,
-        /// Everything a run could ask for: the book's shaders translated
-        /// into the store, every pipeline of the book made (driver cache)
-        /// and put into the host pipeline library the runs load from, our
-        /// own passes compiled; ends with `verify-store`'s report. Lines
-        /// `progress <shaders|pipelines|library|own> <done> <total>` follow
-        /// the work. Run it with the same `VICTORY_...` switches as the runs.
-        #[arg(long)]
-        all: bool,
-        /// Leave out the pass that puts the pipelines into the host pipeline
-        /// library (only the driver's cache is filled, as before).
-        #[arg(long, conflicts_with = "all")]
-        no_library: bool,
-        /// (What the processes it starts are given.)
-        #[arg(long, hide = true)]
-        these: Option<String>,
-        /// (What the library processes it starts are given.)
-        #[arg(long, hide = true)]
-        library_these: Option<String>,
-        /// (With `--these`: the translation variant to make them from, for
-        /// the fallback pass.)
-        #[arg(long, hide = true)]
-        variant: Option<String>,
-    },
-    /// How much of what a run can ask for is ready ahead of it: shaders
-    /// translated of those known (the archives as `victory shaders` found
-    /// them, and the pipeline book's), pipelines in the host pipeline library
-    /// of those the book knows, passes of our own compiled, and misses
-    /// earlier `VICTORY_PREBUILT_ONLY` runs recorded. Ends with one line
-    /// `coverage key=value ...` (`ready=yes|no`); exits 0 when ready, 2 when
-    /// not. Run it with the same `VICTORY_...` switches as the runs: they are
-    /// part of the translations' key.
-    #[cfg(windows)]
-    VerifyStore,
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -191,83 +114,50 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
-        console: Console,
+        /// The console model the title sees (device type, memory). Without
+        /// it, the one chosen in the settings menu, else Series X.
+        #[arg(long, value_enum)]
+        console: Option<Console>,
+        /// The title's budget for streamed memory (texture levels and
+        /// geometry) in MB, in place of the one it sets for the console it
+        /// sees: for a card with less memory than that console. Lower
+        /// only; the title drops levels to fit.
+        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
+        stream_budget: Option<u64>,
+        /// The budget of the card's memory the layer goes by, in MB, in
+        /// place of the system's where it is lower: for a card other
+        /// programs share, or to run as a smaller card.
+        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
+        card_budget: Option<u64>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Check that AMD's PC frame generation works on this PC, without the
-    /// title: loads `amd_fidelityfx_framegeneration_dx12.dll` from the
-    /// folder (default: `VICTORY_FIDELITYFX_DIR` / `[paths].fidelityfx_dir`),
-    /// makes its swap chain on a throwaway window and its context on the
-    /// GPU, shows some frames with depth and motion vectors at about 30 a
-    /// second through the same calls a run makes (`VICTORY_FSR_FG`), counts
-    /// the generated pictures, and destroys it all again.
-    #[cfg(windows)]
-    FsrFgProbe {
-        dir: Option<PathBuf>,
-        /// Frames the title side presents (about 30 a second).
-        #[arg(long, default_value_t = 90)]
-        frames: u32,
-        /// The display size (swap chain and frame-generation context), one
-        /// of the title's output modes as `VICTORY_FSR_OUTPUT` takes them.
-        #[arg(long, default_value = "1280x720")]
-        output: String,
-        /// The FSR preset whose render size (depth and motion vectors) the
-        /// frames have: native, quality, balanced or performance.
-        #[arg(long, default_value = "native")]
-        preset: String,
-    },
-    /// Check that NVIDIA DLSS (and DLSS Frame Generation) work on this PC
-    /// through Streamline, without the title: loads `sl.interposer.dll` from
-    /// `VICTORY_STREAMLINE_DIR` (signature checked, no downloads), hands it a
-    /// device of its own, says what this GPU supports, runs DLSS three times
-    /// on stand-in textures at `VICTORY_DLSS_MODE`'s render size and, with
-    /// `--present`, shows 180 frames in a window with frame generation on
-    /// stand-in depth and motion vectors, then shuts Streamline down.
-    #[cfg(windows)]
-    DlssCheck {
-        /// The output size DLSS upscales to (and the window's).
-        #[arg(long, default_value = "2560x1440")]
-        output: String,
-        /// Also present with DLSS Frame Generation (RTX 40 or later).
-        #[arg(long)]
-        present: bool,
-    },
-    /// Validate AMD Ray Regeneration independently of the title using a synthetic
-    /// indirect diffuse signal, GPU timestamps, and image error against a known reference.
-    #[cfg(windows)]
-    FsrRrProbe {
-        dir: Option<PathBuf>,
-        /// Frames to denoise.
-        #[arg(long, default_value_t = 60)]
-        frames: u32,
-        /// Disable AMD provider validation and the D3D12 debug layer for timing.
-        #[arg(long)]
-        unchecked: bool,
-    },
-    /// Look through the arenas a run wrote out (`VICTORY_MEMORY_DUMP=<folder>`
-    /// and a file `go` there, diagnostics builds) for ray-tracing structures
-    /// that are not right: overlapping places, pointers outside their
-    /// structure, boxes and instance transforms that are not numbers,
-    /// instances naming a bottom level that is not there.
-    BvhCheck { dir: PathBuf },
-    /// What this executable was built from, one `key=value` a line: version,
-    /// commit, cargo profile, features, compiler (scripts/package.ps1 and
-    /// scripts/dev-build.ps1 check it before shipping or using a build).
-    BuildInfo,
-    /// Probe DXR on the renderer's selected hardware adapter without loading a title.
-    #[cfg(windows)]
-    DxrCapabilities,
-    /// Run a captured frame's GPU work again (diagnostics builds; see
-    /// docs/replay.md).
-    #[cfg(all(windows, feature = "diagnostics"))]
-    Replay(replay::Replay),
-    /// Show the resolved configuration and check it.
+    /// Show the paths the environment gives (`VICTORYX_GAME_DIR`,
+    /// `VICTORYX_CACHE_DIR`, `VICTORYX_DATA_DIR`) and check them.
     Config,
+    /// Bundle the latest logs and settings into a `.zip` with the Windows
+    /// username stripped out for safe bug reports.
+    ZipLogs,
+    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
+    /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
+    #[cfg(windows)]
+    NvProfile {
+        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
+        #[arg(long, value_name = "MB")]
+        mb: Option<u32>,
+        /// Remove the "VictoryX (shader heap)" profile (requires Administrator).
+        #[arg(long)]
+        remove: bool,
+        /// Extra executable names to include alongside `victory.exe`.
+        #[arg(long = "exe", value_name = "EXE")]
+        exes: Vec<String>,
+    },
+    /// What this executable was built from, one `key=value` a line: version,
+    /// commit, cargo profile, features, compiler (VictoryX's scripts/package.ps1
+    /// checks it).
+    BuildInfo,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -276,33 +166,34 @@ enum Unimplemented {
     Zero,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Console {
     SeriesX,
     SeriesS,
 }
 
-fn parse_jobs(value: &str) -> Result<usize, &'static str> {
-    value
-        .parse::<NonZeroUsize>()
-        .map(NonZeroUsize::get)
-        .map_err(|_| "expected a worker count of 1 or more")
+const MAX_BUDGET_MB: u64 = 1_048_576;
+
+fn parse_budget_mb(value: &str) -> Result<u64, String> {
+    let mb = value
+        .parse::<u64>()
+        .map_err(|_| format!("budget must be a positive integer in MB (1..={MAX_BUDGET_MB})"))?;
+    if (1..=MAX_BUDGET_MB).contains(&mb) {
+        Ok(mb)
+    } else {
+        Err(format!(
+            "budget must be a positive integer in MB (1..={MAX_BUDGET_MB})"
+        ))
+    }
 }
 
 fn main() -> Result<()> {
-    // The build line (scripts/package.ps1, scripts/dev-build.ps1): read here,
-    // where a new commit recompiles only this crate.
-    victory_hle::set_build(option_env!("VICTORYX_VERSION"), option_env!("VICTORYX_COMMIT"));
-    victory_core::logging::init("info");
-    // Before any D3D12 call: the Agility SDK runtime only where it is.
-    #[cfg(windows)]
-    agility::declare();
-    // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if victory_hle::modules::audio::capture::child() {
-        return Ok(());
-    }
+    agility::choose();
+    vx_core::logging::init();
+    vx_tracy::thread_name("vx-main");
+    vx_tracy::wait_for_profiler();
     let cli = Cli::parse();
+    vx_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
             file,
@@ -326,39 +217,13 @@ fn main() -> Result<()> {
             pipelines,
             list,
             jobs,
-            warm,
         } => {
-            // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
-            if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
-                victory_shader::emit::set_view_heap_limit(n);
+            // `VICTORYX_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
+            // there, with the end of the title's slots that follows from it.
+            if let Some(n) = view_limit_from_env(std::env::var("VICTORYX_VIEW_LIMIT").ok().as_deref()) {
+                vx_hle::translate_as_host(n);
             }
-            let wave = translate::host_wave::select(
-                std::env::var_os("VICTORY_HOST_WAVE").as_deref(),
-                std::env::var_os("VICTORY_HOST_MAX_WAVE").as_deref(),
-                |message| eprintln!("{message}"),
-            );
-            if let Some(file) = warm {
-                return translate::warm(paths, &file, jobs, wave);
-            }
-            translate::run(paths, validate, pipelines, list, jobs, wave)
-        }
-        Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
-        #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, all, no_library, these, library_these, variant } => warm::run(warm::Options {
-            jobs,
-            limit,
-            again,
-            used,
-            all,
-            no_library,
-            these,
-            library_these,
-            variant,
-        }),
-        #[cfg(windows)]
-        Command::VerifyStore => {
-            let ready = verify::report(true)?;
-            std::process::exit(if ready { 0 } else { 2 })
+            translate::run(paths, validate, pipelines, list, jobs)
         }
         Command::Run {
             exe,
@@ -366,171 +231,143 @@ fn main() -> Result<()> {
             strict,
             execute,
             console,
+            stream_budget,
+            card_budget,
             title_args,
         } => {
-            victory_hle::runtime::set_title_args(title_args);
-            run::run(&exe, unimplemented, strict, execute, console)
-        }
-        #[cfg(all(windows, feature = "diagnostics"))]
-        Command::Replay(options) => replay::run(options),
-        #[cfg(windows)]
-        Command::FsrFgProbe { dir, frames, output, preset } => {
-            use anyhow::Context;
-            let (w, h) = victory_loader::resolution::parse_output(&output).with_context(|| {
-                format!("--output {output}: expected one of the title's output modes (1920x1080, 2560x1440, 3840x2160, 1280x720, 1664x936)")
-            })?;
-            let preset = run::fsr_4k::FsrPreset::from_name(&preset.trim().to_ascii_lowercase())
-                .with_context(|| format!("--preset {preset}: expected native, quality, balanced or performance"))?;
-            let render = preset.render_size([w, h]);
-            let dir = match dir {
-                Some(dir) => dir,
-                None => victory_core::Config::load()?
-                    .fidelityfx_dir
-                    .context("give the folder, or set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir")?,
-            };
-            println!("folder         {}", dir.display());
-            println!("sizes          {} renders {}x{}, display {w}x{h}", preset.name(), render[0], render[1]);
-            let lines = victory_hle::framegen::probe(&dir, frames, [w, h], render).map_err(anyhow::Error::msg)?;
-            for line in lines {
-                println!("{line}");
+            // The start options chosen in the settings menu, where the
+            // environment and the command line leave them.
+            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            if execute {
+                // Before anything that can pull a mod in (see `host_name::apply`).
+                let host = host_name::apply();
+                advisor::check();
+                mods::load_all(host);
             }
-            println!("frame generation works on this PC");
-            Ok(())
+            run::run(
+                &exe,
+                unimplemented,
+                strict,
+                execute,
+                console,
+                stream_budget,
+                card_budget,
+                &title_args,
+            )
         }
-        #[cfg(windows)]
-        Command::DlssCheck { output, present } => {
-            use anyhow::Context;
-            let (w, h) = victory_loader::resolution::parse_output(&output).with_context(|| {
-                format!("--output {output}: expected one of the title's output modes (1920x1080, 2560x1440, 3840x2160, 1280x720, 1664x936)")
-            })?;
-            let asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
-            for line in victory_hle::streamline::check(&asked, [w, h], present) {
-                println!("{line}");
-            }
-            Ok(())
-        }
-        #[cfg(windows)]
-        Command::FsrRrProbe { dir, frames, unchecked } => {
-            use anyhow::Context;
-            let dir = match dir {
-                Some(dir) => dir,
-                None => victory_core::Config::load()?
-                    .fidelityfx_dir
-                    .context("give the folder, or set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir")?,
-            };
-            println!("folder         {}", dir.display());
-            let lines = victory_hle::raygen::probe(&dir, frames, !unchecked).map_err(anyhow::Error::msg)?;
-            for line in lines {
-                println!("{line}");
-            }
-            println!("Synthetic Ray Regeneration validation passed");
-            Ok(())
-        }
-        #[cfg(windows)]
-        Command::DxrCapabilities => {
-            let support = victory_hle::dxr_hardware_support();
-            println!("native_dxr_hardware_supported={}", support.is_ok());
-            match support {
-                Ok(hardware) => {
-                    println!("native_dxr_adapter={}", hardware.adapter);
-                    println!("native_dxr_vendor_id=0x{:04x}", hardware.vendor_id);
-                    println!("native_dxr_device_id=0x{:04x}", hardware.device_id);
-                    println!("native_dxr_tier_raw={}", hardware.raytracing_tier);
-                    println!("native_dxr_shader_model=0x{:02x}", hardware.shader_model);
-                }
-                Err(reason) => println!("native_dxr_hardware_reason={reason}"),
-            }
-            println!("native_dxr_backend_wired=false");
-            println!("native_dxr_enabled=false");
-            println!("title_rt_backend=translated_console_bvh");
-            Ok(())
-        }
-        Command::BvhCheck { dir } => bvh_check::run(&dir),
+        Command::Config => show_config(),
         Command::BuildInfo => {
             println!("version={}", option_env!("VICTORYX_VERSION").unwrap_or(""));
             println!("commit={}", option_env!("VICTORYX_COMMIT").unwrap_or(""));
-            println!("profile={}", env!("VICTORY_BUILD_PROFILE"));
+            println!("profile={}", env!("VICTORYX_BUILD_PROFILE"));
             println!("features={}", if cfg!(feature = "diagnostics") { "diagnostics" } else { "none" });
-            println!("rustc={}", env!("VICTORY_RUSTC"));
+            println!("rustc={}", env!("VICTORYX_RUSTC"));
             Ok(())
         }
-        Command::Config => show_config(),
-    }
-}
-
-fn show_config() -> Result<()> {
-    let cfg = victory_core::Config::load()?;
-    let status = |p: &Option<PathBuf>| match p {
-        Some(p) if p.exists() => format!("{}", p.display()),
-        Some(p) => format!("{}  (does not exist)", p.display()),
-        None => "(not set)".to_owned(),
-    };
-    println!(
-        "config file : {}",
-        cfg.source
-            .as_ref()
-            .map_or("(none)".into(), |p| p.display().to_string())
-    );
-    println!("game_dir    : {}", status(&cfg.game_dir));
-    println!("cache_dir   : {}", cfg.cache_dir.display());
-    println!("data_dir    : {}", cfg.data_dir.display());
-    for t in &cfg.test_titles {
-        println!("test_title  : {}", status(&Some(t.clone())));
-    }
-    check_policy(
-        cfg.game_dir
-            .iter()
-            .chain(&cfg.test_titles)
-            .chain([&cfg.cache_dir, &cfg.data_dir]),
-    )
-}
-
-/// Each path that breaks the repository rule, on stderr; an error (so a
-/// non-zero exit) when there is one, as the commands that use them stop.
-fn check_policy<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
-    let mut violations = 0;
-    for p in paths {
-        if let Err(e) = victory_core::ensure_outside_repo(p) {
-            eprintln!("POLICY VIOLATION: {e}");
-            violations += 1;
+        Command::ZipLogs => ziplogs::run(),
+        #[cfg(windows)]
+        Command::NvProfile { mb, remove, exes } => {
+            let own = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            let names = nvprofile::exe_names(own.as_deref(), &exes);
+            if remove {
+                nvprofile::remove()
+            } else if let Some(mb) = mb {
+                nvprofile::install(mb, &names)
+            } else {
+                nvprofile::status(&names)
+            }
         }
     }
-    anyhow::ensure!(violations == 0, "{violations} policy violation(s)");
-    Ok(())
-}
-
-/// Paths given on the command line, or the configured game + test titles.
-pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    if !paths.is_empty() {
-        return Ok(paths);
-    }
-    let cfg = victory_core::Config::load()?;
-    let all: Vec<PathBuf> = cfg.game_dir.into_iter().chain(cfg.test_titles).collect();
-    anyhow::ensure!(
-        !all.is_empty(),
-        "no paths given and none configured (see victory.example.toml)"
-    );
-    Ok(all)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{parse_budget_mb, Cli};
+    use clap::Parser;
 
-    #[cfg(windows)]
     #[test]
-    fn dxr_capabilities_requires_no_title_path() {
-        let cli = Cli::try_parse_from(["victory", "dxr-capabilities"]).unwrap();
-        assert!(matches!(cli.command, Command::DxrCapabilities));
+    fn budget_parser_accepts_positive_values_without_shift_overflow() {
+        assert_eq!(parse_budget_mb("1").unwrap(), 1);
+        assert_eq!(parse_budget_mb("1048576").unwrap(), 1_048_576);
+        assert!(parse_budget_mb("0").is_err());
+        assert!(parse_budget_mb("1048577").is_err());
+        assert!(parse_budget_mb("18446744073709551615").is_err());
     }
 
     #[test]
-    fn config_check_fails_on_a_path_inside_the_repo() {
-        let outside = tempfile::tempdir().unwrap();
-        let outside = outside.path().to_path_buf();
-        let inside = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("cache");
-        assert!(check_policy([&outside]).is_ok());
-        let err = check_policy([&outside, &inside, &inside]).unwrap_err();
-        assert_eq!(err.to_string(), "2 policy violation(s)");
+    fn run_budgets_reject_zero_and_values_above_one_tib() {
+        for option in ["--stream-budget", "--card-budget"] {
+            for value in ["0", "1048577"] {
+                let parsed = Cli::try_parse_from(["victory", "run", "game.exe", option, value]);
+                assert!(parsed.is_err(), "{option} {value} should be rejected");
+            }
+        }
+        assert!(Cli::try_parse_from([
+            "victory",
+            "run",
+            "game.exe",
+            "--stream-budget",
+            "1048576",
+            "--card-budget",
+            "1"
+        ])
+        .is_ok());
+    }
+}
+
+fn show_config() -> Result<()> {
+    let cfg = vx_core::Config::load()?;
+    let game = match &cfg.game_dir {
+        Some(p) if p.exists() => format!("{}", p.display()),
+        Some(p) => format!("{}  (does not exist)", p.display()),
+        None => "(not set)".to_owned(),
+    };
+    let tag = vx_core::i18n::language();
+    let lang_name = vx_core::i18n::language_name(tag).unwrap_or(tag);
+    println!("language    : {tag} ({lang_name})");
+    println!("game_dir    : {game}");
+    println!("cache_dir   : {}", cfg.cache_dir.display());
+    println!("data_dir    : {}", cfg.data_dir.display());
+    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
+        if let Err(e) = vx_core::ensure_outside_repo(p) {
+            println!("POLICY VIOLATION: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// Paths given on the command line, or the game directory (`VICTORYX_GAME_DIR`).
+pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    if !paths.is_empty() {
+        return Ok(paths);
+    }
+    let game = vx_core::Config::load()?.game_dir;
+    anyhow::ensure!(game.is_some(), "no paths given and VICTORYX_GAME_DIR is not set");
+    Ok(game.into_iter().collect())
+}
+
+/// Parses the diagnostic null-slot override. Trim shell-added whitespace, as other VICTORYX switches do.
+fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
+    value.and_then(|value| value.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod view_limit_tests {
+    use super::view_limit_from_env;
+
+    #[test]
+    fn view_limit_accepts_shell_whitespace() {
+        assert_eq!(view_limit_from_env(Some(" 1024 ")), Some(1024));
+        assert_eq!(view_limit_from_env(Some("1024 ")), Some(1024));
+        assert_eq!(view_limit_from_env(Some("\t1024\n")), Some(1024));
+    }
+
+    #[test]
+    fn view_limit_ignores_missing_or_invalid_values() {
+        for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
+            assert_eq!(view_limit_from_env(value), None, "{value:?}");
+        }
     }
 }

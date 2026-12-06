@@ -45,6 +45,10 @@ param(
     [string]$FidelityFxRelease = $env:FIDELITYFX_SDK_RELEASE,
     [switch]$WithAgilitySdk,
     [string]$AgilitySdkDir = $env:VICTORYX_AGILITY_SDK,
+    # VictoryX's compiled replacement shaders (package.ps1 -ShaderReplaceDir).
+    [string]$ShaderReplaceDir = $env:VICTORYX_SHADER_REPLACE,
+    # Microsoft's Visual C++ runtime DLLs beside victory.exe (package.ps1 -WithMsvcRuntime).
+    [switch]$WithMsvcRuntime,
     # Require the notice files (NOTICE, CREDITS.md, THIRD_PARTY_NOTICES.md) at
     # the repository root: for builds that publish.
     [switch]$RequireNotices,
@@ -219,6 +223,8 @@ foreach ($c in $configs) {
     if ($WithFidelityFx -and $FidelityFxRelease) { $pkg.SdkRelease = $FidelityFxRelease }
     if ($WithAgilitySdk) { $pkg.WithAgilitySdk = $true; $pkg.AgilitySdkDir = $AgilitySdkDir }
     if ($NoBuild) { $pkg.NoBuild = $true }
+    if ($ShaderReplaceDir) { $pkg.ShaderReplaceDir = $ShaderReplaceDir }
+    if ($WithMsvcRuntime) { $pkg.WithMsvcRuntime = $true }
     # Its own process: package.ps1 stops on the first error with 'Stop'.
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'package.ps1'))
     foreach ($k in $pkg.Keys) {

@@ -41,7 +41,15 @@ param(
     # The unpacked Microsoft.Direct3D.D3D12 NuGet package (the D3D12 Agility
     # SDK) whose version runtime\apps\victory\src\agility.rs declares.
     [string]$AgilitySdkDir = $env:VICTORYX_AGILITY_SDK,
-    [switch]$NoBuild
+    [switch]$NoBuild,
+    # VictoryX's compiled replacement shaders (a shader-replace folder with its heap-2097152
+    # subfolder), as shipped with the runtime release: they were made with dxc 1.8.2502,
+    # and a build with another dxc gave containers the card hung on. Required.
+    [string]$ShaderReplaceDir = $env:VICTORYX_SHADER_REPLACE,
+    # Microsoft's Visual C++ runtime DLLs (msvcp140, vcruntime140, vcruntime140_1) the
+    # runtime links to, from Visual Studio's redistributable folder (found when not given).
+    [switch]$WithMsvcRuntime,
+    [string]$MsvcRuntimeDir
 )
 $ErrorActionPreference = 'Stop'
 $root = Resolve-Path (Join-Path $PSScriptRoot '..')
@@ -75,6 +83,36 @@ if ($WithFidelityFx) {
     $ffxVersion = "v$SdkRelease; upscaler $up, frame generation $fg"
 }
 
+# The replacement shaders: a compiled container for every source, in both heap layouts.
+if (-not $ShaderReplaceDir) { throw 'needs -ShaderReplaceDir (or VICTORYX_SHADER_REPLACE): VictoryX''s compiled shader-replace folder' }
+$dxil = @(Get-ChildItem $ShaderReplaceDir -Filter *.dxil -File)
+$wide = @(Get-ChildItem (Join-Path $ShaderReplaceDir 'heap-2097152') -Filter *.dxil -File -ErrorAction SilentlyContinue)
+$sources = @(Get-ChildItem (Join-Path $root 'runtime\shaders\replace') -Filter *.hlsl -File)
+if ($dxil.Count -ne $sources.Count -or $wide.Count -ne $sources.Count) {
+    throw "$ShaderReplaceDir has $($dxil.Count) + $($wide.Count) containers; runtime\shaders\replace has $($sources.Count) sources"
+}
+$shaderVersion = "$($dxil.Count) programs in both heap layouts, compiled by the runtime release (dxc 1.8.2502)"
+
+$msvcVersion = 'not included in this package'
+$msvcDlls = 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
+if ($WithMsvcRuntime) {
+    if (-not $MsvcRuntimeDir) {
+        $MsvcRuntimeDir = Get-ChildItem 'C:\Program Files (x86)\Microsoft Visual Studio', 'C:\Program Files\Microsoft Visual Studio' -Recurse -Directory -Filter 'Microsoft.VC14*.CRT' -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\Redist\\MSVC\\[^\\]+\\x64\\' } | Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+    }
+    if (-not $MsvcRuntimeDir) { throw '-WithMsvcRuntime: no Visual C++ redistributable folder found; give -MsvcRuntimeDir' }
+    foreach ($d in $msvcDlls) {
+        $p = Join-Path $MsvcRuntimeDir $d
+        if (-not (Test-Path $p)) { throw "missing $p" }
+        $sig = Get-AuthenticodeSignature $p
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+            throw "$d is not validly signed by Microsoft ($($sig.Status))"
+        }
+    }
+    $msvcVersion = (Get-Item (Join-Path $MsvcRuntimeDir 'vcruntime140.dll')).VersionInfo.ProductVersion
+}
+
 $agilityVersion = 'not included in this package'
 if ($WithAgilitySdk) {
     # Microsoft's D3D12 Agility SDK runtime: signed by Microsoft, and the SDK
@@ -92,8 +130,8 @@ if ($WithAgilitySdk) {
     if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
         throw "D3D12Core.dll is not validly signed by Microsoft ($($sig.Status))"
     }
-    $declared = Select-String -Path (Join-Path $root 'runtime\apps\victory\src\agility.rs') -Pattern 'pub const SDK_VERSION: u32 = (\d+);'
-    if (-not $declared) { throw 'runtime\apps\victory\src\agility.rs declares no SDK_VERSION' }
+    $declared = Select-String -Path (Join-Path $root 'runtime\apps\victory\src\agility.rs') -Pattern 'pub static D3D12SDKVersion: (?:u32 = |AtomicU32 = AtomicU32::new\()(\d+)'
+    if (-not $declared) { throw 'runtime\apps\victory\src\agility.rs declares no D3D12SDKVersion' }
     $declared = [uint32]$declared.Matches[0].Groups[1].Value
     # The DLL's own D3D12SDKVersion export, read from its export table (the file
     # is only read, never loaded): Get-PeExportU32.
@@ -171,6 +209,7 @@ if (-not $NoBuild) {
         Remove-Item Env:\CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
     }
 }
+# VictoryX's front end, shipped as victory.exe (the name the launcher starts).
 $runtimeExe = Join-Path (Get-TargetDir 'runtime') 'release\victory.exe'
 $launcherExe = Join-Path (Get-TargetDir 'launcher') 'release\victoryx.exe'
 foreach ($e in $runtimeExe, $launcherExe) { if (-not (Test-Path $e)) { throw "missing ${e}: build it (without -NoBuild)" } }
@@ -196,7 +235,10 @@ New-Item -ItemType Directory -Force $out | Out-Null
 # The long form of the path: MANIFEST.txt's relative names are cut from it.
 $out = (Get-Item -LiteralPath $out).FullName
 
-Copy-Item $runtimeExe, $launcherExe $out
+Copy-Item $runtimeExe "$out\victory.exe"
+Copy-Item $launcherExe $out
+Copy-Item -Recurse $ShaderReplaceDir "$out\shader-replace"
+if ($WithMsvcRuntime) { foreach ($d in $msvcDlls) { Copy-Item (Join-Path $MsvcRuntimeDir $d) $out } }
 # The project's licence (the root LICENSE once it is there), and the notices
 # and credits the repository carries.
 $licence = @('LICENSE', 'runtime\LICENSE') | Where-Object { Test-Path (Join-Path $root $_) } | Select-Object -First 1
@@ -206,7 +248,8 @@ $notices = @()
 foreach ($n in 'NOTICE', 'CREDITS.md', 'THIRD_PARTY_NOTICES.md') {
     if (Test-Path (Join-Path $root $n)) { Copy-Item (Join-Path $root $n) $out; $notices += $n }
 }
-git archive --format=zip -o "$out\source-$hash.zip" HEAD
+# The source the package is built from (audit\ holds development notes and benchmark tools, not build inputs).
+git archive --format=zip -o "$out\source-$hash.zip" HEAD -- . ':(exclude)audit'
 if ($WithFidelityFx) {
     New-Item -ItemType Directory -Force "$out\fidelityfx" | Out-Null
     foreach ($d in $dlls) { Copy-Item (Join-Path $FidelityFxDir $d) "$out\fidelityfx\" }
@@ -224,6 +267,8 @@ $binaries = @(
     'Third-party runtime binaries in this package'
     ''
     "AMD FidelityFX DLLs (fidelityfx\)   : $(if ($WithFidelityFx) { "included, unchanged, $ffxVersion; licence: fidelityfx\LICENSE-AMD-FidelityFX.md" } else { 'NOT included. FSR upscaling and frame generation need them: put AMD''s signed amd_fidelityfx_*_dx12.dll files from the AMD FidelityFX SDK into a fidelityfx folder beside victory.exe.' })"
+    "Microsoft Visual C++ runtime         : $(if ($WithMsvcRuntime) { "included, unchanged, $msvcVersion (msvcp140, vcruntime140, vcruntime140_1) from Visual Studio's redistributable folder" } else { 'NOT included: install the Microsoft Visual C++ 2015-2022 Redistributable (x64).' })"
+    "Replacement shaders (shader-replace\): $shaderVersion, from runtime\shaders\replace (GPL-3.0-or-later)"
     "Microsoft D3D12 Agility SDK (D3D12\) : $(if ($WithAgilitySdk) { "included, unchanged, $agilityVersion; licence: D3D12\LICENSE-Microsoft-D3D12-Agility-SDK.txt" } else { 'NOT included. Without D3D12\D3D12Core.dll the in-box D3D12 runtime is used: a current Windows 11 may suffice; Windows 10 refuses every pipeline. Put D3D12Core.dll from the matching Microsoft.Direct3D.D3D12 NuGet package into a D3D12 folder beside victory.exe.' })"
 )
 Set-Content -Encoding utf8 "$out\THIRD-PARTY-BINARIES.txt" $binaries
@@ -242,6 +287,8 @@ $lines = @(
     "paths        remapped"
     "fidelityfx   $ffxVersion"
     "agility sdk  $agilityVersion"
+    "msvc runtime $msvcVersion"
+    "shaders      $shaderVersion"
     "notices      $(if ($notices) { $notices -join ', ' } else { 'none in the repository yet' })"
     ''
     'sha256'

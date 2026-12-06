@@ -7,50 +7,17 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
+/// The runtime as the package ships it: the runtime exe.
+pub const RUNTIME_EXE: &str = "victory.exe";
+/// The runtime's own name, as a source tree builds it.
+pub const RUNTIME_EXE_DEV: &str = "victory.exe";
+/// What the runtime loads FidelityFX through (`VICTORYX_FSR_PATH`'s folder).
+pub const FSR_LOADER_DLL: &str = "amd_fidelityfx_loader_dx12.dll";
 pub const FSR_UPSCALER_DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
 pub const FSR_FRAMEGEN_DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
-pub const FSR_DENOISER_DLL: &str = "amd_fidelityfx_denoiser_dx12.dll";
-/// NVIDIA Streamline's loader (the SDK's `bind`), for DLSS on NVIDIA cards.
-pub const STREAMLINE_DLL: &str = "sl.interposer.dll";
-
-/// NVIDIA's Streamline releases, where each NVIDIA user downloads the SDK
-/// (and accepts NVIDIA's licence) themselves. The packages carry nothing of
-/// NVIDIA's: DLSS's own DLLs are under the DLSS SDK licence, which does not
-/// let them go out inside a GPL package.
-pub const STREAMLINE_RELEASES_URL: &str = "https://github.com/NVIDIA-RTX/Streamline/releases";
-
-/// Opens `url` in the default browser (Explorer hands it on).
-pub fn open_in_browser(url: &str) -> std::io::Result<()> {
-    std::process::Command::new("explorer.exe").arg(url).spawn().map(|_| ())
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Tri {
-    /// The profile decides from the hardware.
-    #[default]
-    Auto,
-    On,
-    Off,
-}
-
-impl Tri {
-    pub fn resolve(self, auto: bool) -> bool {
-        match self {
-            Tri::Auto => auto,
-            Tri::On => true,
-            Tri::Off => false,
-        }
-    }
-    pub const ALL: [Tri; 3] = [Tri::Auto, Tri::On, Tri::Off];
-    pub fn label(self) -> &'static str {
-        match self {
-            Tri::Auto => "auto",
-            Tri::On => "on",
-            Tri::Off => "off",
-        }
-    }
-}
+/// NVIDIA's DLSS (`VICTORYX_DLSS_PATH`'s folder). The package carries nothing of
+/// NVIDIA's: DLSS's DLLs are under NVIDIA's licence.
+pub const DLSS_DLL: &str = "nvngx_dlss.dll";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -66,20 +33,23 @@ impl ConsoleChoice {
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::SeriesX => "series-x",
-            Self::SeriesS => "Series S (low-end)",
+            Self::SeriesX => "Series X",
+            Self::SeriesS => "Series S",
         }
     }
     /// What the choice does, for the selector's hover text.
     pub fn hint(self) -> &'static str {
         match self {
             Self::Auto => {
-                "Series S on a low-end PC (a card under 11 GB or an older generation, or under 24 GB of RAM), else Series X."
+                "The console chosen in the game menu (F10), else Series S on a card under 12 GB and Series X on a \
+                 larger one."
             }
-            Self::SeriesX => "The title's Series X settings: 4K output, its full textures, 13.5 GB of title memory.",
+            Self::SeriesX => {
+                "The title sees an Xbox Series X: its Series X output, textures and memory (--console series-x)."
+            }
             Self::SeriesS => {
-                "The title's Series S settings: its smaller output rendered at 2/3, Series S textures, 7.6 GB of title memory. \
-                 A softer picture, less work for the card and the RAM. FSR and frame generation work with it."
+                "The title sees an Xbox Series S: its smaller output, Series S textures and less memory. Less work for \
+                 the card (--console series-s)."
             }
         }
     }
@@ -94,59 +64,127 @@ impl ConsoleChoice {
     }
 }
 
+/// The title's budget for streamed memory (`--stream-budget`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum FsrChoice {
+pub enum BudgetChoice {
+    /// The game menu's start option when it has one, else from the card's memory.
     #[default]
     Auto,
-    Off,
-    Quality,
-    Balanced,
-    Performance,
-    /// The title's 1440p at 1440p: FSR as anti-aliasing only, no upscale
-    /// (`VICTORY_FSR=native`, `VICTORY_FSR_OUTPUT=2560x1440`).
-    #[serde(rename = "native-1440p")]
-    Native1440,
+    /// [`UserSettings::stream_budget_mb`].
+    Custom,
 }
 
-impl FsrChoice {
-    pub const ALL: [FsrChoice; 6] =
-        [Self::Auto, Self::Off, Self::Quality, Self::Balanced, Self::Performance, Self::Native1440];
+impl BudgetChoice {
+    pub const ALL: [BudgetChoice; 2] = [Self::Auto, Self::Custom];
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::Off => "off",
-            Self::Quality => "quality",
-            Self::Balanced => "balanced",
-            Self::Performance => "performance",
-            Self::Native1440 => "native 1440p",
+            Self::Custom => "custom",
+        }
+    }
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Auto => {
+                "The stream budget set in the game menu (F10, start options) if there is one, else one from the \
+                 card's memory where it is below the console's own (none on a 16 GB card)."
+            }
+            Self::Custom => "This many MB, lower than the console's own (6236 on Series X, 3977 on Series S).",
         }
     }
 }
 
+/// A start option the launcher can fix for the run, or leave to the game menu.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum PlacementChoice {
-    /// The launcher decides: `vcache` on a part with one V-Cache CCD, else not set.
+pub enum Pick {
+    /// Not set: the game menu's start option (F10, kept in menu_style.ini) decides.
     #[default]
-    Auto,
-    /// `VICTORY_CPU_PLACEMENT=auto`: the runtime decides.
-    Runtime,
-    Vcache,
+    Game,
+    On,
     Off,
 }
 
-impl PlacementChoice {
-    pub const ALL: [PlacementChoice; 4] = [Self::Auto, Self::Runtime, Self::Vcache, Self::Off];
+impl Pick {
+    pub const ALL: [Pick; 3] = [Pick::Game, Pick::On, Pick::Off];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "launcher decides",
-            Self::Runtime => "runtime auto",
-            Self::Vcache => "vcache",
-            Self::Off => "off",
+            Pick::Game => "game menu",
+            Pick::On => "on",
+            Pick::Off => "off",
         }
     }
 }
+
+/// `VICTORYX_PROMPTS`: the button pictures the title shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PromptsChoice {
+    Game,
+    /// Key caps without a pad, PlayStation symbols with a DualSense, else Xbox.
+    #[default]
+    Auto,
+    Xbox,
+    PlayStation,
+    Keys,
+}
+
+impl PromptsChoice {
+    pub const ALL: [PromptsChoice; 5] = [Self::Game, Self::Auto, Self::Xbox, Self::PlayStation, Self::Keys];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Game => "game menu",
+            Self::Auto => "auto",
+            Self::Xbox => "Xbox",
+            Self::PlayStation => "PlayStation",
+            Self::Keys => "keys",
+        }
+    }
+    /// The variable's value (none: left to the game menu).
+    pub fn value(self) -> Option<&'static str> {
+        match self {
+            Self::Game => None,
+            Self::Auto => Some("auto"),
+            Self::Xbox => Some("xbox"),
+            Self::PlayStation => Some("playstation"),
+            Self::Keys => Some("keys"),
+        }
+    }
+}
+
+/// `VICTORYX_DISPLAY_MODE`: the window at the start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DisplayChoice {
+    #[default]
+    Game,
+    Windowed,
+    Borderless,
+    Fullscreen,
+}
+
+impl DisplayChoice {
+    pub const ALL: [DisplayChoice; 4] = [Self::Game, Self::Windowed, Self::Borderless, Self::Fullscreen];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Game => "game menu",
+            Self::Windowed => "windowed",
+            Self::Borderless => "borderless",
+            Self::Fullscreen => "fullscreen",
+        }
+    }
+    pub fn value(self) -> Option<&'static str> {
+        match self {
+            Self::Game => None,
+            Self::Windowed => Some("windowed"),
+            Self::Borderless => Some("borderless"),
+            Self::Fullscreen => Some("fullscreen"),
+        }
+    }
+}
+
+/// The frame-rate caps offered (`VICTORYX_FRAME_RATE`; 0: left to the game menu).
+pub const FRAME_RATES: [u32; 6] = [0, 30, 40, 60, 120, 240];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -154,74 +192,42 @@ pub struct UserSettings {
     // Paths (None: discovered).
     pub game_exe: Option<PathBuf>,
     pub runtime_exe: Option<PathBuf>,
+    /// The FidelityFX DLLs (`VICTORYX_FSR_PATH`).
     pub fidelityfx_dir: Option<PathBuf>,
-    /// None: VictoryX's own store, [`default_cache_dir`].
-    pub cache_dir: Option<PathBuf>,
+    /// NVIDIA's DLSS DLLs (`VICTORYX_DLSS_PATH`).
+    pub dlss_dir: Option<PathBuf>,
+    /// The runtime's cache (`VICTORYX_CACHE_DIR`; None: [`default_cache_dir`]).
+    pub game_cache_dir: Option<PathBuf>,
+    /// The game's saves and settings (`VICTORYX_DATA_DIR`; None: [`default_data_dir`]).
+    pub game_data_dir: Option<PathBuf>,
 
     pub console: ConsoleChoice,
-    pub fsr: FsrChoice,
-    /// `VICTORY_FSR_FG=1`: FSR frame generation (needs FSR upscaling).
-    pub frame_generation: bool,
-    /// `VICTORY_FRAME_INTERVAL_MS=16.667`: let the title above 30 fps.
-    pub frame_interval_60: bool,
-    /// `VICTORY_SKIP_INTRO=1`: the startup videos hurried to their end.
-    pub skip_intro: bool,
-    /// `VICTORY_WATER_LIGHT=0` on an NVIDIA card: the water's tiled light
-    /// left out (no dark tiles, a few fps more, darker water).
-    pub nvidia_water_light_off: bool,
-    /// `VICTORY_LOOPS_WAVE=1` on an NVIDIA card: loops of wave64 programs
-    /// taken by each 32-lane wave together (experimental).
-    pub nvidia_loops_wave: bool,
-    /// `VICTORY_DLSS=1` on an NVIDIA card: DLSS does FSR's upscalings
-    /// (needs FSR on and the Streamline folder).
-    pub nvidia_dlss: bool,
-    /// `VICTORY_FRAMEGEN=1` on an NVIDIA card: DLSS Frame Generation in
-    /// place of FSR's (RTX 40 or later; needs FSR on and the Streamline folder).
-    pub nvidia_dlss_framegen: bool,
-    /// `VICTORY_STREAMLINE_DIR`: the Streamline SDK's `bind` folder
-    /// (none: the environment's, if set).
-    pub streamline_dir: Option<PathBuf>,
-    pub smart_lighting: bool,
-    /// `VICTORY_BVH_BUILDER=1` (experimental).
-    pub ray_tracing: bool,
-    /// `VICTORY_FSR_RR=1`: FSR Ray Regeneration, AMD's ray denoiser on the
-    /// traced indirect light (needs ray tracing and FSR upscaling).
-    pub ray_regeneration: bool,
-    /// `VICTORY_PANEL=1` (F3 toggles in game).
-    pub overlay: bool,
-    pub kbm_gta: bool,
-    pub mouse_sens: f32,
-    pub mouse_invert_y: bool,
-    /// play.ps1 -Safe.
-    pub safe_mode: bool,
-    pub low_memory: Tri,
-    pub mem_budget: Tri,
-    pub cpu_placement: PlacementChoice,
-    /// `VICTORY_PREBUILT_ONLY=1`: nothing translated or compiled while the game runs.
-    pub prebuilt_only: bool,
-    /// `VICTORY_PIPELINE_BOOK=1`: runs write down the pipelines the title creates, for the next pre-build.
-    pub pipeline_book: bool,
-    /// The README's renderer patches (`VICTORY_PORT_*`, experimental).
-    pub renderer_patches: bool,
-    /// `VICTORY_D3D12_ADAPTER` override (index or name part); None: the detected discrete card.
-    pub adapter_override: Option<String>,
-    /// `VICTORY_LOG` (None: the runtime's default, info in release builds).
+    pub stream_budget: BudgetChoice,
+    /// `--stream-budget` with [`BudgetChoice::Custom`].
+    pub stream_budget_mb: u32,
+    /// `VICTORYX_FRAME_RATE` (0: the game menu's frame-rate cap).
+    pub frame_rate: u32,
+    /// Keep the game's intro video (else `-skipToIIS` for the title).
+    pub intro_video: bool,
+    /// `VICTORYX_TRAINER=1`: mod menus get the controller page they share.
+    pub trainer: bool,
+    /// `VICTORYX_DS_TRIGGERS`: DualSense adaptive triggers.
+    pub ds_triggers: Pick,
+    pub prompts: PromptsChoice,
+    /// `VICTORYX_PERF_OVERLAY`: the performance panel (F9 in game).
+    pub perf_overlay: Pick,
+    pub display_mode: DisplayChoice,
+    /// `VICTORYX_LOG` (None: the runtime's default).
     pub log_level: Option<String>,
-    /// Start the native pre-build by itself when the runtime or the driver changed.
-    pub auto_prebuild: bool,
-    /// Extra variables, like play.ps1's -More; win over everything else.
+    /// Extra variables, like a line added to the reference launch.ps1; win over everything else.
     pub extra_env: BTreeMap<String, String>,
     /// The launcher's editor text for [`Self::extra_env`], kept so that lines switched off
     /// with `#` survive a restart. Presentation only: the plan reads `extra_env`.
     pub extra_env_text: String,
-    /// External add-on AMD-NR (OptiScaler fork, injected; experimental). Off by default.
-    pub addon_amdnr: bool,
-    /// The folder the user extracted AMD-NR into.
-    pub addon_amdnr_dir: Option<PathBuf>,
-    /// The name `OptiScaler.dll` is loaded under (`dxgi.dll` by default).
-    pub addon_proxy: String,
     /// The first-run walkthrough was gone through or closed.
     pub walkthrough_seen: bool,
+    /// The offer to import saves from an earlier install was answered.
+    pub import_offer_answered: bool,
 }
 
 impl Default for UserSettings {
@@ -230,84 +236,79 @@ impl Default for UserSettings {
             game_exe: None,
             runtime_exe: None,
             fidelityfx_dir: None,
-            cache_dir: None,
+            dlss_dir: None,
+            game_cache_dir: None,
+            game_data_dir: None,
             console: ConsoleChoice::Auto,
-            fsr: FsrChoice::Auto,
-            // On by default (the owner asked for FSR with frame generation);
-            // it needs FSR upscaling and the AMD frame-generation DLL.
-            frame_generation: true,
-            frame_interval_60: false,
-            skip_intro: false,
-            nvidia_water_light_off: false,
-            nvidia_loops_wave: false,
-            nvidia_dlss: false,
-            nvidia_dlss_framegen: false,
-            streamline_dir: None,
-            smart_lighting: true,
-            ray_tracing: false,
-            // Off until it has been seen in the game.
-            ray_regeneration: false,
-            overlay: true,
-            kbm_gta: false,
-            mouse_sens: 1.0,
-            mouse_invert_y: false,
-            safe_mode: false,
-            low_memory: Tri::Auto,
-            mem_budget: Tri::Auto,
-            cpu_placement: PlacementChoice::Auto,
-            prebuilt_only: true,
-            pipeline_book: true,
-            renderer_patches: false,
-            adapter_override: None,
+            stream_budget: BudgetChoice::Auto,
+            stream_budget_mb: 2000,
+            // the reference launcher: 60 unless its options.ini says otherwise.
+            frame_rate: 60,
+            intro_video: false,
+            // The known-stable environment (the reference launch.ps1) sets these three.
+            trainer: true,
+            ds_triggers: Pick::On,
+            prompts: PromptsChoice::Auto,
+            perf_overlay: Pick::Game,
+            display_mode: DisplayChoice::Game,
             log_level: None,
-            auto_prebuild: true,
             extra_env: BTreeMap::new(),
             extra_env_text: String::new(),
-            addon_amdnr: false,
-            addon_amdnr_dir: None,
-            addon_proxy: crate::addon::PROXY_NAMES[0].to_owned(),
             walkthrough_seen: false,
+            import_offer_answered: false,
         }
     }
 }
 
-/// `%LOCALAPPDATA%\VictoryX`.
+/// `%LOCALAPPDATA%\VictoryX`: the launcher's own files.
 pub fn app_dir() -> PathBuf {
     local_appdata().join("VictoryX")
 }
 
-/// VictoryX's store of translated shaders and pipelines:
-/// `%LOCALAPPDATA%\VictoryX\cache`, beside its settings and logs. The one
-/// of launchers before it (`%LOCALAPPDATA%\victory\cache-victoryx`, in the
-/// folder of the original runtime) while it is still there and was not
-/// moved ([`move_old_cache`]).
+/// `%LOCALAPPDATA%\VictoryX\game`: the runtime's folders, apart from the
+/// launcher's files and from earlier VictoryX runtimes' stores, which are left
+/// as they are.
+pub fn game_dir() -> PathBuf {
+    app_dir().join("game")
+}
+
+/// The folder of the runtime's data and cache before it was named `game`: moved
+/// to `game` once, when that does not exist yet. Err: why it could not be moved.
+pub fn move_old_game_dir() -> Result<bool, String> {
+    let (old, new) = (app_dir().join(OLD_GAME_DIR), game_dir());
+    if !old.is_dir() {
+        return Ok(false);
+    }
+    if new.exists() {
+        // Moved before; an older launcher left the old folder again, empty: removed.
+        if !holds_files(&old) {
+            let _ = std::fs::remove_dir_all(&old);
+        }
+        return Ok(false);
+    }
+    std::fs::rename(&old, &new).map(|()| true).map_err(|e| format!("could not move {} to {}: {e}", old.display(), new.display()))
+}
+
+/// The earlier name of [`game_dir`].
+const OLD_GAME_DIR: &str = "larp";
+
+/// Whether a folder holds a file anywhere below it (or cannot be read, to be safe).
+fn holds_files(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else { return true };
+    rd.flatten().any(|e| match e.file_type() {
+        Ok(t) if t.is_dir() => holds_files(&e.path()),
+        _ => true,
+    })
+}
+
+/// The game's saves, settings and storage (`VICTORYX_DATA_DIR`).
+pub fn default_data_dir() -> PathBuf {
+    game_dir().join("data")
+}
+
+/// The runtime's shaders and pipelines (`VICTORYX_CACHE_DIR`).
 pub fn default_cache_dir() -> PathBuf {
-    let new = app_dir().join("cache");
-    let old = old_cache_dir();
-    if !new.exists() && old.is_dir() { old } else { new }
-}
-
-fn old_cache_dir() -> PathBuf {
-    local_appdata().join("victory").join("cache-victoryx")
-}
-
-/// Moves the store of launchers before this one to [`default_cache_dir`]'s
-/// new place, once (a rename on the same drive: nothing is copied). `Some`:
-/// moved, from and to. Nothing when the new place exists or the old one
-/// does not; an error leaves the old one in use.
-pub fn move_old_cache() -> std::io::Result<Option<(PathBuf, PathBuf)>> {
-    move_cache(&old_cache_dir(), &app_dir().join("cache"))
-}
-
-fn move_cache(old: &Path, new: &Path) -> std::io::Result<Option<(PathBuf, PathBuf)>> {
-    if new.exists() || !old.is_dir() {
-        return Ok(None);
-    }
-    if let Some(parent) = new.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::rename(old, new)?;
-    Ok(Some((old.to_path_buf(), new.to_path_buf())))
+    game_dir().join("cache")
 }
 
 /// The build in the header and the Contact page: the package's version and
@@ -323,6 +324,11 @@ pub fn build_text() -> String {
 /// The Telegram channel of VictoryX's updates.
 pub const TELEGRAM_CHANNEL: &str = "https://t.me/victoryx_updates";
 
+/// Opens `url` in the default browser (Explorer hands it on).
+pub fn open_in_browser(url: &str) -> std::io::Result<()> {
+    std::process::Command::new("explorer.exe").arg(url).spawn().map(|_| ())
+}
+
 pub fn local_appdata() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -331,6 +337,10 @@ pub fn local_appdata() -> PathBuf {
 
 pub fn settings_path() -> PathBuf {
     app_dir().join("launcher.toml")
+}
+
+fn chosen(p: &Option<PathBuf>) -> Option<PathBuf> {
+    p.clone().filter(|p| !p.as_os_str().is_empty())
 }
 
 impl UserSettings {
@@ -356,50 +366,50 @@ impl UserSettings {
 
     /// The settings with every unset path filled in by discovery.
     pub fn resolved_paths(&self) -> ResolvedPaths {
+        let runtime_exe = chosen(&self.runtime_exe).or_else(|| discover_runtimes().into_iter().next());
+        let beside = runtime_exe.as_deref().and_then(Path::parent).map(Path::to_path_buf);
         ResolvedPaths {
-            game_exe: self
-                .game_exe
-                .clone()
-                .filter(|p| !p.as_os_str().is_empty())
-                .or_else(discover_game_exe),
-            runtime_exe: self
-                .runtime_exe
-                .clone()
-                .filter(|p| !p.as_os_str().is_empty())
-                .or_else(|| discover_runtimes().into_iter().next()),
-            fidelityfx_dir: self
-                .fidelityfx_dir
-                .clone()
-                .filter(|p| !p.as_os_str().is_empty())
-                .or_else(discover_fidelityfx),
-            // VictoryX keeps its own store (its translator differs from the
-            // forks'), unless the user or the environment names another.
-            cache_dir: self
-                .cache_dir
-                .clone()
-                .filter(|p| !p.as_os_str().is_empty())
-                .or_else(|| std::env::var_os("VICTORY_CACHE_DIR").map(PathBuf::from))
-                .or_else(|| Some(default_cache_dir())),
+            game_exe: chosen(&self.game_exe).or_else(discover_game_exe),
+            fidelityfx_dir: chosen(&self.fidelityfx_dir).or_else(|| discover_fidelityfx(beside.as_deref())),
+            dlss_dir: chosen(&self.dlss_dir).or_else(|| discover_dlss(beside.as_deref())),
+            runtime_exe,
+            cache_dir: chosen(&self.game_cache_dir).unwrap_or_else(default_cache_dir),
+            data_dir: chosen(&self.game_data_dir).unwrap_or_else(default_data_dir),
         }
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedPaths {
     pub game_exe: Option<PathBuf>,
     pub runtime_exe: Option<PathBuf>,
     pub fidelityfx_dir: Option<PathBuf>,
-    pub cache_dir: Option<PathBuf>,
+    pub dlss_dir: Option<PathBuf>,
+    pub cache_dir: PathBuf,
+    pub data_dir: PathBuf,
+}
+
+impl Default for ResolvedPaths {
+    fn default() -> Self {
+        Self {
+            game_exe: None,
+            runtime_exe: None,
+            fidelityfx_dir: None,
+            dlss_dir: None,
+            cache_dir: default_cache_dir(),
+            data_dir: default_data_dir(),
+        }
+    }
 }
 
 impl ResolvedPaths {
-    pub fn game_dir(&self) -> Option<PathBuf> {
-        self.game_exe.as_ref().and_then(|e| e.parent().map(Path::to_path_buf))
-    }
-
-    /// The cache folder the runtime will use.
-    pub fn effective_cache_dir(&self) -> PathBuf {
-        self.cache_dir.clone().unwrap_or_else(default_cache_dir)
+    /// The package's folder (the runtime exe's): the run's working directory,
+    /// as the reference launcher runs it.
+    pub fn workdir(&self) -> Option<PathBuf> {
+        self.runtime_exe
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
     }
 }
 
@@ -435,68 +445,102 @@ pub fn check_game_exe(p: Option<&Path>) -> Check {
     }
 }
 
-pub fn check_runtime_exe(p: Option<&Path>) -> Check {
+/// The runtime exe, and what its `--version` said when it was asked (`victoryx-runtime <version>`).
+pub fn check_runtime_exe(p: Option<&Path>, version: Option<&str>) -> Check {
     match p {
-        None => {
-            Check::Bad("no victory.exe found: build the runtime (cargo build --release -p victory) or pick one".into())
-        }
+        None => Check::Bad(format!(
+            "no {RUNTIME_EXE} beside the launcher (or runtime\\target\\release\\{RUNTIME_EXE_DEV} in a source tree): pick it"
+        )),
         Some(p) if !p.is_file() => Check::Bad(format!("{} does not exist", p.display())),
-        Some(p) if p.file_name().is_some_and(|n| !n.eq_ignore_ascii_case("victory.exe")) => {
-            Check::Warn("not named victory.exe".into())
+        Some(_) if version.is_some_and(|v| !is_vx_runtime_version(v)) => Check::Bad(format!(
+            "not the VictoryX runtime (its --version says \"{}\"): an older VictoryX runtime does not take these settings",
+            version.unwrap_or_default().trim()
+        )),
+        Some(p)
+            if p.file_name()
+                .is_some_and(|n| !n.eq_ignore_ascii_case(RUNTIME_EXE) && !n.eq_ignore_ascii_case(RUNTIME_EXE_DEV)) =>
+        {
+            Check::Warn(format!("not named {RUNTIME_EXE}"))
         }
-        Some(_) => Check::Ok("found".into()),
+        Some(_) => match version {
+            Some(v) => Check::Ok(format!("found: {}", v.trim())),
+            None => Check::Ok("found".into()),
+        },
     }
 }
 
-/// The FidelityFX folder: the upscaler DLL is needed for FSR, the frame-generation DLL for FG.
-pub fn check_fidelityfx(p: Option<&Path>) -> (Check, bool, bool) {
+/// `victoryx-runtime <version>`, as clap prints the runtime's `--version`.
+pub fn is_vx_runtime_version(v: &str) -> bool {
+    v.lines()
+        .any(|l| l.trim_start().to_ascii_lowercase().starts_with("victoryx-runtime "))
+}
+
+/// The FidelityFX folder: what the runtime loads (the loader), and the
+/// upscaler and frame-generation DLLs it loads in turn.
+pub struct FsrCheck {
+    pub check: Check,
+    pub loader: bool,
+    pub upscaler: bool,
+    pub framegen: bool,
+}
+
+pub fn check_fidelityfx(p: Option<&Path>) -> FsrCheck {
+    let none = |check| FsrCheck {
+        check,
+        loader: false,
+        upscaler: false,
+        framegen: false,
+    };
     let Some(p) = p else {
-        return (Check::Warn("not set: FSR off".into()), false, false);
+        return none(Check::Warn(
+            "no fidelityfx\\ (or fsr\\) folder beside victory.exe: FSR is not offered in the game menu".into(),
+        ));
     };
     if !p.is_dir() {
-        return (Check::Bad(format!("{} is not a folder", p.display())), false, false);
+        return none(Check::Bad(format!("{} is not a folder", p.display())));
     }
-    let up = p.join(FSR_UPSCALER_DLL).is_file();
-    let fg = p.join(FSR_FRAMEGEN_DLL).is_file();
-    let check = match (up, fg) {
-        (true, true) => Check::Ok("upscaler + frame generation DLLs found".into()),
-        (true, false) => Check::Warn(format!("upscaler found, no {FSR_FRAMEGEN_DLL}: frame generation off")),
-        (false, _) => Check::Bad(format!("no {FSR_UPSCALER_DLL} here")),
+    let (loader, upscaler, framegen) = (
+        p.join(FSR_LOADER_DLL).is_file(),
+        p.join(FSR_UPSCALER_DLL).is_file(),
+        p.join(FSR_FRAMEGEN_DLL).is_file(),
+    );
+    let check = match (loader, upscaler, framegen) {
+        (false, _, _) => Check::Bad(format!("no {FSR_LOADER_DLL} here: FSR does not load")),
+        (true, false, _) => Check::Bad(format!("no {FSR_UPSCALER_DLL} here: no FSR upscaling")),
+        (true, true, false) => Check::Warn(format!("no {FSR_FRAMEGEN_DLL}: no FSR frame generation")),
+        (true, true, true) => Check::Ok("loader, upscaler and frame generation found".into()),
     };
-    (check, up, fg)
-}
-
-impl UserSettings {
-    /// The Streamline folder: the user's, else `VICTORY_STREAMLINE_DIR` from
-    /// the launcher's environment.
-    pub fn streamline_folder(&self) -> Option<PathBuf> {
-        self.streamline_dir
-            .clone()
-            .filter(|p| !p.as_os_str().is_empty())
-            .or_else(|| std::env::var_os("VICTORY_STREAMLINE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from))
+    FsrCheck {
+        check,
+        loader,
+        upscaler,
+        framegen,
     }
 }
 
-/// The Streamline folder's check, and whether its loader is there.
-pub fn check_streamline(p: Option<&Path>) -> (Check, bool) {
+/// The DLSS folder and whether `nvngx_dlss.dll` is in it.
+pub fn check_dlss(p: Option<&Path>) -> (Check, bool) {
     let Some(p) = p else {
-        return (Check::Warn("not set: DLSS off".into()), false);
+        return (
+            Check::Warn("no dlss\\ folder beside victory.exe: DLSS is not offered in the game menu".into()),
+            false,
+        );
     };
     if !p.is_dir() {
         return (Check::Bad(format!("{} is not a folder", p.display())), false);
     }
-    if p.join(STREAMLINE_DLL).is_file() {
-        (Check::Ok(format!("{STREAMLINE_DLL} found")), true)
+    if p.join(DLSS_DLL).is_file() {
+        (Check::Ok(format!("{DLSS_DLL} found")), true)
     } else {
-        (Check::Bad(format!("no {STREAMLINE_DLL} here (the Streamline SDK's bin\x64)")), false)
+        (Check::Bad(format!("no {DLSS_DLL} here")), false)
     }
 }
 
-pub fn check_cache_dir(p: &Path) -> Check {
+/// A folder the runtime writes to (cache, data): made here when missing.
+pub fn check_dir(p: &Path) -> Check {
     if p.is_dir() {
         Check::Ok("exists".into())
     } else if std::fs::create_dir_all(p).is_ok() {
-        // A fresh PC has no %LOCALAPPDATA%\victory yet: make it here.
         Check::Ok("created".into())
     } else {
         Check::Bad("cannot be created (no such drive, or no permission)".into())
@@ -506,12 +550,11 @@ pub fn check_cache_dir(p: &Path) -> Check {
 // ---------------------------------------------------------------------------
 // Discovery.
 
-/// Known places, most preferred first: this repository's own runtime
-/// (found by walking up from the launcher's exe and the working directory),
-/// then the owner's known builds, release before diag.
+/// Known places, most preferred first: `victory.exe` beside the launcher (the
+/// package), then a source tree's builds found by walking up from the
+/// launcher's exe and the working directory, release before diag.
 pub fn runtime_candidates() -> Vec<PathBuf> {
-    // A portable package: victory.exe beside victoryx.exe comes first.
-    let beside = exe_dir().map(|d| d.join("victory.exe"));
+    let beside = exe_dir().map(|d| d.join(RUNTIME_EXE));
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut walk = |start: Option<PathBuf>| {
         let mut at = start;
@@ -520,18 +563,16 @@ pub fn runtime_candidates() -> Vec<PathBuf> {
             at = dir.parent().map(Path::to_path_buf);
         }
     };
-    walk(
-        std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(Path::to_path_buf)),
-    );
+    walk(exe_dir());
     walk(std::env::current_dir().ok());
     let mut out: Vec<PathBuf> = beside.into_iter().collect();
     for root in roots {
         for build in ["release", "diag"] {
-            let p = root.join("target").join(build).join("victory.exe");
-            if !out.contains(&p) {
-                out.push(p);
+            for name in [RUNTIME_EXE_DEV, RUNTIME_EXE] {
+                let p = root.join("target").join(build).join(name);
+                if !out.contains(&p) {
+                    out.push(p);
+                }
             }
         }
     }
@@ -542,74 +583,48 @@ pub fn discover_runtimes() -> Vec<PathBuf> {
     runtime_candidates().into_iter().filter(|p| p.is_file()).collect()
 }
 
+/// `VICTORYX_GAME_DIR` from the launcher's environment, else the game folder a
+/// earlier install found in Downloads was set up with (its `game-dir.txt`).
 pub fn discover_game_exe() -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(d) = std::env::var_os("VICTORY_GAME_DIR") {
+    if let Some(d) = std::env::var_os("VICTORYX_GAME_DIR").filter(|v| !v.is_empty()) {
         dirs.push(PathBuf::from(d));
+    }
+    for install in crate::gamedata::suggested_install_folders() {
+        if let Ok(t) = std::fs::read_to_string(install.join("game-dir.txt"))
+            && let Some(line) = t.lines().next().map(str::trim).filter(|l| !l.is_empty())
+        {
+            dirs.push(PathBuf::from(line));
+        }
     }
     dirs.into_iter().map(|d| d.join(GAME_EXE)).find(|p| p.is_file())
 }
 
-pub fn discover_fidelityfx() -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(d) = std::env::var_os("VICTORY_FIDELITYFX_DIR") {
-        dirs.push(PathBuf::from(d));
-    }
-    // A portable package: AMD's DLLs dropped into `fidelityfx\` beside victoryx.exe.
-    if let Some(d) = exe_dir() {
-        dirs.push(d.join("fidelityfx"));
-    }
-    dirs.into_iter().find(|d| d.join(FSR_UPSCALER_DLL).is_file())
+/// `fidelityfx\` beside the runtime exe, else `fsr\` (the runtime's own name), then
+/// the same beside the launcher.
+pub fn discover_fidelityfx(runtime_dir: Option<&Path>) -> Option<PathBuf> {
+    let dirs = [runtime_dir.map(Path::to_path_buf), exe_dir()];
+    dirs.iter()
+        .flatten()
+        .flat_map(|d| [d.join("fidelityfx"), d.join("fsr")])
+        .find(|d| d.is_dir())
+}
+
+/// `dlss\` beside the runtime exe.
+pub fn discover_dlss(runtime_dir: Option<&Path>) -> Option<PathBuf> {
+    runtime_dir.map(|d| d.join("dlss")).filter(|d| d.is_dir())
 }
 
 /// The folder victoryx.exe runs from.
-fn exe_dir() -> Option<PathBuf> {
-    std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf))
-}
-
-/// Where `victory.exe` looks for `victory.toml`: the root of its source tree
-/// (`<root>\target\<build>\victory.exe`), as play.ps1 runs it from there.
-pub fn runtime_workdir(runtime_exe: &Path) -> PathBuf {
-    let parent = runtime_exe.parent().unwrap_or(Path::new("."));
-    match (parent.parent(), parent.parent().and_then(Path::parent)) {
-        (Some(target), Some(root)) if target.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target")) => {
-            root.to_path_buf()
-        }
-        _ => parent.to_path_buf(),
-    }
-}
-
-/// `target\diag\` builds carry DRED (play.ps1 requests it for diag).
-pub fn is_diag_build(runtime_exe: &Path) -> bool {
-    runtime_exe
-        .parent()
-        .and_then(Path::file_name)
-        .is_some_and(|n| n.eq_ignore_ascii_case("diag"))
+pub fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_old_store_moves_once_and_a_new_one_stays() {
-        let root = std::env::temp_dir().join(format!("vx-cache-move-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let old = root.join("victory").join("cache-victoryx");
-        let new = root.join("VictoryX").join("cache");
-        std::fs::create_dir_all(old.join("shaders")).unwrap();
-        std::fs::write(old.join("shaders").join("a.bin"), b"x").unwrap();
-        assert_eq!(move_cache(&old, &new).unwrap(), Some((old.clone(), new.clone())));
-        assert!(new.join("shaders").join("a.bin").is_file());
-        assert!(!old.exists());
-        // Again: nothing to move.
-        assert_eq!(move_cache(&old, &new).unwrap(), None);
-        // Both there: the new one is kept as it is.
-        std::fs::create_dir_all(&old).unwrap();
-        assert_eq!(move_cache(&old, &new).unwrap(), None);
-        assert!(old.exists() && new.join("shaders").join("a.bin").is_file());
-        let _ = std::fs::remove_dir_all(&root);
-    }
 
     #[test]
     fn contact_links_are_telegram() {
@@ -620,35 +635,89 @@ mod tests {
     #[test]
     fn settings_round_trip_through_toml() {
         let mut s = UserSettings {
-            fsr: FsrChoice::Balanced,
-            kbm_gta: true,
-            mouse_sens: 1.5,
+            console: ConsoleChoice::SeriesS,
+            stream_budget: BudgetChoice::Custom,
+            stream_budget_mb: 2500,
+            prompts: PromptsChoice::PlayStation,
             ..Default::default()
         };
-        s.extra_env.insert("VICTORY_PANEL".into(), "0".into());
+        s.extra_env.insert("VICTORYX_HDR".into(), "1".into());
         let text = toml::to_string_pretty(&s).unwrap();
         let back: UserSettings = toml::from_str(&text).unwrap();
-        assert_eq!(back.fsr, FsrChoice::Balanced);
-        assert!(back.kbm_gta);
-        assert_eq!(back.extra_env.get("VICTORY_PANEL").map(String::as_str), Some("0"));
-        // Missing keys take defaults.
-        let partial: UserSettings = toml::from_str("overlay = false").unwrap();
-        assert!(!partial.overlay);
-        assert!(partial.smart_lighting);
-        assert!(partial.prebuilt_only);
+        assert_eq!(back.console, ConsoleChoice::SeriesS);
+        assert_eq!(back.stream_budget, BudgetChoice::Custom);
+        assert_eq!(back.stream_budget_mb, 2500);
+        assert_eq!(back.prompts, PromptsChoice::PlayStation);
+        assert_eq!(back.extra_env.get("VICTORYX_HDR").map(String::as_str), Some("1"));
+        // Missing keys take defaults: the known-stable environment.
+        let partial: UserSettings = toml::from_str("frame_rate = 30").unwrap();
+        assert_eq!(partial.frame_rate, 30);
+        assert!(partial.trainer);
+        assert_eq!(partial.ds_triggers, Pick::On);
+        assert_eq!(partial.prompts, PromptsChoice::Auto);
+    }
+
+    /// A launcher.toml of the VictoryX runtime's launcher: its paths and switches are not
+    /// this runtime's, and its cache folder (the old store) is never taken over.
+    #[test]
+    fn an_old_launcher_toml_reads_with_its_old_keys_ignored() {
+        let old = "cache_dir = 'C:\\\\Users\\\\x\\\\AppData\\\\Local\\\\VictoryX\\\\cache'\nfsr = 'quality'\n\
+                   frame_generation = true\nskip_intro = false\nconsole = 'series-s'\naddon_amdnr = true\n";
+        let s: UserSettings = toml::from_str(old).unwrap();
+        assert_eq!(s.console, ConsoleChoice::SeriesS);
+        assert!(s.game_cache_dir.is_none());
+        assert_eq!(s.resolved_paths().cache_dir, default_cache_dir());
+        assert!(!s.intro_video);
     }
 
     #[test]
-    fn workdir_is_the_source_root() {
-        assert_eq!(
-            runtime_workdir(Path::new(r"E:\x\cool_fox\target\release\victory.exe")),
-            PathBuf::from(r"E:\x\cool_fox")
-        );
-        assert_eq!(
-            runtime_workdir(Path::new(r"E:\bin\victory.exe")),
-            PathBuf::from(r"E:\bin")
-        );
-        assert!(is_diag_build(Path::new(r"E:\r\target\diag\victory.exe")));
-        assert!(!is_diag_build(Path::new(r"E:\r\target\release\victory.exe")));
+    fn only_a_folder_without_files_counts_as_empty() {
+        let d = std::env::temp_dir().join(format!("vx-holds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("cache").join("x")).unwrap();
+        std::fs::create_dir_all(d.join("data")).unwrap();
+        assert!(!holds_files(&d));
+        std::fs::write(d.join("data").join("a.sav"), b"1").unwrap();
+        assert!(holds_files(&d));
+        assert!(holds_files(&d.join("missing")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn game_folders_sit_under_victoryx() {
+        assert!(default_data_dir().ends_with(Path::new("VictoryX").join("game").join("data")));
+        assert!(default_cache_dir().ends_with(Path::new("VictoryX").join("game").join("cache")));
+    }
+
+    #[test]
+    fn runtime_check_wants_victoryx() {
+        assert!(is_vx_runtime_version("victoryx-runtime 1.1.6\n"));
+        assert!(!is_vx_runtime_version("victory 0.1.0"));
+        let me = std::env::current_exe().unwrap();
+        assert!(matches!(
+            check_runtime_exe(Some(&me), Some("victory 0.3.0")),
+            Check::Bad(_)
+        ));
+        assert!(matches!(check_runtime_exe(None, None), Check::Bad(_)));
+    }
+
+    #[test]
+    fn fidelityfx_folder_needs_the_loader() {
+        let dir = std::env::temp_dir().join(format!("vx-ffx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FSR_UPSCALER_DLL), b"x").unwrap();
+        let c = check_fidelityfx(Some(&dir));
+        assert!(matches!(c.check, Check::Bad(_)) && !c.loader && c.upscaler);
+        std::fs::write(dir.join(FSR_LOADER_DLL), b"x").unwrap();
+        let c = check_fidelityfx(Some(&dir));
+        assert!(matches!(c.check, Check::Warn(_)) && c.loader && !c.framegen);
+        // fidelityfx\ first, fsr\ when only that is there.
+        let pkg = dir.join("pkg");
+        std::fs::create_dir_all(pkg.join("fsr")).unwrap();
+        assert_eq!(discover_fidelityfx(Some(&pkg)), Some(pkg.join("fsr")));
+        std::fs::create_dir_all(pkg.join("fidelityfx")).unwrap();
+        assert_eq!(discover_fidelityfx(Some(&pkg)), Some(pkg.join("fidelityfx")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

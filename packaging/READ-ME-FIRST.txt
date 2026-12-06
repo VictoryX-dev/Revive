@@ -1,11 +1,12 @@
-VictoryX AMD 1.0 ({HASH}): test build
-=======================================
+VictoryX AMD ({HASH}): test build
+=================================
 
-VictoryX is a launcher plus a tuned VIctory runtime. VIctory is a GPL
-compatibility layer that runs an Xbox Series dump on Windows. The game's own
-code runs natively on the CPU. Every shader and pipeline is pre-built before
-the first launch, so nothing is compiled while you play. FSR 4 upscaling and
-FSR frame generation use AMD's own PC FidelityFX DLLs.
+VictoryX is a launcher plus the VictoryX runtime, a GPL compatibility
+layer that runs an Xbox Series dump on Windows. The game's own code runs
+natively on the CPU. The runtime follows the game's own memory and texture
+events instead of watching memory page by page, which is where its speed
+comes from. FSR 4 upscaling and FSR frame generation
+use AMD's own PC FidelityFX DLLs.
 
 This package contains NO game files. You need your own complete dump (the
 folder with the title's main executable and its archives).
@@ -13,36 +14,24 @@ folder with the title's main executable and its archives).
 
 What you need
 -------------
-- Windows 10/11 x64, a CPU with AVX2. Windows 10 must be version 1909 or
-  later with its updates installed (build 18363.1350 or newer; 22H2 with
-  current Windows Update is best). Check with winver.
+- Windows 10/11 x64, a CPU with AVX2, and a current GPU driver.
 - Nothing extra for DirectX: Microsoft's D3D12 Agility SDK runtime
-  ({AGILITY_VERSION}) is included in the "D3D12" folder
-  (D3D12\D3D12Core.dll). Windows 10's own DirectX 12 is too old for the
-  game's shaders; victory.exe makes Windows use this newer one instead.
-  Keep the D3D12 folder next to victory.exe. It is Microsoft's file,
-  unchanged, under Microsoft's license in
-  D3D12\LICENSE-Microsoft-D3D12-Agility-SDK.txt, which you accept by
-  using it. Also keep your GPU driver current.
-- A DirectX 12 GPU with Shader Model 6.6 and mesh shaders. AMD RDNA 2/3/4
-  and recent NVIDIA work. FSR 4 needs an RX 9000 card; other cards get
-  FSR 3.1.
-- RAM: 32 GB works, 64 GB is more comfortable. Close browsers and other
-  heavy apps before playing.
-- VRAM: 12-16 GB recommended.
-- About 15 GB free on C: for the shader/pipeline store, which goes to
-  %LOCALAPPDATA%\victory.
-- The Microsoft Visual C++ 2015-2022 Redistributable (x64). Most gaming PCs
-  already have it. If victory.exe or victoryx.exe complains about
-  VCRUNTIME140.dll, install it from https://aka.ms/vs/17/release/vc_redist.x64.exe
+  ({AGILITY_VERSION}) is included in the "D3D12" folder. Keep it next to
+  victory.exe. It is Microsoft's file, unchanged, under Microsoft's license
+  in D3D12\LICENSE-Microsoft-D3D12-Agility-SDK.txt.
+- A DirectX 12 GPU with Shader Model 6.6, mesh shaders and, for ray
+  tracing, DXR 1.1. AMD RDNA 2/3/4 and recent NVIDIA work. FSR 4 needs an
+  RX 9000 card; other cards get FSR 3.1.
+- RAM: 16 GB with the Windows page file on (on an SSD); 32 GB is more
+  comfortable.
+- VRAM: Series X profile for 16 GB cards and up, Series S profile for
+  8-12 GB cards (the launcher picks it for you).
+- About 6 GB free on C: for the pipeline cache, which goes to
+  %LOCALAPPDATA%\VictoryX\game\cache, and the game on an SSD.
+- The Microsoft Visual C++ runtime DLLs are included next to victory.exe.
 - Nothing extra for FSR: AMD's signed FidelityFX DLLs (AMD FSR SDK
-  {FFX_VERSION}; Kits/FidelityFX/signedbin) are included in the "fidelityfx" folder and the
-  launcher finds them there:
-      amd_fidelityfx_loader_dx12.dll
-      amd_fidelityfx_upscaler_dx12.dll         (FSR 4 / 3.1 upscaling)
-      amd_fidelityfx_framegeneration_dx12.dll  (FSR frame generation)
-      amd_fidelityfx_denoiser_dx12.dll         (FSR Ray Regeneration)
-  They are AMD's files, unchanged, under AMD's license in
+  {FFX_VERSION}) are included in the "fidelityfx" folder. They are AMD's
+  files, unchanged, under AMD's license in
   fidelityfx\LICENSE-AMD-FidelityFX.md.
   Source: https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
 
@@ -52,45 +41,34 @@ How to run
 1. Unzip anywhere and keep all files together. Run from a normal window,
    not as administrator.
 2. Start victoryx.exe.
-3. LAUNCH tab: pick your dump's main executable. The launcher
-   detects your GPU, CPU, RAM and monitor and sets everything to match.
-   The "what will be set" list shows the choices.
-4. NATIVE PRE-BUILD tab: press START / RESUME. The first time takes about
-   20 minutes: shaders take a minute or two, pipelines the rest. You can
-   stop it and continue later. It runs again only when the runtime, the
-   GPU driver or your card changes.
-   If it ends with "1 pipeline(s) the GPU driver cannot compile", that is
-   a known AMD driver bug on one FSR effect. Launch is still allowed.
-   On a new PC the pipeline step has nothing to build yet ("0 pipelines
-   known"): the first play session writes down the pipelines the game uses
-   and builds them in the background, so expect some stutter that first time.
-   Run the pre-build again after that first session; from then on they are
-   all prebuilt.
-5. LAUNCH. In game, F3 shows or hides the performance overlay.
-   Its last lines say what runs: the console profile, the FSR version,
-   preset and resolutions, frame generation and Ray Regeneration with
-   their versions, ray tracing and CPU placement; its header, the build.
-   Keyboard and mouse: tick the GTA-style keyboard/mouse option in the
-   launcher. F2 or ` then locks the mouse for looking around.
+3. The first time, the launcher offers to bring over your saves (and, to
+   skip a long first start, the pipeline cache) from an earlier install of the
+   runtime.
+4. LAUNCH tab: pick your dump's main executable, then LAUNCH.
+5. The first start compiles the game's pipelines: a counter at the top of
+   the window counts to 100%, and input is held until it is done. This
+   takes 7-15 minutes once; later starts take seconds. After a GPU driver
+   update it happens once more.
+6. In game:
+   F10  VictoryX settings menu (picture, upscaler, frame generation,
+        controls, start options). Changes are kept for the next start.
+   F9   performance panel (frame rate, 1% lows, GPU, VRAM, RAM).
+   Ray tracing is on whenever the GPU supports it.
 
 
 Known issues in this build
 --------------------------
-- Flicker and dotted "screen-door" patterns or ghosting on people,
-  near-camera objects and parts of the sky. This is being fixed.
-- Frame generation doubles the frames shown (for example 60 from a base of
-  30). It makes motion smoother, not more responsive, and the HUD can smear
-  a little.
-- Short hitches while new areas load; the first run after a pre-build
-  stutters a bit more.
-- Ray tracing is experimental and off by default.
+- Short hitches when the camera moves fast into areas not loaded yet.
+- Frame generation doubles the frames shown; it makes motion smoother, not
+  more responsive.
+- Saves from older VictoryX or ReVIctory builds are not supported.
 
 
 Please send back
 ----------------
 - Your CPU, GPU, RAM, driver version, and monitor resolution.
-- A few screenshots with the F3 overlay visible.
-- The run log, which the launcher also shows: %LOCALAPPDATA%\VictoryX\logs\run-*.log
+- A few screenshots with the F9 panel visible.
+- The run log the launcher shows: %LOCALAPPDATA%\VictoryX\logs\run-*.log
   (the newest one).
 - How long you played, and whether it crashed or you closed it yourself.
 
@@ -98,7 +76,7 @@ Please send back
 License
 -------
 GPL-3.0-or-later (LICENSE.txt). The full source of this exact build is in
-source-{HASH}.zip. Built on VIctory by Marvisak and its forks, and on XCL
-(github.com/ivall/xcl): every upstream project and its licence is listed in
-CREDITS.md and THIRD_PARTY_NOTICES.md in that source archive. Not
-affiliated with or endorsed by any title's developer or publisher.
+source-{HASH}.zip. The origin of the runtime and every
+upstream project and its licence are listed in NOTICE, CREDITS.md and
+THIRD_PARTY_NOTICES.md. Not affiliated
+with or endorsed by any title's developer or publisher.
