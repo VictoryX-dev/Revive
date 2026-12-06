@@ -94,23 +94,6 @@ impl GpuFamily {
             "FSR 3.1 (fallback)"
         }
     }
-
-    /// A recent architecture (the generations the runtime is tuned and measured on).
-    pub fn modern(self) -> bool {
-        matches!(
-            self,
-            Self::AmdRdna4 | Self::AmdRdna3 | Self::NvidiaBlackwell | Self::NvidiaAda
-        )
-    }
-
-    /// An older generation (before RDNA 2, Ampere and Arc): low-end
-    /// whatever its memory, so the Series S profile.
-    pub fn legacy(self) -> bool {
-        matches!(
-            self,
-            Self::AmdOther | Self::NvidiaTuring | Self::NvidiaOther | Self::IntelOther
-        )
-    }
 }
 
 pub const VENDOR_AMD: u32 = 0x1002;
@@ -729,8 +712,6 @@ pub mod tests {
             gpu_family(VENDOR_NVIDIA, 0x1E87, "NVIDIA GeForce RTX 2080"),
             GpuFamily::NvidiaTuring
         );
-        assert!(GpuFamily::NvidiaTuring.legacy() && GpuFamily::AmdOther.legacy());
-        assert!(!GpuFamily::AmdRdna2.legacy() && !GpuFamily::NvidiaAmpere.legacy() && !GpuFamily::IntelArc.legacy());
     }
 
     #[test]

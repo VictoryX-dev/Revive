@@ -1,8 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/*", "xtask"]
-# Fixtures are standalone crates built on demand by integration tests.
-exclude = ["tests/fixtures"]
+members = ["crates/*", "apps/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,15 +11,16 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
-victory-core = { path = "crates/victory-core" }
-victory-pe = { path = "crates/victory-pe" }
-victory-loader = { path = "crates/victory-loader" }
-victory-hle = { path = "crates/victory-hle" }
-victory-gpu = { path = "crates/victory-gpu" }
-victory-shader = { path = "crates/victory-shader" }
-victory-formats = { path = "crates/victory-formats" }
-victory-pipeline = { path = "crates/victory-pipeline" }
-victory-game = { path = "crates/victory-game" }
+vx-core = { path = "crates/vx-core" }
+vx-pe = { path = "crates/vx-pe" }
+vx-loader = { path = "crates/vx-loader" }
+vx-hle = { path = "crates/vx-hle" }
+vx-gpu = { path = "crates/vx-gpu" }
+vx-shader = { path = "crates/vx-shader" }
+vx-formats = { path = "crates/vx-formats" }
+vx-pipeline = { path = "crates/vx-pipeline" }
+vx-game = { path = "crates/vx-game" }
+vx-tracy = { path = "crates/vx-tracy" }
 
 # External crates
 anyhow = "1.0.104"
@@ -29,18 +28,17 @@ thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-serde = { version = "1.0.229", features = ["derive"] }
-toml = "1.2.2"
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
 windows-sys = "0.61.2"
 windows = "0.62.2"
 windows-core = "0.62.2"
 blake3 = "1.8.7"
 memchr = "2.8.3"
+# x86-64 instruction decoding, for the loader's search of title code (MIT).
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
-tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
 
@@ -50,8 +48,6 @@ unused_must_use = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
-# This fork: two style lints are let through until the newer code is tidied
-# (tuple-heavy signatures and indexed loops in the translator and GPU side).
 type_complexity = "allow"
 needless_range_loop = "allow"
 chunks_exact_to_as_chunks = "allow"
@@ -60,8 +56,6 @@ collapsible_match = "allow"
 manual_clamp = "allow"
 implicit_saturating_sub = "allow"
 min_max = "allow"
-# Upstream warns on unsafe blocks without a SAFETY comment; eleven blocks in
-# this fork's newer GPU code still lack one.
 undocumented_unsafe_blocks = "allow"
 
 [profile.dev.package."*"]
@@ -71,36 +65,18 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
+# Across crates: every title call enters `vx-hle` and crosses into
+# `vx-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
-codegen-units = 1
 
-# The balanced release: thin LTO over 16 codegen units. A clean build in
-# 47.9 s against 132 s (runtime/docs/build.md); in the game, the same
-# revision (50084eb) ran 43.28 against 43.45 application fps over the last
-# ten reporting windows, with lower lows in that one run. `release` (one
-# codegen unit) stays the most optimised and the one packages ship until
-# controlled runs say whether the lows differ. In target/balanced.
-[profile.balanced]
-inherits = "release"
-codegen-units = 16
-
-# The fast development build (`scripts/dev-build.ps1`): release optimisation,
-# thin-local LTO (`lto = false`: across the codegen units of one crate; "off"
-# lost it and AVX2 BCPack decoding ran at a third of the speed), 64 codegen
-# units, incremental. Measured in runtime/docs/build.md: a victory-gpu edit
-# rebuilds in about 8 s against about 115 s for `release`, and the CPU
-# benchmarks are within a few per cent of it. For trying changes in the game;
-# shared packages and definitive benchmarks stay on `release`. In target/fast.
-[profile.fast]
-inherits = "release"
-opt-level = 3
-lto = false
-codegen-units = 64
-incremental = true
-debug = "line-tables-only"
-
-# The same with the `diagnostics` feature (`scripts/dev-build.ps1 -Diag`, or
-# `cargo build --profile diag -p victory --features diagnostics`), in its own
-# folder (target/diag) so switching features does not evict the other.
+# The development build: release code generation plus the `diagnostics`
+# feature (`cargo build --profile diag -p victory --features diagnostics`),
+# kept in its own folder so it does not evict the plain release build.
 [profile.diag]
-inherits = "fast"
+inherits = "release"
+
+# The profiling build: release code generation plus the `tracy` feature
+# (`cargo build --profile tracy -p victory --features tracy`), in its own
+# folder beside release and diag.
+[profile.tracy]
+inherits = "release"

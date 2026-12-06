@@ -1,7 +1,6 @@
-//! Child processes: started with the plan's environment (inherited
-//! `VICTORY_*` cleared as play.ps1 does), output streamed line by line, put in
-//! a job object so that a cancel ends the whole tree (`warm` starts processes
-//! of its own).
+//! Child processes: started with the plan's environment (every inherited
+//! `VICTORYX_*` cleared, as the reference launch.ps1 does), output streamed line by line,
+//! put in a job object so that a cancel ends the whole tree.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -10,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
-use crate::profile::KEPT_PATH_VARS;
+use crate::profile::PREFIX;
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -58,13 +57,12 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Inherited `VICTORY_*` names that a child does not get (everything but where files are).
+/// Inherited `VICTORYX_*` names: a child gets none of them, only the plan's (which
+/// set the paths again), as the reference launch.ps1 clears them all.
 pub fn inherited_to_clear() -> Vec<String> {
     std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
-        .filter(|k| {
-            k.to_ascii_uppercase().starts_with("VICTORY_") && !KEPT_PATH_VARS.contains(&k.to_ascii_uppercase().as_str())
-        })
+        .filter(|k| k.to_ascii_uppercase().starts_with(PREFIX))
         .collect()
 }
 
@@ -99,7 +97,11 @@ pub fn spawn(spec: Spec, wake: Wake) -> anyhow::Result<Running> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        // The game runs at high priority: measured through this launcher on the benchmark
+        // scenes (Ryzen 7 7800X3D, RX 9070 XT, 4K FSR Quality, two runs each), 3-4 % more
+        // frames a second on average with ray tracing on and off, and no worse 1 % lows.
+        const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+        cmd.creation_flags(CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS);
     }
     let mut child = cmd
         .spawn()
@@ -183,7 +185,7 @@ fn reader(
     })
 }
 
-/// Runs a command to completion and returns its stdout + stderr (for `--help` probes).
+/// Runs a command to completion and returns its stdout + stderr (for the `--version` probe).
 pub fn output(program: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null());
@@ -312,13 +314,13 @@ mod tests {
     #[test]
     fn streams_lines_sets_env_clears_inherited_and_reports_exit() {
         // SAFETY: a name no other test reads or writes.
-        unsafe { std::env::set_var("VICTORY_ZZ_INHERITED_TEST", "leak") };
+        unsafe { std::env::set_var("VICTORYX_ZZ_INHERITED_TEST", "leak") };
         let p = batch(
             "echo.cmd",
-            "@echo off\r\necho hello\r\necho in=[%VICTORY_ZZ_INHERITED_TEST%]\r\necho set=[%VICTORY_PANEL%]\r\nexit /b 3\r\n",
+            "@echo off\r\necho hello\r\necho in=[%VICTORYX_ZZ_INHERITED_TEST%]\r\necho set=[%VICTORYX_TRAINER%]\r\nexit /b 3\r\n",
         );
         let mut env = BTreeMap::new();
-        env.insert("VICTORY_PANEL".to_owned(), "1".to_owned());
+        env.insert("VICTORYX_TRAINER".to_owned(), "1".to_owned());
         let log = p.with_extension("log");
         let r = spawn(
             Spec {
@@ -332,7 +334,7 @@ mod tests {
             no_wake(),
         )
         .unwrap();
-        assert!(r.discarded.contains(&"VICTORY_ZZ_INHERITED_TEST".to_owned()));
+        assert!(r.discarded.contains(&"VICTORYX_ZZ_INHERITED_TEST".to_owned()));
         let (lines, code) = collect(&r);
         assert_eq!(code, Some(3));
         assert_eq!(lines, vec!["hello", "in=[]", "set=[1]"]);

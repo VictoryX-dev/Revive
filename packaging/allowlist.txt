@@ -19,6 +19,15 @@ NOTICE
 CREDITS.md
 THIRD_PARTY_NOTICES.md
 
+# VictoryX's compiled replacement shaders (always): <16 hex>.<stage>.dxil with their .views and
+# .interface declarations, in both descriptor-heap layouts.
+re:shader-replace/(heap-2097152/)?[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)
+
+# Microsoft Visual C++ runtime (with -WithMsvcRuntime): Visual Studio's redistributable DLLs, unchanged.
+msvcp140.dll
+vcruntime140.dll
+vcruntime140_1.dll
+
 # AMD FidelityFX SDK (with -WithFidelityFx): AMD's signed DLLs, unchanged, and AMD's licence.
 fidelityfx/amd_fidelityfx_loader_dx12.dll
 fidelityfx/amd_fidelityfx_upscaler_dx12.dll

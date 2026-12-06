@@ -2,15 +2,14 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use victory_pe::implib::ImportLibrary;
-use victory_pe::{ImageInfo, layout};
+use vx_pe::implib::ImportLibrary;
+use vx_pe::{ImageInfo, layout};
 
 pub fn run(file: &Path, list_imports: bool, list_exports: bool) -> Result<()> {
     let data = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     let info = ImageInfo::parse(&data).with_context(|| format!("parsing {}", file.display()))?;
 
     println!("file           {}", file.display());
-    println!("file size      {} bytes", data.len());
     println!("blake3         {}", blake3::hash(&data).to_hex());
     if let Some(cv) = &info.codeview {
         println!("pdb            {}  (key {})", cv.pdb_path, cv.symbol_key());
