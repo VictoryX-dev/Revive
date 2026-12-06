@@ -48,7 +48,7 @@ cargo build --release --locked                                         # target\
 
 Check what you built: `victory.exe build-info` prints `version`, `commit`, `profile`, `features` and `rustc`; `victory.exe --version` prints `victoryx-runtime …`, which the launcher checks before it starts a run.
 
-`scripts/dev-build.ps1` still builds with a `fast` profile that the r4 runtime workspace no longer defines; use the commands above until it is updated.
+For trying a change in the game: `scripts\dev-build.ps1` builds with the `fast` profile (no cross-crate LTO, incremental) into `dist\dev`, with the launcher and the build's compiled replacement shaders (`-ShaderReplaceDir` takes a release package's instead). Not for benchmarks or sharing.
 
 ---
 
@@ -56,7 +56,7 @@ Check what you built: `victory.exe build-info` prints `version`, `commit`, `prof
 
 The runtime does not start without its compiled replacement shaders (`runtime/shaders/replace/*.hlsl`, 87 programs; the contract is in that folder's `README.md`).
 
-- **In a build tree:** `cargo build` compiles each source to `runtime\target\shader-replace\<hash>.<stage>.dxil` (validated, reflection stripped), and those that include `view_heap_layout.hlsli` a second time into `heap-2097152\` for the wide descriptor heap; it copies the `.views` and `.interface` files beside them. The runtime looks for `shader-replace\` beside `victory.exe` and two folders above it, so a build with `--target x86_64-pc-windows-msvc` (`target\x86_64-pc-windows-msvc\release\victory.exe`) finds `target\shader-replace`; a plain `target\release\victory.exe` does not, and needs `VICTORYX_SHADER_REPLACE=<path to runtime\target\shader-replace>` (the launcher passes your extra variables through).
+- **In a build tree:** `cargo build` compiles each source to `runtime\target\shader-replace\<hash>.<stage>.dxil` (validated, reflection stripped), and those that include `view_heap_layout.hlsli` a second time into `heap-2097152\` for the wide descriptor heap; it copies the `.views` and `.interface` files beside them. The runtime looks for `shader-replace\` beside `victory.exe`, one folder above it and two folders above it, so `target\release\victory.exe` (and `target\x86_64-pc-windows-msvc\release\victory.exe`) finds the build's `target\shader-replace`.
 - **In a package:** `shader-replace\` beside `victory.exe`. `VICTORYX_SHADER_REPLACE=<folder>` names another.
 - **For packages, use the release's folder.** The shipped containers were compiled with dxc 1.8.2502; `package.ps1` notes that a build with another dxc gave containers the card hung on, and dxc 1.9 output has not been validated. Every release package carries a ready `shader-replace\` folder (87 programs in both heap layouts) that can be passed to `-ShaderReplaceDir`.
 

@@ -39,7 +39,7 @@ The CI jobs are `Format`, `Clippy`, `Tests`, `Tests (diagnostics)`, `Launcher`, 
 
 - **Formatting** (`FmtGated`): `cargo fmt --check` fails the build for **vx-pe** and **vx-pipeline**. The other runtime packages and the launcher are checked and the number of differing files is reported, without failing. Format a package in a commit of its own, then add it to the list.
 - **Clippy** (`ClippyGated`): clippy runs over the workspace with default and with all features, and fails on any warning in the files of **vx-pe** and **vx-pipeline**. The other packages and the launcher are reported, not gated; no lint is allowed wholesale to make them pass.
-- **Quarantined tests** (`Quarantine`): skipped by exact name, never by `continue-on-error`. The list still names eight tests of the previous runtime core (for example `watch::mapping_tests::…`, `policy::tests::repository_passes_policy`); none of them exists in the r4 tree, so the list currently skips nothing. Prune it, and add an entry only with a reason.
+- **Quarantined tests** (`Quarantine`): skipped by exact name, never by `continue-on-error`. The list is empty: every test runs. Add an entry only with a reason, in review.
 
 ### Tests that need a GPU
 
@@ -52,7 +52,7 @@ cargo test --locked -p vx-gpu --lib -- --exact --ignored --test-threads=1 <test 
 
 Tests that draw on Direct3D 12's software adapter (WARP) run in the ordinary `cargo test`.
 
-`scripts/run-regression.ps1` still targets the previous core (`victory-*` packages, `VICTORY_*` switches) and does not work with this tree yet.
+The previous core's hardware fixture runner (`scripts/run-regression.ps1`) was removed with it; the r4 core has no hardware fixtures yet.
 
 ---
 
@@ -90,8 +90,7 @@ Pull requests run the public rules on the tree and on their commit messages. At 
 ## 5. Good first areas
 
 - **Formatting and clippy:** each package made `cargo fmt` or clippy clean in a commit of its own can join `FmtGated` or `ClippyGated`.
-- **The quarantine list:** remove the stale entries of section 1.
 - **`unsafe` documentation:** `runtime/Cargo.toml` sets `undocumented_unsafe_blocks = "allow"`; adding `// SAFETY:` comments lets the lint come back.
 - **Clippy allowances:** `runtime/Cargo.toml` allows `type_complexity`, `needless_range_loop`, `chunks_exact_to_as_chunks`, `sliced_string_as_bytes`, `collapsible_match`, `manual_clamp`, `implicit_saturating_sub` and `min_max` workspace-wide.
-- **Scripts:** `scripts/dev-build.ps1` and `scripts/run-regression.ps1` still target the previous core.
+- **Hardware fixtures:** the r4 core has none yet; tests that draw on a real GPU would catch rendering regressions.
 - **Hardware reports:** results from NVIDIA GPUs and Intel CPUs ([BENCHMARKING.md](BENCHMARKING.md)).

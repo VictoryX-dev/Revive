@@ -36,6 +36,10 @@ param(
     # folder does not have them yet.
     [string]$FidelityFxDir = $env:VICTORYX_FIDELITYFX_DIR,
     [string]$AgilitySdkDir = $env:VICTORYX_AGILITY_SDK,
+    # The compiled replacement shaders to copy: by default the build's own
+    # (runtime\target\shader-replace, written by apps\victory\build.rs); a
+    # release package's shader-replace folder takes their place when given.
+    [string]$ShaderReplaceDir,
     [switch]$NoLauncher
 )
 $ErrorActionPreference = 'Stop'
@@ -122,6 +126,16 @@ foreach ($f in 'victory.exe', 'victory.pdb') {
     if (Copy-Changed (Join-Path $built $f) (Join-Path $Out $f)) { $copied += $f }
 }
 Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Out 'victory.exe.stale')
+# The runtime does not start without its replacement shaders (shader-replace\ beside it).
+$shaderFrom = if ($ShaderReplaceDir) { $ShaderReplaceDir } else { Join-Path $root 'runtime\target\shader-replace' }
+if (-not (Test-Path $shaderFrom)) { Fail "no compiled replacement shaders in $shaderFrom (the build compiles them with dxc; or pass -ShaderReplaceDir)" }
+$shaderFrom = (Get-Item -LiteralPath $shaderFrom).FullName.TrimEnd('\')
+foreach ($f in Get-ChildItem -LiteralPath $shaderFrom -Recurse -File) {
+    $rel = $f.FullName.Substring($shaderFrom.Length + 1)
+    $to = Join-Path $Out "shader-replace\$rel"
+    New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
+    if (Copy-Changed $f.FullName $to) { $copied += "shader-replace\$rel" }
+}
 if (-not $NoLauncher -and (Copy-Changed $launcherExe (Join-Path $Out 'victoryx.exe'))) { $copied += 'victoryx.exe' }
 
 # Runtime dependencies, from the SDK folders when given; kept when present.
