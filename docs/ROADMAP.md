@@ -2,80 +2,55 @@
 
 # Roadmap
 
-![Status](https://img.shields.io/badge/Phase-2%20%26%203%20Active-6552FE?style=for-the-badge)
+![Status](https://img.shields.io/badge/Phase-New%20Core%20Shipped-6552FE?style=for-the-badge)
 ![Evidence](https://img.shields.io/badge/Policy-Measured%20vs%20Targets-F59E0B?style=for-the-badge)
 
 </div>
 
-This roadmap separates **achieved milestones**, **experimental work merged behind opt-in switches** and **future engineering targets**. Targets are development goals, not release promises.
+This roadmap separates **achieved milestones** from **engineering targets**. Targets are development goals, not release promises.
 
 ---
 
 ## Claim classes used in this roadmap
 
-- 🟢 **Confirmed in gameplay:** validated on the AMD reference test system (Ryzen 9 9950X3D, Radeon RX 9070 XT 16 GB, 32 GB RAM, Windows 11, Series S profile, FSR Quality 720p→1080p, FG/RT/RR off).
-- 🔵 **Synthetic fixtures:** verified on standalone D3D12 hardware fixtures or micro-benchmarks only.
-- 🟡 **Experimental (unmeasured in gameplay):** merged in this tree behind an off-by-default `VICTORY_*` switch.
-- ⚪ **Engineering target:** planned goal not yet achieved.
+- 🟢 **Confirmed in gameplay:** measured on the reference system (Ryzen 9 9950X3D, RX 9070 XT 16 GB, 32 GB RAM, Windows 11, Series X profile, 3840x2160 output, FSR 4 Quality, ray tracing on, no frame generation, no cap).
+- 🔵 **Synthetic fixtures:** verified by unit tests or isolated fixtures only.
+- 🟡 **Experimental:** behind an opt-in `VICTORYX_*` switch, or not validated beyond the reference system.
+- ⚪ **Engineering target:** a goal not yet achieved.
 
 ---
 
-## Phase 1 — Runtime foundations (Complete)
+## Done
 
-- [x] 🟢 Native in-process x86-64 title loading, import binding, TLS redirection and crash unwinding (`victory-loader`, `victory-hle`).
-- [x] 🟢 Direct3D 12 command-stream translation, shadow buffer management and descriptor mirroring (`victory-gpu`).
-- [x] 🟢 Native shader IR lifter, structurizer, DXIL emitter and offline pre-build store (`victory-shader`, `victory-pipeline`).
-- [x] 🟢 Series S and Series X console profiles running in internal builds.
-- [x] 🟢 Windows desktop launcher with hardware detection, profile engine and pre-build gating (`launcher/`).
-- [x] 🔵 Static asset-policy enforcement (`xtask`) and automated synthetic regression suite (`scripts/run-regression.ps1`).
+### Foundations
+- [x] 🟢 Native in-process x86-64 execution: image preparation, import binding, TLS, hooks and crash handling (`vx-loader`, `vx-hle`).
+- [x] 🟢 Direct3D 12.X translation onto host Direct3D 12, ray tracing included (`vx-gpu`).
+- [x] 🟢 Console shader translation to host DXIL with a content-addressed shader cache (`vx-shader`, `vx-pipeline`).
+- [x] 🟢 Series X and Series S profiles; the launcher picks one by video memory.
 
----
-
-## Phase 2 — Correctness and stability (In progress)
-
-### Achieved (Confirmed in gameplay)
-- [x] 🟢 Near-elimination of widespread texture sparkles and rainbow facial artifacts in RC3 gameplay checkpoints.
-- [x] 🟢 Zero GPU device removals across RC3 checkpoint launches.
-- [x] 🟢 Fence-aware resource ownership (`VICTORY_RETIRE_BY_OWNER`) and submission-ordered card texture level tracking (`VICTORY_CARD_LEVELS=1`).
-- [x] 🟢 Validated frame-pacing corrections (`VICTORY_SWEEP_SLICES=1`, `VICTORY_RELEASE_LEAVE_ONCE=1`) promoted to default-on: P99 `46.4 → 35.1 ms` (−24.4%), P99.9 `54.9 → 39.0 ms` (−29.0%), 1% low `20.0 → 27.0 FPS` (+35.0%).
-
-### Experimental candidates in tree (Off by default, unmeasured in gameplay)
-- [ ] 🟡 Validate **`VICTORY_DEPTH_READ_SAMPLED=1`** in gameplay against distance-dependent black shoreline rendering (🔵 RX 9070 XT depth fixture reads `z = 0.875` vs `0.373`; 22 depth fixtures pass).
-- [ ] 🟡 Validate **`VICTORY_DRAW_INPUT_ALIAS=1`** and **`VICTORY_SUBMIT_TAKE=2`** (audit-only) in gameplay to narrow and eliminate intermittent stretched geometry (🔵 synthetic RX 9070 XT alias fixture passes).
-
-### Open targets
-- [ ] ⚪ Eliminate remaining intermittent stretched geometry across all draw/dispatch paths.
-- [ ] ⚪ Eliminate remaining distance-dependent shoreline corruption.
-- [ ] ⚪ Audit and harden remaining resource-lifetime edge cases (`VICTORY_HOLD_NAMED`, `VICTORY_TILES_BY_RESOURCE`, `VICTORY_INPLACE_HEAP_HELD`, `VICTORY_NUMBERS_WAIT_LISTS`).
+### New runtime core (2026.12.06-r4)
+- [x] 🟢 Memory and texture events: the graphics heap fed from the title's own write statements, placed textures made at the title's events, the layer's own pager and alias-pool heap.
+- [x] 🟢 Pipeline blob cache and start-up warm-up: every pipeline made at the menu (`VICTORYX_WARM_FROM_BLOBS`), no compile stalls in the world.
+- [x] 🟢 Hand-written replacement shaders for programs whose translation is the wrong shape (`runtime/shaders/replace/`).
+- [x] 🟢 Seven benchmark scenes at **35.2 FPS on average** with ray tracing on, against 7–19 FPS with the previous core.
+- [x] 🟢 FSR 4 / FSR 3.1 upscaling and FSR frame generation; DualSense over USB and Bluetooth; remappable keyboard and mouse.
+- [x] 🟢 In-game F10 settings menu and F9 performance panel; launcher with every game setting, the *First start* page and *Rebuild pipelines*.
+- [x] 🟢 Automated benchmark harness (`VICTORYX_BENCH`).
+- [x] 🟡 Emulation of the title's AMD-only CPU instructions for Intel CPUs (not validated).
 
 ---
 
-## Phase 3 — Performance and memory architecture (In progress)
+## In progress and next
 
-### Achieved (Confirmed in gameplay)
-- [x] 🟢 Steady heavy-scene Series S throughput of ~40 FPS without Frame Generation (~39.4–40.1 FPS, FSR Quality).
-- [x] 🟢 Indirect draw batching and window clamping (`VICTORY_INDIRECT_BATCH=2`, `VICTORY_INDIRECT_WINDOW=1`) reducing heavy-scene frame mean from `65–73 ms` to `25.4–25.7 ms` with zero proven stale reads.
-- [x] 🟢 Accurate memory split accounting (`memory split` in `memcensus.rs`) separating GPU-local private commit (~10 GB) from host RAM-side allocations (~9.8–11.5 GB).
+### Performance
+- [ ] ⚪ **Traversal pacing:** fewer and shorter hitches when streaming new areas; raise the driving and flying 1% lows (about 17–19 FPS today, against about 30 standing).
 
-### Experimental candidates in tree (Off by default, unmeasured in gameplay)
-- [ ] 🟡 Validate **`VICTORY_PREP_PIPELINE=1`** in gameplay (🔵 synthetic real-mix probe `7.40 ms → 5.56 ms`).
-- [ ] 🟡 Validate **`VICTORY_ASK_BETWEEN=1`** in gameplay (🔵 synthetic write-watch cost test `5.8–6.0 ms → 4.0–4.1 ms`).
-- [ ] 🟡 Validate **`VICTORY_TEXTURE_HOST_WRITTEN_UNQUEUED=1`** in gameplay (🔵 synthetic stand-mix savings ~0.12 µs/look, ~0.08 µs/write).
-- [ ] 🟡 Validate **`VICTORY_WINDOW_WITHIN=1`** standalone without `VICTORY_WINDOWS_ORDERED`.
+### Compatibility
+- [ ] ⚪ **Hardware validation:** NVIDIA GPUs and Intel CPUs.
 
-### Active architectural work & targets
-- [ ] ⚪ **Shared page-store memory backing:** replace overlapping 4 MiB shadow windows (~42% duplicated stale-page refreshes, ~1,358 MB duplicated window memory) with a unified, fence-safe shared page-store design.
-- [ ] ⚪ **Submitting-lane reduction:** cut serial submitting-thread work well below the current ~22.2 ms per 25.7 ms frame.
-- [ ] ⚪ **Traversal frame pacing:** eliminate streaming spikes during area traversal (currently P99 55.5–86 ms, 1% low 15.3 FPS) without introducing visible texture pop-in delays.
-- [ ] ⚪ **32 GB system comfort:** reduce redundant RAM/VRAM footprint while preserving stability under memory pressure.
-- [ ] ⚪ **Series S performance target:** 50–60 FPS without Frame Generation in representative demanding scenes.
+### Releases and tooling
+- [ ] ⚪ **Automated pre-releases again:** give the release workflow a source for the compiled replacement shaders, so it can publish.
+- [ ] ⚪ **CI hygiene:** prune the stale quarantine list, gate more packages on `cargo fmt` and clippy (today `vx-pe` and `vx-pipeline`), and update `scripts/dev-build.ps1` and `scripts/run-regression.ps1` for the new core.
+- [ ] ⚪ **Reproducible benchmark reports** from more systems ([BENCHMARKING.md](BENCHMARKING.md)).
 
----
-
-## Phase 4 — Broader compatibility and community releases (Planned)
-
-- [ ] ⚪ **Cross-vendor validation:** systematically test and fix vendor-specific D3D12 / shader / barrier behavior across AMD (RDNA 2/3/4), NVIDIA (Turing/Ampere/Ada/Blackwell) and Intel Arc GPUs.
-- [ ] ⚪ **Series X performance target:** 30–40 FPS without Frame Generation at intended Series X profile settings.
-- [ ] ⚪ **Experimental native ray tracing:** stabilize BVH builder scheduling, compacted-size readbacks (`VICTORY_SIZE_COPY_LATE`), one-sided arena memory (`VICTORY_ARENA_ONE_SIDE`) and Ray Regeneration input verification (`VICTORY_FSR_RR`).
-- [ ] ⚪ **Public benchmarking and CI:** establish reproducible hardware benchmark reports and expanded public CI coverage across `runtime/` and `launcher/`.
-- [ ] ⚪ **Release pipeline:** automate **development pre-releases** after every successful merge into `main`, keep **stable releases** under manual maintainer approval, and include third-party SDK redistributables only where their exact licence explicitly permits redistribution with required notices.
+Stable releases stay under manual maintainer approval; third-party binaries are shipped only with their licences and notices ([THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)).
