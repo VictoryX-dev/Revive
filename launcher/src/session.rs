@@ -93,6 +93,15 @@ pub fn launch_blockers(d: &Derived) -> Vec<String> {
     }
     if d.facts.paths.runtime_exe.as_ref().is_none_or(|p| !p.is_file()) {
         v.push(format!("runtime {} not found", crate::settings::RUNTIME_EXE));
+    } else if let Some(exe) = d.facts.paths.runtime_exe.as_deref()
+        && !d.plan.env.contains_key("VICTORYX_SHADER_REPLACE")
+        && crate::settings::runtime_shaders(exe).is_none()
+    {
+        v.push(format!(
+            "no shader-replace folder beside {}: extract the whole package into one folder and start victoryx.exe \
+             from there (not from the game folder)",
+            exe.display()
+        ));
     } else if let Some(ver) = d.runtime_version.as_deref()
         && !crate::settings::is_vx_runtime_version(ver)
     {

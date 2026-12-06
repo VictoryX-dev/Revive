@@ -94,6 +94,9 @@ if ($ShaderReplaceDir) {
         throw "$ShaderReplaceDir has $($dxil.Count) + $($wide.Count) containers; runtime\shaders\replace has $($sources.Count) sources"
     }
     $shaderVersion = "$($dxil.Count) programs in both heap layouts, compiled by the runtime release (dxc 1.8.2502)"
+} elseif ($WithFidelityFx -or $WithAgilitySdk -or $WithMsvcRuntime) {
+    # A package with the third-party parts is one to ship: it must run.
+    throw 'needs -ShaderReplaceDir (or VICTORYX_SHADER_REPLACE): a package to ship needs the compiled replacement shaders (only a check package, without the third-party parts, may leave them out)'
 } else {
     Write-Warning 'no -ShaderReplaceDir (or VICTORYX_SHADER_REPLACE): a package without the compiled replacement shaders, for checking only'
     $shaderVersion = 'NOT INCLUDED (a package for checking only: the runtime needs them)'
