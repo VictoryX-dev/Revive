@@ -3,7 +3,7 @@
 # "*" exempts a path from every family. Keep each entry tight and say why.
 
 # The one binary the tree holds by the owner's decision (decoder tables; provenance in docs/PERMISSIONS.md).
-binary             ^runtime/crates/victory-formats/src/bcpack-tables\.bin$
+binary             ^runtime/crates/vx-formats/src/bcpack-tables\.bin$
 
 # Inside a package: our own executables and the source archive are binaries by nature
 # (still scanned for embedded paths); AMD's and Microsoft's signed files are shipped unchanged.
@@ -18,63 +18,63 @@ committed-binary   ^(?:victory|victoryx)\.exe$|^source-[0-9a-f]{7,12}\.zip$|^(?:
 # are exempt exactly for the Rust files that hold that code, listed one by one; any other
 # file, and every new file, is checked. Generated from a scan with the private rules.
 title-name         ^runtime/apps/victory/src/run\.rs$
-title-name         ^runtime/crates/victory\-formats/src/bcpack\.rs$
-title-name         ^runtime/crates/victory\-gpu/src/compose\.rs$
-title-name         ^runtime/crates/victory\-gpu/src/host\.rs$
-title-name         ^runtime/crates/victory\-gpu/src/picked\.rs$
-title-name         ^runtime/crates/victory\-gpu/src/pipeline/make\.rs$
-title-name         ^runtime/crates/victory\-gpu/src/texback\.rs$
-title-name         ^runtime/crates/victory\-gpu/src/texture\.rs$
-title-name         ^runtime/crates/victory\-gpu/src/watch\.rs$
-title-name         ^runtime/crates/victory\-hle/src/modules/files\.rs$
-title-name         ^runtime/crates/victory\-hle/src/modules/lifecycle\.rs$
-title-name         ^runtime/crates/victory\-hle/src/modules/xmem\.rs$
-title-name         ^runtime/crates/victory\-loader/src/frame_rate\.rs$
-title-name         ^runtime/crates/victory\-shader/src/gfx10/fields\.rs$
+title-name         ^runtime/crates/vx\-formats/src/bcpack\.rs$
+title-name         ^runtime/crates/vx\-gpu/src/compose\.rs$
+title-name         ^runtime/crates/vx\-gpu/src/host\.rs$
+title-name         ^runtime/crates/vx\-gpu/src/picked\.rs$
+title-name         ^runtime/crates/vx\-gpu/src/pipeline/make\.rs$
+title-name         ^runtime/crates/vx\-gpu/src/texback\.rs$
+title-name         ^runtime/crates/vx\-gpu/src/texture\.rs$
+title-name         ^runtime/crates/vx\-gpu/src/watch\.rs$
+title-name         ^runtime/crates/vx\-hle/src/modules/files\.rs$
+title-name         ^runtime/crates/vx\-hle/src/modules/lifecycle\.rs$
+title-name         ^runtime/crates/vx\-hle/src/modules/xmem\.rs$
+title-name         ^runtime/crates/vx\-loader/src/frame_rate\.rs$
+title-name         ^runtime/crates/vx\-shader/src/gfx10/fields\.rs$
 title-asset        ^launcher/src/app\.rs$
 title-asset        ^launcher/src/profile\.rs$
 title-asset        ^launcher/src/settings\.rs$
-title-asset        ^runtime/crates/victory\-gpu/src/port\.rs$
-title-asset        ^runtime/crates/victory\-gpu/src/port_descriptors\.rs$
-title-asset        ^runtime/crates/victory\-hle/src/modules/files\.rs$
-title-asset        ^runtime/crates/victory\-loader/src/descriptor_sites\.rs$
-title-asset        ^runtime/crates/victory\-loader/src/frame_rate\.rs$
-title-asset        ^runtime/crates/victory\-loader/src/resolution\.rs$
+title-asset        ^runtime/crates/vx\-gpu/src/port\.rs$
+title-asset        ^runtime/crates/vx\-gpu/src/port_descriptors\.rs$
+title-asset        ^runtime/crates/vx\-hle/src/modules/files\.rs$
+title-asset        ^runtime/crates/vx\-loader/src/descriptor_sites\.rs$
+title-asset        ^runtime/crates/vx\-loader/src/frame_rate\.rs$
+title-asset        ^runtime/crates/vx\-loader/src/resolution\.rs$
 console-sdk        ^runtime/apps/victory/src/run\.rs$
-console-sdk        ^runtime/crates/victory\-hle/src/lib\.rs$
-console-sdk        ^runtime/crates/victory\-hle/src/modules/audio\.rs$
-console-sdk        ^runtime/crates/victory\-hle/src/modules/d3d12x\.rs$
-console-sdk        ^runtime/crates/victory\-hle/src/modules/dstorage\.rs$
-console-sdk        ^runtime/crates/victory\-hle/src/modules/xg\.rs$
+console-sdk        ^runtime/crates/vx\-hle/src/lib\.rs$
+console-sdk        ^runtime/crates/vx\-hle/src/modules/audio\.rs$
+console-sdk        ^runtime/crates/vx\-hle/src/modules/d3d12x\.rs$
+console-sdk        ^runtime/crates/vx\-hle/src/modules/dstorage\.rs$
+console-sdk        ^runtime/crates/vx\-hle/src/modules/xg\.rs$
 shader-identifier  ^runtime/apps/victory/src/warm\.rs$
-shader-identifier  ^runtime/crates/victory\-game/src/sgd5\.rs$
-shader-identifier  ^runtime/crates/victory\-gpu/src/ambient\.rs$
-shader-identifier  ^runtime/crates/victory\-gpu/src/descriptor/host\.rs$
-shader-identifier  ^runtime/crates/victory\-gpu/src/draw\.rs$
-shader-identifier  ^runtime/crates/victory\-gpu/src/draw/depth_read_state_tests\.rs$
-shader-identifier  ^runtime/crates/victory\-gpu/src/fallback\.rs$
-shader-identifier  ^runtime/crates/victory\-gpu/src/lightprobe\.rs$
-shader-identifier  ^runtime/crates/victory\-gpu/src/pipeline\.rs$
-shader-identifier  ^runtime/crates/victory\-gpu/src/pipeline/known\.rs$
-shader-identifier  ^runtime/crates/victory\-gpu/src/pipeline/make\.rs$
-shader-identifier  ^runtime/crates/victory\-gpu/src/pipeline/unwritten\.rs$
-shader-identifier  ^runtime/crates/victory\-gpu/src/prebuilt\.rs$
-shader-identifier  ^runtime/crates/victory\-gpu/src/raygen\.rs$
-shader-identifier  ^runtime/crates/victory\-gpu/src/rr_observe\.rs$
-shader-identifier  ^runtime/crates/victory\-hle/src/modules/rpcrt4\.rs$
-shader-identifier  ^runtime/crates/victory\-hle/src/modules/xgameui\.rs$
-shader-identifier  ^runtime/crates/victory\-shader/src/emit/bitcode/opt\.rs$
-shader-identifier  ^runtime/crates/victory\-shader/src/emit/diff_tests\.rs$
-shader-identifier  ^runtime/crates/victory\-shader/src/emit/lower\.rs$
-shader-identifier  ^runtime/crates/victory\-shader/src/emit/mod\.rs$
-shader-identifier  ^runtime/crates/victory\-shader/src/emit/own_bits\.rs$
-shader-identifier  ^runtime/crates/victory\-shader/src/emit/valu_tests\.rs$
-shader-identifier  ^runtime/crates/victory\-shader/src/emit/wave\.rs$
-shader-identifier  ^runtime/crates/victory\-shader/src/emit/wave64_tests\.rs$
-shader-identifier  ^runtime/crates/victory\-shader/src/gfx10/sp3\.rs$
-shader-identifier  ^runtime/crates/victory\-shader/src/io\.rs$
-shader-identifier  ^runtime/crates/victory\-shader/src/native\.rs$
-shader-identifier  ^runtime/crates/victory\-shader/src/resource\.rs$
+shader-identifier  ^runtime/crates/vx\-game/src/sgd5\.rs$
+shader-identifier  ^runtime/crates/vx\-gpu/src/ambient\.rs$
+shader-identifier  ^runtime/crates/vx\-gpu/src/descriptor/host\.rs$
+shader-identifier  ^runtime/crates/vx\-gpu/src/draw\.rs$
+shader-identifier  ^runtime/crates/vx\-gpu/src/draw/depth_read_state_tests\.rs$
+shader-identifier  ^runtime/crates/vx\-gpu/src/fallback\.rs$
+shader-identifier  ^runtime/crates/vx\-gpu/src/lightprobe\.rs$
+shader-identifier  ^runtime/crates/vx\-gpu/src/pipeline\.rs$
+shader-identifier  ^runtime/crates/vx\-gpu/src/pipeline/known\.rs$
+shader-identifier  ^runtime/crates/vx\-gpu/src/pipeline/make\.rs$
+shader-identifier  ^runtime/crates/vx\-gpu/src/pipeline/unwritten\.rs$
+shader-identifier  ^runtime/crates/vx\-gpu/src/prebuilt\.rs$
+shader-identifier  ^runtime/crates/vx\-gpu/src/raygen\.rs$
+shader-identifier  ^runtime/crates/vx\-gpu/src/rr_observe\.rs$
+shader-identifier  ^runtime/crates/vx\-hle/src/modules/rpcrt4\.rs$
+shader-identifier  ^runtime/crates/vx\-hle/src/modules/xgameui\.rs$
+shader-identifier  ^runtime/crates/vx\-shader/src/emit/bitcode/opt\.rs$
+shader-identifier  ^runtime/crates/vx\-shader/src/emit/diff_tests\.rs$
+shader-identifier  ^runtime/crates/vx\-shader/src/emit/lower\.rs$
+shader-identifier  ^runtime/crates/vx\-shader/src/emit/mod\.rs$
+shader-identifier  ^runtime/crates/vx\-shader/src/emit/own_bits\.rs$
+shader-identifier  ^runtime/crates/vx\-shader/src/emit/valu_tests\.rs$
+shader-identifier  ^runtime/crates/vx\-shader/src/emit/wave\.rs$
+shader-identifier  ^runtime/crates/vx\-shader/src/emit/wave64_tests\.rs$
+shader-identifier  ^runtime/crates/vx\-shader/src/gfx10/sp3\.rs$
+shader-identifier  ^runtime/crates/vx\-shader/src/io\.rs$
+shader-identifier  ^runtime/crates/vx\-shader/src/native\.rs$
+shader-identifier  ^runtime/crates/vx\-shader/src/resource\.rs$
 image-address      ^runtime/apps/victory/src/fsr_4k\.rs$
 # Upstream attribution: forks are credited by their exact repository names (and one
 # upstream switch name), some of which contain a title name. CREDITS.md and the switch
@@ -82,4 +82,4 @@ image-address      ^runtime/apps/victory/src/fsr_4k\.rs$
 title-name         ^CREDITS\.md$
 title-name         ^runtime/docs/victoryx-switches\.md$
 # "Opus" is also the audio codec the runtime decodes.
-agent-process      ^runtime/crates/victory-formats/|^runtime/crates/victory-hle/src/.*apu\.rs$|^runtime/Cargo\.(?:toml|lock)$
+agent-process      ^runtime/crates/vx-formats/|^runtime/crates/vx-hle/src/.*apu\.rs$|^runtime/Cargo\.(?:toml|lock)$

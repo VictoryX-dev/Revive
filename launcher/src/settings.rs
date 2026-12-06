@@ -661,7 +661,7 @@ mod tests {
     /// this runtime's, and its cache folder (the old store) is never taken over.
     #[test]
     fn an_old_launcher_toml_reads_with_its_old_keys_ignored() {
-        let old = "cache_dir = 'C:\\\\Users\\\\x\\\\AppData\\\\Local\\\\VictoryX\\\\cache'\nfsr = 'quality'\n\
+        let old = "cache_dir = 'D:\\\\Games\\\\VictoryX\\\\cache'\nfsr = 'quality'\n\
                    frame_generation = true\nskip_intro = false\nconsole = 'series-s'\naddon_amdnr = true\n";
         let s: UserSettings = toml::from_str(old).unwrap();
         assert_eq!(s.console, ConsoleChoice::SeriesS);

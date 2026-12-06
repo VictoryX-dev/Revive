@@ -84,14 +84,20 @@ if ($WithFidelityFx) {
 }
 
 # The replacement shaders: a compiled container for every source, in both heap layouts.
-if (-not $ShaderReplaceDir) { throw 'needs -ShaderReplaceDir (or VICTORYX_SHADER_REPLACE): VictoryX''s compiled shader-replace folder' }
-$dxil = @(Get-ChildItem $ShaderReplaceDir -Filter *.dxil -File)
-$wide = @(Get-ChildItem (Join-Path $ShaderReplaceDir 'heap-2097152') -Filter *.dxil -File -ErrorAction SilentlyContinue)
-$sources = @(Get-ChildItem (Join-Path $root 'runtime\shaders\replace') -Filter *.hlsl -File)
-if ($dxil.Count -ne $sources.Count -or $wide.Count -ne $sources.Count) {
-    throw "$ShaderReplaceDir has $($dxil.Count) + $($wide.Count) containers; runtime\shaders\replace has $($sources.Count) sources"
+# Without them (CI's dry run, which builds no third-party parts either) the package
+# says so and the runtime does not start from it.
+if ($ShaderReplaceDir) {
+    $dxil = @(Get-ChildItem $ShaderReplaceDir -Filter *.dxil -File)
+    $wide = @(Get-ChildItem (Join-Path $ShaderReplaceDir 'heap-2097152') -Filter *.dxil -File -ErrorAction SilentlyContinue)
+    $sources = @(Get-ChildItem (Join-Path $root 'runtime\shaders\replace') -Filter *.hlsl -File)
+    if ($dxil.Count -ne $sources.Count -or $wide.Count -ne $sources.Count) {
+        throw "$ShaderReplaceDir has $($dxil.Count) + $($wide.Count) containers; runtime\shaders\replace has $($sources.Count) sources"
+    }
+    $shaderVersion = "$($dxil.Count) programs in both heap layouts, compiled by the runtime release (dxc 1.8.2502)"
+} else {
+    Write-Warning 'no -ShaderReplaceDir (or VICTORYX_SHADER_REPLACE): a package without the compiled replacement shaders, for checking only'
+    $shaderVersion = 'NOT INCLUDED (a package for checking only: the runtime needs them)'
 }
-$shaderVersion = "$($dxil.Count) programs in both heap layouts, compiled by the runtime release (dxc 1.8.2502)"
 
 $msvcVersion = 'not included in this package'
 $msvcDlls = 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
@@ -237,7 +243,7 @@ $out = (Get-Item -LiteralPath $out).FullName
 
 Copy-Item $runtimeExe "$out\victory.exe"
 Copy-Item $launcherExe $out
-Copy-Item -Recurse $ShaderReplaceDir "$out\shader-replace"
+if ($ShaderReplaceDir) { Copy-Item -Recurse $ShaderReplaceDir "$out\shader-replace" }
 if ($WithMsvcRuntime) { foreach ($d in $msvcDlls) { Copy-Item (Join-Path $MsvcRuntimeDir $d) $out } }
 # The project's licence (the root LICENSE once it is there), and the notices
 # and credits the repository carries.
