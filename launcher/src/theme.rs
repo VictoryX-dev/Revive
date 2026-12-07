@@ -220,11 +220,14 @@ pub fn slab(painter: &egui::Painter, rect: Rect, fill: Color32) {
 }
 
 /// The window's ground: flat near-black, and at the top right two red slashes, a wide one
-/// and a thin one beside it, cut off by the window's edge.
-pub fn paint_ground(ctx: &egui::Context) {
+/// and a thin one beside it, cut off by the window's edge (not behind the Play page's large mark).
+pub fn paint_ground(ctx: &egui::Context, slashes: bool) {
     let rect = ctx.content_rect();
     let p = ctx.layer_painter(egui::LayerId::background());
     p.rect_filled(rect, 0.0, BG);
+    if !slashes {
+        return;
+    }
     let h = 72.0;
     let wide = Rect::from_min_size(pos2(rect.right() - 70.0, rect.top() - 2.0), vec2(110.0, h));
     p.add(Shape::convex_polygon(slanted(wide, 0.9), BRAND, Stroke::NONE));

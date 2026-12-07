@@ -460,7 +460,7 @@ impl eframe::App for LauncherApp {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
 
-        theme::paint_ground(ui.ctx());
+        theme::paint_ground(ui.ctx(), self.tab != Tab::Launch);
 
         egui::Panel::left("nav")
             .exact_size(214.0)
@@ -1047,6 +1047,21 @@ impl LauncherApp {
     /// Advanced: the test switches, paths and diagnostics; at the right the system, the
     /// variables and the command.
     fn advanced_page(&mut self, ui: &mut egui::Ui) {
+        // Too narrow for two columns: one, the inspector's cards after the others.
+        if ui.available_width() < 1000.0 {
+            egui::ScrollArea::vertical()
+                .id_salt("advanced")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.extra_card(ui);
+                    self.system_fold(ui);
+                    self.variables_card(ui);
+                    self.command_card(ui);
+                    self.paths_fold(ui);
+                    self.diagnostics_fold(ui);
+                });
+            return;
+        }
         egui::Panel::right("inspector")
             .resizable(true)
             .default_size(440.0)
@@ -1580,28 +1595,29 @@ impl LauncherApp {
                     count.push_str(&format!(" · {bad} not understood"));
                 }
                 ui.label(RichText::new(count).small().color(if bad > 0 { RED } else { FAINT }));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if can_undo {
-                        undo = ui.add(theme::button("Undo clear")).clicked();
-                    } else {
-                        clear = ui
-                            .add_enabled(has_text, theme::button("Clear"))
-                            .on_hover_text("Remove every line (Undo brings them back)")
-                            .clicked();
-                    }
-                    copy = ui
-                        .add_enabled(has_text, theme::button("Copy"))
-                        .on_hover_text("Copy every line")
+            });
+            // The buttons on a row of their own: beside the heading they ran over it in a narrow window.
+            ui.horizontal(|ui| {
+                paste = ui
+                    .add(theme::button("Paste"))
+                    .on_hover_text(
+                        "Add the clipboard's lines at the end; a variable already in the list is replaced in \
+                         place. Takes NAME=value, set NAME=value, $env:NAME=\"value\" and PowerShell's \
+                         @{NAME='value'}. Ctrl+V in the box works too.",
+                    )
+                    .clicked();
+                copy = ui
+                    .add_enabled(has_text, theme::button("Copy"))
+                    .on_hover_text("Copy every line")
+                    .clicked();
+                if can_undo {
+                    undo = ui.add(theme::button("Undo clear")).clicked();
+                } else {
+                    clear = ui
+                        .add_enabled(has_text, theme::button("Clear"))
+                        .on_hover_text("Remove every line (Undo brings them back)")
                         .clicked();
-                    paste = ui
-                        .add(theme::button("Paste"))
-                        .on_hover_text(
-                            "Add the clipboard's lines at the end; a variable already in the list is replaced in \
-                             place. Takes NAME=value, set NAME=value, $env:NAME=\"value\" and PowerShell's \
-                             @{NAME='value'}. Ctrl+V in the box works too.",
-                        )
-                        .clicked();
-                });
+                }
             });
             ui.add(
                 egui::Label::new(
