@@ -515,6 +515,137 @@ pub fn wordmark(ui: &mut egui::Ui, size: f32) -> Response {
 }
 
 // ---------------------------------------------------------------------------
+// The Play page's rounded parts: warm dark cards, pills, compact choices.
+
+/// The Play page's cards: a warm near-black.
+pub const CARD: Color32 = c([22, 17, 19]);
+pub const CARD_LINE: Color32 = c([50, 37, 41]);
+
+/// A rounded card filling the width it is given.
+pub fn round_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, CARD_LINE))
+        .corner_radius(14)
+        .inner_margin(Margin::symmetric(22, 18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+}
+
+/// A card's title: a red bar, then the words in the display face.
+pub fn card_title(ui: &mut egui::Ui, text: &str) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(4.0, 24.0), Sense::hover());
+        ui.painter().rect_filled(rect, 1.0, BRAND);
+        ui.add_space(6.0);
+        ui.label(RichText::new(text.to_uppercase()).font(cond(25.0)).color(WHITE));
+    });
+    ui.add_space(8.0);
+}
+
+/// A state pill: a dot and the words in `color`, rounded, outlined in it.
+pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) -> Response {
+    let font = FontId::new(13.5, FontFamily::Proportional);
+    let g = ui.painter().layout_no_wrap(text.to_uppercase(), font, color);
+    let size = vec2(g.size().x + 34.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter();
+    p.rect_filled(rect, 6.0, color.gamma_multiply(0.13));
+    p.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.0, color.gamma_multiply(0.55)),
+        egui::StrokeKind::Inside,
+    );
+    p.circle_filled(pos2(rect.left() + 13.0, rect.center().y), 3.5, color);
+    p.galley(pos2(rect.left() + 23.0, rect.center().y - g.size().y / 2.0), g, color);
+    resp
+}
+
+/// A chip on the poster: an icon and words, rounded, on a dark see-through ground.
+pub fn chip(painter: &egui::Painter, at: Pos2, icon: &str, text: &str) -> Rect {
+    let font = FontId::new(15.0, FontFamily::Proportional);
+    let ig = painter.layout_no_wrap(icon.to_owned(), FontId::new(15.0, FontFamily::Proportional), WHITE);
+    let tg = painter.layout_no_wrap(text.to_owned(), font, WHITE);
+    let rect = Rect::from_min_size(at, vec2(ig.size().x + tg.size().x + 34.0, 36.0));
+    painter.rect_filled(rect, 8.0, Color32::from_black_alpha(150));
+    painter.rect_stroke(rect, 8.0, Stroke::new(1.0, veil(46)), egui::StrokeKind::Inside);
+    let tx = rect.left() + 13.0 + ig.size().x + 8.0;
+    painter.galley(pos2(rect.left() + 13.0, rect.center().y - ig.size().y / 2.0), ig, WHITE);
+    painter.galley(pos2(tx, rect.center().y - tg.size().y / 2.0), tg, WHITE);
+    rect
+}
+
+/// A compact row of choices in a rounded box; the chosen one red. Whether it changed.
+pub fn seg<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    let font = FontId::new(12.5, FontFamily::Proportional);
+    let galleys: Vec<_> = options
+        .iter()
+        .map(|(_, l)| ui.painter().layout_no_wrap(l.to_uppercase(), font.clone(), WHITE))
+        .collect();
+    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 18.0).collect();
+    let size = vec2(widths.iter().sum::<f32>() + 6.0, 30.0);
+    let (outer, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter()
+        .rect_stroke(outer, 6.0, Stroke::new(1.0, CARD_LINE), egui::StrokeKind::Inside);
+    let mut x = outer.left() + 3.0;
+    let mut changed = false;
+    for ((v, _), (g, w)) in options.iter().zip(galleys.into_iter().zip(widths)) {
+        let r = Rect::from_min_size(pos2(x, outer.top() + 3.0), vec2(w, outer.height() - 6.0));
+        let resp = ui.interact(
+            r,
+            ui.make_persistent_id(("seg", x as i32, outer.top() as i32)),
+            Sense::click(),
+        );
+        let on = *value == *v;
+        let p = ui.painter();
+        if on {
+            p.rect_filled(r, 4.0, BRAND);
+        } else if resp.hovered() {
+            p.rect_filled(r, 4.0, veil(14));
+        }
+        let ink = if on || resp.hovered() { WHITE } else { MUTED };
+        p.galley_with_override_text_color(r.center() - g.size() / 2.0, g, ink);
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
+            *value = *v;
+            changed = true;
+        }
+        x += w;
+    }
+    changed
+}
+
+/// A rectangle shaded from `top` to `bottom`.
+pub fn gradient_v(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(rect.left_top(), top);
+    m.colored_vertex(rect.right_top(), top);
+    m.colored_vertex(rect.left_bottom(), bottom);
+    m.colored_vertex(rect.right_bottom(), bottom);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(1, 3, 2);
+    painter.add(Shape::mesh(m));
+}
+
+/// A rectangle shaded from `left` to `right`.
+pub fn gradient_h(painter: &egui::Painter, rect: Rect, left: Color32, right: Color32) {
+    painter.add(gradient_shape(rect, left, right));
+}
+
+pub fn gradient_shape(rect: Rect, left: Color32, right: Color32) -> Shape {
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(rect.left_top(), left);
+    m.colored_vertex(rect.right_top(), right);
+    m.colored_vertex(rect.left_bottom(), left);
+    m.colored_vertex(rect.right_bottom(), right);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(1, 3, 2);
+    Shape::mesh(m)
+}
+
+// ---------------------------------------------------------------------------
 // The city at dusk: the Play page's picture and the sidebar's foot. Drawn, not an image: a red
 // sun cut by dark bands, a skyline of towers with a few lit windows, palms in front, all in the
 // black, red and white. The same `seed` gives the same city.
@@ -546,7 +677,11 @@ pub fn paint_city(painter: &egui::Painter, rect: Rect, seed: u32, fade: f32) {
     let mut y = sun.y - r * 0.5;
     let mut gap = r * 0.035;
     while y < sun.y + r {
-        p.rect_filled(Rect::from_min_max(pos2(sun.x - r - 1.0, y), pos2(sun.x + r + 1.0, y + gap)), 0.0, BG);
+        p.rect_filled(
+            Rect::from_min_max(pos2(sun.x - r - 1.0, y), pos2(sun.x + r + 1.0, y + gap)),
+            0.0,
+            BG,
+        );
         y += gap + r * 0.11;
         gap *= 1.35;
     }
@@ -566,13 +701,20 @@ pub fn paint_city(painter: &egui::Painter, rect: Rect, seed: u32, fade: f32) {
             if layer == 0 && d.next() < 0.3 {
                 let sw = bw * 0.12;
                 p.rect_filled(
-                    Rect::from_min_max(pos2(x + bw / 2.0 - sw / 2.0, top - h * 0.1), pos2(x + bw / 2.0 + sw / 2.0, top)),
+                    Rect::from_min_max(
+                        pos2(x + bw / 2.0 - sw / 2.0, top - h * 0.1),
+                        pos2(x + bw / 2.0 + sw / 2.0, top),
+                    ),
                     0.0,
                     color,
                 );
                 p.circle_filled(pos2(x + bw / 2.0, top - h * 0.1), 1.6, BRAND);
             } else if d.next() < 0.35 {
-                p.rect_filled(Rect::from_min_max(pos2(x + bw * 0.2, top - h * 0.05), pos2(x + bw * 0.8, top)), 0.0, color);
+                p.rect_filled(
+                    Rect::from_min_max(pos2(x + bw * 0.2, top - h * 0.05), pos2(x + bw * 0.8, top)),
+                    0.0,
+                    color,
+                );
             }
             // Windows: a grid, a few lit, white or red.
             let (ww, wh, step_x, step_y) = (2.4, 3.2, 6.0, 8.0);
@@ -614,12 +756,24 @@ pub fn paint_city(painter: &egui::Painter, rect: Rect, seed: u32, fade: f32) {
             let mid = crown + dir * len * 0.55 + vec2(0.0, -len * 0.06);
             let end = crown + dir * len + vec2(0.0, len * 0.32);
             let side = vec2(-dir.y, dir.x) * (len * 0.07);
-            p.add(Shape::convex_polygon(vec![crown, mid + side, end], GRAPH_BG, Stroke::NONE));
-            p.add(Shape::convex_polygon(vec![crown, end, mid - side], GRAPH_BG, Stroke::NONE));
+            p.add(Shape::convex_polygon(
+                vec![crown, mid + side, end],
+                GRAPH_BG,
+                Stroke::NONE,
+            ));
+            p.add(Shape::convex_polygon(
+                vec![crown, end, mid - side],
+                GRAPH_BG,
+                Stroke::NONE,
+            ));
         }
     }
     // The ground line.
-    p.rect_filled(Rect::from_min_max(pos2(rect.left(), base - 2.0), pos2(rect.right(), base)), 0.0, BRAND_DEEP);
+    p.rect_filled(
+        Rect::from_min_max(pos2(rect.left(), base - 2.0), pos2(rect.right(), base)),
+        0.0,
+        BRAND_DEEP,
+    );
     // The fade into the ground at the left, for the text over it.
     if fade > 0.0 {
         let fw = w * fade;

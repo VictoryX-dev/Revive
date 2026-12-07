@@ -9,6 +9,7 @@ mod extra;
 #[allow(dead_code, clippy::all)]
 mod game_settings_table;
 mod gamedata;
+mod gameinfo;
 mod gamepage;
 mod gamesettings;
 mod hw;
