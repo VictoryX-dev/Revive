@@ -1492,8 +1492,12 @@ fn next() -> Arc<Pending> {
 /// Fewer on a PC with less memory ([`default_workers_for`]), and more
 /// while the title is held at its menu ([`hold_workers_for`]): the second
 /// count, of which those past the first leave when the hold ends.
-/// On AMD the default is capped at 8: the driver's compiler (amdxc64)
-/// crashes under parallel load (VictoryX #208). An explicit
+/// On AMD the count in play is capped at 8: the driver's compiler (amdxc64)
+/// crashes under parallel load (VictoryX #208); a crash is caught and that
+/// pipeline left out (`VICTORYX_COMPILER_GUARD`). The
+/// hold's count is not: a first start from nothing took 14.7 minutes with 8
+/// and 6.4 with 16 on a 16-thread Ryzen with an RX 9070 XT, one caught crash
+/// in each (2026-12-07). An explicit
 /// `VICTORYX_PRELOAD_THREADS` (or `VICTORYX_PRELOAD_CPU`) value still wins:
 /// `low`, `medium`, `high`, `max` or a number.
 fn worker_count() -> (usize, usize) {
@@ -1517,12 +1521,12 @@ fn worker_count() -> (usize, usize) {
     };
     if asked.is_none() && amd_host() {
         workers = workers.min(8);
-        while_held = while_held.min(8);
+        while_held = while_held.max(workers);
         tracing::info!(
             workers,
             while_held,
             logical,
-            "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, VictoryX #208; VICTORYX_PRELOAD_THREADS wins)"
+            "host pipeline workers: AMD default capped at 8 in play (amdxc64 compiler crashes, VictoryX #208), not while the title is held; VICTORYX_PRELOAD_THREADS wins"
         );
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
@@ -1572,10 +1576,21 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 
 /// How many workers make pipelines while the title is held at its menu
 /// ([`holding_input`]): one for each logical processor, up to 24 and to what
-/// the memory lets ([`memory_cap`]). The title draws its menu and nothing
+/// the memory lets ([`hold_memory_cap`]). The title draws its menu and nothing
 /// else then, and the workers stay below its threads' priority.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+    logical.clamp(2, 24).min(hold_memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+}
+
+/// [`memory_cap`] while the title is held: it runs nothing but its menu, so
+/// the compiles have the memory to themselves. On a 32 GB PC 16 workers
+/// compiling a first start from nothing (about 76,000 pipelines) kept the
+/// process at 7 GB private (RX 9070 XT, 2026-12-07), against 12 allowed in play.
+fn hold_memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb > 24 && gb <= 32 => 16,
+        _ => memory_cap(ram_gib),
+    }
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
@@ -2387,7 +2402,10 @@ mod tests {
         assert_eq!(hold_workers_for(12, Some(31)), 12);
         assert_eq!(hold_workers_for(12, Some(15)), 4);
         assert_eq!(hold_workers_for(12, Some(23)), 6);
-        assert_eq!(hold_workers_for(16, Some(31)), 12);
+        // While held, a 32 GB PC compiles with up to 16 ([`hold_memory_cap`]).
+        assert_eq!(hold_workers_for(16, Some(31)), 16);
+        assert_eq!(hold_workers_for(24, Some(31)), 16);
+        assert_eq!(hold_workers_for(16, Some(63)), 16);
         assert_eq!(hold_workers_for(32, Some(63)), 16);
         assert_eq!(hold_workers_for(64, Some(255)), 24);
         assert_eq!(hold_workers_for(1, None), 2);

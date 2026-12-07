@@ -18,7 +18,7 @@ The defects and tested dead ends documented for the previous core (submission-la
 - **Severity:** Medium (one-time wait)
 - **Evidence class:** 🟢 Confirmed in gameplay
 
-The runtime makes every pipeline at the menu, with input held, before play (`VICTORYX_WARM_FROM_BLOBS`, set by the launcher), so none is compiled in the world. On an empty cache this takes **about 15 minutes** on the reference system, with a counter on screen. It happens again after a graphics driver update and with a new build. Later starts only load the cached pipelines and are short. The launcher's *First start* page explains it; *Rebuild pipelines* deletes the compiled shaders and pipelines when they are suspect.
+The runtime makes every pipeline at the menu, with input held, before play (`VICTORYX_WARM_FROM_BLOBS`, set by the launcher), so none is compiled in the world. On an empty cache this takes **about 6.5 minutes** on the reference system (16 threads; longer with fewer cores), with a counter on screen. It happens again after a graphics driver update and with a new build. Later starts only load the cached pipelines and are short. The launcher's *First start* page explains it; *Rebuild pipelines* deletes the compiled shaders and pipelines when they are suspect.
 
 ---
 

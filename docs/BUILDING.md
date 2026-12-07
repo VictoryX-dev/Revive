@@ -102,4 +102,4 @@ The runtime does not start without its compiled replacement shaders (`runtime/sh
 
 ## First start
 
-A new build, a new cache folder or a graphics driver update makes the runtime compile every pipeline once at the menu, with input held (about 15 minutes on the reference system). The launcher's *First start* page explains it and offers *Rebuild pipelines*. Caches live under `%LOCALAPPDATA%\VictoryX\game\cache` when started through the launcher.
+A new build, a new cache folder or a graphics driver update makes the runtime compile every pipeline once at the menu, with input held (about 6.5 minutes on the reference system, 16 threads; longer with fewer cores). The launcher's *First start* page explains it and offers *Rebuild pipelines*. Caches live under `%LOCALAPPDATA%\VictoryX\game\cache` when started through the launcher.

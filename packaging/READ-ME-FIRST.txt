@@ -47,7 +47,7 @@ How to run
 4. LAUNCH tab: pick your dump's main executable, then LAUNCH.
 5. The first start compiles the game's pipelines: a counter at the top of
    the window counts to 100%, and input is held until it is done. This
-   takes 7-15 minutes once; later starts take seconds. After a GPU driver
+   takes 5-15 minutes once (about 6 on a 16-thread CPU); later starts take seconds. After a GPU driver
    update it happens once more.
 6. In game:
    F10  VictoryX settings menu (picture, upscaler, frame generation,
