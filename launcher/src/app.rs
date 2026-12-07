@@ -142,7 +142,7 @@ impl LauncherApp {
             rebuild_confirm = s.dialog.as_deref() == Some("rebuild");
             if s.dialog.as_deref() == Some("message") {
                 message = Some((
-                    "Game started. The first start compiles every pipeline before you can play (7-15 min, the \
+                    "Game started. The first start compiles every pipeline before you can play (5-15 min, the \
                      counter at the top of its window): leave it running."
                         .to_owned(),
                     GREEN,
@@ -235,7 +235,7 @@ impl LauncherApp {
                     if self.cache_filled() {
                         "Game started.".into()
                     } else {
-                        "Game started. The first start compiles every pipeline before you can play (7-15 min, the \
+                        "Game started. The first start compiles every pipeline before you can play (5-15 min, the \
                          counter at the top of its window): leave it running."
                             .into()
                     },
@@ -988,7 +988,7 @@ impl LauncherApp {
                         if first && !running {
                             ui.label(
                                 RichText::new(
-                                    "first start: every pipeline is compiled before play (7-15 min, the counter at \
+                                    "first start: every pipeline is compiled before play (5-15 min, the counter at \
                                      the top of the game's window)",
                                 )
                                 .small()
@@ -1824,7 +1824,7 @@ impl LauncherApp {
                                 "There is nothing to pre-build. At its first start the runtime compiles every \
                                  pipeline of the game and keeps them in its cache: the game's window shows a counter \
                                  at its top and holds your input until the counter is done. On an empty cache that \
-                                 takes 7 to 15 minutes, longer on CPUs with fewer cores; later starts load the cache \
+                                 takes 5 to 15 minutes, longer on CPUs with fewer cores; later starts load the cache \
                                  in moments.",
                             )
                             .color(WHITE),
@@ -1910,7 +1910,7 @@ impl LauncherApp {
                     "Every start already warms the pipelines from the cache (the short counter before you can play). \
                      If the game stutters, shows broken shaders or crashes while compiling, rebuild them: VictoryX's \
                      compiled shaders and pipelines are deleted and the next start compiles all of them again \
-                     (7 to 15 minutes). Saves, settings and the streaming cache are not touched.",
+                     (5 to 15 minutes). Saves, settings and the streaming cache are not touched.",
                 )
                 .color(MUTED),
             )
@@ -1934,7 +1934,7 @@ impl LauncherApp {
         }
         ui.label(
             RichText::new(
-                "Delete the compiled shaders and pipelines? The next start takes 7 to 15 minutes. This cannot be undone.",
+                "Delete the compiled shaders and pipelines? The next start takes 5 to 15 minutes. This cannot be undone.",
             )
             .color(YELLOW),
         );
@@ -1944,7 +1944,7 @@ impl LauncherApp {
                 let cache = self.d.facts.paths.cache_dir.clone();
                 self.message = Some(match crate::gamedata::clear_compiled(&cache) {
                     Ok(_) => (
-                        "Pipelines deleted: the next start compiles them all again (7-15 min, the counter at the top \
+                        "Pipelines deleted: the next start compiles them all again (5-15 min, the counter at the top \
                          of the game's window)."
                             .to_owned(),
                         GREEN,
@@ -2269,7 +2269,7 @@ impl LauncherApp {
         guide_text(
             ui,
             "At its first start the game compiles every shader pipeline for your graphics card: a counter runs at \
-             the top of its window and your input waits until it is done. On an empty cache that is 7 to 15 \
+             the top of its window and your input waits until it is done. On an empty cache that is 5 to 15 \
              minutes. Leave it running; later starts take moments.",
         );
         guide_text(

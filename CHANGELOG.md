@@ -13,6 +13,13 @@ This changelog follows the spirit of [Keep a Changelog](https://keepachangelog.c
 
 ---
 
+## [Unreleased]
+
+### Changed (Confirmed in gameplay — reference AMD system)
+- **First start 2.3× faster.** On AMD the pipeline workers are capped at 8 only in play; while the game is held at its menu they use every logical processor (up to 24, and up to 16 on a 32 GB PC). A first start from nothing (about 76,000 pipelines compiled) took **6.4 minutes instead of 14.7** on a 16-thread Ryzen with an RX 9070 XT, with one caught driver-compiler crash in each run and the same frame rate afterwards. `VICTORYX_PRELOAD_THREADS` still overrides the count.
+
+---
+
 ## [2026.12.06-r4] — New Runtime Core, Launcher and In-Game UI
 
 ### Changed (Confirmed in gameplay — Series X, reference AMD system, 4K output, FSR 4 Quality, ray tracing on, no frame generation)
