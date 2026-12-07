@@ -11,28 +11,55 @@ which licence. Nothing listed here is presented as VictoryX's own.
 
 ## The runtime: larp
 
-- **Project:** larp, community enhanced fork, https://github.com/gamingwithhomie/larp
-  (mirror https://codeberg.org/gamingwithhomie/larp), maintained by
-  **gamingwithhomie**. Its baseline is the larp source published by **CNF**
+- **Project:** larp, community fork, maintained as **LarpCity** at
+  https://github.com/larpcity/larp (before that https://github.com/gamingwithhomie/larp,
+  **gamingwithhomie**; mirror https://codeberg.org/gamingwithhomie/larp).
+  Its baseline is the larp source published by **CNF**
   (commit 1c2a608, kept as the fork's `stock-original` branch).
 - **Licence:** GPL-3.0-or-later.
-- **What was taken:** the whole runtime, `runtime/`, unchanged at tag
-  v1.1.12-amd.2 (commit 470523c): the loader, the runtime services, the Direct3D 12
+- **What was taken:** the whole runtime, `runtime/`, at tag
+  v1.2.4-amd (commit 15c6efc), with the fixes from larp-amd below:
+  the loader, the runtime services, the Direct3D 12
   back end with its event-driven memory model, the shader recompiler and its
   replacement shaders, the settings menu, input, FSR/DLSS and frame generation.
-- **Contributors to the fork between the stock import and v1.1.12-amd.2** (git
-  authors): ABDULKADİR ATEŞ, ambrosia-works, Arno, az1111mb, BrandonCasa,
-  Bruno Magalhães, Bud-Open, c4k3ss, Callimann8, Christopher Helmbold, claude,
-  compl3xity1337, dana, DriifterSelf, eyyun, feng, gabrielcorreabsb,
-  gamingwithhomie, greedtv92, gunvalk, H-Bole, Helkio, HolyRoses, IndianStalker,
-  Iván, iws322112, j, John Doe, Kadir Ates, Kal0s-design, Kassadd, Kirk Sweeney,
-  ktaylor9200, local, Logan, Logard0, Lynat1k, Magn-coder, Maia, Mathi5, mikakod,
-  Molier, morphberry, nathan, niiniiniintje, notaxeltv, nvdw1, Oliwier Kulczycki,
-  owsware, Pavan Rikhi, Pooldead, PrincessStellar, r32601366, Reece, Robbie
-  Groenewoudt, rtho782, Sanjeev Kumar, Sans0001010, sh3nw4ld, skid, smacket,
-  smacket-dev, SnakeD, SophieTheDoe, Ssionn, SteamEngineAmur, sulcov, susu,
-  talfour, unluckiestly, vanya890, viceframe, XueRuoMi, Yve, yyc160, Zeref,
+- **Contributors to the fork between the stock import and v1.2.4-amd** (git
+  authors): 00jackwild00, 0nezer0, ABDULKADİR ATEŞ, Alejandro Vega, Allerek,
+  Altroo, amazedturnip, ambrosia-works, Antoan Peychev, AntoanBG3, aptenstudio,
+  Arno, az1111mb, BeegSchmooze, Berkay Muvaffak, biega-dev, BrandonCasa, Bruno
+  Maeda, Bruno Magalhães, Bud-Open, c4k3ss, Callimann8, Christopher Helmbold,
+  claude, compl3xity1337, dana, DanteP, Diego Spoleto Couto, Dr.Jumbled,
+  DriifterSelf, egemego, ending3729, ExzoTikStyle, eyyun, feng, gabrielcorreabsb,
+  gamingwithhomie, Gauss999, George, greedtv92, gunvalk, H-Bole, hederbrian,
+  Helkio, HolyRoses, IndianStalker, Iván, iws322112, j, John Doe, JW.H., Kadir
+  Ates, Kal0s-design, Kassadd, KelboLive, Kirk Sweeney, ktaylor9200,
+  laranjeirajulianoo, larp-amd-fix, LarperLarpLarpson, local, Logan, Logard0,
+  Lynat1k, Magn-coder, Maia, MariaHomeless, Mathi5, Mert Bak, mihalij, mikakod,
+  Mike, Molier, MoonYueya, morphberry, nathan, Nicolas Ferreira, niiniiniintje,
+  notaxeltv, nvdw1, Oliwier Kulczycki, oloStar1337, owsware, Oztürk Yunus,
+  P2xe1, Pavan Rikhi, Pooldead, Pop993, PrincessStellar, r32601366, RedactedMule,
+  Reece, Renega91, Robbie Groenewoudt, rtho782, RussianSanta12, Sahil A Singh,
+  Sanjeev Kumar, Sans0001010, sh3nw4ld, skid, smacket, smacket-dev, SnakeD,
+  SophieTheDoe, Ssionn, SteamEngineAmur, sulcov, susu, talfour, Thiago Diogo,
+  turnip, UlisesVoxer, unluckiestly, vanya890, viceframe, victor,
+  weidana678-star, xinxin, XueRuoMi, Yoshi-233, Yve, yyc160, zackorenberg, Zeref,
   ZerefDragnee1l, ZOT.
+
+## Fixes from larp-amd
+
+- **Project:** larp-amd, an AMD-focused fork of larp, https://github.com/iceboerg00/larp-amd,
+  maintained by **iceboerg00**; release `amd-4.6` (commit d9a350d).
+- **Licence:** GPL-3.0-or-later.
+- **What was taken** (cherry-picked onto the runtime above): black in-game phone photos (8116a80, from laranjeirajulianoo's pull request 393);
+  render targets of a frame reset let go after a respawn or an upscaler change (88c323f,
+  5c926aa); RX 6000 crash after the loading screen (2d92bfd, from MrEikka/jaxe); the 4 GiB
+  view guard and null views (f5642cc, ending3729's pull request 189); card waits in 1 s
+  slices (ec87aa3, from Sasha's card-wait patch); small streaming categories keep their
+  budget (part of 730235c, after oloStar1337's analysis); HDR luminance from the HDR display
+  (877c2b3, sahilas-gif's pull request 235); PlayStation rumble slots (673008f, Yoshi-233);
+  button prompts' automatic choice (d9a350d); two shader decoder fixes (4385d73, 5f4426e).
+- **Authors of the commits taken** (git authors and co-authors): larp-amd-fix,
+  laranjeirajulianoo, oloStar1337, Yoshi-233 and the contributors named in each commit.
+
 
 ## Projects larp builds on (as larp credits them)
 
