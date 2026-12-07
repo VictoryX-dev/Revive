@@ -228,6 +228,8 @@ pub struct UserSettings {
     pub walkthrough_seen: bool,
     /// The offer to import saves from an earlier install was answered.
     pub import_offer_answered: bool,
+    /// The fixes picked on the Fix problems page: a fix's key to its value (none: its default).
+    pub fixes: BTreeMap<String, String>,
 }
 
 impl Default for UserSettings {
@@ -256,6 +258,7 @@ impl Default for UserSettings {
             extra_env_text: String::new(),
             walkthrough_seen: false,
             import_offer_answered: false,
+            fixes: BTreeMap::new(),
         }
     }
 }
@@ -286,7 +289,9 @@ pub fn move_old_game_dir() -> Result<bool, String> {
         }
         return Ok(false);
     }
-    std::fs::rename(&old, &new).map(|()| true).map_err(|e| format!("could not move {} to {}: {e}", old.display(), new.display()))
+    std::fs::rename(&old, &new)
+        .map(|()| true)
+        .map_err(|e| format!("could not move {} to {}: {e}", old.display(), new.display()))
 }
 
 /// The earlier name of [`game_dir`].

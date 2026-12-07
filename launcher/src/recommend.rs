@@ -1,0 +1,128 @@
+//! "Recommended for my PC": the picture settings this PC's card should start from, and what
+//! about this PC needs a look before the game runs well.
+
+use crate::hw::{GpuFamily, HardwareInfo, VENDOR_AMD, VENDOR_NVIDIA};
+
+const GIB: f64 = (1u64 << 30) as f64;
+
+/// The card's own memory in GiB (0: no card found).
+fn vram_gib(hw: &HardwareInfo) -> f64 {
+    hw.gpu().map_or(0.0, |g| g.dedicated_vram as f64 / GIB)
+}
+
+fn vendor(hw: &HardwareInfo) -> u32 {
+    hw.gpu().map_or(0, |g| g.vendor_id)
+}
+
+/// The game settings to start from: (key, value) in the settings file's words.
+pub fn settings(hw: &HardwareInfo, series_s: bool) -> Vec<(&'static str, &'static str)> {
+    let vram = vram_gib(hw);
+    let nvidia = vendor(hw) == VENDOR_NVIDIA;
+    let amd = vendor(hw) == VENDOR_AMD;
+    let four_k = hw.monitor.as_ref().is_some_and(|m| m.width >= 3200);
+    let mut out = vec![("upscaler", if nvidia { "dlss" } else { "fsr" })];
+    // Quality where the card has room; balanced on a 4K screen or a small card.
+    out.push((
+        "upscaler_mode",
+        if four_k || (vram > 0.0 && vram <= 8.5) {
+            "balanced"
+        } else {
+            "quality"
+        },
+    ));
+    // The stream budget already follows the card's memory: textures go down only on the smallest.
+    out.push((
+        "texture_detail",
+        if vram > 0.0 && vram <= 6.5 {
+            "1 level down"
+        } else {
+            "full"
+        },
+    ));
+    if nvidia {
+        out.push(("reflex", "on"));
+    }
+    if amd {
+        out.push(("antilag2", "on"));
+    }
+    // The Series S profile's "low" global illumination flickers.
+    if series_s {
+        out.push(("global_illumination_quality", "medium"));
+    }
+    out
+}
+
+/// The button's hover text: what it will set, for this PC.
+pub fn explain(hw: &HardwareInfo) -> String {
+    let card = hw.gpu().map_or("no card found".to_owned(), |g| {
+        format!("{} ({:.0} GB)", g.name, vram_gib(hw))
+    });
+    let list = settings(hw, false)
+        .iter()
+        .map(|(k, v)| format!("{k} = {v}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "For {card}: {list}; the console and stream budget on auto, a 60 fps cap. Frame generation is left as it \
+         is. Game settings change on the Game settings page and are saved at the next Play (or Save there)."
+    )
+}
+
+/// What about this PC needs a look: one line each.
+pub fn pc_warnings(hw: &HardwareInfo) -> Vec<String> {
+    let mut out = Vec::new();
+    let ram = hw.memory.total_bytes as f64 / GIB;
+    let commit = hw.memory.commit_limit_bytes as f64 / GIB;
+    if ram > 0.0 && ram <= 24.5 && commit > 0.0 && commit < 48.0 {
+        out.push(format!(
+            "Windows' page file is small for this game: {ram:.0} GB of memory and {commit:.0} GB in all with the page \
+             file. Loading can fail or crash. Set the page file to System managed, or to at least 32 GB \
+             (System > About > Advanced system settings > Performance > Advanced > Virtual memory)."
+        ));
+    }
+    if let Some(g) = hw.gpu() {
+        let n = g.name.to_ascii_lowercase();
+        let no_mesh = match g.vendor_id {
+            VENDOR_AMD => g.family == GpuFamily::AmdOther && !g.integrated,
+            VENDOR_NVIDIA => ["gtx 10", "gtx 9", "gtx 7", "titan x"].iter().any(|s| n.contains(s)),
+            _ => false,
+        };
+        if no_mesh {
+            out.push(format!(
+                "{} has no mesh shaders (AMD RX 5000 and older, NVIDIA GTX 10 and older): the game needs them and \
+                 will not run on it.",
+                g.name
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hw::tests::{gpu, owner_pc};
+
+    #[test]
+    fn amd_gets_fsr_and_anti_lag() {
+        let hw = owner_pc();
+        let s = settings(&hw, false);
+        assert!(s.contains(&("upscaler", "fsr")));
+        assert!(s.contains(&("antilag2", "on")));
+        assert!(!s.iter().any(|(k, _)| *k == "reflex"));
+    }
+
+    #[test]
+    fn a_small_page_file_and_an_old_card_are_said() {
+        let mut hw = owner_pc();
+        hw.memory.total_bytes = 16 << 30;
+        hw.memory.commit_limit_bytes = 24 << 30;
+        hw.gpus = vec![gpu(0, "AMD Radeon RX 5700 XT", VENDOR_AMD, 0x731F, 8.0, Some(0))];
+        hw.selected_gpu = Some(0);
+        let w = pc_warnings(&hw);
+        assert_eq!(w.len(), 2, "{w:?}");
+        hw.memory.commit_limit_bytes = 64 << 30;
+        hw.gpus = vec![gpu(0, "AMD Radeon RX 7800 XT", VENDOR_AMD, 0x747E, 16.0, Some(0))];
+        assert!(pc_warnings(&hw).is_empty());
+    }
+}

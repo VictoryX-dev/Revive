@@ -327,7 +327,10 @@ mod tests {
     #[test]
     fn reads_the_usual_forms() {
         assert_eq!(parse_line("VICTORYX_PANEL=0"), var("VICTORYX_PANEL", "0", true));
-        assert_eq!(parse_line("  VICTORYX_LOG = debug  "), var("VICTORYX_LOG", "debug", true));
+        assert_eq!(
+            parse_line("  VICTORYX_LOG = debug  "),
+            var("VICTORYX_LOG", "debug", true)
+        );
         assert_eq!(parse_line("set VICTORYX_A=1"), var("VICTORYX_A", "1", true));
         assert_eq!(parse_line("SET \"VICTORYX_A=1\""), var("VICTORYX_A", "1", true));
         assert_eq!(parse_line("export VICTORYX_A=1"), var("VICTORYX_A", "1", true));

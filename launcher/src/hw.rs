@@ -107,12 +107,16 @@ pub fn gpu_family(vendor: u32, device: u32, name: &str) -> GpuFamily {
     match vendor {
         VENDOR_AMD => {
             // Navi 4x (RX 9000): 0x75xx. Navi 3x (RX 7000): 0x744x-0x74ff.
-            // Navi 2x (RX 6000): 0x73xx. Integrated RDNA 2/3 parts (0x15xx,
-            // 0x16xx) are classified by name further down.
+            // Navi 2x (RX 6000): 0x73A0-0x73FF; below it in 0x73xx are Navi 1x (RX 5000,
+            // RDNA 1: 0x7310-0x731F Navi 10, 0x7340-0x734F Navi 14, 0x7360-0x736F Navi 12),
+            // which have no mesh shaders. Integrated RDNA 2/3 parts (0x15xx, 0x16xx) are
+            // classified by name further down.
             match device {
                 0x7500..=0x75FF => GpuFamily::AmdRdna4,
                 0x7440..=0x74FF => GpuFamily::AmdRdna3,
-                0x7300..=0x73FF => GpuFamily::AmdRdna2,
+                0x73A0..=0x73FF => GpuFamily::AmdRdna2,
+                0x7310..=0x739F => GpuFamily::AmdOther,
+                _ if n.contains("rx 5") => GpuFamily::AmdOther,
                 _ if n.contains("rx 9") => GpuFamily::AmdRdna4,
                 _ if n.contains("rx 7") => GpuFamily::AmdRdna3,
                 _ if n.contains("rx 6") => GpuFamily::AmdRdna2,
@@ -676,6 +680,15 @@ pub mod tests {
         assert_eq!(
             gpu_family(VENDOR_AMD, 0x73DF, "AMD Radeon RX 6700 XT"),
             GpuFamily::AmdRdna2
+        );
+        // RDNA 1 shares 0x73xx with RDNA 2.
+        assert_eq!(
+            gpu_family(VENDOR_AMD, 0x731F, "AMD Radeon RX 5700 XT"),
+            GpuFamily::AmdOther
+        );
+        assert_eq!(
+            gpu_family(VENDOR_AMD, 0x7340, "AMD Radeon RX 5500 XT"),
+            GpuFamily::AmdOther
         );
         assert_eq!(
             gpu_family(VENDOR_NVIDIA, 0x2204, "NVIDIA GeForce RTX 3090"),

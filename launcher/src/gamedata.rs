@@ -61,7 +61,12 @@ pub fn remove_set_aside(cache: &Path) {
     let old: Vec<PathBuf> = rd
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(REMOVING)))
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(REMOVING))
+        })
         .collect();
     if !old.is_empty() {
         std::thread::spawn(move || {
@@ -338,7 +343,10 @@ pub fn saves_import(
 ) -> Result<Vec<CopyItem>, String> {
     let from = title_dir(&install.join("data"));
     if !from.is_dir() {
-        return Err(format!("{} has no data\\{TITLE_ID}: nothing to import", install.display()));
+        return Err(format!(
+            "{} has no data\\{TITLE_ID}: nothing to import",
+            install.display()
+        ));
     }
     let to = title_dir(data);
     let mut items: Vec<CopyItem> = ["saves", "storage", "settings.ini", "menu_style.ini"]
@@ -390,7 +398,10 @@ mod tests {
         assert_eq!(clear_compiled(&d), Ok(0));
         // The set-aside folders are deleted on a thread.
         let gone = || {
-            std::fs::read_dir(&d).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(REMOVING))
+            std::fs::read_dir(&d)
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().contains(REMOVING))
         };
         for _ in 0..100 {
             if gone() {
@@ -432,7 +443,11 @@ mod tests {
         let d = temp("copy");
         let install = d.join(INSTALL_FOLDER);
         std::fs::create_dir_all(install.join("cache").join("pipelines")).unwrap();
-        std::fs::write(install.join("cache").join("pipelines").join("a.bin"), vec![7u8; 5_000_000]).unwrap();
+        std::fs::write(
+            install.join("cache").join("pipelines").join("a.bin"),
+            vec![7u8; 5_000_000],
+        )
+        .unwrap();
         std::fs::write(install.join("cache").join("b.bin"), b"bb").unwrap();
         let to = d.join("ours");
         let items = cache_import(&install, &to).unwrap();
