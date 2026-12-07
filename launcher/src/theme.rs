@@ -515,6 +515,130 @@ pub fn wordmark(ui: &mut egui::Ui, size: f32) -> Response {
 }
 
 // ---------------------------------------------------------------------------
+// The city at dusk: the Play page's picture and the sidebar's foot. Drawn, not an image: a red
+// sun cut by dark bands, a skyline of towers with a few lit windows, palms in front, all in the
+// black, red and white. The same `seed` gives the same city.
+
+/// A small deterministic random source (an LCG): the same city every frame.
+struct Dice(u32);
+
+impl Dice {
+    fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (self.0 >> 8) as f32 / (1u32 << 24) as f32
+    }
+    fn range(&mut self, a: f32, b: f32) -> f32 {
+        a + (b - a) * self.next()
+    }
+}
+
+/// The city into `rect`; `fade` the share of its width at the left where it fades into the
+/// ground (for text over it).
+pub fn paint_city(painter: &egui::Painter, rect: Rect, seed: u32, fade: f32) {
+    let p = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    let (w, h) = (rect.width(), rect.height());
+    let base = rect.bottom();
+    // The sun: right of the middle, its lower part behind the towers, cut by bands that thicken
+    // towards the horizon.
+    let r = (h * 0.42).min(w * 0.17);
+    let sun = pos2(rect.left() + w * 0.72, base - h * 0.40);
+    p.circle_filled(sun, r, BRAND);
+    let mut y = sun.y - r * 0.5;
+    let mut gap = r * 0.035;
+    while y < sun.y + r {
+        p.rect_filled(Rect::from_min_max(pos2(sun.x - r - 1.0, y), pos2(sun.x + r + 1.0, y + gap)), 0.0, BG);
+        y += gap + r * 0.11;
+        gap *= 1.35;
+    }
+    let mut d = Dice(seed.wrapping_mul(2_654_435_761) | 1);
+    // Back towers: taller, a little lighter, few windows.
+    let back = c([24, 24, 27]);
+    let front = c([15, 15, 17]);
+    for (layer, color, tall, lit) in [(0, back, (0.22, 0.62), 0.035), (1, front, (0.1, 0.36), 0.06)] {
+        let mut x = rect.left() - d.range(0.0, 20.0);
+        while x < rect.right() {
+            let bw = d.range(16.0, 44.0) * if layer == 0 { 1.0 } else { 1.3 };
+            let bh = h * d.range(tall.0, tall.1);
+            let top = base - bh;
+            let tower = Rect::from_min_max(pos2(x, top), pos2(x + bw, base));
+            p.rect_filled(tower, 0.0, color);
+            // A spire or a stepped top on some.
+            if layer == 0 && d.next() < 0.3 {
+                let sw = bw * 0.12;
+                p.rect_filled(
+                    Rect::from_min_max(pos2(x + bw / 2.0 - sw / 2.0, top - h * 0.1), pos2(x + bw / 2.0 + sw / 2.0, top)),
+                    0.0,
+                    color,
+                );
+                p.circle_filled(pos2(x + bw / 2.0, top - h * 0.1), 1.6, BRAND);
+            } else if d.next() < 0.35 {
+                p.rect_filled(Rect::from_min_max(pos2(x + bw * 0.2, top - h * 0.05), pos2(x + bw * 0.8, top)), 0.0, color);
+            }
+            // Windows: a grid, a few lit, white or red.
+            let (ww, wh, step_x, step_y) = (2.4, 3.2, 6.0, 8.0);
+            let mut wy = top + 6.0;
+            while wy + wh < base - 4.0 {
+                let mut wx = x + 4.0;
+                while wx + ww < x + bw - 3.0 {
+                    let roll = d.next();
+                    if roll < lit {
+                        let col = if roll < lit * 0.25 { BRAND_HOT } else { veil(150) };
+                        p.rect_filled(Rect::from_min_size(pos2(wx, wy), vec2(ww, wh)), 0.0, col);
+                    }
+                    wx += step_x;
+                }
+                wy += step_y;
+            }
+            x += bw + d.range(1.0, 6.0);
+        }
+    }
+    // Palms in front: a curved trunk and fronds, black.
+    let palms = ((w / 260.0).round() as usize).clamp(1, 4);
+    for i in 0..palms {
+        let px = rect.left() + w * (0.42 + 0.55 * (i as f32 + d.range(0.1, 0.6)) / palms as f32);
+        let ph = h * d.range(0.55, 0.8);
+        let lean = d.range(-0.18, 0.18) * ph;
+        let pts: Vec<Pos2> = (0..=8)
+            .map(|k| {
+                let t = k as f32 / 8.0;
+                pos2(px + lean * t * t, base - ph * t)
+            })
+            .collect();
+        let crown = *pts.last().unwrap_or(&pos2(px, base));
+        p.add(Shape::line(pts, Stroke::new(3.2, GRAPH_BG)));
+        for k in 0..7 {
+            let a = -std::f32::consts::PI * (0.08 + 0.84 * k as f32 / 6.0);
+            let len = ph * d.range(0.28, 0.38);
+            let dir = vec2(a.cos(), a.sin());
+            // Each frond droops: its end below its middle.
+            let mid = crown + dir * len * 0.55 + vec2(0.0, -len * 0.06);
+            let end = crown + dir * len + vec2(0.0, len * 0.32);
+            let side = vec2(-dir.y, dir.x) * (len * 0.07);
+            p.add(Shape::convex_polygon(vec![crown, mid + side, end], GRAPH_BG, Stroke::NONE));
+            p.add(Shape::convex_polygon(vec![crown, end, mid - side], GRAPH_BG, Stroke::NONE));
+        }
+    }
+    // The ground line.
+    p.rect_filled(Rect::from_min_max(pos2(rect.left(), base - 2.0), pos2(rect.right(), base)), 0.0, BRAND_DEEP);
+    // The fade into the ground at the left, for the text over it.
+    if fade > 0.0 {
+        let fw = w * fade;
+        let solid = Rect::from_min_max(rect.min, pos2(rect.left() + fw * 0.55, rect.bottom()));
+        p.rect_filled(solid, 0.0, BG);
+        let ramp = Rect::from_min_max(pos2(solid.right(), rect.top()), pos2(rect.left() + fw, rect.bottom()));
+        let mut m = egui::Mesh::default();
+        let clear = Color32::from_rgba_premultiplied(0, 0, 0, 0);
+        m.colored_vertex(ramp.left_top(), BG);
+        m.colored_vertex(ramp.right_top(), clear);
+        m.colored_vertex(ramp.left_bottom(), BG);
+        m.colored_vertex(ramp.right_bottom(), clear);
+        m.add_triangle(0, 1, 2);
+        m.add_triangle(1, 3, 2);
+        p.add(Shape::mesh(m));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The VictoryX mark, as polygons in the logo's own 0..800 x 0..394 space.
 
 /// Each piece: its corners and whether it is the red half.

@@ -922,6 +922,15 @@ impl LauncherApp {
                 self.tab = tab;
             }
         }
+        // A small city at dusk above the foot, where the window is tall enough for it.
+        let all = ui.max_rect();
+        let city = egui::Rect::from_min_max(
+            egui::pos2(all.left(), all.bottom() - 240.0),
+            egui::pos2(all.right(), all.bottom() - 112.0),
+        );
+        if city.top() > ui.cursor().top() + 16.0 {
+            theme::paint_city(ui.painter(), city, 3, 0.0);
+        }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.horizontal(|ui| {
                 ui.add_space(22.0);
@@ -1102,15 +1111,10 @@ impl LauncherApp {
         let running = self.game.is_some();
         let can = blockers.is_empty() && !running;
         let first = !self.cache_filled();
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 168.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 196.0), Sense::hover());
         let p = ui.painter();
-        // The mark, large, at the right, behind a red slash.
-        let mark_h = 118.0_f32.min(rect.width() * 0.2);
-        let mark = egui::Rect::from_min_size(
-            egui::pos2(rect.right() - mark_h * 2.03 - 18.0, rect.top() + 26.0),
-            egui::vec2(mark_h * 2.03, mark_h),
-        );
-        theme::paint_mark(p, mark);
+        // The city at dusk behind it all, faded out under the words at the left.
+        theme::paint_city(p, rect, 7, 0.62);
         let (kicker, kc) = if running {
             ("GAME RUNNING", GREEN)
         } else if !blockers.is_empty() {
@@ -1134,7 +1138,7 @@ impl LauncherApp {
         let name_h = g.size().y;
         p.galley(egui::pos2(rect.left(), rect.top() + 20.0), g, WHITE);
         let line = self.start_summary();
-        let room = (mark.left() - rect.left() - 16.0).max(120.0);
+        let room = (rect.width() * 0.48).max(260.0);
         let lg = p.layout(line, egui::FontId::proportional(14.5), theme::LILAC, room);
         p.galley(
             egui::pos2(rect.left() + 2.0, rect.top() + 22.0 + name_h),
