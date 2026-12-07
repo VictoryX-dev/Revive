@@ -166,11 +166,50 @@ struct Slot {
 /// solid each pixel is over the frame), or none if it does not fit.
 pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
 
-/// What a place shows: a panel of text, or a picture painted by its owner.
+/// What a place shows: a panel of text, a picture painted by its owner, or
+/// a picture painted already (the corner's panel in the skin's look).
 #[derive(Clone)]
 enum Content {
     Panel(Panel),
     Painted(Painter),
+    Picture(std::sync::Arc<(u32, u32, Vec<[u8; 4]>)>),
+}
+
+/// Paints a corner panel in another look (VictoryX: the settings menu's,
+/// `vx_hle::settings`), at the corner's scale: its size and RGBA pixels,
+/// or none (the plain panel is drawn then).
+pub type Skin = fn(&Panel, f32) -> Option<(u32, u32, Vec<[u8; 4]>)>;
+
+static SKIN: std::sync::OnceLock<Skin> = std::sync::OnceLock::new();
+
+/// The look the performance panel is painted in from now on.
+pub fn set_corner_skin(skin: Skin) {
+    let _ = SKIN.set(skin);
+}
+
+pub(crate) fn corner_skin() -> Option<Skin> {
+    SKIN.get().copied()
+}
+
+/// The height of the last output a panel was recorded for (1080 before
+/// the first), for the corner's scale off the present path.
+static OUTPUT_HEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1080);
+
+/// Shows in the top left corner, from the next present on, a picture
+/// painted already (blended over the frame).
+pub(crate) fn show_picture_in_corner(picture: std::sync::Arc<(u32, u32, Vec<[u8; 4]>)>) {
+    put_content(Place::Corner, Content::Picture(picture));
+}
+
+/// Shows in the middle of the top, from the next present on, a picture
+/// painted already (blended over the frame).
+pub(crate) fn show_picture_at_top(picture: std::sync::Arc<(u32, u32, Vec<[u8; 4]>)>) {
+    put_content(Place::Top, Content::Picture(picture));
+}
+
+/// The scale a corner panel is drawn at for the last output.
+pub(crate) fn corner_scale_now() -> f32 {
+    copy::corner_scale(OUTPUT_HEIGHT.load(Ordering::Relaxed))
 }
 
 static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
@@ -290,20 +329,22 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
-const MARK: [u8; 3] = [238, 241, 246];
+// VictoryX's look (launcher/src/theme.rs): near-black surfaces, the brand red for the frame and
+// the row picked, cool blue for values.
+const BACKGROUND: [u8; 3] = [13, 13, 17];
+const BORDER: [u8; 3] = [226, 18, 36];
+const TITLE_BAND: [u8; 3] = [21, 21, 27];
+const SELECTED_BAND: [u8; 3] = [96, 14, 22];
+const RULE: [u8; 3] = [44, 44, 54];
+const MARK: [u8; 3] = [242, 242, 246];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [238, 241, 246],
-        Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
+        Tone::Heading => [242, 242, 246],
+        Tone::Text => [214, 216, 224],
+        Tone::Dim => [150, 152, 164],
+        Tone::Value => [242, 242, 246],
+        Tone::Fixed => [255, 96, 86],
         Tone::Now => [132, 204, 148],
         Tone::Later => [212, 170, 112],
         Tone::Rgb(colour) => colour,
@@ -636,8 +677,22 @@ fn picture(
             let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
             Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
         }
+        Content::Picture(painted) => {
+            let (width, height, ref pixels) = *painted;
+            if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
+                return None;
+            }
+            let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels.clone()) };
+            // Its inset is the corner's: the caller knows the scale.
+            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), PAINTED_IN_CORNER))
+        }
     }
 }
+
+/// The inset [`picture`] gives a picture painted already: the corner's own,
+/// which the recording works out at the output's scale.
+const PAINTED_IN_CORNER: u32 = u32::MAX;
 
 /// `picture` made `fx` as wide and `fy` as high, each pixel the mean of what it covers:
 /// the window stretches the swap chain's buffer to another shape (a monitor wider than
@@ -912,7 +967,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use super::{Look, OUTPUT_HEIGHT, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -938,7 +993,7 @@ mod copy {
     /// system's setting asks of text. At 96 DPI it is 3/4: the font's lines
     /// are 18 pixels, a little above the system's own text. In eighths, so
     /// that the panel's edges fall the same from one drawing to the next.
-    fn corner_scale(back_height: u32) -> f32 {
+    pub(super) fn corner_scale(back_height: u32) -> f32 {
         const AT_96_DPI: f32 = 0.75;
         let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, back_height));
         let stretch = if client_height > 0 { back_height as f32 / client_height as f32 } else { 1.0 };
@@ -992,6 +1047,7 @@ mod copy {
         place: Place,
     ) -> Option<ID3D12Resource> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+        OUTPUT_HEIGHT.store(height, std::sync::atomic::Ordering::Relaxed);
         let sq = squeeze_of(width, height);
         let output = (width, height, format.0, sq);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
@@ -1016,6 +1072,11 @@ mod copy {
             Some((squeeze(picture, fx, fy), inset))
         };
         if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+            let inset = if inset == super::PAINTED_IN_CORNER {
+                Look::corner(corner_scale(height)).px(CORNER_INSET)
+            } else {
+                inset
+            };
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
                 let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -1033,7 +1094,7 @@ mod copy {
                 };
                 d.buffer = Some((resource, footprint));
                 d.number = number;
-                d.inset = 0;
+                d.inset = inset;
                 d.blend = true;
                 return blended(host, list, back, format, width, height, d, place);
             }
@@ -1091,7 +1152,9 @@ mod copy {
         Some(buffer.clone())
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// The painted picture in `d`, blended over the output at `place` (the
+    /// middle's in the middle, the corner's `d.inset` in from the top left).
+    #[allow(clippy::too_many_arguments)]
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1104,12 +1167,13 @@ mod copy {
     ) -> Option<ID3D12Resource> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
-        if f.Width > width || f.Height > height {
+        if f.Width + d.inset > width || f.Height + d.inset > height {
             return None;
         }
         let at = match place {
+            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Top => ((width - f.Width) / 2, d.inset),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())

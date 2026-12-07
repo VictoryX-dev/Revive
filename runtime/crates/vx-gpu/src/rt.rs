@@ -203,6 +203,16 @@ fn ready() -> Option<&'static Ready> {
     }
     READY
         .get_or_init(|| {
+            // `VICTORYX_RT=0` (or `off`): host ray tracing off as on a device below tier 1.1, for
+            // measurements with and without it. Unset, nothing changes.
+            if std::env::var("VICTORYX_RT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off")) {
+                tracing::warn!("host ray tracing: turned off by VICTORYX_RT");
+                tracing::warn!(
+                    "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
+                     dispatches of the programs translated with host queries are dropped"
+                );
+                return None;
+            }
             let r = make_ready();
             if r.is_none() {
                 tracing::warn!(

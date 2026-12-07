@@ -2343,7 +2343,7 @@ pub fn bvh_fences_enabled() -> bool {
 /// passing a non-scalar VGPR into `createHandleFromHeap(..., nonuniform=false)`
 /// in pixel shaders (such as `d36148c34da53e8c` / `35dff73759428365`) can
 /// miscompile into an out-of-bounds view-heap address and remove the device
-/// (`0x887A0006`). Limited to pixel shaders (ported from iceboerg00/vx-amd
+/// (`0x887A0006`). Limited to pixel shaders (ported from iceboerg00's AMD fork
 /// `5d7f95f`) so compute shaders keep per-lane indices intact.
 pub fn heap_first_lane_enabled() -> bool {
     heap_first_lane_for(

@@ -269,6 +269,19 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vx_hle::vehicle::install(&hash, image.base()) };
+    // The benchmark harness (`VICTORYX_BENCH`, `VICTORYX_BENCH_COORDS`; nothing of
+    // it without them): the title's task-queue function calls ours first,
+    // after every hook of VictoryX's (it compares the function's first bytes
+    // and leaves anything else alone), then the harness's thread starts.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if vx_hle::bench::enabled() {
+        let size = image.info().size_of_image as usize;
+        let hook: extern "system" fn(i32, usize) = vx_hle::title_queue_hook;
+        // SAFETY: the image stays mapped and nothing of it has run yet; the
+        // hook is a function of ours of that signature that does not unwind.
+        unsafe { vx_loader::queue_hook::apply_logged(image.base(), size, hook as usize) };
+        vx_hle::bench::start(image.base());
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

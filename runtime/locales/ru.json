@@ -35,7 +35,7 @@
     "look.default.title_name": "По умолчанию (Игра)",
     "look.display.borderless": "На весь экран",
     "look.display.windowed": "В окне",
-    "look.fg_backend.VictoryX": "VictoryX (свой pacing)",
+    "look.fg_backend.own": "VictoryX (свой pacing)",
     "look.foot.back": "Назад",
     "look.foot.new": "Новое меню",
     "look.foot.reset_all": "Сбросить всё",

@@ -212,6 +212,54 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
     }
 }
 
+/// The panel painted in the corner skin's look (`super::set_corner_skin`),
+/// on a thread of its own: the sampler hands it the newest panel and goes
+/// on; the thread paints the last one handed and shows it, unless the
+/// panel was hidden meanwhile.
+mod painter {
+    use std::sync::{Arc, Condvar, Mutex, Once};
+
+    use super::super::Panel;
+    use super::{Ordering, TOGGLES};
+
+    static NEXT: Mutex<Option<Panel>> = Mutex::new(None);
+    static WAKE: Condvar = Condvar::new();
+    static START: Once = Once::new();
+
+    pub(super) fn paint(panel: Panel) {
+        START.call_once(|| {
+            let _ = std::thread::Builder::new().name("vx-perf-paint".into()).spawn(run);
+        });
+        *NEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(panel);
+        WAKE.notify_one();
+    }
+
+    fn run() {
+        loop {
+            let panel = {
+                let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(panel) = next.take() {
+                        break panel;
+                    }
+                    next = WAKE.wait(next).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let Some(skin) = super::super::corner_skin() else { continue };
+            let painted = skin(&panel, super::super::corner_scale_now());
+            // Under the sampler's lock, as `toggle` hides it: a panel painted
+            // while it was hidden is not shown after.
+            let _sampler = super::sampler::lock();
+            if TOGGLES.load(Ordering::Acquire) % 2 == 1 {
+                match painted {
+                    Some(picture) => super::super::show_picture_in_corner(Arc::new(picture)),
+                    None => super::super::show_in_corner(panel),
+                }
+            }
+        }
+    }
+}
+
 mod sampler {
     use std::collections::VecDeque;
     use std::sync::{Mutex, MutexGuard};
@@ -321,7 +369,13 @@ mod sampler {
         }
         let panel = s.panel().fit(s.columns);
         s.columns = panel.columns;
-        super::super::show_in_corner(panel);
+        if super::super::corner_skin().is_some() {
+            // Painted in the skin's look on a thread of its own: GDI's text
+            // stays off the present path.
+            super::painter::paint(panel);
+        } else {
+            super::super::show_in_corner(panel);
+        }
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -365,33 +419,37 @@ mod sampler {
     }
 
     /// A pool's colour, distinct from the others' on the panel's dark
-    /// ground.
+    /// ground, from VictoryX's palette (launcher/src/theme.rs): its reds,
+    /// whites, greys and cool blues.
     fn colour(pool: Pool) -> [u8; 3] {
         match pool {
-            Pool::Streamed => [86, 156, 255],
-            Pool::Textures => [255, 146, 72],
-            Pool::Copies => [96, 206, 124],
-            Pool::FedHeap => [236, 206, 76],
-            Pool::Geometry => [184, 124, 255],
-            Pool::RayTracing => [255, 98, 124],
-            Pool::Bind => [80, 214, 214],
-            Pool::FrameGen => [244, 124, 206],
-            Pool::Sharpen => [140, 232, 176],
-            Pool::Upload => [168, 196, 92],
-            Pool::ReadBack => [204, 164, 126],
-            Pool::Diagnostics => [164, 164, 196],
-            Pool::AliasPool => [226, 232, 120],
+            Pool::Streamed => [226, 18, 36],
+            Pool::Textures => [242, 242, 246],
+            Pool::Copies => [176, 178, 190],
+            Pool::FedHeap => [255, 96, 86],
+            Pool::Geometry => [168, 170, 182],
+            Pool::RayTracing => [190, 40, 60],
+            Pool::Bind => [255, 120, 110],
+            Pool::FrameGen => [255, 150, 150],
+            Pool::Sharpen => [214, 214, 222],
+            Pool::Upload => [140, 30, 44],
+            Pool::ReadBack => [120, 120, 135],
+            Pool::Diagnostics => [90, 90, 105],
+            Pool::AliasPool => [255, 190, 190],
         }
     }
 
+    /// VictoryX's red (launcher/src/theme.rs `BRAND`), for the panel's name.
+    const BRAND: [u8; 3] = [226, 18, 36];
+
     /// The rate frame generation presents at, in the head.
-    const GENERATED: [u8; 3] = [132, 204, 148];
+    const GENERATED: [u8; 3] = [150, 152, 164];
 
     /// The free space of the layer's heaps, what is under [`ROW_LEAST`]
     /// together, and the card's memory no pool names.
-    const FREE: [u8; 3] = [112, 132, 162];
-    const OTHER: [u8; 3] = [136, 140, 150];
-    const UNNAMED: [u8; 3] = [84, 92, 110];
+    const FREE: [u8; 3] = [96, 98, 112];
+    const OTHER: [u8; 3] = [150, 152, 164];
+    const UNNAMED: [u8; 3] = [70, 70, 84];
 
     /// A pool with less than this on the card has no row of its own.
     const ROW_LEAST: u64 = 64 << 20;
@@ -566,6 +624,12 @@ mod sampler {
                     Tone::Fixed,
                 ));
             }
+            // VictoryX's band on top: the name in the brand red, as the launcher and the
+            // settings menu show it.
+            rows.insert(
+                0,
+                Row { band: Band::Title, spans: vec![span(0, "VICTORYX", Tone::Rgb(BRAND)), right("PERFORMANCE", Tone::Dim)] },
+            );
             Panel { columns: COLUMNS, rows }
         }
     }

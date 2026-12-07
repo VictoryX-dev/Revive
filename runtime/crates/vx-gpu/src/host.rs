@@ -13775,6 +13775,9 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        // The title's own frames (not the generated ones), for `VICTORYX_BENCH`:
+        // one relaxed load while no measurement window is open.
+        crate::bench_frames::record_present();
         self.frame_at(hwnd, std::time::Instant::now());
     }
 
@@ -16373,7 +16376,7 @@ mod alt_enter_tests {
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    const CLASS: PCWSTR = w!("victory");
+    const CLASS: PCWSTR = w!("VictoryX");
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -16396,7 +16399,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("victory"),
+            w!("VictoryX"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

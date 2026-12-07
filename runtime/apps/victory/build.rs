@@ -35,8 +35,34 @@ use std::time::SystemTime;
 mod shader_sources;
 use shader_sources::source_files;
 
+/// The cargo profile this build is made with (the folder above `build` in
+/// `OUT_DIR`, `<target>/<profile>/build/<crate>/out`) and the compiler's
+/// version, for `build-info` (VictoryX's scripts/package.ps1 checks them).
+fn identify() {
+    println!("cargo:rerun-if-env-changed=VICTORYX_VERSION");
+    println!("cargo:rerun-if-env-changed=VICTORYX_COMMIT");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default());
+    let profile = out
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "unknown".into());
+    println!("cargo:rustc-env=VICTORYX_BUILD_PROFILE={profile}");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let version = Command::new(rustc)
+        .arg("-V")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_else(|| "unknown".into());
+    println!("cargo:rustc-env=VICTORYX_RUSTC={version}");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    identify();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");

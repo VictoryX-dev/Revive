@@ -59,7 +59,7 @@ static HEAP: vx_gpu::Counting<mimalloc::MiMalloc> = vx_gpu::Counting(mimalloc::M
 
 #[derive(Parser)]
 #[command(
-    name = "victory",
+    name = "victoryx-runtime",
     version,
     about = "Run an Xbox Series title natively on Windows"
 )]
@@ -183,6 +183,10 @@ enum Command {
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
+    /// What this executable was built from, one `key=value` a line: version,
+    /// commit, cargo profile, features, compiler (VictoryX's scripts/package.ps1
+    /// checks it).
+    BuildInfo,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -293,6 +297,14 @@ fn main() -> Result<()> {
             )
         }
         Command::Config => show_config(),
+        Command::BuildInfo => {
+            println!("version={}", option_env!("VICTORYX_VERSION").unwrap_or(""));
+            println!("commit={}", option_env!("VICTORYX_COMMIT").unwrap_or(""));
+            println!("profile={}", env!("VICTORYX_BUILD_PROFILE"));
+            println!("features={}", if cfg!(feature = "diagnostics") { "diagnostics" } else { "none" });
+            println!("rustc={}", env!("VICTORYX_RUSTC"));
+            Ok(())
+        }
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {

@@ -7,7 +7,7 @@
 //! whatever the places are then: the pipeline samples through other samplers,
 //! with no error. The pipeline workers' order differs from run to run, so a
 //! first start was right and the next ones showed blocky shadows and dark
-//! skin (gamingwithhomie/VictoryX #1554, #1607; Linux: #1007).
+//! skin (upstream #1554, #1607; Linux: #1007).
 //!
 //! Measured on an RTX 5080, driver 617.42: a compute pipeline loaded from its
 //! blob read 0.800 for 0.500 with one to thirty other samplers made before

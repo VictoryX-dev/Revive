@@ -727,7 +727,7 @@ impl Shader {
         // non-constant, uniform pixel-shader index ahead of the clamp keeps the
         // handle load scalar and prevents out-of-bounds view-heap page faults.
         // Limited to pixel shaders so compute shaders keep per-lane values intact
-        // (iceboerg00/vx-amd `5d7f95f`).
+        // (iceboerg00's AMD fork `5d7f95f`).
         let index = if first_lane
             && self.pixel
             && !nonuniform

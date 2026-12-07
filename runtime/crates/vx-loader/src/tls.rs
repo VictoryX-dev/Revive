@@ -36,6 +36,52 @@ pub fn title_tls_index() -> Option<u32> {
     (index != u32::MAX).then_some(index)
 }
 
+/// Whether `c` starts with a TLS-array load [`patch`] rewrites
+/// (`mov r64, gs:[0x58]`, not into rsp).
+fn is_tls_load(c: &[u8]) -> bool {
+    if c.len() < LOAD_LEN {
+        return false;
+    }
+    let rex = c[1];
+    let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
+    c[0] == 0x65
+        && (rex == 0x48 || rex == 0x4C)
+        && c[2] == 0x8B
+        && c[3] & 0xC7 == 0x04
+        && c[4..LOAD_LEN] == [0x25, 0x58, 0, 0, 0]
+        && reg != 4
+}
+
+/// Whether `c` starts with what [`patch`] writes in place of such a load
+/// (`call thunk; nop4`).
+fn is_redirected_load(c: &[u8]) -> bool {
+    c.len() >= LOAD_LEN && c[0] == 0xE8 && c[5..LOAD_LEN] == [0x0F, 0x1F, 0x40, 0x00]
+}
+
+/// Whether `live` (title code as it is in memory) holds `expected` (its
+/// bytes in the file), each TLS-array load of `expected` taken either as
+/// it is or as [`patch`] rewrote it. For byte checks of title code (the
+/// benchmark harness, `vx_hle::bench`).
+pub fn same_code(live: &[u8], expected: &[u8]) -> bool {
+    if live.len() != expected.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < expected.len() {
+        if is_tls_load(&expected[i..])
+            && (live[i..i + LOAD_LEN] == expected[i..i + LOAD_LEN]
+                || is_redirected_load(&live[i..]))
+        {
+            i += LOAD_LEN;
+        } else if live[i] == expected[i] {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///
@@ -235,5 +281,26 @@ mod tests {
         let err = patch(&mut code, at, thunks).unwrap_err();
         assert!(err.to_string().contains("rel32"), "{err}");
         assert_eq!(code, before, "code must be untouched on bail");
+    }
+
+    #[test]
+    fn same_code_takes_a_load_as_it_is_or_as_redirected() {
+        // `push rbx ; mov rdx, gs:[0x58] ; ret`
+        let expected = [0x53, 0x65, 0x48, 0x8B, 0x14, 0x25, 0x58, 0, 0, 0, 0xC3];
+        assert!(same_code(&expected, &expected));
+        let mut live = expected;
+        assert_eq!(patch(&mut live, 0x1000, 0x2000).unwrap(), 1);
+        assert_ne!(live, expected);
+        assert!(
+            same_code(&live, &expected),
+            "the redirected load is the same code"
+        );
+        let mut other = live;
+        other[10] = 0xCC;
+        assert!(
+            !same_code(&other, &expected),
+            "a byte outside the load differs"
+        );
+        assert!(!same_code(&live[..10], &expected));
     }
 }

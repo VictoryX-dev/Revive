@@ -23,6 +23,8 @@ mod allocators;
 mod askwhy;
 mod texheap;
 mod barriers;
+/// Per-frame present times for the benchmark harness (`VICTORYX_BENCH`).
+pub mod bench_frames;
 mod byteviews;
 mod pix;
 mod made;

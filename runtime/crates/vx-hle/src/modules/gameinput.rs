@@ -1007,6 +1007,30 @@ impl State {
             keys.clear();
         }
         let any_pad = pads.iter().any(Option::is_some);
+        // The benchmark harness's presses (`VICTORYX_BENCH`): one relaxed load
+        // without it. On the first connected pad, else on the keyboard's
+        // stand-in (always there without a pad), so no pad comes or goes;
+        // held back like the host's input while `blocked` (the settings
+        // menu, or the title kept at its menu while pipelines are made).
+        // (Not in unit tests: the harness's own test sets presses meanwhile.)
+        #[cfg(not(test))]
+        let synth = crate::bench::pad_state();
+        #[cfg(test)]
+        let synth: Option<crate::bench::BenchPad> = None;
+        let bench = if blocked { None } else { synth }.map(|b| PadState {
+            buttons: b.buttons,
+            left_trigger: b.left_trigger,
+            right_trigger: b.right_trigger,
+            left_x: b.left_x,
+            left_y: b.left_y,
+            right_x: b.right_x,
+            right_y: b.right_y,
+        });
+        if let Some(synth) = bench
+            && let Some(pad) = pads.iter_mut().flatten().next()
+        {
+            *pad = with_keys(*pad, &synth);
+        }
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn
@@ -1015,7 +1039,7 @@ impl State {
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
-        let fallback = (!any_pad).then(PadState::default);
+        let fallback = (!any_pad).then(|| bench.unwrap_or_default());
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick

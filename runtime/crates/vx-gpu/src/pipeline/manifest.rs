@@ -597,12 +597,12 @@ mod tests {
             "VICTORYX_PRELOAD", "VICTORYX_PRELOAD_FLUSH_S", "VICTORYX_KEEP_GRAPHICS_PIPELINES", "VICTORYX_KEEP_DRAWN_PIPELINES",
             "VICTORYX_KEEP_WORLD_LOAD", "VICTORYX_QUAD_PREWARM", "VICTORYX_QUAD_VARIANT_WAIT", "VICTORYX_PIPELINE_BLOBS_MEMORY_MB",
             "VICTORYX_PIPELINE_WAIT_MS", "VICTORYX_PIPELINE_HOLD_PRIORITY", "VICTORYX_WORKER_STACK_MB", "VICTORYX_LOG",
-            "VICTORYX_LOG_FILE", "VICTORYX_CARD_TIMES", "VICTORYX_WARM_MANIFEST", "vx_log", "PATH", "VICTORYXX",
-            "VICTORYX_SHADER_REPLACE", "VKD3D_CONFIG", "VICTORYX_PRELOADX", "Vx_Pipeline_Blobs",
+            "VICTORYX_LOG_FILE", "VICTORYX_CARD_TIMES", "VICTORYX_WARM_MANIFEST", "victoryx_log", "PATH", "VICTORYXX",
+            "VICTORYX_SHADER_REPLACE", "VKD3D_CONFIG", "VICTORYX_PRELOADX", "Victoryx_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
-        assert_eq!(names, [&b"VICTORYX_PRELOADX"[..], b"VICTORYX_SHADER_REPLACE", b"Vx_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+        assert_eq!(names, [&b"VICTORYX_PRELOADX"[..], b"VICTORYX_SHADER_REPLACE", b"VKD3D_CONFIG", b"Victoryx_Pipeline_Blobs"]);
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a

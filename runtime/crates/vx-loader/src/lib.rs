@@ -27,6 +27,9 @@ mod detour;
 mod hooks;
 pub mod prepare;
 pub mod ps5_rumble;
+/// The title's task-queue function calls ours first, for the benchmark
+/// harness (`VICTORYX_BENCH`); applied only with it.
+pub mod queue_hook;
 mod after;
 pub mod callhook;
 mod relocate;
@@ -54,7 +57,7 @@ pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
-pub use tls::title_tls_index;
+pub use tls::{same_code, title_tls_index};
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{

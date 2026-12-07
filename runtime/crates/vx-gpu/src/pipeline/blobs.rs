@@ -670,6 +670,19 @@ pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 
+/// VictoryX, `VICTORYX_WARM_FROM_BLOBS=1`: at the menu's warm-up, a pipeline
+/// whose blob is on disk is created from it too instead of passed over.
+/// The driver's own shader cache is kept per program (AMD keys it by the
+/// executable), so a program started from a new place, or a new build,
+/// finds it empty: a pipeline passed over at the menu is then compiled by
+/// the driver at its first draw in the world, and the first minutes of play
+/// stall for seconds a frame (seen: 11.6 s frames, then the title's watchdog).
+/// Created here, the driver compiles or loads them while input is held.
+fn warm_from_blobs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORYX_WARM_FROM_BLOBS").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
+}
+
 /// Pipelines not created because their entry was there ([`unless_on_disk`])
 /// and nothing asked for them: counted by `super::make` once released, so one
 /// a draw asked for meanwhile, and that is made after all, is not counted.
@@ -694,7 +707,7 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
+    if WARMING.get().0 && kind != "compute" && !warm_from_blobs() && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }

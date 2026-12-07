@@ -72,14 +72,23 @@ debug = "line-tables-only"
 # `vx-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
 
+# The quick build for trying a change (`scripts/dev-build.ps1`): release
+# optimisation without cross-crate LTO, many codegen units and incremental
+# compilation, in its own folder. Not for benchmarks or packages.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 64
+incremental = true
+
 # The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p VictoryX --features diagnostics`),
+# feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
 
 # The profiling build: release code generation plus the `tracy` feature
-# (`cargo build --profile tracy -p VictoryX --features tracy`), in its own
+# (`cargo build --profile tracy -p victory --features tracy`), in its own
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"

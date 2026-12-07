@@ -180,7 +180,7 @@ pub(crate) fn srv(
         // module notes); on such a device it removed the device or left a view that faulted.
         // It is made a null view instead, said once. Not under Wine: vkd3d-proton takes a view
         // by element anywhere in the buffer (module notes), so it is made as before there.
-        // (From iceboerg00/vx-amd 05e41403.)
+        // (From iceboerg00's AMD fork 05e41403.)
         // SAFETY: the caller's view is a buffer's.
         let view = unsafe { desc.Anonymous.Buffer };
         let end = element_view_end(view.FirstElement, view.NumElements, element);

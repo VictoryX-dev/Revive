@@ -339,11 +339,64 @@ pub const START_OPTIONS: &[StartOption] = &[
     StartOption {
         key: "ds_triggers",
         label: "DualSense triggers",
-        help: "The title's adaptive-trigger effects on a DualSense, over USB and Bluetooth.",
-        values: OFF_ON,
-        default: "0",
+        help: "The title's adaptive-trigger effects and trigger rumble on a DualSense, over USB and Bluetooth: \
+               on while a PlayStation pad is connected (auto), always, or never.",
+        values: &[("auto", "auto"), ("1", "on"), ("0", "off")],
+        default: "auto",
         keep: false,
         first: Some("VICTORYX_DS_TRIGGERS"),
+    },
+    StartOption {
+        key: "ds_trigger_strength",
+        label: "DualSense trigger strength",
+        help: "How strong the adaptive triggers push back, as the console's trigger effect intensity setting.",
+        values: &[("strong", "strong"), ("medium", "medium"), ("weak", "weak"), ("off", "off")],
+        default: "strong",
+        keep: false,
+        first: Some("VICTORYX_DS_TRIGGER_STRENGTH"),
+    },
+    StartOption {
+        key: "ds_lightbar",
+        label: "DualSense light bar",
+        help: "The DualSense's light bar: the game's own light effects, a fixed colour, or off.",
+        values: &[
+            ("dynamic", "the game's"),
+            ("off", "off"),
+            ("blue", "blue"),
+            ("red", "red"),
+            ("amber", "amber"),
+            ("magenta", "magenta"),
+            ("white", "white"),
+        ],
+        default: "dynamic",
+        keep: false,
+        first: Some("VICTORYX_DS_LIGHTBAR"),
+    },
+    StartOption {
+        key: "ds_haptics",
+        label: "DualSense haptics",
+        help: "The game's haptics sound to the DualSense's actuators over USB (the pad's speaker stays silent).",
+        values: &[("auto", "auto"), ("1", "on"), ("0", "off")],
+        default: "auto",
+        keep: false,
+        first: Some("VICTORYX_DS_HAPTICS"),
+    },
+    StartOption {
+        key: "haptics_gain",
+        label: "DualSense haptics strength",
+        help: "The actuators' gain for the haptics over USB.",
+        values: &[
+            ("8", "+8 dB"),
+            ("0", "0 dB"),
+            ("4", "+4 dB"),
+            ("6", "+6 dB"),
+            ("10", "+10 dB"),
+            ("12", "+12 dB"),
+            ("14", "+14 dB"),
+        ],
+        default: "8",
+        keep: false,
+        first: Some("VICTORYX_HAPTICS_GAIN_DB"),
     },
     StartOption {
         key: "mfg_unlocker",
@@ -368,8 +421,9 @@ pub const START_OPTIONS: &[StartOption] = &[
     StartOption {
         key: "perf_overlay",
         label: "Performance panel",
-        help: "The performance panel (F9) shown from the start.",
-        values: OFF_ON,
+        help: "The performance panel (F9) at the start: off, small or medium. F9 goes through small, medium, \
+               large and off while playing.",
+        values: &[("0", "off"), ("mini", "small"), ("1", "medium")],
         default: "0",
         keep: false,
         first: Some("VICTORYX_PERF_OVERLAY"),
@@ -382,6 +436,79 @@ pub const START_OPTIONS: &[StartOption] = &[
         default: "1",
         keep: false,
         first: Some("VICTORYX_NO_ADVISOR"),
+    },
+    StartOption {
+        key: "panel_scale",
+        label: "Panel size",
+        help: "How large the performance panels and their letters are.",
+        values: &[
+            ("50", "50%"),
+            ("60", "60%"),
+            ("70", "70%"),
+            ("80", "80%"),
+            ("90", "90%"),
+            ("100", "100%"),
+            ("110", "110%"),
+            ("120", "120%"),
+            ("130", "130%"),
+            ("140", "140%"),
+            ("150", "150%"),
+        ],
+        default: "50",
+        keep: false,
+        first: Some("VICTORYX_PANEL_SCALE"),
+    },
+    StartOption {
+        key: "panel_corner",
+        label: "Panel corner",
+        help: "The corner the small and medium performance panels sit in.",
+        values: &[
+            ("top-left", "top left"),
+            ("top-right", "top right"),
+            ("bottom-left", "bottom left"),
+            ("bottom-right", "bottom right"),
+        ],
+        default: "top-left",
+        keep: false,
+        first: Some("VICTORYX_PANEL_CORNER"),
+    },
+    StartOption {
+        key: "panel_opacity",
+        label: "Panel background",
+        help: "How solid the background behind the medium and large performance panels is.",
+        values: &[("50", "50%"), ("0", "0%"), ("25", "25%"), ("75", "75%"), ("100", "100%")],
+        default: "50",
+        keep: false,
+        first: Some("VICTORYX_PANEL_OPACITY"),
+    },
+    StartOption {
+        key: "panel_color",
+        label: "Panel colour",
+        help: "The colour of the background behind the performance panels.",
+        values: &[
+            ("black", "black"),
+            ("plum", "plum"),
+            ("graphite", "graphite"),
+            ("navy", "navy"),
+            ("petrol", "petrol"),
+            ("forest", "forest"),
+            ("wine", "wine"),
+            ("violet", "violet"),
+            ("brown", "brown"),
+            ("midnight", "midnight"),
+        ],
+        default: "black",
+        keep: false,
+        first: Some("VICTORYX_PANEL_COLOR"),
+    },
+    StartOption {
+        key: "panel_small_detail",
+        label: "Small panel detail",
+        help: "The frame time and the 1% low after the frame rate in the small performance panel.",
+        values: &[("1", "on"), ("0", "off")],
+        default: "1",
+        keep: false,
+        first: Some("VICTORYX_PANEL_SMALL_DETAIL"),
     },
     StartOption {
         key: "display_mode",
@@ -553,7 +680,7 @@ mod tests {
             }
             let key = part.split("key: \"").nth(1).and_then(|r| r.split('"').next()).unwrap();
             // An action of the menu (apply or restore a preset): nothing of it is kept.
-            if key == "graphics_preset" {
+            if key == "graphics_preset" || key == "panel_shown" {
                 continue;
             }
             let o = ours(key).unwrap_or_else(|| panic!("start option {key} is missing here"));
@@ -581,7 +708,7 @@ mod tests {
             assert_eq!(first, o.first, "{key}: what goes first");
             seen += 1;
         }
-        assert_eq!(seen, 11, "start options kept in the menu's file");
+        assert_eq!(seen, 20, "start options kept in the menu's file");
         // The look's keys.
         assert!(menu.contains("value(s, \"style\").as_deref() != Some(\"new\")"));
         assert!(menu.contains("Some(\"series-s\") => true"));

@@ -593,6 +593,8 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 pub fn load(path: PathBuf) {
+    // VictoryX: the performance panel painted in the settings menu's look.
+    vx_gpu::overlay::set_corner_skin(look::paint_panel);
     let text = match read_text(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

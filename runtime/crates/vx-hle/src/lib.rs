@@ -28,6 +28,8 @@ macro_rules! assert_layout {
     }};
 }
 
+/// The automated benchmark harness (`VICTORYX_BENCH`, `VICTORYX_BENCH_COORDS`).
+pub mod bench;
 pub mod firstperson;
 mod host;
 pub mod mousehook;
@@ -74,6 +76,16 @@ pub use vx_gpu::streamed;
 pub use vx_gpu::tablefill;
 pub use vx_gpu::texevents;
 pub use vx_gpu::wcheap;
+
+/// What the title's task-queue function calls first
+/// (`vx_loader::queue_hook`, patched only with the benchmark harness
+/// on): its call-in on threads with the game's queues. Must not unwind.
+#[cfg(windows)]
+pub extern "system" fn title_queue_hook(phase: i32, closure: usize) {
+    let _ = (phase, closure);
+    #[cfg(target_arch = "x86_64")]
+    bench::queue_point();
+}
 
 use vx_loader::{ImportResolver, Provenance, Resolution};
 use vx_pe::ImportSymbol;
