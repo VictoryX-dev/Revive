@@ -10,15 +10,10 @@ use std::path::{Component, Path, PathBuf};
 /// Marker file at the root of the source tree.
 pub const ROOT_MARKER: &str = ".vx-root";
 
-/// The source tree this binary was compiled from: development builds only.
-/// A release build does not carry the builder's folder (it would name the
-/// builder's machine); the [`ROOT_MARKER`] check covers its tree as well.
-fn compiled_workspace_root() -> Option<PathBuf> {
+/// The source tree this binary was compiled from.
+fn compiled_workspace_root() -> PathBuf {
     // crates/vx-core -> workspace root
-    #[cfg(debug_assertions)]
-    return Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(".."));
-    #[cfg(not(debug_assertions))]
-    None
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -44,7 +39,7 @@ pub enum PolicyError {
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
 
-    if let Some(Ok(root)) = compiled_workspace_root().map(std::fs::canonicalize)
+    if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
         && root.join(ROOT_MARKER).is_file()
         && resolved.starts_with(&root)
     {

@@ -908,7 +908,7 @@ mod tests {
         let dir = TempDir::new("roundtrip");
         let store = Store::new(&dir.0, 64 << 20);
         let mut files = load(&store, &dir.0).expect("load new store");
-        let file = fake_file("G:\\data\\textures.pak");
+        let file = fake_file("G:\\data\\textures.rpf");
 
         let small: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
         let large: Vec<u8> = (0..(WRITE_MERGE_MAX + 8192))
@@ -957,7 +957,7 @@ mod tests {
         let dir = TempDir::new("scratch");
         let store = Store::new(&dir.0, 64 << 20);
         let mut files = load(&store, &dir.0).expect("load store");
-        let file = fake_file("G:\\data\\mips.pak");
+        let file = fake_file("G:\\data\\mips.rpf");
 
         let normal = vec![0x5Au8; 256 << 10];
         let outlier = vec![0xA5u8; SCRATCH_RETAIN_CAP + 4096];
@@ -1000,7 +1000,7 @@ mod tests {
     fn reader_recovers_after_transient_open_failure() {
         let dir = TempDir::new("recover");
         let store = Store::new(&dir.0, 16 << 20);
-        let file = fake_file("G:\\data\\transient.pak");
+        let file = fake_file("G:\\data\\transient.rpf");
         let payload = vec![0x33u8; 4096];
         let entry = make_entry(&file, 0x400, payload.clone());
         let wanted = Wanted { key: entry.key, file: &file };
@@ -1028,7 +1028,7 @@ mod tests {
         let dir = TempDir::new("corrupt");
         let store = Store::new(&dir.0, 16 << 20);
         let mut files = load(&store, &dir.0).expect("load store");
-        let file = fake_file("G:\\data\\crc.pak");
+        let file = fake_file("G:\\data\\crc.rpf");
 
         let a = vec![0x11u8; 1024];
         let b = vec![0x22u8; 1024];
@@ -1056,7 +1056,7 @@ mod tests {
         let count = INDEX_CHUNK_RECORDS + 37;
         let store = Store::new(&dir.0, 64 << 20);
         let mut files = load(&store, &dir.0).expect("load store");
-        let file = fake_file("G:\\data\\many.pak");
+        let file = fake_file("G:\\data\\many.rpf");
         let mut write_buf = Vec::new();
         let mut keys = Vec::with_capacity(count);
         for i in 0..count {
@@ -1086,7 +1086,7 @@ mod tests {
         let dir = TempDir::new("bench");
         let store = Store::new(&dir.0, 256 << 20);
         let mut files = load(&store, &dir.0).expect("load store");
-        let file = fake_file("G:\\data\\bench.pak");
+        let file = fake_file("G:\\data\\bench.rpf");
 
         // 1. Read benchmark: 512 KiB entry, 1,000 hits (512 MiB total).
         let payload_len = 512 << 10;

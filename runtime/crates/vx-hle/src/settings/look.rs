@@ -51,6 +51,10 @@ pub(super) enum Item {
     Heap,
     /// One of `super::extra::STARTS`.
     Start(usize),
+    /// Writes every F10 setting to a shareable `.ini` (`super::share`).
+    Export,
+    /// Reads such a file, chosen in a dialog, and applies it.
+    Import,
     /// Starts the game again (two presses).
     Restart,
     /// Keyboard driving (takes effect after a restart).
@@ -77,7 +81,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*restart"]),
+            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
         ],
     ),
     (
@@ -86,12 +90,19 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers"]),
+            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
     (
         "look.tab.hud",
-        &[("look.section.indicators", &["+perf_overlay", "+advisor"])],
+        &[
+            ("look.section.indicators", &["+advisor"]),
+            (
+                "look.section.panels",
+                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
+            ),
+            ("look.section.panel_small", &["+panel_small_detail"]),
+        ],
     ),
     (
         "look.tab.memory",
@@ -129,6 +140,7 @@ fn untested_tab(key: &str) -> usize {
         || key.contains("mip")
         || key.contains("cull")
         || key.contains("decoration")
+        || key == "object_detail_distance"
     {
         2
     } else {
@@ -165,6 +177,12 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*restart" {
                                 return Some(Item::Restart);
+                            }
+                            if k == "*export" {
+                                return Some(Item::Export);
+                            }
+                            if k == "*import" {
+                                return Some(Item::Import);
                             }
                             if k == "*keyboard_driving" {
                                 return Some(Item::KeyboardDriving);
@@ -267,7 +285,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart => {}
+        Item::Restart | Item::Export | Item::Import => {}
     }
 }
 
@@ -334,6 +352,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
+            Some(Item::Export) => {
+                if act & CONFIRM != 0 {
+                    s.menu.note = Some(super::share::export(s));
+                }
+            }
+            Some(Item::Import) => {
+                if act & CONFIRM != 0 {
+                    s.menu.note = Some(super::share::start_import(s));
+                }
+            }
             Some(Item::Restart) => {
                 if act & CONFIRM != 0 {
                     if !armed {
@@ -493,6 +521,16 @@ fn text_size(s: &State) -> (&'static str, &'static str, f32) {
     TEXTS.iter().copied().find(|t| Some(t.0) == kept.as_deref()).unwrap_or(TEXTS[0])
 }
 
+/// The text size kept in the menu's file, by its name (`small` when none).
+pub(super) fn text_name(s: &State) -> &'static str {
+    text_size(s).0
+}
+
+/// The names of the text sizes, the default first.
+pub(super) fn text_names() -> Vec<&'static str> {
+    TEXTS.iter().map(|t| t.0).collect()
+}
+
 fn heap_name(mb: Option<u32>) -> String {
     match mb {
         Some(mb) => format!("{mb} MiB"),
@@ -528,6 +566,22 @@ fn view(s: &State) -> View {
                     label: t("look.menu_style.label").to_owned(),
                     value: style_words[usize::from(menu::classic(s))].clone(),
                     values: style_words.to_vec(),
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Item::Export => Line::Row {
+                    label: t("look.share.export.label").to_owned(),
+                    value: t("look.share.export.value").to_owned(),
+                    values: vec![t("look.share.export.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Item::Import => Line::Row {
+                    label: t("look.share.import.label").to_owned(),
+                    value: t("look.share.import.value").to_owned(),
+                    values: vec![t("look.share.import.value").to_owned()],
                     control: Control::Choice,
                     dim: false,
                     pending: false,
@@ -651,6 +705,18 @@ fn view(s: &State) -> View {
             vec![(style_words[0].clone(), !menu::classic(s)), (style_words[1].clone(), menu::classic(s))],
             Vec::new(),
         ),
+        Some(Item::Export) => (
+            t("look.share.export.label").to_owned(),
+            vx_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
+            Vec::new(),
+            vec![t("look.share.effect").to_owned()],
+        ),
+        Some(Item::Import) => (
+            t("look.share.import.label").to_owned(),
+            t("look.share.import.about").to_owned(),
+            Vec::new(),
+            vec![t("look.share.effect").to_owned()],
+        ),
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
@@ -691,7 +757,16 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let mut notes = if matches!(o.key, "display_mode" | "graphics_preset") {
+            let mut notes = if matches!(
+                o.key,
+                "display_mode"
+                    | "graphics_preset"
+                    | "ds_trigger_strength"
+                    | "ds_lightbar"
+                    | "haptics_gain"
+            ) || o.key.starts_with("panel_")
+                || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
+            {
                 Vec::new()
             } else {
                 vec![t("look.console.next").to_owned()]
@@ -904,21 +979,16 @@ pub(super) fn show(s: &State) -> bool {
 
 type Rgb = (u8, u8, u8);
 
-// VictoryX's look (launcher/src/theme.rs): the mark's near-black ground with a faint red glow
-// at the top right, white text, the brand red for accents, light grey for the row picked.
-// The names stay those of the plum palette this replaced, so the painting code is unchanged.
-const PLUM_TL: Rgb = (24, 24, 31);
-const PLUM_BL: Rgb = (13, 13, 17);
-const PLUM_TR: Rgb = (52, 18, 24);
-const PLUM_BR: Rgb = (13, 13, 17);
-const WHITE: Rgb = (242, 242, 246);
-const IVORY: Rgb = (242, 242, 246);
-const LILAC: Rgb = (168, 170, 182);
-const INK: Rgb = (13, 13, 17);
-const PINK: Rgb = (226, 18, 36);
-const DIM: Rgb = (150, 152, 164);
-/// The brand red's dark shade (launcher BRAND_DIM), in place of the plum's mid tone.
-const BRAND_DIM: Rgb = (96, 14, 22);
+const PLUM_TL: Rgb = (0x5A, 0x2E, 0x63);
+const PLUM_BL: Rgb = (0x45, 0x24, 0x56);
+const PLUM_TR: Rgb = (0x92, 0x4D, 0x8A);
+const PLUM_BR: Rgb = (0x5B, 0x25, 0x65);
+const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
+const IVORY: Rgb = (0xFB, 0xF3, 0xED);
+const LILAC: Rgb = (0xD5, 0xA2, 0xD4);
+const INK: Rgb = (0x24, 0x00, 0x38);
+const PINK: Rgb = (0xFD, 0x74, 0xAF);
+const DIM: Rgb = (0xB8, 0x9C, 0xC0);
 
 const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
@@ -1234,60 +1304,6 @@ impl Canvas {
         self.line((x + w / 2.0, y), (x - w / 2.0, y + h / 2.0), t, rgb);
     }
 
-    /// A convex polygon, its edge smoothed: the distance to it is the largest of the distances
-    /// to its edges' lines (exact inside, close enough outside for the edge's smoothing).
-    fn polygon(&mut self, pts: &[(f32, f32)], rgb: Rgb) {
-        if pts.len() < 3 {
-            return;
-        }
-        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        for &(x, y) in pts {
-            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
-        }
-        // Signed area: which side of each edge is inside.
-        let area: f32 = (0..pts.len())
-            .map(|i| {
-                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
-                a.0 * b.1 - b.0 * a.1
-            })
-            .sum();
-        let turn = if area >= 0.0 { 1.0 } else { -1.0 };
-        let edges: Vec<(f32, f32, f32, f32)> = (0..pts.len())
-            .map(|i| {
-                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
-                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-                let len = (dx * dx + dy * dy).sqrt().max(1e-6);
-                (a.0, a.1, dx / len, dy / len)
-            })
-            .collect();
-        self.shape((x0, y0, x1, y1), rgb, 1.0, true, |px, py| {
-            edges
-                .iter()
-                .map(|&(ax, ay, ux, uy)| turn * ((px - ax) * uy - (py - ay) * ux))
-                .fold(f32::MIN, f32::max)
-        });
-    }
-
-    /// The VictoryX mark (launcher/src/theme.rs `MARK`, its 800 x 394 space) with its left edge at
-    /// `x`, its middle at `y`, `h` high: white V and X, the X's red halves in the brand red.
-    fn mark(&mut self, x: f32, y: f32, h: f32) -> f32 {
-        const MARK: [(&[(f32, f32)], bool); 6] = [
-            (&[(0.0, 0.0), (120.0, 0.0), (283.0, 394.0), (213.0, 394.0)], false),
-            (&[(378.0, 0.0), (476.0, 0.0), (283.0, 394.0), (213.0, 394.0)], false),
-            (&[(358.0, 0.0), (476.0, 0.0), (634.0, 197.0), (516.0, 197.0)], false),
-            (&[(516.0, 197.0), (634.0, 197.0), (793.0, 394.0), (675.0, 394.0)], true),
-            (&[(678.0, 0.0), (798.0, 0.0), (637.0, 197.0), (517.0, 197.0)], true),
-            (&[(517.0, 197.0), (637.0, 197.0), (473.0, 394.0), (353.0, 394.0)], false),
-        ];
-        let s = h / 394.0;
-        let top = y - h / 2.0;
-        for (pts, red) in MARK {
-            let pts: Vec<(f32, f32)> = pts.iter().map(|&(px, py)| (x + px * s, top + py * s)).collect();
-            self.polygon(&pts, if red { PINK } else { WHITE });
-        }
-        800.0 * s
-    }
-
     /// The picture as RGBA: GDI's letters (alpha left at 0) made solid.
     fn finish(mut self) -> Vec<[u8; 4]> {
         self.px().chunks_exact(4).map(|p| [p[2], p[1], p[0], if p[3] == 0 { 255 } else { p[3] }]).collect()
@@ -1364,7 +1380,7 @@ fn draw_control(
         Control::Switch(on) => {
             // The word, then the switch at the right.
             let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));
-            let track = if on { PINK } else if picked { (0xB0, 0xB0, 0xBA) } else { (0x6A, 0x6A, 0x76) };
+            let track = if on { PINK } else if picked { (0xB9, 0xA6, 0xBE) } else { (0x8F, 0x7B, 0x96) };
             c.capsule(x, mid - ht / 2.0, wd, ht, track);
             let r = ht / 2.0 - geo.s(3.0);
             let cx = if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
@@ -1465,9 +1481,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let help_strong = (BODY_FACE, geo.px(25.0), 600);
 
     // The title and the tabs.
-    // The VictoryX mark before the title.
-    let mark_w = c.mark(geo.x(33.0), geo.y(45.0), geo.s(30.0));
-    c.text(geo.x(33.0) + mark_w + geo.s(14.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
+    c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
     // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
@@ -1700,7 +1714,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
     // Reset the tab? Over all of it.
     if v.ask_reset {
-        c.rect(0.0, 0.0, w as f32, h as f32, BRAND_DIM, 1.0, true);
+        c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
         let big = (HEAD_FACE, geo.px(80.0), 400);
         let mut yy = 448.0;
         for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
@@ -1708,7 +1722,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             yy += 86.0;
         }
         let ly = yy - 86.0 + 53.0;
-        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), PINK, mix_rgb(PINK, BRAND_DIM, 0.8));
+        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), PINK, mix_rgb(PINK, (0x72, 0x3A, 0x60), 0.8));
         let mut ty = ly + 45.0;
         for l in c.wrap(&v.words.reset_text, help_font, geo.s(620.0)) {
             c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
@@ -1722,156 +1736,6 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     Some((w, h, c.finish()))
 }
 
-// ------------------------------------------------------ the performance panel
-
-/// The performance panel (`vx_gpu::overlay::perf`, F9) painted in this look, for the corner
-/// at `scale` (`vx_gpu::overlay` draws its own panels at it: 3/4 at 96 DPI): the gradient
-/// ground, the VictoryX mark and name over a red rule, a large condensed frame rate, labels and
-/// values in the body face, the frame graph and the memory bars. Its size and RGBA pixels, or
-/// none where GDI paints nothing (the plain panel is drawn then).
-pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
-    use vx_gpu::overlay::{Band, Tone};
-    // One at 96 DPI.
-    let u = (scale / 0.75).max(0.5);
-    let pad = 14.0 * u;
-    let width = (360.0 * u).round();
-    let heights: Vec<f32> = panel
-        .rows
-        .iter()
-        .map(|r| match r.band {
-            Band::Title => 34.0 * u,
-            Band::Head => 50.0 * u,
-            Band::Bars(_) => 44.0 * u,
-            Band::Rule => 9.0 * u,
-            Band::Meter { thick, .. } => (f32::from(thick) + 5.0) * u,
-            Band::Plain | Band::Selected => 22.0 * u,
-        })
-        .collect();
-    let height = (heights.iter().sum::<f32>() + pad / 2.0).round();
-    let (w, h) = (width as u32, height as u32);
-    if w < 64 || h < 36 {
-        return None;
-    }
-    let mut c = Canvas::new(w, h, vx_core::i18n::language().starts_with("zh"))?;
-    // The ground: the menu's gradient, a little see-through.
-    {
-        let alpha = 232u8;
-        let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
-        let px = c.px();
-        for y in 0..h as usize {
-            let t = y as f32 / fh;
-            let (l, r) = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
-            for x in 0..w as usize {
-                let col = mix_rgb(l, r, x as f32 / fw);
-                let i = (y * w as usize + x) * 4;
-                px[i..i + 4].copy_from_slice(&[col.2, col.1, col.0, alpha]);
-            }
-        }
-    }
-    // The menu's mark of the row picked, along the whole left edge.
-    c.rect(0.0, 0.0, 3.0 * u, h as f32, PINK, 1.0, true);
-    let body = |size: f32| -> Font { (BODY_FACE, (size * u).round().max(8.0) as u32, 400) };
-    let cond = |size: f32| -> Font { (TITLE_FACE, (size * u).round().max(8.0) as u32, 400) };
-    let columns = f32::from(panel.columns.max(1));
-    let col_x = |col: u16| pad + f32::from(col) / columns * (width - 2.0 * pad);
-    let colour = |t: Tone| -> Rgb {
-        match t {
-            Tone::Heading | Tone::Text => WHITE,
-            Tone::Dim => DIM,
-            Tone::Value => WHITE,
-            Tone::Fixed => PINK,
-            Tone::Now => (120, 220, 92),
-            Tone::Later => (245, 208, 66),
-            Tone::Rgb([r, g, b]) => (r, g, b),
-        }
-    };
-    let mut y = 0.0f32;
-    for (row, &rh) in panel.rows.iter().zip(&heights) {
-        let mid = y + rh / 2.0;
-        match &row.band {
-            Band::Title => {
-                let mark_w = c.mark(pad, mid, 15.0 * u);
-                if let Some(first) = row.spans.first() {
-                    c.text(pad + mark_w + 8.0 * u, mid, &first.text, cond(22.0), WHITE);
-                }
-                for s in row.spans.iter().skip(1) {
-                    let f = cond(15.0);
-                    let tw = c.width(&s.text, f);
-                    c.text(width - pad - tw, mid, &s.text, f, DIM);
-                }
-                c.rect(pad, y + rh - 2.0 * u, width - pad, y + rh - 0.5 * u, PINK, 0.9, true);
-            }
-            Band::Head => {
-                // The rate large, what follows it smaller on its baseline, the time at the right.
-                let mut x = pad;
-                let n = row.spans.len();
-                for (i, s) in row.spans.iter().enumerate() {
-                    if i == 0 {
-                        let f = cond(40.0);
-                        c.text(x, mid, &s.text, f, colour(s.tone));
-                        x += c.width(&s.text, f) + 6.0 * u;
-                    } else if i + 1 == n {
-                        let f = body(15.0);
-                        let tw = c.width(&s.text, f);
-                        c.text(width - pad - tw, mid + 6.0 * u, &s.text, f, colour(s.tone));
-                    } else {
-                        let f = cond(20.0);
-                        c.text(x, mid + 6.0 * u, &s.text, f, colour(s.tone));
-                        x += c.width(&s.text, f) + 5.0 * u;
-                    }
-                }
-            }
-            Band::Bars(bars) => {
-                let base = y + rh - 3.0 * u;
-                c.rect(pad, base, width - pad, base + 1.0 * u, (60, 60, 72), 1.0, true);
-                if !bars.is_empty() {
-                    let slot = (width - 2.0 * pad) / bars.len() as f32;
-                    for (i, &(tall, tone)) in bars.iter().enumerate() {
-                        let bar = f32::from(tall) / 255.0 * (rh - 6.0 * u);
-                        if bar <= 0.0 {
-                            continue;
-                        }
-                        let x0 = pad + i as f32 * slot;
-                        let rgb = if tone == Tone::Fixed { PINK } else { (200, 200, 210) };
-                        c.rect(x0, base - bar, x0 + (slot * 0.7).max(1.0), base, rgb, 0.95, true);
-                    }
-                }
-            }
-            Band::Rule => c.rect(pad, mid - 0.5 * u, width - pad, mid + 0.5 * u, (60, 60, 72), 1.0, true),
-            Band::Meter { parts, mark, thick } => {
-                let (top, bottom) = (y + 1.0 * u, y + 1.0 * u + f32::from(*thick) * u);
-                let track = width - 2.0 * pad;
-                c.rect(pad, top, width - pad, bottom, (44, 44, 54), 1.0, true);
-                let mut at = 0.0f32;
-                for &(len, [r, g, b]) in parts {
-                    let l = f32::from(len) / 65535.0 * track;
-                    c.rect(pad + at, top, (pad + at + l).min(width - pad), bottom, (r, g, b), 1.0, true);
-                    at += l;
-                }
-                if let Some(m) = mark {
-                    let x = pad + f32::from(*m) / 65535.0 * track;
-                    c.rect(x, y, x + 1.5 * u, y + rh, WHITE, 1.0, true);
-                }
-            }
-            Band::Plain | Band::Selected => {
-                // The label at its column, the last span (a value) against the right edge.
-                let n = row.spans.len();
-                for (i, s) in row.spans.iter().enumerate() {
-                    let f = body(14.0);
-                    if i > 0 && i + 1 == n {
-                        let tw = c.width(&s.text, f);
-                        c.text(width - pad - tw, mid, &s.text, f, colour(s.tone));
-                    } else {
-                        c.text(col_x(s.column), mid, &s.text, f, colour(s.tone));
-                    }
-                }
-            }
-        }
-        y += rh;
-    }
-    Some((w, h, c.finish()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1881,7 +1745,8 @@ mod tests {
         assert_eq!(untested_tab("shadow_soft_shadows"), 1);
         assert_eq!(untested_tab("rt_local_shadows"), 1);
         assert_eq!(untested_tab("water_quality"), 3);
-        assert_eq!(untested_tab("tex_lod_scale_hd"), 2);
+        assert_eq!(untested_tab("texture_distance_hd_models"), 2);
+        assert_eq!(untested_tab("object_detail_distance"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
     }
 
@@ -1957,44 +1822,6 @@ mod tests {
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for p in px {
             ppm.extend_from_slice(&p[..3]);
-        }
-        std::fs::write(path, ppm).unwrap();
-    }
-
-    /// A picture of the performance panel in this look in `VICTORYX_PERF_SHOT` (a .ppm file).
-    #[test]
-    #[ignore = "writes a picture; run with VICTORYX_PERF_SHOT"]
-    fn perf_picture() {
-        use vx_gpu::overlay::{Band, Panel, Row, Span, Tone};
-        let Some(path) = std::env::var_os("VICTORYX_PERF_SHOT") else { return };
-        let span = |column: u16, text: &str, tone: Tone| Span { column, text: text.into(), tone };
-        let line = |label: &str, value: &str| Row { band: Band::Plain, spans: vec![span(0, label, Tone::Dim), span(18, value, Tone::Value)] };
-        let bars = (0..120u32).map(|i| ((90 + (i * 37) % 60) as u8, if i % 29 == 0 { Tone::Fixed } else { Tone::Value })).collect();
-        let panel = Panel {
-            columns: 30,
-            rows: vec![
-                Row { band: Band::Title, spans: vec![span(0, "VICTORYX", Tone::Rgb([226, 18, 36])), span(19, "PERFORMANCE", Tone::Dim)] },
-                Row { band: Band::Head, spans: vec![span(0, "41", Tone::Heading), span(5, "fps", Tone::Dim), span(23, "24.3 ms", Tone::Value)] },
-                Row { band: Band::Bars(bars), spans: Vec::new() },
-                line("1% low", " 31 fps   32.3 ms"),
-                line("0.1% low", " 28 fps   35.7 ms"),
-                line("longest", " 21 fps   47.6 ms"),
-                Row { band: Band::Rule, spans: Vec::new() },
-                line("GPU", "86%  0.3 MB/frame"),
-                line("RAM", "9.8 GB"),
-                line("VRAM", "11.2 / 14.8 GB"),
-                Row { band: Band::Meter { parts: vec![(30000, [226, 18, 36]), (12000, [242, 242, 246]), (8000, [168, 170, 182])], mark: Some(58000), thick: 4 }, spans: Vec::new() },
-                Row { band: Band::Plain, spans: vec![span(0, "Streamed", Tone::Rgb([226, 18, 36])), span(24, "5.2 GB", Tone::Text)] },
-                Row { band: Band::Meter { parts: vec![(30000, [226, 18, 36])], mark: None, thick: 2 }, spans: Vec::new() },
-                line("Pipelines", "89215"),
-            ],
-        };
-        let (w, h, px) = paint_panel(&panel, 1.5).unwrap();
-        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
-        for p in px {
-            // Over black, as the panel's alpha would show it over a dark frame.
-            let a = u16::from(p[3]);
-            ppm.extend(p[..3].iter().map(|&v| (u16::from(v) * a / 255) as u8));
         }
         std::fs::write(path, ppm).unwrap();
     }

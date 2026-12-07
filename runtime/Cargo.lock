@@ -206,6 +206,149 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
+name = "victory"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "iced-x86",
+ "vx-core",
+ "vx-game",
+ "vx-gpu",
+ "vx-hle",
+ "vx-loader",
+ "vx-pe",
+ "vx-shader",
+ "vx-tracy",
+ "memchr",
+ "mimalloc",
+ "tracing",
+ "walkdir",
+ "windows-sys",
+]
+
+[[package]]
+name = "vx-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "thiserror",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "vx-formats"
+version = "0.1.0"
+
+[[package]]
+name = "vx-game"
+version = "0.1.0"
+dependencies = [
+ "vx-core",
+ "vx-formats",
+ "vx-loader",
+ "memchr",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "vx-gpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "cc",
+ "vx-core",
+ "vx-formats",
+ "vx-pipeline",
+ "vx-shader",
+ "vx-tracy",
+ "tracing",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "vx-hle"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "vx-core",
+ "vx-formats",
+ "vx-game",
+ "vx-gpu",
+ "vx-loader",
+ "vx-pe",
+ "vx-tracy",
+ "opus-pure",
+ "tracing",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "vx-loader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "iced-x86",
+ "vx-core",
+ "vx-pe",
+ "vx-tracy",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
+name = "vx-pe"
+version = "0.1.0"
+dependencies = [
+ "object",
+ "thiserror",
+]
+
+[[package]]
+name = "vx-pipeline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "vx-core",
+ "vx-tracy",
+ "tracing",
+]
+
+[[package]]
+name = "vx-shader"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "vx-tracy",
+ "thiserror",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "vx-tracy"
+version = "0.1.0"
+dependencies = [
+ "tracy-client",
+ "tracy-client-sys",
+ "windows-sys",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -216,6 +359,15 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "log"
@@ -250,6 +402,15 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
+]
 
 [[package]]
 name = "nu-ansi-term"
@@ -526,145 +687,6 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
-
-[[package]]
-name = "victory"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "iced-x86",
- "memchr",
- "tracing",
- "vx-core",
- "vx-game",
- "vx-hle",
- "vx-loader",
- "vx-pe",
- "vx-shader",
- "vx-tracy",
- "walkdir",
- "windows-sys",
-]
-
-[[package]]
-name = "vx-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "thiserror",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "vx-formats"
-version = "0.1.0"
-
-[[package]]
-name = "vx-game"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "thiserror",
- "tracing",
- "vx-core",
- "vx-formats",
- "vx-loader",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "vx-gpu"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "cc",
- "tracing",
- "vx-core",
- "vx-formats",
- "vx-pipeline",
- "vx-shader",
- "vx-tracy",
- "windows",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "vx-hle"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "opus-pure",
- "tracing",
- "vx-core",
- "vx-formats",
- "vx-game",
- "vx-gpu",
- "vx-loader",
- "vx-pe",
- "vx-tracy",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "vx-loader"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "iced-x86",
- "thiserror",
- "tracing",
- "vx-core",
- "vx-pe",
- "vx-tracy",
- "windows-sys",
-]
-
-[[package]]
-name = "vx-pe"
-version = "0.1.0"
-dependencies = [
- "object",
- "thiserror",
-]
-
-[[package]]
-name = "vx-pipeline"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "tracing",
- "vx-core",
- "vx-tracy",
-]
-
-[[package]]
-name = "vx-shader"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "thiserror",
- "vx-tracy",
- "windows",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "vx-tracy"
-version = "0.1.0"
-dependencies = [
- "tracy-client",
- "tracy-client-sys",
- "windows-sys",
-]
 
 [[package]]
 name = "walkdir"
