@@ -478,7 +478,7 @@ impl eframe::App for LauncherApp {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
 
-        theme::paint_ground(ui.ctx(), self.tab != Tab::Launch);
+        theme::paint_ground(ui.ctx(), false);
 
         egui::Panel::left("nav")
             .exact_size(290.0)
@@ -1007,9 +1007,9 @@ fn page_title(ui: &mut egui::Ui, name: &str) {
         theme::cond(38.0),
         WHITE,
     );
-    theme::slab(
-        p,
-        egui::Rect::from_min_size(egui::pos2(rect.left() + 2.0, t.bottom() + 4.0), egui::vec2(46.0, 5.0)),
+    p.rect_filled(
+        egui::Rect::from_min_size(egui::pos2(rect.left() + 2.0, t.bottom() + 4.0), egui::vec2(46.0, 4.0)),
+        2.0,
         BRAND,
     );
     ui.add_space(4.0);
@@ -3427,13 +3427,13 @@ fn choice_button(ui: &mut egui::Ui, label: &str, sel: bool) -> egui::Response {
     ui.add(
         egui::Button::new(
             RichText::new(label.to_uppercase())
-                .font(theme::cond(15.0))
-                .color(if sel { theme::INK } else { theme::LILAC }),
+                .size(12.5)
+                .color(if sel { WHITE } else { theme::LILAC }),
         )
-        .fill(if sel { WHITE } else { theme::CONTROL })
-        .stroke(Stroke::new(1.0, if sel { WHITE } else { theme::LINE }))
-        .corner_radius(CornerRadius::ZERO)
-        .min_size(egui::vec2(34.0, 0.0)),
+        .fill(if sel { BRAND } else { Color32::from_rgb(30, 23, 26) })
+        .stroke(Stroke::new(1.0, if sel { BRAND } else { theme::CARD_LINE }))
+        .corner_radius(CornerRadius::same(6))
+        .min_size(egui::vec2(34.0, 30.0)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }

@@ -39,8 +39,6 @@ pub const BRAND_DEEP: Color32 = c([160, 10, 26]);
 pub const WHITE: Color32 = c([246, 246, 246]);
 /// Light grey: identifiers, unchosen choices.
 pub const LILAC: Color32 = c([190, 190, 194]);
-/// Letters on white.
-pub const INK: Color32 = c([8, 8, 8]);
 pub const MUTED: Color32 = c([150, 150, 155]);
 pub const FAINT: Color32 = c([98, 98, 104]);
 /// Variable names and other identifiers: light grey, so they part from the white values.
@@ -137,8 +135,8 @@ pub fn apply(ctx: &egui::Context) {
     v.panel_fill = BG;
     v.window_fill = PANEL;
     v.window_stroke = Stroke::new(1.0, LINE);
-    v.window_corner_radius = CornerRadius::ZERO;
-    v.menu_corner_radius = CornerRadius::ZERO;
+    v.window_corner_radius = CornerRadius::same(14);
+    v.menu_corner_radius = CornerRadius::same(8);
     v.extreme_bg_color = c([6, 6, 7]);
     v.text_edit_bg_color = Some(c([6, 6, 7]));
     v.faint_bg_color = veil(5);
@@ -149,7 +147,7 @@ pub fn apply(ctx: &egui::Context) {
     v.selection.bg_fill = BRAND_DEEP;
     v.selection.stroke = Stroke::new(1.0, WHITE);
     v.text_cursor.stroke = Stroke::new(2.0, BRAND);
-    let r = CornerRadius::ZERO;
+    let r = CornerRadius::same(8);
     let w = &mut v.widgets;
     // Labels, separators, frames.
     w.noninteractive.bg_fill = PANEL;
@@ -158,9 +156,9 @@ pub fn apply(ctx: &egui::Context) {
     w.noninteractive.fg_stroke = Stroke::new(1.0, c([214, 214, 218]));
     w.noninteractive.corner_radius = r;
     // Buttons at rest: dark, outlined in grey.
-    w.inactive.bg_fill = CONTROL;
-    w.inactive.weak_bg_fill = CONTROL;
-    w.inactive.bg_stroke = Stroke::new(1.0, c([62, 62, 66]));
+    w.inactive.bg_fill = c([30, 23, 26]);
+    w.inactive.weak_bg_fill = c([30, 23, 26]);
+    w.inactive.bg_stroke = Stroke::new(1.0, CARD_LINE);
     w.inactive.fg_stroke = Stroke::new(1.0, WHITE);
     w.inactive.corner_radius = r;
     // Under the pointer: outlined in white.
@@ -251,9 +249,9 @@ pub fn picked_shape(rect: Rect) -> Shape {
 pub fn heading(ui: &mut egui::Ui, text: &str) {
     ui.add_space(1.0);
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(9.0, 20.0), Sense::hover());
-        slab(ui.painter(), rect.shrink2(vec2(0.0, 1.0)), BRAND);
-        ui.add_space(3.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(4.0, 22.0), Sense::hover());
+        ui.painter().rect_filled(rect, 1.0, BRAND);
+        ui.add_space(6.0);
         ui.label(RichText::new(text.to_uppercase()).font(cond(22.0)).color(WHITE));
     });
     ui.add_space(2.0);
@@ -272,8 +270,9 @@ pub fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 
 pub fn card_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0, LINE))
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, CARD_LINE))
+        .corner_radius(14)
         .inner_margin(Margin {
             left: 18,
             right: 14,
@@ -283,9 +282,7 @@ pub fn card_frame() -> egui::Frame {
 }
 
 /// The panel's mark: a short red bar along the top of `rect` at its left, its end cut as a slash.
-pub fn red_edge(ui: &egui::Ui, rect: Rect) {
-    top_bar(ui.painter(), rect);
-}
+pub fn red_edge(_ui: &egui::Ui, _rect: Rect) {}
 
 fn top_bar(painter: &egui::Painter, rect: Rect) {
     let (x, y, w, h) = (rect.left(), rect.top(), 64.0_f32.min(rect.width()), 3.0);
@@ -365,15 +362,15 @@ impl egui::Widget for Primary {
         if ui.is_rect_visible(outer) {
             let p = ui.painter();
             let (fill, ink) = if !enabled {
-                (c([44, 44, 48]), MUTED)
+                (c([60, 46, 50]), MUTED)
             } else if resp.is_pointer_button_down_on() {
                 (BRAND_DEEP, WHITE)
             } else if resp.hovered() {
-                (BRAND, WHITE)
+                (BRAND_HOT, WHITE)
             } else {
-                (WHITE, INK)
+                (BRAND, WHITE)
             };
-            p.add(Shape::convex_polygon(slanted(rect, LEAN), fill, Stroke::NONE));
+            p.rect_filled(outer, 10.0, fill);
             p.galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, ink);
         }
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &self.text));
@@ -392,12 +389,12 @@ pub fn button(text: &str) -> egui::Button<'static> {
 
 /// [`button`] with its word in `color` (red for Stop and Cancel).
 pub fn button_in(text: &str, color: Color32) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_uppercase()).font(cond(16.0)).color(color))
+    egui::Button::new(RichText::new(text).size(14.5).color(color)).min_size(vec2(0.0, 32.0))
 }
 
 /// A small [`button`], as high as the text beside it.
 pub fn small(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_uppercase()).font(cond(14.5)).color(WHITE)).small()
+    egui::Button::new(RichText::new(text).size(13.0).color(WHITE)).small()
 }
 
 /// A strip of tabs: each its name in the display face, grey; the one shown white over a red
@@ -467,7 +464,8 @@ pub fn key_hint(ui: &mut egui::Ui, word: &str, key: &str, color: Color32) -> Res
     } else {
         color.gamma_multiply(0.22)
     };
-    p.add(Shape::convex_polygon(slanted(b, LEAN), fill, Stroke::new(1.0, color)));
+    p.rect_filled(b, 6.0, fill);
+    p.rect_stroke(b, 6.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
     p.galley(b.center() - kg.size() / 2.0, kg, WHITE);
     resp
 }
