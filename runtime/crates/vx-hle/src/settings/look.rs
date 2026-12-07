@@ -979,25 +979,29 @@ pub(super) fn show(s: &State) -> bool {
 
 type Rgb = (u8, u8, u8);
 
-// VictoryX's look (launcher/src/theme.rs): the mark's near-black ground with a faint red glow
-// at the top right, white text, the brand red for accents, light grey for the row picked.
-// The names stay those of the plum palette this replaced, so the painting code is unchanged.
-const PLUM_TL: Rgb = (24, 24, 31);
-const PLUM_BL: Rgb = (13, 13, 17);
-const PLUM_TR: Rgb = (52, 18, 24);
-const PLUM_BR: Rgb = (13, 13, 17);
-const WHITE: Rgb = (242, 242, 246);
-const IVORY: Rgb = (242, 242, 246);
-const LILAC: Rgb = (168, 170, 182);
-const INK: Rgb = (13, 13, 17);
+// VictoryX's look (launcher/src/theme.rs): black, red and white. A flat near-black ground
+// with two red slashes at the top right, white text, Impact for the title, tabs and headings
+// over Segoe UI, the tab shown over a red slash, the row picked a little lighter with a red bar
+// at its left. The names stay those of the palette this replaced, so the painting code reads
+// as before; PINK is the brand red.
+const PLUM_TL: Rgb = (11, 11, 12);
+const PLUM_BL: Rgb = (11, 11, 12);
+const PLUM_TR: Rgb = (11, 11, 12);
+const PLUM_BR: Rgb = (11, 11, 12);
+const WHITE: Rgb = (246, 246, 246);
+const IVORY: Rgb = (246, 246, 246);
+/// The row picked: a little lighter than the ground.
+const PICKED: Rgb = (36, 36, 40);
 const PINK: Rgb = (226, 18, 36);
-const DIM: Rgb = (150, 152, 164);
-/// The brand red's dark shade (launcher BRAND_DIM), in place of the plum's mid tone.
-const BRAND_DIM: Rgb = (96, 14, 22);
+/// The brand red's deep shade: the thin slash beside the wide one.
+const DEEP: Rgb = (160, 10, 26);
+const DIM: Rgb = (150, 150, 155);
+/// The brand red's dark shade (launcher BRAND_DIM): the ground of the reset question.
+const BRAND_DIM: Rgb = (74, 8, 15);
 
-const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
-const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
-const BODY_FACE: &str = "Verdana";
+const TITLE_FACE: &str = "Impact";
+const HEAD_FACE: &str = "Impact";
+const BODY_FACE: &str = "Segoe UI";
 const CHINESE_FACE: &str = "Microsoft YaHei UI";
 
 #[repr(C)]
@@ -1433,13 +1437,13 @@ fn draw_control(
     label_end: f32,
     yes_no: (&str, &str),
 ) {
-    let ink = if picked { INK } else if dim { DIM } else { WHITE };
+    let ink = if dim && !picked { DIM } else { WHITE };
     let chevron_h = geo.s(17.0);
     match control {
         Control::Switch(on) => {
             // The word, then the switch at the right.
             let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));
-            let track = if on { PINK } else if picked { (0xB0, 0xB0, 0xBA) } else { (0x6A, 0x6A, 0x76) };
+            let track = if on { PINK } else if picked { (0x7A, 0x7A, 0x7E) } else { (0x5A, 0x5A, 0x5E) };
             c.capsule(x, mid - ht / 2.0, wd, ht, track);
             let r = ht / 2.0 - geo.s(3.0);
             let cx = if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
@@ -1517,7 +1521,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let mut c = Canvas::new(w, h, v.chinese)?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
-    // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
+    // The background: flat near-black, see-through.
     {
         let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
         let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
@@ -1532,6 +1536,16 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             }
         }
     }
+    // Two red slashes at the top right, cut off by the edge: a wide one and a thin one beside it.
+    {
+        let (sh, lean) = (geo.s(118.0), 0.9);
+        let off = sh * lean;
+        let wide = (w as f32 - geo.s(110.0), geo.s(170.0));
+        let thin = (w as f32 - geo.s(176.0), geo.s(18.0));
+        for ((x, wd), rgb) in [(wide, PINK), (thin, DEEP)] {
+            c.polygon(&[(x + off, 0.0), (x + off + wd, 0.0), (x + wd, sh), (x, sh)], rgb);
+        }
+    }
     let line_t = geo.s(1.5).max(1.0);
     let tab_font = (TITLE_FACE, geo.px(27.0), 400);
     let heading_font = (HEAD_FACE, geo.px(35.0), 400);
@@ -1543,8 +1557,8 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // The VictoryX mark before the title.
     let mark_w = c.mark(geo.x(33.0), geo.y(45.0), geo.s(30.0));
     c.text(geo.x(33.0) + mark_w + geo.s(14.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
-    // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
-    // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
+    // The tab bar: a strip over the list's width, each tab its name, grey; the tab shown white
+    // over a red slash.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
     // is in sight. The keys that turn the tabs at both ends.
     let (ty0, ty1) = (geo.y(77.0), geo.y(112.0));
@@ -1583,14 +1597,17 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             continue;
         }
         let active = i == v.tab;
-        let (hh, s) = (ty1 - ty0, slant);
-        // Both sides lean as "/": the bottom further left than the top.
-        c.shape((x0 - s, ty0, x1 + s, ty1), WHITE, if active { 1.0 } else { 0.16 }, !active, |px, py| {
-            let off = s * ((py - ty0) / hh - 0.5);
-            (x0 - off - px).max(px - (x1 - off)).max(ty0 - py).max(py - ty1)
-        });
+        // The tab shown: white letters over a red slash under them; the others grey.
+        if active {
+            let (b0, b1) = (ty1 - geo.s(5.0), ty1);
+            let s = (b1 - b0) * 0.27;
+            c.polygon(
+                &[(x0 + pad_x * 0.6 + s, b0), (x1 - pad_x * 0.6 + s, b0), (x1 - pad_x * 0.6, b1), (x0 + pad_x * 0.6, b1)],
+                PINK,
+            );
+        }
         let tw = c.width(name, tab_font);
-        c.text(x0 + (widths[i] - tw) / 2.0, tmid, name, tab_font, if active { INK } else { WHITE });
+        c.text(x0 + (widths[i] - tw) / 2.0, tmid - geo.s(2.0), name, tab_font, if active { WHITE } else { DIM });
     }
     // Past the ends: the ground again; just inside an end with more hidden past it, a fade to it.
     let (hidden_l, hidden_r) = (shift > 0.5, row_len - shift > room + 0.5);
@@ -1625,8 +1642,8 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let kf = (HEAD_FACE, geo.px(19.0), 700);
         let kw = c.width(kname, kf);
         let (bw, bh) = ((kw + geo.s(12.0)).max(geo.s(30.0)), geo.s(22.0));
-        c.rect(kx - bw / 2.0, tmid - bh / 2.0, kx + bw / 2.0, tmid + bh / 2.0, WHITE, 1.0, true);
-        c.text(kx - kw / 2.0, tmid, kname, kf, INK);
+        c.rect(kx - bw / 2.0, tmid - bh / 2.0, kx + bw / 2.0, tmid + bh / 2.0, PINK, 1.0, true);
+        c.text(kx - kw / 2.0, tmid, kname, kf, WHITE);
     }
 
     // The list: rows always 68 high (the list scrolls), a heading 68 high with 30 before it.
@@ -1677,9 +1694,10 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             Line::Heading(title) => c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, WHITE),
             Line::Row { label, value, values, control, dim, pending } => {
                 let picked = i == v.picked;
-                let ink = if picked { INK } else if *dim { DIM } else { WHITE };
+                let ink = if *dim && !picked { DIM } else { WHITE };
                 if picked {
-                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
+                    c.rect(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), PICKED, 1.0, true);
+                    c.rect(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx0 + 5.0), geo.y(y1 - 2.0), PINK, 1.0, true);
                 } else {
                     c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.18, false);
                 }
@@ -1800,7 +1818,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 // ------------------------------------------------------ the performance panel
 
 /// The performance panel (`vx_gpu::overlay::perf`, F9) painted in this look, for the corner
-/// at `scale` (`vx_gpu::overlay` draws its own panels at it: 3/4 at 96 DPI): the gradient
+/// at `scale` (`vx_gpu::overlay` draws its own panels at it: 3/4 at 96 DPI): the flat
 /// ground, the VictoryX mark and name over a red rule, a large condensed frame rate, labels and
 /// values in the body face, the frame graph and the memory bars. Its size and RGBA pixels, or
 /// none where GDI paints nothing (the plain panel is drawn then).
@@ -1828,7 +1846,7 @@ pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<
         return None;
     }
     let mut c = Canvas::new(w, h, vx_core::i18n::language().starts_with("zh"))?;
-    // The ground: the menu's gradient, a little see-through.
+    // The ground: the menu's, a little see-through.
     {
         let alpha = 232u8;
         let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
@@ -1843,8 +1861,8 @@ pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<
             }
         }
     }
-    // The menu's mark of the row picked, along the whole left edge.
-    c.rect(0.0, 0.0, 3.0 * u, h as f32, PINK, 1.0, true);
+    // The panel's mark: a short red bar along its top at the left, its end cut as a slash.
+    c.polygon(&[(0.0, 0.0), (67.0 * u, 0.0), (64.0 * u, 3.0 * u), (0.0, 3.0 * u)], PINK);
     let body = |size: f32| -> Font { (BODY_FACE, (size * u).round().max(8.0) as u32, 400) };
     let cond = |size: f32| -> Font { (TITLE_FACE, (size * u).round().max(8.0) as u32, 400) };
     let columns = f32::from(panel.columns.max(1));
@@ -1898,7 +1916,7 @@ pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<
             }
             Band::Bars(bars) => {
                 let base = y + rh - 3.0 * u;
-                c.rect(pad, base, width - pad, base + 1.0 * u, (60, 60, 72), 1.0, true);
+                c.rect(pad, base, width - pad, base + 1.0 * u, (52, 52, 56), 1.0, true);
                 if !bars.is_empty() {
                     let slot = (width - 2.0 * pad) / bars.len() as f32;
                     for (i, &(tall, tone)) in bars.iter().enumerate() {
@@ -1907,16 +1925,16 @@ pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<
                             continue;
                         }
                         let x0 = pad + i as f32 * slot;
-                        let rgb = if tone == Tone::Fixed { PINK } else { (200, 200, 210) };
+                        let rgb = if tone == Tone::Fixed { PINK } else { (206, 206, 210) };
                         c.rect(x0, base - bar, x0 + (slot * 0.7).max(1.0), base, rgb, 0.95, true);
                     }
                 }
             }
-            Band::Rule => c.rect(pad, mid - 0.5 * u, width - pad, mid + 0.5 * u, (60, 60, 72), 1.0, true),
+            Band::Rule => c.rect(pad, mid - 0.5 * u, width - pad, mid + 0.5 * u, (52, 52, 56), 1.0, true),
             Band::Meter { parts, mark, thick } => {
                 let (top, bottom) = (y + 1.0 * u, y + 1.0 * u + f32::from(*thick) * u);
                 let track = width - 2.0 * pad;
-                c.rect(pad, top, width - pad, bottom, (44, 44, 54), 1.0, true);
+                c.rect(pad, top, width - pad, bottom, (40, 40, 44), 1.0, true);
                 let mut at = 0.0f32;
                 for &(len, [r, g, b]) in parts {
                     let l = f32::from(len) / 65535.0 * track;

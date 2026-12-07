@@ -424,10 +424,10 @@ mod sampler {
     fn colour(pool: Pool) -> [u8; 3] {
         match pool {
             Pool::Streamed => [226, 18, 36],
-            Pool::Textures => [242, 242, 246],
+            Pool::Textures => [246, 246, 246],
             Pool::Copies => [176, 178, 190],
             Pool::FedHeap => [255, 96, 86],
-            Pool::Geometry => [168, 170, 182],
+            Pool::Geometry => [190, 190, 194],
             Pool::RayTracing => [190, 40, 60],
             Pool::Bind => [255, 120, 110],
             Pool::FrameGen => [255, 150, 150],
@@ -443,12 +443,12 @@ mod sampler {
     const BRAND: [u8; 3] = [226, 18, 36];
 
     /// The rate frame generation presents at, in the head.
-    const GENERATED: [u8; 3] = [150, 152, 164];
+    const GENERATED: [u8; 3] = [150, 150, 155];
 
     /// The free space of the layer's heaps, what is under [`ROW_LEAST`]
     /// together, and the card's memory no pool names.
     const FREE: [u8; 3] = [96, 98, 112];
-    const OTHER: [u8; 3] = [150, 152, 164];
+    const OTHER: [u8; 3] = [150, 150, 155];
     const UNNAMED: [u8; 3] = [70, 70, 84];
 
     /// A pool with less than this on the card has no row of its own.
