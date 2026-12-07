@@ -258,7 +258,9 @@ fn files() -> &'static HashMap<(String, &'static str), File> {
 
 /// The replacements' folder: `VICTORYX_SHADER_REPLACE` when set (and not
 /// [`switched_off`]), else the
-/// first that exists of `<executable's folder>\shader-replace` and
+/// first that exists of `<executable's folder>\shader-replace` (a package),
+/// `<executable's folder>\..\shader-replace` (a build: `build.rs` compiles
+/// them into `target\shader-replace`, beside `target\release\`) and
 /// `<executable's folder>\..\..\shader-replace`.
 fn folder() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("VICTORYX_SHADER_REPLACE") {
@@ -268,7 +270,11 @@ fn folder() -> Result<PathBuf, String> {
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
     let looked: Vec<PathBuf> =
-        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
+        [Some(at), at.parent(), at.parent().and_then(Path::parent)]
+            .into_iter()
+            .flatten()
+            .map(|d| d.join("shader-replace"))
+            .collect();
     looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(

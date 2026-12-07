@@ -81,6 +81,5 @@ The private restricted-content rules, which run only on pushes, flag one line of
 - **Severity:** Low (contributors)
 - **Evidence class:** 🟢 Confirmed in the tree
 
-- The quarantine list in `.github/ci-exceptions.psd1` names eight tests of the previous core that no longer exist; it skips nothing.
-- A plain `cargo build --release` leaves `victory.exe` in `target\release\`, from where the runtime does not find the build's `target\shader-replace\`; set `VICTORYX_SHADER_REPLACE` ([BUILDING.md](BUILDING.md#the-replacement-shaders)).
-- `scripts/dev-build.ps1` uses a `fast` Cargo profile the runtime workspace no longer defines, and `scripts/run-regression.ps1` uses the previous core's package names and switches.
+- The r4 core has no hardware fixtures yet (tests that draw on a real GPU); the previous core's runner was removed with it.
+- Only `vx-pe` and `vx-pipeline` are gated on `cargo fmt` and clippy; the other packages are reported.

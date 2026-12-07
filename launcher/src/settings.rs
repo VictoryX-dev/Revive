@@ -471,10 +471,11 @@ pub fn check_runtime_exe(p: Option<&Path>, version: Option<&str>) -> Check {
 
 /// The compiled replacement shaders the runtime reads, found as it finds them
 /// (`vx-gpu` `shader_replace::folder`): `shader-replace\` beside the runtime
-/// exe, else two folders up. Without them the runtime does not start.
+/// exe, else one folder up (a build's `target\shader-replace`), else two.
+/// Without them the runtime does not start.
 pub fn runtime_shaders(runtime_exe: &Path) -> Option<PathBuf> {
     let at = runtime_exe.parent()?;
-    [Some(at), at.parent().and_then(Path::parent)]
+    [Some(at), at.parent(), at.parent().and_then(Path::parent)]
         .into_iter()
         .flatten()
         .map(|d| d.join("shader-replace"))
@@ -705,10 +706,14 @@ mod tests {
         assert_eq!(runtime_shaders(&exe), None);
         std::fs::create_dir_all(pkg.join("shader-replace")).unwrap();
         assert_eq!(runtime_shaders(&exe), Some(pkg.join("shader-replace")));
-        // A source tree's build: runtime\target\release\victory.exe and runtime\shader-replace.
-        let dev = d.join("runtime").join("target").join("release").join(RUNTIME_EXE_DEV);
-        std::fs::create_dir_all(d.join("runtime").join("shader-replace")).unwrap();
-        assert_eq!(runtime_shaders(&dev), Some(d.join("runtime").join("shader-replace")));
+        // A source tree's build: runtime\target\release\victory.exe; build.rs writes
+        // runtime\target\shader-replace.
+        let target = d.join("runtime").join("target");
+        let dev = target.join("release").join(RUNTIME_EXE_DEV);
+        std::fs::create_dir_all(target.join("release")).unwrap();
+        assert_eq!(runtime_shaders(&dev), None);
+        std::fs::create_dir_all(target.join("shader-replace")).unwrap();
+        assert_eq!(runtime_shaders(&dev), Some(target.join("shader-replace")));
         let _ = std::fs::remove_dir_all(&d);
     }
 

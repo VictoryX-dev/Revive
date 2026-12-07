@@ -50,7 +50,7 @@ This roadmap separates **achieved milestones** from **engineering targets**. Tar
 
 ### Releases and tooling
 - [ ] ⚪ **Automated pre-releases again:** give the release workflow a source for the compiled replacement shaders, so it can publish.
-- [ ] ⚪ **CI hygiene:** prune the stale quarantine list, gate more packages on `cargo fmt` and clippy (today `vx-pe` and `vx-pipeline`), and update `scripts/dev-build.ps1` and `scripts/run-regression.ps1` for the new core.
+- [ ] ⚪ **CI hygiene:** gate more packages on `cargo fmt` and clippy (today `vx-pe` and `vx-pipeline`), and hardware fixtures for the new core.
 - [ ] ⚪ **Reproducible benchmark reports** from more systems ([BENCHMARKING.md](BENCHMARKING.md)).
 
 Stable releases stay under manual maintainer approval; third-party binaries are shipped only with their licences and notices ([THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)).

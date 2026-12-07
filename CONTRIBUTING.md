@@ -45,7 +45,7 @@ VictoryX publishes **independently authored runtime source code and synthetic te
 
 ## Where to start
 
-- **New to the codebase?** Self-contained tasks: making a crate `cargo fmt` or clippy clean, pruning the stale CI quarantine list, documenting `unsafe` blocks (`// SAFETY:`), adding unit tests ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) §5).
+- **New to the codebase?** Self-contained tasks: making a crate `cargo fmt` or clippy clean, documenting `unsafe` blocks (`// SAFETY:`), adding unit tests ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) §5).
 - **Graphics or systems contributor?** Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) first.
 - **Have an NVIDIA GPU or an Intel CPU?** Reports following [docs/BENCHMARKING.md](docs/BENCHMARKING.md) are very welcome.
 - **Large architectural change?** Open an issue or discussion describing the design, invariants and rollback plan before writing large patches.
