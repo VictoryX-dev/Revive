@@ -1944,6 +1944,16 @@ pub fn on_frame_thread(start: fn()) {
     let _ = ON_FRAME_THREAD.set(start);
 }
 
+/// What each of the layer's background worker threads calls first (`vx-hle`'s
+/// placement: sets soft CPU Set preference to complementary cores so
+/// background compiles/writes do not evict the title's hot L3 cache).
+static ON_BACKGROUND_THREAD: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what each of the layer's background worker threads calls first.
+pub fn on_background_thread(start: fn()) {
+    let _ = ON_BACKGROUND_THREAD.set(start);
+}
+
 /// Called first by each of the layer's frame threads: the relay, its
 /// helper and the lander, the memory value watcher, the shadow refresh
 /// workers, the texture thread, the frame pacer. The layer's other
@@ -1951,6 +1961,14 @@ pub fn on_frame_thread(start: fn()) {
 /// it.
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
+        start();
+    }
+}
+
+/// Called first by each of the layer's background worker threads (pipeline
+/// compilers and blob writer).
+pub(crate) fn background_thread() {
+    if let Some(start) = ON_BACKGROUND_THREAD.get() {
         start();
     }
 }

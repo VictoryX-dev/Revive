@@ -188,6 +188,7 @@ pub(crate) fn open(dir: PathBuf) {
                     windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
                 );
             }
+            crate::modules::placement::background_thread();
             let Some(store) = STORE.get() else { return };
             match load(store, &dir) {
                 Ok(files) => {

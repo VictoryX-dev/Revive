@@ -945,6 +945,7 @@ fn send(job: Job) -> bool {
                 use windows::Win32::System::Threading::*;
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
+            crate::host::background_thread();
             let mut bufs = pack::WriteBuffers::new();
             let mut next_job = jobs.recv().ok();
             while let Some(job) = next_job.take() {

@@ -2191,6 +2191,7 @@ fn set_own_thread_priority(normal: bool) -> bool {
 
 /// Keeps worker `i`'s thread handle for [`boost_maker`] (on the worker's own thread).
 fn register_worker(i: usize) {
+    crate::host::background_thread();
     use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE};
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
