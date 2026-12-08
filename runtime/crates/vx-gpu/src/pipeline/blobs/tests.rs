@@ -143,17 +143,23 @@ fn entry(store: &Store) -> PathBuf {
 }
 
 fn await_persistence(store: &Store, blob: &[u8]) {
-    let path = entry(store);
-    let (hdr, payload) = encode(blob);
-    let bytes = [hdr.as_slice(), payload.as_ref()].concat();
+    let dir = store.entries.as_deref().unwrap();
     let began = Instant::now();
     loop {
-        if fs::read(&path).is_ok_and(|actual| actual == bytes) {
-            break;
+        let queued = store
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(PSO);
+        if !queued {
+            let reopened = pack::Pack::open(dir.to_path_buf());
+            if matches!(reopened.read(PSO), Found::Blob(actual) if actual.as_ref() == blob) {
+                break;
+            }
         }
         assert!(
             began.elapsed() < Duration::from_secs(5),
-            "entry did not reach disk: {path:?}"
+            "entry did not reach disk: {dir:?}"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -247,7 +253,7 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
         ("blobs-pix", b"legacy PIX blob".as_slice()),
     ];
     for (folder, blob) in legacy_blobs {
-        write(&scratch.0.join(folder), PSO, blob, false);
+        write_loose(&scratch.0.join(folder), PSO, blob, false);
     }
 
     let memory = Store::new(&scratch.0, Scope::NativeWindows(None), CAP);
@@ -295,13 +301,14 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
     }
 
     let a = disk(&scratch.0, A);
-    let path = entry(&a);
-    let mut broken = fs::read(&path).unwrap();
-    broken[HEADER] ^= 1;
-    fs::write(&path, broken).unwrap();
+    let data_path = a.entries.as_deref().unwrap().join(pack::DATA_FILE);
+    let mut broken = fs::read(&data_path).unwrap();
+    // Flip a payload byte after the 16-byte pack header + 32-byte VICBLOB header.
+    broken[16 + HEADER] ^= 1;
+    fs::write(&data_path, broken).unwrap();
     assert!(
         a.on_disk(PSO),
-        "prewarm stat still sees a file of the expected size"
+        "prewarm index still sees an entry until read validates its checksum"
     );
     driver.request(&a, BLOB_A, false);
     driver.assert_calls(&[Call::Compiled]); // The failed checksum stopped the driver call.
@@ -313,7 +320,15 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
 
     let incompatible = b"intact blob the test driver will reject";
-    write(a.entries.as_deref().unwrap(), PSO, incompatible, true);
+    let mut bufs = pack::WriteBuffers::new();
+    a.pack
+        .as_ref()
+        .unwrap()
+        .append_batch(
+            &[pack::PendingWrite { name: PSO, blob: incompatible, replace: true }],
+            &mut bufs,
+        )
+        .unwrap();
     driver.request(&a, BLOB_A, false);
     driver.assert_calls(&[Call::Rejected(incompatible), Call::Compiled]);
     await_persistence(&a, BLOB_A);
@@ -337,7 +352,7 @@ fn wine_preserves_existing_blob_paths_and_reads() {
         (true, Some(build), "blobs-pix"),
     ] {
         let legacy = scratch.0.join(folder);
-        write(&legacy, PSO, BLOB_A, false);
+        write_loose(&legacy, PSO, BLOB_A, false);
         let store = Store::new(&scratch.0, Scope::Wine { pix, vkd3d }, CAP);
         assert_eq!(store.entries.as_deref(), Some(legacy.as_path()));
         assert!(driver.request(&store, BLOB_A, true));
@@ -543,12 +558,16 @@ fn vicblob2_lz4_roundtrip_compresses_and_reduces_size() {
     driver.assert_calls(&[Call::Compiled]);
     await_persistence(&writer, &large);
 
-    let on_disk_bytes = fs::read(entry(&writer)).unwrap();
-    assert_eq!(&on_disk_bytes[..8], TAG_V2);
+    let data_bytes = fs::read(writer.entries.as_deref().unwrap().join(pack::DATA_FILE)).unwrap();
+    assert_eq!(&data_bytes[16..16 + 8], TAG_V2);
     assert!(
-        on_disk_bytes.len() < large.len() / 2,
-        "expected VICBLOB2 LZ4 to compress 64 KiB synthetic blob well, got {} bytes",
-        on_disk_bytes.len()
+        data_bytes.len() < large.len() / 2,
+        "expected packed VICBLOB2 LZ4 to compress 64 KiB synthetic blob well, got {} bytes",
+        data_bytes.len()
+    );
+    assert!(
+        !entry(&writer).exists(),
+        "packed container must not create loose per-PSO files"
     );
     drop(writer);
 
@@ -565,16 +584,30 @@ fn vicblob1_legacy_large_blobs_remain_readable_after_vicblob2() {
     let driver = Driver::default();
     let large = synthetic_pipeline_blob(64 * 1024);
 
-    let store = disk(&scratch.0, A);
-    let path = entry(&store);
+    let probe = disk(&scratch.0, A);
+    let path = entry(&probe);
+    drop(probe);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let legacy = [header(&large).as_slice(), large.as_slice()].concat();
     assert_eq!(&legacy[..8], TAG);
     fs::write(&path, &legacy).unwrap();
 
+    // Opening a store over a directory with legacy loose files serves them transparently.
+    let store = disk(&scratch.0, A);
     assert!(store.on_disk(PSO));
     assert!(!driver.request(&store, &large, false));
     driver.assert_calls(&[Call::Accepted(&large)]);
+
+    // Replacing a refused legacy blob writes to the packed container and shadows the loose file.
+    let replacement = synthetic_pipeline_blob(32 * 1024);
+    assert!(!driver.request(&store, &replacement, false));
+    driver.assert_calls(&[Call::Rejected(&large), Call::Compiled]);
+    await_persistence(&store, &replacement);
+    drop(store);
+
+    let reopened = disk(&scratch.0, A);
+    assert!(!driver.request(&reopened, &replacement, false));
+    driver.assert_calls(&[Call::Accepted(&replacement)]);
 }
 
 #[test]
@@ -671,5 +704,217 @@ fn benchmark_vicblob2_lz4_vs_raw() {
         total_gb / (raw_ms / 1e3),
         total_gb / (lz4_ms / 1e3),
         total_gb / (enc_ms / 1e3),
+    );
+}
+
+#[test]
+fn packed_container_recovers_from_torn_index_and_unindexed_data_tails() {
+    use std::io::Write;
+    let scratch = Scratch::new();
+    let dir = scratch.0.join("pack-torn");
+    let pack = pack::Pack::open(dir.clone());
+    let mut bufs = pack::WriteBuffers::new();
+    let b1 = synthetic_pipeline_blob(4096);
+    let b2 = synthetic_pipeline_blob(8192);
+    let k1 = "11111111111111111111111111111111";
+    let k2 = "22222222222222222222222222222222";
+    let k3 = "33333333333333333333333333333333";
+
+    pack.append_batch(
+        &[
+            pack::PendingWrite { name: k1, blob: &b1, replace: false },
+            pack::PendingWrite { name: k2, blob: &b2, replace: false },
+        ],
+        &mut bufs,
+    )
+    .unwrap();
+    drop(pack);
+
+    // Append torn junk to both pack.data and pack.index (simulating crash mid-write).
+    let data_path = dir.join(pack::DATA_FILE);
+    let index_path = dir.join(pack::INDEX_FILE);
+    let valid_data_len = fs::metadata(&data_path).unwrap().len();
+    let valid_index_len = fs::metadata(&index_path).unwrap().len();
+    fs::OpenOptions::new().append(true).open(&data_path).unwrap().write_all(&[0xDE; 137]).unwrap();
+    fs::OpenOptions::new().append(true).open(&index_path).unwrap().write_all(&[0xAD; 19]).unwrap();
+
+    // Reopen read-only: both committed blobs survive, torn tail ignored.
+    let reopened = pack::Pack::open(dir.clone());
+    assert!(matches!(reopened.read(k1), Found::Blob(ref v) if v.as_ref() == b1.as_slice()));
+    assert!(matches!(reopened.read(k2), Found::Blob(ref v) if v.as_ref() == b2.as_slice()));
+
+    // Appending a third entry truncates torn tails cleanly and commits k3.
+    let b3 = synthetic_pipeline_blob(2048);
+    reopened
+        .append_batch(&[pack::PendingWrite { name: k3, blob: &b3, replace: false }], &mut bufs)
+        .unwrap();
+    drop(reopened);
+
+    assert!(fs::metadata(&data_path).unwrap().len() > valid_data_len);
+    assert_eq!(fs::metadata(&index_path).unwrap().len(), valid_index_len + 32);
+
+    let final_pack = pack::Pack::open(dir);
+    assert!(matches!(final_pack.read(k1), Found::Blob(ref v) if v.as_ref() == b1.as_slice()));
+    assert!(matches!(final_pack.read(k2), Found::Blob(ref v) if v.as_ref() == b2.as_slice()));
+    assert!(matches!(final_pack.read(k3), Found::Blob(ref v) if v.as_ref() == b3.as_slice()));
+}
+
+#[test]
+fn packed_container_concurrent_readers_and_writer() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.join("pack-mt");
+    let pack = Arc::new(pack::Pack::open(dir.clone()));
+    let count = 128usize;
+    let keys: Vec<String> = (0..count).map(|i| format!("{i:032x}")).collect();
+    let blobs: Vec<Vec<u8>> = (0..count).map(|i| synthetic_pipeline_blob(2048 + (i * 67) % 8192)).collect();
+
+    // Seed half before starting concurrent readers + writer.
+    let mut bufs = pack::WriteBuffers::new();
+    let first_half: Vec<_> = (0..count / 2)
+        .map(|i| pack::PendingWrite { name: &keys[i], blob: &blobs[i], replace: false })
+        .collect();
+    pack.append_batch(&first_half, &mut bufs).unwrap();
+
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            let p = pack.clone();
+            let keys = &keys;
+            let blobs = &blobs;
+            s.spawn(move || {
+                for _ in 0..4 {
+                    for i in 0..count / 2 {
+                        match p.read(&keys[i]) {
+                            Found::Blob(got) => assert_eq!(got.as_ref(), blobs[i].as_slice()),
+                            _ => panic!("expected seeded key {i} to be readable concurrently"),
+                        }
+                    }
+                }
+            });
+        }
+        let p = pack.clone();
+        let keys = &keys;
+        let blobs = &blobs;
+        s.spawn(move || {
+            let mut bufs = pack::WriteBuffers::new();
+            for chunk in (count / 2..count).collect::<Vec<_>>().chunks(8) {
+                let batch: Vec<_> = chunk
+                    .iter()
+                    .map(|&i| pack::PendingWrite { name: &keys[i], blob: &blobs[i], replace: false })
+                    .collect();
+                p.append_batch(&batch, &mut bufs).unwrap();
+            }
+        });
+    });
+
+    for i in 0..count {
+        match pack.read(&keys[i]) {
+            Found::Blob(got) => assert_eq!(got.as_ref(), blobs[i].as_slice()),
+            _ => panic!("expected key {i} after concurrent write"),
+        }
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn benchmark_packed_container_vs_loose_files() {
+    let scratch = Scratch::new();
+    let loose_dir = scratch.0.join("loose");
+    let pack_dir = scratch.0.join("packed");
+    let count = 2000usize;
+    let keys: Vec<String> = (0..count)
+        .map(|i| {
+            let h = blake3::hash(&(i as u64).to_le_bytes());
+            h.to_hex()[..32].to_owned()
+        })
+        .collect();
+    let base_blob = synthetic_pipeline_blob(16 * 1024);
+
+    // 1. Write benchmark (2,000 x 16 KiB blobs).
+    let t0 = Instant::now();
+    for key in &keys {
+        write_loose(&loose_dir, key, &base_blob, false);
+    }
+    let loose_write_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let t1 = Instant::now();
+    let pack = pack::Pack::open(pack_dir.clone());
+    let mut bufs = pack::WriteBuffers::new();
+    for chunk in keys.chunks(64) {
+        let batch: Vec<_> = chunk
+            .iter()
+            .map(|k| pack::PendingWrite { name: k, blob: &base_blob, replace: false })
+            .collect();
+        pack.append_batch(&batch, &mut bufs).unwrap();
+    }
+    drop(pack);
+    let packed_write_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+    // 2. Startup + on_disk() scan benchmark (2,000 hits + 2,000 misses).
+    let miss_keys: Vec<String> = (count..count * 2)
+        .map(|i| {
+            let h = blake3::hash(&(i as u64).to_le_bytes());
+            h.to_hex()[..32].to_owned()
+        })
+        .collect();
+
+    let t2 = Instant::now();
+    let mut loose_hits = 0usize;
+    for key in keys.iter().chain(&miss_keys) {
+        if fs::metadata(path_of(&loose_dir, key)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
+            loose_hits += 1;
+        }
+    }
+    let loose_stat_ms = t2.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(loose_hits, count);
+
+    let t3 = Instant::now();
+    let reopened = Arc::new(pack::Pack::open(pack_dir.clone()));
+    let mut packed_hits = 0usize;
+    for key in keys.iter().chain(&miss_keys) {
+        if reopened.on_disk(key) {
+            packed_hits += 1;
+        }
+    }
+    let packed_stat_ms = t3.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(packed_hits, count);
+
+    // 3. 4-thread parallel warm read + decode benchmark (2,000 blobs).
+    let t4 = Instant::now();
+    std::thread::scope(|s| {
+        for chunk in keys.chunks(count / 4) {
+            let loose_dir = &loose_dir;
+            s.spawn(move || {
+                for key in chunk {
+                    let bytes = fs::read(path_of(loose_dir, key)).unwrap();
+                    let Found::Blob(b) = decode(&bytes) else { panic!() };
+                    std::hint::black_box(b);
+                }
+            });
+        }
+    });
+    let loose_read_ms = t4.elapsed().as_secs_f64() * 1e3;
+
+    let t5 = Instant::now();
+    std::thread::scope(|s| {
+        for chunk in keys.chunks(count / 4) {
+            let reopened = reopened.clone();
+            s.spawn(move || {
+                for key in chunk {
+                    let Found::Blob(b) = reopened.read(key) else { panic!() };
+                    std::hint::black_box(b);
+                }
+            });
+        }
+    });
+    let packed_read_ms = t5.elapsed().as_secs_f64() * 1e3;
+
+    eprintln!(
+        "Packed vs Loose PSO Cache ({count} x 16 KiB blobs):\n  \
+         Write  : loose={loose_write_ms:.1} ms | packed={packed_write_ms:.1} ms ({:.2}x)\n  \
+         on_disk: loose={loose_stat_ms:.1} ms | packed(open+4k)={packed_stat_ms:.1} ms ({:.2}x)\n  \
+         Read 4T: loose={loose_read_ms:.1} ms | packed={packed_read_ms:.1} ms ({:.2}x)",
+        loose_write_ms / packed_write_ms,
+        loose_stat_ms / packed_stat_ms,
+        loose_read_ms / packed_read_ms,
     );
 }

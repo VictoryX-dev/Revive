@@ -49,6 +49,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+#[path = "blobs/pack.rs"]
+mod pack;
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
@@ -95,6 +97,9 @@ type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
 struct Store {
     entries: Option<PathBuf>,
+    /// Append-only packed container (`pack.data` + `pack.index`) inside
+    /// `entries`, with dual-read fallback for existing loose files.
+    pack: Option<Arc<pack::Pack>>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -174,16 +179,15 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        let pack = entries.as_ref().map(|dir| Arc::new(pack::Pack::open(dir.clone())));
+        Self { entries, pack, pending: Arc::default(), retained: Mutex::default(), retained_cap }
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
         }
-        self.entries.as_ref().is_some_and(|dir| {
-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
-        })
+        self.pack.as_ref().is_some_and(|pack| pack.on_disk(name))
     }
 }
 
@@ -624,15 +628,10 @@ fn read(store: &Store, name: &str) -> Found {
     if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
         return Found::Blob(blob.clone());
     }
-    let Some(dir) = &store.entries else { return Found::Absent };
+    let Some(pack) = &store.pack else { return Found::Absent };
     let _zone = vx_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(dir, name));
-    let found = match bytes {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
-        Err(_) => Found::Damaged,
-        Ok(bytes) => decode(&bytes),
-    };
+    let found = pack.read(name);
     COUNTS.read.add(began.elapsed());
     found
 }
@@ -883,7 +882,7 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry { pack: Arc<pack::Pack>, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -892,7 +891,7 @@ enum Job {
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(dir) = &store.entries else {
+    let Some(pack) = &store.pack else {
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
         return;
@@ -900,7 +899,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     pending.insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
-        dir: dir.clone(),
+        pack: pack.clone(),
         pending: store.pending.clone(),
         name: name.to_owned(),
         blob,
@@ -933,6 +932,9 @@ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
 
 /// Sends `job` to the writer, started on first use; whether it went.
 fn send(job: Job) -> bool {
+    const MAX_BATCH_ENTRIES: usize = 64;
+    const MAX_BATCH_BYTES: usize = 2 << 20;
+
     static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
         let (sender, jobs) = channel::<Job>();
@@ -943,16 +945,40 @@ fn send(job: Job) -> bool {
                 use windows::Win32::System::Threading::*;
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
-            for job in jobs {
+            let mut bufs = pack::WriteBuffers::new();
+            let mut next_job = jobs.recv().ok();
+            while let Some(job) = next_job.take() {
                 match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
-                        forget(&pending, &name, &blob);
+                    Job::Entry { pack, pending, name, blob, replace } => {
+                        let mut batch = vec![(pending, name, blob, replace)];
+                        let mut batch_bytes = batch[0].2.len();
+                        while batch.len() < MAX_BATCH_ENTRIES && batch_bytes < MAX_BATCH_BYTES {
+                            match jobs.try_recv() {
+                                Ok(Job::Entry { pack: p2, pending, name, blob, replace })
+                                    if Arc::ptr_eq(&pack, &p2) =>
+                                {
+                                    batch_bytes += blob.len();
+                                    batch.push((pending, name, blob, replace));
+                                }
+                                Ok(other) => {
+                                    next_job = Some(other);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        write_batch(&pack, &batch, &mut bufs);
+                        for (pending, name, blob, _) in &batch {
+                            forget(pending, name, blob);
+                        }
                     }
                     Job::Created => {
                         save_created();
                         say("a save of the list");
                     }
+                }
+                if next_job.is_none() {
+                    next_job = jobs.recv().ok();
                 }
             }
         });
@@ -969,17 +995,47 @@ fn send(job: Job) -> bool {
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
-/// Writes the entry named `name` (the writer's thread): to a temporary
-/// name beside it, renamed over it when whole.
-fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+/// Appends a batch of queued entries to `pack` on the writer thread.
+fn write_batch(
+    pack: &pack::Pack,
+    batch: &[(Arc<Pending>, String, Arc<[u8]>, bool)],
+    bufs: &mut pack::WriteBuffers,
+) {
     let _zone = vx_tracy::zone!("pipeline blob: write");
+    let began = Instant::now();
+    let entries: Vec<pack::PendingWrite<'_>> = batch
+        .iter()
+        .map(|(_, name, blob, replace)| pack::PendingWrite {
+            name: name.as_str(),
+            blob: blob.as_ref(),
+            replace: *replace,
+        })
+        .collect();
+    match pack.append_batch(&entries, bufs) {
+        Ok((written, bytes)) if written > 0 => {
+            COUNTS.write.add(began.elapsed());
+            COUNTS.written.fetch_add(written, Relaxed);
+            COUNTS.written_bytes.fetch_add(bytes, Relaxed);
+        }
+        Ok(_) => {}
+        Err(e) => {
+            COUNTS.write.add(began.elapsed());
+            if COUNTS.write_failed.fetch_add(batch.len() as u64, Relaxed) == 0 {
+                tracing::warn!(error = %e, dir = %pack.dir().display(), "pipeline blobs: an entry was not written");
+            }
+        }
+    }
+}
+
+/// Legacy loose-file writer retained for unit tests (dual-read backward
+/// compatibility and packed-vs-loose benchmarks).
+#[cfg(test)]
+fn write_loose(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     let path = path_of(dir, name);
     if !replace && path.is_file() {
         return;
     }
-    let began = Instant::now();
     let (hdr, payload) = encode(blob);
-    let disk_bytes = (HEADER + payload.len()) as u64;
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let written = path
         .parent()
@@ -991,18 +1047,8 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
             file.write_all(&payload)
         })
         .and_then(|()| std::fs::rename(&tmp, &path));
-    COUNTS.write.add(began.elapsed());
-    match written {
-        Ok(()) => {
-            COUNTS.written.fetch_add(1, Relaxed);
-            COUNTS.written_bytes.fetch_add(disk_bytes, Relaxed);
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
-            }
-        }
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
