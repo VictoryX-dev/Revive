@@ -1195,7 +1195,7 @@ static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 /// Approximate upload bytes currently queued in `vx-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+const REAPER_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     let started = STARTED.load(Ordering::Acquire);
@@ -1219,13 +1219,10 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
         std::thread::Builder::new()
             .name("vx-reaper".into())
             .spawn(move || {
-                #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
+                // Keep at NORMAL priority: dropping D3D12 resources briefly
+                // acquires `heaps::POOLS` and D3D12MA pool locks shared with
+                // NORMAL-priority render/recording threads, so BELOW_NORMAL
+                // risks priority inversion on busy CPUs.
                 while let Ok((bytes, batch)) = rx.recv() {
                     drop(batch);
                     if bytes != 0 {
@@ -7807,10 +7804,20 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
+        let mut seen_buffers = FastSet::default();
+        let mut retired_buffers = Vec::new();
+        let mut retired_bytes: usize = 0;
         for upload in drained.uploads {
-            if let Some(buffer) = upload.buffer() {
-                retire(buffer);
+            if let Some(buffer) = upload.buffer()
+                && seen_buffers.insert(buffer.as_raw() as usize)
+            {
+                // SAFETY: live upload buffer; `Width` is its byte size.
+                retired_bytes = retired_bytes.saturating_add(unsafe { buffer.GetDesc() }.Width as usize);
+                retired_buffers.push(buffer);
             }
+        }
+        if !retired_buffers.is_empty() {
+            retire_release(retired_bytes, retired_buffers);
         }
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
@@ -7847,14 +7854,21 @@ impl Host {
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
+        fn find(
+            seen: &mut Vec<Seen>,
+            seen_idx: &mut FastMap<usize, usize>,
+            hosted: &std::sync::Arc<Hosted>,
+        ) -> Option<usize> {
+            let key = std::sync::Arc::as_ptr(hosted) as usize;
+            if let Some(&i) = seen_idx.get(&key) {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+            let i = seen.len();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
-            Some(seen.len() - 1)
+            seen_idx.insert(key, i);
+            Some(i)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
@@ -7862,14 +7876,35 @@ impl Host {
                 seen[i].state = state;
             }
         }
-        self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        // Only wait behind in-flight compute work if an op writes to a texture
+        // already published to descriptors/objects, or needs to transition a
+        // published copy source out of a state lacking COPY_SOURCE. Brand-new
+        // unpublished mip textures and read-only SHADER_READ | COPY_SOURCE
+        // sources cannot race with in-flight compute lists; setting `sends_made`
+        // still orders every future compute submission behind this list.
+        let needs_compute_wait = ops.iter().any(|op| match op {
+            Op::Upload { into, .. } => into.is_published(),
+            Op::Copy { from, into, .. } => {
+                into.is_published()
+                    || (from.is_published() && (from.rest().0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) == 0)
+            }
+            Op::Shows { .. } => false,
+        });
+        if needs_compute_wait {
+            self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        } else {
+            self.sends_made.store(true, Ordering::Relaxed);
+        }
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
+        let mut seen_idx: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
+        let mut seen_buffers = FastSet::default();
         let mut buffers = Vec::new();
+        let mut retired_bytes: usize = 0;
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -7879,8 +7914,11 @@ impl Host {
                 for op in &ops {
                     match op {
                         Op::Upload { into, buffer, copies } => {
-                            buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else { continue };
+                            if seen_buffers.insert(buffer.as_raw() as usize) {
+                                retired_bytes = retired_bytes.saturating_add(buffer.GetDesc().Width as usize);
+                                buffers.push(buffer.clone());
+                            }
+                            let Some(i) = find(&mut seen, &mut seen_idx, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
@@ -7900,10 +7938,12 @@ impl Host {
                             }
                         }
                         Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                            let (Some(f), Some(i)) = (find(&mut seen, &mut seen_idx, from), find(&mut seen, &mut seen_idx, into)) else {
                                 continue;
                             };
-                            move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
+                            if (seen[f].state.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) == 0 {
+                                move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
+                            }
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
@@ -7923,7 +7963,7 @@ impl Host {
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted);
+                            let _ = find(&mut seen, &mut seen_idx, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
                     }
@@ -7963,8 +8003,8 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
-        for buffer in buffers {
-            retire(buffer);
+        if !buffers.is_empty() {
+            retire_release(retired_bytes, buffers);
         }
         drop(seen);
         drop(ops);
@@ -8043,9 +8083,20 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
+        let mut seen_buffers = FastSet::default();
+        let mut retired_buffers = Vec::new();
+        let mut retired_hosts = Vec::with_capacity(uploads.len());
+        let mut retired_bytes: usize = 0;
         for u in uploads {
-            retire(u.buffer);
-            retire(u.host);
+            if seen_buffers.insert(u.buffer.as_raw() as usize) {
+                // SAFETY: live upload buffer; `Width` is its byte size.
+                retired_bytes = retired_bytes.saturating_add(unsafe { u.buffer.GetDesc() }.Width as usize);
+                retired_buffers.push(u.buffer);
+            }
+            retired_hosts.push(u.host);
+        }
+        if !retired_buffers.is_empty() || !retired_hosts.is_empty() {
+            retire_release(retired_bytes, (retired_buffers, retired_hosts));
         }
     }
 

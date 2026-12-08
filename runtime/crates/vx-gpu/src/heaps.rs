@@ -51,6 +51,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -62,6 +63,12 @@ const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
+/// Empty `Kind::Upload` heaps (PC system RAM) kept warm across consecutive
+/// texture-streaming bursts so 128 MiB `ID3D12Heap`s are not destroyed and
+/// recreated between waves. Spares beyond the permanent 1 are released after
+/// [`UPLOAD_IDLE_RELEASE`] of inactivity.
+const UPLOAD_BURST_SPARES: usize = 3;
+const UPLOAD_IDLE_RELEASE: Duration = Duration::from_secs(5);
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,6 +98,8 @@ struct Heap {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// When this heap became completely empty (`Kind::Upload` burst retention).
+    idle_since: Option<Instant>,
 }
 
 impl Heap {
@@ -124,6 +133,66 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn release_heaps(kind: usize, released: Vec<Heap>, defer: bool) {
+    if released.is_empty() {
+        return;
+    }
+    let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+    for h in released {
+        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        if defer {
+            crate::host::reap_now(0, h);
+        } else {
+            drop(h);
+        }
+    }
+}
+
+/// Returns the heap indices of excess empty `Kind::Upload` spares to release:
+/// keeps up to [`UPLOAD_BURST_SPARES`] while active, drops any excess beyond
+/// that immediately (oldest idle first), and drops extra spares beyond the
+/// permanent 1 once idle for at least [`UPLOAD_IDLE_RELEASE`].
+fn choose_upload_spares_to_release(mut empty: Vec<(usize, Instant)>, now: Instant) -> Vec<usize> {
+    if empty.len() <= 1 {
+        return Vec::new();
+    }
+    // Oldest idle heaps first so we release the stalest spares and keep the
+    // most recently active ones warm.
+    empty.sort_by_key(|&(_, since)| since);
+    let mut to_release = Vec::new();
+    let mut remaining = empty.len();
+    for (i, since) in empty {
+        if remaining <= 1 {
+            break;
+        }
+        if remaining > UPLOAD_BURST_SPARES || now.saturating_duration_since(since) >= UPLOAD_IDLE_RELEASE {
+            to_release.push(i);
+            remaining -= 1;
+        }
+    }
+    to_release
+}
+
+/// Collects excess empty `Kind::Upload` heaps beyond [`UPLOAD_BURST_SPARES`]
+/// immediately, and any extra spares beyond 1 that have been idle for at least
+/// [`UPLOAD_IDLE_RELEASE`].
+fn collect_expired_upload_spares(pool: &mut Pool, now: Instant) -> Vec<Heap> {
+    let empty: Vec<(usize, Instant)> = pool
+        .heaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| {
+            let h = h.as_ref()?;
+            h.empty().then(|| (i, h.idle_since.unwrap_or(now)))
+        })
+        .collect();
+    choose_upload_spares_to_release(empty, now)
+        .into_iter()
+        .filter_map(|i| pool.heaps[i].take())
+        .collect()
+}
+
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
 /// offset. Taken from the fullest heap with a free piece that long (module
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
@@ -139,7 +208,8 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    {
+    let mut expired = Vec::new();
+    let hit = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let fullest = pool
@@ -160,11 +230,21 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
-            return Some((h.heap.clone(), i, at));
-        }
-        if pool.refused {
+            h.idle_since = None;
+            let result = (h.heap.clone(), i, at);
+            if kind == Kind::Upload {
+                expired = collect_expired_upload_spares(pool, Instant::now());
+            }
+            Some(result)
+        } else if pool.refused {
             return None;
+        } else {
+            None
         }
+    };
+    release_heaps(kind as usize, expired, true);
+    if let Some(hit) = hit {
+        return Some(hit);
     }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
@@ -206,7 +286,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if HEAP > len {
         free.insert(len, HEAP - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, idle_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -249,20 +329,23 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
-            pool.heaps[heap].take()
+        if kind == Kind::Upload as usize {
+            let now = Instant::now();
+            if h.empty() {
+                h.idle_since = Some(now);
+            }
+            collect_expired_upload_spares(pool, now)
         } else {
-            None
+            let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
+            if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+                pool.heaps[heap].take().into_iter().collect()
+            } else {
+                Vec::new()
+            }
         }
     };
     // Dropped outside the lock: the host's release of the heap.
-    if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
-    }
+    release_heaps(kind, released, false);
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -463,4 +546,30 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_spares_retained_during_burst_and_trimmed_after_idle() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t0 + Duration::from_secs(2);
+        let t3 = t0 + Duration::from_secs(3);
+
+        // Up to UPLOAD_BURST_SPARES (3) recent empties stay warm.
+        assert!(choose_upload_spares_to_release(vec![(0, t0), (1, t1), (2, t2)], t2).is_empty());
+
+        // A 4th empty immediately trims the oldest idle spare (index 0).
+        assert_eq!(choose_upload_spares_to_release(vec![(2, t2), (0, t0), (3, t3), (1, t1)], t3), vec![0]);
+
+        // After UPLOAD_IDLE_RELEASE, extra spares are released, keeping 1 permanent spare (the newest).
+        let later = t2 + UPLOAD_IDLE_RELEASE;
+        assert_eq!(choose_upload_spares_to_release(vec![(0, t0), (1, t1), (2, t2)], later), vec![0, 1]);
+
+        // A single empty spare is never released even after long idle.
+        assert!(choose_upload_spares_to_release(vec![(2, t2)], later + Duration::from_secs(60)).is_empty());
+    }
 }

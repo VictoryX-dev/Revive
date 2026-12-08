@@ -452,9 +452,13 @@ pub(crate) struct Hosted {
     left: AtomicBool,
     /// The registry's entries that hold it.
     entries: std::sync::atomic::AtomicU32,
+    /// Whether this texture has been published to a registry entry or loaded
+    /// resource object (and thus could already be referenced by a GPU view).
+    published: AtomicBool,
     /// The state each drain leaves it in, where every slot showing it reads
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
-    /// for a loaded handle's texture ([`Hosted::for_loaded`]).
+    /// for mip-handle and loaded-handle textures ([`Hosted::for_handle`],
+    /// [`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
@@ -519,6 +523,7 @@ impl Hosted {
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
+            published: AtomicBool::new(false),
             rest: SHADER_READ,
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
@@ -526,9 +531,14 @@ impl Hosted {
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
-    /// not made yet. `None`: the description is no texture's.
+    /// not made yet. `None`: the description is no texture's. Rests in
+    /// `SHADER_READ | COPY_SOURCE` so subsequent mip-upgrade card copies
+    /// (`Op::Copy`) read from it without transitioning it out of a
+    /// compute-readable state.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+        let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
+        hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+        Some(Arc::new(hosted))
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
@@ -645,11 +655,24 @@ impl Hosted {
         self.ready.load(Relaxed)
     }
 
+    /// Marks this texture as published to a registry entry or loaded resource
+    /// object (so future GPU lists may read it).
+    pub(crate) fn mark_published(&self) {
+        self.published.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether this texture has ever been published to a registry entry or
+    /// loaded resource object.
+    pub(crate) fn is_published(&self) -> bool {
+        self.published.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Its drain is recorded: its copy went ahead of submission `number`'s
     /// lists (the first such number is kept).
     pub(crate) fn set_sent(&self, number: u64) {
         let _ = self.sent.compare_exchange(0, number, Relaxed, Relaxed);
         self.ready.store(true, Relaxed);
+        self.mark_published();
     }
 
     /// Whether every list that runs after a write of a slot now is ordered
@@ -672,8 +695,9 @@ impl Drop for Hosted {
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
-        // A running submission may still read it.
-        crate::host::retire(texture);
+        // A running submission may still read it; offload COM Release() to
+        // `vx-reaper` so `bury()` never stalls the submit/relay thread.
+        crate::host::retire_release(bytes.min(usize::MAX as u64) as usize, texture);
     }
 }
 
@@ -2539,6 +2563,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             add(HANDLE_WAITED, 1);
             return false;
         }
+        entry.hosted.mark_published();
         if let Some(old) = r.entries.insert(handle, entry) {
             old.hosted.leave();
         }
@@ -2580,6 +2605,7 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
             entry.hosted.leave();
             return false;
         };
+        entry.hosted.mark_published();
         std::mem::replace(shown, entry).hosted.leave();
         add(HANDLE_SENT, 1);
         true

@@ -163,6 +163,14 @@ pub(crate) fn open(dir: PathBuf) {
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
         .spawn(move || {
+            #[cfg(windows)]
+            // SAFETY: pseudo-handle is valid for the current thread; keep cache I/O below title threads.
+            unsafe {
+                windows_sys::Win32::System::Threading::SetThreadPriority(
+                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                    windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                );
+            }
             let Some(store) = STORE.get() else { return };
             match load(store, &dir) {
                 Ok(files) => {

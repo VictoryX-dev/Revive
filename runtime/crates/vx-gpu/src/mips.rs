@@ -227,7 +227,7 @@
 //! texture (`VICTORYX_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -728,6 +728,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    // Allocate and zero-fill outside `MIPS` so large 16-64 MiB transient
+    // buffers never stall dstorage workers or the render thread.
+    let memory = Memory::zeroed(len as usize);
+    let at = memory.at;
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -779,8 +783,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
-        let at = memory.at;
         m.buffers.insert(
             at as usize,
             Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
@@ -1332,6 +1334,13 @@ fn detile(
     if parts.is_empty() {
         return d;
     }
+    // Materialize the host texture on the worker thread (outside `MIPS`) so
+    // D3D12MA placement + CreatePlacedResource don't stall the render thread
+    // in `Host::mips_send`. If the host cannot allocate VRAM for it, skip
+    // allocating upload memory and detiling bytes that would be discarded.
+    if hosted.texture(crate::texevents::Maker::Thread).is_none() {
+        return d;
+    }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
         return d;
@@ -1627,6 +1636,7 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_NONEMPTY.store(!self.kept.is_empty(), Relaxed);
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -1648,6 +1658,7 @@ impl Store {
             }
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_NONEMPTY.store(!self.kept.is_empty(), Relaxed);
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
@@ -1671,6 +1682,7 @@ impl Store {
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
+        KEPT_NONEMPTY.store(true, Relaxed);
         add(KEPT_ENTERED, 1);
         self.trim();
     }
@@ -1683,11 +1695,14 @@ impl Store {
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
         if self.kept.is_empty() {
+            KEPT_NONEMPTY.store(false, Relaxed);
             return;
         }
         let frame = crate::frame::current();
         if self.looked == Some(frame) {
             self.trim_to_limit(frame);
+            LAST_TRIM_FRAME.store(frame, Relaxed);
+            KEPT_NONEMPTY.store(!self.kept.is_empty(), Relaxed);
             return;
         }
         self.looked = Some(frame);
@@ -1700,21 +1715,25 @@ impl Store {
             });
             self.limit = kept_limit(None, kept_cap());
             self.trim_to_limit(frame);
+            LAST_TRIM_FRAME.store(frame, Relaxed);
+            KEPT_NONEMPTY.store(!self.kept.is_empty(), Relaxed);
             return;
         };
         self.limit = kept_limit(Some(f.target()), kept_cap());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
-        if asked == 0 {
-            return;
+        if asked != 0
+            && let Some([heaps, taken]) = crate::texheap::bytes()
+        {
+            let mut free = heaps.saturating_sub(taken) + going;
+            while free < asked {
+                let Some(bytes) = self.drop_oldest(frame) else { break };
+                free += bytes;
+            }
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
-        }
+        LAST_TRIM_FRAME.store(frame, Relaxed);
+        KEPT_NONEMPTY.store(!self.kept.is_empty(), Relaxed);
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
@@ -1731,6 +1750,7 @@ impl Store {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        KEPT_NONEMPTY.store(!self.kept.is_empty(), Relaxed);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
@@ -1807,9 +1827,22 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+/// Lock-free fast-path guards for [`submission`] so the render thread avoids
+/// acquiring the global `MIPS` lock when `Store::kept` is empty or has already
+/// been trimmed on the current frame.
+static KEPT_NONEMPTY: AtomicBool = AtomicBool::new(false);
+static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
+    if !KEPT_NONEMPTY.load(Relaxed) {
+        return;
+    }
+    let frame = crate::frame::current();
+    if LAST_TRIM_FRAME.load(Relaxed) == frame {
+        return;
+    }
     with_mips(|m| m.store.trim());
 }
 
@@ -2146,6 +2179,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
                 }
             });
             add(OBJECTS_MADE, 1);
+            hosted.mark_published();
             AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
         }
         None => {
