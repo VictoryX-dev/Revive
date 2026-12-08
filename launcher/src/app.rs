@@ -152,6 +152,8 @@ struct LauncherApp {
     applied: Option<(&'static str, std::time::Instant, usize)>,
     /// When Close game was pressed for the running game (asked to close, not yet gone).
     closing: Option<std::time::Instant>,
+    /// The update check (GitHub's newest release) and download.
+    updater: crate::update::Updater,
     /// The game's square icon's texture, for its path (none: it did not load).
     logo: Option<(PathBuf, Option<egui::TextureHandle>)>,
     /// `--screenshot`: the picture to take, the frames drawn, whether it was saved.
@@ -176,6 +178,11 @@ impl LauncherApp {
         let d = session::derive(&hw, &user, &mut state, &mut hashes);
         // The first start: the walkthrough from its first page.
         let guide = (!user.walkthrough_seen).then_some(0);
+        // The newest release on GitHub, asked once at the start (not for a screenshot).
+        let updater = crate::update::Updater::default();
+        if shot.is_none() {
+            updater.check(wake.clone());
+        }
         // No saves yet: offer those of a earlier install (after the walkthrough).
         let mut import_offer = !user.import_offer_answered && !crate::gamedata::has_saves(&d.facts.paths.data_dir);
         let mut guide = guide;
@@ -235,6 +242,7 @@ impl LauncherApp {
             hero: None,
             applied: None,
             closing: None,
+            updater,
             logo: None,
             shot: shot.map(|s| (s, 0, Arc::default())),
         }
@@ -1127,6 +1135,87 @@ fn log_view(ui: &mut egui::Ui, id: &str, lines: &[String], height: f32) {
 impl LauncherApp {
     /// The sidebar: the mark and the name, the pages with their icons, and at its foot the
     /// build, the guide and the state.
+    /// The sidebar's foot: UPDATE TO <release> when GitHub has a newer build, the download's
+    /// progress, else a quiet line (a click checks again).
+    fn update_corner(&mut self, ui: &mut egui::Ui) {
+        use crate::update::State as U;
+        let quiet = |ui: &mut egui::Ui, text: &str, color: egui::Color32, hover: &str| {
+            ui.horizontal(|ui| {
+                ui.add_space(28.0);
+                ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).sense(Sense::click()))
+                    .on_hover_text(hover)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+            })
+            .inner
+        };
+        let mut check = false;
+        match self.updater.state() {
+            U::Idle => {}
+            U::Checking => {
+                quiet(ui, "Checking for updates…", FAINT, "Asking GitHub for the newest release.");
+            }
+            U::UpToDate => {
+                check = quiet(ui, "✔  Up to date", FAINT, "This is the newest release on GitHub. Click to check again.");
+            }
+            U::DeveloperBuild => {
+                quiet(ui, "Developer build", FAINT, "Built outside the release packaging: it is not compared with the releases.");
+            }
+            U::Failed(why) => {
+                check = quiet(ui, "⚠  Update check failed", ORANGE, &format!("{why}\nClick to try again."));
+            }
+            U::Available(release) => {
+                let short = release.tag.rsplit('-').next().filter(|t| t.starts_with('r')).unwrap_or(&release.tag).to_owned();
+                let running = self.game.is_some();
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    let w = (ui.available_width() - 30.0).max(120.0);
+                    let b = ui
+                        .add_enabled(!running, theme::primary(&format!("Update to {short}"), 20.0).min_size(egui::vec2(w, 0.0)))
+                        .on_hover_text(format!(
+                            "VictoryX {} is out ({}). It downloads, VictoryX closes, updates itself in its folder and \
+                             opens again. Your settings, saves and cache stay.",
+                            release.tag, release.setup_name
+                        ))
+                        .on_disabled_hover_text("Close the game first.");
+                    if b.clicked() {
+                        self.updater.install(release.clone(), self.wake.clone());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(28.0);
+                    ui.label(RichText::new("NEW VERSION ON GITHUB").font(theme::semi(11.0)).color(theme::BRAND_HOT));
+                });
+            }
+            U::Downloading { release, done } => {
+                let fraction = if release.size == 0 { 0.0 } else { done as f32 / release.size as f32 };
+                ui.horizontal(|ui| {
+                    ui.add_space(28.0);
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .fill(BRAND)
+                            .corner_radius(0)
+                            .desired_height(8.0)
+                            .desired_width(ui.available_width() - 28.0),
+                    );
+                });
+                quiet(
+                    ui,
+                    &format!("Downloading {} · {:.0} %", release.tag, fraction * 100.0),
+                    MUTED,
+                    &release.setup_name,
+                );
+            }
+            U::Started => {
+                quiet(ui, "Updating: VictoryX opens again", GREEN, "The installer updates this folder.");
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        if check {
+            self.updater.check(self.wake.clone());
+        }
+    }
+
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -1162,6 +1251,7 @@ impl LauncherApp {
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.add_space(4.0);
+            self.update_corner(ui);
             // A short window: only the state and the guide.
             let roomy = ui.available_height() > 210.0;
             let (state, color) = if self.game.is_some() {

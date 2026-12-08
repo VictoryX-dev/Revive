@@ -41,6 +41,17 @@ impl Target {
         Target { dir, desktop: true, start_menu: true, shortcuts_dir: None, key: "VictoryX".into() }
     }
 
+    /// For an update: the shortcuts made only where there is one already (one the user deleted
+    /// stays deleted).
+    pub fn keep_existing_shortcuts(&mut self) {
+        if self.shortcuts_dir.is_some() {
+            return;
+        }
+        let has = |f: win::Folder| win::known_folder(f).is_some_and(|d| d.join(SHORTCUT).is_file());
+        self.desktop = has(win::Folder::Desktop);
+        self.start_menu = has(win::Folder::StartMenu);
+    }
+
     fn shortcut_dirs(&self) -> Vec<PathBuf> {
         if let Some(d) = &self.shortcuts_dir {
             return vec![d.clone()];
@@ -113,6 +124,15 @@ fn not_running(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Waits (up to `limit`) until VictoryX no longer runs from `dir`: an update started by the
+/// launcher, which closes itself right after.
+pub fn wait_until_closed(dir: &Path, limit: std::time::Duration) {
+    let until = std::time::Instant::now() + limit;
+    while not_running(dir).is_err() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 }
 
 /// Installs the payload's package into `t.dir`, with the uninstaller, the shortcuts and the

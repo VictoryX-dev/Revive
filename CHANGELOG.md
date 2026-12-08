@@ -18,6 +18,7 @@ This changelog follows the spirit of [Keep a Changelog](https://keepachangelog.c
 ### Added
 - **Installer:** `VictoryX-…-Setup.exe` installs VictoryX for your Windows user into `%LOCALAPPDATA%ProgramsVictoryX` (no administrator rights), with a VictoryX shortcut on the desktop and in the Start menu. Run it again to update in place. VictoryX appears in Windows' Apps list, where Uninstall removes it; your saves, settings and shader cache stay unless you tick them.
 - **VictoryX icon** on the launcher, the installer and their shortcuts.
+- **Update button:** the launcher asks GitHub for the newest release when it opens. When there is a newer build, **UPDATE TO r…** appears at the foot of the sidebar: one click downloads its installer, VictoryX closes, updates itself in its folder and opens again (settings, saves and cache stay; only the shortcuts you have are refreshed).
 
 ---
 
