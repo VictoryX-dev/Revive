@@ -13698,6 +13698,17 @@ pub(crate) fn presents_apart() -> bool {
     PRESENTS_APART.load(Ordering::Relaxed)
 }
 
+/// A reusable command list on [`PresentQueue`] for copying a presented frame
+/// into the swap chain's back buffer, with the fence value behind its last run
+/// and any source texture kept alive until that run completes.
+struct PresentCopySlot {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    list7: ID3D12GraphicsCommandList7,
+    done: u64,
+    held: Option<ID3D12Resource>,
+}
+
 /// The swap chain's own queue, and the fences that put it behind the graphics queue and tell
 /// when it is idle.
 struct PresentQueue {
@@ -13711,7 +13722,7 @@ struct PresentQueue {
     /// The lists that copy a present's picture into the swap chain's buffer here (the graphics
     /// queue may not write the buffers of a swap chain made on another queue), each with the
     /// value of `copied` behind its last run.
-    copies: Mutex<Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>>,
+    copies: Mutex<Vec<PresentCopySlot>>,
     copied: ID3D12Fence,
     copied_sent: std::sync::atomic::AtomicU64,
 }
@@ -13771,6 +13782,60 @@ impl Host {
         }
     }
 
+    /// Acquires a completed command list slot on `present_queue` (creating one if all are in flight),
+    /// releasing any source texture held by completed slots.
+    fn acquire_present_slot<'a>(
+        &self,
+        p: &'a PresentQueue,
+    ) -> Option<(std::sync::MutexGuard<'a, Vec<PresentCopySlot>>, usize)> {
+        // SAFETY: our fence.
+        let done = unsafe { p.copied.GetCompletedValue() };
+        let mut copies = p.copies.lock().unwrap_or_else(|e| e.into_inner());
+        let mut free = None;
+        for (i, slot) in copies.iter_mut().enumerate() {
+            if slot.done <= done {
+                slot.held = None;
+                if free.is_none() {
+                    free = Some(i);
+                }
+            }
+        }
+        let index = match free {
+            Some(i) => i,
+            None => {
+                // SAFETY: plain object creation.
+                let made = unsafe {
+                    (|| -> windows::core::Result<PresentCopySlot> {
+                        let allocator: ID3D12CommandAllocator =
+                            self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                        let list: ID3D12GraphicsCommandList =
+                            self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                        let list7: ID3D12GraphicsCommandList7 = list.cast()?;
+                        list.Close()?;
+                        Ok(PresentCopySlot {
+                            allocator,
+                            list,
+                            list7,
+                            done: 0,
+                            held: None,
+                        })
+                    })()
+                };
+                match made {
+                    Ok(slot) => {
+                        copies.push(slot);
+                        copies.len() - 1
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "swap chain: no list for the present's copy on its queue");
+                        return None;
+                    }
+                }
+            }
+        };
+        Some((copies, index))
+    }
+
     /// With the swap chain on the present queue: `stage`, the present's picture written on the
     /// graphics queue (left in the common state), copied into the swap chain's buffer `back`
     /// there, behind everything sent to the graphics queue. The graphics queue may not write the
@@ -13778,59 +13843,101 @@ impl Host {
     fn present_copy(&self, stage: &ID3D12Resource, back: &ID3D12Resource) {
         let Some(p) = &self.present_queue else { return };
         self.present_after_graphics();
-        // SAFETY: our fence.
-        let done = unsafe { p.copied.GetCompletedValue() };
-        let mut copies = p.copies.lock().unwrap_or_else(|e| e.into_inner());
-        let index = match copies.iter().position(|(_, _, value)| *value <= done) {
-            Some(i) => i,
-            None => {
-                // SAFETY: plain object creation.
-                let made = unsafe {
-                    (|| -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
-                        let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                        let list: ID3D12GraphicsCommandList =
-                            self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-                        list.Close()?;
-                        Ok((allocator, list))
-                    })()
-                };
-                match made {
-                    Ok((allocator, list)) => {
-                        copies.push((allocator, list, 0));
-                        copies.len() - 1
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "swap chain: no list for the present's copy on its queue");
-                        return;
-                    }
-                }
-            }
-        };
+        let Some((mut copies, index)) = self.acquire_present_slot(p) else { return };
         let value = p.copied_sent.fetch_add(1, Ordering::SeqCst) + 1;
-        let (allocator, list, last) = &mut copies[index];
+        let slot = &mut copies[index];
         // SAFETY: the list's last run has finished; our textures and the swap chain's buffer,
         // in the states the barriers name; the list is closed before it runs.
         let ran = unsafe {
             (|| -> windows::core::Result<()> {
-                allocator.Reset()?;
-                list.Reset(&*allocator, None)?;
-                list.ResourceBarrier(&[
+                slot.allocator.Reset()?;
+                slot.list.Reset(&slot.allocator, None)?;
+                slot.list.ResourceBarrier(&[
                     transition(stage, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
                     transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
                 ]);
-                list.CopyResource(back, stage);
-                list.ResourceBarrier(&[
+                slot.list.CopyResource(back, stage);
+                slot.list.ResourceBarrier(&[
                     transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
                     transition(stage, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
                 ]);
-                list.Close()?;
-                p.queue.ExecuteCommandLists(&[Some((&**list).clone())]);
+                slot.list.Close()?;
+                p.queue.ExecuteCommandLists(&[Some((&*slot.list).clone())]);
                 p.queue.Signal(&p.copied, value)
             })()
         };
         match ran {
-            Ok(()) => *last = value,
+            Ok(()) => slot.done = value,
             Err(e) => tracing::warn!(error = %e, "swap chain: the present's copy did not run on its queue"),
+        }
+    }
+
+    /// Single-copy fast path for presenting `shown` directly on `present_queue` when no
+    /// intermediate composition, overlay, scaling, or readback is needed. Eliminates the
+    /// staging texture, graphics-queue copy list, full `Host::submit`, and second full-res copy
+    /// while bracketing `GRAPHICS -> present_queue -> GRAPHICS` with GPU fences so the title's
+    /// next frame cannot overwrite `shown` before the copy completes.
+    fn present_copy_shown(&self, shown: &crate::resource::HostTexture, back: &ID3D12Resource) -> bool {
+        let Some(p) = &self.present_queue else { return false };
+        let Some((mut copies, index)) = self.acquire_present_slot(p) else { return false };
+        let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+        let slot = &mut copies[index];
+        // SAFETY: the slot's last run has finished; `shown` and `back` are live resources on this
+        // device; enhanced barriers bracket `shown` on this DIRECT queue and legacy barriers
+        // bracket `back`.
+        let recorded = unsafe {
+            (|| -> windows::core::Result<()> {
+                slot.allocator.Reset()?;
+                slot.list.Reset(&slot.allocator, None)?;
+                crate::barriers::record_textures7(&slot.list7, &read);
+                slot.list.ResourceBarrier(&[transition(
+                    back,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                slot.list.CopyResource(back, &shown.texture);
+                slot.list.ResourceBarrier(&[transition(
+                    back,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                )]);
+                crate::barriers::record_textures7(&slot.list7, &unread);
+                slot.list.Close()
+            })()
+        };
+        if let Err(e) = recorded {
+            tracing::warn!(error = %e, "swap chain: direct present copy record failed");
+            return false;
+        }
+        let after_val = p.after_sent.fetch_add(1, Ordering::SeqCst) + 1;
+        let copy_val = p.copied_sent.fetch_add(1, Ordering::SeqCst) + 1;
+        // Hold `submitted` only across the non-blocking GPU queue Signal/Wait/Execute calls so
+        // `GRAPHICS.Signal(after) -> present_queue -> GRAPHICS.Wait(copied)` is atomic relative
+        // to graphics submissions.
+        let ran = {
+            let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: our queues, fences, and closed command list.
+            unsafe {
+                (|| -> windows::core::Result<()> {
+                    self.queues[crate::queues::GRAPHICS].Signal(&p.after, after_val)?;
+                    p.queue.Wait(&p.after, after_val)?;
+                    p.queue.ExecuteCommandLists(&[Some((&*slot.list).clone())]);
+                    p.queue.Signal(&p.copied, copy_val)?;
+                    self.queues[crate::queues::GRAPHICS].Wait(&p.copied, copy_val)
+                })()
+            }
+        };
+        match ran {
+            Ok(()) => {
+                slot.done = copy_val;
+                slot.held = Some(shown.texture.clone());
+                self.card_sent(crate::queues::GRAPHICS);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "swap chain: direct present copy did not run on its queue");
+                false
+            }
         }
     }
 
@@ -13847,6 +13954,9 @@ impl Host {
         // SAFETY: our fence.
         while unsafe { p.idle.GetCompletedValue() } < value && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        for slot in p.copies.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+            slot.held = None;
         }
     }
 
@@ -13906,11 +14016,36 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    /// Lean direct-submit present lists on `GRAPHICS` (bypassing `Host::submit` and `Flight`
+    /// when diagnostics/cardzones are off), tracked by `ahead_fence` + optional overlay resources.
+    ahead_fast: Vec<(HostList, u64, Option<Vec<ID3D12Resource>>)>,
+    ahead_fence: ID3D12Fence,
+    ahead_sent: u64,
     hwnd: HWND,
     meter: Meter,
     /// With the swap chain on the present queue: per buffer, a texture of ours the present's
     /// list draws into instead, copied into the buffer there ([`Host::present_copy`]).
     stages: Vec<Option<ID3D12Resource>>,
+}
+
+impl Presenter {
+    /// Waits for all lean direct-submit present lists on `GRAPHICS` (at most 2 s) and releases
+    /// any held overlay resources before swap chain resize or window recreation.
+    fn wait_ahead(&mut self) {
+        if self.ahead_sent == 0 {
+            return;
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // SAFETY: our fence.
+        while unsafe { self.ahead_fence.GetCompletedValue() } < self.ahead_sent
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        for (_, _, held) in &mut self.ahead_fast {
+            *held = None;
+        }
+    }
 }
 
 /// The profiler's plots (`vx_tracy`), at each present: the frame's
@@ -15245,7 +15380,7 @@ impl Host {
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible
         // one stayed white: make the swap chain again for the current window.
-        if let Some(p) = presenter.as_ref()
+        if let Some(p) = presenter.as_mut()
             && !window_alive(p.hwnd)
         {
             tracing::warn!(
@@ -15255,6 +15390,7 @@ impl Host {
             );
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
+            p.wait_ahead();
             crate::dlssfg::before_resize();
             self.present_queue_idle();
             crate::slfg::resizing();
@@ -15276,6 +15412,7 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            p.wait_ahead();
             crate::dlssfg::before_resize();
             self.present_queue_idle();
             crate::slfg::resizing();
@@ -15326,6 +15463,33 @@ impl Host {
             // With the swap chain on the present queue the list draws into a texture of ours
             // instead, copied into the buffer there ([`Host::present_copy`]).
             let apart = presents_apart();
+            let lean_present = late()
+                && !read_now
+                && !crate::cardzones::layer_active()
+                && cfg!(not(feature = "diagnostics"));
+            // Fast path when FG is off and the title presents a single unscaled plane without
+            // overlay/readback: copy `shown` directly into `back` on `present_queue` once,
+            // skipping the staging texture, graphics-queue copy list, and full `Host::submit`.
+            if apart
+                && lean_present
+                && whole
+                && over.is_empty()
+                && !crate::overlay::shown()
+                && self.present_copy_shown(shown, &back)
+            {
+                {
+                    let _zone = vx_tracy::zone!("swap chain Present");
+                    if streamline {
+                        crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    }
+                    presented(p.swap_chain.Present(0, present_flags()));
+                    if streamline {
+                        crate::slfg::after_present();
+                    }
+                }
+                p.meter.frame(p.hwnd);
+                return Some(false);
+            }
             let target = if apart {
                 let i = index as usize;
                 if p.stages.len() <= i {
@@ -15342,7 +15506,23 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
-            let slot = if late() && !read_now {
+            let fast_slot = if lean_present {
+                let done = p.ahead_fence.GetCompletedValue();
+                for (_, sent, held) in &mut p.ahead_fast {
+                    if *sent <= done {
+                        *held = None;
+                    }
+                }
+                p.ahead_fast.iter().position(|(_, sent, _)| *sent <= done).or_else(|| {
+                    let list = self.new_list().ok()?;
+                    list.close();
+                    p.ahead_fast.push((list, 0, None));
+                    Some(p.ahead_fast.len() - 1)
+                })
+            } else {
+                None
+            };
+            let slot = if fast_slot.is_none() && late() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -15354,9 +15534,10 @@ impl Host {
             } else {
                 None
             };
-            let copy = match slot {
-                Some(i) => &p.ahead[i].0,
-                None => &p.copy,
+            let copy = match (fast_slot, slot) {
+                (Some(i), _) => &p.ahead_fast[i].0,
+                (None, Some(i)) => &p.ahead[i].0,
+                (None, None) => &p.copy,
             };
             copy.reset();
             let list = &copy.list;
@@ -15370,7 +15551,7 @@ impl Host {
                 read.extend(there);
                 unread.extend(from);
             }
-            crate::barriers::record_textures(list, &read);
+            crate::barriers::record_textures7(&copy.list7, &read);
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !whole || !over.is_empty();
@@ -15409,31 +15590,49 @@ impl Host {
             let overlay =
                 if crate::overlay::shown() { crate::overlay::record(self, list, &target, format, width, height) } else { None };
             #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
+            let probe = if slot.is_some() || fast_slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
-            crate::barriers::record_textures(list, &unread);
+            crate::barriers::record_textures7(&copy.list7, &unread);
             list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
             crate::cardzones::layer_close(list);
             copy.close();
-            let flown = match slot {
-                Some(i) => {
+            let flown = match (fast_slot, slot) {
+                (Some(i), _) => {
+                    p.ahead_sent += 1;
+                    let val = p.ahead_sent;
+                    let ran = {
+                        let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                        self.run_own(&p.ahead_fast[i].0.list, &p.ahead_fence, val)
+                    };
+                    if let Err(e) = ran {
+                        tracing::warn!(error = %e, "swap chain: direct present list submit failed");
+                    } else {
+                        p.ahead_fast[i].1 = val;
+                        p.ahead_fast[i].2 = overlay;
+                    }
+                    0
+                }
+                (None, Some(i)) => {
                     let flown = self.execute_own(copy);
                     p.ahead[i].1 = flown;
+                    if let Some(panel) = overlay {
+                        // Until the list that copies from it has run.
+                        retire(panel);
+                    }
                     flown
                 }
-                None => {
+                (None, None) => {
                     self.execute(&[copy]);
+                    if let Some(panel) = overlay {
+                        retire(panel);
+                    }
                     0
                 }
             };
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
-            if let Some(panel) = overlay {
-                // Until the list that copies from it has run.
-                retire(panel);
-            }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
@@ -15597,6 +15796,7 @@ impl Host {
             }
             let copy = self.new_list()?;
             copy.close();
+            let ahead_fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             tracing::info!(
                 width,
                 height,
@@ -15612,6 +15812,9 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
+                ahead_fast: Vec::new(),
+                ahead_fence,
+                ahead_sent: 0,
                 hwnd,
                 meter: Meter::new(),
                 stages: Vec::new(),
@@ -17406,5 +17609,184 @@ mod nvidia_driver_version_tests {
             Host::nvidia_driver_version_from_umd(0x0020_0000_0010_0680),
             61_664
         );
+    }
+}
+
+#[cfg(test)]
+mod present_bench_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_present_single_vs_double_copy() {
+        use std::time::Instant;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
+            D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
+            D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT,
+            D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12CreateDevice,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: standard D3D12 device creation for benchmark.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+
+        // SAFETY: valid queues, fences, allocators, lists, and 2560x1440 textures.
+        unsafe {
+            let gfx: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let pq: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                    ..Default::default()
+                })
+                .unwrap();
+            let after: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let copied: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 2560,
+                Height: 1440,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let make_tex = || {
+                let mut r: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut r,
+                    )
+                    .unwrap();
+                r.unwrap()
+            };
+            let shown = make_tex();
+            let stage = make_tex();
+            let back = make_tex();
+
+            let gfx_alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let gfx_list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &gfx_alloc, None)
+                .unwrap();
+            gfx_list.Close().unwrap();
+
+            let pq_alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let pq_list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &pq_alloc, None)
+                .unwrap();
+            pq_list.Close().unwrap();
+
+            let wait_for = |f: &ID3D12Fence, v: u64| {
+                while f.GetCompletedValue() < v {
+                    std::hint::spin_loop();
+                }
+            };
+
+            const FRAMES: u64 = 200;
+            let mut after_v = 0u64;
+            let mut copied_v = 0u64;
+
+            // Baseline: 2-copy path (GRAPHICS copies shown->stage, present_queue copies stage->back).
+            let t0 = Instant::now();
+            for _ in 0..FRAMES {
+                gfx_alloc.Reset().unwrap();
+                gfx_list.Reset(&gfx_alloc, None).unwrap();
+                gfx_list.ResourceBarrier(&[
+                    transition(&shown, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(&stage, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                gfx_list.CopyResource(&stage, &shown);
+                gfx_list.ResourceBarrier(&[
+                    transition(&stage, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+                    transition(&shown, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                ]);
+                gfx_list.Close().unwrap();
+                gfx.ExecuteCommandLists(&[Some((&*gfx_list).clone())]);
+                after_v += 1;
+                gfx.Signal(&after, after_v).unwrap();
+                pq.Wait(&after, after_v).unwrap();
+
+                pq_alloc.Reset().unwrap();
+                pq_list.Reset(&pq_alloc, None).unwrap();
+                pq_list.ResourceBarrier(&[
+                    transition(&stage, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                pq_list.CopyResource(&back, &stage);
+                pq_list.ResourceBarrier(&[
+                    transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
+                    transition(&stage, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                ]);
+                pq_list.Close().unwrap();
+                pq.ExecuteCommandLists(&[Some((&*pq_list).clone())]);
+                copied_v += 1;
+                pq.Signal(&copied, copied_v).unwrap();
+                wait_for(&copied, copied_v);
+            }
+            let two_copy_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            // Fast path: 1-copy direct present_queue (shown->back) + GRAPHICS->PQ->GRAPHICS fence.
+            let t1 = Instant::now();
+            for _ in 0..FRAMES {
+                pq_alloc.Reset().unwrap();
+                pq_list.Reset(&pq_alloc, None).unwrap();
+                pq_list.ResourceBarrier(&[
+                    transition(&shown, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                pq_list.CopyResource(&back, &shown);
+                pq_list.ResourceBarrier(&[
+                    transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
+                    transition(&shown, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                ]);
+                pq_list.Close().unwrap();
+                after_v += 1;
+                gfx.Signal(&after, after_v).unwrap();
+                pq.Wait(&after, after_v).unwrap();
+                pq.ExecuteCommandLists(&[Some((&*pq_list).clone())]);
+                copied_v += 1;
+                pq.Signal(&copied, copied_v).unwrap();
+                gfx.Wait(&copied, copied_v).unwrap();
+                wait_for(&copied, copied_v);
+            }
+            let one_copy_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+            eprintln!(
+                "Present 2560x1440 ({FRAMES} frames, real D3D12): 2-copy={two_copy_ms:.2} ms ({:.2} ms/f) -> \
+                 1-copy direct={one_copy_ms:.2} ms ({:.2} ms/f) ({:.2}x)",
+                two_copy_ms / FRAMES as f64,
+                one_copy_ms / FRAMES as f64,
+                two_copy_ms / one_copy_ms.max(1e-6),
+            );
+        }
     }
 }
