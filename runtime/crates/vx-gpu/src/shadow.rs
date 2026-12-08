@@ -1399,10 +1399,149 @@ unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx512bw() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let yes = std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw");
+            STATE.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
+            yes
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn changed_runs_avx512(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+        _mm512_cmpeq_epi8_mask, _mm512_cmpneq_epi8_mask, _mm512_loadu_si512,
+    };
+
+    let n = now.len().min(was.len());
+    let now_ptr = now.as_ptr();
+    let was_ptr = was.as_ptr();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < n {
+        'find_diff: {
+            // Skip equal bytes 128 at a time (2× unrolled 512-bit masks saturate dual load ports).
+            while i + 128 <= n {
+                // SAFETY: `i + 128 <= n <= now.len(), was.len()`, unaligned loads permitted.
+                let (m0, m1) = unsafe {
+                    let a0 = _mm512_loadu_si512(now_ptr.add(i).cast());
+                    let b0 = _mm512_loadu_si512(was_ptr.add(i).cast());
+                    let a1 = _mm512_loadu_si512(now_ptr.add(i + 64).cast());
+                    let b1 = _mm512_loadu_si512(was_ptr.add(i + 64).cast());
+                    (
+                        _mm512_cmpneq_epi8_mask(a0, b0),
+                        _mm512_cmpneq_epi8_mask(a1, b1),
+                    )
+                };
+                if (m0 | m1) == 0 {
+                    i += 128;
+                } else if m0 != 0 {
+                    i += m0.trailing_zeros() as usize;
+                    break 'find_diff;
+                } else {
+                    i += 64 + m1.trailing_zeros() as usize;
+                    break 'find_diff;
+                }
+            }
+            // Remaining < 128 bytes at end of buffer.
+            if i + 64 <= n {
+                // SAFETY: `i + 64 <= n <= now.len(), was.len()`.
+                let neq = unsafe {
+                    let a = _mm512_loadu_si512(now_ptr.add(i).cast());
+                    let b = _mm512_loadu_si512(was_ptr.add(i).cast());
+                    _mm512_cmpneq_epi8_mask(a, b)
+                };
+                if neq == 0 {
+                    i += 64;
+                } else {
+                    i += neq.trailing_zeros() as usize;
+                    break 'find_diff;
+                }
+            }
+            if i + 32 <= n {
+                // SAFETY: `i + 32 <= n <= now.len(), was.len()`.
+                let eq = unsafe {
+                    let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
+                    let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
+                    _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+                };
+                if eq == u32::MAX {
+                    i += 32;
+                } else {
+                    i += (!eq).trailing_zeros() as usize;
+                    break 'find_diff;
+                }
+            }
+            while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
+                i += 8;
+            }
+            while i < n && now[i] == was[i] {
+                i += 1;
+            }
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        'find_eq: {
+            // Skip differing bytes 64 at a time using AVX-512BW compare-to-mask.
+            while i + 64 <= n {
+                // SAFETY: `i + 64 <= n <= now.len(), was.len()`.
+                let eq = unsafe {
+                    let a = _mm512_loadu_si512(now_ptr.add(i).cast());
+                    let b = _mm512_loadu_si512(was_ptr.add(i).cast());
+                    _mm512_cmpeq_epi8_mask(a, b)
+                };
+                if eq == 0 {
+                    i += 64;
+                } else {
+                    i += eq.trailing_zeros() as usize;
+                    break 'find_eq;
+                }
+            }
+            if i + 32 <= n {
+                // SAFETY: `i + 32 <= n <= now.len(), was.len()`.
+                let eq = unsafe {
+                    let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
+                    let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
+                    _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+                };
+                if eq == 0 {
+                    i += 32;
+                } else {
+                    i += eq.trailing_zeros() as usize;
+                    break 'find_eq;
+                }
+            }
+            while i < n && now[i] != was[i] {
+                i += 1;
+            }
+        }
+        runs.push((first, i - first));
+    }
+    runs
+}
+
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
     {
-        if now.len().min(was.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        let n = now.len().min(was.len());
+        if n >= 64 && has_avx512bw() {
+            // SAFETY: runtime AVX-512F/BW feature check succeeded above.
+            return unsafe { changed_runs_avx512(now, was) };
+        }
+        if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime AVX2 feature check succeeded above.
             return unsafe { changed_runs_avx2(now, was) };
         }
@@ -5019,33 +5158,47 @@ mod tests {
 
     #[test]
     fn changed_runs_matches_scalar_across_edge_cases_and_fuzz() {
-        // Empty, short, and exact-boundary lengths.
-        for len in [0usize, 1, 7, 8, 15, 31, 32, 33, 63, 64, 65, 95, 96, 128, 257] {
+        let verify = |a: &[u8], b: &[u8]| {
+            let want = changed_runs_scalar(a, b);
+            assert_eq!(changed_runs(a, b), want);
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    assert_eq!(unsafe { changed_runs_avx2(a, b) }, want);
+                }
+                if has_avx512bw() {
+                    assert_eq!(unsafe { changed_runs_avx512(a, b) }, want);
+                }
+            }
+            want
+        };
+
+        // Empty, short, and exact-boundary lengths (32/64/128/256-byte edges).
+        for len in [0usize, 1, 7, 8, 15, 31, 32, 33, 63, 64, 65, 95, 96, 127, 128, 129, 191, 192, 193, 255, 256, 257] {
             let a = vec![0x5Au8; len];
             let b = vec![0x5Au8; len];
-            assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
+            verify(&a, &b);
 
             let c = vec![0xA5u8; len];
-            assert_eq!(changed_runs(&a, &c), changed_runs_scalar(&a, &c));
+            verify(&a, &c);
         }
 
-        // Single-byte diff at every offset 0..72 and unaligned sub-slice offsets 0..32.
-        let base = vec![0x11u8; 104];
-        for start in 0..32 {
-            let a = &base[start..start + 72];
-            for pos in 0..72 {
+        // Single-byte diff at every offset 0..160 and unaligned sub-slice offsets 0..64.
+        let base = vec![0x11u8; 224];
+        for start in 0..64 {
+            let a = &base[start..start + 160];
+            for pos in 0..160 {
                 let mut b = a.to_vec();
                 b[pos] ^= 0xFF;
-                assert_eq!(changed_runs(a, &b), changed_runs_scalar(a, &b));
-                assert_eq!(changed_runs(a, &b), vec![(pos, 1)]);
+                assert_eq!(verify(a, &b), vec![(pos, 1)]);
             }
         }
 
         // Unequal slice lengths: must stop at min(now.len(), was.len()).
         let short = vec![1u8; 40];
-        let long = vec![2u8; 96];
-        assert_eq!(changed_runs(&short, &long), changed_runs_scalar(&short, &long));
-        assert_eq!(changed_runs(&long, &short), changed_runs_scalar(&long, &short));
+        let long = vec![2u8; 196];
+        verify(&short, &long);
+        verify(&long, &short);
 
         // Deterministic fuzz across 4 KiB buffers with sparse, dense, and alternating runs.
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -5056,7 +5209,7 @@ mod tests {
             seed
         };
         for case in 0..64 {
-            let len = 4096 - (case % 33);
+            let len = 4096 - (case % 65);
             let mut a = vec![0u8; len];
             for byte in &mut a {
                 *byte = (next() & 0xFF) as u8;
@@ -5064,10 +5217,10 @@ mod tests {
             let mut b = a.clone();
             match case % 4 {
                 0 => {
-                    // Sparse 1..64 byte runs.
+                    // Sparse 1..96 byte runs.
                     for _ in 0..12 {
                         let off = (next() as usize) % len;
-                        let run = 1 + ((next() as usize) % 64).min(len - off);
+                        let run = (1 + (next() as usize) % 96).min(len - off);
                         for j in off..off + run {
                             b[j] ^= 1;
                         }
@@ -5083,8 +5236,8 @@ mod tests {
                     }
                 }
                 2 => {
-                    // Long contiguous diff crossing multiple 32-byte boundaries.
-                    let off = 17 + (case % 31);
+                    // Long contiguous diff crossing multiple 64/128-byte boundaries.
+                    let off = 17 + (case % 63);
                     let end = (len - 19).max(off);
                     for j in off..end {
                         b[j] = b[j].wrapping_add(1);
@@ -5094,7 +5247,80 @@ mod tests {
                     // Identical buffer (hot unchanged-page fast path).
                 }
             }
-            assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
+            verify(&a, &b);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "benchmark"]
+    fn changed_runs_avx2_vs_avx512_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        assert!(has_avx512bw(), "host CPU lacks AVX-512BW");
+
+        fn bench(iters: usize, mut f: impl FnMut()) -> f64 {
+            let mut samples = [0f64; 15];
+            f();
+            for s in &mut samples {
+                let t = Instant::now();
+                for _ in 0..iters {
+                    f();
+                }
+                *s = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            }
+            samples.sort_by(f64::total_cmp);
+            samples[7]
+        }
+
+        eprintln!(
+            "{:<26} {:>10} {:>10} {:>10} {:>10} {:>8}",
+            "case", "avx2 us", "avx512 us", "avx2 GB/s", "512 GB/s", "speedup"
+        );
+        for &(label, size, mode, iters) in &[
+            ("4 KiB unchanged", 4 << 10, 0u8, 4096usize),
+            ("64 KiB unchanged", 64 << 10, 0, 512),
+            ("1 MiB unchanged", 1 << 20, 0, 64),
+            ("4 MiB unchanged", 4 << 20, 0, 16),
+            ("64 KiB sparse (8 runs)", 64 << 10, 1, 256),
+            ("1 MiB sparse (32 runs)", 1 << 20, 1, 32),
+            ("64 KiB all-changed", 64 << 10, 2, 256),
+            ("1 MiB all-changed", 1 << 20, 2, 32),
+        ] {
+            let a = vec![0x3Cu8; size];
+            let mut b = a.clone();
+            if mode == 1 {
+                let stride = (size / 32).max(256);
+                let mut p = 13;
+                while p + 48 < size {
+                    for x in &mut b[p..p + 48] {
+                        *x ^= 0xFF;
+                    }
+                    p += stride;
+                }
+            } else if mode == 2 {
+                b.fill(0xC3);
+            }
+            assert_eq!(
+                unsafe { changed_runs_avx2(&a, &b) },
+                unsafe { changed_runs_avx512(&a, &b) }
+            );
+            let t2 = bench(iters, || {
+                black_box(unsafe { changed_runs_avx2(black_box(&a), black_box(&b)) });
+            });
+            let t5 = bench(iters, || {
+                black_box(unsafe { changed_runs_avx512(black_box(&a), black_box(&b)) });
+            });
+            let gb = size as f64 / (1024.0 * 1024.0 * 1024.0);
+            eprintln!(
+                "{:<26} {:>10.3} {:>10.3} {:>10.2} {:>10.2} {:>7.2}x",
+                label,
+                t2,
+                t5,
+                gb / (t2 * 1e-6),
+                gb / (t5 * 1e-6),
+                t2 / t5
+            );
         }
     }
 }
