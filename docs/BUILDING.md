@@ -2,22 +2,23 @@
 
 # Building VictoryX
 
-![Rust](https://img.shields.io/badge/Rust-1.98.1%20(Edition%202024)-6552FE?style=for-the-badge&logo=rust&logoColor=white)
-![Platform](https://img.shields.io/badge/Platform-Windows%20x64-6552FE?style=for-the-badge)
+![Rust](https://img.shields.io/badge/Rust-1.98.1%20(Edition%202024)-E21224?style=for-the-badge&logo=rust&logoColor=white)
+![Platform](https://img.shields.io/badge/Platform-Windows%20x64-E21224?style=for-the-badge)
 
 </div>
 
-This guide covers building the runtime (`runtime/`, `victory.exe`) and the launcher (`launcher/`, `victoryx.exe`) from source on Windows, the compiled replacement shaders, and packaging.
+This guide covers building the runtime (`runtime/`, `victory.exe`), the desktop launcher (`launcher/`, `victoryx.exe`), the compiled replacement shaders, and release packages (`.msi` installer and `.zip` archives) on Windows.
 
 ---
 
 ## Prerequisites
 
 - **OS:** Windows 10 or 11, x64.
-- **Rust:** the toolchain pinned in `runtime/rust-toolchain.toml` (1.98.1, `rustfmt`, `clippy`, target `x86_64-pc-windows-msvc`); `rustup` installs it on the first `cargo` call in `runtime/`. The manifests declare edition 2024 and `rust-version = "1.88"`. CI and packages use the pinned toolchain for both workspaces (`scripts/ci-toolchain.ps1`).
-- **Visual Studio Build Tools** with the C++ desktop workload: the linker, the Windows SDK, and the C++ compiler `vx-gpu/build.rs` uses for D3D12 Memory Allocator.
-- **dxc:** `apps/victory/build.rs` compiles the replacement shaders and fails the build if one fails. It uses the dxc named by `DXC`, else the newest in the Windows Kits, else `dxc` on `PATH`.
-- **Git** and **PowerShell** (Windows PowerShell 5.1 is enough for `package.ps1` and `ci.ps1`).
+- **Rust:** Toolchain pinned in `runtime/rust-toolchain.toml` (`1.98.1`, `rustfmt`, `clippy`, target `x86_64-pc-windows-msvc`). `rustup` installs it automatically on the first `cargo` call in `runtime/`. Manifests declare edition 2024 and `rust-version = "1.89"`. CI and release workflows install it via `scripts/ci-toolchain.ps1`.
+- **Visual Studio 2022 Build Tools** (Desktop development with C++): MSVC linker, Windows SDK, and C/C++ compilers used by `vx-gpu/build.rs` (D3D12 Memory Allocator), `libdeflate-sys`, and `mimalloc`.
+- **DXC:** `runtime/apps/victory/build.rs` compiles the replacement shaders using `DXC` if set, else the newest Windows Kits `dxc.exe`, else `dxc` on `PATH`. Shipped release packages pin Microsoft DirectXShaderCompiler **1.8.2502**.
+- **.NET SDK (8/9/10):** Required to build the standard Windows Installer (`.msi`) via `packaging/msi/VictoryX.wixproj` (`WixToolset.Sdk` 5.0.2, restored automatically from NuGet). Not needed if building only binaries or passing `-NoMsi` to `package.ps1`.
+- **Git** and **PowerShell** (Windows PowerShell 5.1 or PowerShell 7+).
 
 ---
 
@@ -25,12 +26,13 @@ This guide covers building the runtime (`runtime/`, `victory.exe`) and the launc
 
 | Workspace | Profile | Settings | Use |
 | :--- | :--- | :--- | :--- |
-| `runtime/` | `release` | `lto = "thin"`, `debug = "line-tables-only"` | Packages and benchmarks |
-| `runtime/` | `diag` | inherits `release`, own folder | With `--features diagnostics` (debug logs, debugging switches) |
-| `runtime/` | `tracy` | inherits `release`, own folder | With `--features tracy` (a Tracy profiler client, `vx-tracy`) |
-| `launcher/` | `release` | `opt-level = 3`, `lto = "thin"`, `codegen-units = 4`, `strip = true` | The launcher |
+| `runtime/` | `release` | `lto = "thin"`, `codegen-units = 1`, `debug = "line-tables-only"` | Release packages and benchmarks (release workflow overrides `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8` for parallel ThinLTO) |
+| `runtime/` | `fast` | `lto = false`, `codegen-units = 64`, `incremental = true` | Fast local iteration (`scripts\dev-build.ps1`) — never for benchmarks or shipping |
+| `runtime/` | `diag` | inherits `release`, separate target dir | With `--features diagnostics` (debug logs and debugging switches) |
+| `runtime/` | `tracy` | inherits `release`, separate target dir | With `--features tracy` (Tracy profiler client, `vx-tracy`) |
+| `launcher/` | `release` | `opt-level = 3`, `lto = "thin"`, `codegen-units = 4`, `strip = true`, `+crt-static` | Desktop launcher (`victoryx.exe`) |
 
-The launcher is its own workspace (`[workspace]` in `launcher/Cargo.toml`), so its GUI dependencies (`eframe`/`egui` 0.37) stay out of the runtime's. It compiles `runtime/crates/vx-game/src/settings.rs` into itself, so build it from a full checkout.
+`launcher/` is its own Cargo workspace (`[workspace]` in `launcher/Cargo.toml`) so GUI dependencies stay out of `runtime/`. Because it compiles `runtime/crates/vx-game/src/settings.rs`, build from a complete checkout.
 
 ---
 
@@ -46,60 +48,79 @@ cd ..\launcher
 cargo build --release --locked                                         # target\release\victoryx.exe
 ```
 
-Check what you built: `victory.exe build-info` prints `version`, `commit`, `profile`, `features` and `rustc`; `victory.exe --version` prints `victoryx-runtime …`, which the launcher checks before it starts a run.
+Verify your build:
+- `victory.exe build-info` prints `version`, `commit`, `profile`, `features`, and `rustc`.
+- `victory.exe --version` prints `victoryx-runtime …` (checked by the launcher before starting).
 
-For trying a change in the game: `scripts\dev-build.ps1` builds with the `fast` profile (no cross-crate LTO, incremental) into `dist\dev`, with the launcher and the build's compiled replacement shaders (`-ShaderReplaceDir` takes a release package's instead). Not for benchmarks or sharing.
-
----
-
-## The replacement shaders
-
-The runtime does not start without its compiled replacement shaders (`runtime/shaders/replace/*.hlsl`, 87 programs; the contract is in that folder's `README.md`).
-
-- **In a build tree:** `cargo build` compiles each source to `runtime\target\shader-replace\<hash>.<stage>.dxil` (validated, reflection stripped), and those that include `view_heap_layout.hlsli` a second time into `heap-2097152\` for the wide descriptor heap; it copies the `.views` and `.interface` files beside them. The runtime looks for `shader-replace\` beside `victory.exe`, one folder above it and two folders above it, so `target\release\victory.exe` (and `target\x86_64-pc-windows-msvc\release\victory.exe`) finds the build's `target\shader-replace`.
-- **In a package:** `shader-replace\` beside `victory.exe`. `VICTORYX_SHADER_REPLACE=<folder>` names another.
-- **For packages, use the release's folder.** The shipped containers were compiled with dxc 1.8.2502; `package.ps1` notes that a build with another dxc gave containers the card hung on, and dxc 1.9 output has not been validated. Every release package carries a ready `shader-replace\` folder (87 programs in both heap layouts) that can be passed to `-ShaderReplaceDir`.
+For fast local gameplay testing: `scripts\dev-build.ps1` builds with `--profile fast` into `dist\dev` alongside the launcher and replacement shaders (`-ShaderReplaceDir` can reuse a release package's shader folder).
 
 ---
 
-## A package (`scripts/package.ps1`)
+## Replacement shaders
 
-`package.ps1` is the one packaging procedure. It requires a clean Git tree under `launcher/`, `runtime/`, `packaging/` and `scripts/`, runs `cargo build --release -p victory` (`--features diagnostics` with `-Diagnostic`) in `runtime/` and `cargo build --release` in `launcher/`, checks `victory build-info` against the version, commit, profile and features asked for, and writes `<OutDir>\<Name>\`, `<Name>.zip` and `<Name>-Setup.exe` (default `dist\`). The Setup is the launcher crate's `victoryx-setup.exe` with the ZIP appended (`launcher/src/setup/`): it installs the package for the user into `%LOCALAPPDATA%\Programs\VictoryX`, with desktop and Start menu shortcuts and an uninstaller in Windows' Apps list.
+The runtime requires its compiled replacement shaders (`runtime/shaders/replace/*.hlsl`; see that folder's `README.md` for the binding contract):
+
+- **In a build tree:** `cargo build` invokes `apps/victory/build.rs`, compiling each shader into `runtime\target\shader-replace\<hash>.<stage>.dxil` (validated, reflection and debug info stripped), plus `heap-2097152\` variants for shaders including `view_heap_layout.hlsli` and `nvidia-od\` variants where required, and copies `.views`/`.interface` files beside them. `victory.exe` automatically checks `shader-replace\` beside itself and up to two parent folders (finding `target\shader-replace`).
+- **In a package:** `shader-replace\` sits beside `victory.exe` (or override with `VICTORYX_SHADER_REPLACE=<folder>`).
+- **Pinned release DXC:** Official packages compile replacement shaders with pinned **DXC 1.8.2502** (fetched and SHA-256-verified by `scripts/fetch-third-party.ps1`), because other DXC versions previously emitted containers that caused GPU hangs.
+
+---
+
+## Packaging (`scripts/package.ps1`)
+
+`scripts/package.ps1` is the single packaging procedure. It requires a clean Git tree under `launcher/`, `runtime/`, `packaging/`, and `scripts/`, builds `victory.exe` and `victoryx.exe` with remapped source/toolchain paths (`--remap-path-prefix` + `/PDBALTPATH:%_PDB%`), verifies `victory build-info`, stages `<OutDir>\<Name>\`, writes `<Name>.zip`, and builds the standard Windows Installer `<Name>.msi` via `dotnet build packaging\msi\VictoryX.wixproj` (skip with `-NoMsi`).
 
 ```powershell
-.\scripts\package.ps1 -Version 1.0                                    # a check package (no shaders, no third-party parts)
-.\scripts\package.ps1 -Version 1.0 -ShaderReplaceDir "<shader-replace folder>" `
+# Check package (no shaders or third-party binaries)
+.\scripts\package.ps1 -Version 1.0
+
+# Full shippable package (ZIP + MSI)
+.\scripts\package.ps1 -Version 1.0 `
+    -ShaderReplaceDir "<shader-replace folder>" `
     -WithFidelityFx -FidelityFxDir "<FidelityFX SDK DLLs>" `
     -WithAgilitySdk -AgilitySdkDir "<unpacked Microsoft.Direct3D.D3D12>" `
+    -WithSdl -SdlDir "<unpacked SDL3 win32-x64>" `
     -WithMsvcRuntime
 ```
 
 | Parameter | What it adds |
 | :--- | :--- |
-| `-ShaderReplaceDir` (or `VICTORYX_SHADER_REPLACE`) | `shader-replace\`; the script checks one `.dxil` per source in both heap layouts |
-| `-WithFidelityFx -FidelityFxDir` | `fidelityfx\`: AMD's four signed DX12 DLLs and AMD's licence |
-| `-WithAgilitySdk -AgilitySdkDir` | `D3D12\D3D12Core.dll` and Microsoft's licence; its SDK version must match `apps/victory/src/agility.rs` |
+| `-ShaderReplaceDir` (or `VICTORYX_SHADER_REPLACE`) | `shader-replace\` (verified: one `.dxil` per source in both heap layouts) |
+| `-WithFidelityFx -FidelityFxDir` | `fidelityfx\`: AMD's four signed DX12 DLLs and `LICENSE-AMD-FidelityFX.md` |
+| `-WithAgilitySdk -AgilitySdkDir` | `D3D12\D3D12Core.dll` and Microsoft's licence; exported `D3D12SDKVersion` must match `apps/victory/src/agility.rs` |
+| `-WithSdl -SdlDir` | `SDL3.dll` and `LICENSE-SDL3.txt` (zlib licence) |
 | `-WithMsvcRuntime [-MsvcRuntimeDir]` | `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll` from Visual Studio's redistributable folder |
+| `-NoMsi` | Skip building `<Name>.msi` (used for Diagnostic packages) |
+| `-SkipLauncherBuild` | Reuse an already-built `victoryx.exe` (used on the Diagnostic pass of `-Configuration Both`) |
 
-- **A package with any third-party part refuses to build without the shaders.** Without shaders and third-party parts it builds a check package only (CI's dry run); its `THIRD-PARTY-BINARIES.txt` says the runtime needs the shaders.
-- The DLLs' Authenticode signatures are checked (AMD, Microsoft).
-- **Paths are remapped:** `--remap-path-prefix` for the user's home, the checkout, cargo's and rustup's homes and the target folder, and `/PDBALTPATH:%_PDB%`, so the executables embed no builder paths.
-- A package holds `victory.exe`, `victoryx.exe`, the parts above, `READ-ME-FIRST.txt`, `LICENSE.txt`, `NOTICE`, `CREDITS.md`, `THIRD_PARTY_NOTICES.md`, the exact source as `source-<commit>.zip` (the GPL requires it), `THIRD-PARTY-BINARIES.txt` and `MANIFEST.txt` (SHA-256 of every file).
+Every package includes `victory.exe`, `victoryx.exe`, `READ-ME-FIRST.txt`, `LICENSE.txt`, `NOTICE`, `CREDITS.md`, `THIRD_PARTY_NOTICES.md`, `THIRD-PARTY-BINARIES.txt`, `source-<commit>.zip` (exact GPL source archive), and `MANIFEST.txt` (SHA-256 of every file). Authenticode signatures are verified on AMD and Microsoft DLLs; a package with any third-party binaries refuses to build without `-ShaderReplaceDir`.
 
 ---
 
-## Release packages (`scripts/build-release.ps1`)
+## Release packages & GitHub Releases (`scripts/build-release.ps1`)
 
-`build-release.ps1` wraps `package.ps1` for CI and releases: `-Configuration Release|Diagnostic|Both`, version `dev-YYYY.MM.DD-<run>-<short commit>` by default, outputs `VictoryX-AMD-<version>.zip` (and `-diagnostic-`), a `.sha256` each, `SHA256SUMS.txt` and `build-summary.txt`. It passes `-ShaderReplaceDir` through and validates every ZIP: only what `packaging/allowlist.txt` allows, `MANIFEST.txt` checksums, and the restricted-content scan of the repository and of the unpacked content. `-Validate <zip>` re-checks existing ZIPs.
+`scripts/build-release.ps1` wraps `package.ps1` for CI and releases (`-Configuration Release|Diagnostic|Both`):
+- Produces `VictoryX-AMD-<version>.msi` (Release only), `VictoryX-AMD-<version>.zip`, `VictoryX-AMD-diagnostic-<version>.zip`, individual `.sha256` files, `SHA256SUMS.txt`, and `build-summary.txt`.
+- Validates every ZIP against `packaging/allowlist.txt`, verifies every `MANIFEST.txt` checksum, and runs `scripts/check-restricted.ps1` on both the repository and the unpacked package contents.
 
-`scripts/fetch-third-party.ps1` downloads the FidelityFX DLLs (AMD's GPUOpen releases, repository variable `FIDELITYFX_SDK_URL`) and the Agility SDK (nuget.org), each checked against the SHA-256 in `packaging/third-party.txt`. They never enter the repository.
+`scripts/fetch-third-party.ps1` downloads and SHA-256-verifies (against `packaging/third-party.txt`):
+- **AMD FidelityFX SDK 2.4.0** (`FIDELITYFX_SDK_URL`)
+- **Microsoft D3D12 Agility SDK 1.620.2** (`AGILITY_SDK_VERSION`)
+- **SDL3 3.4.22** (`SDL3_VERSION`)
+- **Microsoft DirectXShaderCompiler 1.8.2502** (`DXC_URL`)
 
-### Releases on GitHub
+### Automated GitHub releases
 
-`.github/workflows/release.yml` builds packages with FidelityFX and the Agility SDK but has no source for the compiled replacement shaders, so `package.ps1` stops it: **the release workflow cannot publish packages at present.** Test builds are published by hand on the Releases page. Stable releases stay under manual maintainer approval ([GOVERNANCE.md](GOVERNANCE.md)).
+`.github/workflows/release.yml` runs automatically on every successful `CI` run for a push to `main`:
+1. Restores or fetches the pinned third-party binaries and DXC 1.8.2502.
+2. Restores or compiles the replacement shaders with DXC 1.8.2502.
+3. Builds and validates Release (`.msi` + `.zip`) and Diagnostic (`.zip`) packages.
+4. Publishes a `dev-YYYY.MM.DD-<run>-<sha>` pre-release on GitHub Releases (which the launcher's Update button picks up automatically).
+
+Stable releases (`vMAJOR.MINOR.PATCH`) are triggered manually via `workflow_dispatch` or a `v*.*.*` tag and require maintainer approval in the `stable-release` environment ([GOVERNANCE.md](GOVERNANCE.md)).
 
 ---
 
 ## First start
 
-A new build, a new cache folder or a graphics driver update makes the runtime compile every pipeline once at the menu, with input held (about 6.5 minutes on the reference system, 16 threads; longer with fewer cores). The launcher's *First start* page explains it and offers *Rebuild pipelines*. Caches live under `%LOCALAPPDATA%\VictoryX\game\cache` when started through the launcher.
+A new build, empty cache folder, or graphics driver update compiles every pipeline once at the menu while input is held (~6.5 minutes on the 16-thread reference system; longer on fewer cores). Subsequent starts take seconds. Caches live under `%LOCALAPPDATA%\VictoryX\game\cache`.

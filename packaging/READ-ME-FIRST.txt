@@ -1,12 +1,13 @@
-VictoryX AMD ({HASH}): test build
-=================================
+VictoryX AMD ({HASH}): release package
+======================================
 
-VictoryX is a launcher plus the VictoryX runtime, a GPL compatibility
-layer that runs an Xbox Series dump on Windows. The game's own code runs
-natively on the CPU. The runtime follows the game's own memory and texture
-events instead of watching memory page by page, which is where its speed
-comes from. FSR 4 upscaling and FSR frame generation
-use AMD's own PC FidelityFX DLLs.
+VictoryX is a desktop launcher (victoryx.exe) plus the VictoryX runtime
+(victory.exe), a GPL-3.0-or-later compatibility layer that runs a compatible
+Xbox Series dump natively on Windows. Title code executes natively on the CPU,
+and the runtime follows the title's own memory and texture events rather than
+watching memory page by page. AMD FSR 4 / FSR 3.1 upscaling and smooth FSR
+frame generation (presented on a dedicated swap-chain queue) use AMD's signed
+PC FidelityFX DLLs.
 
 This package contains NO game files. You need your own complete dump (the
 folder with the title's main executable and its archives).
@@ -14,69 +15,73 @@ folder with the title's main executable and its archives).
 
 What you need
 -------------
-- Windows 10/11 x64, a CPU with AVX2, and a current GPU driver.
+- Windows 10 (1909+ updated) or Windows 11 x64, a CPU with AVX2 (x86-64-v3),
+  and a current GPU driver.
 - Nothing extra for DirectX: Microsoft's D3D12 Agility SDK runtime
   ({AGILITY_VERSION}) is included in the "D3D12" folder. Keep it next to
-  victory.exe. It is Microsoft's file, unchanged, under Microsoft's license
+  victory.exe. It is Microsoft's file, unchanged, under Microsoft's licence
   in D3D12\LICENSE-Microsoft-D3D12-Agility-SDK.txt.
-- A DirectX 12 GPU with Shader Model 6.6, mesh shaders and, for ray
-  tracing, DXR 1.1. AMD RDNA 2/3/4 and recent NVIDIA work. FSR 4 needs an
+- A DirectX 12 GPU with Shader Model 6.6, mesh shaders and, for ray tracing,
+  DXR 1.1. AMD RDNA 2/3/4 and recent NVIDIA GPUs work. FSR 4 needs an AMD
   RX 9000 card; other cards get FSR 3.1.
-- RAM: 16 GB with the Windows page file on (on an SSD); 32 GB is more
-  comfortable.
-- VRAM: Series X profile for 16 GB cards and up, Series S profile for
-  8-12 GB cards (the launcher picks it for you).
-- About 6 GB free on C: for the pipeline cache, which goes to
-  %LOCALAPPDATA%\VictoryX\game\cache, and the game on an SSD.
-- The Microsoft Visual C++ runtime DLLs are included next to victory.exe.
+- RAM: 16 GB minimum with the Windows page file enabled on an SSD; 32 GB is
+  recommended.
+- VRAM: Series X profile for 16 GB+ cards, Series S profile for 8-12 GB cards
+  (selected automatically by the launcher).
+- About 6 GB free on C: for the pipeline cache in
+  %LOCALAPPDATA%\VictoryX\game\cache, and the game dump on an SSD.
+- Microsoft Visual C++ runtime DLLs and SDL3.dll (for Switch Pro, 8BitDo and
+  generic controllers; DualSense/DualShock 4 use VictoryX's native HID driver
+  for adaptive triggers, light bar and haptics) are included beside victory.exe.
 - Nothing extra for FSR: AMD's signed FidelityFX DLLs (AMD FSR SDK
   {FFX_VERSION}) are included in the "fidelityfx" folder. They are AMD's
-  files, unchanged, under AMD's license in
+  files, unchanged, under AMD's licence in
   fidelityfx\LICENSE-AMD-FidelityFX.md.
   Source: https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
 
 
 How to run
 ----------
-1. Unzip anywhere and keep all files together. Run from a normal window,
-   not as administrator.
-2. Start victoryx.exe.
-3. The first time, the launcher offers to bring over your saves (and, to
-   skip a long first start, the pipeline cache) from an earlier install of the
-   runtime.
-4. LAUNCH tab: pick your dump's main executable, then LAUNCH.
-5. The first start compiles the game's pipelines: a counter at the top of
-   the window counts to 100%, and input is held until it is done. This
-   takes 5-15 minutes once (about 6 on a 16-thread CPU); later starts take seconds. After a GPU driver
-   update it happens once more.
-6. In game:
-   F10  VictoryX settings menu (picture, upscaler, frame generation,
-        controls, start options). Changes are kept for the next start.
-   F9   performance panel (frame rate, 1% lows, GPU, VRAM, RAM).
-   Ray tracing is on whenever the GPU supports it.
+- If you installed via the .msi installer, start VictoryX from the Desktop or
+  Start Menu shortcut.
+- If you are using the portable .zip, extract all files together into a normal
+  folder (do not run as administrator) and start victoryx.exe.
+1. On the first start, the walkthrough guides you to select your dump's main
+   executable and optionally import saves/caches from an earlier install.
+2. On the Play page, pick ★ Best preset or Recommended for my PC if desired,
+   then press PLAY GAME.
+3. The first start compiles every pipeline once (a progress counter appears at
+   the top of the window while input is held): ~6-15 minutes depending on CPU
+   threads (about 6.5 minutes on a 16-thread CPU). Later starts take seconds.
+   Pipelines rebuild once after a GPU driver update or runtime shader change.
+4. In game:
+   F10  VictoryX settings menu (picture, upscaler, frame generation, controls,
+        start options). Changes are saved for future sessions.
+   F9   Performance overlay (FPS, 1% / 0.1% lows, GPU, VRAM, RAM).
+   Ray tracing is enabled automatically whenever the GPU supports it.
+5. Updates: the launcher checks GitHub Releases on startup and offers a
+   one-click UPDATE button whenever a newer .msi release is available.
 
 
 Known issues in this build
 --------------------------
-- Short hitches when the camera moves fast into areas not loaded yet.
-- Frame generation doubles the frames shown; it makes motion smoother, not
-  more responsive.
-- Saves from older VictoryX or ReVIctory builds are not supported.
+- Short hitches can occur when moving rapidly into areas not streamed yet.
+- Frame generation doubles displayed smoothness via a dedicated present queue
+  but does not reduce base input latency.
+- Saves from builds before 2026.12.06-r4 are not compatible.
 
 
-Please send back
+Reporting issues
 ----------------
-- Your CPU, GPU, RAM, driver version, and monitor resolution.
-- A few screenshots with the F9 panel visible.
-- The run log the launcher shows: %LOCALAPPDATA%\VictoryX\logs\run-*.log
-  (the newest one).
-- How long you played, and whether it crashed or you closed it yourself.
+Use the launcher's "Fix Problems" -> "Zip logs for a report" button (it bundles
+your newest run logs and settings with your user and computer names removed),
+and include your CPU, GPU, RAM, driver version, and monitor resolution.
 
 
-License
+Licence
 -------
 GPL-3.0-or-later (LICENSE.txt). The full source of this exact build is in
-source-{HASH}.zip. The origin of the runtime and every
-upstream project and its licence are listed in NOTICE, CREDITS.md and
-THIRD_PARTY_NOTICES.md. Not affiliated
-with or endorsed by any title's developer or publisher.
+source-{HASH}.zip. Upstream attribution and third-party licences are listed in
+NOTICE, CREDITS.md, THIRD_PARTY_NOTICES.md and THIRD-PARTY-BINARIES.txt.
+Not affiliated with or endorsed by Microsoft, Xbox, or any title's developer
+or publisher.

@@ -28,7 +28,7 @@
 
 ## Switches
 
-<!-- New behaviour goes behind a VICTORY_* switch that is off by default, so the current behaviour stays the fallback. Name it, and add its row to runtime/docs/victoryx-switches.md. -->
+<!-- New behaviour goes behind a VICTORYX_* switch that is off by default, so the current behaviour stays the fallback. Name it, and add its row to runtime/docs/environment-variables.md. -->
 
 ## Checklist
 

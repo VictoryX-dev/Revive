@@ -2,7 +2,7 @@
 
 # Security Policy
 
-![Disclosure](https://img.shields.io/badge/Disclosure-GitHub%20Security%20Advisories-6552FE?style=for-the-badge)
+![Disclosure](https://img.shields.io/badge/Disclosure-GitHub%20Security%20Advisories-E21224?style=for-the-badge)
 ![Status](https://img.shields.io/badge/Status-Experimental%20Runtime-F59E0B?style=for-the-badge)
 
 </div>

@@ -2,84 +2,75 @@
 
 # Known Issues
 
-![Honesty](https://img.shields.io/badge/Evidence-Explicitly%20Classed-6552FE?style=for-the-badge)
+![Honesty](https://img.shields.io/badge/Evidence-Explicitly%20Classed-E21224?style=for-the-badge)
 ![Status](https://img.shields.io/badge/Defects-Active%20Investigation-F59E0B?style=for-the-badge)
 
 </div>
 
-Open defects and limitations of build **2026.12.08-r6**. Measurements are from the reference system in [README.md](../README.md#reference-test-system) (Ryzen 7 7800X3D, RX 9070 XT 16 GB, 32 GB, Windows 11, Series X profile, 3840x2160 output, FSR 4 Quality, ray tracing on, no frame generation, no cap).
+Open defects and limitations of current VictoryX builds (`2026.12.08-r8` / `main` development builds). Measurements are from the reference system in [README.md](../README.md#reference-test-system) (Ryzen 7 7800X3D, RX 9070 XT 16 GB, 32 GB RAM, Windows 11, Series X profile, 3840×2160 output, FSR 4 Quality, ray tracing on).
 
-The defects and tested dead ends documented for the previous core (submission-lane CPU time, overlapping memory windows, stretched geometry, black shorelines and their `VICTORY_*` switches) concern code that is no longer in the tree; they remain in the Git history before 2026.12.06-r4.
+Defects and tested dead ends from the pre-r4 legacy core remain in Git history before `2026.12.06-r4`.
 
 ---
 
-## 1. The first start compiles every pipeline
+## 1. First-start pipeline compilation
 
 - **Severity:** Medium (one-time wait)
 - **Evidence class:** 🟢 Confirmed in gameplay
 
-The runtime makes every pipeline at the menu, with input held, before play (`VICTORYX_WARM_FROM_BLOBS`, set by the launcher), so none is compiled in the world. On an empty cache this takes **about 6.5 minutes** on the reference system (16 threads; longer with fewer cores), with a counter on screen. It happens again after a graphics driver update and with a new build. Later starts only load the cached pipelines and are short. The launcher's *First start* page explains it; *Rebuild pipelines* deletes the compiled shaders and pipelines when they are suspect.
+The runtime warms every pipeline at the menu with input held (`VICTORYX_WARM_FROM_BLOBS=1`, always set by the launcher) so no shader compilation stalls happen in gameplay. From an empty cache this takes **about 6.4 minutes** on the 16-thread reference system (longer on fewer threads), with an on-screen counter. It repeats once after a GPU driver update or shader-translator change. Subsequent starts load the packed LZ4 blob cache in seconds. The launcher's *First Start* page explains the flow and provides *Rebuild pipelines* if a cache becomes suspect.
 
 ---
 
-## 2. Traversal hitches
+## 2. Traversal streaming hitches
 
 - **Severity:** High (frame pacing)
 - **Evidence class:** 🟢 Confirmed in gameplay
 
-Moving fast into areas that are not streamed yet gives short hitches. With the benchmark harness, the driving scenes' 1% lows are about **17–19 FPS**, against about **30** standing (see the scene table in [README.md](../README.md#build-20261206-r4-mean-of-two-runs)). Average frame rates hold up (31 driving, 37–38 standing). Fewer and shorter hitches is the first target in [ROADMAP.md](ROADMAP.md).
+Moving rapidly into unloaded areas can still cause short hitches. Although r6 and subsequent streaming-pacing improvements cut worst-case driving/flying frame times substantially (mostly 40–90 ms vs 100–275 ms in r5), 1% lows while driving/flying without frame generation remain below standing scenes (see [README.md](../README.md#performance)). Further traversal pacing optimization is the primary performance target in [ROADMAP.md](ROADMAP.md).
 
 ---
 
-## 3. Saves from earlier builds do not load
+## 3. Saves from builds before 2026.12.06-r4 do not load
 
 - **Severity:** High (breaking change)
 - **Evidence class:** 🟢 Confirmed
 
-Saves made with builds before 2026.12.06-r4 do not load in the new core. Data now lives in `%LOCALAPPDATA%\VictoryX\game` when started through the launcher.
+Saves created on builds earlier than `2026.12.06-r4` are incompatible with the current runtime core. Saves and settings live under `%LOCALAPPDATA%\VictoryX\game\data` when launched through `victoryx.exe`.
 
 ---
 
-## 4. Frame generation does not reduce latency
+## 4. Frame generation does not reduce base input latency
 
 - **Severity:** Low (expectation)
 - **Evidence class:** 🟢 Confirmed
 
-Frame generation inserts generated frames between the title's own: motion looks smoother, but input latency is not reduced. The benchmark numbers are measured without it.
+Frame generation presents generated and native frames evenly from a dedicated swap-chain queue (`VICTORYX_PRESENT_QUEUE`), making motion smooth, but it does not lower underlying input latency. Base benchmark numbers are measured without frame generation.
 
 ---
 
-## 5. NVIDIA GPUs and Intel CPUs not validated
+## 5. NVIDIA GPUs and Intel CPUs need wider validation
 
 - **Severity:** Medium
 - **Evidence class:** ⚪ Wider validation needed
 
-All measurements are from one AMD system. NVIDIA paths exist (DLSS, whose DLLs are not shipped; NVIDIA-specific workarounds in the shader replacement layer), and the title's AMD-only CPU instructions are emulated for Intel CPUs (`vx-loader/src/crash.rs`, `console_insn.rs`), but neither has been validated. Reports are welcome.
+Reference gameplay benchmarks are from a single AMD system. NVIDIA paths (DLSS with user-supplied DLLs, `nvidia-od/` replacement shader variants, `victory.exe nv-profile`) and Intel CPU emulation of console AMD-only instructions (`vx-loader/src/crash.rs`, `console_insn.rs`) are implemented, but broader validation across NVIDIA GPUs and Intel CPUs is still needed.
 
 ---
 
-## 6. The release workflow cannot publish packages
+## 6. Unsigned binaries trigger Windows SmartScreen
 
-- **Severity:** Medium (distribution)
+- **Severity:** Low (distribution)
 - **Evidence class:** 🟢 Confirmed
 
-`.github/workflows/release.yml` builds packages with FidelityFX and the Agility SDK, and `scripts/package.ps1` refuses such a package without the compiled replacement shaders, for which the workflow has no source yet. Test builds are published by hand. See [BUILDING.md](BUILDING.md#releases-on-github).
+Neither the `.msi` installer nor `victoryx.exe` / `victory.exe` is EV code-signed, so Windows SmartScreen may warn on fresh downloads (*More info → Run anyway*). All official release artifacts include SHA-256 checksums (`SHA256SUMS.txt`).
 
 ---
 
-## 7. CI on `main` is red
-
-- **Severity:** Low (by the maintainers' choice)
-- **Evidence class:** 🟢 Confirmed
-
-The private restricted-content rules, which run only on pushes, flag one line of `CREDITS.md`: a contributor's Git author name. The maintainers keep the line, so the `Restricted content` job, and with it `CI result`, fails on `main`.
-
----
-
-## 8. Tooling not yet updated for the new core
+## 7. Remaining contributor tooling gaps
 
 - **Severity:** Low (contributors)
 - **Evidence class:** 🟢 Confirmed in the tree
 
-- The r4 core has no hardware fixtures yet (tests that draw on a real GPU); the previous core's runner was removed with it.
-- Only `vx-pe` and `vx-pipeline` are gated on `cargo fmt` and clippy; the other packages are reported.
+- Automated real-GPU rendering regression fixtures have not yet been rebuilt for the current runtime core.
+- Only `vx-pe` and `vx-pipeline` are currently gated in `.github/ci-exceptions.psd1` (`FmtGated` / `ClippyGated`); other crates are checked and reported without failing CI.

@@ -2,7 +2,7 @@
 
 # Roadmap
 
-![Status](https://img.shields.io/badge/Phase-New%20Core%20Shipped-6552FE?style=for-the-badge)
+![Status](https://img.shields.io/badge/Phase-Active%20Optimization-E21224?style=for-the-badge)
 ![Evidence](https://img.shields.io/badge/Policy-Measured%20vs%20Targets-F59E0B?style=for-the-badge)
 
 </div>
@@ -11,9 +11,9 @@ This roadmap separates **achieved milestones** from **engineering targets**. Tar
 
 ---
 
-## Claim classes used in this roadmap
+## Claim classes
 
-- 🟢 **Confirmed in gameplay:** measured on the reference system (Ryzen 7 7800X3D, RX 9070 XT 16 GB, 32 GB RAM, Windows 11, Series X profile, 3840x2160 output, FSR 4 Quality, ray tracing on, no frame generation, no cap).
+- 🟢 **Confirmed in gameplay:** measured on the reference system (Ryzen 7 7800X3D, RX 9070 XT 16 GB, 32 GB RAM, Windows 11, Series X profile, 3840×2160 output, FSR 4 Quality, ray tracing on).
 - 🔵 **Synthetic fixtures:** verified by unit tests or isolated fixtures only.
 - 🟡 **Experimental:** behind an opt-in `VICTORYX_*` switch, or not validated beyond the reference system.
 - ⚪ **Engineering target:** a goal not yet achieved.
@@ -23,34 +23,40 @@ This roadmap separates **achieved milestones** from **engineering targets**. Tar
 ## Done
 
 ### Foundations
-- [x] 🟢 Native in-process x86-64 execution: image preparation, import binding, TLS, hooks and crash handling (`vx-loader`, `vx-hle`).
-- [x] 🟢 Direct3D 12.X translation onto host Direct3D 12, ray tracing included (`vx-gpu`).
-- [x] 🟢 Console shader translation to host DXIL with a content-addressed shader cache (`vx-shader`, `vx-pipeline`).
-- [x] 🟢 Series X and Series S profiles; the launcher picks one by video memory.
+- [x] 🟢 Native in-process x86-64 execution: image preparation, import binding, TLS, hooks, crash handler (`vx-loader`, `vx-hle`).
+- [x] 🟢 Direct3D 12.X translation onto host Direct3D 12 with hardware ray tracing (`vx-gpu`).
+- [x] 🟢 Console shader translation to host DXIL with content-addressed caching (`vx-shader`, `vx-pipeline`).
+- [x] 🟢 Xbox Series X and Series S profiles with VRAM-based auto-selection and stream budgeting.
 
-### New runtime core (2026.12.06-r4)
-- [x] 🟢 Memory and texture events: the graphics heap fed from the title's own write statements, placed textures made at the title's events, the layer's own pager and alias-pool heap.
-- [x] 🟢 Pipeline blob cache and start-up warm-up: every pipeline made at the menu (`VICTORYX_WARM_FROM_BLOBS`), no compile stalls in the world.
-- [x] 🟢 Hand-written replacement shaders for programs whose translation is the wrong shape (`runtime/shaders/replace/`).
-- [x] 🟢 Seven benchmark scenes at **35.2 FPS on average** with ray tracing on, against 7–19 FPS with the previous core.
-- [x] 🟢 FSR 4 / FSR 3.1 upscaling and FSR frame generation; DualSense over USB and Bluetooth; remappable keyboard and mouse.
-- [x] 🟢 In-game F10 settings menu and F9 performance panel; launcher with every game setting, the *First start* page and *Rebuild pipelines*.
-- [x] 🟢 Automated benchmark harness (`VICTORYX_BENCH`).
-- [x] 🟡 Emulation of the title's AMD-only CPU instructions for Intel CPUs (not validated).
+### Event-driven runtime core & performance
+- [x] 🟢 Event-driven graphics heap (`heapfeed.rs`), placed texture events (`texevents.rs`), custom pager (`pager.rs`), and alias-pool heap (`poolheap.rs`).
+- [x] 🟢 Hand-written replacement shaders (`runtime/shaders/replace/`) compiled with pinned DXC 1.8.2502.
+- [x] 🟢 Start-up pipeline warm-up (`VICTORYX_WARM_FROM_BLOBS`) with parallel compilation (~6.4 min cold start on 16 threads, zero in-world compile stalls) and packed LZ4 blob cache (`VICBLOB2`, `blobs/pack.rs`).
+- [x] 🟢 Smooth frame generation via a dedicated high-priority swap-chain present queue (`VICTORYX_PRESENT_QUEUE`): 1% lows raised from ~20 FPS to 28–43 FPS on reference RX 9070 XT (FSR FG 2×).
+- [x] 🟢 3-level 64 KiB page-indexed metadata tables (`watch`/`titleviews`), `WaitOnAddress` atomic waits, `SmallVec` hot paths, `x86-64-v3` / AVX-512BW fast paths, `FxHashMap`, `XXH3-128`, Windows 11 `IoRing` DirectStorage, `libdeflate`, and texture-streaming pacing improvements.
+- [x] 🟢 Seven-scene 4K RT benchmark improved from 7–19 FPS (legacy core) to 35.2 FPS (r4) and **38.4 FPS** (r6) with halved worst-case driving/flying frame times.
+- [x] 🟡 Emulation of console AMD-only CPU instructions for Intel CPUs (`console_insn.rs`, `crash.rs`; wider validation needed).
+
+### Launcher, input, packaging & CI
+- [x] 🟢 Redesigned black/red/white desktop launcher (`victoryx.exe`): game poster, PLAY / CLOSE GAME, ★ Best preset, Recommended for my PC, Fix Problems, anonymized report zip, full F10/F9 parity.
+- [x] 🟢 DualSense/DualShock 4 native HID (adaptive triggers, light bar, haptics) coexisting with `SDL3.dll` (Switch Pro, 8BitDo, generic pads).
+- [x] 🟢 Standard Windows Installer (`.msi`, WiX Toolset v5) with per-user install, shortcuts, Apps integration, `msiexec` CLI support, and in-launcher GitHub self-updates.
+- [x] 🟢 Automated development pre-releases (`dev-…`) on every merge to `main` (`.github/workflows/release.yml`).
+- [x] 🟢 Accelerated CI and release workflows (path-aware PR checks, shader/toolchain/NuGet/third-party caching, fast dry-run packaging, parallel ThinLTO).
 
 ---
 
 ## In progress and next
 
 ### Performance
-- [ ] ⚪ **Traversal pacing:** fewer and shorter hitches when streaming new areas; raise the driving and flying 1% lows (about 17–19 FPS today, against about 30 standing).
+- [ ] ⚪ **Traversal frame pacing:** further reduce streaming hitches while driving and flying into unloaded areas.
 
-### Compatibility
-- [ ] ⚪ **Hardware validation:** NVIDIA GPUs and Intel CPUs.
+### Compatibility & validation
+- [ ] ⚪ **Hardware validation:** broader gameplay testing and reproducible reports on NVIDIA GPUs and Intel CPUs.
+- [ ] ⚪ **Reproducible benchmark reports** across diverse hardware configurations ([BENCHMARKING.md](BENCHMARKING.md)).
 
-### Releases and tooling
-- [ ] ⚪ **Automated pre-releases again:** give the release workflow a source for the compiled replacement shaders, so it can publish.
-- [ ] ⚪ **CI hygiene:** gate more packages on `cargo fmt` and clippy (today `vx-pe` and `vx-pipeline`), and hardware fixtures for the new core.
-- [ ] ⚪ **Reproducible benchmark reports** from more systems ([BENCHMARKING.md](BENCHMARKING.md)).
+### Tooling & quality
+- [ ] ⚪ **GPU hardware fixtures:** build automated real-GPU rendering regression fixtures for the current runtime core.
+- [ ] ⚪ **CI hygiene:** expand `FmtGated` and `ClippyGated` in `.github/ci-exceptions.psd1` beyond `vx-pe` and `vx-pipeline`, and document `unsafe` blocks.
 
-Stable releases stay under manual maintainer approval; third-party binaries are shipped only with their licences and notices ([THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)).
+Stable releases stay under manual maintainer approval; third-party binaries are distributed only with their licences and notices ([THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)).

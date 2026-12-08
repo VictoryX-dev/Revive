@@ -6,20 +6,21 @@
 
 ### Xbox Series Compatibility Runtime for Windows
 
-**Native execution. Accurate rendering. Better performance.**
+**Native execution. Accurate rendering. Modern performance.**
 
-![Rust](https://img.shields.io/badge/Rust-Systems%20Programming-E21224?style=for-the-badge&logo=rust&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-1.98.1%20(Edition%202024)-E21224?style=for-the-badge&logo=rust&logoColor=white)
 ![Direct3D 12](https://img.shields.io/badge/Graphics-Direct3D%2012-E21224?style=for-the-badge)
-![Windows](https://img.shields.io/badge/Platform-Windows-E21224?style=for-the-badge)
+![Windows](https://img.shields.io/badge/Platform-Windows%20x64-E21224?style=for-the-badge)
 ![Status](https://img.shields.io/badge/Status-Experimental-F59E0B?style=for-the-badge)
 ![Contributions](https://img.shields.io/badge/Contributions-Welcome-22A06B?style=for-the-badge)
 
 [![GitHub stars](https://img.shields.io/github/stars/VictoryX-dev/VictoryX?style=for-the-badge&logo=github&color=E21224)](https://github.com/VictoryX-dev/VictoryX/stargazers)
-[![Telegram](https://img.shields.io/badge/Telegram-Join%20the%20VictoryX%20channel-26A5E4?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/victoryx_updates)
+[![Releases](https://img.shields.io/github/v/release/VictoryX-dev/VictoryX?include_prereleases&style=for-the-badge&logo=github&color=E21224)](https://github.com/VictoryX-dev/VictoryX/releases)
+[![Telegram](https://img.shields.io/badge/Telegram-Join%20the%20VictoryX%20channel-E21224?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/victoryx_updates)
 
-### 📣 Follow development and get new builds first: **[t.me/victoryx_updates](https://t.me/victoryx_updates)**
+### Follow development and get new builds first: **[t.me/victoryx_updates](https://t.me/victoryx_updates)**
 
-[About](#about-victoryx) · [Install](#install-and-update) · [Progress](#development-progress) · [Performance](#performance) · [Architecture](#architecture) · [Roadmap](#roadmap) · [Documentation](#documentation) · [Contribute](#we-need-your-help) · [Acknowledgements](#acknowledgements) · [Licence](#licence)
+[About](#about-victoryx) · [Install](#install-and-update) · [What's New](#whats-new) · [Progress](#development-progress) · [Performance](#performance) · [Architecture](#architecture) · [Roadmap](#roadmap) · [Documentation](#documentation) · [Contribute](#we-need-your-help) · [Licence](#licence)
 
 ---
 
@@ -29,17 +30,23 @@
 
 ## About VictoryX
 
-VictoryX is an experimental compatibility runtime written primarily in Rust. Rather than emulating an entire console, it executes compatible x86-64 title code in-process on Windows and translates the required console operating-system, memory and graphics behavior to the host platform.
+VictoryX is an experimental compatibility runtime written primarily in Rust. Rather than emulating an entire console, it executes compatible x86-64 title code natively in-process on Windows and translates the required console operating-system, memory, storage, input, audio and Direct3D 12.X graphics behaviour directly onto the host PC.
 
-Our goal is to build a correct, efficient and maintainable runtime that makes effective use of modern PC hardware — without hiding rendering defects or sacrificing accuracy to inflate FPS numbers.
+Our goal is a **correct, fast and maintainable** runtime that makes effective use of modern PC hardware — without hiding rendering defects or cutting correctness corners to inflate FPS numbers.
 
 VictoryX is under active development. It is not a general-purpose Xbox emulator, and broad title compatibility has not been established.
 
-> **Since build 2026.12.06-r4, VictoryX runs on a new runtime core.** It follows the title's own memory and texture events instead of watching memory page by page, makes every pipeline before play, and replaces a set of the title's shaders with hand-written ones. It is about twice as fast as the previous core on the same scenes, with ray tracing on. Saves from earlier builds do not load in it.
+## What's new
 
-> **New: smooth frame generation** (in the development builds after r8, which the launcher's Update button brings). Generated and real pictures now reach the screen evenly, about 10 ms apart at 2x instead of 20 and 6 ms in turn, and the game's own frames stay even with it on: 1 % lows with FSR frame generation up from about 20 to 28–43 FPS on the reference system.
->
-> **New in 2026.12.08-r8:** an **installer** (`VictoryX-…-Setup.exe`: VictoryX with a desktop and Start menu shortcut, no folder to open) and an **Update button in the launcher**, so new builds come from GitHub without downloading them by hand ([how](#install-and-update)). **r7:** DualSense adaptive triggers, light bar and haptics work again; **PLAY GAME** turns into **CLOSE GAME** while the game runs. **r6:** an updated runtime with smoother driving and flying (1 % lows up to twice as high), black in-game phone photos fixed, and a new launcher: a poster of your game with **PLAY GAME**, a one-click **★ Best preset**, **Recommended for my PC**, a **Fix problems** page and a log zip for reports. [Download from Releases](https://github.com/VictoryX-dev/VictoryX/releases/tag/2026.12.08-r8).
+> **Smooth frame generation:** The swap chain now presents on its own dedicated high-priority queue (`VICTORYX_PRESENT_QUEUE`, on by default), pacing generated and native frames evenly (~10 ms apart at 2× instead of alternating ~20 ms and 6–9 ms) without blocking the game thread. On the reference RX 9070 XT (FSR FG 2×, 7-scene benchmark), 1% lows jumped from **~20 FPS to 28–43 FPS**.
+
+> **Standard Windows Installer (`.msi`) & automatic builds:** Releases now ship as a native Windows Installer (**`VictoryX-AMD-….msi`**) alongside a portable ZIP. Every merge to `main` publishes a `dev-…` pre-release automatically on [Releases](https://github.com/VictoryX-dev/VictoryX/releases), and the launcher's **Update** button downloads and installs newer `.msi` builds in place.
+
+> **Under-the-hood runtime upgrades:**
+> - **Packed LZ4 pipeline blob cache:** Cached PSO blobs are LZ4-compressed (`VICBLOB2`) and stored in an append-only data/index pack container (`pack.rs`), cutting cache size and warm-up I/O.
+> - **Windows 11 `IoRing` DirectStorage & `libdeflate`:** Concurrent archive reads use Windows 11 `IoRing` (with `OVERLAPPED` fallback) and SIMD `libdeflate` decompression and CRC-32.
+> - **Low-overhead GPU & CPU hot paths:** 3-level 64 KiB page-indexed metadata tables (`watch`/`titleviews`), `WaitOnAddress` atomic waits, stack-allocated `SmallVec` range/barrier lists, `x86-64-v3` (AVX2/FMA/BMI2) codegen, AVX-512BW fast paths, `FxHashMap`, `XXH3-128` transient checksums, and texture-streaming pacing improvements.
+> - **Launcher & input:** Black/red/white desktop launcher with a game poster, **PLAY GAME** / **CLOSE GAME**, one-click **★ Best preset**, **Recommended for my PC**, **Fix Problems**, anonymized **Zip logs for a report**, and DualSense adaptive triggers, light bar and haptics coexisting cleanly with `SDL3.dll` for Switch Pro, 8BitDo and generic gamepads.
 
 ### How we label claims
 
@@ -52,47 +59,65 @@ VictoryX is under active development. It is not a general-purpose Xbox emulator,
 
 ## Install and update
 
-1. **Download** the newest `VictoryX-AMD-…-Setup.exe` from [Releases](https://github.com/VictoryX-dev/VictoryX/releases) (the ZIP beside it is the same build, to extract anywhere by hand).
-2. **Run it and press Install.** VictoryX is installed for your Windows user into `%LOCALAPPDATA%\Programs\VictoryX` (another folder can be picked), with no administrator rights, and gets a **VictoryX shortcut on the desktop and in the Start menu**. The installer is not code-signed: if Windows SmartScreen warns, choose *More info* > *Run anyway*.
-3. **Start VictoryX from the shortcut.** On the first start the guide asks for the game's `game_scarlett_master.exe`; then press **PLAY GAME**. The first start compiles every pipeline (5–15 minutes, a counter at the top of the window): leave it running.
+### System requirements
 
-**Updates come through the launcher.** When it opens, the launcher asks GitHub for the newest release. When a newer build is out, **UPDATE TO r…** appears at the foot of the sidebar: one click downloads it, VictoryX closes, updates itself in its folder and opens again. Your settings, saves and shader cache stay. The button works from build 2026.12.08-r8 on; from an older build, install r8 once with its Setup.
+| Component | Requirement |
+| :--- | :--- |
+| **OS** | Windows 10 (1909 or later, updated) or Windows 11, x64 |
+| **CPU** | x86-64 with **AVX2** (`x86-64-v3`) |
+| **GPU** | Direct3D 12 with **Shader Model 6.6** and **mesh shaders** (DXR 1.1 for ray tracing) |
+| **RAM** | 16 GB minimum (with SSD page file enabled); **32 GB** recommended |
+| **VRAM** | 16 GB+ for Series X profile; 8–12 GB for Series S profile (auto-selected by the launcher) |
+| **Storage** | Game dump on an SSD + ~6 GB free on `C:` for `%LOCALAPPDATA%\VictoryX\game\cache` |
 
-**To remove VictoryX:** Windows Settings > Apps > Installed apps > VictoryX > Uninstall. The program and its shortcuts go; your saves, settings and shader cache (`%LOCALAPPDATA%\VictoryX`) stay for a later install unless you tick them too.
+### Install steps
+
+1. **Download** the newest **`VictoryX-AMD-….msi`** from [Releases](https://github.com/VictoryX-dev/VictoryX/releases) (the portable `.zip` beside it contains the exact same build if you prefer extracting by hand).
+2. **Run the `.msi` installer.** VictoryX installs per-user into `%LOCALAPPDATA%\Programs\VictoryX` (you can choose any folder) with **no administrator rights required**, creates **Desktop and Start Menu shortcuts**, and registers cleanly in Windows Apps & Features. Because installers are not code-signed, if Windows SmartScreen warns, choose *More info* → *Run anyway*.
+   - For scripted/unattended installs, standard Windows Installer flags work out of the box (e.g. `msiexec /i VictoryX-AMD-….msi /qn INSTALLFOLDER="D:\Games\VictoryX"`).
+3. **Launch VictoryX** from the Desktop or Start Menu shortcut. On the first start, the walkthrough asks for your dump's main executable, then press **PLAY GAME**. The first start compiles every pipeline up front (about 6–15 minutes with an on-screen progress counter; ~6.5 min on a 16-thread CPU) so gameplay has zero shader-compile stutters. Subsequent starts take seconds.
+
+### Automatic updates & uninstall
+
+- **In-launcher updates:** On startup, the launcher checks GitHub Releases for a newer `.msi` build. When one is available, **UPDATE TO …** appears at the bottom of the sidebar: one click downloads the `.msi`, closes the launcher, runs Windows Installer in place (preserving your chosen install folder, settings, saves and shader cache), and reopens VictoryX automatically.
+- **Clean uninstall:** Open **Windows Settings → Apps → Installed apps → VictoryX → Uninstall** (or run `msiexec /x`). Program files and shortcuts are removed cleanly; your saves, settings, logs and shader cache in `%LOCALAPPDATA%\VictoryX` are kept for future installs unless you delete that folder yourself.
+
+> **Note:** Saves from builds before `2026.12.06-r4` do not load in the current runtime core.
 
 ## Development progress
 
 | Subsystem | Current state |
 | :--- | :--- |
-| Native x86-64 execution | 🟢 Functional in tested workloads |
-| Direct3D 12 translation | 🟢 Functional, ray tracing included |
-| Xbox Series X and Series S profiles | 🟢 Both run; the launcher picks one by video memory |
-| Pipeline compilation | 🟢 Every pipeline made at the start, none in the world: no compile stalls after loading |
-| Upscaling and frame generation | 🟢 AMD FSR 4 (RX 9000) or FSR 3.1, FSR frame generation with even pacing (every picture shown from the swap chain's own queue); NVIDIA DLSS on NVIDIA cards (its DLLs are not included) |
-| Install and updates | 🟢 Setup.exe with desktop and Start menu shortcuts and an uninstaller; the launcher updates itself from GitHub releases |
-| Launcher | 🟢 Game poster and PLAY GAME, Best preset, Recommended for my PC, Fix problems page, log zip for reports, every game setting |
-| In-game settings (F10) and performance panel (F9) | 🟢 Functional |
-| Input | 🟢 Keyboard and mouse (remappable), DualSense over USB and Bluetooth, Xbox controllers |
-| Traversal frame pacing | 🟡 Short hitches when moving fast into areas not loaded yet |
-| Intel CPUs | 🟡 The title's AMD-only instructions are emulated; not validated |
-| NVIDIA and Intel GPUs | ⚪ Wider validation needed |
+| Native x86-64 execution | 🟢 Functional in tested workloads (`x86-64-v3`, AVX-512BW fast paths) |
+| Direct3D 12 translation | 🟢 Functional, hardware ray tracing (DXR 1.1) included |
+| Xbox Series X & Series S profiles | 🟢 Both run; launcher selects profile and stream budget by VRAM |
+| Pipeline compilation & cache | 🟢 Every pipeline warmed at start-up; packed LZ4 blob container (`VICBLOB2`), zero in-world compile stalls |
+| Upscaling & frame generation | 🟢 AMD FSR 4 (RX 9000) / FSR 3.1, smooth FSR frame generation on a dedicated present queue; NVIDIA DLSS on NVIDIA GPUs (DLLs not included) |
+| Storage & decompression | 🟢 Windows 11 `IoRing` async DirectStorage (`OVERLAPPED` fallback) + SIMD `libdeflate` |
+| Installer & updates | 🟢 Native Windows Installer (`.msi`) with shortcuts, Apps integration, `msiexec` CLI support and in-launcher GitHub updates |
+| Desktop launcher | 🟢 Game poster, PLAY / CLOSE GAME, ★ Best preset, Recommended for my PC, Fix Problems, anonymized report zip, full game settings |
+| In-game UI (F10 & F9) | 🟢 F10 settings menu and F9 performance overlay |
+| Input | 🟢 Remappable keyboard & mouse, DualSense/DualShock 4 (USB & Bluetooth, adaptive triggers, light bar, haptics), Xbox & SDL3 gamepads |
+| Traversal frame pacing | 🟡 Improved significantly; short hitches remain when streaming into unloaded areas |
+| Intel CPUs | 🟡 Console AMD-only instructions emulated (`console_insn.rs` / `crash.rs`); wider validation needed |
+| NVIDIA & Intel GPUs | ⚪ Wider hardware validation needed |
 
 ## Performance
 
-🟢 **Confirmed in gameplay** on the reference system, with the automated benchmark harness (`VICTORYX_BENCH`, [runtime/docs/benchmark-harness.md](runtime/docs/benchmark-harness.md)): seven fixed scenes (standing, shooting, driving, flying), started through the launcher. These are measurements on one system, not universal performance claims.
+🟢 **Confirmed in gameplay** on the reference system using the automated benchmark harness (`VICTORYX_BENCH`, [runtime/docs/benchmark-harness.md](runtime/docs/benchmark-harness.md)): seven fixed scenes (standing, shooting, driving, flying), started through the launcher. Measurements are from one system, not universal guarantees.
 
 ### Reference test system
 
 | Component | Configuration |
 | :--- | :--- |
-| CPU | AMD Ryzen 7 7800X3D (8 cores, 16 threads) |
-| GPU | AMD Radeon RX 9070 XT · 16 GB |
-| RAM | 32 GB |
-| OS | Windows 11 |
-| Console profile | Xbox Series X |
-| Rendering | 3840×2160 output, FSR 4 Quality, ray tracing on, frame generation off, no frame cap |
+| **CPU** | AMD Ryzen 7 7800X3D (8 cores, 16 threads) |
+| **GPU** | AMD Radeon RX 9070 XT · 16 GB |
+| **RAM** | 32 GB |
+| **OS** | Windows 11 |
+| **Console profile** | Xbox Series X |
+| **Baseline rendering** | 3840×2160 output, FSR 4 Quality, ray tracing on, frame generation off, uncapped |
 
-### Build 2026.12.08-r6 (mean of two runs)
+### Build 2026.12.08-r6 (4K FSR 4 Quality, RT on, FG off — mean of two runs)
 
 | Scene | Average FPS | 1% low FPS |
 | :--- | ---: | ---: |
@@ -105,53 +130,40 @@ VictoryX is under active development. It is not a general-purpose Xbox emulator,
 | Flying north | 37.6 | 19.8 |
 | **All seven** | **38.4** | |
 
-Against 2026.12.07-r5, run alternately on the same day: 38.4 against 36.1 FPS, and the longest frames while driving and flying mostly 40–90 ms instead of 100–275 ms.
+- **Progress vs earlier builds (same scenes, same settings):** `38.4 FPS` in r6 vs `36.1 FPS` in r5 (longest driving/flying frames down from 100–275 ms to 40–90 ms), `35.2 FPS` in r4, and **7–19 FPS** on the pre-r4 runtime core.
+- **Smooth frame generation (post-r8 development builds, FSR FG 2×, 7-scene benchmark):** dedicated swap-chain present queue raised 1% lows from **~20 FPS to 28–33 FPS standing**, **17 → 26–29 FPS driving**, and **18 → 37–43 FPS in the city**.
+- **First-start pipeline compile:** **6.4 minutes** from an empty cache (~76,000 pipelines) on the 16-thread reference system (down from 14.7 minutes before parallel start-up warming).
 
-### Picture settings at 2560×1440 (warm runs, mean of the seven scenes)
+### Picture presets at 2560×1440 (warm runs, mean of the seven scenes, FG off baseline)
 
 | Setting | Average FPS | 1% low FPS |
 | :--- | ---: | ---: |
 | FSR Quality | 49.8 | 33.2 |
-| **FSR Ultra Quality + sharpening 0.3 (Best preset)** | **48.3** | **31.6** |
+| **FSR Ultra Quality + sharpening 0.3 (★ Best preset)** | **48.3** | **31.6** |
 | FSR Native AA | 41.3 | 26.3 |
-| FSR Quality + FSR frame generation 2x (title frames) | 40.5 | 19.0 |
 
-The launcher's **★ Best preset** sets FSR Ultra Quality (DLSS on NVIDIA), sharpening 0.3, no frame generation and Anti-Lag 2 or Reflex: almost Quality's frame rate with a sharper picture.
-
-### Build 2026.12.06-r4 (mean of two runs)
-
-| Scene | Average FPS | 1% low FPS |
-| :--- | ---: | ---: |
-| Spawn, standing (north) | 37.6 | 29.6 |
-| Spawn, shooting (north) | 36.9 | 25.5 |
-| Spawn, standing (south) | 38.3 | 33.7 |
-| Spawn, shooting (south) | 36.9 | 31.4 |
-| Driving east | 31.5 | 16.7 |
-| Driving west | 30.9 | 18.6 |
-| Flying north | 34.4 | 19.5 |
-| **All seven** | **35.2** | |
-
-The previous runtime core (build dev-2026.12.03) ran the same scenes at **7–19 FPS** with ray tracing and 13–22 FPS without.
+The launcher's **★ Best preset** selects FSR Ultra Quality (DLSS on NVIDIA), sharpening `0.3`, no frame generation, and Anti-Lag 2 or Reflex — near-Quality frame rates with a noticeably sharper image.
 
 ### Engineering targets
 
 | Target | Objective |
 | :--- | :--- |
-| Traversal | Fewer and shorter hitches when streaming new areas (1% lows while driving and flying) |
-| Hardware | Validation on NVIDIA GPUs and Intel CPUs |
-| Releases | Automated packages again (the release workflow needs a source for the compiled replacement shaders) |
+| **Traversal pacing** | Fewer and shorter streaming hitches while driving and flying |
+| **Hardware coverage** | Broader gameplay validation on NVIDIA GPUs and Intel CPUs |
+| **Hardware test fixtures** | Automated GPU rendering regression fixtures for the current runtime core |
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    A["Compatible x86-64 Title Code"] --> B["vx-loader (Map, Bind, TLS, Hooks, Crash Handler)"]
-    B --> C["vx-hle (Console OS, Memory, Files, DirectStorage, Input, Audio, F10 Menu)"]
+    L["victoryx.exe (Desktop Launcher)"] --> A["Compatible x86-64 Title Code"]
+    A --> B["vx-loader (Map, Bind, TLS, Hooks, Crash Handler, CPU Insn Emulation)"]
+    B --> C["vx-hle (Console OS, Memory, Files, IoRing DirectStorage, Input/SDL3, Audio, F10 Menu)"]
     C --> D["vx-gpu (D3D12.X Translation)"]
-    D --> E["Title Memory Events: Heap Feed, Texture Events, Pager"]
-    D --> F["Pipelines: Blob Cache, Start-up Warming"]
-    D --> G["Ray Tracing, Upscalers, Frame Generation, Overlay"]
-    D --> H["vx-shader (Console Shaders to Host DXIL) + Replacement Shaders"]
+    D --> E["Title Memory Events: Heap Feed, Texture Events, Pager, 3-Level Page Tables"]
+    D --> F["Pipelines: Packed LZ4 Blob Cache, Start-up Warming"]
+    D --> G["Ray Tracing, FSR/DLSS, Dedicated Present Queue FG, F9 Overlay"]
+    D --> H["vx-shader (Console Shaders → Host DXIL) + Replacement Shaders"]
     E --> I["Host Direct3D 12 Device"]
     F --> I
     G --> I
@@ -159,60 +171,64 @@ flowchart TD
     I --> J["Windows PC GPU"]
 ```
 
-No game files are in this repository; the runtime refuses to write game-derived data inside the source tree (`runtime/crates/vx-core/src/policy.rs`), and CI scans every change for restricted content ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)).
+No game files are ever stored in this repository. The runtime refuses to write game-derived data inside the source tree (`runtime/crates/vx-core/src/policy.rs`), and CI scans every change for restricted content ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)).
 
-*High-level overview. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the crate map and the data flow.*
+The codebase is split into two independent Cargo workspaces plus the WiX MSI project:
+- **`runtime/`**: ten `vx-*` library crates and the `victory` front end (`victory.exe`), plus `shaders/replace/`, `locales/`, and `runtime/docs/`.
+- **`launcher/`**: the Windows desktop launcher (`victoryx.exe`, `eframe`/`egui`).
+- **`packaging/msi/`**: the WiX Toolset v5 project (`VictoryX.wixproj`) that builds the standard Windows Installer (`.msi`).
 
-The runtime lives in the `runtime/` Cargo workspace (ten `vx-*` library crates and the `victory` front end, which builds `victory.exe`), the Windows desktop launcher (`victoryx.exe`) in its own `launcher/` workspace.
+*See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full crate map and subsystem breakdown.*
 
 ## Roadmap
 
-See [docs/ROADMAP.md](docs/ROADMAP.md).
+See [docs/ROADMAP.md](docs/ROADMAP.md) for full details.
 
 - [x] Native execution, Direct3D 12 translation, Series X and Series S profiles
-- [x] New runtime core: memory and texture events, pipeline blob cache, replacement shaders
-- [x] Every pipeline made at the start (no compile stalls in the world)
-- [x] Ray tracing, FSR 4 / FSR 3.1, frame generation
-- [x] Launcher with every game setting, in-game F10 menu and F9 panel
-- [x] New launcher: game poster, Best preset, Recommended for my PC, Fix problems, log zip
-- [x] Installer with shortcuts, and updates from the launcher
-- [x] Frame generation that is actually smooth (even pacing from a present queue of its own)
-- [ ] Fewer traversal hitches
+- [x] Event-driven runtime core: heap feed, texture events, pager, replacement shaders
+- [x] Start-up pipeline warm-up & packed LZ4 blob cache (zero in-world compile stalls)
+- [x] Ray tracing (DXR 1.1), FSR 4 / FSR 3.1, and smooth frame generation on a dedicated present queue
+- [x] Windows 11 `IoRing` async DirectStorage, `libdeflate`, `x86-64-v3` / AVX-512BW, 3-level page metadata tables
+- [x] Redesigned black/red/white launcher: game poster, Best preset, Recommended for my PC, Fix Problems, report zip
+- [x] Native Windows Installer (`.msi`) and automatic in-launcher GitHub updates
+- [x] Automated development pre-releases on every merge to `main`
+- [ ] Fewer traversal streaming hitches
 - [ ] Validation on NVIDIA GPUs and Intel CPUs
-- [x] Automated development pre-releases again (every merge to main, with the Setup)
+- [ ] Automated GPU hardware regression fixtures
 
 ## Documentation
 
 | Document | Contents |
 | :--- | :--- |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Crate map, start-up, memory and texture events, pipelines, shaders |
-| [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) | Open defects and limitations |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Done, in progress, next |
-| [docs/BENCHMARKING.md](docs/BENCHMARKING.md) | The benchmark harness and how to compare builds |
-| [docs/RUNTIME_SWITCHES.md](docs/RUNTIME_SWITCHES.md) | The switches the launcher sets, and where every `VICTORYX_*` variable is documented |
-| [docs/BUILDING.md](docs/BUILDING.md) | Prerequisites, building `victory.exe` and `victoryx.exe`, the compiled replacement shaders, packaging |
-| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Contributor workflow, CI steps and gates, asset-policy checks |
-| [runtime/docs/](runtime/docs/) | Environment variables, controls and input, the benchmark harness |
-| [CHANGELOG.md](CHANGELOG.md) | Milestone history |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | How to propose changes, run checks and submit pull requests |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Crate map, loading, memory/texture events, packed LZ4 pipelines, shaders, present queue |
+| [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) | Open defects and limitations with evidence classes |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Completed milestones, active work, and engineering targets |
+| [docs/BENCHMARKING.md](docs/BENCHMARKING.md) | Benchmark harness (`VICTORYX_BENCH`) and measurement rules |
+| [docs/RUNTIME_SWITCHES.md](docs/RUNTIME_SWITCHES.md) | Launcher-managed switches and commonly used `VICTORYX_*` variables |
+| [docs/BUILDING.md](docs/BUILDING.md) | Prerequisites, Cargo profiles, replacement shaders, `.msi`/`.zip` packaging |
+| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Contributor workflow, CI checks and caching, restricted-content scanning |
+| [launcher/README.md](launcher/README.md) | Desktop launcher architecture, pages, CLI flags, and self-update flow |
+| [runtime/docs/](runtime/docs/) | Full `VICTORYX_*` reference, controls and input, benchmark harness details |
+| [CHANGELOG.md](CHANGELOG.md) | Release and milestone history |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | How to propose changes, run checks, and submit pull requests |
 | [SECURITY.md](SECURITY.md) | Private vulnerability reporting policy |
-| [CREDITS.md](CREDITS.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) · [docs/PERMISSIONS.md](docs/PERMISSIONS.md) | Upstream credits, third-party licences and notices, and permissions |
-| [docs/GOVERNANCE.md](docs/GOVERNANCE.md) | Repository settings, branch protection and the release environment |
+| [CREDITS.md](CREDITS.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) · [docs/PERMISSIONS.md](docs/PERMISSIONS.md) | Upstream credits, third-party licences/notices, and recorded permissions |
+| [docs/GOVERNANCE.md](docs/GOVERNANCE.md) | Branch protection, Actions policy, and release environments |
 
 ## We need your help
 
-VictoryX is at a point where fresh perspectives can make a real difference. You do not need to understand the entire runtime to contribute.
+VictoryX is at a stage where focused contributions make an immediate difference. You do not need to know the entire runtime to contribute.
 
 | If you know… | You can help with… |
 | :--- | :--- |
-| **Rust / systems programming** | Hot paths, safe concurrency, allocation and data structures |
+| **Rust / systems programming** | Hot paths, lock-free data structures, allocation and concurrency |
 | **Direct3D 12 / graphics programming** | Resource states, barriers, descriptors, pipelines, ray tracing |
-| **Streaming and memory** | Texture and geometry streaming, residency, traversal hitches |
-| **Rendering / shader systems** | Shader translation, replacement shaders, material rendering |
-| **GPU profiling** | Bottlenecks, synchronization costs and frame pacing |
-| **Hardware** | Reports from NVIDIA GPUs and Intel CPUs |
-| **Testing / CI** | Reproductions, regression tests and build tooling |
-| **Technical documentation** | Architecture explanations, contributor guides and reproducible benchmarks |
+| **Streaming & memory** | Texture and geometry streaming, residency, traversal hitches |
+| **Rendering / shader systems** | Shader IR translation, replacement HLSL shaders, material fidelity |
+| **GPU profiling** | Frame pacing, synchronization bottlenecks, Tracy captures |
+| **Hardware testing** | Structured reports from NVIDIA GPUs and Intel CPUs |
+| **Testing / CI / tooling** | Regression tests, GPU hardware fixtures, packaging and build speed |
+| **Technical documentation** | Architecture notes, contributor guides, reproducible benchmarks |
 
 ## Contributing
 
@@ -222,46 +238,68 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUC
 2. Coordinate substantial architectural changes before duplicating existing work.
 3. Create a focused branch and keep unrelated changes separate.
 4. Include a reproduction, regression test or reproducible measurement where applicable.
-5. Submit a pull request explaining the change, its risks and how it was validated.
+5. Submit a pull request explaining the change, its risks, and how it was validated.
 
 ### Engineering principles
 
 - **Correctness first:** no unsafe resource lifetime shortcuts or silently skipped rendering work.
 - **Measure real improvements:** distinguish gameplay benchmarks from synthetic tests, experimental switches and targets.
-- **Keep experiments reversible:** put risky changes behind documented `VICTORYX_*` switches.
-- **Keep contributions reviewable:** explain why the change works, not just what changed.
+- **Keep experiments reversible:** put risky changes behind documented, off-by-default `VICTORYX_*` switches.
+- **Keep contributions reviewable:** explain *why* the change is sound, not just *what* changed.
 
 ## Building and testing
 
-See [docs/BUILDING.md](docs/BUILDING.md) and [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). In short: `cargo build --release -p victory` in `runtime/`, `cargo build --release` in `launcher/`; the runtime also needs the compiled replacement shaders (`shader-replace\`), which every release package carries.
+See [docs/BUILDING.md](docs/BUILDING.md) and [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
+In short (Windows 10/11 x64 with Rust 1.98.1, Visual Studio C++ Build Tools, DXC, and .NET SDK for `.msi` packaging):
+
+```powershell
+# Runtime (victory.exe + compiled replacement shaders)
+cd runtime
+cargo build --release --locked -p victory
+
+# Desktop launcher (victoryx.exe)
+cd ..\launcher
+cargo build --release --locked
+```
+
+Run local CI checks before opening a pull request:
+
+```powershell
+.\scripts\ci.ps1 -Step fmt
+.\scripts\ci.ps1 -Step clippy
+.\scripts\ci.ps1 -Step test
+.\scripts\ci.ps1 -Step launcher
+.\scripts\check-restricted.ps1
+```
 
 **Do not attach proprietary title data, binaries, shader caches or console SDK materials to reports or tests.**
 
 ## Releases and distribution
 
-- **Development builds** (`dev-…`) are published automatically on the [Releases](https://github.com/VictoryX-dev/VictoryX/releases) page for every merge to main, with the Setup and the ZIP; the launcher's Update button offers the newest. **Test builds** (`…-r…`) are published by hand.
-- **Stable releases** remain under manual maintainer approval after verification.
-- Each test build comes as **`VictoryX-…-Setup.exe`** (installs VictoryX for your Windows user, no administrator rights, with a desktop and Start menu shortcut; remove it under Settings > Apps) and as a ZIP to extract anywhere. A release must carry the Setup for the launcher's Update button to offer it ([Install and update](#install-and-update)).
-- Release packages include AMD's FidelityFX DLLs, Microsoft's D3D12 Agility SDK runtime and the Visual C++ runtime with their licences and notices ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)); each package's `THIRD-PARTY-BINARIES.txt` lists them. They are never committed to the repository ([docs/BUILDING.md](docs/BUILDING.md)).
+- **Development builds (`dev-…`)** are built and published automatically on [Releases](https://github.com/VictoryX-dev/VictoryX/releases) for every merge to `main` after CI passes, carrying the `.msi` installer, portable `.zip`, diagnostic `.zip`, and SHA-256 checksums.
+- **Stable releases (`vX.Y.Z`)** remain under manual maintainer approval after verification.
+- Each release ships a **`VictoryX-AMD-….msi`** (standard per-user Windows Installer with Desktop/Start Menu shortcuts, Windows Apps integration, and in-launcher self-updates) and a portable **`.zip`**.
+- Release packages include AMD FidelityFX SDK 2.4.0 DLLs, Microsoft D3D12 Agility SDK 1.620.2, SDL3 3.4.22, the Visual C++ runtime, and the compiled replacement shaders (built with pinned DXC 1.8.2502), together with their licences, notices ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)), and exact source archive (`source-<commit>.zip`). Third-party binaries are never committed to Git.
 
 ## Acknowledgements
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its contributors: the runtime is a modified fork of it, and of many of its forks.
+- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its contributors: the runtime is a modified fork of it and several of its forks.
 - Every upstream project, fork and developer whose work is in the tree is listed in [CREDITS.md](CREDITS.md) and [NOTICE](NOTICE); licences and notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-- **[XCL](https://github.com/ivall/xcl)**: builds before 2026.12.06-r4 used XCL's emulation of console-only CPU instructions (see [docs/PERMISSIONS.md](docs/PERMISSIONS.md)); the current runtime has its own.
-- **AI-assisted engineering:** VictoryX is developed with substantial AI assistance under human direction. AI coding assistants wrote and changed much of the code, the tests and the documentation; the maintainers set the goals and decided what was merged (see [CREDITS.md](CREDITS.md#ai-assisted-engineering)).
+- **[XCL](https://github.com/ivall/xcl)**: builds before `2026.12.06-r4` used XCL's emulation of console-only CPU instructions ([docs/PERMISSIONS.md](docs/PERMISSIONS.md)); the current runtime has its own implementation.
+- **AI-assisted engineering:** VictoryX is developed with substantial AI assistance under human direction. AI coding assistants wrote and changed much of the code, tests and documentation; the maintainers set the goals and decide what is merged ([CREDITS.md](CREDITS.md#ai-assisted-engineering)).
 
 ## Legal and project scope
 
 VictoryX is an independent, unofficial software research project. It is not affiliated with, endorsed by or sponsored by Microsoft, Xbox or any game publisher.
 
-The project is intended to publish independently distributable runtime source code and synthetic test materials only. Do not submit proprietary game files, console firmware, SDK materials, copyrighted shader binaries, encryption keys or other unauthorized content, including through issues, discussions and pull requests.
+The project publishes independently distributable runtime source code and synthetic test materials only. Do not submit proprietary game files, console firmware, SDK materials, copyrighted shader binaries, encryption keys or other unauthorized content, including through issues, discussions and pull requests.
 
 Users and contributors are responsible for complying with applicable laws and licensing terms. A disclaimer does not grant rights to third-party material.
 
 ## Licence
 
-**VictoryX is licensed under GPL-3.0-or-later.** See [LICENSE](LICENSE) and [NOTICE](NOTICE); upstream credits are in [CREDITS.md](CREDITS.md), third-party licences and notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and the permissions the project relies on in [docs/PERMISSIONS.md](docs/PERMISSIONS.md).
+**VictoryX is licensed under GPL-3.0-or-later.** See [LICENSE](LICENSE) and [NOTICE](NOTICE); upstream credits are in [CREDITS.md](CREDITS.md), third-party licences and notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and recorded permissions in [docs/PERMISSIONS.md](docs/PERMISSIONS.md).
 
 ---
 

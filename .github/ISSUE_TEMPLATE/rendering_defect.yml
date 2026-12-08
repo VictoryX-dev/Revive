@@ -5,14 +5,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        ![VictoryX](https://img.shields.io/badge/V%20I%20C%20T%20O%20R%20Y%20X-Rendering%20defect-6552FE?style=for-the-badge)
+        ![VictoryX](https://img.shields.io/badge/V%20I%20C%20T%20O%20R%20Y%20X-Rendering%20defect-E21224?style=for-the-badge)
 
         Describe the defect in neutral terms (what kind of surface, where on screen, when it appears). Do **not** attach screenshots or captures of game content, or name the game. A diagnostics build's log lines and switch A/B results are the most useful evidence.
   - type: input
     id: version
     attributes:
       label: VictoryX version
-      placeholder: dev-2026.12.03-42-abc1234
+      placeholder: dev-2026.12.08-53-703a620
     validations:
       required: true
   - type: dropdown
@@ -46,7 +46,7 @@ body:
     id: ab
     attributes:
       label: Switches tried (A/B)
-      description: VICTORY_* switches you turned on or off and whether the defect changed.
+      description: VICTORYX_* switches you turned on or off and whether the defect changed.
       render: text
   - type: textarea
     id: system

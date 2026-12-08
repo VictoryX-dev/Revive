@@ -22,20 +22,109 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Line-table debug info keeps full file:line panic backtraces while cutting
+  # MSVC PDB link time and rust-cache archive size substantially.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
+  # Determines which workspaces changed on pull requests so docs-only or
+  # single-workspace PRs avoid redundant builds while still reporting every
+  # required status check as success. Pushes to main/development and manual
+  # runs always execute every check in full.
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      format: ${{ steps.detect.outputs.format }}
+      runtime: ${{ steps.detect.outputs.runtime }}
+      launcher: ${{ steps.detect.outputs.launcher }}
+      package: ${{ steps.detect.outputs.package }}
+    steps:
+      - uses: actions/checkout@v5
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Classify changed paths
+        id: detect
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "format=true" >> "$GITHUB_OUTPUT"
+            echo "runtime=true" >> "$GITHUB_OUTPUT"
+            echo "launcher=true" >> "$GITHUB_OUTPUT"
+            echo "package=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          FILES="$(git diff --name-only "$BASE" "$HEAD" || true)"
+          echo "Changed files:"
+          echo "$FILES"
+
+          if echo "$FILES" | grep -qE '^(\.github/workflows/ci\.yml|\.github/ci-exceptions\.psd1|scripts/ci\.ps1|scripts/ci-toolchain\.ps1)$'; then
+            echo "format=true" >> "$GITHUB_OUTPUT"
+            echo "runtime=true" >> "$GITHUB_OUTPUT"
+            echo "launcher=true" >> "$GITHUB_OUTPUT"
+            echo "package=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          FMT=false
+          RUNTIME=false
+          LAUNCHER=false
+          PACKAGE=false
+
+          if echo "$FILES" | grep -qE '(\.rs$|rustfmt\.toml$|^runtime/Cargo\.toml$|^launcher/Cargo\.toml$|^runtime/rust-toolchain\.toml$)'; then
+            FMT=true
+          fi
+          if echo "$FILES" | grep -qE '^runtime/'; then
+            RUNTIME=true
+            PACKAGE=true
+          fi
+          if echo "$FILES" | grep -qE '^(launcher/|runtime/crates/vx-game/src/settings\.rs$|runtime/rust-toolchain\.toml$)'; then
+            LAUNCHER=true
+            PACKAGE=true
+          fi
+          if echo "$FILES" | grep -qE '^(packaging/|scripts/(package|build-release|pe-exports)\.ps1$|LICENSE$|NOTICE$|CREDITS\.md$|THIRD_PARTY_NOTICES\.md$)'; then
+            PACKAGE=true
+          fi
+
+          echo "format=$FMT" >> "$GITHUB_OUTPUT"
+          echo "runtime=$RUNTIME" >> "$GITHUB_OUTPUT"
+          echo "launcher=$LAUNCHER" >> "$GITHUB_OUTPUT"
+          echo "package=$PACKAGE" >> "$GITHUB_OUTPUT"
+
   format:
     name: Format
+    needs: [changes]
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
+      - name: Skip when no Rust files changed
+        if: needs.changes.outputs.format != 'true'
+        shell: powershell
+        run: Write-Host "No Rust or formatting configuration files changed in this PR."
       - uses: actions/checkout@v5
+        if: needs.changes.outputs.format == 'true'
         with:
           persist-credentials: false
+      - uses: actions/cache@v4
+        if: needs.changes.outputs.format == 'true'
+        with:
+          path: |
+            ~/.rustup/toolchains/*-x86_64-pc-windows-msvc
+            !~/.rustup/toolchains/stable-*
+          key: rustup-v1-${{ runner.os }}-${{ hashFiles('runtime/rust-toolchain.toml') }}-rustfmt
       - name: Rust toolchain (runtime/rust-toolchain.toml)
+        if: needs.changes.outputs.format == 'true'
         shell: powershell
-        run: ./scripts/ci-toolchain.ps1
+        run: ./scripts/ci-toolchain.ps1 -Components rustfmt
       - name: cargo fmt --check
+        if: needs.changes.outputs.format == 'true'
         shell: powershell
         run: ./scripts/ci.ps1 -Step fmt
       - name: Upload logs
@@ -44,25 +133,56 @@ jobs:
         with:
           name: logs-format
           path: logs/
+          if-no-files-found: ignore
           retention-days: 14
 
   clippy:
     name: Clippy
+    needs: [changes]
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
+      - name: Skip when runtime/ did not change
+        if: needs.changes.outputs.runtime != 'true'
+        shell: powershell
+        run: Write-Host "No runtime/ files changed in this PR."
       - uses: actions/checkout@v5
+        if: needs.changes.outputs.runtime == 'true'
         with:
           persist-credentials: false
+      - uses: actions/cache@v4
+        if: needs.changes.outputs.runtime == 'true'
+        with:
+          path: |
+            ~/.rustup/toolchains/*-x86_64-pc-windows-msvc
+            !~/.rustup/toolchains/stable-*
+          key: rustup-v1-${{ runner.os }}-${{ hashFiles('runtime/rust-toolchain.toml') }}-clippy
       - name: Rust toolchain (runtime/rust-toolchain.toml)
+        if: needs.changes.outputs.runtime == 'true'
         shell: powershell
-        run: ./scripts/ci-toolchain.ps1
+        run: ./scripts/ci-toolchain.ps1 -Components clippy
       - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.runtime == 'true'
         with:
           workspaces: runtime -> target
-          shared-key: clippy
-          save-if: ${{ github.event_name == 'push' }}
+          shared-key: clippy-v2
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Cache compiled replacement shaders
+        id: shaders-cache
+        if: needs.changes.outputs.runtime == 'true'
+        uses: actions/cache@v4
+        with:
+          path: runtime/target/shader-replace
+          key: shader-replace-sdk-v1-${{ runner.os }}-${{ hashFiles('runtime/shaders/**') }}
+      - name: Refresh cached shader timestamps
+        if: needs.changes.outputs.runtime == 'true' && steps.shaders-cache.outputs.cache-hit == 'true'
+        shell: powershell
+        run: |
+          $now = (Get-Date).AddMinutes(1)
+          Get-ChildItem runtime\target\shader-replace -Recurse -File | ForEach-Object { $_.LastWriteTime = $now }
       - name: cargo clippy -D warnings (gated packages)
+        if: needs.changes.outputs.runtime == 'true'
         shell: powershell
         run: ./scripts/ci.ps1 -Step clippy
       - name: Upload logs
@@ -71,27 +191,58 @@ jobs:
         with:
           name: logs-clippy
           path: logs/
+          if-no-files-found: ignore
           retention-days: 14
 
   test:
     name: Tests
+    needs: [changes]
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
+      - name: Skip when runtime/ did not change
+        if: needs.changes.outputs.runtime != 'true'
+        shell: powershell
+        run: Write-Host "No runtime/ files changed in this PR."
       - uses: actions/checkout@v5
+        if: needs.changes.outputs.runtime == 'true'
         with:
           persist-credentials: false
+      - uses: actions/cache@v4
+        if: needs.changes.outputs.runtime == 'true'
+        with:
+          path: |
+            ~/.rustup/toolchains/*-x86_64-pc-windows-msvc
+            !~/.rustup/toolchains/stable-*
+          key: rustup-v1-${{ runner.os }}-${{ hashFiles('runtime/rust-toolchain.toml') }}-none
       - name: Rust toolchain (runtime/rust-toolchain.toml)
+        if: needs.changes.outputs.runtime == 'true'
         shell: powershell
-        run: ./scripts/ci-toolchain.ps1
+        run: ./scripts/ci-toolchain.ps1 -Components none
       - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.runtime == 'true'
         with:
           workspaces: runtime -> target
-          shared-key: test
-          save-if: ${{ github.event_name == 'push' }}
+          shared-key: test-v2
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Cache compiled replacement shaders
+        id: shaders-cache
+        if: needs.changes.outputs.runtime == 'true'
+        uses: actions/cache@v4
+        with:
+          path: runtime/target/shader-replace
+          key: shader-replace-sdk-v1-${{ runner.os }}-${{ hashFiles('runtime/shaders/**') }}
+      - name: Refresh cached shader timestamps
+        if: needs.changes.outputs.runtime == 'true' && steps.shaders-cache.outputs.cache-hit == 'true'
+        shell: powershell
+        run: |
+          $now = (Get-Date).AddMinutes(1)
+          Get-ChildItem runtime\target\shader-replace -Recurse -File | ForEach-Object { $_.LastWriteTime = $now }
       # CPU tests, and the software-renderer (WARP) tests, which run on the
       # runner's WARP adapter. GPU hardware fixtures are #[ignore]d.
       - name: cargo test --workspace (CPU and WARP)
+        if: needs.changes.outputs.runtime == 'true'
         shell: powershell
         run: ./scripts/ci.ps1 -Step test
       - name: Upload logs
@@ -100,25 +251,56 @@ jobs:
         with:
           name: logs-test
           path: logs/
+          if-no-files-found: ignore
           retention-days: 14
 
   test-diagnostics:
     name: Tests (diagnostics)
+    needs: [changes]
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
+      - name: Skip when runtime/ did not change
+        if: needs.changes.outputs.runtime != 'true'
+        shell: powershell
+        run: Write-Host "No runtime/ files changed in this PR."
       - uses: actions/checkout@v5
+        if: needs.changes.outputs.runtime == 'true'
         with:
           persist-credentials: false
+      - uses: actions/cache@v4
+        if: needs.changes.outputs.runtime == 'true'
+        with:
+          path: |
+            ~/.rustup/toolchains/*-x86_64-pc-windows-msvc
+            !~/.rustup/toolchains/stable-*
+          key: rustup-v1-${{ runner.os }}-${{ hashFiles('runtime/rust-toolchain.toml') }}-none
       - name: Rust toolchain (runtime/rust-toolchain.toml)
+        if: needs.changes.outputs.runtime == 'true'
         shell: powershell
-        run: ./scripts/ci-toolchain.ps1
+        run: ./scripts/ci-toolchain.ps1 -Components none
       - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.runtime == 'true'
         with:
           workspaces: runtime -> target
-          shared-key: test-diagnostics
-          save-if: ${{ github.event_name == 'push' }}
+          shared-key: test-diagnostics-v2
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Cache compiled replacement shaders
+        id: shaders-cache
+        if: needs.changes.outputs.runtime == 'true'
+        uses: actions/cache@v4
+        with:
+          path: runtime/target/shader-replace
+          key: shader-replace-sdk-v1-${{ runner.os }}-${{ hashFiles('runtime/shaders/**') }}
+      - name: Refresh cached shader timestamps
+        if: needs.changes.outputs.runtime == 'true' && steps.shaders-cache.outputs.cache-hit == 'true'
+        shell: powershell
+        run: |
+          $now = (Get-Date).AddMinutes(1)
+          Get-ChildItem runtime\target\shader-replace -Recurse -File | ForEach-Object { $_.LastWriteTime = $now }
       - name: cargo test --workspace --all-features (one thread)
+        if: needs.changes.outputs.runtime == 'true'
         shell: powershell
         run: ./scripts/ci.ps1 -Step test-diagnostics
       - name: Upload logs
@@ -127,25 +309,43 @@ jobs:
         with:
           name: logs-test-diagnostics
           path: logs/
+          if-no-files-found: ignore
           retention-days: 14
 
   launcher:
     name: Launcher
+    needs: [changes]
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
+      - name: Skip when launcher/ did not change
+        if: needs.changes.outputs.launcher != 'true'
+        shell: powershell
+        run: Write-Host "No launcher/ files changed in this PR."
       - uses: actions/checkout@v5
+        if: needs.changes.outputs.launcher == 'true'
         with:
           persist-credentials: false
+      - uses: actions/cache@v4
+        if: needs.changes.outputs.launcher == 'true'
+        with:
+          path: |
+            ~/.rustup/toolchains/*-x86_64-pc-windows-msvc
+            !~/.rustup/toolchains/stable-*
+          key: rustup-v1-${{ runner.os }}-${{ hashFiles('runtime/rust-toolchain.toml') }}-none
       - name: Rust toolchain (runtime/rust-toolchain.toml)
+        if: needs.changes.outputs.launcher == 'true'
         shell: powershell
-        run: ./scripts/ci-toolchain.ps1
+        run: ./scripts/ci-toolchain.ps1 -Components none
       - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.launcher == 'true'
         with:
           workspaces: launcher -> target
-          shared-key: launcher
-          save-if: ${{ github.event_name == 'push' }}
+          shared-key: launcher-v2
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
       - name: Build and test the launcher
+        if: needs.changes.outputs.launcher == 'true'
         shell: powershell
         run: ./scripts/ci.ps1 -Step launcher
       - name: Upload logs
@@ -154,6 +354,7 @@ jobs:
         with:
           name: logs-launcher
           path: logs/
+          if-no-files-found: ignore
           retention-days: 14
 
   restricted:
@@ -185,25 +386,68 @@ jobs:
 
   package:
     name: Package (dry run)
+    needs: [changes]
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
+    env:
+      # Dry-run packaging validates layout, allowlist, MSI build, path remapping,
+      # PE exports, MANIFEST checksums, and content scanning (not shipped). Skip
+      # single-threaded LTO/opt-level=3 here; real releases use full optimization.
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: 1
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
     steps:
+      - name: Skip when no package inputs changed
+        if: needs.changes.outputs.package != 'true'
+        shell: powershell
+        run: Write-Host "No package inputs changed in this PR."
       - uses: actions/checkout@v5
+        if: needs.changes.outputs.package == 'true'
         with:
           persist-credentials: false
+      - uses: actions/cache@v4
+        if: needs.changes.outputs.package == 'true'
+        with:
+          path: |
+            ~/.rustup/toolchains/*-x86_64-pc-windows-msvc
+            !~/.rustup/toolchains/stable-*
+          key: rustup-v1-${{ runner.os }}-${{ hashFiles('runtime/rust-toolchain.toml') }}-none
       - name: Rust toolchain (runtime/rust-toolchain.toml)
+        if: needs.changes.outputs.package == 'true'
         shell: powershell
-        run: ./scripts/ci-toolchain.ps1
+        run: ./scripts/ci-toolchain.ps1 -Components none
       - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.package == 'true'
         with:
           workspaces: |
             runtime -> target
             launcher -> target
-          shared-key: package
-          save-if: ${{ github.event_name == 'push' }}
+          shared-key: package-dry-v2
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Cache NuGet packages (WiX MSI SDK)
+        if: needs.changes.outputs.package == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-msi-v1-${{ runner.os }}-${{ hashFiles('packaging/msi/VictoryX.wixproj') }}
+      - name: Cache compiled replacement shaders
+        id: shaders-cache
+        if: needs.changes.outputs.package == 'true'
+        uses: actions/cache@v4
+        with:
+          path: runtime/target/shader-replace
+          key: shader-replace-sdk-v1-${{ runner.os }}-${{ hashFiles('runtime/shaders/**') }}
+      - name: Refresh cached shader timestamps
+        if: needs.changes.outputs.package == 'true' && steps.shaders-cache.outputs.cache-hit == 'true'
+        shell: powershell
+        run: |
+          $now = (Get-Date).AddMinutes(1)
+          Get-ChildItem runtime\target\shader-replace -Recurse -File | ForEach-Object { $_.LastWriteTime = $now }
       # A Release package without third-party binaries, validated against
-      # packaging/allowlist.txt and the restricted-content rules. Not uploaded.
+      # packaging/allowlist.txt, MSI validation, and the restricted-content rules. Not uploaded.
       - name: Build and validate a package (no third-party binaries)
+        if: needs.changes.outputs.package == 'true'
         shell: powershell
         run: ./scripts/build-release.ps1 -Configuration Release -RunNumber ${{ github.run_number }} -OutDir out/dry
       - name: Upload logs

@@ -39,6 +39,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Keep full opt-level=3 and ThinLTO, but parallelize ThinLTO across cores
+  # instead of single-threaded codegen-units=1.
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 8
 
 jobs:
   build:
@@ -52,7 +55,7 @@ jobs:
       || github.event_name == 'workflow_dispatch'
       || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: windows-latest
-    timeout-minutes: 150
+    timeout-minutes: 120
     permissions:
       contents: read
       actions: read
@@ -101,16 +104,34 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "$env:SHA is not on main" }
           $runs = gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=$($env:SHA)&status=success&event=push" --jq '.total_count'
           if ([int]$runs -lt 1) { throw "CI has not passed for $env:SHA on a push" }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.rustup/toolchains/*-x86_64-pc-windows-msvc
+            !~/.rustup/toolchains/stable-*
+          key: rustup-v1-${{ runner.os }}-${{ hashFiles('runtime/rust-toolchain.toml') }}-none
       - name: Rust toolchain (runtime/rust-toolchain.toml)
         shell: powershell
-        run: ./scripts/ci-toolchain.ps1
+        run: ./scripts/ci-toolchain.ps1 -Components none
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             runtime -> target
             launcher -> target
-          shared-key: release
+          shared-key: release-v2
+          cache-on-failure: true
           save-if: true
+      - name: Cache NuGet packages (WiX MSI SDK)
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-msi-v1-${{ runner.os }}-${{ hashFiles('packaging/msi/VictoryX.wixproj') }}
+      - name: Cache pinned third-party binaries and DXC
+        id: third-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\third-party-bins
+          key: third-party-v1-${{ hashFiles('packaging/third-party.txt') }}-${{ vars.FIDELITYFX_SDK_URL }}-${{ vars.AGILITY_SDK_VERSION }}-${{ vars.SDL3_VERSION }}-${{ vars.DXC_URL }}
       - name: Third-party runtime binaries and DXC (pinned in packaging/third-party.txt)
         id: third
         shell: powershell
@@ -119,19 +140,43 @@ jobs:
           AGILITY_SDK_VERSION: ${{ vars.AGILITY_SDK_VERSION }}
           SDL3_VERSION: ${{ vars.SDL3_VERSION }}
           DXC_URL: ${{ vars.DXC_URL }}
-        run: ./scripts/fetch-third-party.ps1 -OutDir "$env:RUNNER_TEMP\third-party"
+          CACHE_HIT: ${{ steps.third-cache.outputs.cache-hit }}
+        run: |
+          $base = "$env:RUNNER_TEMP\third-party-bins"
+          if ($env:CACHE_HIT -eq 'true' -and (Test-Path "$base\dxc\dxc.exe")) {
+            Write-Host "Restored pinned third-party binaries and DXC from cache."
+            Add-Content -Encoding utf8 $env:GITHUB_OUTPUT "fidelityfx_dir=$base\fidelityfx"
+            Add-Content -Encoding utf8 $env:GITHUB_OUTPUT "agility_dir=$base\agility"
+            Add-Content -Encoding utf8 $env:GITHUB_OUTPUT "sdl_dir=$base\sdl3"
+            Add-Content -Encoding utf8 $env:GITHUB_OUTPUT "dxc_exe=$base\dxc\dxc.exe"
+          } else {
+            ./scripts/fetch-third-party.ps1 -OutDir $base
+          }
+      - name: Cache compiled replacement shaders (dxc 1.8.2502)
+        id: shaders-cache
+        uses: actions/cache@v4
+        with:
+          path: runtime/target/shader-replace
+          key: shader-replace-dxc-v1-${{ runner.os }}-${{ hashFiles('runtime/shaders/**') }}-${{ hashFiles('packaging/third-party.txt') }}
       - name: Compile replacement shaders (dxc 1.8.2502)
         shell: powershell
         env:
           DXC: ${{ steps.third.outputs.dxc_exe }}
+          CACHE_HIT: ${{ steps.shaders-cache.outputs.cache-hit }}
         run: |
-          Remove-Item -Recurse -Force runtime\target\shader-replace -ErrorAction SilentlyContinue
-          Push-Location runtime
-          cmd /c "cargo check --locked -p victory 2>&1"
-          $code = $LASTEXITCODE
-          Pop-Location
-          if ($code -ne 0) { exit $code }
-          $dst = "$env:RUNNER_TEMP\third-party\shader-replace"
+          if ($env:CACHE_HIT -eq 'true' -and (Test-Path runtime\target\shader-replace)) {
+            Write-Host "Restored compiled replacement shaders (dxc 1.8.2502) from cache."
+            $now = (Get-Date).AddMinutes(1)
+            Get-ChildItem runtime\target\shader-replace -Recurse -File | ForEach-Object { $_.LastWriteTime = $now }
+          } else {
+            Remove-Item -Recurse -Force runtime\target\shader-replace -ErrorAction SilentlyContinue
+            Push-Location runtime
+            cmd /c "cargo check --locked -p victory 2>&1"
+            $code = $LASTEXITCODE
+            Pop-Location
+            if ($code -ne 0) { exit $code }
+          }
+          $dst = "$env:RUNNER_TEMP\shader-replace"
           Remove-Item -Recurse -Force $dst -ErrorAction SilentlyContinue
           Copy-Item -Recurse runtime\target\shader-replace $dst
       - name: Build Release and Diagnostic packages
@@ -149,7 +194,7 @@ jobs:
             WithAgilitySdk = $true; AgilitySdkDir = '${{ steps.third.outputs.agility_dir }}'
             WithMsvcRuntime = $true
             WithSdl = $true; SdlDir = '${{ steps.third.outputs.sdl_dir }}'
-            ShaderReplaceDir = "$env:RUNNER_TEMP\third-party\shader-replace"
+            ShaderReplaceDir = "$env:RUNNER_TEMP\shader-replace"
             RequireNotices = $true; RequirePrivateRules = $true
           }
           if ('${{ steps.what.outputs.version }}') { $a.Version = '${{ steps.what.outputs.version }}' }
@@ -160,7 +205,7 @@ jobs:
           name: release-packages
           path: |
             out/release/*.zip
-            out/release/*-Setup.exe
+            out/release/*.msi
             out/release/*.sha256
             out/release/SHA256SUMS.txt
             out/release/build-summary.txt
@@ -197,11 +242,11 @@ jobs:
         run: |
           ./scripts/build-release.ps1 -WithFidelityFx -WithAgilitySdk -WithMsvcRuntime -WithSdl -Validate (Get-ChildItem out/release/*.zip).FullName -OutDir out/validate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $setups = @(Get-ChildItem out/release/*-Setup.exe)
-          if ($setups.Count -ne 1) { throw "expected 1 Release installer in out/release, found $($setups.Count)" }
-          $want = ((Get-Content "$($setups[0].FullName).sha256" -Raw).Trim() -split '\s+')[0].ToLower()
-          $got = (Get-FileHash $setups[0].FullName -Algorithm SHA256).Hash.ToLower()
-          if ($got -ne $want) { throw "$($setups[0].Name) checksum mismatch" }
+          $msis = @(Get-ChildItem out/release/*.msi)
+          if ($msis.Count -ne 1) { throw "expected 1 Release MSI installer in out/release, found $($msis.Count)" }
+          $want = ((Get-Content "$($msis[0].FullName).sha256" -Raw).Trim() -split '\s+')[0].ToLower()
+          $got = (Get-FileHash $msis[0].FullName -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $want) { throw "$($msis[0].Name) checksum mismatch" }
       - name: Publish
         shell: pwsh
         env:
@@ -235,11 +280,11 @@ jobs:
         run: |
           ./scripts/build-release.ps1 -WithFidelityFx -WithAgilitySdk -WithMsvcRuntime -WithSdl -Validate (Get-ChildItem out/release/*.zip).FullName -OutDir out/validate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $setups = @(Get-ChildItem out/release/*-Setup.exe)
-          if ($setups.Count -ne 1) { throw "expected 1 Release installer in out/release, found $($setups.Count)" }
-          $want = ((Get-Content "$($setups[0].FullName).sha256" -Raw).Trim() -split '\s+')[0].ToLower()
-          $got = (Get-FileHash $setups[0].FullName -Algorithm SHA256).Hash.ToLower()
-          if ($got -ne $want) { throw "$($setups[0].Name) checksum mismatch" }
+          $msis = @(Get-ChildItem out/release/*.msi)
+          if ($msis.Count -ne 1) { throw "expected 1 Release MSI installer in out/release, found $($msis.Count)" }
+          $want = ((Get-Content "$($msis[0].FullName).sha256" -Raw).Trim() -split '\s+')[0].ToLower()
+          $got = (Get-FileHash $msis[0].FullName -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $want) { throw "$($msis[0].Name) checksum mismatch" }
       - name: Publish
         shell: pwsh
         env:

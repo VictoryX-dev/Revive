@@ -1,7 +1,7 @@
-//! The executables' icon (the VictoryX mark, rendered from src/mark.rs) and, for the
-//! installer, a manifest that runs it as the user: written as compiled Windows resources
-//! (.res) that the MSVC linker takes as they are. No resource compiler and no committed
-//! picture: the icon is drawn here from the same polygons the launcher draws.
+//! The launcher executable's icon (the VictoryX mark, rendered from src/mark.rs): written
+//! as a compiled Windows resource (.res) that the MSVC linker takes as it is. No resource
+//! compiler and no committed picture: the icon is drawn here from the same polygons the
+//! launcher draws.
 
 #[path = "src/mark.rs"]
 #[allow(dead_code)]
@@ -14,21 +14,6 @@ const SIZES: [u32; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256];
 
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
-const RT_MANIFEST: u16 = 24;
-
-/// Without a manifest, Windows takes an executable named like an installer ("setup") as one
-/// that needs an administrator; the installer writes only to the user's own folders.
-const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
-    <security>
-      <requestedPrivileges>
-        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
-      </requestedPrivileges>
-    </security>
-  </trustInfo>
-</assembly>
-"#;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -43,10 +28,8 @@ fn main() {
     }
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let icons: Vec<(u16, Vec<u8>)> = SIZES.iter().enumerate().map(|(i, &s)| (i as u16 + 1, icon_image(s))).collect();
-    let launcher = write_res(&out.join("victoryx.res"), &icons, None);
-    let setup = write_res(&out.join("victoryx-setup.res"), &icons, Some(MANIFEST));
+    let launcher = write_res(&out.join("victoryx.res"), &icons);
     println!("cargo:rustc-link-arg-bin=victoryx={}", launcher.display());
-    println!("cargo:rustc-link-arg-bin=victoryx-setup={}", setup.display());
 }
 
 /// One icon image as an icon resource holds it: a 32-bit DIB (height doubled for the mask),
@@ -82,9 +65,9 @@ fn icon_image(size: u32) -> Vec<u8> {
     d
 }
 
-/// A .res file: the empty first entry, one RT_ICON per image, the RT_GROUP_ICON that lists
-/// them (id 1: the executable's icon), and the manifest (id 1) when given.
-fn write_res(path: &Path, icons: &[(u16, Vec<u8>)], manifest: Option<&str>) -> PathBuf {
+/// A .res file: the empty first entry, one RT_ICON per image, and the RT_GROUP_ICON that lists
+/// them (id 1: the executable's icon).
+fn write_res(path: &Path, icons: &[(u16, Vec<u8>)]) -> PathBuf {
     let mut res = Vec::new();
     entry(&mut res, 0, 0, 0, 0, &[]);
     for (id, data) in icons {
@@ -103,9 +86,6 @@ fn write_res(path: &Path, icons: &[(u16, Vec<u8>)], manifest: Option<&str>) -> P
         group.extend(id.to_le_bytes());
     }
     entry(&mut res, RT_GROUP_ICON, 1, 0x1030, 0x0409, &group);
-    if let Some(m) = manifest {
-        entry(&mut res, RT_MANIFEST, 1, 0x1030, 0x0409, m.as_bytes());
-    }
     std::fs::write(path, res).expect("write the .res");
     path.to_path_buf()
 }

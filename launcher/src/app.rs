@@ -184,8 +184,8 @@ impl LauncherApp {
             updater.check(wake.clone());
         } else if shot.as_ref().and_then(|s| s.dialog.as_deref()) == Some("update") {
             updater.preview(crate::update::Release {
-                tag: "2026.12.09-r8".into(),
-                setup_name: "VictoryX-AMD-2026.12.09-r8-0000000-Setup.exe".into(),
+                tag: "2026.12.09-r9".into(),
+                setup_name: "VictoryX-AMD-2026.12.09-r9-0000000.msi".into(),
                 url: String::new(),
                 size: 0,
                 commit: "0000000".into(),

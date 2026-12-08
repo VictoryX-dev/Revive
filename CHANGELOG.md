@@ -2,7 +2,7 @@
 
 # Changelog
 
-![Format](https://img.shields.io/badge/Format-Keep%20a%20Changelog-6552FE?style=for-the-badge)
+![Format](https://img.shields.io/badge/Format-Keep%20a%20Changelog-E21224?style=for-the-badge)
 ![Status](https://img.shields.io/badge/Status-Experimental-F59E0B?style=for-the-badge)
 
 </div>
@@ -15,9 +15,24 @@ This changelog follows the spirit of [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+### Added
+- **Standard Windows Installer (`.msi`):** Replaced the custom self-extracting `VictoryX-…-Setup.exe` with a native WiX Toolset v5 Windows Installer (`VictoryX-AMD-….msi`, `packaging/msi/`). Installs per-user into `%LOCALAPPDATA%\Programs\VictoryX` (or a chosen folder) with no administrator rights, creates Desktop and Start Menu shortcuts, integrates cleanly with Windows Apps & Features, supports standard `msiexec` CLI/silent installs and cross-channel in-place upgrades, and preserves `%LOCALAPPDATA%\VictoryX` user data. The launcher's Update button now downloads and installs `.msi` releases via `msiexec /i … /qb`.
+- **Automatic GitHub development pre-releases (`#46`):** `.github/workflows/release.yml` fetches pinned DXC 1.8.2502 alongside AMD FidelityFX SDK 2.4.0, Microsoft D3D12 Agility SDK 1.620.2, and SDL3 3.4.22 (all SHA-256 verified against `packaging/third-party.txt`), compiles the replacement shaders, and publishes `dev-…` releases automatically after CI passes on `main`.
+
 ### Fixed
-- **The launcher's Update button installs the update.** It downloaded the installer, then failed to start it: "the downloaded installer did not start (os error 50)". The launcher, started by a double-click, lets its console go but kept that console's handles as its standard ones, and Windows refused to pass them on. They are now cleared, and the installer is started without them. From r8, which has the bug, update once with the release's Setup.
-- **Frame generation is smooth now.** Its pictures were shown on the graphics queue, behind the game's next frame, so the game's own picture reached the screen right after the generated one and then nothing for twice as long (about 20 ms and 6–9 ms in turn): motion looked as choppy as without frame generation. The swap chain now presents on a queue of its own, and every picture goes out from there at even steps from when the card made it (about 10 ms each at 2x). The game's thread no longer waits in a present either, which made every other frame of the game's long with frame generation on. Measured on an RX 9070 XT, FSR frame generation 2x, seven-scene benchmark: 1 % lows standing 20 → 28–33 FPS, driving 17 → 26–29, in the city 18 → 37–43. `VICTORYX_PRESENT_QUEUE=0` keeps the old way.
+- **The launcher's Update button starts the installer cleanly (`#55`).** When launched by double-click, `FreeConsole()` left stale standard handles that caused Windows to refuse spawning the downloaded installer (`os error 50`). Standard handles are now cleared and the MSI update helper starts with null stdio. From r8, update once with the release's `.msi`.
+- **Frame generation is smooth now (`#50`).** Its pictures were shown on the graphics queue, behind the game's next frame, so the game's own picture reached the screen right after the generated one and then nothing for twice as long (about 20 ms and 6–9 ms in turn): motion looked as choppy as without frame generation. The swap chain now presents on a queue of its own, and every picture goes out from there at even steps from when the card made it (about 10 ms each at 2x). The game's thread no longer waits in a present either, which made every other frame of the game's long with frame generation on. Measured on an RX 9070 XT, FSR frame generation 2x, seven-scene benchmark: 1 % lows standing 20 → 28–33 FPS, driving 17 → 26–29, in the city 18 → 37–43. `VICTORYX_PRESENT_QUEUE=0` keeps the old way.
+
+### Changed
+- **GPU hot-path & memory optimizations (`#54`, `#56`, `#57`):** Padded hot atomics, batched draw counters, isolated shared journal reads, borrowed `Memo::find` `Arc`s / deduplicated COM keeps on hot draw/mirror paths, and cached `GetResourceAllocationInfo` by descriptor while removing a redundant `texevents` query.
+- **Packed LZ4 pipeline blob cache (`#45`, `#53`):** Cached PSO blobs now use backward-compatible `VICBLOB2` LZ4 compression packed into an append-only data/index container (`vx-gpu/src/pipeline/blobs/pack.rs`), cutting cache disk footprint and warm-up I/O.
+- **3-level 64 KiB page-indexed metadata tables (`#49`):** Replaced slower address lookup structures for `watch` and `titleviews` in `vx-gpu` with 3-level 64 KiB page-indexed tables.
+- **Windows 11 `IoRing` DirectStorage I/O (`#47`):** Concurrent archive reads in `vx-hle` now use Windows 11 `IoRing` with an `OVERLAPPED` fallback on older Windows builds.
+- **Hot-path latency & codegen optimizations (`#36`, `#43`, `#48`):** Enabled `x86-64-v3` (AVX2/FMA/BMI2) baseline and AVX-512BW fast paths, `FxHashMap`, SIMD `XXH3-128` transient checksums, `WaitOnAddress` atomic waits, stack-allocated `SmallVec` range/barrier lists, and texture-streaming burst pacing across `vx-gpu` and `vx-hle`.
+- **Faster CI & release pipelines:** Added path-aware PR checks, compiled replacement-shader caching, Rustup toolchain caching, NuGet WiX SDK caching, pinned third-party binary caching, line-table debuginfo for CI test builds, fast dry-run packaging, parallel ThinLTO for releases, and Windows Defender exclusions on ephemeral hosted runners.
+- **Red visual identity & documentation overhaul:** Switched repository SVG banner/mark, release-notes template, issue templates, and all documentation badges from purple to VictoryX red (`#E21224`), and refreshed `README.md` and `docs/` to match the current codebase.
+
+---
 
 ## [2026.12.08-r8] — Installer and Updates from the Launcher
 

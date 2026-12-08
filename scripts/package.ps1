@@ -1,5 +1,5 @@
-# Builds a shareable VictoryX package: <OutDir>\<Name>\ and <OutDir>\<Name>.zip, and the
-# installer that carries it, <OutDir>\<Name>-Setup.exe
+# Builds a shareable VictoryX package: <OutDir>\<Name>\, <OutDir>\<Name>.zip, and the
+# Windows Installer package <OutDir>\<Name>.msi (built with WiX Toolset v5 via dotnet).
 #
 #   scripts\package.ps1 -Version 1.0                                  # no third-party binaries
 #   scripts\package.ps1 -Version 1.0 -WithFidelityFx -FidelityFxDir <sdk> `
@@ -56,7 +56,11 @@ param(
     # (Switch Pro, 8BitDo, generic; vx-hle gameinput/sdl.rs). PlayStation pads are read over
     # HID either way, for their adaptive triggers and light bar.
     [switch]$WithSdl,
-    [string]$SdlDir = $env:VICTORYX_SDL_DIR
+    [string]$SdlDir = $env:VICTORYX_SDL_DIR,
+    # Skip building the .msi installer (used for Diagnostic packages, which ship as ZIP only).
+    [switch]$NoMsi,
+    # Skip rebuilding the launcher (used when build-release.ps1 already built it in the Release pass).
+    [switch]$SkipLauncherBuild
 )
 $ErrorActionPreference = 'Stop'
 $root = Resolve-Path (Join-Path $PSScriptRoot '..')
@@ -173,7 +177,7 @@ if (git status --porcelain --untracked-files=no -- launcher runtime packaging sc
 }
 # Untracked notes don't change the build; untracked source files would.
 $untracked = git ls-files --others --exclude-standard -- launcher runtime packaging scripts |
-    Where-Object { $_ -match '\.(rs|toml|lock|ps1|hlsl|wgsl)$' }
+    Where-Object { $_ -match '\.(rs|toml|lock|ps1|hlsl|wgsl|wxs|wixproj|rtf)$' }
 if ($untracked) {
     throw "untracked source files would change the build: $($untracked -join ', ')"
 }
@@ -230,9 +234,11 @@ if (-not $NoBuild) {
         Set-Remap 'runtime' (Get-ConfigRustflags)
         Push-Location runtime; cmd /c "cargo build --release --locked -p victory $features 2>&1"; $code = $LASTEXITCODE; Pop-Location
         if ($code -ne 0) { throw 'runtime build failed' }
-        Set-Remap 'launcher' (Get-ConfigRustflags 'launcher')
-        Push-Location launcher; cmd /c 'cargo build --release --locked 2>&1'; $code = $LASTEXITCODE; Pop-Location
-        if ($code -ne 0) { throw 'launcher build failed' }
+        if (-not $SkipLauncherBuild) {
+            Set-Remap 'launcher' (Get-ConfigRustflags 'launcher')
+            Push-Location launcher; cmd /c 'cargo build --release --locked 2>&1'; $code = $LASTEXITCODE; Pop-Location
+            if ($code -ne 0) { throw 'launcher build failed' }
+        }
     } finally {
         Remove-Item Env:\CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
     }
@@ -240,9 +246,7 @@ if (-not $NoBuild) {
 # VictoryX's front end, shipped as victory.exe (the name the launcher starts).
 $runtimeExe = Join-Path (Get-TargetDir 'runtime') 'release\victory.exe'
 $launcherExe = Join-Path (Get-TargetDir 'launcher') 'release\victoryx.exe'
-# The installer program, which carries the ZIP (<Name>-Setup.exe beside it).
-$setupStub = Join-Path (Get-TargetDir 'launcher') 'release\victoryx-setup.exe'
-foreach ($e in $runtimeExe, $launcherExe, $setupStub) { if (-not (Test-Path $e)) { throw "missing ${e}: build it (without -NoBuild)" } }
+foreach ($e in $runtimeExe, $launcherExe) { if (-not (Test-Path $e)) { throw "missing ${e}: build it (without -NoBuild)" } }
 # The runtime must be the one built from this revision, as a release build
 # with the asked-for features: what it says it was built from (victory
 # build-info), with -NoBuild too.
@@ -261,7 +265,7 @@ New-Item -ItemType Directory -Force $OutDir | Out-Null
 $out = Join-Path (Resolve-Path $OutDir) $Name
 if (Test-Path $out) { throw "$out exists already" }
 if (Test-Path "$out.zip") { throw "$out.zip exists already" }
-if (Test-Path "$out-Setup.exe") { throw "$out-Setup.exe exists already" }
+if (-not $NoMsi -and (Test-Path "$out.msi")) { throw "$out.msi exists already" }
 New-Item -ItemType Directory -Force $out | Out-Null
 # The long form of the path: MANIFEST.txt's relative names are cut from it.
 $out = (Get-Item -LiteralPath $out).FullName
@@ -352,18 +356,48 @@ try {
 }
 Get-Item "$out.zip" | ForEach-Object { '{0}  {1:N1} MB' -f $_.FullName, ($_.Length / 1MB) }
 
-# The installer: victoryx-setup.exe, then the ZIP, then the ZIP's length (8 bytes, little
-# endian) and "VXSETUP1" (launcher\src\setup\payload.rs finds the ZIP by them). It installs
-# the package for the user with desktop and Start menu shortcuts and an uninstaller.
-$setupStream = [IO.File]::Open("$out-Setup.exe", [IO.FileMode]::CreateNew)
-try {
-    foreach ($part in $setupStub, "$out.zip") {
-        $in = [IO.File]::OpenRead($part)
-        try { $in.CopyTo($setupStream) } finally { $in.Dispose() }
+# Standard Windows Installer (.msi) built from the staged package folder via WiX Toolset v5.
+if (-not $NoMsi) {
+    if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
+        throw 'dotnet SDK is not on PATH (needed to build the .msi installer with WixToolset.Sdk; pass -NoMsi for ZIP only)'
     }
-    $tail = [BitConverter]::GetBytes([uint64](Get-Item "$out.zip").Length) + [Text.Encoding]::ASCII.GetBytes('VXSETUP1')
-    $setupStream.Write($tail, 0, $tail.Length)
-} finally {
-    $setupStream.Dispose()
+    # Windows Installer ProductVersion requires numeric Major.Minor.Build (Major/Minor <= 255, Build <= 65535).
+    $msiVersion = '0.1.0'
+    if ($Version -match '^v?(\d+)\.(\d+)\.(\d+)') {
+        $msiVersion = '{0}.{1}.{2}' -f ([Math]::Min(255, [int]$Matches[1])), ([Math]::Min(255, [int]$Matches[2])), ([Math]::Min(65535, [int]$Matches[3]))
+    } elseif ($Version -match '^v?(\d+)\.(\d+)$') {
+        $msiVersion = '{0}.{1}.0' -f ([Math]::Min(255, [int]$Matches[1])), ([Math]::Min(255, [int]$Matches[2]))
+    } elseif ($Version -match '^(?:dev-)?(\d{4})\.(\d{2})\.(\d{2})-(?:r)?(\d+)') {
+        $yr = [Math]::Max(0, [Math]::Min(255, [int]$Matches[1] - 2000))
+        $mo = [Math]::Min(255, [int]$Matches[2])
+        $build = [Math]::Min(65535, ([int]$Matches[3] * 1000) + ([int]$Matches[4] % 1000))
+        $msiVersion = "$yr.$mo.$build"
+    }
+    $wixProj = Join-Path $root 'packaging\msi\VictoryX.wixproj'
+    $wixWork = Join-Path ([IO.Path]::GetTempPath()) ('victoryx-msi-' + [Guid]::NewGuid().ToString('N'))
+    $wixOut = Join-Path $wixWork 'out'
+    $wixObj = Join-Path $wixWork 'obj'
+    try {
+        New-Item -ItemType Directory -Force $wixOut, $wixObj | Out-Null
+        $wixOutMsbuild = $wixOut.Replace('\', '/') + '/'
+        $wixObjMsbuild = $wixObj.Replace('\', '/') + '/'
+        $dotnetArgs = @(
+            'build', $wixProj,
+            '-c', 'Release',
+            "-p:PayloadDir=$out",
+            "-p:MsiVersion=$msiVersion",
+            "-p:DisplayVersion=$Version",
+            "-p:MsiOutputName=$Name",
+            "-p:OutputPath=$wixOutMsbuild",
+            "-p:BaseIntermediateOutputPath=$wixObjMsbuild"
+        )
+        & dotnet @dotnetArgs
+        if ($LASTEXITCODE -ne 0) { throw "MSI build failed (dotnet build exit $LASTEXITCODE)" }
+        $builtMsi = Join-Path $wixOut "$Name.msi"
+        if (-not (Test-Path $builtMsi)) { throw "MSI build left no $builtMsi" }
+        Move-Item -LiteralPath $builtMsi -Destination "$out.msi"
+    } finally {
+        Remove-Item -Recurse -Force $wixWork -ErrorAction SilentlyContinue
+    }
+    Get-Item "$out.msi" | ForEach-Object { '{0}  {1:N1} MB' -f $_.FullName, ($_.Length / 1MB) }
 }
-Get-Item "$out-Setup.exe" | ForEach-Object { '{0}  {1:N1} MB' -f $_.FullName, ($_.Length / 1MB) }
