@@ -947,15 +947,6 @@ fn card_button(text: &str) -> egui::Button<'static> {
         .min_size(egui::vec2(0.0, 42.0))
 }
 
-/// A card's wide button, outlined in the red.
-fn card_button_wide(text: &str, width: f32) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text).size(16.0).color(WHITE))
-        .fill(Color32::from_rgb(34, 20, 24))
-        .stroke(Stroke::new(1.0, theme::BRAND_DEEP))
-        .corner_radius(8)
-        .min_size(egui::vec2(width, 46.0))
-}
-
 /// How long a preset button shows what it did, in seconds.
 const APPLIED_FOR: f32 = 2.2;
 
@@ -1827,11 +1818,6 @@ impl LauncherApp {
             ui.add_space(12.0);
             let running = self.game.is_some();
             let w = ui.available_width();
-            if running
-                && ui.add(card_button_wide(if self.closing.is_some() { "■  Closing game…" } else { "■  Close game" }, w)).clicked()
-            {
-                self.close_game();
-            }
             let flash = |which: &str| {
                 self.applied
                     .filter(|(k, _, _)| *k == which)
