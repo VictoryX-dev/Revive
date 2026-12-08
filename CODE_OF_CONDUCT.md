@@ -2,7 +2,7 @@
 
 # Code of Conduct
 
-![Community](https://img.shields.io/badge/Standard-Contributor%20Covenant%202.1-6552FE?style=for-the-badge)
+![Community](https://img.shields.io/badge/Standard-Contributor%20Covenant%202.1-E21224?style=for-the-badge)
 
 </div>
 

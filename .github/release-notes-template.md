@@ -4,9 +4,9 @@
 
 ### {{TITLE}}
 
-![Build](https://img.shields.io/badge/Build-{{BADGE_VERSION}}-6552FE?style=for-the-badge)
+![Build](https://img.shields.io/badge/Build-{{BADGE_VERSION}}-E21224?style=for-the-badge)
 ![Channel](https://img.shields.io/badge/Channel-{{BADGE_CHANNEL}}-{{CHANNEL_COLOUR}}?style=for-the-badge)
-![Platform](https://img.shields.io/badge/Platform-Windows%20x64-6552FE?style=for-the-badge)
+![Platform](https://img.shields.io/badge/Platform-Windows%20x64-E21224?style=for-the-badge)
 
 </div>
 
@@ -48,7 +48,7 @@
 
 | File | Contents |
 | :--- | :--- |
-| `VictoryX-AMD-{{STEM}}-Setup.exe` | Windows installer (recommended; installs with shortcuts and launcher self-updates) |
+| `VictoryX-AMD-{{STEM}}.msi` | Windows Installer package (recommended; per-user install with shortcuts, Apps integration, and launcher self-updates) |
 | `VictoryX-AMD-{{STEM}}.zip` | Release build (portable archive) |
 | `VictoryX-AMD-diagnostic-{{STEM}}.zip` | Diagnostics build (more logging and debugging switches; slower) |
 

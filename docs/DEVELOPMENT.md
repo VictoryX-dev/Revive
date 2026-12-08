@@ -4,93 +4,99 @@
 
 ### Development and testing
 
-![Rust](https://img.shields.io/badge/Rust-1.98.1-6552FE?style=for-the-badge&logo=rust&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-1.98.1-E21224?style=for-the-badge&logo=rust&logoColor=white)
 ![Tests](https://img.shields.io/badge/Fixtures-Synthetic%20Only-22A06B?style=for-the-badge)
-![Windows](https://img.shields.io/badge/Platform-Windows%20x64-6552FE?style=for-the-badge)
+![Windows](https://img.shields.io/badge/Platform-Windows%20x64-E21224?style=for-the-badge)
 
 </div>
 
-This guide covers the contributor workflow: the CI checks run locally, tests, restricted content and runtime switches. Building, the replacement shaders, packaging and releases are in [BUILDING.md](BUILDING.md).
+This guide covers the contributor workflow: running CI checks locally, how CI stays fast, testing, restricted-content scanning, and runtime switches. Building, replacement shaders, `.msi` packaging, and releases are in [BUILDING.md](BUILDING.md).
 
-The repository holds two Cargo workspaces: `runtime/` (`victory.exe`) and `launcher/` (`victoryx.exe`). The toolchain is pinned in `runtime/rust-toolchain.toml`; `scripts/ci-toolchain.ps1` installs it for CI and for the launcher, which has no toolchain file of its own.
+The repository contains two Cargo workspaces (`runtime/` and `launcher/`) plus the WiX MSI project (`packaging/msi/`). The Rust toolchain is pinned in `runtime/rust-toolchain.toml`; `scripts/ci-toolchain.ps1` installs only the components each CI job needs.
 
 ---
 
-## 1. The CI checks, locally
+## 1. Running CI checks locally
 
-`.github/workflows/ci.yml` runs on `windows-latest` for every pull request and every push to `main` and `development`. Each job runs a script that runs the same way on a workstation:
+`.github/workflows/ci.yml` runs on `windows-latest` for pull requests and pushes to `main` and `development`. Every check invokes the exact same scripts you can run locally:
 
 ```powershell
-scripts\ci.ps1 -Step fmt                # cargo fmt --check
-scripts\ci.ps1 -Step clippy             # cargo clippy, failing on warnings in gated packages
-scripts\ci.ps1 -Step test               # cargo test --workspace (CPU and WARP tests)
-scripts\ci.ps1 -Step test-diagnostics   # the same with --all-features, one test thread
-scripts\ci.ps1 -Step launcher           # the launcher: build and tests
-scripts\check-restricted.ps1            # restricted content (section 3)
+.\scripts\ci.ps1 -Step fmt                # cargo fmt --check
+.\scripts\ci.ps1 -Step clippy             # cargo clippy, failing on warnings in gated packages
+.\scripts\ci.ps1 -Step test               # cargo test --workspace (CPU and WARP tests)
+.\scripts\ci.ps1 -Step test-diagnostics   # cargo test --workspace --all-features (one thread)
+.\scripts\ci.ps1 -Step launcher           # launcher build and tests
+.\scripts\check-restricted.ps1            # restricted-content scan (section 3)
 ```
 
 Or directly: `cargo test --workspace --locked` in `runtime/`, and `cargo test --locked` in `launcher/`.
 
-The CI jobs are `Format`, `Clippy`, `Tests`, `Tests (diagnostics)`, `Launcher`, `Restricted content`, `Package (dry run)` (`scripts/build-release.ps1 -Configuration Release`: a check package without shaders or third-party binaries, then validated) and `CI result`, which passes only when all of them pass. Logs go to `logs\<step>.log`; CI uploads them when a job fails. Pull requests run with a read-only token and no secrets.
+### Required CI jobs & speed optimizations
+
+Required status checks (matching [GOVERNANCE.md](GOVERNANCE.md)): `Format`, `Clippy`, `Tests`, `Tests (diagnostics)`, `Launcher`, `Restricted content`, `Package (dry run)`, and `CI result`. Logs go to `logs\<step>.log` and are uploaded on failure.
+
+To keep hosted Windows CI fast without sacrificing coverage:
+- **Path-aware PR checks (`changes` job):** On pull requests, unrelated workspaces skip redundant builds while still reporting all required status checks as `success` (for example, docs-only PRs skip compiling Rust; launcher-only PRs skip runtime Clippy/Tests). Pushes to `main`/`development` and CI-script edits always run every job in full.
+- **Multi-layer caching:** `actions/cache@v4` caches the pinned Rustup toolchain (excluding the pre-installed `stable` toolchain), compiled replacement shaders (`runtime/target/shader-replace`, keyed on `runtime/shaders/**` with refreshed timestamps so `build.rs` skips DXC when shaders are unchanged), and NuGet packages for WiX (`packaging/msi/`). `Swatinem/rust-cache@v2` caches compiled Cargo artifacts on pushes, same-repo PRs, and failed runs (`cache-on-failure: true`).
+- **Fast CI linking & dry-run packaging:** CI sets `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and `CARGO_PROFILE_TEST_DEBUG=line-tables-only` (keeping file:line panic backtraces with much smaller PDBs), and `Package (dry run)` builds with `opt-level=1`, `lto=false`, `codegen-units=16` to validate layout, path remapping, PE exports, `.msi` build, allowlist, and restricted scans in minutes instead of waiting on single-threaded release LTO. Real releases in `release.yml` keep full `opt-level=3` + parallel ThinLTO (`codegen-units=8`) and cache pinned third-party binaries and DXC.
+- **Hosted runner Defender exclusions:** `scripts/ci-toolchain.ps1` disables real-time Windows Defender scanning on ephemeral GitHub Actions runners (`GITHUB_ACTIONS=true`) for build/cache paths.
 
 ### What is gated, and the quarantine
 
-`.github/ci-exceptions.psd1` is the one file that says what CI does not hold against a change. Every run prints it in the log and the run summary.
+`.github/ci-exceptions.psd1` is the single source of truth for exceptions, printed in every job log and summary:
 
-- **Formatting** (`FmtGated`): `cargo fmt --check` fails the build for **vx-pe** and **vx-pipeline**. The other runtime packages and the launcher are checked and the number of differing files is reported, without failing. Format a package in a commit of its own, then add it to the list.
-- **Clippy** (`ClippyGated`): clippy runs over the workspace with default and with all features, and fails on any warning in the files of **vx-pe** and **vx-pipeline**. The other packages and the launcher are reported, not gated; no lint is allowed wholesale to make them pass.
-- **Quarantined tests** (`Quarantine`): skipped by exact name, never by `continue-on-error`. The list is empty: every test runs. Add an entry only with a reason, in review.
+- **Formatting (`FmtGated`):** `cargo fmt --check` fails CI for **vx-pe** and **vx-pipeline**. Other crates and the launcher report differing file counts without failing. Format a crate in its own commit, then add it to `FmtGated`.
+- **Clippy (`ClippyGated`):** Runs over `runtime/` with default and `--all-features`, failing on warnings in **vx-pe** and **vx-pipeline**. Other crates are reported, not gated.
+- **Quarantined tests (`Quarantine`):** Skipped by exact name only, never via `continue-on-error`. Currently empty.
 
 ### Tests that need a GPU
 
-Tests that need a D3D12 device, a hardware adapter, dxc on `PATH` or a private pipeline cache are `#[ignore]`d with the reason in the attribute (for example "requires a D3D12 device with Shader Model 6.6"). CI never runs them. Run one by exact name on a suitable machine:
+Tests needing a hardware D3D12 adapter, DXC on `PATH`, or a local pipeline cache are `#[ignore]`d with an explicit reason and never run on hosted CI. Run one locally on hardware:
 
 ```powershell
 cd runtime
 cargo test --locked -p vx-gpu --lib -- --exact --ignored --test-threads=1 <test name>
 ```
 
-Tests that draw on Direct3D 12's software adapter (WARP) run in the ordinary `cargo test`.
-
-The previous core's hardware fixture runner (`scripts/run-regression.ps1`) was removed with it; the r4 core has no hardware fixtures yet.
+Tests that render on Direct3D 12's software adapter (WARP) run in normal `cargo test`.
 
 ---
 
-## 2. Before a pull request
+## 2. Before opening a pull request
 
-1. `scripts\ci.ps1 -Step fmt` and `-Step clippy` pass (and, ideally, the packages you touched are `cargo fmt` clean).
-2. `scripts\ci.ps1 -Step test` and `-Step test-diagnostics` pass, or `cargo test` in `runtime/` for the crates you changed.
-3. `scripts\ci.ps1 -Step launcher` (or `cargo test` in `launcher/`) if you touched the launcher or `vx-game/src/settings.rs`, which the launcher compiles in.
-4. `scripts\check-restricted.ps1` passes.
+1. `scripts\ci.ps1 -Step fmt` and `-Step clippy` pass (and touched files are `cargo fmt` clean).
+2. `scripts\ci.ps1 -Step test` and `-Step test-diagnostics` pass (or `cargo test` for touched crates).
+3. `scripts\ci.ps1 -Step launcher` passes if you touched `launcher/` or `runtime/crates/vx-game/src/settings.rs`.
+4. `scripts\check-restricted.ps1` passes with zero failing hits.
 
 ---
 
 ## 3. Restricted content
 
-`scripts/check-restricted.ps1` scans the tracked and untracked files (or a package folder, with `-Path`; commit messages and identities with `-CommitRange`). It fails on committed executables, archives, dumps and captures; key and certificate files; secrets and tokens; user-profile paths; binaries not on its allow list; and restricted names. It prints the path, line and rule family of each hit, never the matched text.
+`scripts/check-restricted.ps1` scans tracked/untracked files, unpacked packages (`-Path`), and commit messages/identities (`-CommitRange`). It fails on committed binaries/archives/dumps, keys/certificates, secrets/tokens, user-profile paths, unexempted binaries, and restricted names. Hits print path, line, and rule family — never matched text.
 
-- `scripts/restricted/patterns.txt`: the public rules.
-- `scripts/restricted/allow.txt`: exemptions by family and path, each with a reason (for example `bcpack-tables.bin`, and the files holding title-specific code, [PERMISSIONS.md](PERMISSIONS.md)).
-- **Telegram links:** every `t.me` / Telegram link fails, except the official channel on the single line of `scripts/restricted/telegram-official.txt`.
-- **Private rules:** names that must never appear are not written into the repository. They come from the `RESTRICTED_PATTERNS` and `RESTRICTED_TOKEN_SHA256` secrets, which only pushes receive (never pull requests); `-RequirePrivate` fails when they are missing. Locally: `-PrivatePatternsFile <file>`.
+- `scripts/restricted/patterns.txt`: public rules.
+- `scripts/restricted/allow.txt`: path-scoped exemptions with documented reasons (such as `bcpack-tables.bin` and title-specific compatibility code, [PERMISSIONS.md](PERMISSIONS.md)).
+- **Telegram links:** every Telegram URL fails except the single official channel in `scripts/restricted/telegram-official.txt`.
+- **Private rules:** supplied via `RESTRICTED_PATTERNS` / `RESTRICTED_TOKEN_SHA256` secrets on pushes and release builds (never exposed to fork PRs); `-RequirePrivate` fails if missing.
 
-Pull requests run the public rules on the tree and on their commit messages. At runtime, `vx-core/src/policy.rs` refuses to write game-derived data (caches, converted assets, dumps) inside the source tree.
+At runtime, `vx-core/src/policy.rs` refuses to write game-derived data inside the source tree.
 
 ---
 
 ## 4. Runtime switches
 
-1. Runtime variables are named `VICTORYX_*` and documented in [runtime/docs/environment-variables.md](../runtime/docs/environment-variables.md), the complete reference. [RUNTIME_SWITCHES.md](RUNTIME_SWITCHES.md) lists what the launcher sets.
+1. Runtime variables are named `VICTORYX_*` and documented in [runtime/docs/environment-variables.md](../runtime/docs/environment-variables.md). [RUNTIME_SWITCHES.md](RUNTIME_SWITCHES.md) summarizes launcher-managed and commonly used switches.
 2. New experimental behaviour defaults to **off**.
-3. A variable the launcher sets gets a row in `SWITCHES` (`launcher/src/profile.rs`); a launcher test fails if its name is not quoted in the runtime's sources.
+3. Any variable set by the launcher gets a row in `SWITCHES` (`launcher/src/profile.rs`); a launcher unit test fails if the variable name does not appear in `runtime/`.
 4. Keep names title-neutral.
 
 ---
 
 ## 5. Good first areas
 
-- **Formatting and clippy:** each package made `cargo fmt` or clippy clean in a commit of its own can join `FmtGated` or `ClippyGated`.
-- **`unsafe` documentation:** `runtime/Cargo.toml` sets `undocumented_unsafe_blocks = "allow"`; adding `// SAFETY:` comments lets the lint come back.
-- **Clippy allowances:** `runtime/Cargo.toml` allows `type_complexity`, `needless_range_loop`, `chunks_exact_to_as_chunks`, `sliced_string_as_bytes`, `collapsible_match`, `manual_clamp`, `implicit_saturating_sub` and `min_max` workspace-wide.
-- **Hardware fixtures:** the r4 core has none yet; tests that draw on a real GPU would catch rendering regressions.
-- **Hardware reports:** results from NVIDIA GPUs and Intel CPUs ([BENCHMARKING.md](BENCHMARKING.md)).
+- **Formatting & clippy:** clean up a crate in its own commit and add it to `FmtGated` / `ClippyGated`.
+- **`unsafe` documentation:** add `// SAFETY:` comments so `undocumented_unsafe_blocks` can be re-enabled in `runtime/Cargo.toml`.
+- **Clippy allowances:** tighten workspace-wide allowances in `runtime/Cargo.toml`.
+- **GPU hardware fixtures:** add hardware rendering regression fixtures for the current runtime core.
+- **Hardware reports:** benchmark and compatibility reports from NVIDIA GPUs and Intel CPUs ([BENCHMARKING.md](BENCHMARKING.md)).

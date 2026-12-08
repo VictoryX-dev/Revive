@@ -1,9 +1,8 @@
-//! Updates from GitHub: the newest release of VictoryX-dev/VictoryX that carries an installer
-//! (`VictoryX-...-<commit>-Setup.exe`), compared by commit with this build's
-//! (`VICTORYX_COMMIT`, set by package.ps1). The Setup is downloaded into the temp folder and
-//! started with `--update --dir <this launcher's folder>`; the launcher then closes, and the
-//! Setup waits for it, updates the folder in place (only the shortcuts there are already are
-//! refreshed) and starts the new launcher.
+//! Updates from GitHub: the newest release of VictoryX-dev/VictoryX that carries a Windows
+//! Installer (`VictoryX-...-<commit>.msi`), compared by commit with this build's
+//! (`VICTORYX_COMMIT`, set by package.ps1). The MSI is downloaded into the temp folder and
+//! handed to a detached helper that waits for this launcher to close, runs `msiexec /i <msi>
+//! /qb INSTALLFOLDER=<this launcher's folder>`, and starts the updated launcher on success.
 //!
 //! HTTP is Windows' own (WinHTTP: the system's proxy settings and certificates, redirects
 //! followed); no HTTP crate.
@@ -51,14 +50,17 @@ pub fn own_commit() -> Option<&'static str> {
     option_env!("VICTORYX_COMMIT").filter(|c| !c.is_empty())
 }
 
-/// The newest release with an installer, from the API's list (newest first).
+/// The newest release with an MSI installer, from the API's list (newest first).
 pub fn newest(releases: &serde_json::Value) -> Option<Release> {
     releases.as_array()?.iter().filter(|r| r["draft"] != true).find_map(|r| {
         r["assets"].as_array()?.iter().find_map(|a| {
             let name = a["name"].as_str()?;
-            let stem = name.strip_suffix("-Setup.exe")?;
+            if name.contains("-diagnostic-") {
+                return None;
+            }
+            let stem = name.strip_suffix(".msi")?;
             let commit = stem.rsplit_once('-')?.1;
-            commit.chars().all(|c| c.is_ascii_hexdigit()).then(|| Release {
+            (commit.len() >= 7 && commit.chars().all(|c| c.is_ascii_hexdigit())).then(|| Release {
                 tag: r["tag_name"].as_str().unwrap_or_default().to_owned(),
                 setup_name: name.to_owned(),
                 url: a["browser_download_url"].as_str().unwrap_or_default().to_owned(),
@@ -170,21 +172,48 @@ impl Updater {
     }
 }
 
-/// Starts the downloaded Setup on this launcher's folder; it waits for the launcher to close.
-fn start_setup(setup: &Path) -> Result<()> {
+/// Starts a detached helper that waits for this launcher to exit, runs `msiexec /i <msi> /qb`
+/// into this launcher's folder, and starts the updated launcher when the install succeeds.
+fn start_setup(msi: &Path) -> Result<()> {
     let dir: PathBuf = crate::settings::exe_dir().context("the launcher's folder is not known")?;
-    // No standard handles passed on: the installer is a window, and handles of a console
-    // the launcher let go make Windows refuse the start (error 50).
-    std::process::Command::new(setup)
-        .arg("--update")
-        .arg("--dir")
-        .arg(&dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .current_dir(std::env::temp_dir())
-        .spawn()
-        .context("the downloaded installer did not start")?;
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        concat!(
+            "$pid_ = [int]$env:VICTORYX_UPDATE_PID; ",
+            "$msi = $env:VICTORYX_UPDATE_MSI; ",
+            "$dir = $env:VICTORYX_UPDATE_DIR.TrimEnd('\\'); ",
+            "try { Wait-Process -Id $pid_ -Timeout 60 -ErrorAction SilentlyContinue } catch {}; ",
+            "$msiArgs = '/i \"' + $msi + '\" /qb INSTALLFOLDER=\"' + $dir + '\"'; ",
+            "$p = Start-Process -FilePath msiexec.exe -ArgumentList $msiArgs -Wait -PassThru; ",
+            "if ($p.ExitCode -eq 0) { ",
+            "$exe = Join-Path $dir 'victoryx.exe'; ",
+            "if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -WorkingDirectory $dir } ",
+            "}"
+        ),
+    ])
+    .env("VICTORYX_UPDATE_PID", std::process::id().to_string())
+    .env("VICTORYX_UPDATE_MSI", msi)
+    .env("VICTORYX_UPDATE_DIR", &dir)
+    // No standard handles passed on: after FreeConsole() on a double-click start, inherited
+    // console handles make Windows refuse spawning the updater (os error 50).
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .current_dir(std::env::temp_dir());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn().context("the downloaded MSI installer did not start")?;
     Ok(())
 }
 
@@ -304,10 +333,11 @@ mod tests {
     fn list() -> serde_json::Value {
         serde_json::json!([
             { "tag_name": "2026.12.09-r9", "draft": true, "assets": [
-                { "name": "VictoryX-AMD-2026.12.09-r9-aaaaaaa-Setup.exe", "browser_download_url": "https://x/9", "size": 9 } ] },
+                { "name": "VictoryX-AMD-2026.12.09-r9-aaaaaaa.msi", "browser_download_url": "https://x/9", "size": 9 } ] },
             { "tag_name": "2026.12.09-r8", "draft": false, "assets": [
+                { "name": "VictoryX-AMD-diagnostic-2026.12.09-r8-1a2b3c4.msi", "browser_download_url": "https://x/d", "size": 2 },
                 { "name": "VictoryX-AMD-2026.12.09-r8-1a2b3c4.zip", "browser_download_url": "https://x/z", "size": 1 },
-                { "name": "VictoryX-AMD-2026.12.09-r8-1a2b3c4-Setup.exe", "browser_download_url": "https://x/8", "size": 8 } ] },
+                { "name": "VictoryX-AMD-2026.12.09-r8-1a2b3c4.msi", "browser_download_url": "https://x/8", "size": 8 } ] },
             { "tag_name": "2026.12.08-r7", "draft": false, "assets": [
                 { "name": "VictoryX-AMD-2026.12.08-r7-382641d.zip", "browser_download_url": "https://x/7", "size": 7 } ] }
         ])

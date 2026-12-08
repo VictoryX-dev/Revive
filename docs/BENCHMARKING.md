@@ -2,7 +2,7 @@
 
 # Benchmarking & Measurement Guide
 
-![Build](https://img.shields.io/badge/Benchmarks-Release%20Build%20Only-6552FE?style=for-the-badge)
+![Build](https://img.shields.io/badge/Benchmarks-Release%20Build%20Only-E21224?style=for-the-badge)
 ![Methodology](https://img.shields.io/badge/Validation-Fixed%20Scenes%20%2B%20Repeated%20Runs-22A06B?style=for-the-badge)
 
 </div>
@@ -60,9 +60,9 @@ BENCH_FRAMES spot=<name> frames=<n> avg_fps=<x> low1_fps=<x> low01_fps=<x> p50_m
 
 ## 3. The reference result
 
-🟢 **Confirmed in gameplay**, build 2026.12.08-r6, mean of two runs: Ryzen 7 7800X3D, RX 9070 XT 16 GB, 32 GB, Windows 11, Series X profile, 3840x2160 output, FSR 4 Quality, ray tracing on, no frame generation, no cap. Seven fixed scenes (standing, shooting, driving, flying), started through the launcher: **38.4 FPS on average** (2026.12.06-r4: 35.2). The per-scene table is in [README.md](../README.md#performance).
+🟢 **Confirmed in gameplay**, build `2026.12.08-r6` (mean of two runs): Ryzen 7 7800X3D, RX 9070 XT 16 GB, 32 GB RAM, Windows 11, Series X profile, 3840×2160 output, FSR 4 Quality, ray tracing on, no frame generation, uncapped. Seven fixed scenes (standing, shooting, driving, flying), started through the launcher: **38.4 FPS average** (`2026.12.07-r5`: 36.1; `2026.12.06-r4`: 35.2). On post-r8 builds with FSR frame generation 2× and the dedicated swap-chain present queue (`VICTORYX_PRESENT_QUEUE`), 1% lows across the seven scenes improved from ~20 FPS to 28–43 FPS. The full tables are in [README.md](../README.md#performance).
 
-The previous core ran the same scenes at 7–19 FPS with ray tracing and 13–22 FPS without.
+The pre-r4 legacy core ran the same scenes at 7–19 FPS with ray tracing and 13–22 FPS without.
 
 ---
 

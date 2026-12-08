@@ -2,7 +2,7 @@
 
 # Runtime Switches
 
-![Prefix](https://img.shields.io/badge/Prefix-VICTORYX__*-6552FE?style=for-the-badge)
+![Prefix](https://img.shields.io/badge/Prefix-VICTORYX__*-E21224?style=for-the-badge)
 ![Reference](https://img.shields.io/badge/Reference-runtime%2Fdocs%2Fenvironment--variables.md-F59E0B?style=for-the-badge)
 
 </div>
@@ -51,6 +51,7 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `VICTORYX_FRAME_RATE` | Frame-rate cap, `<1..1000>`; `1000` for uncapped measurements |
 | `VICTORYX_PERF_OVERLAY` | `1` shows the F9 performance panel from the start |
 | `VICTORYX_RT` | `0` turns host ray tracing off |
+| `VICTORYX_PRESENT_QUEUE` | `0` puts swap-chain presents back on the graphics queue instead of the dedicated high-priority present queue (on by default) |
 | `VICTORYX_BENCH`, `VICTORYX_BENCH_COORDS` | The automated benchmark harness and its bookmark recorder ([BENCHMARKING.md](BENCHMARKING.md)) |
 | `VICTORYX_LOG` | Tracing filter for the log (capped at info in release builds) |
 | `VICTORYX_D3D12_DEBUG`, `VICTORYX_D3D12_DRED` | The D3D12 debug layer; device-removed data in the log |

@@ -9,3 +9,5 @@ launcher.toml
 dist/
 # Release packages (scripts/build-release.ps1's default -OutDir).
 /out/
+packaging/msi/bin/
+packaging/msi/obj/

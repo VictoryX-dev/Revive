@@ -8,9 +8,10 @@
 #       -WithFidelityFx -FidelityFxDir <sdk> -WithAgilitySdk -AgilitySdkDir <nuget>
 #
 # Produces in -OutDir:
-#   VictoryX-AMD-<version>.zip                 Release (plain release build)
+#   VictoryX-AMD-<version>.msi                 Release Windows Installer
+#   VictoryX-AMD-<version>.zip                 Release (plain release build, portable)
 #   VictoryX-AMD-diagnostic-<version>.zip      Diagnostic (--features diagnostics)
-#   <zip>.sha256 for each, and SHA256SUMS.txt over all of them
+#   <artifact>.sha256 for each, and SHA256SUMS.txt over all of them
 #   build-summary.txt                          what was built and checked
 # The version defaults to dev-YYYY.MM.DD-<run>-<short commit> (UTC date of
 # the commit, so a re-run of the same commit gives the same name); a version
@@ -221,14 +222,20 @@ if ($Validate) {
 
 $configs = if ($Configuration -eq 'Both') { @('Release', 'Diagnostic') } else { @($Configuration) }
 $zips = @()
+$launcherBuilt = $false
 foreach ($c in $configs) {
     $name = if ($c -eq 'Diagnostic') { "VictoryX-AMD-diagnostic-$stem" } else { "VictoryX-AMD-$stem" }
     $zip = Join-Path $OutDir "$name.zip"
-    $setup = Join-Path $OutDir "$name-Setup.exe"
-    if ((Test-Path $zip) -or (Test-Path $setup) -or (Test-Path (Join-Path $OutDir $name))) { Fail "$zip (or its folder/installer) exists already: use an empty -OutDir" }
+    $msi = Join-Path $OutDir "$name.msi"
+    if ((Test-Path $zip) -or (Test-Path $msi) -or (Test-Path (Join-Path $OutDir $name))) { Fail "$zip (or its folder/installer) exists already: use an empty -OutDir" }
     Step "Package $c as $name (scripts\package.ps1)"
     $pkg = @{ Version = $Version; Name = $name; OutDir = $OutDir }
-    if ($c -eq 'Diagnostic') { $pkg.Diagnostic = $true }
+    if ($c -eq 'Diagnostic') {
+        $pkg.Diagnostic = $true
+        # Only the Release build ships a .msi installer so the launcher updater never picks a diagnostic build.
+        $pkg.NoMsi = $true
+        if ($launcherBuilt) { $pkg.SkipLauncherBuild = $true }
+    }
     if ($WithFidelityFx) { $pkg.WithFidelityFx = $true; $pkg.FidelityFxDir = $FidelityFxDir }
     if ($WithFidelityFx -and $FidelityFxRelease) { $pkg.SdkRelease = $FidelityFxRelease }
     if ($WithAgilitySdk) { $pkg.WithAgilitySdk = $true; $pkg.AgilitySdkDir = $AgilitySdkDir }
@@ -243,6 +250,7 @@ foreach ($c in $configs) {
     }
     & powershell @argList
     if ($LASTEXITCODE -ne 0) { Fail "packaging $c failed (scripts\package.ps1 exit $LASTEXITCODE)" }
+    if (-not $NoBuild) { $launcherBuilt = $true }
     if (-not (Test-Path $zip)) { Fail "packaging $c left no $zip" }
     # The unzipped folder package.ps1 leaves beside the ZIP is not a release artifact.
     Remove-Item -Recurse -Force (Join-Path $OutDir $name)
@@ -252,13 +260,10 @@ foreach ($c in $configs) {
     Set-Content -Encoding ascii "$zip.sha256" "$sha  $name.zip"
     $zips += [pscustomobject]@{ Name = "$name.zip"; Sha = $sha; Bytes = (Get-Item $zip).Length }
     if ($c -eq 'Release') {
-        if (-not (Test-Path $setup)) { Fail "packaging $c left no $setup" }
-        $setupSha = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
-        Set-Content -Encoding ascii "$setup.sha256" "$setupSha  $name-Setup.exe"
-        $zips += [pscustomobject]@{ Name = "$name-Setup.exe"; Sha = $setupSha; Bytes = (Get-Item $setup).Length }
-    } elseif (Test-Path $setup) {
-        # Only the Release build ships a -Setup.exe installer so the launcher updater never picks a diagnostic build.
-        Remove-Item -Force $setup
+        if (-not (Test-Path $msi)) { Fail "packaging $c left no $msi" }
+        $msiSha = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLower()
+        Set-Content -Encoding ascii "$msi.sha256" "$msiSha  $name.msi"
+        $zips += [pscustomobject]@{ Name = "$name.msi"; Sha = $msiSha; Bytes = (Get-Item $msi).Length }
     }
 }
 

@@ -4,8 +4,8 @@
 
 ### Repository governance
 
-![Settings](https://img.shields.io/badge/Settings-Checklist-6552FE?style=for-the-badge)
-![Status](https://img.shields.io/badge/Status-Not%20applied%20yet-F59E0B?style=for-the-badge)
+![Settings](https://img.shields.io/badge/Settings-Checklist-E21224?style=for-the-badge)
+![Status](https://img.shields.io/badge/Status-Applied-22A06B?style=for-the-badge)
 
 </div>
 
@@ -155,6 +155,8 @@ Development pre-releases need no environment. The release workflow publishes the
 | `FIDELITYFX_SDK_URL` | variable | `release.yml` | The AMD FidelityFX SDK release archive on AMD's GPUOpen GitHub (`https://github.com/GPUOpen-LibrariesAndSDKs/...`). The DLLs must match `packaging/third-party.txt`. |
 | `FIDELITYFX_SDK_RELEASE` | variable | `release.yml` | That SDK's version, for the package manifest (for example `2.4.0`). |
 | `AGILITY_SDK_VERSION` | variable | `release.yml` | Optional; default `1.620.2`, matching `runtime/apps/victory/src/agility.rs`. |
+| `SDL3_VERSION` | variable | `release.yml` | Optional; default `3.4.22`, pinned in `packaging/third-party.txt`. |
+| `DXC_URL` | variable | `release.yml` | Optional; default Microsoft DirectXShaderCompiler `v1.8.2502`, pinned in `packaging/third-party.txt`. |
 
 ```powershell
 gh secret set RESTRICTED_PATTERNS --repo $REPO < restricted-private-patterns.txt
@@ -172,7 +174,7 @@ Pull requests never receive secrets. Their restricted-content check runs only th
 ```powershell
 gh api -X PATCH "repos/$REPO" -F has_discussions=true
 $labels = @{
-  'bug' = 'B60205'; 'triage' = 'F59E0B'; 'rendering' = '6552FE'; 'performance' = '22A06B'
+  'bug' = 'B60205'; 'triage' = 'F59E0B'; 'rendering' = 'E21224'; 'performance' = '22A06B'
   'proposal' = 'C5DEF5'; 'dependencies' = '0366D6'; 'ci' = 'BFD4F2'; 'known issue' = 'F59E0B'
 }
 foreach ($l in $labels.Keys) { gh label create $l --repo $REPO --color $labels[$l] --force }

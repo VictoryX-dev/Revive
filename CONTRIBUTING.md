@@ -3,7 +3,7 @@
 # Contributing to V I C T O R Y X
 
 ![Contributions](https://img.shields.io/badge/Contributions-Welcome-22A06B?style=for-the-badge)
-![Correctness First](https://img.shields.io/badge/Principle-Correctness%20First-6552FE?style=for-the-badge)
+![Correctness First](https://img.shields.io/badge/Principle-Correctness%20First-E21224?style=for-the-badge)
 ![Clean Room](https://img.shields.io/badge/Asset%20Policy-Enforced-F59E0B?style=for-the-badge)
 
 </div>
@@ -21,7 +21,7 @@ VictoryX publishes **independently authored runtime source code and synthetic te
 - Game or title executables, archives, textures, meshes, audio or save files.
 - Console firmware, encryption keys or proprietary console SDK headers, libraries or documentation text.
 - Precompiled shader or pipeline caches, or binary dumps derived from proprietary titles.
-- Third-party DLLs (FidelityFX, D3D12 Agility SDK, Visual C++ runtime, DLSS): never tracked in Git. Release packages carry the first three with their notices.
+- Third-party DLLs (FidelityFX, D3D12 Agility SDK, Visual C++ runtime, SDL3, DLSS): never tracked in Git. Release packages carry the first four with their notices.
 - Personal machine paths, credentials or tokens.
 
 `scripts/check-restricted.ps1` enforces this on every pull request (committed binaries and archives, keys and secrets, user-profile paths, restricted names); run it before you push. At runtime, `vx-core` refuses to write game-derived data inside the source tree.

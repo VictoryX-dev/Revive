@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        ![VictoryX](https://img.shields.io/badge/V%20I%20C%20T%20O%20R%20Y%20X-Bug%20report-6552FE?style=for-the-badge)
+        ![VictoryX](https://img.shields.io/badge/V%20I%20C%20T%20O%20R%20Y%20X-Bug%20report-E21224?style=for-the-badge)
 
         Thanks for reporting. Please keep the report **title-neutral**: no game names, file or asset names from a game, and no screenshots of game content. Never attach game files, dumps of a game, firmware or keys. For a rendering defect use the *Rendering defect* form; for speed or pacing, *Performance report*. Security problems: see SECURITY.md, not a public issue.
   - type: input
@@ -13,7 +13,7 @@ body:
     attributes:
       label: VictoryX version
       description: The package name or `victory build-info` output (version and commit).
-      placeholder: dev-2026.12.03-42-abc1234
+      placeholder: dev-2026.12.08-53-703a620
     validations:
       required: true
   - type: dropdown
@@ -54,7 +54,7 @@ body:
   - type: textarea
     id: switches
     attributes:
-      label: VICTORY_* switches and settings changed from the defaults
+      label: VICTORYX_* switches and settings changed from the defaults
       render: text
   - type: textarea
     id: log

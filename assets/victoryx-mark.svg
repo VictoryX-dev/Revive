@@ -1,16 +1,16 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="VictoryX mark">
   <defs>
     <linearGradient id="vx-bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0D1117"/>
-      <stop offset="100%" stop-color="#17142E"/>
+      <stop offset="0%" stop-color="#0B0B0C"/>
+      <stop offset="100%" stop-color="#220E14"/>
     </linearGradient>
     <linearGradient id="vx-accent" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#7C6BFF"/>
-      <stop offset="100%" stop-color="#6552FE"/>
+      <stop offset="0%" stop-color="#F62C3C"/>
+      <stop offset="100%" stop-color="#E21224"/>
     </linearGradient>
   </defs>
-  <rect x="8" y="8" width="240" height="240" rx="44" fill="url(#vx-bg)" stroke="#6552FE" stroke-width="4"/>
-  <!-- Geometric VX monogram derived from the repository's tracked mark in launcher/src/theme.rs (0..800 x 0..394) -->
+  <rect x="8" y="8" width="240" height="240" rx="44" fill="url(#vx-bg)" stroke="#E21224" stroke-width="4"/>
+  <!-- Geometric VX monogram derived from the repository's tracked mark in launcher/src/mark.rs (0..800 x 0..394) -->
   <g transform="translate(32, 80.72) scale(0.24)">
     <!-- V, left arm -->
     <polygon points="0,0 120,0 283,394 213,394" fill="#F8FAFC"/>
