@@ -1807,53 +1807,20 @@ impl LauncherApp {
     /// Advanced: the test switches, paths and diagnostics; at the right the system, the
     /// variables and the command.
     fn advanced_page(&mut self, ui: &mut egui::Ui) {
-        // Too narrow for two columns: one, the inspector's cards after the others.
-        if ui.available_width() < 1000.0 {
-            egui::ScrollArea::vertical()
-                .id_salt("advanced")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    self.quick_card(ui);
-                    self.extra_card(ui);
-                    self.system_fold(ui);
-                    self.variables_card(ui);
-                    self.command_card(ui);
-                    self.paths_fold(ui);
-                    self.diagnostics_fold(ui);
-                });
-            return;
-        }
-        egui::Panel::right("inspector")
-            .resizable(true)
-            .default_size(440.0)
-            .size_range(340.0..=760.0)
-            .frame(egui::Frame::new().inner_margin(egui::Margin {
-                left: 12,
-                right: 0,
-                top: 0,
-                bottom: 0,
-            }))
+        // One column, every card as wide as the page: beside each other the left ones ran under
+        // the right ones.
+        egui::ScrollArea::vertical()
+            .id_salt("advanced")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("inspector")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        self.system_fold(ui);
-                        self.variables_card(ui);
-                        self.command_card(ui);
-                    });
+                self.quick_card(ui);
+                self.extra_card(ui);
+                self.system_fold(ui);
+                self.variables_card(ui);
+                self.command_card(ui);
+                self.paths_fold(ui);
+                self.diagnostics_fold(ui);
             });
-        egui::CentralPanel::no_frame().show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("settings")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    self.quick_card(ui);
-                    self.extra_card(ui);
-                    self.paths_fold(ui);
-                    self.diagnostics_fold(ui);
-                });
-        });
     }
 
     /// What needs a look before or after a start: what blocks it, the plan's warnings, this
@@ -2542,7 +2509,7 @@ impl LauncherApp {
                 });
             });
             ui.horizontal(|ui| {
-                let w = (ui.available_width() - 150.0).max(120.0);
+                let w = (ui.available_width() - 190.0).max(120.0);
                 ui.add(
                     egui::TextEdit::singleline(var_filter)
                         .hint_text("Filter: name, value, group or why")
