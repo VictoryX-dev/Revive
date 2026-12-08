@@ -85,6 +85,9 @@ struct Slot {
     arg: AtomicU64,
     /// Milliseconds since the process's clock began, as [`COARSE`] had it.
     since: AtomicU64,
+    /// Coarse timestamp when this thread last took the shared journal read lock,
+    /// kept in its private cache line to avoid bouncing [`TAKER`] across readers.
+    journal_at: AtomicU64,
     /// Notes made ([`doing`]) and locks taken ([`took`]) by the thread
     /// (diagnostics; only the thread itself counts, with a plain store).
     #[cfg(feature = "diagnostics")]
@@ -97,6 +100,7 @@ static SLOT: [Slot; SLOTS] = [const {
         what: AtomicU32::new(0),
         arg: AtomicU64::new(0),
         since: AtomicU64::new(0),
+        journal_at: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
         counts: [const { AtomicU64::new(0) }; 2],
     }
@@ -216,11 +220,14 @@ pub(crate) fn notes() -> [u64; 2] {
     })
 }
 
-/// The thread that last took a lock of [`crate::watch`] (0 the guards', 1
-/// the journal's), and when ([`COARSE`]).
-pub(crate) static TAKER: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+/// Cache-line-isolated record of the thread that last took an exclusive lock
+/// of [`crate::watch`] (0 the guards', 1 the journal's) and when ([`COARSE`]).
+#[repr(align(64))]
+pub(crate) struct Taker([AtomicU64; 2]);
 
-/// This thread took lock `which` of [`TAKER`]. Stored only where it
+pub(crate) static TAKER: [Taker; 2] = [const { Taker([const { AtomicU64::new(0) }; 2]) }; 2];
+
+/// This thread took exclusive lock `which` of [`TAKER`]. Stored only where it
 /// changes: a thread that takes the lock again and again within the same
 /// tenth of a second reads the line and leaves it shared.
 pub(crate) fn took(which: usize) {
@@ -229,12 +236,31 @@ pub(crate) fn took(which: usize) {
         s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
     }
     let (thread, at) = (u64::from(thread_id()), coarse());
-    if TAKER[which][0].load(Relaxed) != thread {
-        TAKER[which][0].store(thread, Relaxed);
+    let entry = &TAKER[which].0;
+    if entry[0].load(Relaxed) != thread {
+        entry[0].store(thread, Relaxed);
     }
-    if TAKER[which][1].load(Relaxed) != at {
-        TAKER[which][1].store(at, Relaxed);
+    if entry[1].load(Relaxed) != at {
+        entry[1].store(at, Relaxed);
     }
+}
+
+/// This thread took the shared read lock of the journal (`which == 1`):
+/// records the coarse timestamp in its own cache-padded [`Slot`] so concurrent
+/// readers never bounce a shared [`TAKER`] cache line between cores.
+pub(crate) fn took_shared(which: usize) {
+    if let Some(s) = slot() {
+        #[cfg(feature = "diagnostics")]
+        s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
+        if which == 1 {
+            let at = coarse();
+            if s.journal_at.load(Relaxed) != at {
+                s.journal_at.store(at, Relaxed);
+            }
+            return;
+        }
+    }
+    took(which);
 }
 
 /// The seconds without a new frame after which the stall is said
@@ -253,7 +279,7 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_stall_s;
+    use super::*;
 
     #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
@@ -263,6 +289,157 @@ mod tests {
         assert_eq!(parse_stall_s(Some("0 ")), 0); // padded 0 still disables: start() checks == 0
         assert_eq!(parse_stall_s(Some("soon")), 20);
         assert_eq!(parse_stall_s(Some("-1")), 20);
+    }
+
+    #[test]
+    fn taker_and_slot_are_cache_line_isolated_and_took_shared_stays_local() {
+        assert_eq!(align_of::<Taker>(), 64);
+        assert_eq!(size_of::<Taker>(), 64);
+        assert_eq!(align_of::<Slot>(), 64);
+        assert_eq!(size_of::<Slot>(), 64);
+
+        COARSE.store(12345, Relaxed);
+        let before = (TAKER[1].0[0].load(Relaxed), TAKER[1].0[1].load(Relaxed));
+        took_shared(1);
+        let after = (TAKER[1].0[0].load(Relaxed), TAKER[1].0[1].load(Relaxed));
+        assert_eq!(before, after, "took_shared(1) must not write shared TAKER[1]");
+        assert_eq!(slot().unwrap().journal_at.load(Relaxed), 12345);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_atomics_and_took_shared() {
+        use std::sync::Barrier;
+        use std::time::Instant;
+
+        const THREADS: usize = 8;
+        const ITERS: usize = 2_000_000;
+
+        // 1. stall::took(1) vs stall::took_shared(1) across 8 concurrent reader threads.
+        COARSE.store(99_999, Relaxed);
+        let run_stall = |shared: bool| -> f64 {
+            let barrier = Barrier::new(THREADS);
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..THREADS {
+                    let b = &barrier;
+                    s.spawn(move || {
+                        let _ = slot();
+                        b.wait();
+                        if shared {
+                            for _ in 0..ITERS {
+                                took_shared(1);
+                            }
+                        } else {
+                            for _ in 0..ITERS {
+                                took(1);
+                            }
+                        }
+                    });
+                }
+            });
+            t0.elapsed().as_secs_f64() * 1e3
+        };
+        let took_ms = run_stall(false);
+        let shared_ms = run_stall(true);
+
+        // 2. Per-draw global fetch_add(1) vs per-list local counter flushed every 64 draws.
+        static UNBATCHED: AtomicU64 = AtomicU64::new(0);
+        #[repr(align(64))]
+        struct Pad(AtomicU64);
+        static BATCHED: Pad = Pad(AtomicU64::new(0));
+
+        let run_draws = |batched: bool| -> f64 {
+            let barrier = Barrier::new(THREADS);
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..THREADS {
+                    let b = &barrier;
+                    s.spawn(move || {
+                        b.wait();
+                        if batched {
+                            let mut local = 0u64;
+                            for i in 0..ITERS {
+                                local += 1;
+                                if (i & 63) == 63 {
+                                    BATCHED.0.fetch_add(local, Relaxed);
+                                    local = 0;
+                                }
+                            }
+                            if local != 0 {
+                                BATCHED.0.fetch_add(local, Relaxed);
+                            }
+                        } else {
+                            for _ in 0..ITERS {
+                                UNBATCHED.fetch_add(1, Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
+            t0.elapsed().as_secs_f64() * 1e3
+        };
+        let unbatched_ms = run_draws(false);
+        let batched_ms = run_draws(true);
+
+        // 3. False-shared adjacent read-mostly flag + hot counter vs 64B-padded.
+        #[repr(C)]
+        struct SharedLine {
+            flag: AtomicU64,
+            hot: AtomicU64,
+        }
+        #[repr(C)]
+        struct PaddedLines {
+            flag: Pad,
+            hot: Pad,
+        }
+        let false_shared = SharedLine { flag: AtomicU64::new(1), hot: AtomicU64::new(0) };
+        let padded = PaddedLines { flag: Pad(AtomicU64::new(1)), hot: Pad(AtomicU64::new(0)) };
+
+        let run_fs = |use_pad: bool| -> f64 {
+            let barrier = Barrier::new(THREADS);
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                for tid in 0..THREADS {
+                    let b = &barrier;
+                    let fs = &false_shared;
+                    let p = &padded;
+                    s.spawn(move || {
+                        b.wait();
+                        let mut sum = 0u64;
+                        if tid < THREADS / 2 {
+                            // Readers polling the read-mostly flag (e.g. STATE / OWNED_WAITING / HAS_WAITING).
+                            for _ in 0..ITERS {
+                                sum += if use_pad { p.flag.0.load(Relaxed) } else { fs.flag.load(Relaxed) };
+                            }
+                        } else {
+                            // Writers updating adjacent counter (e.g. PENDING / FINISHED / OWNED_UPLOADS).
+                            for _ in 0..ITERS {
+                                sum += if use_pad {
+                                    p.hot.0.fetch_add(1, Relaxed)
+                                } else {
+                                    fs.hot.fetch_add(1, Relaxed)
+                                };
+                            }
+                        }
+                        std::hint::black_box(sum);
+                    });
+                }
+            });
+            t0.elapsed().as_secs_f64() * 1e3
+        };
+        let fs_ms = run_fs(false);
+        let pad_ms = run_fs(true);
+
+        eprintln!(
+            "8-thread atomic contention benchmarks ({ITERS} ops/thread):\n  \
+             stall::took(1) vs took_shared(1): {took_ms:.1} ms -> {shared_ms:.1} ms ({:.2}x)\n  \
+             DRAWN per-draw vs per-list(64)  : {unbatched_ms:.1} ms -> {batched_ms:.1} ms ({:.2}x)\n  \
+             False-shared vs align(64) flag  : {fs_ms:.1} ms -> {pad_ms:.1} ms ({:.2}x)",
+            took_ms / shared_ms,
+            unbatched_ms / batched_ms,
+            fs_ms / pad_ms,
+        );
     }
 }
 
@@ -385,7 +562,16 @@ pub(crate) fn say(why: &str) {
     let queues = crate::queue::held_report();
     let locks = crate::watch::locks_state();
     let taker = |w: usize| {
-        let (t, at) = (TAKER[w][0].load(Relaxed), TAKER[w][1].load(Relaxed));
+        let (mut t, mut at) = (TAKER[w].0[0].load(Relaxed), TAKER[w].0[1].load(Relaxed));
+        if w == 1 {
+            for s in &SLOT[..taken] {
+                let s_at = s.journal_at.load(Relaxed);
+                if s_at > at {
+                    at = s_at;
+                    t = u64::from(s.thread.load(Relaxed));
+                }
+            }
+        }
         format!("last taken by thread {t} \"{}\" {} ms ago", name_of(t as u32), now.saturating_sub(at))
     };
     let head = format!(
