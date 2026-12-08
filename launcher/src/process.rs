@@ -27,14 +27,67 @@ pub struct Running {
     pub rx: Receiver<Event>,
     pub discarded: Vec<String>,
     job: Arc<Job>,
+    /// The game's process id, for its windows.
+    pid: u32,
+    /// Set when the process has ended.
+    exited: Arc<std::sync::atomic::AtomicBool>,
 }
+
+/// How long [`Running::close`] gives the game to end by itself.
+const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
 
 impl Running {
     /// Ends the process and everything it started.
     pub fn cancel(&self) {
         self.job.terminate();
     }
+
+    /// Closes the game as its window's close button does (SC_CLOSE to its windows); if it has
+    /// not ended after [`CLOSE_GRACE`], ends it and everything it started.
+    pub fn close(&self) {
+        close_windows_of(self.pid);
+        let (job, exited) = (self.job.clone(), self.exited.clone());
+        std::thread::spawn(move || {
+            let until = std::time::Instant::now() + CLOSE_GRACE;
+            while std::time::Instant::now() < until {
+                if exited.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            job.terminate();
+        });
+    }
 }
+
+/// Sends what a window's close button sends (WM_SYSCOMMAND, SC_CLOSE) to every visible
+/// top-level window of process `pid`. The runtime ends the title on that through the title's
+/// own exit path; a bare WM_CLOSE it does not act on.
+#[cfg(windows)]
+fn close_windows_of(pid: u32) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SC_CLOSE, WM_SYSCOMMAND,
+    };
+    unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let mut owner = 0u32;
+        // SAFETY: a window handle EnumWindows gave, and a u32 to write to.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut owner));
+            if owner == lparam.0 as u32 && IsWindowVisible(hwnd).as_bool() {
+                let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+            }
+        }
+        true.into()
+    }
+    // SAFETY: the callback only reads the window's owner and posts to it.
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(pid as isize));
+    }
+}
+
+#[cfg(not(windows))]
+fn close_windows_of(_pid: u32) {}
 
 /// Removes ANSI escape sequences (the runtime's log is coloured).
 pub fn strip_ansi(s: &str) -> String {
@@ -133,6 +186,9 @@ pub fn spawn(spec: Spec, wake: Wake) -> anyhow::Result<Running> {
             let _ = writeln!(f, "  {k}={v}");
         }
     }
+    let pid = child.id();
+    let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let exited_set = exited.clone();
     let mut readers = Vec::new();
     if let Some(out) = child.stdout.take() {
         readers.push(reader(out, tx.clone(), log.clone(), wake.clone()));
@@ -142,6 +198,7 @@ pub fn spawn(spec: Spec, wake: Wake) -> anyhow::Result<Running> {
     }
     std::thread::spawn(move || {
         let status = child.wait().ok().and_then(|s| s.code());
+        exited_set.store(true, std::sync::atomic::Ordering::Release);
         for r in readers {
             let _ = r.join();
         }
@@ -151,7 +208,7 @@ pub fn spawn(spec: Spec, wake: Wake) -> anyhow::Result<Running> {
         let _ = tx.send(Event::Exit(status));
         wake();
     });
-    Ok(Running { rx, discarded, job })
+    Ok(Running { rx, discarded, job, pid, exited })
 }
 
 fn reader(

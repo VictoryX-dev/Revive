@@ -150,6 +150,8 @@ struct LauncherApp {
     /// Recommended or Best was pressed: which, when, and how many settings it changed (the
     /// button shows it for a moment).
     applied: Option<(&'static str, std::time::Instant, usize)>,
+    /// When Close game was pressed for the running game (asked to close, not yet gone).
+    closing: Option<std::time::Instant>,
     /// The game's square icon's texture, for its path (none: it did not load).
     logo: Option<(PathBuf, Option<egui::TextureHandle>)>,
     /// `--screenshot`: the picture to take, the frames drawn, whether it was saved.
@@ -232,6 +234,7 @@ impl LauncherApp {
             game_info: None,
             hero: None,
             applied: None,
+            closing: None,
             logo: None,
             shot: shot.map(|s| (s, 0, Arc::default())),
         }
@@ -281,6 +284,7 @@ impl LauncherApp {
                 }
                 self.game_log_file = Some(log);
                 self.game_exit = None;
+                self.closing = None;
                 self.game = Some(r);
                 self.state.launches += 1;
                 let _ = self.state.save();
@@ -315,6 +319,7 @@ impl LauncherApp {
             && self.game.is_some()
         {
             self.game = None;
+            self.closing = None;
             self.message = Some((
                 format!("Game exited with code {}", exit_text(code)),
                 if code == Some(0) { GREEN } else { ORANGE },
@@ -942,15 +947,6 @@ fn card_button(text: &str) -> egui::Button<'static> {
         .min_size(egui::vec2(0.0, 42.0))
 }
 
-/// A card's wide button, outlined in the red.
-fn card_button_wide(text: &str, width: f32) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text).size(16.0).color(WHITE))
-        .fill(Color32::from_rgb(34, 20, 24))
-        .stroke(Stroke::new(1.0, theme::BRAND_DEEP))
-        .corner_radius(8)
-        .min_size(egui::vec2(width, 46.0))
-}
-
 /// How long a preset button shows what it did, in seconds.
 const APPLIED_FOR: f32 = 2.2;
 
@@ -1505,9 +1501,9 @@ impl LauncherApp {
         let resp = ui.interact(
             btn,
             ui.make_persistent_id("play-game"),
-            if can { Sense::click() } else { Sense::hover() },
+            if can || running { Sense::click() } else { Sense::hover() },
         );
-        let fill = if !can {
+        let fill = if !can && !running {
             Color32::from_rgb(70, 52, 56)
         } else if resp.is_pointer_button_down_on() {
             theme::BRAND_DEEP
@@ -1526,16 +1522,25 @@ impl LauncherApp {
         );
         // The play sign.
         let c = egui::pos2(btn.left() + 46.0, btn.center().y);
-        p.add(egui::Shape::convex_polygon(
-            vec![
-                c + egui::vec2(-12.0, -16.0),
-                c + egui::vec2(16.0, 0.0),
-                c + egui::vec2(-12.0, 16.0),
-            ],
-            WHITE,
-            Stroke::NONE,
-        ));
-        let title = if running { "RUNNING" } else { "PLAY GAME" };
+        if running {
+            // The stop sign.
+            p.rect_filled(egui::Rect::from_center_size(c, egui::vec2(26.0, 26.0)), 4.0, WHITE);
+        } else {
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    c + egui::vec2(-12.0, -16.0),
+                    c + egui::vec2(16.0, 0.0),
+                    c + egui::vec2(-12.0, 16.0),
+                ],
+                WHITE,
+                Stroke::NONE,
+            ));
+        }
+        let title = match (running, self.closing.is_some()) {
+            (true, true) => "CLOSING…",
+            (true, false) => "CLOSE GAME",
+            _ => "PLAY GAME",
+        };
         p.text(
             egui::pos2(btn.left() + 84.0, btn.center().y - 11.0),
             egui::Align2::LEFT_CENTER,
@@ -1546,7 +1551,7 @@ impl LauncherApp {
         let res = self.launch_size();
         let mut job = egui::text::LayoutJob::default();
         job.append(
-            &format!("LAUNCH IN {res}"),
+            &if running { "ENDS THE RUNNING GAME".to_owned() } else { format!("LAUNCH IN {res}") },
             0.0,
             egui::TextFormat {
                 font_id: egui::FontId::proportional(13.0),
@@ -1559,15 +1564,31 @@ impl LauncherApp {
         p.galley(egui::pos2(btn.left() + 86.0, btn.center().y + 12.0), lg, WHITE);
         theme_chevron(p, egui::pos2(btn.right() - 34.0, btn.center().y), WHITE);
         let mut resp = resp.on_hover_text(if running {
-            "The game is running."
+            "Close the running game: it is asked to quit, and ended if it has not quit after a few seconds."
         } else {
             "Start the game with these settings."
         });
         if !blockers.is_empty() {
             resp = resp.on_hover_text(format!("Cannot start: {}", blockers.join("; ")));
         }
-        if can && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        let clicked = (can || running) && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+        if clicked && running {
+            self.close_game();
+        } else if clicked {
             self.start_game();
+        }
+    }
+
+    /// Asks the running game to close (its windows get SC_CLOSE, as from their close button); the process tree is ended
+    /// if it is still there a few seconds later. A second press ends it at once.
+    fn close_game(&mut self) {
+        let Some(g) = &self.game else { return };
+        if self.closing.is_some() {
+            g.cancel();
+        } else {
+            g.close();
+            self.closing = Some(std::time::Instant::now());
+            self.message = Some(("Closing the game…".into(), ORANGE));
         }
     }
 
@@ -1797,12 +1818,6 @@ impl LauncherApp {
             ui.add_space(12.0);
             let running = self.game.is_some();
             let w = ui.available_width();
-            if running
-                && ui.add(card_button_wide("■  Stop game", w)).clicked()
-                && let Some(g) = &self.game
-            {
-                g.cancel();
-            }
             let flash = |which: &str| {
                 self.applied
                     .filter(|(k, _, _)| *k == which)
