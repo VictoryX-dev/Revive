@@ -15,7 +15,6 @@ vx-pe.workspace = true
 vx-formats.workspace = true
 vx-game.workspace = true
 opus-pure.workspace = true
-zlib-rs.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 vx-tracy.workspace = true

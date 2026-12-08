@@ -9,7 +9,6 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
-zlib-rs.workspace = true
 tracing.workspace = true
 vx-core.workspace = true
 vx-tracy.workspace = true
@@ -39,6 +38,7 @@ cc = "1"
 
 [dev-dependencies]
 vx-shader = { workspace = true, features = ["host"] }
+zlib-rs.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).

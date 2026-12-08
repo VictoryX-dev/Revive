@@ -12,7 +12,6 @@ memchr.workspace = true
 vx-core.workspace = true
 vx-formats.workspace = true
 tracing.workspace = true
-zlib-rs.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 thiserror.workspace = true

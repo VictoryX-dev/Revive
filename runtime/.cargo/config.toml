@@ -3,3 +3,7 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+# libdeflate 1.27 checks `__STDC_NO_ATOMICS__` before including `<stdatomic.h>`.
+# MSVC only defines `__STDC_NO_ATOMICS__` under `/std:c11` (matching upstream
+# libdeflate's CMake configuration).
+CFLAGS_x86_64_pc_windows_msvc = "/std:c11"

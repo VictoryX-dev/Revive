@@ -367,7 +367,7 @@ cargo metadata --format-version 1 --locked --offline |
   Sort-Object name, version | ForEach-Object { "| $($_.name) | $($_.version) | $($_.license) |" }
 ```
 
-### runtime/Cargo.lock (70 crates)
+### runtime/Cargo.lock (71 crates)
 
 | Crate | Version | Licence |
 |---|---|---|
@@ -395,6 +395,7 @@ cargo metadata --format-version 1 --locked --offline |
 | is_terminal_polyfill | 1.70.2 | MIT OR Apache-2.0 |
 | lazy_static | 1.5.1 | MIT OR Apache-2.0 |
 | libc | 0.2.191 | MIT OR Apache-2.0 |
+| libdeflate-sys | 1.27.0 | MIT |
 | log | 0.4.35 | MIT OR Apache-2.0 |
 | matchers | 0.2.0 | MIT |
 | memchr | 2.8.3 | Unlicense OR MIT |
