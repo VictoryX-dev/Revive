@@ -38,9 +38,15 @@
 //! (`crate::texevents`).
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
+use rustc_hash::FxHashMap;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATES,
+    D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Device,
+    ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
@@ -50,6 +56,9 @@ unsafe extern "C" {
         heaps: *mut c_void,
         device: *mut c_void,
         desc: *const D3D12_RESOURCE_DESC,
+        whole_size: u64,
+        whole_align: u64,
+        small_size: u64,
         state: i32,
         grow: i32,
         texture: *mut *mut c_void,
@@ -61,12 +70,119 @@ unsafe extern "C" {
     fn vx_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
 
+/// The most a texture takes at the default alignment for 4 KiB placement to be
+/// probed (`d3d12ma/shim.cpp` `on_4k`).
+const SMALL_MOST: u64 = 128 << 10;
+/// Upper bound on cached `(D3D12_RESOURCE_DESC -> allocation info)` shapes.
+const ALLOC_CACHE_CAP: usize = 16_384;
+
+/// Canonical value key of all fields in [`D3D12_RESOURCE_DESC`] that determine
+/// `ID3D12Device::GetResourceAllocationInfo`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct DescKey {
+    dimension: i32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array: u16,
+    mip_levels: u16,
+    format: i32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: i32,
+    flags: i32,
+}
+
+impl DescKey {
+    #[inline]
+    fn from_desc(d: &D3D12_RESOURCE_DESC) -> Self {
+        Self {
+            dimension: d.Dimension.0,
+            alignment: d.Alignment,
+            width: d.Width,
+            height: d.Height,
+            depth_or_array: d.DepthOrArraySize,
+            mip_levels: d.MipLevels,
+            format: d.Format.0,
+            sample_count: d.SampleDesc.Count,
+            sample_quality: d.SampleDesc.Quality,
+            layout: d.Layout.0,
+            flags: d.Flags.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct CachedAlloc {
+    whole_size: u64,
+    whole_align: u64,
+    /// Non-zero when 4 KiB placement is allowed and strictly smaller than `whole_size`.
+    small_size: u64,
+}
+
+/// Descriptor-keyed cache for `ID3D12Device::GetResourceAllocationInfo`
+/// (default alignment + optional 4 KiB small-resource probe).
+#[derive(Default)]
+struct AllocCache {
+    map: RwLock<FxHashMap<DescKey, CachedAlloc>>,
+}
+
+impl AllocCache {
+    fn get_or_query(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<CachedAlloc> {
+        let key = DescKey::from_desc(desc);
+        if let Some(&cached) = self.map.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Some(cached);
+        }
+        let queried = query_alloc_info(device, desc)?;
+        let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
+        if map.len() < ALLOC_CACHE_CAP {
+            map.insert(key, queried);
+        }
+        Some(queried)
+    }
+}
+
+fn query_alloc_info(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<CachedAlloc> {
+    // SAFETY: plain device query with a valid single resource description.
+    let whole = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
+    if whole.SizeInBytes == u64::MAX {
+        return None;
+    }
+    let mut small_size = 0u64;
+    let rt_or_ds = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    let eligible_4k = whole.SizeInBytes <= SMALL_MOST
+        && desc.Alignment == 0
+        && desc.SampleDesc.Count == 1
+        && desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
+        && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && (desc.Flags & rt_or_ds).0 == 0;
+    if eligible_4k {
+        let small_align = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+        let mut desc_4k = *desc;
+        desc_4k.Alignment = small_align;
+        // SAFETY: plain device query probing 4 KiB small-resource placement.
+        let on = unsafe { device.GetResourceAllocationInfo(0, &[desc_4k]) };
+        if on.SizeInBytes != u64::MAX && on.Alignment == small_align && on.SizeInBytes < whole.SizeInBytes {
+            small_size = on.SizeInBytes;
+        }
+    }
+    Some(CachedAlloc {
+        whole_size: whole.SizeInBytes,
+        whole_align: whole.Alignment,
+        small_size,
+    })
+}
+
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
 
-/// The allocator and its pools (the shim's `Heaps`), kept for the run.
-struct Allocator(*mut c_void);
+/// The allocator, its pools (the shim's `Heaps`), and its descriptor-keyed
+/// allocation-info cache, kept for the run.
+struct Allocator {
+    heaps: *mut c_void,
+    alloc_cache: AllocCache,
+}
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
 // thread (its own locks).
 unsafe impl Send for Allocator {}
@@ -84,9 +200,9 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                 (|| -> windows::core::Result<Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
-                    let mut allocator = std::ptr::null_mut();
-                    vx_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
-                    Ok(Allocator(allocator))
+                    let mut heaps = std::ptr::null_mut();
+                    vx_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut heaps).ok()?;
+                    Ok(Allocator { heaps, alloc_cache: AllocCache::default() })
                 })()
             };
             match made {
@@ -109,15 +225,20 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
 
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
-/// made for it). `None`, said once, if the allocator or the host refuses
-/// it.
+/// made for it), together with the placed piece's size in bytes. `None`, said
+/// once, if the allocator or the host refuses it.
 #[track_caller]
 pub(crate) fn texture(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, u64)> {
     let allocator = allocator(host)?;
+    // SAFETY: `desc` is a whole description the caller holds.
+    let desc_ref = unsafe { &*desc };
+    let Some(info) = allocator.alloc_cache.get_or_query(&host.device, desc_ref) else {
+        return None;
+    };
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(BLOCK);
@@ -125,9 +246,12 @@ pub(crate) fn texture(
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
         vx_d3d12ma_texture(
-            allocator.0,
+            allocator.heaps,
             host.device.as_raw(),
             desc,
+            info.whole_size,
+            info.whole_align,
+            info.small_size,
             state.0,
             grow.into(),
             &mut texture,
@@ -159,7 +283,7 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -172,7 +296,7 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe { vx_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
+    unsafe { vx_d3d12ma_bytes(allocator.heaps, &mut heaps, &mut taken) };
     Some([heaps, taken])
 }
 
@@ -184,8 +308,113 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe {
-        vx_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
-        vx_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
+        vx_d3d12ma_blocks(allocator.heaps, &mut count, &mut pooled);
+        vx_d3d12ma_bytes(allocator.heaps, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12CreateDevice, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    };
+
+    fn sample_tex_desc(width: u64, height: u32, mips: u16, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: mips,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        }
+    }
+
+    #[test]
+    fn alloc_cache_matches_direct_device_queries() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: standard D3D12 device creation (WARP or hardware).
+        let Ok(()) = (unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }) else {
+            return;
+        };
+        let device = device.unwrap();
+        let cache = AllocCache::default();
+        let descs = [
+            sample_tex_desc(64, 64, 1, DXGI_FORMAT_BC7_UNORM),
+            sample_tex_desc(128, 128, 8, DXGI_FORMAT_BC7_UNORM),
+            sample_tex_desc(512, 512, 10, DXGI_FORMAT_BC7_UNORM),
+            sample_tex_desc(1024, 1024, 11, DXGI_FORMAT_R8G8B8A8_UNORM),
+        ];
+        for d in &descs {
+            let direct = query_alloc_info(&device, d).unwrap();
+            let first = cache.get_or_query(&device, d).unwrap();
+            let second = cache.get_or_query(&device, d).unwrap();
+            assert_eq!(first, direct);
+            assert_eq!(second, direct);
+        }
+        assert_eq!(cache.map.read().unwrap().len(), descs.len());
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_alloc_info_cache_vs_d3d12_queries() {
+        use std::time::Instant;
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: standard D3D12 device creation for benchmark.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+
+        let descs = [
+            sample_tex_desc(64, 64, 1, DXGI_FORMAT_BC7_UNORM),
+            sample_tex_desc(128, 128, 4, DXGI_FORMAT_BC7_UNORM),
+            sample_tex_desc(256, 256, 6, DXGI_FORMAT_BC7_UNORM),
+            sample_tex_desc(512, 512, 10, DXGI_FORMAT_BC7_UNORM),
+            sample_tex_desc(1024, 1024, 11, DXGI_FORMAT_BC7_UNORM),
+            sample_tex_desc(2048, 2048, 12, DXGI_FORMAT_BC7_UNORM),
+            sample_tex_desc(32, 32, 1, DXGI_FORMAT_R8G8B8A8_UNORM),
+            sample_tex_desc(256, 256, 1, DXGI_FORMAT_R8G8B8A8_UNORM),
+        ];
+        const ITERS: usize = 200_000;
+
+        // Baseline: direct D3D12 GetResourceAllocationInfo (2-3 calls per streamed texture).
+        let t0 = Instant::now();
+        let mut sum0 = 0u64;
+        for i in 0..ITERS {
+            let d = &descs[i & 7];
+            let info = query_alloc_info(&device, d).unwrap();
+            // Plus the redundant 3rd call that texevents.rs:596 previously made.
+            let extra = unsafe { device.GetResourceAllocationInfo(0, &[*d]) }.SizeInBytes;
+            sum0 = sum0.wrapping_add(info.whole_size ^ extra);
+        }
+        let direct_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        // Cached: warm descriptor-keyed AllocCache + zero extra call in texevents.
+        let cache = AllocCache::default();
+        let t1 = Instant::now();
+        let mut sum1 = 0u64;
+        for i in 0..ITERS {
+            let d = &descs[i & 7];
+            let info = cache.get_or_query(&device, d).unwrap();
+            sum1 = sum1.wrapping_add(info.whole_size);
+        }
+        let cached_ms = t1.elapsed().as_secs_f64() * 1e3;
+        std::hint::black_box((sum0, sum1));
+
+        eprintln!(
+            "GetResourceAllocationInfo ({ITERS} streamed textures): direct(2-3 calls)={direct_ms:.1} ms | \
+             cached={cached_ms:.1} ms ({:.2}x)",
+            direct_ms / cached_ms
+        );
+    }
 }
