@@ -13,7 +13,7 @@ This roadmap separates **achieved milestones** from **engineering targets**. Tar
 
 ## Claim classes used in this roadmap
 
-- 🟢 **Confirmed in gameplay:** measured on the reference system (Ryzen 9 9950X3D, RX 9070 XT 16 GB, 32 GB RAM, Windows 11, Series X profile, 3840x2160 output, FSR 4 Quality, ray tracing on, no frame generation, no cap).
+- 🟢 **Confirmed in gameplay:** measured on the reference system (Ryzen 7 7800X3D, RX 9070 XT 16 GB, 32 GB RAM, Windows 11, Series X profile, 3840x2160 output, FSR 4 Quality, ray tracing on, no frame generation, no cap).
 - 🔵 **Synthetic fixtures:** verified by unit tests or isolated fixtures only.
 - 🟡 **Experimental:** behind an opt-in `VICTORYX_*` switch, or not validated beyond the reference system.
 - ⚪ **Engineering target:** a goal not yet achieved.

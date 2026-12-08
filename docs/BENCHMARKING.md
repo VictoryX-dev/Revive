@@ -60,7 +60,7 @@ BENCH_FRAMES spot=<name> frames=<n> avg_fps=<x> low1_fps=<x> low01_fps=<x> p50_m
 
 ## 3. The reference result
 
-🟢 **Confirmed in gameplay**, build 2026.12.06-r4, mean of two runs: Ryzen 9 9950X3D, RX 9070 XT 16 GB, 32 GB, Windows 11, Series X profile, 3840x2160 output, FSR 4 Quality, ray tracing on, no frame generation, no cap. Seven fixed scenes (standing, shooting, driving, flying), started through the launcher: **35.2 FPS on average**. The per-scene table is in [README.md](../README.md#performance).
+🟢 **Confirmed in gameplay**, build 2026.12.08-r6, mean of two runs: Ryzen 7 7800X3D, RX 9070 XT 16 GB, 32 GB, Windows 11, Series X profile, 3840x2160 output, FSR 4 Quality, ray tracing on, no frame generation, no cap. Seven fixed scenes (standing, shooting, driving, flying), started through the launcher: **38.4 FPS on average** (2026.12.06-r4: 35.2). The per-scene table is in [README.md](../README.md#performance).
 
 The previous core ran the same scenes at 7–19 FPS with ray tracing and 13–22 FPS without.
 
