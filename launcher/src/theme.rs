@@ -78,6 +78,16 @@ pub fn cond(size: f32) -> FontId {
     FontId::new(size, condensed())
 }
 
+/// Segoe UI Semibold: the words on buttons and choices. Clear at small sizes, where the display
+/// face's heavy letters run together.
+pub fn semibold() -> FontFamily {
+    FontFamily::Name("semibold".into())
+}
+
+pub fn semi(size: f32) -> FontId {
+    FontId::new(size, semibold())
+}
+
 /// One of Windows' own fonts, read at run time (VictoryX ships none of them). None in the
 /// tests, which check the bundled fonts every PC has (they stay behind as the fallbacks).
 fn system_font(file: &str) -> Option<Vec<u8>> {
@@ -121,6 +131,18 @@ fn font_definitions() -> egui::FontDefinitions {
         cond_chain.insert(0, "Impact".into());
     }
     fonts.families.insert(condensed(), cond_chain);
+    let mut semi_chain = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(bytes) = system_font("seguisb.ttf") {
+        fonts
+            .font_data
+            .insert("Segoe UI Semibold".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        semi_chain.insert(0, "Segoe UI Semibold".into());
+    }
+    fonts.families.insert(semibold(), semi_chain);
     if let Some(bytes) = system_font("segoeui.ttf") {
         fonts
             .font_data
@@ -356,7 +378,9 @@ impl Primary {
 impl egui::Widget for Primary {
     fn ui(self, ui: &mut egui::Ui) -> Response {
         let enabled = ui.is_enabled();
-        let galley = ui.painter().layout_no_wrap(self.text.clone(), cond(self.size), WHITE);
+        // Small ones in the semibold text face: the display face's letters run together there.
+        let font = if self.size < 22.0 { semi(self.size * 0.8) } else { cond(self.size) };
+        let galley = ui.painter().layout_no_wrap(self.text.clone(), font, WHITE);
         let size = (galley.size() + vec2(self.size * 1.6, self.size * 0.55)).max(self.min);
         // Room for the lean on both sides.
         let lean = size.y * LEAN / 2.0;
@@ -392,12 +416,12 @@ pub fn button(text: &str) -> egui::Button<'static> {
 
 /// [`button`] with its word in `color` (red for Stop and Cancel).
 pub fn button_in(text: &str, color: Color32) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_uppercase()).font(cond(16.0)).color(color))
+    egui::Button::new(RichText::new(text.to_uppercase()).font(semi(13.5)).color(color))
 }
 
 /// A small [`button`], as high as the text beside it.
 pub fn small(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_uppercase()).font(cond(14.5)).color(WHITE)).small()
+    egui::Button::new(RichText::new(text.to_uppercase()).font(semi(12.0)).color(WHITE)).small()
 }
 
 /// A strip of tabs: each its name in the display face, grey; the one shown white over a red
@@ -451,7 +475,7 @@ pub fn tab_strip(
 /// outlined in `color`, filled in it when it is not white).
 pub fn key_hint(ui: &mut egui::Ui, word: &str, key: &str, color: Color32) -> Response {
     let wg = ui.painter().layout_no_wrap(word.to_uppercase(), cond(17.0), MUTED);
-    let kg = ui.painter().layout_no_wrap(key.to_uppercase(), cond(13.0), WHITE);
+    let kg = ui.painter().layout_no_wrap(key.to_uppercase(), semi(11.5), WHITE);
     let (gap, box_h): (f32, f32) = (8.0, 20.0);
     let box_w = kg.size().x + 16.0;
     let size = vec2(wg.size().x + gap + box_w, box_h.max(wg.size().y));
