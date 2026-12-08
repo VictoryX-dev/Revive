@@ -37,7 +37,7 @@ VictoryX is under active development. It is not a general-purpose Xbox emulator,
 
 > **Since build 2026.12.06-r4, VictoryX runs on a new runtime core.** It follows the title's own memory and texture events instead of watching memory page by page, makes every pipeline before play, and replaces a set of the title's shaders with hand-written ones. It is about twice as fast as the previous core on the same scenes, with ray tracing on. Saves from earlier builds do not load in it.
 
-> **New in 2026.12.08-r6:** an updated runtime with smoother driving and flying (1 % lows up to twice as high), black in-game phone photos fixed, and a new launcher: a poster of your game with **PLAY GAME**, a one-click **★ Best preset**, **Recommended for my PC**, a **Fix problems** page and a log zip for reports. [Download from Releases](https://github.com/VictoryX-dev/VictoryX/releases/tag/2026.12.08-r6).
+> **New in 2026.12.08-r7:** DualSense adaptive triggers, light bar and haptics work again, and the launcher's **PLAY GAME** turns into **CLOSE GAME** while the game runs. **Since r6:** an updated runtime with smoother driving and flying (1 % lows up to twice as high), black in-game phone photos fixed, and a new launcher: a poster of your game with **PLAY GAME**, a one-click **★ Best preset**, **Recommended for my PC**, a **Fix problems** page and a log zip for reports. [Download from Releases](https://github.com/VictoryX-dev/VictoryX/releases/tag/2026.12.08-r7).
 
 ### How we label claims
 
