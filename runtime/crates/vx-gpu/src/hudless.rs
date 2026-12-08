@@ -130,22 +130,32 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
     if !composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
-        static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-        let key = std::ptr::from_ref(pipeline) as usize;
-        let mut seen = lock(&SEEN);
-        if !seen.contains(&key) && seen.len() < 24 {
-            seen.push(key);
-            let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
-            tracing::info!(
-                pipeline = %pipeline.name,
-                state = %pipeline.state,
-                triangle,
-                hashes = ?hashes,
-                after_the_copy_in_its_list = list.hudless() != 0,
-                "frame generation: this pipeline draws into the texture the title presents (the scene's \
-                 composite does; an interface drawn here before the interface composite would be in the \
-                 colour without the interface)"
-            );
+        static SEEN_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SEEN_FULL.load(Ordering::Relaxed) {
+            static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+            let key = std::ptr::from_ref(pipeline) as usize;
+            let mut seen = lock(&SEEN);
+            if seen.len() < 24 {
+                if !seen.contains(&key) {
+                    seen.push(key);
+                    let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
+                    tracing::info!(
+                        pipeline = %pipeline.name,
+                        state = %pipeline.state,
+                        triangle,
+                        hashes = ?hashes,
+                        after_the_copy_in_its_list = list.hudless() != 0,
+                        "frame generation: this pipeline draws into the texture the title presents (the scene's \
+                         composite does; an interface drawn here before the interface composite would be in the \
+                         colour without the interface)"
+                    );
+                }
+                if seen.len() >= 24 {
+                    SEEN_FULL.store(true, Ordering::Relaxed);
+                }
+            } else {
+                SEEN_FULL.store(true, Ordering::Relaxed);
+            }
         }
         return;
     }
