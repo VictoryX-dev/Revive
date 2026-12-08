@@ -23,9 +23,9 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
+use std::ops::{Deref, DerefMut};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
@@ -551,6 +551,113 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// Maximum concurrent mip-handle `landed()` (detile + D3D12 upload) operations.
+/// With SIMD detiling, 4 concurrent workers already saturate PCIe WC upload
+/// bandwidth; bounding concurrency prevents 12-30 workers from simultaneously
+/// thrashing write-combining buffers, GPU locks, and CPU power budget during
+/// large texture bursts.
+const MAX_CONCURRENT_LAND: usize = 4;
+
+struct LandGate {
+    active: Mutex<usize>,
+    ready: Condvar,
+}
+
+static LAND_GATE: LandGate = LandGate {
+    active: Mutex::new(0),
+    ready: Condvar::new(),
+};
+
+struct LandPermit;
+
+impl LandGate {
+    fn acquire(&self) -> LandPermit {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= MAX_CONCURRENT_LAND {
+            active = self.ready.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        LandPermit
+    }
+}
+
+impl Drop for LandPermit {
+    fn drop(&mut self) {
+        let mut active = LAND_GATE.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        LAND_GATE.ready.notify_one();
+    }
+}
+
+/// Cap on per-worker reusable file-read scratch buffers (matching `store.rs`).
+const SCRATCH_RETAIN_MAX: usize = 8 << 20;
+
+thread_local! {
+    static READ_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Reusable per-worker read buffer that retains its initialized backing memory
+/// up to [`SCRATCH_RETAIN_MAX`] bytes, avoiding per-request heap allocation and
+/// zero-fill on steady-state file reads.
+struct ScratchBuf {
+    buf: Vec<u8>,
+    len: usize,
+}
+
+impl ScratchBuf {
+    fn take(size: usize) -> Self {
+        let mut buf = READ_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        if buf.len() < size {
+            buf.resize(size, 0);
+        }
+        Self { buf, len: size }
+    }
+}
+
+impl Deref for ScratchBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl DerefMut for ScratchBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+}
+
+impl Drop for ScratchBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if buf.capacity() <= SCRATCH_RETAIN_MAX {
+            READ_SCRATCH.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if buf.len() > slot.len() {
+                    *slot = buf;
+                }
+            });
+        }
+    }
+}
+
+enum SourceBytes {
+    Borrowed(&'static [u8]),
+    Scratch(ScratchBuf),
+    Owned(Vec<u8>),
+}
+
+impl Deref for SourceBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            SourceBytes::Borrowed(b) => b,
+            SourceBytes::Scratch(s) => s,
+            SourceBytes::Owned(v) => v,
+        }
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
@@ -586,6 +693,7 @@ fn work(scheduler: &'static Scheduler) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into) = job.into.take() {
+            let _permit = matches!(into, Destination::Buffer(_)).then(|| LAND_GATE.acquire());
             vx_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
@@ -1119,7 +1227,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
+            let mut data = ScratchBuf::take(size);
             read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
         } else { None };
@@ -1194,12 +1302,12 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
         let packed = inflate_vec(&source, request.intermediate_size as usize)
             .map_err(|hr| fail(request, hr, "zlib"))?;
-        return Ok(Cow::Owned(packed));
+        return Ok(SourceBytes::Owned(packed));
     }
     Ok(source)
 }
@@ -1267,18 +1375,18 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into a per-worker reusable scratch buffer.
+fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
     let _zone = vx_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBytes::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = ScratchBuf::take(size);
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(SourceBytes::Scratch(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1949,5 +2057,32 @@ mod queue_tests {
         let mut bad = packed.clone();
         *bad.last_mut().unwrap() ^= 0x80;
         assert_eq!(inflate_into(&bad, &mut out), Err(INVALID_DATA));
+    }
+
+    #[test]
+    fn scratch_buf_reuses_within_cap_and_drops_oversized() {
+        // Clear any prior thread-local scratch.
+        READ_SCRATCH.with(|c| c.borrow_mut().clear());
+
+        let ptr_first = {
+            let mut b = ScratchBuf::take(4096);
+            assert_eq!(b.len(), 4096);
+            b[0] = 0xAB;
+            b.as_ptr()
+        };
+        // Second take of <= size reuses the exact same backing buffer without reallocating.
+        {
+            let b = ScratchBuf::take(2048);
+            assert_eq!(b.len(), 2048);
+            assert_eq!(b.as_ptr(), ptr_first);
+        }
+        // Oversized buffer (> SCRATCH_RETAIN_MAX) is dropped on release instead of retained.
+        {
+            let b = ScratchBuf::take(SCRATCH_RETAIN_MAX + 4096);
+            assert_eq!(b.len(), SCRATCH_RETAIN_MAX + 4096);
+        }
+        READ_SCRATCH.with(|c| {
+            assert!(c.borrow().capacity() <= SCRATCH_RETAIN_MAX);
+        });
     }
 }
