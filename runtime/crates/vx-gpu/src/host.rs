@@ -13643,11 +13643,7 @@ impl PresentQueue {
                 Ok(PresentQueue {
                     queue: device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                         Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                        Priority: if std::env::var("VICTORYX_PRESENT_QUEUE").is_ok_and(|v| v.trim() == "normal") {
-                            D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0
-                        } else {
-                            D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0
-                        },
+                        Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
                         ..Default::default()
                     })?,
                     after: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
