@@ -1285,6 +1285,12 @@ impl LauncherApp {
         }
         let tex = image::open(&path).ok().map(|img| {
             let rgba = img.to_rgba8();
+            // A small picture made twice as large with a sharp filter (better than the card's blur).
+            let rgba = if rgba.width() < 1400 {
+                image::imageops::resize(&rgba, rgba.width() * 2, rgba.height() * 2, image::imageops::FilterType::Lanczos3)
+            } else {
+                rgba
+            };
             let size = [rgba.width() as usize, rgba.height() as usize];
             let pixels = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
             ctx.load_texture("hero", pixels, egui::TextureOptions::LINEAR)
@@ -1301,7 +1307,10 @@ impl LauncherApp {
         let can = blockers.is_empty() && !running;
         let first = !self.cache_filled();
         let info = self.game_info();
-        let tex = self.hero_texture(ui.ctx(), info.splash.as_deref());
+        // A picture of the user's own beside the settings (hero.png or .jpg) goes before the
+        // game's splash, and is shown whole.
+        let own = own_banner();
+        let tex = self.hero_texture(ui.ctx(), own.as_deref().or(info.splash.as_deref()));
         let w = ui.available_width();
         // Too narrow for PLAY GAME beside the words: it goes under the poster.
         let narrow = w < 1180.0;
@@ -1312,7 +1321,26 @@ impl LauncherApp {
         p.rect_filled(rect, 18.0, ground);
         // The picture at the right: the top of the splash, around its left middle, where key
         // art keeps its faces (no name of the art is assumed: a crop of any picture).
-        if let Some(t) = &tex {
+        if let (Some(t), true) = (&tex, own.is_some()) {
+            // The whole poster, covered (cut to its shape, the cut kept right of the middle).
+            let [tw, th] = t.size().map(|v| v as f32);
+            let (ia, ra) = (tw / th, rect.width() / rect.height());
+            let uv = if ia > ra {
+                let uw = ra / ia;
+                egui::Rect::from_min_size(egui::pos2((1.0 - uw) * 0.65, 0.0), egui::vec2(uw, 1.0))
+            } else {
+                let uh = ia / ra;
+                egui::Rect::from_min_size(egui::pos2(0.0, (1.0 - uh) * 0.3), egui::vec2(1.0, uh))
+            };
+            let mut mesh = egui::Mesh::with_texture(t.id());
+            mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+            p.add(egui::Shape::mesh(mesh));
+            // Darker at the left and the foot, for the words, the chips and the button.
+            let side = egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + w * 0.6, rect.bottom()));
+            theme::gradient_h(&p, side, Color32::from_rgba_premultiplied(14, 9, 11, 190), Color32::TRANSPARENT);
+            let foot = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - h * 0.5), rect.max);
+            theme::gradient_v(&p, foot, Color32::TRANSPARENT, Color32::from_rgba_premultiplied(14, 9, 11, 215));
+        } else if let Some(t) = &tex {
             let [tw, th] = t.size().map(|v| v as f32);
             let area = egui::Rect::from_min_max(egui::pos2(rect.left() + w * 0.34, rect.top()), rect.max);
             let aspect = area.width() / area.height();
@@ -3493,3 +3521,10 @@ const CARD_H_NEXT: u64 = 0x5643_4152_445f_4832;
 /// The narrowest window (in points at zoom 1) that keeps the Play page's layout: the sidebar,
 /// the poster with PLAY GAME on it and the three cards side by side. Narrower, all is zoomed out.
 const LAYOUT_WIDTH: f32 = 1600.0;
+
+/// The user's own poster picture, if they put one beside the launcher's settings:
+/// `hero.png`, `hero.jpg` or `hero.jpeg` in %LOCALAPPDATA%\VictoryX.
+fn own_banner() -> Option<PathBuf> {
+    let dir = settings::app_dir();
+    ["hero.png", "hero.jpg", "hero.jpeg"].iter().map(|n| dir.join(n)).find(|p| p.is_file())
+}
