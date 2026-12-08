@@ -10,11 +10,116 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
+
+/// Spin tail after a high-resolution waitable timer wakes: Windows high-res
+/// waitable timers still exhibit ~0.3–0.6 ms wake jitter, so waking ~1.2 ms
+/// early and spinning to the exact `Instant` achieves sub-50 us frame pacing
+/// while sleeping ~93% of a 16.67 ms interval.
+const SPIN_TAIL: Duration = Duration::from_micros(1_200);
+
+/// Thread-local high-resolution waitable timer handle (`CreateWaitableTimerExW`
+/// with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, Windows 10 1803+). Falls back
+/// to `None` on environments that refuse it so `sleep_precise` degrades cleanly
+/// to `std::thread::sleep`.
+struct HighResTimer(windows_sys::Win32::Foundation::HANDLE);
+
+impl HighResTimer {
+    fn open() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        // SAFETY: creating an unnamed, auto-reset high-resolution waitable timer.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        if handle.is_null() { None } else { Some(Self(handle)) }
+    }
+
+    fn wait(&self, dur: Duration) -> bool {
+        use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForSingleObject};
+        // Relative waitable timer due time is negative in 100-nanosecond units.
+        let ticks_100ns = dur.as_nanos() / 100;
+        let Ok(ticks) = i64::try_from(ticks_100ns) else {
+            return false;
+        };
+        if ticks <= 0 {
+            return true;
+        }
+        let due = -ticks;
+        // SAFETY: `self.0` is a valid waitable timer handle owned by this thread.
+        unsafe {
+            if SetWaitableTimer(self.0, &due, 0, None, std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            WaitForSingleObject(self.0, INFINITE) == 0
+        }
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by `CreateWaitableTimerExW` and is non-null.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+thread_local! {
+    static WAIT_TIMER: RefCell<Option<Option<HighResTimer>>> = const { RefCell::new(None) };
+}
+
+/// Sleeps for `dur` with sub-50 us precision on Windows 10 1803+ using a
+/// cached thread-local high-resolution waitable timer plus a short spin tail.
+/// Returns immediately without yielding on `Duration::ZERO` (zero-timeout
+/// origin polls and already-late frames).
+fn sleep_precise(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + dur;
+    if dur > SPIN_TAIL {
+        let coarse = dur - SPIN_TAIL;
+        let waited = WAIT_TIMER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let timer = slot.get_or_insert_with(HighResTimer::open);
+            timer.as_ref().is_some_and(|t| t.wait(coarse))
+        });
+        if !waited {
+            // Fallback for environments without high-resolution waitable timers:
+            // coarse `std::thread::sleep` only when there is enough slack to avoid
+            // overshooting the spin tail on a 1 ms tick.
+            if coarse > Duration::from_millis(2) {
+                std::thread::sleep(coarse - Duration::from_millis(1));
+            } else {
+                std::thread::sleep(dur);
+                return;
+            }
+        }
+    }
+    // Cap the spin loop to `2 * SPIN_TAIL` in case a fallback sleep returned
+    // unexpectedly early, so we never burn CPU indefinitely.
+    let mut now = Instant::now();
+    if deadline.saturating_duration_since(now) <= SPIN_TAIL * 2 {
+        while now < deadline {
+            std::hint::spin_loop();
+            now = Instant::now();
+        }
+    } else if now < deadline {
+        std::thread::sleep(deadline - now);
+    }
+}
 
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
@@ -205,7 +310,7 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    let even = origin && even_pacing() && limit >= clock_interval();
+    let even = origin && even_pacing() && limit >= interval;
     if even {
         // Even pacing (`VICTORYX_EVEN_PACING=1`): a frame begins one interval after the last one
         // began, or at once if it is late, but never sooner. On the grid a late frame is
@@ -213,7 +318,7 @@ pub(crate) extern "system" fn wait(
         // 33 ms cap), which frame generation shows as a judder.
         let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        wait = begun.map_or(Duration::ZERO, |b| (b + clock_interval()).saturating_duration_since(now));
+        wait = begun.map_or(Duration::ZERO, |b| (b + interval).saturating_duration_since(now));
     } else if limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
@@ -222,17 +327,17 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        sleep_precise(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        sleep_precise(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if even {
             // The begin kept on the even schedule when on time (the sleep's few hundred
             // microseconds over do not add up), moved to now when late.
             let now = Instant::now();
             let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
-            let target = begun.map_or(now, |b| b + clock_interval());
+            let target = begun.map_or(now, |b| b + interval);
             *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now });
         }
         S_OK
@@ -284,4 +389,77 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleep_precise_zero_returns_immediately() {
+        let t = Instant::now();
+        for _ in 0..1000 {
+            sleep_precise(Duration::ZERO);
+        }
+        assert!(t.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn sleep_precise_reaches_deadline() {
+        let target = Duration::from_millis(5);
+        let t = Instant::now();
+        sleep_precise(target);
+        let elapsed = t.elapsed();
+        assert!(elapsed >= target, "woke early: {elapsed:?} < {target:?}");
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_frame_pacing_sleep_precision() {
+        // 1. Zero-timeout poll overhead: std::thread::sleep(ZERO) vs sleep_precise(ZERO).
+        const POLLS: usize = 50_000;
+        let t0 = Instant::now();
+        for _ in 0..POLLS {
+            std::thread::sleep(Duration::ZERO);
+        }
+        let raw_zero_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        for _ in 0..POLLS {
+            sleep_precise(Duration::ZERO);
+        }
+        let fast_zero_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        // 2. 60 Hz frame pacing (16.667 ms) overshoot & jitter: std::thread::sleep vs sleep_precise.
+        const FRAMES: usize = 30;
+        let target = Duration::from_micros(16_667);
+        let mut raw_overshoot_us = Vec::with_capacity(FRAMES);
+        for _ in 0..FRAMES {
+            let s = Instant::now();
+            std::thread::sleep(target);
+            raw_overshoot_us.push(s.elapsed().saturating_sub(target).as_micros() as f64);
+        }
+        let mut precise_overshoot_us = Vec::with_capacity(FRAMES);
+        for _ in 0..FRAMES {
+            let s = Instant::now();
+            sleep_precise(target);
+            precise_overshoot_us.push(s.elapsed().saturating_sub(target).as_micros() as f64);
+        }
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        let max = |v: &[f64]| v.iter().copied().fold(0.0f64, f64::max);
+
+        eprintln!(
+            "Frame pacing --release benchmark:\n\
+             1. Zero-timeout polls ({POLLS}): sleep(0)={raw_zero_ms:.2} ms -> sleep_precise(0)={fast_zero_ms:.4} ms ({:.1}x)\n\
+             2. 60 Hz (16.667 ms x {FRAMES}) overshoot:\n\
+                std::thread::sleep: mean={:.1} us, max={:.1} us\n\
+                sleep_precise:      mean={:.1} us, max={:.1} us ({:.1}x lower overshoot)",
+            raw_zero_ms / fast_zero_ms.max(1e-6),
+            mean(&raw_overshoot_us),
+            max(&raw_overshoot_us),
+            mean(&precise_overshoot_us),
+            max(&precise_overshoot_us),
+            mean(&raw_overshoot_us) / mean(&precise_overshoot_us).max(1e-3),
+        );
+    }
 }

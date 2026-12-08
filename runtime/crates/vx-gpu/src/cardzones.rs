@@ -404,13 +404,18 @@ thread_local! {
 /// used again by the next [`layer`].
 static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 
+/// Whether [`layer`] will actually record timestamps (card-time logging or Tracy connected).
+pub(crate) fn layer_active() -> bool {
+    on() && (times() || vx_tracy::connected())
+}
+
 /// At the start of `list`, a list of the layer's own, open and recorded
 /// while a submission is prepared on this thread (or, the present's copy,
 /// right before it): its first timestamp, under `name`. `ahead`: the list
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || vx_tracy::connected()) {
+    if !layer_active() {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
