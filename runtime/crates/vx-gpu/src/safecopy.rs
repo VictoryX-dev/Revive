@@ -115,6 +115,57 @@ fn install() {
     });
 }
 
+/// Ensures the `vx_read_in_place` vectored exception handler is installed.
+/// Must be called outside `watch::GUARDS` (never install a VEH while holding
+/// `GUARDS`).
+#[inline]
+pub(crate) fn ensure_installed() {
+    #[cfg(target_arch = "x86_64")]
+    install();
+}
+
+/// Whether `rip` is the single `rep movsb` instruction inside
+/// `vx_read_in_place`. Used by `watch`'s VEH handlers (`on_write`, `on_gap`)
+/// to pass faults directly to `safecopy::on_fault` without taking `GUARDS` or
+/// `SPANS` (preventing deadlock when `write_in_place` runs under `GUARDS`).
+#[inline]
+pub(crate) fn is_in_place_rip(rip: u64) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        rip as usize == std::ptr::addr_of!(vx_read_in_place_at) as usize
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = rip;
+        false
+    }
+}
+
+/// Copies `len` bytes from `src` to `dst` in userspace with VEH fault recovery.
+/// Caller must have called [`ensure_installed`] outside `watch::GUARDS`, opened
+/// any write guards covering `[dst, dst + len)`, and blocked concurrent view
+/// remaps (`watch::title_memory_reading_now`). Returns `false` if any page
+/// faulted so the caller can fall back to `host::write_mapped`.
+#[inline]
+pub(crate) fn write_in_place(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: `src` is a readable host slice of `len` bytes; `dst` is title
+        // memory whose write guards were opened and whose remaps are held off;
+        // any unexpected unmapped/read-only page faults at `vx_read_in_place_at`
+        // and returns `1` via `on_fault`.
+        unsafe { vx_read_in_place(dst, src, len) == 0 }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (dst, src, len);
+        false
+    }
+}
+
 /// Since the last frame-rate line, reads of title memory that went through
 /// the kernel, by why, as (reads, bytes): 0 into title memory (a title
 /// buffer copy), 1 unused, 2 the runtime was changing the

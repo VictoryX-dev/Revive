@@ -3572,6 +3572,122 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DiffersSpan {
+    id: u64,
+    start: u32,
+    end: u32,
+    done: bool,
+}
+
+/// Ring-buffer allocator for `CardWork::differs` (and 1:1 `CardInflight::table`
+/// entries). Reclaims completed plans from the front as flights land so
+/// overlapping flights never stall on `WHY_MOST` once cumulative allocations
+/// pass half of the buffer.
+struct DiffersRing {
+    cap: u32,
+    tail: u32,
+    wrapped: bool,
+    next_id: u64,
+    live: std::collections::VecDeque<DiffersSpan>,
+}
+
+impl DiffersRing {
+    fn new(cap: u32) -> Self {
+        Self {
+            cap,
+            tail: 0,
+            wrapped: false,
+            next_id: 1,
+            live: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.tail = 0;
+        self.wrapped = false;
+        self.live.clear();
+    }
+
+    fn max_contiguous_free(&self) -> u32 {
+        let Some(front) = self.live.front() else {
+            return self.cap;
+        };
+        if !self.wrapped {
+            (self.cap - self.tail).max(front.start)
+        } else {
+            front.start.saturating_sub(self.tail)
+        }
+    }
+
+    /// Allocates a contiguous slice of `need` dwords if available, returning
+    /// `(plan_id, start_dword)`.
+    fn alloc(&mut self, need: u32) -> Option<(u64, u32)> {
+        if need == 0 || need > self.cap {
+            return None;
+        }
+        let start = match self.live.front() {
+            None => {
+                self.tail = need;
+                self.wrapped = false;
+                0
+            }
+            Some(front) => {
+                if !self.wrapped {
+                    if self.cap - self.tail >= need {
+                        let s = self.tail;
+                        self.tail += need;
+                        s
+                    } else if front.start >= need {
+                        self.tail = need;
+                        self.wrapped = true;
+                        0
+                    } else {
+                        return None;
+                    }
+                } else if front.start - self.tail >= need {
+                    let s = self.tail;
+                    self.tail += need;
+                    s
+                } else {
+                    return None;
+                }
+            }
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        self.live.push_back(DiffersSpan {
+            id,
+            start,
+            end: start + need,
+            done: false,
+        });
+        Some((id, start))
+    }
+
+    /// Releases a previously allocated plan id (FIFO or out-of-order) and
+    /// reclaims any contiguous prefix of finished spans from the front.
+    fn release(&mut self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        if let Some(span) = self.live.iter_mut().find(|s| s.id == id) {
+            span.done = true;
+        }
+        while self.live.front().is_some_and(|s| s.done) {
+            let popped = self.live.pop_front().unwrap();
+            if let Some(next) = self.live.front() {
+                if next.start < popped.end {
+                    self.wrapped = false;
+                }
+            } else {
+                self.tail = 0;
+                self.wrapped = false;
+            }
+        }
+    }
+}
+
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
@@ -3592,9 +3708,8 @@ struct CardWork {
     differs: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
-    /// The dwords of `differs` taken by plans whose results were not read
-    /// yet.
-    taken: u32,
+    /// Ring-buffer allocator for dwords of `differs` held by live plans.
+    ring: DiffersRing,
     /// Plans made and not done with (`Host::card_done`).
     out: u32,
     /// The fetch inside flights ([`inflight_fetch`]), if it is on and was
@@ -3999,6 +4114,8 @@ struct CardPlan {
     /// The `CardInflight::landed` its [`CARD_FETCH`] was told: which of its
     /// tickets got a slot ([`inflight_gets_slot`]).
     inflight_landed: u32,
+    /// Ring allocation id in `CardWork::ring` (0 if no compared ranges).
+    differs_id: u64,
 }
 
 /// What made a copy or fill step (`Step::Copy`, `Step::Fill`), for the
@@ -8255,7 +8372,7 @@ impl Host {
                 pso,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
-                taken: 0,
+                ring: DiffersRing::new((RESULTS / 4) as u32),
                 out: 0,
                 inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
             })
@@ -8570,10 +8687,13 @@ impl Host {
             sent_as,
             inflight: false,
             inflight_landed: 0,
+            differs_id: 0,
         };
-        // Each byte once, as the copy-back joins the declared ranges. The
-        // results go behind those of plans still in the air.
-        let mut at = work.taken;
+        // Each byte once, as the copy-back joins the declared ranges. Allocate
+        // a contiguous slice from the ring buffer so completed plans reclaim
+        // their dwords without draining the GPU.
+        let mut candidate_pieces: u32 = 0;
+        let max_free = work.ring.max_contiguous_free();
         for (shadow, ranges) in &declared {
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
@@ -8589,20 +8709,32 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let compared = twin && candidate_pieces.saturating_add(span.pieces) <= max_free;
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
                     span,
-                    at,
+                    at: 0,
                     compared,
                 });
                 if compared {
-                    at += span.pieces;
+                    candidate_pieces += span.pieces;
                 }
             }
         }
-        work.taken = at;
+        if candidate_pieces > 0 {
+            if let Some((id, mut at)) = work.ring.alloc(candidate_pieces) {
+                plan.differs_id = id;
+                for r in plan.ranges.iter_mut().filter(|r| r.compared) {
+                    r.at = at;
+                    at += r.span.pieces;
+                }
+            } else {
+                for r in &mut plan.ranges {
+                    r.compared = false;
+                }
+            }
+        }
         if plan.ranges.iter().any(|r| r.compared) {
             let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
@@ -8690,21 +8822,19 @@ impl Host {
         Some(plan)
     }
 
-    /// With [`late`]: whether the compare's result area is half taken by
-    /// plans in the air. It starts from the beginning only when no plan is
-    /// out, so the caller lets the flights land first.
+    /// With [`late`]: whether the compare's ring buffer has less than a quarter
+    /// of its capacity left as a contiguous free slice.
     fn card_results_low(&self) -> bool {
         CARD_WORK
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|work| u64::from(work.taken) * 8 > work.differs.2)
+            .is_some_and(|work| work.ring.max_contiguous_free() < work.ring.cap / 4)
     }
 
     /// The plan's submission has run and its results were read
-    /// ([`Host::card_back`]): its lists are free for the next plan. Called
-    /// when nothing of ours is on the card, so the compare's results start
-    /// from the beginning again.
+    /// ([`Host::card_back`]): its lists are free for the next plan and its
+    /// dwords in `work.ring` are reclaimed immediately.
     fn card_done(&self, plan: CardPlan) {
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
@@ -8714,10 +8844,9 @@ impl Host {
             if check { work.check.push(list) } else { work.sync.push(list) }
         }
         work.out = work.out.saturating_sub(1);
-        // With the relay other plans may be on the card, their results
-        // not read yet: the area starts again only when none is out.
+        work.ring.release(plan.differs_id);
         if !late() || work.out == 0 {
-            work.taken = 0;
+            work.ring.clear();
         }
     }
 
@@ -8841,13 +8970,16 @@ impl Host {
     /// only a landing that cannot take them from there fetches, as here.
     fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>) {
         let _zone = vx_tracy::zone!("relay: card copies back");
-        if inflight_fetch() {
+        let plans = if inflight_fetch() {
             let landed = self.relay_card_inflight(plans);
             inflight_tickets_landed(plans);
-            if landed {
+            if landed == plans.len() {
                 return;
             }
-        }
+            &plans[landed..]
+        } else {
+            plans
+        };
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
@@ -8859,7 +8991,7 @@ impl Host {
             // plans have run, and their dwords are given to no other plan
             // before these are done with (`card_done`).
             let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = FastSet::default();
             for plan in plans {
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
@@ -9045,18 +9177,23 @@ impl Host {
     /// shortcut: all or nothing per landing, and a plan whose pieces overflow
     /// the slots lands the old way for all its pieces, not only the ones
     /// left out.
-    fn relay_card_inflight(&self, plans: &[&CardPlan]) -> bool {
+    /// Lands the longest leading prefix of `plans` whose flagged pieces fit in
+    /// the in-flight slots, returning the number of plans landed (`0..=plans.len()`).
+    /// Any remaining suffix (`plans[returned..]`) falls back to the GPU readback
+    /// path in `relay_card_back`, preserving strict chronological merge order.
+    fn relay_card_inflight(&self, plans: &[&CardPlan]) -> usize {
         let _zone = vx_tracy::zone!("relay: card copies fetched in flight");
         use std::sync::Arc;
         type Piece = (Arc<crate::shadow::Shadow>, usize, usize, usize, u64);
         let mut pieces: Vec<Piece> = Vec::new();
+        let mut landed = 0usize;
         {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             let Some(work) = work.as_ref() else {
-                return false;
+                return 0;
             };
             let Some(inflight) = &work.inflight else {
-                return false;
+                return 0;
             };
             let dwords = (work.differs.2 / 4) as usize;
             // SAFETY: the mappings of the results and the tickets. The
@@ -9070,30 +9207,38 @@ impl Host {
                 )
             };
             let slots = inflight.fetched.2;
-            for plan in plans {
+            let mut tickets: FastMap<(usize, u32), u32> = FastMap::default();
+            let mut flags: Vec<(usize, u32, bool)> = Vec::new();
+            let mut seen: FastSet<(usize, usize, usize)> = FastSet::default();
+            'plans: for plan in plans {
                 if plan.ranges.is_empty() {
+                    landed += 1;
                     continue;
                 }
                 if !plan.inflight || plan.ranges.iter().any(|r| !r.compared) {
-                    return false;
+                    break;
                 }
-                // Pieces (copy, number) the compare flagged, with their ticket.
-                let mut tickets: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
-                let mut flags: Vec<(usize, u32, bool)> = Vec::new();
+                tickets.clear();
+                flags.clear();
+                seen.clear();
+                let before_pieces = pieces.len();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
                         let at = (r.at + p) as usize;
                         let (Some(&flag), Some(&entry)) = (differs.get(at), table.get(at)) else {
-                            return false;
+                            pieces.truncate(before_pieces);
+                            break 'plans;
                         };
                         if flag != 0 {
                             if entry == INFLIGHT_NONE {
-                                return false;
+                                pieces.truncate(before_pieces);
+                                break 'plans;
                             }
                             if !inflight_gets_slot(entry, plan.inflight_landed, slots) {
                                 INFLIGHT_STATS[2].fetch_add(1, Ordering::Relaxed);
-                                return false;
+                                pieces.truncate(before_pieces);
+                                break 'plans;
                             }
                             tickets.insert((copy, r.span.first + p), entry);
                         }
@@ -9101,7 +9246,6 @@ impl Host {
                     }
                 }
                 let fetched = flagged_pieces(&flags);
-                let mut seen = std::collections::HashSet::new();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
@@ -9115,10 +9259,12 @@ impl Host {
                         }
                         let from = inflight_piece_from(&r.span, p);
                         let Some(&k) = tickets.get(&(copy, piece)) else {
-                            return false;
+                            pieces.truncate(before_pieces);
+                            break 'plans;
                         };
                         if lo < from || (hi - from) as u64 > INFLIGHT_SLOT {
-                            return false;
+                            pieces.truncate(before_pieces);
+                            break 'plans;
                         }
                         let slot = inflight.fetched.1 + (k % slots) as usize * INFLIGHT_SLOT as usize;
                         // Bytes a fetch the old way brought after this flight ran.
@@ -9133,7 +9279,15 @@ impl Host {
                         }
                     }
                 }
+                landed += 1;
             }
+        }
+        if landed == 0 {
+            return 0;
+        }
+        // Batch guard opening per shadow copy before merging (matching `relay_card_back` / `card_back`).
+        for chunk in pieces.chunk_by(|a, b| Arc::ptr_eq(&a.0, &b.0)) {
+            chunk[0].0.opening(chunk.iter().map(|(_, lo, hi, _, _)| (*lo, *hi - *lo)));
         }
         // Outside the lock: no slot of these plans is written over before
         // their tickets are landed (`inflight_tickets_landed`, after this).
@@ -9146,7 +9300,7 @@ impl Host {
             written += shadow.card_merge_relay(*lo, gpu, *after, &mut title);
             bytes += (hi - lo) as u64;
         }
-        for plan in plans {
+        for plan in &plans[..landed] {
             for r in &plan.ranges {
                 crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
             }
@@ -9155,10 +9309,10 @@ impl Host {
         INFLIGHT_STATS[0].fetch_add(pieces.len() as u64, Ordering::Relaxed);
         INFLIGHT_STATS[1].fetch_add(bytes, Ordering::Relaxed);
         // The next merge is of a later plan, or a fetch the old way sent now.
-        if let Some(last) = plans.iter().map(|p| p.sent_as).max() {
+        if let Some(last) = plans[..landed].iter().map(|p| p.sent_as).max() {
             crate::shadow::relay_fetched(last);
         }
-        true
+        landed
     }
 
     /// [`late`], on the thread that lands flights: `items` are the first
@@ -17788,5 +17942,193 @@ mod present_bench_tests {
                 two_copy_ms / one_copy_ms.max(1e-6),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod differs_ring_tests {
+    use super::*;
+
+    #[test]
+    fn differs_ring_wrap_and_out_of_order_never_overlap() {
+        let mut ring = DiffersRing::new(100);
+        assert_eq!(ring.max_contiguous_free(), 100);
+
+        let (a, sa) = ring.alloc(40).unwrap();
+        let (b, sb) = ring.alloc(40).unwrap();
+        assert_eq!((sa, sb), (0, 40));
+        assert_eq!(ring.max_contiguous_free(), 20);
+        assert!(ring.alloc(30).is_none());
+
+        // Release front (A) -> [0, 40) becomes free so 35 wraps to 0.
+        ring.release(a);
+        assert_eq!(ring.max_contiguous_free(), 40);
+        let (c, sc) = ring.alloc(35).unwrap();
+        assert_eq!(sc, 0);
+        assert_eq!(ring.max_contiguous_free(), 5);
+
+        // Out-of-order release of C before B does not reclaim until B finishes.
+        ring.release(c);
+        assert_eq!(ring.max_contiguous_free(), 5);
+        ring.release(b);
+        assert_eq!(ring.max_contiguous_free(), 100);
+
+        // Continuous overlapping flights (4 in flight) across 10,000 submissions:
+        // zero overlaps and zero `max_contiguous_free() < cap / 4` drains.
+        let mut ring = DiffersRing::new(1024);
+        let mut in_flight: std::collections::VecDeque<(u64, u32, u32)> =
+            std::collections::VecDeque::new();
+        let mut drains = 0u32;
+        for step in 0..10_000u32 {
+            if ring.max_contiguous_free() < ring.cap / 4 {
+                drains += 1;
+            }
+            let need = 16 + (step % 48);
+            let (id, start) = ring.alloc(need).expect("ring must not exhaust with 4 live flights");
+            let end = start + need;
+            for &(_, os, oe) in &in_flight {
+                assert!(end <= os || start >= oe, "overlap [{start}, {end}) vs [{os}, {oe})");
+            }
+            in_flight.push_back((id, start, end));
+            if in_flight.len() >= 4 {
+                let (old_id, _, _) = in_flight.pop_front().unwrap();
+                ring.release(old_id);
+            }
+        }
+        assert_eq!(drains, 0, "ring buffer must eliminate WHY_MOST drains under steady overlap");
+    }
+
+    #[test]
+    fn write_in_place_handles_valid_and_faulting_pages_without_deadlock() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree,
+        };
+        crate::safecopy::ensure_installed();
+        // SAFETY: allocating a private 4 KiB PAGE_READWRITE page and a 4 KiB PAGE_NOACCESS page.
+        unsafe {
+            let rw = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                as *mut u8;
+            let no = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS)
+                as *mut u8;
+            assert!(!rw.is_null() && !no.is_null());
+
+            let src = [0xA5u8; 64];
+            assert!(crate::safecopy::write_in_place(rw, src.as_ptr(), src.len()));
+            assert_eq!(std::slice::from_raw_parts(rw, 64), &src);
+
+            // Must safely catch the access violation inside `watch::our_write` (while `GUARDS`
+            // is held!) and return `false` without deadlocking `watch::on_write`.
+            let ok = crate::watch::our_write(no as usize, 64, || {
+                crate::safecopy::write_in_place(no, src.as_ptr(), src.len())
+            });
+            assert!(!ok, "write_in_place to PAGE_NOACCESS must return false");
+
+            VirtualFree(rw.cast(), 0, MEM_RELEASE);
+            VirtualFree(no.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_wave2b_differs_ring_and_store_runs() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        // 1. DiffersRing vs linear monotonic `work.taken` over 5,000 overlapping flights (4 in flight).
+        const CAP: u32 = 16_384;
+        const FLIGHTS: usize = 5_000;
+        let mut linear_taken = 0u32;
+        let mut linear_drains = 0u32;
+        for i in 0..FLIGHTS {
+            if u64::from(linear_taken) * 2 > u64::from(CAP) {
+                linear_drains += 1;
+                linear_taken = 0; // forced full dual-queue GPU drain (WHY_MOST)
+            }
+            linear_taken += 32 + (i as u32 % 64);
+        }
+        let mut ring = DiffersRing::new(CAP);
+        let mut live = std::collections::VecDeque::new();
+        let mut ring_drains = 0u32;
+        for i in 0..FLIGHTS {
+            if ring.max_contiguous_free() < ring.cap / 4 {
+                ring_drains += 1;
+            }
+            let need = 32 + (i as u32 % 64);
+            let (id, _) = ring.alloc(need).unwrap();
+            live.push_back(id);
+            if live.len() >= 4 {
+                ring.release(live.pop_front().unwrap());
+            }
+        }
+
+        // 2. store_runs: 500 x 3-byte runs (float/matrix GPU writeback with unchanged high byte).
+        crate::safecopy::ensure_installed();
+        let size = 64 * 1024;
+        // SAFETY: private committed page range simulating title memory.
+        let dst = unsafe {
+            VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as *mut u8
+        };
+        assert!(!dst.is_null());
+        let src = vec![0x5Au8; size];
+        let runs: Vec<(usize, usize)> = (0..500).map(|i| (i * 4, 3)).collect();
+        const ITERS: usize = 200;
+
+        // Baseline: NtWriteVirtualMemory per run inside GUARDS.
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            crate::watch::our_write(dst as usize, 2000, || {
+                for &(a, n) in &runs {
+                    crate::host::write_mapped(dst.wrapping_add(a), src[a..a + n].as_ptr(), n);
+                }
+            });
+        }
+        let kernel_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        // View memory fast path: safecopy::write_in_place per run inside GUARDS.
+        let t1 = Instant::now();
+        for _ in 0..ITERS {
+            crate::watch::our_write(dst as usize, 2000, || {
+                for &(a, n) in &runs {
+                    let ok = crate::safecopy::write_in_place(
+                        dst.wrapping_add(a),
+                        src[a..a + n].as_ptr(),
+                        n,
+                    );
+                    debug_assert!(ok);
+                }
+            });
+        }
+        let inplace_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        // Committed heap fast path: direct copy_nonoverlapping without GUARDS lock.
+        let t2 = Instant::now();
+        for _ in 0..ITERS {
+            for &(a, n) in &runs {
+                // SAFETY: valid test buffers.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src[a..a + n].as_ptr(), dst.wrapping_add(a), n);
+                }
+            }
+        }
+        let direct_ms = t2.elapsed().as_secs_f64() * 1e3;
+        // SAFETY: reading initialized test memory.
+        black_box(unsafe { *dst });
+        // SAFETY: freeing test allocation.
+        unsafe { VirtualFree(dst.cast(), 0, MEM_RELEASE) };
+
+        eprintln!(
+            "Wave 2B --release benchmark:\n\
+             1. DiffersRing ({FLIGHTS} overlapping flights, cap={CAP}): WHY_MOST GPU drains {linear_drains} -> {ring_drains}\n\
+             2. store_runs ({ITERS} x 500 3-byte runs = 100,000 runs):\n\
+                NtWriteVirtualMemory (old): {kernel_ms:.2} ms\n\
+                safecopy::write_in_place:   {inplace_ms:.2} ms ({:.1}x faster)\n\
+                committed-heap direct copy: {direct_ms:.2} ms ({:.1}x faster)",
+            kernel_ms / inplace_ms.max(1e-6),
+            kernel_ms / direct_ms.max(1e-6),
+        );
     }
 }
