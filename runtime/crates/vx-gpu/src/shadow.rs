@@ -3773,8 +3773,9 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         // other change is: no find sees the new map with the old count.
         crate::descriptor::stage::changed(start, told);
     }
-    for shadow in stale {
-        crate::host::retire(shadow);
+    if !stale.is_empty() {
+        let bytes = stale.iter().fold(0usize, |acc, s| acc.saturating_add(s.len as usize));
+        crate::host::retire_release(bytes, stale);
     }
     if take.is_some() {
         let windows = {
@@ -3808,8 +3809,9 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             })
             .collect()
     };
-    for shadow in gone {
-        crate::host::retire(shadow);
+    if !gone.is_empty() {
+        let bytes = gone.iter().fold(0usize, |acc, s| acc.saturating_add(s.len as usize));
+        crate::host::retire_release(bytes, gone);
     }
 }
 
@@ -3905,8 +3907,10 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
             .collect()
     };
     let any = !gone.is_empty();
-    for shadow in gone.into_iter().flatten() {
-        crate::host::retire(shadow);
+    let gone: Vec<Arc<Shadow>> = gone.into_iter().flatten().collect();
+    if !gone.is_empty() {
+        let bytes = gone.iter().fold(0usize, |acc, s| acc.saturating_add(s.len as usize));
+        crate::host::retire_release(bytes, gone);
     }
     any
 }
@@ -4754,7 +4758,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 None => {}
             }
             if let Some(old) = old {
-                crate::host::retire(old);
+                crate::host::retire_release(old.len as usize, old);
             }
             if copy.card.is_some() {
                 CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));

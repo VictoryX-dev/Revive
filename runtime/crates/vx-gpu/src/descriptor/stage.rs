@@ -144,8 +144,10 @@ const SWEEP_FRAMES: u64 = 4;
 /// nothing for a long time has no frames to end one).
 const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
-/// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
+/// count ([`met_since`], [`changes_in`]). Sized generously so large
+/// streaming bursts never overflow the ring and trigger a full 83,000-slot
+/// `draw::heap_buffers()` scan on a recording thread.
+const LOG: usize = 65_536;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
