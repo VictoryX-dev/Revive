@@ -96,6 +96,8 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "diagnostics")]
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
