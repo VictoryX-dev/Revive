@@ -367,7 +367,7 @@ cargo metadata --format-version 1 --locked --offline |
   Sort-Object name, version | ForEach-Object { "| $($_.name) | $($_.version) | $($_.license) |" }
 ```
 
-### runtime/Cargo.lock (71 crates)
+### runtime/Cargo.lock (73 crates)
 
 | Crate | Version | Licence |
 |---|---|---|
@@ -409,6 +409,7 @@ cargo metadata --format-version 1 --locked --offline |
 | quote | 1.0.47 | MIT OR Apache-2.0 |
 | regex-automata | 0.4.19 | MIT OR Apache-2.0 |
 | regex-syntax | 0.8.12 | MIT OR Apache-2.0 |
+| rustc-hash | 2.1.4 | Apache-2.0 OR MIT |
 | same-file | 1.0.6 | Unlicense/MIT |
 | sharded-slab | 0.1.7 | MIT |
 | shlex | 2.0.1 | MIT OR Apache-2.0 |
@@ -441,6 +442,7 @@ cargo metadata --format-version 1 --locked --offline |
 | windows-strings | 0.5.1 | MIT OR Apache-2.0 |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 |
 | windows-threading | 0.2.1 | MIT OR Apache-2.0 |
+| xxhash-rust | 0.8.21 | BSL-1.0 |
 | zlib-rs | 0.6.8 | Zlib |
 
 ### launcher/Cargo.lock (282 crates)

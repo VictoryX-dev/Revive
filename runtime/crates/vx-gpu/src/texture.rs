@@ -10,7 +10,6 @@
 //! zeros. Nothing reads title memory at a use. Diagnostics count a use of
 //! such a texture that neither has reached ([`used`]).
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -47,7 +46,7 @@ unsafe impl Send for Through {}
 unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+static THROUGH: Mutex<Option<crate::host::FastMap<usize, Arc<Through>>>> = Mutex::new(None);
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -71,7 +70,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let Some(host) = host() else { return false };
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-        let map = map.get_or_insert_with(HashMap::new);
+        let map = map.get_or_insert_with(Default::default);
         match map.get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {

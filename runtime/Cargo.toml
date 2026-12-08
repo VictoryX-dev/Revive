@@ -5,7 +5,7 @@ members = ["crates/*", "apps/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "GPL-3.0-or-later"
 publish = false
 
@@ -33,6 +33,10 @@ windows-sys = "0.61.2"
 windows = "0.62.2"
 windows-core = "0.62.2"
 blake3 = "1.8.7"
+# Fast non-cryptographic hash map/set for trusted internal keys (MIT/Apache-2.0).
+rustc-hash = "2.1"
+# SIMD-accelerated XXH3-128/64 for transient in-memory checksums (BSL-1.0).
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 memchr = "2.8.3"
 # x86-64 instruction decoding, for the loader's search of title code (MIT).
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
@@ -73,6 +77,7 @@ debug = "line-tables-only"
 # Across crates: every title call enters `vx-hle` and crosses into
 # `vx-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
+codegen-units = 1
 
 # The quick build for trying a change (`scripts/dev-build.ps1`): release
 # optimisation without cross-crate LTO, many codegen units and incremental

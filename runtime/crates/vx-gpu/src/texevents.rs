@@ -322,17 +322,17 @@ fn union(mut all: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     out
 }
 
-/// The hash of the runs of `bytes`: of all of them as one when they are a
-/// single run from 0.
-fn hash_runs(bytes: &[u8], runs: &[(u64, u64)]) -> blake3::Hash {
+/// The transient 128-bit checksum of the runs of `bytes`: of all of them as
+/// one when they are a single run from 0.
+fn hash_runs(bytes: &[u8], runs: &[(u64, u64)]) -> u128 {
     if let [(0, len)] = runs {
-        return blake3::hash(&bytes[..*len as usize]);
+        return xxhash_rust::xxh3::xxh3_128(&bytes[..*len as usize]);
     }
-    let mut h = blake3::Hasher::new();
+    let mut h = xxhash_rust::xxh3::Xxh3::new();
     for &(at, len) in runs {
         h.update(&bytes[at as usize..(at + len) as usize]);
     }
-    h.finalize()
+    h.digest128()
 }
 
 /// Whether the host takes block-compressed textures whose top level is no
@@ -697,7 +697,7 @@ struct Entry {
     /// For the check: the hash of the bytes read for its last upload, and
     /// the frame of its last event.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-    hash: Option<blake3::Hash>,
+    hash: Option<u128>,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     frame: u64,
     /// With the check: the title's return chain of its last event.
@@ -2767,7 +2767,7 @@ struct Filled {
     /// the hash of the runs read (with the check), its frame, and the frame
     /// of the last check at a use.
     size: usize,
-    hash: Option<blake3::Hash>,
+    hash: Option<u128>,
     frame: u64,
     checked: u64,
 }
@@ -3704,7 +3704,7 @@ fn check(frame: u64) {
     if !check_on() {
         return;
     }
-    let batch: Vec<(u64, Arc<Shape>, blake3::Hash, u64)> = with_registry(|r| {
+    let batch: Vec<(u64, Arc<Shape>, u128, u64)> = with_registry(|r| {
         let mut batch = Vec::new();
         let mut sum = 0;
         let cursor = r.cursor;
