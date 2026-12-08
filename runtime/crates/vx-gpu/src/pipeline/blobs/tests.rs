@@ -144,7 +144,8 @@ fn entry(store: &Store) -> PathBuf {
 
 fn await_persistence(store: &Store, blob: &[u8]) {
     let path = entry(store);
-    let bytes = [header(blob).as_slice(), blob].concat();
+    let (hdr, payload) = encode(blob);
+    let bytes = [hdr.as_slice(), payload.as_ref()].concat();
     let began = Instant::now();
     loop {
         if fs::read(&path).is_ok_and(|actual| actual == bytes) {
@@ -507,4 +508,168 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.request(&store, BLOB_A, false);
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
+}
+
+fn synthetic_pipeline_blob(len: usize) -> Vec<u8> {
+    // Mimics compiled shader/PSO binary structure: structured tables, zero
+    // padding, repeated instruction patterns, and moderate-entropy constants.
+    let mut out = Vec::with_capacity(len);
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    for i in 0..len {
+        let b = match i & 0x3f {
+            0..=15 => 0,
+            16..=31 => ((i >> 6) & 0xff) as u8,
+            32..=47 => [0x44, 0x58, 0x42, 0x43, 0x01, 0x00, 0x00, 0x00][i & 7],
+            _ => {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            }
+        };
+        out.push(b);
+    }
+    out
+}
+
+#[test]
+fn vicblob2_lz4_roundtrip_compresses_and_reduces_size() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let large = synthetic_pipeline_blob(64 * 1024);
+
+    let writer = disk(&scratch.0, A);
+    assert!(!driver.request(&writer, &large, false));
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&writer, &large);
+
+    let on_disk_bytes = fs::read(entry(&writer)).unwrap();
+    assert_eq!(&on_disk_bytes[..8], TAG_V2);
+    assert!(
+        on_disk_bytes.len() < large.len() / 2,
+        "expected VICBLOB2 LZ4 to compress 64 KiB synthetic blob well, got {} bytes",
+        on_disk_bytes.len()
+    );
+    drop(writer);
+
+    // Reopen fresh store with empty pending map and verify bit-exact reload.
+    let reader = disk(&scratch.0, A);
+    assert!(reader.on_disk(PSO));
+    assert!(!driver.request(&reader, &large, false));
+    driver.assert_calls(&[Call::Accepted(&large)]);
+}
+
+#[test]
+fn vicblob1_legacy_large_blobs_remain_readable_after_vicblob2() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let large = synthetic_pipeline_blob(64 * 1024);
+
+    let store = disk(&scratch.0, A);
+    let path = entry(&store);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let legacy = [header(&large).as_slice(), large.as_slice()].concat();
+    assert_eq!(&legacy[..8], TAG);
+    fs::write(&path, &legacy).unwrap();
+
+    assert!(store.on_disk(PSO));
+    assert!(!driver.request(&store, &large, false));
+    driver.assert_calls(&[Call::Accepted(&large)]);
+}
+
+#[test]
+fn vicblob2_corrupt_length_checksum_or_payload_is_damaged() {
+    let large = synthetic_pipeline_blob(16 * 1024);
+    let (hdr, payload) = encode(&large);
+    assert_eq!(&hdr[..8], TAG_V2);
+    let intact = [hdr.as_slice(), payload.as_ref()].concat();
+
+    // Corrupt uncompressed length (even huge bogus length must be rejected before allocation).
+    let mut bad_len = intact.clone();
+    bad_len[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(matches!(decode(&bad_len), Found::Damaged));
+
+    let mut bad_len_small = intact.clone();
+    bad_len_small[8] ^= 1;
+    assert!(matches!(decode(&bad_len_small), Found::Damaged));
+
+    // Corrupt checksum byte.
+    let mut bad_hash = intact.clone();
+    bad_hash[16] ^= 0x80;
+    assert!(matches!(decode(&bad_hash), Found::Damaged));
+
+    // Corrupt compressed payload byte.
+    let mut bad_payload = intact.clone();
+    bad_payload[HEADER] ^= 1;
+    assert!(matches!(decode(&bad_payload), Found::Damaged));
+
+    // Truncated payload.
+    assert!(matches!(decode(&intact[..HEADER]), Found::Damaged));
+}
+
+#[test]
+fn incompressible_blob_falls_back_to_vicblob1() {
+    // High-entropy xorshift stream that LZ4 cannot shrink.
+    let mut x = 0x1234_5678_9abc_def0_u64;
+    let random: Vec<u8> = (0..4096)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect();
+    let (hdr, payload) = encode(&random);
+    assert_eq!(&hdr[..8], TAG, "incompressible blob should stay raw VICBLOB1");
+    assert_eq!(payload.as_ref(), random.as_slice());
+
+    let encoded = [hdr.as_slice(), payload.as_ref()].concat();
+    match decode(&encoded) {
+        Found::Blob(decoded) => assert_eq!(decoded.as_ref(), random.as_slice()),
+        _ => panic!("expected intact VICBLOB1 decode"),
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn benchmark_vicblob2_lz4_vs_raw() {
+    let blob = synthetic_pipeline_blob(256 * 1024);
+    let raw_file = [header(&blob).as_slice(), blob.as_slice()].concat();
+    let (hdr2, payload2) = encode(&blob);
+    let lz4_file = [hdr2.as_slice(), payload2.as_ref()].concat();
+    let iters = 1000usize;
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let Found::Blob(b) = decode(&raw_file) else { panic!() };
+        std::hint::black_box(b);
+    }
+    let raw_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        let Found::Blob(b) = decode(&lz4_file) else { panic!() };
+        std::hint::black_box(b);
+    }
+    let lz4_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+    let t2 = Instant::now();
+    for _ in 0..iters {
+        let enc = encode(&blob);
+        std::hint::black_box(enc);
+    }
+    let enc_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+    let total_gb = (blob.len() * iters) as f64 / 1e9;
+    eprintln!(
+        "VICBLOB2 benchmark (256 KiB x {iters}): raw={} B, lz4={} B ({:.1}% of raw) | \
+         decode raw={raw_ms:.1} ms ({:.2} GB/s), lz4={lz4_ms:.1} ms ({:.2} GB/s) | \
+         encode lz4={enc_ms:.1} ms ({:.2} GB/s)",
+        raw_file.len(),
+        lz4_file.len(),
+        100.0 * lz4_file.len() as f64 / raw_file.len() as f64,
+        total_gb / (raw_ms / 1e3),
+        total_gb / (lz4_ms / 1e3),
+        total_gb / (enc_ms / 1e3),
+    );
 }
