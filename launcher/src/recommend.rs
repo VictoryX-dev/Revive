@@ -52,6 +52,31 @@ pub fn settings(hw: &HardwareInfo, series_s: bool) -> Vec<(&'static str, &'stati
     out
 }
 
+/// The "Best" preset: the picture that measured best for looks and frame rate together on
+/// an RX 9070 XT at 2560x1440 (2026-12-08, warm runs, the bench's seven windows): FSR Ultra
+/// Quality 48.3 fps, 1 % low 31.6 against Quality's 49.8 / 33.2 and Native's 41.3 / 26.3, with a
+/// light sharpening; frame generation lowered the 1 % lows (19 against 33) and stays off.
+/// Textures one level down only on a card with little memory; Reflex or Anti-Lag 2 by maker.
+pub fn best(hw: &HardwareInfo) -> Vec<(&'static str, &'static str)> {
+    let vram = vram_gib(hw);
+    let nvidia = vendor(hw) == VENDOR_NVIDIA;
+    let amd = vendor(hw) == VENDOR_AMD;
+    let mut out = vec![
+        ("upscaler", if nvidia { "dlss" } else { "fsr" }),
+        ("upscaler_mode", "ultra quality"),
+        ("upscaler_sharpening", "0.3"),
+        ("frame_generation", "off"),
+        ("texture_detail", if vram > 0.0 && vram <= 6.5 { "1 level down" } else { "full" }),
+    ];
+    if nvidia {
+        out.push(("reflex", "on"));
+    }
+    if amd {
+        out.push(("antilag2", "on"));
+    }
+    out
+}
+
 /// The button's hover text: what it will set, for this PC.
 pub fn explain(hw: &HardwareInfo) -> String {
     let card = hw.gpu().map_or("no card found".to_owned(), |g| {

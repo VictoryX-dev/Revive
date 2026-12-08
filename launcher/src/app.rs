@@ -1756,6 +1756,16 @@ impl LauncherApp {
             {
                 self.apply_recommended();
             }
+            ui.add_space(8.0);
+            if ui
+                .add_enabled(!running, card_button_wide("★  Best preset: looks + FPS", w))
+                .on_hover_text(
+                    "FSR Ultra Quality (DLSS on NVIDIA), sharpening 0.3, no frame generation, Anti-Lag 2 or Reflex, full \n                     textures: the setting that measured best for picture and frame rate together. Saved at the next Play.",
+                )
+                .clicked()
+            {
+                self.apply_best();
+            }
             card_seen(ui, ui.cursor().top() - top);
         });
     }
@@ -3418,6 +3428,25 @@ impl LauncherApp {
             }
             Err(e) => self.message = Some((format!("Report zip not written: {e}"), RED)),
         }
+    }
+
+    /// The "Best" preset (`recommend::best`) as unsaved game settings, saved at the next Play.
+    fn apply_best(&mut self) {
+        let data = self.d.facts.paths.data_dir.clone();
+        let mut n = 0;
+        for (k, v) in crate::recommend::best(&self.hw) {
+            if self.game_page.propose(&data, k, v) {
+                n += 1;
+            }
+        }
+        self.message = Some((
+            if n == 0 {
+                "Already on the Best preset.".to_owned()
+            } else {
+                format!("Best preset: {n} game settings changed (see Game settings); saved at the next Play.")
+            },
+            GREEN,
+        ));
     }
 
     /// "Recommended for my PC": the game settings for this card as unsaved changes on the Game
