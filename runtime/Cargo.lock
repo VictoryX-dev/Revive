@@ -629,6 +629,7 @@ dependencies = [
  "cc",
  "lz4_flex",
  "rustc-hash",
+ "smallvec",
  "tracing",
  "vx-core",
  "vx-formats",

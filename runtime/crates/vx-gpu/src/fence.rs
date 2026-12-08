@@ -3,8 +3,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::{Condvar, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -30,9 +30,10 @@ struct Fence {
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize)>>,
-    /// Signalled whenever [`set`] publishes a new fence value so null-event
-    /// blocking callers of `SetEventOnCompletion` wake without lost signals.
-    changed: Condvar,
+    /// Number of callers currently blocked in [`wait_null_event_with`] on
+    /// `WaitOnAddress(&self.value)` so [`set`] skips `WakeByAddressAll` on
+    /// the common 0-waiter path.
+    null_waiters: AtomicU32,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -53,7 +54,7 @@ pub(crate) extern "system" fn create(
         value: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
-        changed: Condvar::new(),
+        null_waiters: AtomicU32::new(0),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -85,20 +86,38 @@ pub(crate) fn value(this: This) -> u64 {
 }
 impl Fence {
     /// Blocks until `self.value` reaches at least `value` (`SetEventOnCompletion`
-    /// with a null event handle). Invokes `settle` once without holding
-    /// `self.waiters` when `value` has not been reached yet, then waits on
-    /// `self.changed` under `self.waiters` so signals from [`set`] cannot be lost.
+    /// with a null event handle). Invokes `settle` once without holding any lock
+    /// when `value` has not been reached yet, then waits directly on `self.value`
+    /// via `WaitOnAddress` so signals from [`set`] cannot be lost.
     fn wait_null_event_with(&self, value: u64, settle: impl FnOnce()) -> HRESULT {
         if self.value.load(Ordering::Acquire) >= value {
             return S_OK;
         }
         settle();
-        let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-        let _waiters = self
-            .changed
-            .wait_while(waiters, |_| self.value.load(Ordering::Acquire) < value)
-            .unwrap_or_else(|e| e.into_inner());
-        S_OK
+        struct WaiterGuard<'a>(&'a AtomicU32);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.null_waiters.fetch_add(1, Ordering::SeqCst);
+        let _guard = WaiterGuard(&self.null_waiters);
+        loop {
+            let mut cur = self.value.load(Ordering::SeqCst);
+            if cur >= value {
+                return S_OK;
+            }
+            // SAFETY: `self.value` is a live 8-byte `AtomicU64`; `WaitOnAddress`
+            // atomically re-checks `self.value == cur` before parking.
+            unsafe {
+                windows_sys::Win32::System::Threading::WaitOnAddress(
+                    (&raw const self.value).cast::<c_void>(),
+                    (&raw mut cur).cast::<c_void>(),
+                    size_of::<u64>(),
+                    windows_sys::Win32::System::Threading::INFINITE,
+                );
+            }
+        }
     }
 }
 
@@ -129,7 +148,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    fence.value.store(value, Ordering::Release);
+    fence.value.store(value, Ordering::SeqCst);
     crate::framewaits::reached(this as usize, value);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
@@ -141,7 +160,14 @@ pub(crate) fn set(this: This, value: u64) {
         !reached
     });
     drop(waiters);
-    fence.changed.notify_all();
+    if fence.null_waiters.load(Ordering::SeqCst) != 0 {
+        // SAFETY: `fence.value` is a live 8-byte `AtomicU64`.
+        unsafe {
+            windows_sys::Win32::System::Threading::WakeByAddressAll(
+                (&raw const fence.value).cast::<c_void>(),
+            );
+        }
+    }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     set(this, value);

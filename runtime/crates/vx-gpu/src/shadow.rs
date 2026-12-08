@@ -44,8 +44,10 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+
+use smallvec::{SmallVec, smallvec};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -460,6 +462,41 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
     out
 }
 
+type SmallRanges = SmallVec<[(usize, usize); 8]>;
+
+/// Ranges in order, those that overlap or touch as one (stack-allocated for <= 8 ranges).
+fn joined_small(mut ranges: SmallRanges) -> SmallRanges {
+    ranges.sort_unstable();
+    let mut out = SmallRanges::new();
+    for (from, to) in ranges {
+        match out.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
+/// Appends `[from, to)` without the sorted ranges of `skip_sorted` into `out`.
+fn outside_sorted_into(from: usize, to: usize, skip_sorted: &[(usize, usize)], out: &mut SmallRanges) {
+    let mut at = from;
+    for &(a, b) in skip_sorted {
+        if b <= at {
+            continue;
+        }
+        if a >= to {
+            break;
+        }
+        if a > at {
+            out.push((at, a));
+        }
+        at = at.max(b);
+    }
+    if at < to {
+        out.push((at, to));
+    }
+}
+
 /// Ranges in order, those that overlap or touch as one.
 pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges.sort_unstable();
@@ -846,11 +883,23 @@ struct Workers {
     more: std::sync::Condvar,
 }
 
-/// The jobs of one call of [`wide`] not yet taken: the call's number and
-/// the jobs.
+/// The jobs of one call of [`wide`] not yet taken: the call's number,
+/// the jobs, and the shared remaining count waited on via `WaitOnAddress`.
 struct WideBatch {
     id: u64,
     jobs: std::collections::VecDeque<Job>,
+    left: Arc<AtomicU32>,
+}
+
+fn finish_wide_job(left: &AtomicU32) {
+    if left.fetch_sub(1, Ordering::AcqRel) == 1 {
+        // SAFETY: `left` is a live 4-byte `AtomicU32` (Win8+ `WakeByAddressSingle`).
+        unsafe {
+            windows_sys::Win32::System::Threading::WakeByAddressSingle(
+                (left as *const AtomicU32).cast::<std::ffi::c_void>(),
+            );
+        }
+    }
 }
 
 thread_local! {
@@ -878,11 +927,12 @@ pub(crate) fn wide_stats() -> [u64; 7] {
 }
 
 /// The next job: the first batch's; empty batches are let go.
-fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
+fn next_job(batches: &mut Vec<WideBatch>) -> Option<(Job, Arc<AtomicU32>)> {
     let pick = batches.iter().position(|b| !b.jobs.is_empty())?;
-    let job = batches[pick].jobs.pop_front();
+    let left = Arc::clone(&batches[pick].left);
+    let job = batches[pick].jobs.pop_front()?;
     batches.retain(|b| !b.jobs.is_empty());
-    job
+    Some((job, left))
 }
 
 fn workers() -> &'static Workers {
@@ -899,18 +949,19 @@ fn workers() -> &'static Workers {
                 crate::host::frame_thread();
                 let workers = WORKERS.get().expect("made above");
                 loop {
-                    let job = {
+                    let (job, left) = {
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                         loop {
-                            if let Some(job) = next_job(&mut jobs) {
-                                break job;
+                            if let Some(item) = next_job(&mut jobs) {
+                                break item;
                             }
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
                     };
                     let _zone = vx_tracy::zone!("refresh job");
                     job();
+                    finish_wide_job(&left);
                 }
             });
         }
@@ -933,52 +984,52 @@ fn wide(jobs: Vec<Job>) {
     let behind = WIDE_BEHIND.with(|b| b.get());
     let started = std::time::Instant::now();
     let workers = workers();
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let left = Arc::new(AtomicU32::new(jobs.len() as u32));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let jobs = jobs
-            .into_iter()
-            .map(|job| {
-                let left = left.clone();
-                Box::new(move || {
-                    job();
-                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        left.1.notify_all();
-                    }
-                }) as Job
-            })
-            .collect();
-        queue.push(WideBatch { id, jobs });
+        queue.push(WideBatch {
+            id,
+            jobs: jobs.into_iter().collect(),
+            left: Arc::clone(&left),
+        });
     }
     workers.more.notify_all();
     loop {
-        let job = {
+        let item = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
             // Whatever is at the head of the line.
             let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
-            let job = next_job(&mut queue);
-            if foreign && job.is_some() {
+            let item = next_job(&mut queue);
+            if foreign && item.is_some() {
                 WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
             }
-            job
+            item
         };
-        match job {
-            Some(job) => {
+        match item {
+            Some((job, batch_left)) => {
                 let _zone = vx_tracy::zone!("refresh job");
-                job()
+                job();
+                finish_wide_job(&batch_left);
             }
             None => break,
         }
     }
     let ran = started.elapsed();
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    let mut remaining = left.load(Ordering::Acquire);
+    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, remaining as u64);
+    while remaining > 0 {
+        // SAFETY: `left` is a live 4-byte `AtomicU32`; `WaitOnAddress` atomically
+        // re-checks `*left == remaining` before parking.
+        unsafe {
+            windows_sys::Win32::System::Threading::WaitOnAddress(
+                Arc::as_ptr(&left).cast::<std::ffi::c_void>(),
+                (&raw mut remaining).cast::<std::ffi::c_void>(),
+                size_of::<u32>(),
+                windows_sys::Win32::System::Threading::INFINITE,
+            );
+        }
+        remaining = left.load(Ordering::Acquire);
     }
-    drop(n);
     let at = if behind { 3 } else { 0 };
     WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
     WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -2487,7 +2538,7 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
+        let mut parts: SmallRanges = smallvec![self.inside(address, len)];
         for &(a, e) in pending.iter() {
             // (Most declared ranges lie elsewhere in the copy. A closed
             // range has no bytes in the snapshot.)
@@ -2495,7 +2546,7 @@ impl Shadow {
                 continue;
             }
             let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
+            let mut rest = SmallRanges::new();
             for (from, to) in parts {
                 if e <= from || a >= to {
                     rest.push((from, to));
@@ -3250,8 +3301,12 @@ impl Shadow {
         let (Some(&(from, _)), Some(&(_, to))) = (ranges.first(), ranges.last()) else {
             return (0, 0, 0);
         };
-        let busy = self.busy(from, to);
-        let free: Vec<(usize, usize)> = ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
+        let mut busy = self.busy(from, to);
+        busy.sort_unstable();
+        let mut free = SmallRanges::new();
+        for &(lo, hi) in &ranges {
+            outside_sorted_into(lo, hi, &busy, &mut free);
+        }
         let mut copied = 0;
         for &(lo, hi) in &free {
             // Final ranges there (`crate::finals`): taken once per
@@ -3260,16 +3315,18 @@ impl Shadow {
                 crate::regions::why(a, b, crate::regions::Why::Final);
                 self.copy(a, b)
             };
-            let plain = match crate::finals::refresh(&self.held, lo, hi, crate::finals::Path::BySize, once) {
+            match crate::finals::refresh(&self.held, lo, hi, crate::finals::Path::BySize, once) {
                 Some((plain, bytes)) => {
                     copied += bytes;
-                    plain
+                    for (a, b) in plain {
+                        crate::regions::why(a, b, crate::regions::Why::BySize);
+                        copied += self.copy(a, b);
+                    }
                 }
-                None => vec![(lo, hi)],
-            };
-            for (a, b) in plain {
-                crate::regions::why(a, b, crate::regions::Why::BySize);
-                copied += self.copy(a, b);
+                None => {
+                    crate::regions::why(lo, hi, crate::regions::Why::BySize);
+                    copied += self.copy(lo, hi);
+                }
             }
         }
         let asked: usize = ranges.iter().map(|r| r.1 - r.0).sum();
@@ -3279,15 +3336,22 @@ impl Shadow {
 
     /// `ranges` of title memory cut to the buffer, in order, those that
     /// overlap or touch as one.
-    fn cut(&self, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    fn cut(&self, ranges: &[(usize, usize)]) -> SmallRanges {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        joined(ranges.iter().map(|&(a, b)| (a.max(start), b.min(end))).filter(|r| r.0 < r.1).collect())
+        let mut cut = SmallRanges::new();
+        for &(a, b) in ranges {
+            let (lo, hi) = (a.max(start), b.min(end));
+            if lo < hi {
+                cut.push((lo, hi));
+            }
+        }
+        joined_small(cut)
     }
 
     /// The ranges shaders of a submission not yet copied back may be
     /// writing, cut to title memory `[from, to)`: what a refresh leaves
     /// alone, as [`Shadow::update`] does.
-    fn busy(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+    fn busy(&self, from: usize, to: usize) -> SmallRanges {
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())

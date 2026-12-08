@@ -1078,7 +1078,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
+        let mut host: smallvec::SmallVec<[Barrier; 8]> = barriers
             .iter()
             .filter_map(|b| host_barrier(list, b))
             .collect();

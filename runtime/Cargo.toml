@@ -35,6 +35,8 @@ windows-core = "0.62.2"
 blake3 = "1.8.7"
 # Fast non-cryptographic hash map/set for trusted internal keys (MIT/Apache-2.0).
 rustc-hash = "2.1"
+# Stack-allocated small vectors for hot per-draw/per-submit range & barrier lists (MIT/Apache-2.0).
+smallvec = "1.16.6"
 # SIMD-accelerated XXH3-128/64 for transient in-memory checksums (BSL-1.0).
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 memchr = "2.8.3"
