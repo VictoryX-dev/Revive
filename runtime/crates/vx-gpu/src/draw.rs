@@ -502,6 +502,10 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Draws and dispatches recorded on this list since the last flush into
+    /// [`DRAWN`] / [`DISPATCHED`], avoiding a global atomic RMW per draw.
+    local_drawn: u64,
+    local_dispatched: u64,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -816,6 +820,7 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.flush_counts();
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -823,6 +828,18 @@ impl Drop for State {
 }
 
 impl State {
+    /// Flushes this list's local draw/dispatch tallies into the global atomic
+    /// counters (`DRAWN` / `DISPATCHED`), called at list close, clear, and drop.
+    pub(crate) fn flush_counts(&mut self) {
+        if self.local_drawn != 0 {
+            DRAWN.0.fetch_add(self.local_drawn, Ordering::Relaxed);
+            self.local_drawn = 0;
+        }
+        if self.local_dispatched != 0 {
+            DISPATCHED.0.fetch_add(self.local_dispatched, Ordering::Relaxed);
+            self.local_dispatched = 0;
+        }
+    }
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its lists and root views took, and what those slots
     /// show, are given back, not kept until the title resets the list.
@@ -1595,12 +1612,24 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
         .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
 }
 
+#[repr(align(64))]
+struct PaddedU64(AtomicU64);
+
+impl std::ops::Deref for PaddedU64 {
+    type Target = AtomicU64;
+
+    #[inline]
+    fn deref(&self) -> &AtomicU64 {
+        &self.0
+    }
+}
+
 /// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
+static DRAWN: PaddedU64 = PaddedU64(AtomicU64::new(0));
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
-    DRAWN.load(Ordering::Relaxed)
+    DRAWN.0.load(Ordering::Relaxed)
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -1617,12 +1646,12 @@ pub(crate) fn take_frame() -> Vec<String> {
 /// Draws, mesh dispatches and dispatches recorded but not run on the host
 /// (no host pipeline) since the last call.
 pub(crate) fn take_dropped() -> u64 {
-    DROPPED.swap(0, Ordering::Relaxed)
+    DROPPED.0.swap(0, Ordering::Relaxed)
 }
 
 /// Draws and dispatches dropped since the last [`take_dropped`].
 pub(crate) fn dropped_now() -> u64 {
-    DROPPED.load(Ordering::Relaxed)
+    DROPPED.0.load(Ordering::Relaxed)
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
@@ -1873,7 +1902,7 @@ fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
     let k = joined.partition_point(|r| r.1 <= start);
     joined.get(k).is_some_and(|r| r.0 < end)
 }
-static DROPPED: AtomicU64 = AtomicU64::new(0);
+static DROPPED: PaddedU64 = PaddedU64(AtomicU64::new(0));
 
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
@@ -1885,10 +1914,10 @@ fn dropped(pipeline: usize) {
 }
 
 /// Dispatches run on the host so far.
-static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+static DISPATCHED: PaddedU64 = PaddedU64(AtomicU64::new(0));
 
 pub(crate) fn dispatched() -> u64 {
-    DISPATCHED.load(Ordering::Relaxed)
+    DISPATCHED.0.load(Ordering::Relaxed)
 }
 
 /// The host address of a root constant buffer view: its buffer's host
@@ -2319,7 +2348,17 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            local_drawn,
+            local_dispatched,
         } = self;
+        if *local_drawn != 0 {
+            DRAWN.0.fetch_add(*local_drawn, Ordering::Relaxed);
+            *local_drawn = 0;
+        }
+        if *local_dispatched != 0 {
+            DISPATCHED.0.fetch_add(*local_dispatched, Ordering::Relaxed);
+            *local_dispatched = 0;
+        }
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -4207,7 +4246,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.local_dispatched += 1;
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5026,14 +5065,14 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    self.local_drawn += 1;
                     true
                 }
                 Err(_) => false,
             };
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROPPED.0.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6411,11 +6450,11 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.local_drawn += 1;
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROPPED.0.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6694,11 +6733,11 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.local_drawn += 1;
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROPPED.0.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6926,9 +6965,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.local_dispatched += 1;
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.local_drawn += 1;
         }
         true
     }

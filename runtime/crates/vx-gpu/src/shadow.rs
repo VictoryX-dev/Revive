@@ -883,9 +883,11 @@ struct Workers {
     more: std::sync::Condvar,
 }
 
-/// The jobs of one call of [`wide`] not yet taken: the call's number,
-/// the jobs, and the shared remaining count waited on via `WaitOnAddress`.
+/// The jobs of one call of [`wide`] not yet taken: the call's number
+/// (diagnostics), the jobs, and the shared remaining count waited on via
+/// `WaitOnAddress`.
 struct WideBatch {
+    #[cfg(feature = "diagnostics")]
     id: u64,
     jobs: std::collections::VecDeque<Job>,
     left: Arc<AtomicU32>,
@@ -902,6 +904,7 @@ fn finish_wide_job(left: &AtomicU32) {
     }
 }
 
+#[cfg(feature = "diagnostics")]
 thread_local! {
     /// This thread's calls of [`wide`] are counted apart ([`wide_behind`]).
     static WIDE_BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -910,6 +913,7 @@ thread_local! {
 /// The calling thread's calls of [`wide`] are counted apart from the
 /// submitting side's ([`WIDE_POOL`]: the thread that lands flights).
 pub(crate) fn wide_behind() {
+    #[cfg(feature = "diagnostics")]
     WIDE_BEHIND.with(|b| b.set(true));
 }
 
@@ -918,6 +922,7 @@ pub(crate) fn wide_behind() {
 /// time those callers waited for the kept threads after their own jobs;
 /// the same for calls from behind ([`wide_behind`]); jobs of another call
 /// run by a caller.
+#[cfg(feature = "diagnostics")]
 static WIDE_POOL: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// [`WIDE_POOL`], taken.
@@ -979,15 +984,21 @@ fn wide(jobs: Vec<Job>) {
         }
         return;
     }
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    let id = CALLS.fetch_add(1, Ordering::Relaxed);
-    let behind = WIDE_BEHIND.with(|b| b.get());
-    let started = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let (id, behind, started) = {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        (
+            CALLS.fetch_add(1, Ordering::Relaxed),
+            WIDE_BEHIND.with(|b| b.get()),
+            std::time::Instant::now(),
+        )
+    };
     let workers = workers();
     let left = Arc::new(AtomicU32::new(jobs.len() as u32));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         queue.push(WideBatch {
+            #[cfg(feature = "diagnostics")]
             id,
             jobs: jobs.into_iter().collect(),
             left: Arc::clone(&left),
@@ -998,8 +1009,10 @@ fn wide(jobs: Vec<Job>) {
         let item = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
             // Whatever is at the head of the line.
+            #[cfg(feature = "diagnostics")]
             let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
             let item = next_job(&mut queue);
+            #[cfg(feature = "diagnostics")]
             if foreign && item.is_some() {
                 WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
             }
@@ -1014,6 +1027,7 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
+    #[cfg(feature = "diagnostics")]
     let ran = started.elapsed();
     let mut remaining = left.load(Ordering::Acquire);
     let _noted = crate::stall::doing(crate::stall::Doing::WideWait, remaining as u64);
@@ -1030,10 +1044,13 @@ fn wide(jobs: Vec<Job>) {
         }
         remaining = left.load(Ordering::Acquire);
     }
-    let at = if behind { 3 } else { 0 };
-    WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
-    WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-    WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        let at = if behind { 3 } else { 0 };
+        WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
+        WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
+    }
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -4035,8 +4052,21 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     }
 }
 
+#[repr(align(64))]
+struct AlignedBool(std::sync::atomic::AtomicBool);
+
+impl std::ops::Deref for AlignedBool {
+    type Target = std::sync::atomic::AtomicBool;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
-static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Isolated on its own cache line away from [`OWNED_UPLOADS`].
+static OWNED_WAITING: AlignedBool = AlignedBool(std::sync::atomic::AtomicBool::new(false));
 
 /// Uploads of taken buffers' bytes since the start, by [`Upload`]: count
 /// and bytes each, then those that found no upload buffer.
