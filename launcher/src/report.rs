@@ -162,8 +162,8 @@ mod tests {
     fn names_go_whatever_their_case() {
         let n = vec![("Jane".to_owned(), "<user>"), ("DESK-01".to_owned(), "<pc>")];
         assert_eq!(
-            scrub(r"C:\Users\JANE\x and C:\Users\jane\y on desk-01", &n),
-            r"C:\Users\<user>\x and C:\Users\<user>\y on <pc>"
+            scrub(r"D:\Profiles\JANE\x and D:\Profiles\jane\y on desk-01", &n),
+            r"D:\Profiles\<user>\x and D:\Profiles\<user>\y on <pc>"
         );
     }
 
