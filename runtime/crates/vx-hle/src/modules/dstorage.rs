@@ -634,6 +634,7 @@ fn work(scheduler: &'static Scheduler) {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
         );
     }
+    crate::modules::placement::background_thread();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {

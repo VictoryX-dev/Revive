@@ -270,24 +270,280 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
     }
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// Reads the mode and, in [`Mode::Fast`] / [`Mode::Ccd`], determines which
+/// processors/CPU Sets threads are placed on, and registers callbacks for the
+/// layer's frame and background worker threads. Called once, before any title
+/// code runs.
 pub fn start() {
-    if bound_to().is_some() {
+    if binding().is_some() {
         vx_gpu::on_frame_thread(frame_thread);
+        vx_gpu::on_background_thread(background_thread);
         #[cfg(feature = "diagnostics")]
         vx_gpu::on_report(report);
     }
 }
 
-/// The processors the title's threads and the layer's frame threads are
-/// bound to (the module's text): in [`Mode::Fast`] the host's better cores
-/// within the process's processors, where they are fewer than those;
-/// otherwise none, and nothing is bound.
+/// Runtime-resolved Win32 procedure lookup that returns `None` if absent.
+fn try_host_proc(dll: &[u8], name: &[u8]) -> Option<*const c_void> {
+    let get_mod = host!("kernel32.dll", "GetModuleHandleA": extern "system" fn(*const u8) -> *mut c_void);
+    let get_proc = host!("kernel32.dll", "GetProcAddress": extern "system" fn(*mut c_void, *const u8) -> *const c_void);
+    let module = get_mod(dll.as_ptr());
+    if module.is_null() {
+        return None;
+    }
+    let proc = get_proc(module, name.as_ptr());
+    (!proc.is_null()).then_some(proc)
+}
+
+fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| try_host_proc(b"ntdll.dll\0", b"wine_get_version\0").is_some())
+}
+
+type GetSystemCpuSetInfoFn = extern "system" fn(*mut u8, u32, *mut u32, *mut c_void, u32) -> i32;
+type SetThreadSelectedCpuSetsFn = extern "system" fn(*mut c_void, *const u32, u32) -> i32;
+
+fn cpu_set_apis() -> Option<(GetSystemCpuSetInfoFn, SetThreadSelectedCpuSetsFn)> {
+    if on_wine() {
+        return None;
+    }
+    let get = try_host_proc(b"kernel32.dll\0", b"GetSystemCpuSetInformation\0")?;
+    let set = try_host_proc(b"kernel32.dll\0", b"SetThreadSelectedCpuSets\0")?;
+    // SAFETY: exact Win32 ABI signatures from kernel32.dll (Win10 1909+).
+    unsafe {
+        Some((
+            std::mem::transmute::<*const c_void, GetSystemCpuSetInfoFn>(get),
+            std::mem::transmute::<*const c_void, SetThreadSelectedCpuSetsFn>(set),
+        ))
+    }
+}
+
+/// Parsed fields from one `SYSTEM_CPU_SET_INFORMATION` (`CpuSetInformation`) record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CpuSetEntry {
+    id: u32,
+    group: u16,
+    logical_processor: u8,
+    last_level_cache: u8,
+    efficiency_class: u8,
+}
+
+/// Parses a raw buffer filled by `GetSystemCpuSetInformation`.
+fn parse_cpu_set_buffer(bytes: &[u8]) -> Vec<CpuSetEntry> {
+    // SYSTEM_CPU_SET_INFORMATION layout (winnt.h):
+    //   0..4  Size (u32), >= 32
+    //   4..8  Type (u32), 0 = CpuSetInformation
+    //   8..12 Id (u32)
+    //  12..14 Group (u16)
+    //  14     LogicalProcessorIndex (u8)
+    //  16     LastLevelCacheIndex (u8)
+    //  18     EfficiencyClass (u8)
+    const MIN_ENTRY: usize = 32;
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at + 8 <= bytes.len() {
+        let size = word(bytes, at, 4) as usize;
+        if size < MIN_ENTRY || at + size > bytes.len() {
+            break;
+        }
+        let kind = word(bytes, at + 4, 4);
+        if kind == 0 {
+            out.push(CpuSetEntry {
+                id: word(bytes, at + 8, 4) as u32,
+                group: word(bytes, at + 12, 2) as u16,
+                logical_processor: bytes[at + 14],
+                last_level_cache: bytes[at + 16],
+                efficiency_class: bytes[at + 18],
+            });
+        }
+        at += size;
+    }
+    out
+}
+
+/// Queries `GetSystemCpuSetInformation` for the current process.
+fn query_cpu_sets(get_info: GetSystemCpuSetInfoFn) -> Option<Vec<CpuSetEntry>> {
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let mut len = 0u32;
+    get_info(std::ptr::null_mut(), 0, &mut len, process, 0);
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    if get_info(buf.as_mut_ptr(), len, &mut len, process, 0) == 0 {
+        return None;
+    }
+    buf.truncate(len as usize);
+    let entries = parse_cpu_set_buffer(&buf);
+    (!entries.is_empty()).then_some(entries)
+}
+
+/// L3 cache domains across all processor groups: `(group, processor_mask, size_bytes)`.
+fn l3_cache_domains() -> Vec<(u16, u64, u64)> {
+    const ENTRY: usize = 56;
+    described(CACHE)
+        .unwrap_or_default()
+        .iter()
+        .filter(|entry| entry.len() >= ENTRY && entry[8] == 3)
+        .map(|entry| (word(entry, 48, 2) as u16, word(entry, 40, 8), word(entry, 12, 4)))
+        .collect()
+}
+
+/// Soft CPU Set selection for native Windows (supports multi-group CPUs and
+/// complementary background-worker scheduling).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CpuSetPlan {
+    /// Preferred CPU Set IDs for title and frame threads (V-Cache CCD / P-cores / CCD0).
+    primary_ids: Vec<u32>,
+    /// Complementary CPU Set IDs for background workers (`dstorage`, `pipeline`),
+    /// keeping background L3 churn off the title's primary cores while still
+    /// allowing OS spillover when idle.
+    background_ids: Vec<u32>,
+    /// Compatibility mask returned by intercepted `SetThreadAffinityMask`.
+    compat_mask: usize,
+}
+
+/// Computes a [`CpuSetPlan`] from CPU Set entries and L3 cache domains.
+/// Returns `None` if all allowed processors are homogeneous / symmetric under
+/// `Mode::Fast` (matching `#1802`).
+fn select_cpu_sets(
+    entries: &[CpuSetEntry],
+    l3_domains: &[(u16, u64, u64)],
+    allowed_group0: Option<u64>,
+    mode: Mode,
+) -> Option<CpuSetPlan> {
+    if !matches!(mode, Mode::Fast | Mode::Ccd) || entries.is_empty() {
+        return None;
+    }
+    let multi_group = entries.iter().any(|e| e.group != 0);
+    let allowed: Vec<CpuSetEntry> = entries
+        .iter()
+        .copied()
+        .filter(|e| match (multi_group, allowed_group0) {
+            (false, Some(mask)) if e.group == 0 && e.logical_processor < 64 => (mask >> e.logical_processor) & 1 != 0,
+            _ => true,
+        })
+        .collect();
+    if allowed.is_empty() {
+        return None;
+    }
+
+    let max_eff = allowed.iter().map(|e| e.efficiency_class).max()?;
+    let fast: Vec<CpuSetEntry> = allowed.iter().copied().filter(|e| e.efficiency_class == max_eff).collect();
+    if fast.is_empty() {
+        return None;
+    }
+
+    let l3_size_of = |e: &CpuSetEntry| -> u64 {
+        if e.logical_processor < 64 {
+            let bit = 1u64 << e.logical_processor;
+            if let Some(&(_, _, sz)) = l3_domains.iter().find(|&&(g, m, _)| g == e.group && (m & bit) != 0) {
+                return sz;
+            }
+        }
+        0
+    };
+
+    // Group fastest-class entries by L3 cache domain `(group, last_level_cache)`.
+    let mut domains: Vec<((u16, u8), u64, Vec<CpuSetEntry>)> = Vec::new();
+    for e in &fast {
+        let key = (e.group, e.last_level_cache);
+        let sz = l3_size_of(e);
+        if let Some(d) = domains.iter_mut().find(|d| d.0 == key) {
+            d.1 = d.1.max(sz);
+            d.2.push(*e);
+        } else {
+            domains.push((key, sz, vec![*e]));
+        }
+    }
+    domains.sort_by_key(|d| (d.0.0, d.2.iter().map(|e| e.logical_processor).min().unwrap_or(u8::MAX)));
+
+    let max_l3 = domains.iter().map(|d| d.1).max().unwrap_or(0);
+    let mut best_domains: Vec<&((u16, u8), u64, Vec<CpuSetEntry>)> =
+        domains.iter().filter(|d| d.1 == max_l3).collect();
+
+    if mode == Mode::Ccd
+        && best_domains.len() > 1
+        && let Some(&one) = best_domains.iter().find(|d| d.2.len() >= CONSOLE_PROCESSORS)
+    {
+        best_domains = vec![one];
+    }
+
+    let primary_ids: Vec<u32> = best_domains.iter().flat_map(|d| d.2.iter().map(|e| e.id)).collect();
+    if primary_ids.is_empty() || primary_ids.len() == allowed.len() {
+        return None;
+    }
+
+    let background_ids: Vec<u32> = allowed
+        .iter()
+        .filter(|e| !primary_ids.contains(&e.id))
+        .map(|e| e.id)
+        .collect();
+
+    let group0_mask = best_domains
+        .iter()
+        .flat_map(|d| d.2.iter())
+        .filter(|e| e.group == 0 && e.logical_processor < 64)
+        .fold(0u64, |m, e| m | (1u64 << e.logical_processor));
+    let compat_mask = if group0_mask != 0 { group0_mask as usize } else { 1 };
+
+    Some(CpuSetPlan { primary_ids, background_ids, compat_mask })
+}
+
+enum Binding {
+    /// Native Windows soft CPU Sets (`SetThreadSelectedCpuSets`).
+    CpuSets(CpuSetPlan, SetThreadSelectedCpuSetsFn),
+    /// Fallback hard affinity mask (`SetThreadAffinityMask`, e.g. Wine/Proton).
+    AffinityMask(usize),
+}
+
+impl Binding {
+    fn compat_mask(&self) -> usize {
+        match self {
+            Binding::CpuSets(plan, _) => plan.compat_mask,
+            Binding::AffinityMask(mask) => *mask,
+        }
+    }
+}
+
+fn binding() -> Option<&'static Binding> {
+    static BINDING: OnceLock<Option<Binding>> = OnceLock::new();
+    BINDING
+        .get_or_init(|| {
+            let m = mode();
+            if !matches!(m, Mode::Fast | Mode::Ccd) {
+                return None;
+            }
+            let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+            let get_aff = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+            let (mut allowed, mut system) = (0usize, 0usize);
+            let allowed_g0 = (get_aff(process, &mut allowed, &mut system) != 0 && allowed != 0).then_some(allowed as u64);
+
+            if let Some((get_sets, set_sets)) = cpu_set_apis()
+                && let Some(entries) = query_cpu_sets(get_sets)
+            {
+                let l3 = l3_cache_domains();
+                if let Some(plan) = select_cpu_sets(&entries, &l3, allowed_g0, m) {
+                    tracing::info!(
+                        primary_cpus = plan.primary_ids.len(),
+                        background_cpus = plan.background_ids.len(),
+                        "thread placement: using Windows CPU Sets (soft CCD/class affinity): title and frame threads \
+                         prefer the primary CPU set; background workers prefer the complementary set"
+                    );
+                    return Some(Binding::CpuSets(plan, set_sets));
+                }
+                tracing::info!(
+                    "thread placement: all allowed processors are alike under the current mode; nothing is bound"
+                );
+                return None;
+            }
+            chosen().map(Binding::AffinityMask)
+        })
+        .as_ref()
+}
+
 fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if matches!(mode(), Mode::Fast | Mode::Ccd) { chosen() } else { None })
+    binding().map(Binding::compat_mask)
 }
 
 fn chosen() -> Option<usize> {
@@ -326,21 +582,37 @@ fn chosen() -> Option<usize> {
 enum Side {
     Title,
     Layer,
+    Background,
 }
 
-/// Threads bound so far: the title's, the layer's frame threads; and binds
-/// the host refused.
-static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Threads bound so far: title, frame, background; and binds the host refused.
+static BOUND_THREADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+/// Places `thread` according to [`binding`], if any.
 fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
-    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
-    if set(thread, mask) == 0 {
-        if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+    let Some(binding) = binding() else { return };
+    let ok = match (binding, side) {
+        (Binding::CpuSets(plan, set_sets), Side::Title | Side::Layer) => {
+            set_sets(thread, plan.primary_ids.as_ptr(), plan.primary_ids.len() as u32) != 0
+        }
+        (Binding::CpuSets(plan, set_sets), Side::Background) => {
+            if plan.background_ids.is_empty() {
+                return;
+            }
+            set_sets(thread, plan.background_ids.as_ptr(), plan.background_ids.len() as u32) != 0
+        }
+        (Binding::AffinityMask(mask), Side::Title | Side::Layer) => {
+            let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+            set(thread, *mask) != 0
+        }
+        // Under hard affinity fallback, background threads stay unbound on all process cores.
+        (Binding::AffinityMask(_), Side::Background) => return,
+    };
+    if !ok {
+        if BOUND_THREADS[3].fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
                 error = %std::io::Error::last_os_error(),
-                "thread placement: the host refused to bind a thread; it runs on all of the process's processors"
+                "thread placement: the host refused to place a thread; it runs on all of the process's processors"
             );
         }
         return;
@@ -364,22 +636,30 @@ fn frame_thread() {
     bind(current_thread(), Side::Layer);
 }
 
+/// Sets soft CPU Set preference for a background worker thread (`dstorage`,
+/// `pipeline::make`, `pipeline::blobs`) onto complementary cores so it avoids
+/// evicting the title's hot L3 cache while still spilling over when idle.
+pub fn background_thread() {
+    bind(current_thread(), Side::Background);
+}
+
 /// The report's line, when threads were bound since the last one.
 #[cfg(feature = "diagnostics")]
 fn report() {
-    static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
-    let now: [u64; 3] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
+    static SAID: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+    let now: [u64; 4] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if *said == now {
         return;
     }
     *said = now;
     tracing::debug!(
-        "thread placement: bound to the better cores so far: {} title threads, {} of the layer's frame threads; \
-         {} binds refused",
+        "thread placement: placed so far: {} title threads, {} frame threads, {} background workers; \
+         {} placements refused",
         now[0],
         now[1],
-        now[2]
+        now[2],
+        now[3]
     );
 }
 
@@ -665,5 +945,133 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX, false), 0);
+    }
+
+    fn make_entry(id: u32, group: u16, lp: u8, llc: u8, eff: u8) -> super::CpuSetEntry {
+        super::CpuSetEntry {
+            id,
+            group,
+            logical_processor: lp,
+            last_level_cache: llc,
+            efficiency_class: eff,
+        }
+    }
+
+    #[test]
+    fn cpu_sets_asymmetric_x3d_splits_vcache_ccd_and_background_ccd() {
+        // 7950X3D / 9950X3D: CCD0 = 96 MiB (0..16), CCD1 = 32 MiB (16..32).
+        let entries: Vec<_> = (0..32u8)
+            .map(|lp| make_entry(256 + u32::from(lp), 0, lp, lp / 16, 0))
+            .collect();
+        let l3 = [(0, FIRST, 96 << 20), (0, SECOND, 32 << 20)];
+        for m in [Mode::Fast, Mode::Ccd] {
+            let plan = super::select_cpu_sets(&entries, &l3, Some(FIRST | SECOND), m)
+                .expect("X3D must pick V-Cache CCD");
+            let expected_primary: Vec<u32> = (256..272).collect();
+            let expected_bg: Vec<u32> = (272..288).collect();
+            assert_eq!(plan.primary_ids, expected_primary);
+            assert_eq!(plan.background_ids, expected_bg);
+            assert_eq!(plan.compat_mask, FIRST as usize);
+        }
+    }
+
+    #[test]
+    fn cpu_sets_hybrid_intel_splits_p_cores_and_e_cores() {
+        // 8P (16 threads, eff=1) + 8E (8 threads, eff=0) under one shared L3.
+        let mut entries = Vec::new();
+        for lp in 0..16u8 {
+            entries.push(make_entry(256 + u32::from(lp), 0, lp, 0, 1));
+        }
+        for lp in 16..24u8 {
+            entries.push(make_entry(256 + u32::from(lp), 0, lp, 0, 0));
+        }
+        let all = (1u64 << 24) - 1;
+        let l3 = [(0, all, 36 << 20)];
+        let plan = super::select_cpu_sets(&entries, &l3, Some(all), Mode::Fast)
+            .expect("hybrid CPU must split P-cores and E-cores");
+        assert_eq!(plan.primary_ids, (256..272).collect::<Vec<u32>>());
+        assert_eq!(plan.background_ids, (272..280).collect::<Vec<u32>>());
+        assert_eq!(plan.compat_mask, 0xffff);
+    }
+
+    #[test]
+    fn cpu_sets_symmetric_dual_ccd_respects_fast_vs_ccd_mode() {
+        let entries: Vec<_> = (0..32u8)
+            .map(|lp| make_entry(256 + u32::from(lp), 0, lp, lp / 16, 0))
+            .collect();
+        let l3 = [(0, FIRST, 32 << 20), (0, SECOND, 32 << 20)];
+        assert!(
+            super::select_cpu_sets(&entries, &l3, Some(FIRST | SECOND), Mode::Fast).is_none(),
+            "symmetric dual-CCD stays unbound in Fast mode (#1802)"
+        );
+        let plan = super::select_cpu_sets(&entries, &l3, Some(FIRST | SECOND), Mode::Ccd)
+            .expect("Ccd mode must pick CCD0 primary and CCD1 background");
+        assert_eq!(plan.primary_ids, (256..272).collect::<Vec<u32>>());
+        assert_eq!(plan.background_ids, (272..288).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn cpu_sets_supports_multi_group_cpus_over_64_threads() {
+        // 96-thread 2-group CPU: Group 0 has 64 threads (4x16 CCDs), Group 1 has 32 threads (2x16 CCDs).
+        let mut entries = Vec::new();
+        let mut id = 256u32;
+        for lp in 0..64u8 {
+            entries.push(make_entry(id, 0, lp, lp / 16, 0));
+            id += 1;
+        }
+        for lp in 0..32u8 {
+            entries.push(make_entry(id, 1, lp, lp / 16, 0));
+            id += 1;
+        }
+        let l3 = [
+            (0, 0x0000_0000_0000_ffff, 32 << 20),
+            (0, 0x0000_0000_ffff_0000, 32 << 20),
+            (0, 0x0000_ffff_0000_0000, 32 << 20),
+            (0, 0xffff_0000_0000_0000, 32 << 20),
+            (1, 0x0000_0000_0000_ffff, 96 << 20), // V-Cache CCD on Group 1!
+            (1, 0x0000_0000_ffff_0000, 32 << 20),
+        ];
+        let plan = super::select_cpu_sets(&entries, &l3, None, Mode::Fast)
+            .expect("multi-group X3D must pick Group 1 V-Cache CCD");
+        assert_eq!(plan.primary_ids.len(), 16);
+        assert_eq!(plan.background_ids.len(), 80);
+        assert_eq!(plan.primary_ids[0], 256 + 64);
+        assert_ne!(plan.compat_mask, 0);
+    }
+
+    #[test]
+    fn cpu_sets_homogeneous_single_ccd_returns_none() {
+        let entries: Vec<_> = (0..16u8).map(|lp| make_entry(256 + u32::from(lp), 0, lp, 0, 0)).collect();
+        let l3 = [(0, FIRST, 96 << 20)];
+        assert!(super::select_cpu_sets(&entries, &l3, Some(FIRST), Mode::Fast).is_none());
+        assert!(super::select_cpu_sets(&entries, &l3, Some(FIRST), Mode::Ccd).is_none());
+    }
+
+    #[test]
+    fn parse_cpu_set_buffer_roundtrips_win32_layout_and_live_host_query_works() {
+        let mut raw = vec![0u8; 64];
+        // Entry 0: Size=32, Type=0, Id=0x100, Group=0, LP=2, LLC=1, Eff=1
+        raw[0..4].copy_from_slice(&32u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&0x100u32.to_le_bytes());
+        raw[12..14].copy_from_slice(&0u16.to_le_bytes());
+        raw[14] = 2;
+        raw[16] = 1;
+        raw[18] = 1;
+        // Entry 1: Size=32, Type=0, Id=0x101, Group=1, LP=7, LLC=2, Eff=0
+        raw[32..36].copy_from_slice(&32u32.to_le_bytes());
+        raw[40..44].copy_from_slice(&0x101u32.to_le_bytes());
+        raw[44..46].copy_from_slice(&1u16.to_le_bytes());
+        raw[46] = 7;
+        raw[48] = 2;
+        raw[50] = 0;
+
+        let parsed = super::parse_cpu_set_buffer(&raw);
+        assert_eq!(parsed, vec![make_entry(0x100, 0, 2, 1, 1), make_entry(0x101, 1, 7, 2, 0)]);
+
+        // Smoke-test live Windows host query when running natively on Windows 10+.
+        if let Some((get_sets, _)) = super::cpu_set_apis() {
+            let live = super::query_cpu_sets(get_sets).expect("live host GetSystemCpuSetInformation");
+            assert!(!live.is_empty());
+        }
     }
 }
