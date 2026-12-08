@@ -6,6 +6,8 @@
 //! hardware decompression.
 
 pub mod bcpack;
+#[cfg(feature = "deflate")]
+pub mod deflate;
 pub mod gfx;
 pub mod texture;
 pub mod xma;

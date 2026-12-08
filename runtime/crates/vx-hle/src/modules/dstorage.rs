@@ -1197,9 +1197,8 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
-        packed.truncate(n);
+        let packed = inflate_vec(&source, request.intermediate_size as usize)
+            .map_err(|hr| fail(request, hr, "zlib"))?;
         return Ok(Cow::Owned(packed));
     }
     Ok(source)
@@ -1225,46 +1224,22 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
 }
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    thread_local! {
-        static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
-            std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
-    }
-    INFLATE.with_borrow_mut(|state| {
-        state.reset(true);
-        // `Inflate::decompress` cannot distinguish a valid empty stream from
-        // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
-        // destination and verify `written <= out_len` afterward.
-        let out_len = out.len();
-        let mut scratch = [0u8; 1];
-        let dest = if out_len == 0 { &mut scratch[..] } else { out };
-        let (mut in_pos, mut out_pos) = (0usize, 0usize);
-        let status = loop {
-            match state.decompress(
-                &source[in_pos..],
-                &mut dest[out_pos..],
-                zlib_rs::InflateFlush::NoFlush,
-            ) {
-                Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
-                Ok(zlib_rs::Status::Ok) => {
-                    let next_in = state.total_in() as usize;
-                    let next_out = state.total_out() as usize;
-                    if next_in == in_pos && next_out == out_pos {
-                        break Ok(zlib_rs::Status::BufError);
-                    }
-                    in_pos = next_in;
-                    out_pos = next_out;
-                }
-                other => break other,
-            }
-        };
-        let written = state.total_out() as usize;
-        match status {
-            Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
-            other => {
-                tracing::debug!(?other, "dstorage: zlib stream");
-                Err(INVALID_DATA)
-            }
-        }
+    vx_formats::deflate::zlib_decompress(source, out).map_err(|err| {
+        tracing::debug!(?err, "dstorage: zlib stream");
+        INVALID_DATA
+    })
+}
+
+/// Inflates a zlib stream into a newly allocated buffer of up to `max_out`
+/// bytes without zero-initializing it first (used for the intermediate buffer
+/// before BCPack decode).
+fn inflate_vec(source: &[u8], max_out: usize) -> Result<Vec<u8>, HRESULT> {
+    let _zone = vx_tracy::zone!("dstorage: inflate");
+    stats::timed(Phase::Inflate, || {
+        vx_formats::deflate::zlib_decompress_vec(source, max_out).map_err(|err| {
+            tracing::debug!(?err, "dstorage: zlib stream");
+            INVALID_DATA
+        })
     })
 }
 
@@ -1937,5 +1912,42 @@ mod queue_tests {
         );
         vx_gpu::mips::release(handle);
         release(q);
+    }
+
+    #[test]
+    fn inflate_handles_exact_short_empty_padded_and_corrupt_streams() {
+        let payload: Vec<u8> = (0..16_384).map(|i| ((i * 29) ^ (i >> 4)) as u8).collect();
+        let packed = vx_formats::deflate::zlib_compress(&payload, 6);
+
+        // Exact fit
+        let mut out = vec![0u8; payload.len()];
+        assert_eq!(inflate_into(&packed, &mut out), Ok(payload.len()));
+        assert_eq!(out, payload);
+
+        // Stream ending short of destination buffer is allowed
+        let mut big = vec![0x55u8; payload.len() + 256];
+        assert_eq!(inflate_into(&packed, &mut big), Ok(payload.len()));
+        assert_eq!(&big[..payload.len()], payload.as_slice());
+
+        // Trailing sector/alignment padding after the zlib stream is ignored
+        let mut padded = packed.clone();
+        padded.extend_from_slice(&[0u8; 32]);
+        let mut out_padded = vec![0u8; payload.len()];
+        assert_eq!(inflate_into(&padded, &mut out_padded), Ok(payload.len()));
+        assert_eq!(out_padded, payload);
+
+        // Uninitialized Vec fast path for ZLIB+BCPack intermediate buffers
+        assert_eq!(inflate_vec(&packed, payload.len() + 64), Ok(payload.clone()));
+        assert_eq!(inflate_vec(&packed, payload.len() - 1), Err(INVALID_DATA));
+
+        // Empty stream into 0-byte destination succeeds; non-empty fails
+        let empty = vx_formats::deflate::zlib_compress(&[], 3);
+        assert_eq!(inflate_into(&empty, &mut []), Ok(0));
+        assert_eq!(inflate_into(&packed, &mut []), Err(INVALID_DATA));
+
+        // Corrupt payload/checksum fails with INVALID_DATA
+        let mut bad = packed.clone();
+        *bad.last_mut().unwrap() ^= 0x80;
+        assert_eq!(inflate_into(&bad, &mut out), Err(INVALID_DATA));
     }
 }

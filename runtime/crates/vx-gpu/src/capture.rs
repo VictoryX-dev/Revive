@@ -290,10 +290,8 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
         header.extend(h.to_be_bytes());
         header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
         chunk(&mut png, b"IHDR", &header);
-        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
-        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-        chunk(&mut png, b"IDAT", idat);
+        let idat = vx_formats::deflate::zlib_compress(&raw, 3);
+        chunk(&mut png, b"IDAT", &idat);
         chunk(&mut png, b"IEND", &[]);
         match std::fs::write(&path, png) {
             Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
@@ -310,19 +308,8 @@ fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     let start = png.len();
     png.extend(kind);
     png.extend(data);
-    let crc = crc32(&png[start..]);
+    let crc = vx_formats::deflate::crc32(0, &png[start..]);
     png.extend(crc.to_be_bytes());
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
-        }
-    }
-    !crc
 }
 
 /// Records a copy of `texture` (in the copy-source state) into a
