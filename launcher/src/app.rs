@@ -147,6 +147,9 @@ struct LauncherApp {
     game_info: Option<(PathBuf, crate::gameinfo::GameInfo)>,
     /// The splash picture's texture, for its path (none: it did not load).
     hero: Option<(PathBuf, Option<egui::TextureHandle>)>,
+    /// Recommended or Best was pressed: which, when, and how many settings it changed (the
+    /// button shows it for a moment).
+    applied: Option<(&'static str, std::time::Instant, usize)>,
     /// The game's square icon's texture, for its path (none: it did not load).
     logo: Option<(PathBuf, Option<egui::TextureHandle>)>,
     /// `--screenshot`: the picture to take, the frames drawn, whether it was saved.
@@ -228,6 +231,7 @@ impl LauncherApp {
             rebuild_confirm,
             game_info: None,
             hero: None,
+            applied: None,
             logo: None,
             shot: shot.map(|s| (s, 0, Arc::default())),
         }
@@ -945,6 +949,56 @@ fn card_button_wide(text: &str, width: f32) -> egui::Button<'static> {
         .stroke(Stroke::new(1.0, theme::BRAND_DEEP))
         .corner_radius(8)
         .min_size(egui::vec2(width, 46.0))
+}
+
+/// How long a preset button shows what it did, in seconds.
+const APPLIED_FOR: f32 = 2.2;
+
+/// A preset button (Recommended, Best): pressed, it sinks a little and turns red; for a moment
+/// after a click (`flash`: how far through that moment, and how many settings changed) it
+/// lights up green and says what it did, fading back.
+fn preset_button(ui: &mut egui::Ui, text: &str, width: f32, enabled: bool, flash: Option<(f32, usize)>) -> egui::Response {
+    let (outer, resp) = ui.allocate_exact_size(
+        egui::vec2(width, 46.0),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let down = enabled && resp.is_pointer_button_down_on();
+    let rect = if down { outer.shrink(2.0) } else { outer };
+    let p = ui.painter();
+    let (fill, edge) = if !enabled {
+        (Color32::from_rgb(30, 24, 26), Color32::from_rgb(60, 44, 48))
+    } else if down {
+        (theme::BRAND, theme::BRAND_HOT)
+    } else if resp.hovered() {
+        (Color32::from_rgb(52, 26, 31), theme::BRAND)
+    } else {
+        (Color32::from_rgb(34, 20, 24), theme::BRAND_DEEP)
+    };
+    p.rect_filled(rect, 8.0, fill);
+    let mut label = text.to_owned();
+    let mut ink = if enabled { WHITE } else { MUTED };
+    if let Some((t, n)) = flash {
+        // Green at once, fading out over the moment.
+        let k = (1.0 - t).clamp(0.0, 1.0);
+        let green = Color32::from_rgb(46, 160, 84);
+        p.rect_filled(rect, 8.0, green.gamma_multiply(0.55 * k));
+        p.rect_stroke(rect, 8.0, Stroke::new(2.0, GREEN.gamma_multiply(k.max(0.3))), egui::StrokeKind::Inside);
+        label = if n == 0 {
+            "✔  Already set".to_owned()
+        } else {
+            format!("✔  Applied · {n} setting{} changed", if n == 1 { "" } else { "s" })
+        };
+        ink = WHITE;
+        ui.ctx().request_repaint();
+    } else {
+        p.rect_stroke(rect, 8.0, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    }
+    p.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(16.0), ink);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 /// A line of This machine: an icon in a box, what it is and its name, a detail at the right.
@@ -1749,22 +1803,29 @@ impl LauncherApp {
             {
                 g.cancel();
             }
-            if ui
-                .add_enabled(!running, card_button_wide("⚡  Recommended for my PC", w))
+            let flash = |which: &str| {
+                self.applied
+                    .filter(|(k, _, _)| *k == which)
+                    .map(|(_, at, n)| (at.elapsed().as_secs_f32() / APPLIED_FOR, n))
+                    .filter(|(t, _)| *t < 1.0)
+            };
+            let (rec_flash, best_flash) = (flash("recommended"), flash("best"));
+            if preset_button(ui, "⚡  Recommended for my PC", w, !running, rec_flash)
                 .on_hover_text(crate::recommend::explain(&self.hw))
                 .clicked()
             {
-                self.apply_recommended();
+                let n = self.apply_recommended();
+                self.applied = Some(("recommended", std::time::Instant::now(), n));
             }
             ui.add_space(8.0);
-            if ui
-                .add_enabled(!running, card_button_wide("★  Best preset: looks + FPS", w))
+            if preset_button(ui, "★  Best preset: looks + FPS", w, !running, best_flash)
                 .on_hover_text(
                     "FSR Ultra Quality (DLSS on NVIDIA), sharpening 0.3, no frame generation, Anti-Lag 2 or Reflex, full \n                     textures: the setting that measured best for picture and frame rate together. Saved at the next Play.",
                 )
                 .clicked()
             {
-                self.apply_best();
+                let n = self.apply_best();
+                self.applied = Some(("best", std::time::Instant::now(), n));
             }
             card_seen(ui, ui.cursor().top() - top);
         });
@@ -3431,7 +3492,7 @@ impl LauncherApp {
     }
 
     /// The "Best" preset (`recommend::best`) as unsaved game settings, saved at the next Play.
-    fn apply_best(&mut self) {
+    fn apply_best(&mut self) -> usize {
         let data = self.d.facts.paths.data_dir.clone();
         let mut n = 0;
         for (k, v) in crate::recommend::best(&self.hw) {
@@ -3447,11 +3508,12 @@ impl LauncherApp {
             },
             GREEN,
         ));
+        n
     }
 
     /// "Recommended for my PC": the game settings for this card as unsaved changes on the Game
     /// settings page (saved at the next Play), the console and stream budget on auto, 60 fps.
-    fn apply_recommended(&mut self) {
+    fn apply_recommended(&mut self) -> usize {
         self.user.console = ConsoleChoice::Auto;
         self.user.stream_budget = BudgetChoice::Auto;
         self.user.frame_rate = 60;
@@ -3474,6 +3536,7 @@ impl LauncherApp {
             },
             GREEN,
         ));
+        n
     }
 }
 
