@@ -1,0 +1,6 @@
+# The launcher and the installer carry the C runtime themselves (static CRT): the installer
+# runs from Downloads on PCs that may not have the Visual C++ Redistributable, and the
+# uninstaller must not hold the package's vcruntime140.dll open while it removes it.
+# package.ps1 reads these flags (Get-ConfigRustflags) into its own build's flags.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

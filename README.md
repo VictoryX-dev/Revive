@@ -226,6 +226,7 @@ See [docs/BUILDING.md](docs/BUILDING.md) and [docs/DEVELOPMENT.md](docs/DEVELOPM
 
 - **Test builds** are published by hand on the [Releases](https://github.com/VictoryX-dev/VictoryX/releases) page while the release workflow lacks a source for the compiled replacement shaders; it stops rather than publish a package that cannot start.
 - **Stable releases** remain under manual maintainer approval after verification.
+- Each test build comes as **`VictoryX-…-Setup.exe`** (installs VictoryX for your Windows user, no administrator rights, with a desktop and Start menu shortcut; remove it under Settings > Apps) and as a ZIP to extract anywhere.
 - Release packages include AMD's FidelityFX DLLs, Microsoft's D3D12 Agility SDK runtime and the Visual C++ runtime with their licences and notices ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)); each package's `THIRD-PARTY-BINARIES.txt` lists them. They are never committed to the repository ([docs/BUILDING.md](docs/BUILDING.md)).
 
 ## Acknowledgements

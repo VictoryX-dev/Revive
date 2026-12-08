@@ -1,4 +1,5 @@
-# Builds a shareable VictoryX package: <OutDir>\<Name>\ and <OutDir>\<Name>.zip
+# Builds a shareable VictoryX package: <OutDir>\<Name>\ and <OutDir>\<Name>.zip, and the
+# installer that carries it, <OutDir>\<Name>-Setup.exe
 #
 #   scripts\package.ps1 -Version 1.0                                  # no third-party binaries
 #   scripts\package.ps1 -Version 1.0 -WithFidelityFx -FidelityFxDir <sdk> `
@@ -187,10 +188,11 @@ function Get-TargetDir([string]$workspace) {
     if (-not $meta.target_directory) { throw "cargo metadata gave no target directory for $workspace" }
     $meta.target_directory
 }
-# The flags of runtime\.cargo\config.toml's [target.x86_64-pc-windows-msvc]
-# rustflags: CARGO_ENCODED_RUSTFLAGS replaces them, so they are carried over.
-function Get-ConfigRustflags {
-    $config = Join-Path $root 'runtime\.cargo\config.toml'
+# The flags of <workspace>\.cargo\config.toml's [target.x86_64-pc-windows-msvc]
+# rustflags (runtime\ or launcher\): CARGO_ENCODED_RUSTFLAGS replaces them, so
+# they are carried over.
+function Get-ConfigRustflags([string]$workspace = 'runtime') {
+    $config = Join-Path $root "$workspace\.cargo\config.toml"
     if (-not (Test-Path $config)) { return @() }
     $text = [IO.File]::ReadAllText($config)
     $m = [regex]::Match($text, '(?ms)^\[target\.x86_64-pc-windows-msvc\][^\[]*?^rustflags\s*=\s*\[(.*?)\]')
@@ -228,7 +230,7 @@ if (-not $NoBuild) {
         Set-Remap 'runtime' (Get-ConfigRustflags)
         Push-Location runtime; cmd /c "cargo build --release --locked -p victory $features 2>&1"; $code = $LASTEXITCODE; Pop-Location
         if ($code -ne 0) { throw 'runtime build failed' }
-        Set-Remap 'launcher' @()
+        Set-Remap 'launcher' (Get-ConfigRustflags 'launcher')
         Push-Location launcher; cmd /c 'cargo build --release --locked 2>&1'; $code = $LASTEXITCODE; Pop-Location
         if ($code -ne 0) { throw 'launcher build failed' }
     } finally {
@@ -238,7 +240,9 @@ if (-not $NoBuild) {
 # VictoryX's front end, shipped as victory.exe (the name the launcher starts).
 $runtimeExe = Join-Path (Get-TargetDir 'runtime') 'release\victory.exe'
 $launcherExe = Join-Path (Get-TargetDir 'launcher') 'release\victoryx.exe'
-foreach ($e in $runtimeExe, $launcherExe) { if (-not (Test-Path $e)) { throw "missing ${e}: build it (without -NoBuild)" } }
+# The installer program, which carries the ZIP (<Name>-Setup.exe beside it).
+$setupStub = Join-Path (Get-TargetDir 'launcher') 'release\victoryx-setup.exe'
+foreach ($e in $runtimeExe, $launcherExe, $setupStub) { if (-not (Test-Path $e)) { throw "missing ${e}: build it (without -NoBuild)" } }
 # The runtime must be the one built from this revision, as a release build
 # with the asked-for features: what it says it was built from (victory
 # build-info), with -NoBuild too.
@@ -257,6 +261,7 @@ New-Item -ItemType Directory -Force $OutDir | Out-Null
 $out = Join-Path (Resolve-Path $OutDir) $Name
 if (Test-Path $out) { throw "$out exists already" }
 if (Test-Path "$out.zip") { throw "$out.zip exists already" }
+if (Test-Path "$out-Setup.exe") { throw "$out-Setup.exe exists already" }
 New-Item -ItemType Directory -Force $out | Out-Null
 # The long form of the path: MANIFEST.txt's relative names are cut from it.
 $out = (Get-Item -LiteralPath $out).FullName
@@ -346,3 +351,19 @@ try {
     $zipStream.Dispose()
 }
 Get-Item "$out.zip" | ForEach-Object { '{0}  {1:N1} MB' -f $_.FullName, ($_.Length / 1MB) }
+
+# The installer: victoryx-setup.exe, then the ZIP, then the ZIP's length (8 bytes, little
+# endian) and "VXSETUP1" (launcher\src\setup\payload.rs finds the ZIP by them). It installs
+# the package for the user with desktop and Start menu shortcuts and an uninstaller.
+$setupStream = [IO.File]::Open("$out-Setup.exe", [IO.FileMode]::CreateNew)
+try {
+    foreach ($part in $setupStub, "$out.zip") {
+        $in = [IO.File]::OpenRead($part)
+        try { $in.CopyTo($setupStream) } finally { $in.Dispose() }
+    }
+    $tail = [BitConverter]::GetBytes([uint64](Get-Item "$out.zip").Length) + [Text.Encoding]::ASCII.GetBytes('VXSETUP1')
+    $setupStream.Write($tail, 0, $tail.Length)
+} finally {
+    $setupStream.Dispose()
+}
+Get-Item "$out-Setup.exe" | ForEach-Object { '{0}  {1:N1} MB' -f $_.FullName, ($_.Length / 1MB) }

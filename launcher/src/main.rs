@@ -13,6 +13,7 @@ mod gameinfo;
 mod gamepage;
 mod gamesettings;
 mod hw;
+mod mark;
 mod problems;
 mod process;
 mod profile;
