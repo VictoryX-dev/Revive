@@ -930,6 +930,33 @@ Le prÄ‚Â©sent contrat ne modifie pas les droits que vous confÄ‚Â¨rent 
 de votre pays si celles-ci ne le permettent pas.
 ```
 
+### SDL3 (3.4.22)
+
+File: `SDL3.dll`, from the official SDL release `SDL3-3.4.22-win32-x64.zip`
+(https://github.com/libsdl-org/SDL/releases/tag/release-3.4.22), redistributed unmodified; the
+runtime reads the DualSense and DualShock 4 through its gamepad API. Licence (zlib), shipped beside
+it as `LICENSE-SDL3.txt`:
+
+```
+Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
+
+This software is provided 'as-is', without any express or implied
+warranty.  In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+```
+
 ### Microsoft Visual C++ runtime (14.44)
 
 Files: `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll` (signed by Microsoft), from Visual Studio's
