@@ -16,7 +16,7 @@ This changelog follows the spirit of [Keep a Changelog](https://keepachangelog.c
 ## [Unreleased]
 
 ### Fixed
-- **Frame generation is smooth now.** Its pictures were shown on the graphics queue, behind the game's next frame, so the game's own picture reached the screen right after the generated one and then nothing for twice as long (about 20 ms and 6–9 ms in turn): motion looked as choppy as without frame generation. The swap chain now presents on a queue of its own, and every picture goes out from there at even steps from when the card made it (about 10 ms each at 2x). The game's thread no longer waits in a present either, which made every other frame of the game's long with frame generation on. Measured on an RX 9070 XT, FSR frame generation 2x, Vice City benchmark: 1 % lows standing 20 → 28–33 FPS, driving 17 → 26–29, in Vice City 18 → 37–43. `VICTORYX_PRESENT_QUEUE=0` keeps the old way.
+- **Frame generation is smooth now.** Its pictures were shown on the graphics queue, behind the game's next frame, so the game's own picture reached the screen right after the generated one and then nothing for twice as long (about 20 ms and 6–9 ms in turn): motion looked as choppy as without frame generation. The swap chain now presents on a queue of its own, and every picture goes out from there at even steps from when the card made it (about 10 ms each at 2x). The game's thread no longer waits in a present either, which made every other frame of the game's long with frame generation on. Measured on an RX 9070 XT, FSR frame generation 2x, seven-scene benchmark: 1 % lows standing 20 → 28–33 FPS, driving 17 → 26–29, in the city 18 → 37–43. `VICTORYX_PRESENT_QUEUE=0` keeps the old way.
 
 ## [2026.12.08-r8] — Installer and Updates from the Launcher
 
