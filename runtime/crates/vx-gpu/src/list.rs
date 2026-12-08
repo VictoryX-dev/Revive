@@ -1660,7 +1660,7 @@ pub(crate) fn copy_into_block(
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
     if let Some([to_barrier, _]) = bracket {
-        crate::barriers::record_textures(&list.list, &[to_barrier]);
+        crate::barriers::record_textures7(&list.list7, &[to_barrier]);
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     }
@@ -1680,7 +1680,7 @@ pub(crate) fn copy_into_block(
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
     if let Some([_, from_barrier]) = bracket {
-        crate::barriers::record_textures(&list.list, &[from_barrier]);
+        crate::barriers::record_textures7(&list.list7, &[from_barrier]);
     }
     list.keep(buffer);
     true
@@ -1716,11 +1716,8 @@ extern "system" fn resolve(
         )
     {
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -1738,7 +1735,7 @@ extern "system" fn resolve(
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            } else {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
@@ -1746,7 +1743,7 @@ extern "system" fn resolve(
                     right: a.Width.min(b.Width) as i32,
                     bottom: a.Height.min(b.Height) as i32,
                 };
-                list1.ResolveSubresourceRegion(
+                list.list7.ResolveSubresourceRegion(
                     to,
                     dst_sub,
                     0,
@@ -1782,8 +1779,8 @@ extern "system" fn clear_rtv(
     else {
         return;
     };
-    let (Some(texture), Some(host)) = (
-        crate::resource::host_resource(record.resource),
+    let (Some((texture, bounds)), Some(host)) = (
+        crate::resource::host_resource_with_bounds(record.resource),
         crate::host::host(),
     ) else {
         return;
@@ -1808,7 +1805,7 @@ extern "system" fn clear_rtv(
     #[cfg(feature = "diagnostics")]
     crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
     const RENDER_TARGET: u32 = 0x4;
-    let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
+    let rtv = host.rtv_with_bounds(0, Some(texture), Some(bounds), record.desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);

@@ -375,6 +375,14 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     }
 }
 
+/// Like [`record_textures`], using an already-held `ID3D12GraphicsCommandList7`
+/// to avoid a COM `QueryInterface` per call.
+pub(crate) fn record_textures7(list7: &ID3D12GraphicsCommandList7, barriers: &[Texture]) {
+    if !barriers.is_empty() {
+        record(list7, &[], barriers);
+    }
+}
+
 /// The barriers that take the whole of a depth texture from the common
 /// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),
@@ -739,6 +747,28 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// Deduplicates identical `(sync, access)` global barriers in a single
+    /// `Barrier` call, collapsing the batch to `[FULL]` if `FULL` is present.
+    fn dedup_global(&mut self) {
+        if self.kept.len() <= 1 {
+            return;
+        }
+        if self.kept.contains(&FULL) {
+            self.kept.clear();
+            self.kept.push(FULL);
+            return;
+        }
+        let mut write = 0usize;
+        for read in 0..self.kept.len() {
+            let g = self.kept[read];
+            if !self.kept[..write].contains(&g) {
+                self.kept[write] = g;
+                write += 1;
+            }
+        }
+        self.kept.truncate(write);
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1027,6 +1057,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.dedup_global();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1626,5 +1657,295 @@ mod tests {
         ] {
             assert!(!holds(layout, ACCESS_COPY_SOURCE), "layout {layout} must be bracketed before COPY_SOURCE");
         }
+    }
+
+    #[test]
+    fn dedup_global_removes_duplicates_and_subsumes_under_full() {
+        let a = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let b = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        };
+        let mut r = Read {
+            kept: vec![a, b, a, a, b],
+            ..Default::default()
+        };
+        r.dedup_global();
+        assert_eq!(r.kept, vec![a, b]);
+
+        r.kept = vec![a, FULL, b];
+        r.dedup_global();
+        assert_eq!(r.kept, vec![FULL]);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_wave1b_com_and_barriers() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_DESCRIPTOR_HEAP_DESC,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_FLAG_NONE,
+            D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+            D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12CreateDevice, ID3D12CommandAllocator,
+            ID3D12CommandList, ID3D12DescriptorHeap, ID3D12Device, ID3D12GraphicsCommandList,
+            ID3D12GraphicsCommandList6, ID3D12GraphicsCommandList7, ID3D12Resource,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+        };
+        use windows::core::Interface;
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: standard D3D12 device creation for benchmark.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+
+        // SAFETY: valid allocator and command list on the created device.
+        let alloc: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let list: ID3D12GraphicsCommandList =
+            unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }
+                .unwrap();
+        let list7: ID3D12GraphicsCommandList7 = list.cast().unwrap();
+
+        let heap_props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 65536,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: valid buffer creation.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap_props,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        }
+        .unwrap();
+        let buffer = buffer.unwrap();
+
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 6,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: valid texture creation.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap_props,
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut texture,
+            )
+        }
+        .unwrap();
+        let texture = texture.unwrap();
+
+        // SAFETY: valid descriptor heap creation.
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 8,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .unwrap();
+
+        const N: usize = 500_000;
+
+        // 1. QueryInterface cast vs direct ID3D12GraphicsCommandList7 / upcast clone.
+        let t0 = Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..N {
+            let l6: ID3D12GraphicsCommandList6 = black_box(&list).cast().unwrap();
+            let cl: ID3D12CommandList = black_box(&list).cast().unwrap();
+            acc = acc.wrapping_add(l6.as_raw() as usize ^ cl.as_raw() as usize);
+        }
+        let cast_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        let mut acc2 = 0usize;
+        for _ in 0..N {
+            let l7 = black_box(&list7);
+            let cl: ID3D12CommandList = (&**black_box(&list)).clone();
+            acc2 = acc2.wrapping_add(l7.as_raw() as usize ^ cl.as_raw() as usize);
+        }
+        let direct_ms = t1.elapsed().as_secs_f64() * 1e3;
+        black_box((acc, acc2));
+
+        // 2. GetGPUVirtualAddress() vs cached buffer_gpu.
+        // SAFETY: live resource.
+        let cached_gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let t0 = Instant::now();
+        let mut g0 = 0u64;
+        for i in 0..N {
+            // SAFETY: live resource.
+            let base = unsafe { black_box(&buffer).GetGPUVirtualAddress() };
+            g0 = g0.wrapping_add((cached_gpu + (i as u64 & 0xfff)) - base);
+        }
+        let gpu_com_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        let mut g1 = 0u64;
+        for i in 0..N {
+            let base = black_box(cached_gpu);
+            g1 = g1.wrapping_add((cached_gpu + (i as u64 & 0xfff)) - base);
+        }
+        let gpu_cached_ms = t1.elapsed().as_secs_f64() * 1e3;
+        black_box((g0, g1));
+
+        // 3. GetCPUDescriptorHandleForHeapStart() vs cached handle.
+        // SAFETY: live heap.
+        let cached_rtv = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        let t0 = Instant::now();
+        let mut h0 = 0usize;
+        for i in 0..N {
+            // SAFETY: live heap.
+            let base = unsafe { black_box(&rtv_heap).GetCPUDescriptorHandleForHeapStart() };
+            h0 = h0.wrapping_add(base.ptr + (i & 7) * 32);
+        }
+        let heap_com_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        let mut h1 = 0usize;
+        for i in 0..N {
+            let base = black_box(cached_rtv);
+            h1 = h1.wrapping_add(base.ptr + (i & 7) * 32);
+        }
+        let heap_cached_ms = t1.elapsed().as_secs_f64() * 1e3;
+        black_box((h0, h1));
+
+        // 4. texture.GetDesc() vs cached (MipLevels, DepthOrArraySize) bounds.
+        // SAFETY: live texture.
+        let d = unsafe { texture.GetDesc() };
+        let cached_bounds = (u32::from(d.MipLevels), u32::from(d.DepthOrArraySize));
+        let t0 = Instant::now();
+        let mut b0 = 0u32;
+        for i in 0..N {
+            // SAFETY: live texture.
+            let d = unsafe { black_box(&texture).GetDesc() };
+            b0 = b0.wrapping_add(u32::from(d.MipLevels) + u32::from(d.DepthOrArraySize) + (i as u32 & 1));
+        }
+        let desc_com_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        let mut b1 = 0u32;
+        for i in 0..N {
+            let (m, dep) = black_box(cached_bounds);
+            b1 = b1.wrapping_add(m + dep + (i as u32 & 1));
+        }
+        let desc_cached_ms = t1.elapsed().as_secs_f64() * 1e3;
+        black_box((b0, b1));
+
+        // 5. Redundant OMSetStencilRef + OMSetBlendFactor calls vs state-deduped.
+        let blend = [1.0f32, 1.0, 1.0, 1.0];
+        const M: usize = 100_000;
+        let t0 = Instant::now();
+        for _ in 0..M {
+            // SAFETY: open command list.
+            unsafe {
+                list.OMSetStencilRef(black_box(0));
+                list.OMSetBlendFactor(Some(black_box(&blend)));
+            }
+        }
+        let om_raw_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let mut last_stencil = Some(0u32);
+        let mut last_blend = Some(blend.map(f32::to_bits));
+        let t1 = Instant::now();
+        for _ in 0..M {
+            let s = black_box(0u32);
+            if last_stencil != Some(s) {
+                last_stencil = Some(s);
+                // SAFETY: open command list.
+                unsafe { list.OMSetStencilRef(s) };
+            }
+            let b = black_box(blend);
+            let bits = b.map(f32::to_bits);
+            if last_blend != Some(bits) {
+                last_blend = Some(bits);
+                // SAFETY: open command list.
+                unsafe { list.OMSetBlendFactor(Some(&b)) };
+            }
+        }
+        let om_dedup_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        // 6. Global barrier deduplication: 20 duplicate buffer barriers per batch -> 1.
+        let a = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        const B: usize = 50_000;
+        let r_raw = Read {
+            kept: vec![a; 20],
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        for _ in 0..B {
+            record(&list7, &r_raw.kept, &[]);
+        }
+        let bar_raw_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let mut r_dedup = Read {
+            kept: vec![a; 20],
+            ..Default::default()
+        };
+        let t1 = Instant::now();
+        for _ in 0..B {
+            r_dedup.kept.clear();
+            r_dedup.kept.resize(20, a);
+            r_dedup.dedup_global();
+            record(&list7, &r_dedup.kept, &[]);
+        }
+        let bar_dedup_ms = t1.elapsed().as_secs_f64() * 1e3;
+        black_box((r_raw.kept.len(), r_dedup.kept.len()));
+
+        eprintln!(
+            "Wave 1B --release D3D12 benchmark:\n\
+             1. QI cast (L6+CL) vs direct L7+upcast ({N}): {cast_ms:.2} ms -> {direct_ms:.2} ms ({:.1}x)\n\
+             2. GetGPUVirtualAddress vs cached u64 ({N}):  {gpu_com_ms:.2} ms -> {gpu_cached_ms:.2} ms ({:.1}x)\n\
+             3. GetCPUDescHeapStart vs cached handle ({N}):{heap_com_ms:.2} ms -> {heap_cached_ms:.2} ms ({:.1}x)\n\
+             4. texture.GetDesc vs cached bounds ({N}):    {desc_com_ms:.2} ms -> {desc_cached_ms:.2} ms ({:.1}x)\n\
+             5. OMSetStencil+Blend raw vs dedup ({M}):     {om_raw_ms:.2} ms -> {om_dedup_ms:.2} ms ({:.1}x)\n\
+             6. 20 global barriers raw vs dedup ({B}):     {bar_raw_ms:.2} ms -> {bar_dedup_ms:.2} ms ({:.1}x)",
+            cast_ms / direct_ms.max(1e-6),
+            gpu_com_ms / gpu_cached_ms.max(1e-6),
+            heap_com_ms / heap_cached_ms.max(1e-6),
+            desc_com_ms / desc_cached_ms.max(1e-6),
+            om_raw_ms / om_dedup_ms.max(1e-6),
+            bar_raw_ms / bar_dedup_ms.max(1e-6),
+        );
     }
 }

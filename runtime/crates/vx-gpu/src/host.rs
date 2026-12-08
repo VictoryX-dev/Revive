@@ -57,8 +57,10 @@ const TARGET_SLOTS: u32 = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
 /// once. The heaps are released when the thread ends; the host device,
 /// static, outlives them.
 struct TargetViews {
-    rtvs: ID3D12DescriptorHeap,
-    dsvs: ID3D12DescriptorHeap,
+    _rtvs: ID3D12DescriptorHeap,
+    _dsvs: ID3D12DescriptorHeap,
+    rtvs_start: D3D12_CPU_DESCRIPTOR_HANDLE,
+    dsvs_start: D3D12_CPU_DESCRIPTOR_HANDLE,
 }
 
 thread_local! {
@@ -9987,7 +9989,7 @@ impl Host {
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
-            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some((&**list).clone())]);
             self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
         }
         self.card_sent(crate::queues::GRAPHICS);
@@ -10343,7 +10345,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                lists.push(Some((&*list.list).clone()));
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -10980,13 +10982,15 @@ impl Host {
                     }
                     .unwrap_or_else(|e| fail(format_args!("no heap for a thread's target views ({e})")))
                 };
-                TargetViews {
-                    rtvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGET_SLOTS),
-                    dsvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1),
-                }
+                let rtvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGET_SLOTS);
+                let dsvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
+                // SAFETY: plain one-time queries of immutable heap start handles.
+                let (rtvs_start, dsvs_start) = unsafe {
+                    (rtvs.GetCPUDescriptorHandleForHeapStart(), dsvs.GetCPUDescriptorHandleForHeapStart())
+                };
+                TargetViews { _rtvs: rtvs, _dsvs: dsvs, rtvs_start, dsvs_start }
             });
-            // SAFETY: plain queries of live heaps.
-            unsafe { (views.rtvs.GetCPUDescriptorHandleForHeapStart(), views.dsvs.GetCPUDescriptorHandleForHeapStart()) }
+            (views.rtvs_start, views.dsvs_start)
         })
     }
 
@@ -11000,6 +11004,18 @@ impl Host {
         resource: Option<&ID3D12Resource>,
         desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.rtv_with_bounds(slot, resource, None, desc)
+    }
+
+    /// Like [`Host::rtv`], using pre-cached `(mips, depth)` bounds when
+    /// available to avoid `ID3D12Resource::GetDesc()` on every RTV bind.
+    pub(crate) fn rtv_with_bounds(
+        &self,
+        slot: u32,
+        resource: Option<&ID3D12Resource>,
+        bounds: Option<(u32, u32)>,
+        desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
+    ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         debug_assert!(slot < TARGET_SLOTS, "render target slot {slot}");
         // (A list binds no more targets than there are slots.)
         let slot = slot % TARGET_SLOTS;
@@ -11009,15 +11025,15 @@ impl Host {
         // view's): the host would draw into memory that is not the
         // texture's.
         let resource = match (resource, desc) {
-            (Some(texture), Some(d))
-                if !crate::descriptor::host::in_texture(
-                    texture,
-                    &crate::descriptor::host::view_words(d),
-                    2,
-                    true,
-                ) =>
-            {
-                None
+            (Some(texture), Some(d)) => {
+                let words = crate::descriptor::host::view_words(d);
+                let ok = match bounds {
+                    Some((mips, depth)) => {
+                        crate::descriptor::host::in_texture_bounds(texture, mips, depth, &words, 2, true)
+                    }
+                    None => crate::descriptor::host::in_texture(texture, &words, 2, true),
+                };
+                if ok { resource } else { None }
             }
             _ => resource,
         };
@@ -11544,11 +11560,11 @@ impl HostList {
         let Some(plane) = &twin.plane else { return };
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
-            crate::barriers::record_textures(&self.list, &[write]);
+            crate::barriers::record_textures7(&self.list7, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
             record_plane_pass(&self.list, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
-            crate::barriers::record_textures(&self.list, &[back]);
+            crate::barriers::record_textures7(&self.list7, &[back]);
         });
         self.pass_state.store(true, Ordering::Relaxed);
     }
@@ -13808,7 +13824,7 @@ impl Host {
                     transition(stage, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
                 ]);
                 list.Close()?;
-                p.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                p.queue.ExecuteCommandLists(&[Some((&**list).clone())]);
                 p.queue.Signal(&p.copied, value)
             })()
         };
@@ -13849,7 +13865,7 @@ impl Host {
         // SAFETY: a closed list, our queue and the caller's fences.
         unsafe {
             p.queue.Wait(after.0, after.1)?;
-            p.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            p.queue.ExecuteCommandLists(&[Some((&**list).clone())]);
             p.queue.Signal(fence, value)?;
         }
         Ok(())

@@ -1134,6 +1134,9 @@ pub(crate) struct HostTexture {
     layouts: std::sync::Mutex<Layouts>,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
+    /// Cached `(MipLevels.max(1), DepthOrArraySize.max(1))` from the host
+    /// texture's description, avoiding `GetDesc()` on every RTV bind.
+    view_bounds: (u32, u32),
     /// The bytes the host gives it.
     bytes: u64,
     /// The host texture's resource flags, as made (a description never
@@ -1897,6 +1900,7 @@ impl HostTexture {
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
             shape: shape_of(&texture, &desc),
+            view_bounds: (u32::from(desc.MipLevels).max(1), u32::from(desc.DepthOrArraySize).max(1)),
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
@@ -2096,13 +2100,21 @@ pub(crate) fn placed_textures() -> u64 {
 pub(crate) fn host_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    host_resource_with_bounds(this).map(|(r, _)| r)
+}
+
+/// Like [`host_resource`], also returning the host texture's cached
+/// `(MipLevels, DepthOrArraySize)` bounds so callers skip `GetDesc()`.
+pub(crate) fn host_resource_with_bounds<'a>(
+    this: This,
+) -> Option<(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource, (u32, u32))> {
     if this.is_null() {
         return None;
     }
     let (host, _) = hosted_ref(this, true)?;
     // SAFETY: the resource holds the host copy until the title releases it
     // (lists and slots that name the texture hold it past that).
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    Some((unsafe { &*std::ptr::from_ref(&host.texture) }, host.view_bounds))
 }
 
 /// A title texture's host copy, shared, for a list to hold.
