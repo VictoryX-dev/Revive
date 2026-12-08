@@ -34,10 +34,14 @@
 //! that list is submitted ([`submitted`], on the thread that also presents).
 //!
 //! At a present the frames between the last picture and this one are
-//! generated on a list of ours and the first is shown at once; the others
-//! and the title's own picture, kept in a texture of ours, are shown at
-//! even steps of the title's frame time by a thread of ours ([`pacer`]).
-//! The title's present call never waits for any of it.
+//! generated on a list of ours. Where the swap chain presents on a queue of
+//! its own (`crate::host::presents_apart`, the usual case), every picture is
+//! shown from there by a thread of ours ([`pacer`]): the first when the card
+//! has made it, the others and the title's own picture at even steps of the
+//! title's frame time after it, from two sets of our textures used frame by
+//! frame in turn ([`Presenting::apart`]). Otherwise the first is shown at
+//! once and the rest at those steps, on the graphics queue. The title's
+//! present call never waits for any of it.
 //!
 //! Where the title presents more planes than its picture (`crate::planes`:
 //! its interface, of another size), frames are generated from the picture
