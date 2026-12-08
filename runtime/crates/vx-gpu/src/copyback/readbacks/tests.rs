@@ -337,7 +337,7 @@ fn readback_write_ranges_on_hardware() {
         let landed = unsafe { std::slice::from_raw_parts(ptr, SIZE) };
         assert_eq!(
             *rb.hash.lock().unwrap(),
-            Some(*blake3::hash(landed).as_bytes())
+            Some(xxhash_rust::xxh3::xxh3_128(landed))
         );
         assert_eq!(rb.landed_sent.load(Relaxed), crate::frame::current() + 1);
         #[cfg(feature = "diagnostics")]

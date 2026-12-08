@@ -1153,14 +1153,13 @@ struct Detiled {
 /// # Safety
 /// `data` holds the footprint.
 unsafe fn piece_hash(data: *const u8, f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32, row_bytes: u64) -> u64 {
-    let mut h = blake3::Hasher::new();
+    let mut h = xxhash_rust::xxh3::Xxh3::new();
     let (rows, pitch) = (rows as usize, f.Footprint.RowPitch as usize);
     for row in 0..f.Footprint.Depth as usize * rows {
         // SAFETY: the caller's.
         h.update(unsafe { std::slice::from_raw_parts(data.add(f.Offset as usize + row * pitch), row_bytes as usize) });
     }
-    let bytes = h.finalize();
-    u64::from_le_bytes(bytes.as_bytes()[..8].try_into().expect("eight bytes"))
+    h.digest()
 }
 
 /// The console layout of the description `key` shifted to start at level

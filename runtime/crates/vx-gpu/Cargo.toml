@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
+rustc-hash.workspace = true
+xxhash-rust.workspace = true
 tracing.workspace = true
 vx-core.workspace = true
 vx-tracy.workspace = true

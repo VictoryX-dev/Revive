@@ -4185,12 +4185,11 @@ impl Deferred {
 /// measured: how large lists' containers grow.
 pub(crate) const KEEP_BYTES: usize = 256 << 10;
 
-/// The per-list maps' and sets' hasher: their keys are pointers,
-/// addresses and small numbers the layer makes, each mixed once
-/// (`crate::descriptor::stage::KeyHasher`) in place of SipHash.
-pub(crate) type FastHash = std::hash::BuildHasherDefault<crate::descriptor::stage::KeyHasher>;
-pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
-pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
+/// The per-list and hot internal maps'/sets' hasher: their keys are pointers,
+/// addresses and small numbers the layer makes, hashed with `rustc-hash`'s
+/// `FxHasher` in place of SipHash.
+pub(crate) type FastMap<K, V> = rustc_hash::FxHashMap<K, V>;
+pub(crate) type FastSet<K> = rustc_hash::FxHashSet<K>;
 
 /// Emptied for the next use, with its capacity kept up to [`KEEP_BYTES`].
 /// The elements are dropped in the same order either way.

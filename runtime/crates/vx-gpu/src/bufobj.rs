@@ -1180,10 +1180,7 @@ pub(crate) mod check {
 
 
     pub(crate) fn hash(bytes: &[u8]) -> u64 {
-        let h = blake3::hash(bytes);
-        let mut first = [0u8; 8];
-        first.copy_from_slice(&h.as_bytes()[..8]);
-        u64::from_le_bytes(first)
+        xxhash_rust::xxh3::xxh3_64(bytes)
     }
 
     /// The hash of `object`'s title bytes now; `None` if a page of them
