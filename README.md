@@ -8,13 +8,13 @@
 
 **Native execution. Accurate rendering. Better performance.**
 
-![Rust](https://img.shields.io/badge/Rust-Systems%20Programming-6552FE?style=for-the-badge&logo=rust&logoColor=white)
-![Direct3D 12](https://img.shields.io/badge/Graphics-Direct3D%2012-6552FE?style=for-the-badge)
-![Windows](https://img.shields.io/badge/Platform-Windows-6552FE?style=for-the-badge)
+![Rust](https://img.shields.io/badge/Rust-Systems%20Programming-E21224?style=for-the-badge&logo=rust&logoColor=white)
+![Direct3D 12](https://img.shields.io/badge/Graphics-Direct3D%2012-E21224?style=for-the-badge)
+![Windows](https://img.shields.io/badge/Platform-Windows-E21224?style=for-the-badge)
 ![Status](https://img.shields.io/badge/Status-Experimental-F59E0B?style=for-the-badge)
 ![Contributions](https://img.shields.io/badge/Contributions-Welcome-22A06B?style=for-the-badge)
 
-[![GitHub stars](https://img.shields.io/github/stars/VictoryX-dev/VictoryX?style=for-the-badge&logo=github&color=6552FE)](https://github.com/VictoryX-dev/VictoryX/stargazers)
+[![GitHub stars](https://img.shields.io/github/stars/VictoryX-dev/VictoryX?style=for-the-badge&logo=github&color=E21224)](https://github.com/VictoryX-dev/VictoryX/stargazers)
 [![Telegram](https://img.shields.io/badge/Telegram-Join%20the%20VictoryX%20channel-26A5E4?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/victoryx_updates)
 
 ### 📣 Follow development and get new builds first: **[t.me/victoryx_updates](https://t.me/victoryx_updates)**
@@ -37,6 +37,8 @@ VictoryX is under active development. It is not a general-purpose Xbox emulator,
 
 > **Since build 2026.12.06-r4, VictoryX runs on a new runtime core.** It follows the title's own memory and texture events instead of watching memory page by page, makes every pipeline before play, and replaces a set of the title's shaders with hand-written ones. It is about twice as fast as the previous core on the same scenes, with ray tracing on. Saves from earlier builds do not load in it.
 
+> **New in 2026.12.08-r6:** an updated runtime with smoother driving and flying (1 % lows up to twice as high), black in-game phone photos fixed, and a new launcher: a poster of your game with **PLAY GAME**, a one-click **★ Best preset**, **Recommended for my PC**, a **Fix problems** page and a log zip for reports. [Download from Releases](https://github.com/VictoryX-dev/VictoryX/releases/tag/2026.12.08-r6).
+
 ### How we label claims
 
 | Class | Badge | Meaning |
@@ -55,6 +57,7 @@ VictoryX is under active development. It is not a general-purpose Xbox emulator,
 | Xbox Series X and Series S profiles | 🟢 Both run; the launcher picks one by video memory |
 | Pipeline compilation | 🟢 Every pipeline made at the start, none in the world: no compile stalls after loading |
 | Upscaling and frame generation | 🟢 AMD FSR 4 (RX 9000) or FSR 3.1, FSR frame generation; NVIDIA DLSS on NVIDIA cards (its DLLs are not included) |
+| Launcher | 🟢 Game poster and PLAY GAME, Best preset, Recommended for my PC, Fix problems page, log zip for reports, every game setting |
 | In-game settings (F10) and performance panel (F9) | 🟢 Functional |
 | Input | 🟢 Keyboard and mouse (remappable), DualSense over USB and Bluetooth, Xbox controllers |
 | Traversal frame pacing | 🟡 Short hitches when moving fast into areas not loaded yet |
@@ -69,12 +72,38 @@ VictoryX is under active development. It is not a general-purpose Xbox emulator,
 
 | Component | Configuration |
 | :--- | :--- |
-| CPU | AMD Ryzen 9 9950X3D |
+| CPU | AMD Ryzen 7 7800X3D (8 cores, 16 threads) |
 | GPU | AMD Radeon RX 9070 XT · 16 GB |
 | RAM | 32 GB |
 | OS | Windows 11 |
 | Console profile | Xbox Series X |
 | Rendering | 3840×2160 output, FSR 4 Quality, ray tracing on, frame generation off, no frame cap |
+
+### Build 2026.12.08-r6 (mean of two runs)
+
+| Scene | Average FPS | 1% low FPS |
+| :--- | ---: | ---: |
+| Spawn, standing (north) | 40.5 | 33.1 |
+| Spawn, shooting (north) | 40.5 | 35.3 |
+| Spawn, standing (south) | 39.9 | 32.2 |
+| Spawn, shooting (south) | 39.3 | 33.6 |
+| Driving east | 35.6 | 15.8 |
+| Driving west | 35.6 | 22.6 |
+| Flying north | 37.6 | 19.8 |
+| **All seven** | **38.4** | |
+
+Against 2026.12.07-r5, run alternately on the same day: 38.4 against 36.1 FPS, and the longest frames while driving and flying mostly 40–90 ms instead of 100–275 ms.
+
+### Picture settings at 2560×1440 (warm runs, mean of the seven scenes)
+
+| Setting | Average FPS | 1% low FPS |
+| :--- | ---: | ---: |
+| FSR Quality | 49.8 | 33.2 |
+| **FSR Ultra Quality + sharpening 0.3 (Best preset)** | **48.3** | **31.6** |
+| FSR Native AA | 41.3 | 26.3 |
+| FSR Quality + FSR frame generation 2x (title frames) | 40.5 | 19.0 |
+
+The launcher's **★ Best preset** sets FSR Ultra Quality (DLSS on NVIDIA), sharpening 0.3, no frame generation and Anti-Lag 2 or Reflex: almost Quality's frame rate with a sharper picture.
 
 ### Build 2026.12.06-r4 (mean of two runs)
 
@@ -132,6 +161,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md).
 - [x] Every pipeline made at the start (no compile stalls in the world)
 - [x] Ray tracing, FSR 4 / FSR 3.1, frame generation
 - [x] Launcher with every game setting, in-game F10 menu and F9 panel
+- [x] New launcher: game poster, Best preset, Recommended for my PC, Fix problems, log zip
 - [ ] Fewer traversal hitches
 - [ ] Validation on NVIDIA GPUs and Intel CPUs
 - [ ] Automated development pre-releases again

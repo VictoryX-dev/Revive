@@ -7,7 +7,7 @@
 
 </div>
 
-Open defects and limitations of build **2026.12.06-r4** (the new runtime core). Measurements are from the reference system in [README.md](../README.md#reference-test-system) (Ryzen 9 9950X3D, RX 9070 XT 16 GB, 32 GB, Windows 11, Series X profile, 3840x2160 output, FSR 4 Quality, ray tracing on, no frame generation, no cap).
+Open defects and limitations of build **2026.12.08-r6**. Measurements are from the reference system in [README.md](../README.md#reference-test-system) (Ryzen 7 7800X3D, RX 9070 XT 16 GB, 32 GB, Windows 11, Series X profile, 3840x2160 output, FSR 4 Quality, ray tracing on, no frame generation, no cap).
 
 The defects and tested dead ends documented for the previous core (submission-lane CPU time, overlapping memory windows, stretched geometry, black shorelines and their `VICTORY_*` switches) concern code that is no longer in the tree; they remain in the Git history before 2026.12.06-r4.
 

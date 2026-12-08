@@ -13,7 +13,7 @@ This changelog follows the spirit of [Keep a Changelog](https://keepachangelog.c
 
 ---
 
-## [Unreleased]
+## [2026.12.08-r6] — Runtime Update, New Launcher and Best Preset
 
 ### Changed
 - **Runtime updated** with 47 community fixes (loader bounds checks, audio, file paths, DirectStorage, settings files that are not UTF-8, more than one key per direction, an Italian translation, and more); a full shader rebuild once on the first start.
