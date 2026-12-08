@@ -64,7 +64,7 @@ The runtime does not start without its compiled replacement shaders (`runtime/sh
 
 ## A package (`scripts/package.ps1`)
 
-`package.ps1` is the one packaging procedure. It requires a clean Git tree under `launcher/`, `runtime/`, `packaging/` and `scripts/`, runs `cargo build --release -p victory` (`--features diagnostics` with `-Diagnostic`) in `runtime/` and `cargo build --release` in `launcher/`, checks `victory build-info` against the version, commit, profile and features asked for, and writes `<OutDir>\<Name>\` and `<Name>.zip` (default `dist\`).
+`package.ps1` is the one packaging procedure. It requires a clean Git tree under `launcher/`, `runtime/`, `packaging/` and `scripts/`, runs `cargo build --release -p victory` (`--features diagnostics` with `-Diagnostic`) in `runtime/` and `cargo build --release` in `launcher/`, checks `victory build-info` against the version, commit, profile and features asked for, and writes `<OutDir>\<Name>\`, `<Name>.zip` and `<Name>-Setup.exe` (default `dist\`). The Setup is the launcher crate's `victoryx-setup.exe` with the ZIP appended (`launcher/src/setup/`): it installs the package for the user into `%LOCALAPPDATA%\Programs\VictoryX`, with desktop and Start menu shortcuts and an uninstaller in Windows' Apps list.
 
 ```powershell
 .\scripts\package.ps1 -Version 1.0                                    # a check package (no shaders, no third-party parts)

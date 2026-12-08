@@ -13,6 +13,14 @@ This changelog follows the spirit of [Keep a Changelog](https://keepachangelog.c
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Installer:** `VictoryX-…-Setup.exe` installs VictoryX for your Windows user into `%LOCALAPPDATA%ProgramsVictoryX` (no administrator rights), with a VictoryX shortcut on the desktop and in the Start menu. Run it again to update in place. VictoryX appears in Windows' Apps list, where Uninstall removes it; your saves, settings and shader cache stay unless you tick them.
+- **VictoryX icon** on the launcher, the installer and their shortcuts.
+
+---
+
 ## [2026.12.08-r7] — Close Game and DualSense Effects with SDL3
 
 ### Fixed
