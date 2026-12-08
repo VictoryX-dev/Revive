@@ -19,7 +19,7 @@
 
 ### 📣 Follow development and get new builds first: **[t.me/victoryx_updates](https://t.me/victoryx_updates)**
 
-[About](#about-victoryx) · [Progress](#development-progress) · [Performance](#performance) · [Architecture](#architecture) · [Roadmap](#roadmap) · [Documentation](#documentation) · [Contribute](#we-need-your-help) · [Acknowledgements](#acknowledgements) · [Licence](#licence)
+[About](#about-victoryx) · [Install](#install-and-update) · [Progress](#development-progress) · [Performance](#performance) · [Architecture](#architecture) · [Roadmap](#roadmap) · [Documentation](#documentation) · [Contribute](#we-need-your-help) · [Acknowledgements](#acknowledgements) · [Licence](#licence)
 
 ---
 
@@ -37,7 +37,7 @@ VictoryX is under active development. It is not a general-purpose Xbox emulator,
 
 > **Since build 2026.12.06-r4, VictoryX runs on a new runtime core.** It follows the title's own memory and texture events instead of watching memory page by page, makes every pipeline before play, and replaces a set of the title's shaders with hand-written ones. It is about twice as fast as the previous core on the same scenes, with ray tracing on. Saves from earlier builds do not load in it.
 
-> **New in 2026.12.08-r7:** DualSense adaptive triggers, light bar and haptics work again, and the launcher's **PLAY GAME** turns into **CLOSE GAME** while the game runs. **Since r6:** an updated runtime with smoother driving and flying (1 % lows up to twice as high), black in-game phone photos fixed, and a new launcher: a poster of your game with **PLAY GAME**, a one-click **★ Best preset**, **Recommended for my PC**, a **Fix problems** page and a log zip for reports. [Download from Releases](https://github.com/VictoryX-dev/VictoryX/releases/tag/2026.12.08-r7).
+> **New in 2026.12.08-r8:** an **installer** (`VictoryX-…-Setup.exe`: VictoryX with a desktop and Start menu shortcut, no folder to open) and an **Update button in the launcher**, so new builds come from GitHub without downloading them by hand ([how](#install-and-update)). **r7:** DualSense adaptive triggers, light bar and haptics work again; **PLAY GAME** turns into **CLOSE GAME** while the game runs. **r6:** an updated runtime with smoother driving and flying (1 % lows up to twice as high), black in-game phone photos fixed, and a new launcher: a poster of your game with **PLAY GAME**, a one-click **★ Best preset**, **Recommended for my PC**, a **Fix problems** page and a log zip for reports. [Download from Releases](https://github.com/VictoryX-dev/VictoryX/releases/tag/2026.12.08-r8).
 
 ### How we label claims
 
@@ -48,6 +48,16 @@ VictoryX is under active development. It is not a general-purpose Xbox emulator,
 | **Experimental** | 🟡 | Behind an opt-in `VICTORYX_*` switch, or not yet validated beyond the reference system. |
 | **Engineering targets** | ⚪ | Goals we are working toward, not achieved results or release promises. |
 
+## Install and update
+
+1. **Download** the newest `VictoryX-AMD-…-Setup.exe` from [Releases](https://github.com/VictoryX-dev/VictoryX/releases) (the ZIP beside it is the same build, to extract anywhere by hand).
+2. **Run it and press Install.** VictoryX is installed for your Windows user into `%LOCALAPPDATA%\Programs\VictoryX` (another folder can be picked), with no administrator rights, and gets a **VictoryX shortcut on the desktop and in the Start menu**. The installer is not code-signed: if Windows SmartScreen warns, choose *More info* > *Run anyway*.
+3. **Start VictoryX from the shortcut.** On the first start the guide asks for the game's `game_scarlett_master.exe`; then press **PLAY GAME**. The first start compiles every pipeline (5–15 minutes, a counter at the top of the window): leave it running.
+
+**Updates come through the launcher.** When it opens, the launcher asks GitHub for the newest release. When a newer build is out, **UPDATE TO r…** appears at the foot of the sidebar: one click downloads it, VictoryX closes, updates itself in its folder and opens again. Your settings, saves and shader cache stay. The button works from build 2026.12.08-r8 on; from an older build, install r8 once with its Setup.
+
+**To remove VictoryX:** Windows Settings > Apps > Installed apps > VictoryX > Uninstall. The program and its shortcuts go; your saves, settings and shader cache (`%LOCALAPPDATA%\VictoryX`) stay for a later install unless you tick them too.
+
 ## Development progress
 
 | Subsystem | Current state |
@@ -57,6 +67,7 @@ VictoryX is under active development. It is not a general-purpose Xbox emulator,
 | Xbox Series X and Series S profiles | 🟢 Both run; the launcher picks one by video memory |
 | Pipeline compilation | 🟢 Every pipeline made at the start, none in the world: no compile stalls after loading |
 | Upscaling and frame generation | 🟢 AMD FSR 4 (RX 9000) or FSR 3.1, FSR frame generation; NVIDIA DLSS on NVIDIA cards (its DLLs are not included) |
+| Install and updates | 🟢 Setup.exe with desktop and Start menu shortcuts and an uninstaller; the launcher updates itself from GitHub releases |
 | Launcher | 🟢 Game poster and PLAY GAME, Best preset, Recommended for my PC, Fix problems page, log zip for reports, every game setting |
 | In-game settings (F10) and performance panel (F9) | 🟢 Functional |
 | Input | 🟢 Keyboard and mouse (remappable), DualSense over USB and Bluetooth, Xbox controllers |
@@ -162,6 +173,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md).
 - [x] Ray tracing, FSR 4 / FSR 3.1, frame generation
 - [x] Launcher with every game setting, in-game F10 menu and F9 panel
 - [x] New launcher: game poster, Best preset, Recommended for my PC, Fix problems, log zip
+- [x] Installer with shortcuts, and updates from the launcher
 - [ ] Fewer traversal hitches
 - [ ] Validation on NVIDIA GPUs and Intel CPUs
 - [ ] Automated development pre-releases again
@@ -226,7 +238,7 @@ See [docs/BUILDING.md](docs/BUILDING.md) and [docs/DEVELOPMENT.md](docs/DEVELOPM
 
 - **Test builds** are published by hand on the [Releases](https://github.com/VictoryX-dev/VictoryX/releases) page while the release workflow lacks a source for the compiled replacement shaders; it stops rather than publish a package that cannot start.
 - **Stable releases** remain under manual maintainer approval after verification.
-- Each test build comes as **`VictoryX-…-Setup.exe`** (installs VictoryX for your Windows user, no administrator rights, with a desktop and Start menu shortcut; remove it under Settings > Apps) and as a ZIP to extract anywhere.
+- Each test build comes as **`VictoryX-…-Setup.exe`** (installs VictoryX for your Windows user, no administrator rights, with a desktop and Start menu shortcut; remove it under Settings > Apps) and as a ZIP to extract anywhere. A release must carry the Setup for the launcher's Update button to offer it ([Install and update](#install-and-update)).
 - Release packages include AMD's FidelityFX DLLs, Microsoft's D3D12 Agility SDK runtime and the Visual C++ runtime with their licences and notices ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)); each package's `THIRD-PARTY-BINARIES.txt` lists them. They are never committed to the repository ([docs/BUILDING.md](docs/BUILDING.md)).
 
 ## Acknowledgements
