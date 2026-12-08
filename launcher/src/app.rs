@@ -147,6 +147,8 @@ struct LauncherApp {
     game_info: Option<(PathBuf, crate::gameinfo::GameInfo)>,
     /// The splash picture's texture, for its path (none: it did not load).
     hero: Option<(PathBuf, Option<egui::TextureHandle>)>,
+    /// The game's square icon's texture, for its path (none: it did not load).
+    logo: Option<(PathBuf, Option<egui::TextureHandle>)>,
     /// `--screenshot`: the picture to take, the frames drawn, whether it was saved.
     shot: Option<(Shot, u32, Arc<std::sync::atomic::AtomicBool>)>,
 }
@@ -226,6 +228,7 @@ impl LauncherApp {
             rebuild_confirm,
             game_info: None,
             hero: None,
+            logo: None,
             shot: shot.map(|s| (s, 0, Arc::default())),
         }
     }
@@ -1276,6 +1279,24 @@ impl LauncherApp {
     }
 
     /// The game's splash picture as a texture (loaded once per path), if it has one.
+    /// The game's square icon as a texture (loaded once per path), if it has one.
+    fn logo_texture(&mut self, ctx: &egui::Context, path: Option<&std::path::Path>) -> Option<egui::TextureHandle> {
+        let path = path?.to_path_buf();
+        if let Some((p, tex)) = &self.logo
+            && *p == path
+        {
+            return tex.clone();
+        }
+        let tex = image::open(&path).ok().map(|img| {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let pixels = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            ctx.load_texture("game-logo", pixels, egui::TextureOptions::LINEAR)
+        });
+        self.logo = Some((path, tex.clone()));
+        tex
+    }
+
     fn hero_texture(&mut self, ctx: &egui::Context, path: Option<&std::path::Path>) -> Option<egui::TextureHandle> {
         let path = path?.to_path_buf();
         if let Some((p, tex)) = &self.hero
@@ -1412,6 +1433,21 @@ impl LauncherApp {
                 egui::vec2(300.0, 88.0),
             )
         };
+        // No picture of the user's: the game's own square icon over PLAY GAME, so that the poster
+        // is not bare.
+        if tex.is_none()
+            && let Some(logo) = self.logo_texture(ui.ctx(), info.logo.as_deref())
+        {
+            let size = (btn.top() - rect.top() - 64.0).clamp(80.0, 230.0);
+            let at = egui::Rect::from_min_size(
+                egui::pos2(btn.center().x - size / 2.0, btn.top() - 26.0 - size),
+                egui::vec2(size, size),
+            );
+            let shadow = egui::epaint::Shadow { offset: [0, 8], blur: 40, spread: 0, color: Color32::from_rgba_unmultiplied(226, 18, 36, 60) };
+            ui.painter().add(shadow.as_shape(at, egui::CornerRadius::same(16)));
+            egui::Image::new((logo.id(), at.size())).corner_radius(16).paint_at(ui, at);
+            ui.painter().rect_stroke(at, 16.0, Stroke::new(1.0, Color32::from_white_alpha(40)), egui::StrokeKind::Inside);
+        }
         let resp = ui.interact(
             btn,
             ui.make_persistent_id("play-game"),

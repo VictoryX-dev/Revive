@@ -12,6 +12,8 @@ pub struct GameInfo {
     pub publisher: Option<String>,
     /// `SplashScreenImage`, when the file is there.
     pub splash: Option<PathBuf>,
+    /// The square icon (`Square480x480Logo`, else `Square150x150Logo`), when the file is there.
+    pub logo: Option<PathBuf>,
 }
 
 /// The value of `attr="..."` in `text`, if any.
@@ -47,6 +49,11 @@ pub fn read(game_exe: &Path) -> GameInfo {
         splash: attr(&text, "SplashScreenImage")
             .map(|f| dir.join(f))
             .filter(|p| p.is_file()),
+        logo: ["Square480x480Logo", "Square150x150Logo"]
+            .iter()
+            .filter_map(|a| attr(&text, a))
+            .map(|f| dir.join(f))
+            .find(|p| p.is_file()),
     }
 }
 
@@ -116,14 +123,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("MicrosoftGame.Config"),
-            r#"<Game><ShellVisuals DefaultDisplayName="Moon Harbor Heist XII" PublisherDisplayName="Some &amp; Co" SplashScreenImage="splash.png" /></Game>"#,
+            r#"<Game><ShellVisuals DefaultDisplayName="Moon Harbor Heist XII" PublisherDisplayName="Some &amp; Co" SplashScreenImage="splash.png" Square480x480Logo="logo.png" /></Game>"#,
         )
         .unwrap();
         std::fs::write(dir.join("splash.png"), b"x").unwrap();
+        std::fs::write(dir.join("logo.png"), b"x").unwrap();
         let info = read(&dir.join("game.exe"));
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(info.name.as_deref(), Some("Moon Harbor Heist XII"));
         assert_eq!(info.publisher.as_deref(), Some("Some & Co"));
         assert!(info.splash.is_some_and(|p| p.ends_with("splash.png")));
+        assert!(info.logo.is_some_and(|p| p.ends_with("logo.png")));
     }
 }
