@@ -46,7 +46,7 @@ if ($previous) {
 $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
 & (Join-Path $PSScriptRoot 'release-notes.ps1') -Version $Tag -Channel $Channel -PackageDir $PackageDir -Out $notes -Repository $Repository @prevArgs
 
-$assets = @(Get-ChildItem $PackageDir -File | Where-Object { $_.Name -match '\.zip$|\.sha256$|^SHA256SUMS\.txt$' } | ForEach-Object FullName)
+$assets = @(Get-ChildItem $PackageDir -File | Where-Object { $_.Name -match '\.zip$|-Setup\.exe$|\.sha256$|^SHA256SUMS\.txt$' } | ForEach-Object FullName)
 if ($assets.Count -lt 3) { throw "too few assets in $PackageDir" }
 $title = if ($Channel -eq 'dev') { "VictoryX development build $Tag" } else { "VictoryX $Tag" }
 gh release view $Tag --repo $Repository *> $null

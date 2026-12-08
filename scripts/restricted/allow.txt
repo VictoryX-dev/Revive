@@ -9,11 +9,12 @@ binary             ^runtime/crates/vx-formats/src/bcpack-tables\.bin$
 # (still scanned for embedded paths); AMD's and Microsoft's signed files are shipped unchanged.
 binary             ^(?:victory|victoryx)\.exe$
 binary             ^source-[0-9a-f]{7,12}\.zip$
-binary             ^(?:fidelityfx|D3D12)/[^/]+\.dll$|^SDL3\.dll$
-user-path          ^(?:fidelityfx|D3D12)/[^/]+\.dll$|^SDL3\.dll$
+binary             ^(?:fidelityfx|D3D12)/[^/]+\.dll$|^SDL3\.dll$|^(?:msvcp140|vcruntime140|vcruntime140_1)\.dll$
+binary             ^shader-replace/(?:nvidia-od/)?(?:heap-2097152/)?[0-9a-f]{16}\.(?:compute|pixel|vertex|mesh)\.dxil$
+user-path          ^(?:fidelityfx|D3D12)/[^/]+\.dll$|^SDL3\.dll$|^(?:msvcp140|vcruntime140|vcruntime140_1)\.dll$
 # The measuring tool's tests check that it scrubs user paths out of reports, so they hold made-up ones.
 user-path          ^runtime/tools/measure/tests/(?:support|test_analyze)\.py$
-committed-binary   ^(?:victory|victoryx)\.exe$|^source-[0-9a-f]{7,12}\.zip$|^(?:fidelityfx|D3D12)/[^/]+\.dll$|^SDL3\.dll$
+committed-binary   ^(?:victory|victoryx)\.exe$|^source-[0-9a-f]{7,12}\.zip$|^(?:fidelityfx|D3D12)/[^/]+\.dll$|^SDL3\.dll$|^(?:msvcp140|vcruntime140|vcruntime140_1)\.dll$
 
 # The owner has stated the publication rights for the title-specific compatibility code
 # (offsets, compared code bytes, shader identifiers and names in code). The name families
@@ -58,5 +59,8 @@ shader-identifier  ^runtime/crates/vx\-shader/src/resource\.rs$
 # upstream switch name), some of which contain a title name. CREDITS.md and the switch
 # document's origin column must name them.
 title-name         ^CREDITS\.md$
-# "Opus" is also the audio codec the runtime decodes.
-agent-process      ^runtime/crates/vx-formats/|^runtime/crates/vx-hle/src/.*apu\.rs$|^runtime/Cargo\.(?:toml|lock)$
+# Install guide names the game's executable that the launcher asks the user to pick.
+title-asset        ^README\.md$
+# "Opus" is also the audio codec the runtime decodes; CREDITS.md lists upstream git
+# contributor names, and runtime/AGENTS.md documents AI contributor rules.
+agent-process      ^runtime/crates/vx-formats/|^runtime/crates/vx-hle/src/.*apu\.rs$|^runtime/Cargo\.(?:toml|lock)$|^CREDITS\.md$|^runtime/AGENTS\.md$

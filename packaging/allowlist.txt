@@ -28,6 +28,10 @@ msvcp140.dll
 vcruntime140.dll
 vcruntime140_1.dll
 
+# SDL3 (with -WithSdl): official SDL3 win32-x64 release, unchanged, and its zlib licence.
+SDL3.dll
+LICENSE-SDL3.txt
+
 # AMD FidelityFX SDK (with -WithFidelityFx): AMD's signed DLLs, unchanged, and AMD's licence.
 fidelityfx/amd_fidelityfx_loader_dx12.dll
 fidelityfx/amd_fidelityfx_upscaler_dx12.dll

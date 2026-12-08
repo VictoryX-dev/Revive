@@ -48,7 +48,8 @@
 
 | File | Contents |
 | :--- | :--- |
-| `VictoryX-AMD-{{STEM}}.zip` | Release build |
+| `VictoryX-AMD-{{STEM}}-Setup.exe` | Windows installer (recommended; installs with shortcuts and launcher self-updates) |
+| `VictoryX-AMD-{{STEM}}.zip` | Release build (portable archive) |
 | `VictoryX-AMD-diagnostic-{{STEM}}.zip` | Diagnostics build (more logging and debugging switches; slower) |
 
 {{THIRD_PARTY}}
