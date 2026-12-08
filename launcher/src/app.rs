@@ -1328,10 +1328,10 @@ impl LauncherApp {
         let can = blockers.is_empty() && !running;
         let first = !self.cache_filled();
         let info = self.game_info();
-        // The picture: only one the user put beside the settings (hero.png or .jpg), shown whole;
-        // without it the poster is its dark ground alone, for everyone the same.
+        // The picture, shown whole: one the user put beside the settings (hero.png or .jpg), else
+        // the game's own splash from its folder (the same for everyone with the game).
         let own = own_banner();
-        let tex = self.hero_texture(ui.ctx(), own.as_deref());
+        let tex = self.hero_texture(ui.ctx(), own.as_deref().or(info.splash.as_deref()));
         let w = ui.available_width();
         // Too narrow for PLAY GAME beside the words: it goes under the poster.
         let narrow = w < 1180.0;
@@ -1433,7 +1433,7 @@ impl LauncherApp {
                 egui::vec2(300.0, 88.0),
             )
         };
-        // No picture of the user's: the game's own square icon over PLAY GAME, so that the poster
+        // No picture at all: the game's own square icon over PLAY GAME, so that the poster
         // is not bare.
         if tex.is_none()
             && let Some(logo) = self.logo_texture(ui.ctx(), info.logo.as_deref())
