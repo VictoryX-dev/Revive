@@ -33,6 +33,8 @@ use theme::{BRAND, FAINT, GREEN, MUTED, RED, WHITE};
 #[derive(Default)]
 struct Args {
     uninstall: bool,
+    /// Started by the launcher's Update: wait for it to close, update, start it again.
+    update: bool,
     quiet: bool,
     purge: bool,
     dir: Option<PathBuf>,
@@ -49,6 +51,7 @@ fn parse_args() -> Result<Args, String> {
         let mut value = |what: &str| it.next().ok_or(format!("{arg} needs {what}"));
         match arg.as_str() {
             "--uninstall" => a.uninstall = true,
+            "--update" => a.update = true,
             "--quiet" => a.quiet = true,
             "--purge" => a.purge = true,
             "--dir" => a.dir = Some(PathBuf::from(value("a folder")?)),
@@ -82,6 +85,9 @@ fn main() -> ExitCode {
     let mut target = Target::new(dir);
     target.shortcuts_dir = args.shortcuts_dir.clone();
     target.key = key;
+    if args.update {
+        target.keep_existing_shortcuts();
+    }
 
     if args.quiet {
         let result = if args.uninstall {
@@ -108,6 +114,7 @@ fn main() -> ExitCode {
         Page::NoPayload
     };
     let mut app = SetupApp::new(payload, target, page);
+    app.update = args.update && !args.uninstall;
     if let Some(p) = args.page.as_deref() {
         app.page = match p {
             "working" => Page::Working {
@@ -193,6 +200,10 @@ struct SetupApp {
     page: Page,
     /// `--screenshot`: the picture, the frames drawn, whether it was saved.
     shot: Option<(PathBuf, u32, Arc<std::sync::atomic::AtomicBool>)>,
+    /// `--update`: install at once into the launcher's folder (once it has closed), then start
+    /// it again and close.
+    update: bool,
+    update_started: bool,
 }
 
 impl SetupApp {
@@ -202,15 +213,30 @@ impl SetupApp {
             .and_then(|p| payload::entries(p.zip()).ok())
             .map(|(top, _)| install::version_of(&top))
             .unwrap_or_default();
-        SetupApp { picked: target.dir.display().to_string(), payload, target, version, page, shot: None }
+        SetupApp {
+            picked: target.dir.display().to_string(),
+            payload,
+            target,
+            version,
+            page,
+            shot: None,
+            update: false,
+            update_started: false,
+        }
     }
 
     fn start_install(&mut self, ctx: &egui::Context) {
         let Some(payload) = self.payload.clone() else { return };
-        self.target.dir = install::install_dir(&PathBuf::from(self.picked.trim()));
+        // An update goes into the launcher's own folder as it is.
+        if !self.update {
+            self.target.dir = install::install_dir(&PathBuf::from(self.picked.trim()));
+        }
         let (progress, result) = (Arc::new(Mutex::new(Progress::default())), Arc::new(Mutex::new(None)));
-        let (p, r, t, ctx2) = (progress.clone(), result.clone(), self.target.clone(), ctx.clone());
+        let (p, r, t, ctx2, update) = (progress.clone(), result.clone(), self.target.clone(), ctx.clone(), self.update);
         std::thread::spawn(move || {
+            if update {
+                install::wait_until_closed(&t.dir, std::time::Duration::from_secs(60));
+            }
             let out = install::install(&payload, &t, &p).map(|()| Vec::new()).map_err(|e| format!("{e:#}"));
             *r.lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
             ctx2.request_repaint();
@@ -318,7 +344,13 @@ impl SetupApp {
     fn working_page(&mut self, ui: &mut egui::Ui, progress: &Mutex<Progress>, removing: bool) {
         let p = progress.lock().unwrap_or_else(|e| e.into_inner()).clone();
         ui.label(
-            RichText::new(if removing { "REMOVING VICTORYX…" } else { "INSTALLING VICTORYX…" })
+            RichText::new(if removing {
+                "REMOVING VICTORYX…"
+            } else if self.update {
+                "UPDATING VICTORYX…"
+            } else {
+                "INSTALLING VICTORYX…"
+            })
                 .font(theme::cond(26.0))
                 .color(WHITE),
         );
@@ -420,11 +452,20 @@ impl eframe::App for SetupApp {
             .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::same(26)))
             .show(ui, |ui| {
                 self.header(ui);
+                if self.update && !self.update_started {
+                    self.update_started = true;
+                    self.start_install(ui.ctx());
+                }
                 // A finished install or removal moves on.
                 if let Page::Working { result, removing, .. } = &self.page {
                     let done = result.lock().unwrap_or_else(|e| e.into_inner()).take();
                     let removing = *removing;
                     match (done, removing) {
+                        (Some(Ok(_)), false) if self.update => {
+                            let _ = install::start(&self.target.dir);
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            self.page = Page::Done;
+                        }
                         (Some(Ok(_)), false) => self.page = Page::Done,
                         (Some(Ok(busy)), true) => {
                             install::remove_self_later(&self.target.dir, &busy);

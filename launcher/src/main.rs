@@ -24,6 +24,7 @@ mod settings;
 mod shot;
 mod state;
 mod theme;
+mod update;
 
 use std::process::ExitCode;
 
