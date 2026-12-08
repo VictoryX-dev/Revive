@@ -165,14 +165,24 @@ fn main() -> ExitCode {
 
 /// A double-clicked console exe gets a console window of its own: let it go
 /// (the GUI does not use it). Started from a terminal, the terminal stays.
+///
+/// The standard handles still name the console let go: a program started with them
+/// inherited (`std::process::Command`'s default) is refused by Windows (error 50, the
+/// request is not supported), as the installer the Update button downloads was. They
+/// are set to none, which a started program inherits as none.
 fn hide_own_console() {
     #[cfg(windows)]
-    // SAFETY: plain console queries.
+    // SAFETY: plain console queries; null standard handles.
     unsafe {
-        use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Console::{
+            FreeConsole, GetConsoleProcessList, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+        };
         let mut list = [0u32; 4];
-        if GetConsoleProcessList(&mut list) == 1 {
-            let _ = FreeConsole();
+        if GetConsoleProcessList(&mut list) == 1 && FreeConsole().is_ok() {
+            for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                let _ = SetStdHandle(which, HANDLE::default());
+            }
         }
     }
 }
