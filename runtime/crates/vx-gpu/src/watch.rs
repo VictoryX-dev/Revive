@@ -1303,12 +1303,25 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     // so they are counted and uploaded again, as for [`writing`].
     crate::texevents::ours(at, len);
     let end = at.saturating_add(len);
-    let mut g = guards();
-    open(&mut g, at, end);
+    // Committed title heaps (`XMemVirtualAlloc`) are never protected by `watch`
+    // read-only guards (they use OS `MEM_WRITE_WATCH` instead). Skip acquiring
+    // the global `GUARDS` lock when writing into committed heaps (unless
+    // diagnostics `writers::observing()` is active).
     #[cfg(feature = "diagnostics")]
-    unobserve(at, end);
-    let r = write();
-    drop(g);
+    let skip_guards = crate::regions::in_committed_heap(at, len) && !crate::writers::observing();
+    #[cfg(not(feature = "diagnostics"))]
+    let skip_guards = crate::regions::in_committed_heap(at, len);
+    let r = if skip_guards {
+        write()
+    } else {
+        let mut g = guards();
+        open(&mut g, at, end);
+        #[cfg(feature = "diagnostics")]
+        unobserve(at, end);
+        let r = write();
+        drop(g);
+        r
+    };
     // In the heap fed in the card's memory: the bytes go up to it too.
     crate::heapfeed::layer_wrote(at, len);
     r
@@ -1610,6 +1623,11 @@ fn install_gap() {
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `ContextRecord` is valid for the faulting thread.
+        if crate::safecopy::is_in_place_rip(unsafe { (*(*info).ContextRecord).Rip }) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         // (The thread that makes a change touches none of its bytes.)
         if CHANGING.get() != 0 {
             return EXCEPTION_CONTINUE_SEARCH;
@@ -1900,6 +1918,11 @@ fn install() {
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE
         {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `ContextRecord` is valid for the faulting thread.
+        if crate::safecopy::is_in_place_rip(unsafe { (*(*info).ContextRecord).Rip }) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let at = r.ExceptionInformation[1];
