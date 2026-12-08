@@ -1562,18 +1562,27 @@ fn table_constants(
         };
         // The first copies in each 64 KiB of title memory, named: what the
         // title keeps there says what would let the view be bound.
-        static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-        let (start, len) = shadow.span();
-        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-        if named.len() < 32 && !named.contains(&(address >> 16)) {
-            named.push(address >> 16);
-            tracing::debug!(
-                "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
-                 the copy of {start:#x}+{len:#x}",
-                address - start,
-            );
+        static NAMED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !NAMED_FULL.load(Ordering::Relaxed) {
+            static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+            let (start, len) = shadow.span();
+            let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+            if named.len() < 32 {
+                if !named.contains(&(address >> 16)) {
+                    named.push(address >> 16);
+                    tracing::debug!(
+                        "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
+                         the copy of {start:#x}+{len:#x}",
+                        address - start,
+                    );
+                }
+                if named.len() >= 32 {
+                    NAMED_FULL.store(true, Ordering::Relaxed);
+                }
+            } else {
+                NAMED_FULL.store(true, Ordering::Relaxed);
+            }
         }
-        drop(named);
         match list.card_constants_at(shadow, address, u64::from(size)) {
             Some((buffer, at)) => Ok((Some(buffer), at)),
             None => Err(false),
@@ -3338,10 +3347,8 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            list.keep_pipeline(&p.pso, &p.root, &p.name);
         }
         for stage in &p.stages {
             let t = stage.translated();
