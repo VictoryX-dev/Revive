@@ -7,12 +7,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use eframe::egui::{self, Color32, RichText, Stroke};
+use eframe::egui::{self, Color32, RichText};
 
 use crate::gamesettings::{
     self, Ini, Page, SETTINGS, START_OPTIONS, Setting, StartOption, default_meaning, parse_value, section,
 };
-use crate::theme::{self, BRAND, FAINT, GREEN, INK, MUTED, ORANGE, RED, WHITE, YELLOW};
+use crate::theme::{self, BRAND, FAINT, GREEN, MUTED, ORANGE, RED, WHITE, YELLOW};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -67,6 +67,12 @@ pub struct GamePage {
     view: View,
     /// `--screenshot --dialog combo`: this setting's drop-down opened, to see its list.
     pub shot_open: Option<&'static str>,
+    /// The card's PCI vendor: the other makers' options are hidden.
+    pub vendor: u32,
+    /// Show every maker's options anyway.
+    all_cards: bool,
+    /// A change that changed another option too: said in the foot.
+    note: Option<String>,
 }
 
 impl Default for GamePage {
@@ -79,11 +85,103 @@ impl Default for GamePage {
             pending_start: BTreeMap::new(),
             view: View::Settings(Page::Picture),
             shot_open: None,
+            vendor: 0,
+            all_cards: false,
+            note: None,
         }
     }
 }
 
+/// Options and choices that only one maker's cards have: (setting key, choice text or "" for
+/// the whole option, the vendor it is for).
+const ONE_MAKER: &[(&str, &str, u32)] = &[
+    ("reflex", "", crate::hw::VENDOR_NVIDIA),
+    ("nvapi_cvv", "", crate::hw::VENDOR_NVIDIA),
+    ("upscaler", "dlss", crate::hw::VENDOR_NVIDIA),
+    ("frame_generator", "dlss", crate::hw::VENDOR_NVIDIA),
+    ("antilag2", "", crate::hw::VENDOR_AMD),
+];
+
 impl GamePage {
+    /// A setting's value as it will start: unsaved first, then the file (`default` if neither).
+    pub fn current(&mut self, data: &Path, key: &str) -> String {
+        self.refresh(data);
+        self.value(key)
+    }
+
+    fn value(&self, key: &str) -> String {
+        self.pending
+            .get(key)
+            .cloned()
+            .or_else(|| self.settings.get(key).map(str::to_owned))
+            .unwrap_or_else(|| "default".to_owned())
+            .to_ascii_lowercase()
+    }
+
+    /// Sets `key` to `value` as an unsaved change (none if the file has it already). Whether
+    /// anything changed.
+    pub fn propose(&mut self, data: &Path, key: &str, value: &str) -> bool {
+        self.refresh(data);
+        let Some(s) = SETTINGS.iter().find(|s| s.key == key) else {
+            return false;
+        };
+        let before = self.value(key);
+        let in_file = self.settings.get(key).unwrap_or("default").to_owned();
+        if parse_value(s, value) == parse_value(s, &in_file) {
+            self.pending.remove(s.key);
+        } else {
+            self.pending.insert(s.key, value.to_owned());
+        }
+        self.value(key) != before.to_ascii_lowercase()
+    }
+
+    /// Whether this card's maker has `key` (with `choice`, or "" for the option itself).
+    fn offered(&self, key: &str, choice: &str) -> bool {
+        self.all_cards
+            || self.vendor == 0
+            || !ONE_MAKER
+                .iter()
+                .any(|(k, c, v)| *k == key && c.eq_ignore_ascii_case(choice) && *v != self.vendor)
+    }
+
+    /// Keeps the upscaler and frame generation agreeing after `key` changed: no frame generation
+    /// without an upscaler; frame generation turns the upscaler on (its own maker's for DLSS or
+    /// FSR, else the card's). The note for the foot, when something else changed.
+    fn agree(&mut self, key: &str) -> Option<String> {
+        let up = self.value("upscaler");
+        let fg = self.value("frame_generation");
+        let up_off = up == "off" || up == "default";
+        let fg_on = fg != "off" && fg != "default";
+        if key == "upscaler" && up_off && fg_on {
+            self.set_pending("frame_generation", "off");
+            return Some("Frame generation turned off too: it needs DLSS, FSR or DittoSR upscaling.".into());
+        }
+        if (key == "frame_generation" || key == "frame_generator") && fg_on && up_off {
+            let by = self.value("frame_generator");
+            let pick = match by.as_str() {
+                "dlss" => "dlss",
+                "fsr" => "fsr",
+                "ditto" => "dittosr",
+                _ if self.vendor == crate::hw::VENDOR_NVIDIA => "dlss",
+                _ => "fsr",
+            };
+            self.set_pending("upscaler", pick);
+            return Some(format!("Upscaler set to {pick}: frame generation needs one."));
+        }
+        None
+    }
+
+    fn set_pending(&mut self, key: &str, value: &str) {
+        if let Some(s) = SETTINGS.iter().find(|s| s.key == key) {
+            let in_file = self.settings.get(key).unwrap_or("default").to_owned();
+            if parse_value(s, value) == parse_value(s, &in_file) {
+                self.pending.remove(s.key);
+            } else {
+                self.pending.insert(s.key, value.to_owned());
+            }
+        }
+    }
+
     pub fn dirty(&self) -> bool {
         !self.pending.is_empty() || !self.pending_start.is_empty()
     }
@@ -211,6 +309,9 @@ impl GamePage {
                 View::Settings(page) => self.settings_page(ui, page, fixed, data),
                 View::Start => self.start_page(ui, fixed, data),
             });
+        if let Some(n) = self.note.take() {
+            out = Some((n, YELLOW));
+        }
         out
     }
 
@@ -270,8 +371,21 @@ impl GamePage {
                 .color(FAINT),
             );
             ui.add_space(4.0);
+            if page == Page::Picture && self.vendor != 0 {
+                ui.checkbox(
+                    &mut self.all_cards,
+                    "Show the options of every maker's cards (DLSS, Reflex, Anti-Lag 2)",
+                );
+            }
             for s in SETTINGS.iter().filter(|s| s.page == page) {
-                self.setting_row(ui, s, fixed);
+                // Another maker's option stays shown while the file sets it.
+                let set = self
+                    .settings
+                    .get(s.key)
+                    .is_some_and(|v| !v.eq_ignore_ascii_case("default"));
+                if self.offered(s.key, "") || set {
+                    self.setting_row(ui, s, fixed);
+                }
             }
         });
     }
@@ -302,6 +416,9 @@ impl GamePage {
                         new = Some("default".into());
                     }
                     for (i, c) in s.choices.iter().enumerate() {
+                        if !self.offered(s.key, c.text) && pick != Some(Some(i)) {
+                            continue;
+                        }
                         if theme::option(ui, pick == Some(Some(i)), c.text).clicked() {
                             new = Some(c.text.to_owned());
                         }
@@ -335,6 +452,9 @@ impl GamePage {
                 self.pending.remove(s.key);
             } else {
                 self.pending.insert(s.key, v);
+            }
+            if let Some(n) = self.agree(s.key) {
+                self.note = Some(n);
             }
         }
     }
@@ -428,7 +548,7 @@ impl GamePage {
 
 /// A row as the menu's: its label at the left, a red dot before it while unsaved, the controls
 /// after it (`add` is told whether the row is under the pointer). Under the pointer the row is
-/// the menu's picked row: the light grey gradient, dark letters and dark-outlined controls.
+/// the picked row: a little lighter, a red bar at its left.
 fn menu_row(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -442,15 +562,6 @@ fn menu_row(
     let ground = ui.painter().add(egui::Shape::Noop);
     let row = ui.horizontal(|ui| {
         ui.set_min_height(28.0);
-        if hot {
-            let w = &mut ui.visuals_mut().widgets;
-            for v in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
-                v.fg_stroke.color = INK;
-                v.weak_bg_fill = theme::shade(14);
-                v.bg_stroke = Stroke::new(1.0, Color32::from_rgb(112, 114, 126));
-            }
-            w.hovered.bg_stroke = Stroke::new(1.0, INK);
-        }
         let (rect, _) = ui.allocate_exact_size(egui::vec2(286.0, ui.spacing().interact_size.y), egui::Sense::hover());
         if pending {
             ui.painter()
@@ -461,7 +572,7 @@ fn menu_row(
             egui::Align2::LEFT_CENTER,
             label,
             egui::FontId::proportional(13.0),
-            if hot { INK } else { WHITE },
+            WHITE,
         );
         add(ui, hot);
     });
@@ -488,12 +599,7 @@ fn row_help(ui: &mut egui::Ui, text: &str) {
     ui.add_space(1.0);
 }
 
-/// A state colour readable on the light gradient when the row is under the pointer.
-fn tone(c: Color32, hot: bool) -> Color32 {
-    if hot {
-        let k = |v: u8| (f32::from(v) * 0.5) as u8;
-        Color32::from_rgb(k(c.r()), k(c.g()), k(c.b()))
-    } else {
-        c
-    }
+/// A state colour, the same under the pointer (the picked row stays dark).
+fn tone(c: Color32, _hot: bool) -> Color32 {
+    c
 }

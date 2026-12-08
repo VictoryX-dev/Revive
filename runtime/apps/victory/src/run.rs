@@ -145,14 +145,14 @@ pub fn run(
     //   VICTORYX_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   VICTORYX_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   VICTORYX_PROMPTS=xbox: keep stock Xbox prompts
+    // The settings file first: mouse and keyboard is a setting of the title's (`darner_mouse`,
+    // the launcher's Controls tab and F10), and `auto` asks whether it is on.
+    vx_hle::settings::load(vx_hle::runtime::title().settings_file());
     {
-        let prompts_env = std::env::var("VICTORYX_PROMPTS").ok();
-        let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
-        let style = match env_lc.as_deref() {
-            Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(vx_game::prompts::Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(vx_game::prompts::Style::KeyCaps),
-            _ => auto_prompt_style(),
+        let style = match prompts_asked(std::env::var_os("VICTORYX_PROMPTS").as_deref()) {
+            PromptsAsked::Auto => auto_prompt_style(),
+            PromptsAsked::Xbox => None,
+            PromptsAsked::Forced(style) => Some(style),
         };
         if let Some(style) = style {
             let label = match style {
@@ -181,14 +181,22 @@ pub fn run(
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
     vx_hle::modules::xmem::reserve_low4g_cushion();
+    // Release DualSense adaptive triggers and stop pad rumble if `run` returns
+    // normally or unwinds after startup.
+    struct PadReleaseGuard;
+    impl Drop for PadReleaseGuard {
+        fn drop(&mut self) {
+            vx_hle::modules::gameinput::shutdown();
+        }
+    }
+    let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     vx_hle::modules::placement::start();
-    // The settings file before the hooks that read it.
-    vx_hle::settings::load(vx_hle::runtime::title().settings_file());
+    // (The settings file was loaded above, before the button prompts, and so before the hooks that read it.)
     if let Some(res) = vx_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if matches!(res, (3440, 1440) | (5120, 1440)) {
-            let legacy = if std::env::var("VICTORYX_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1") {
+            let legacy = if vx_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = vx_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
@@ -233,7 +241,7 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
-    if std::env::var("VICTORYX_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1")
+    if vx_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = vx_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = vx_core::NATIVE_OUTPUT.get()
         && crate::hooks::frame_reset_for_hud(image.base(), &mode)
@@ -290,9 +298,6 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
-    if vx_hle::modules::gameinput::stop_playstation_rumble() {
-        std::thread::sleep(std::time::Duration::from_millis(40));
-    }
     println!("title exited with {code}");
     Ok(())
 }
@@ -330,8 +335,26 @@ fn pipelines_dir(cfg: &vx_core::Config, settings: &Path) -> Result<std::path::Pa
     cfg.cache_subdir("pipelines")
 }
 
+/// Whether warmed graphics pipelines stay resident: `VICTORYX_KEEP_GRAPHICS_PIPELINES`
+/// when set, else `keep_graphics_pipelines` in settings.ini. The variable is read
+/// trimmed, as `VICTORYX_PRELOAD` is: cmd's `set VICTORYX_KEEP_GRAPHICS_PIPELINES=1 && ...`
+/// leaves `1 `, which was read as off with no word. Any value but `0` or `1` is
+/// still off, and is now said.
 fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> bool {
-    env.map_or(setting == Some("on"), |value| value == "1")
+    let Some(value) = env else {
+        return setting == Some("on");
+    };
+    match value.to_str().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => {
+            tracing::warn!(
+                value = ?value,
+                "VICTORYX_KEEP_GRAPHICS_PIPELINES: not 0 or 1, graphics pipelines are not kept resident"
+            );
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -348,6 +371,16 @@ mod pipeline_residency_tests {
         assert!(keep_graphics_pipelines(Some(OsStr::new("1")), Some("off")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("0")), Some("on")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("invalid")), Some("on")));
+    }
+
+    #[test]
+    fn the_environment_value_is_read_trimmed() {
+        // cmd's `set NAME=1 && VictoryX ...` keeps the space before `&&`.
+        assert!(keep_graphics_pipelines(Some(OsStr::new("1 ")), None));
+        assert!(keep_graphics_pipelines(Some(OsStr::new(" 1\t")), Some("off")));
+        assert!(!keep_graphics_pipelines(Some(OsStr::new("0 ")), Some("on")));
+        assert!(!keep_graphics_pipelines(Some(OsStr::new("")), Some("on")));
+        assert!(!keep_graphics_pipelines(Some(OsStr::new("11")), None));
     }
 }
 
@@ -391,7 +424,7 @@ fn bvh_builder(image: &vx_loader::LoadedImage, hash: &str) -> Result<()> {
     Ok(())
 }
 
-/// Unless `VICTORYX_UPSCALER=off`: the title's FidelityFX upscaler is answered
+/// Unless `VICTORYX_UPSCALER=off` (or `0`): the title's FidelityFX upscaler is answered
 /// by DLSS, FSR or DittoSR (`vx_gpu::dlss`, `vx_gpu::fsr`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
 /// detoured to the FidelityFX path. Everything is checked first (the build's
@@ -594,14 +627,105 @@ impl LoaderLock {
             }
             *owner = (Some(me), owner.1 + 1);
         }
-        let result = f();
-        let mut owner = lock();
-        owner.1 -= 1;
-        if owner.1 == 0 {
-            owner.0 = None;
-            self.free.notify_one();
+        // Released on every path out of `hold`, including a panicking `f`:
+        // otherwise a panic inside a DLL load leaves the count at 1 and the
+        // owner at a dead thread, and every later `hold` waits forever.
+        struct Release<'a>(&'a LoaderLock);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                let mut owner = self.0.owner.lock().unwrap_or_else(|e| e.into_inner());
+                owner.1 -= 1;
+                if owner.1 == 0 {
+                    owner.0 = None;
+                    self.0.free.notify_one();
+                }
+            }
         }
-        result
+        let _release = Release(self);
+        f()
+    }
+}
+
+#[cfg(test)]
+mod loader_lock_tests {
+    use super::LoaderLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    /// A panicking closure inside `hold` must not leak the lock: later
+    /// `hold`s from other threads must still get in (pre-fix they hang,
+    /// because the owner stays `Some(dead thread)` and the count at 1).
+    #[test]
+    fn hold_releases_the_lock_when_the_closure_panics() {
+        let lock = Arc::new(LoaderLock::default());
+        let panicked = {
+            let lock = lock.clone();
+            // Keep the panic message out of the test log.
+            let hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|_| {}));
+            let result = std::thread::spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lock.hold(|| panic!("dll load failed"))))
+            })
+            .join()
+            .expect("the worker thread itself must not panic");
+            std::panic::set_hook(hook);
+            result
+        };
+        assert!(panicked.is_err(), "the panic must propagate out of hold");
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let lock = lock.clone();
+            let counter = counter.clone();
+            std::thread::spawn(move || {
+                lock.hold(|| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                });
+                let _ = tx.send(());
+            })
+        };
+        // Fail rather than hang if the lock leaked.
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "hold() deadlocked after a panicking load"
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        let _ = worker.join();
+    }
+}
+
+/// What `VICTORYX_PROMPTS` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptsAsked {
+    /// `auto`, and unset, empty or unknown: chosen at start.
+    Auto,
+    /// `xbox`: the title's own prompts.
+    Xbox,
+    /// `playstation` (`ps`, `dualsense`) or `keys` (`keycaps`, `keyboard`, `kb`).
+    Forced(vx_game::prompts::Style),
+}
+
+/// `VICTORYX_PROMPTS`, as [`vx_core::switch::word`] reads it.
+fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
+    use vx_game::prompts::Style;
+    let words = [
+        "auto",
+        "playstation",
+        "ps",
+        "dualsense",
+        "keys",
+        "keycaps",
+        "keyboard",
+        "kb",
+        "xbox",
+    ];
+    match vx_core::switch::word_in("VICTORYX_PROMPTS", value, &words) {
+        Some("xbox") => PromptsAsked::Xbox,
+        Some("playstation" | "ps" | "dualsense") => PromptsAsked::Forced(Style::PlayStation),
+        Some("keys" | "keycaps" | "keyboard" | "kb") => PromptsAsked::Forced(Style::KeyCaps),
+        _ => PromptsAsked::Auto,
     }
 }
 
@@ -655,9 +779,32 @@ fn pick_prompt_style(
 
 #[cfg(test)]
 mod prompt_style_tests {
-    use super::pick_prompt_style;
+    use super::{PromptsAsked, pick_prompt_style, prompts_asked};
     use vx_game::prompts::Style;
     use vx_hle::modules::gameinput::mouse::ControlsMode;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn prompts_variable_maps_each_word_to_its_style() {
+        let asked = |v: &str| prompts_asked(Some(OsStr::new(v)));
+        assert_eq!(prompts_asked(None), PromptsAsked::Auto, "unset");
+        assert_eq!(asked("auto"), PromptsAsked::Auto);
+        assert_eq!(asked("xbox"), PromptsAsked::Xbox);
+        for v in ["playstation", "ps", "dualsense", " PS "] {
+            assert_eq!(asked(v), PromptsAsked::Forced(Style::PlayStation), "{v:?}");
+        }
+        for v in ["keys", "keycaps", "keyboard", "kb", "Keys\r"] {
+            assert_eq!(asked(v), PromptsAsked::Forced(Style::KeyCaps), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn prompts_variable_reads_empty_and_unknown_as_auto() {
+        for v in ["", "key", "playstation5", "1"] {
+            let asked = prompts_asked(Some(OsStr::new(v)));
+            assert_eq!(asked, PromptsAsked::Auto, "{v:?}");
+        }
+    }
 
     #[test]
     fn mouse_and_keyboard_asked_for_shows_key_caps_even_with_pads() {
@@ -695,19 +842,8 @@ mod prompt_style_tests {
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `vx_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
-/// does not give is taken from it. Also reads NVIDIA's shader heap for the
-/// menu. Run before anything reads them (the advisor, the mods, the title).
+/// does not give is taken from it. Run before the advisor, mods and title.
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
-    #[cfg(windows)]
-    {
-        // The profile is looked up under this executable's own file name: VictoryX ships it as
-        // victory.exe, and a check under victory.exe would read the wrong profile.
-        let own = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "victory.exe".to_owned());
-        vx_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb(&own));
-    }
     let Ok(cfg) = vx_core::Config::load() else { return (stream, card) };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -715,7 +851,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| vx_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 9] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
         ("controls", "VICTORYX_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -727,13 +863,90 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "keys" => Some("keys"),
             _ => None,
         }),
-        ("ds_triggers", "VICTORYX_DS_TRIGGERS", |v| (v == "1").then_some("1")),
+        ("ds_triggers", "VICTORYX_DS_TRIGGERS", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
+        ("ds_trigger_strength", "VICTORYX_DS_TRIGGER_STRENGTH", |v| match v {
+            "medium" => Some("medium"),
+            "weak" => Some("weak"),
+            "off" => Some("off"),
+            _ => None,
+        }),
+        ("ds_lightbar", "VICTORYX_DS_LIGHTBAR", |v| match v {
+            "off" => Some("off"),
+            "blue" => Some("blue"),
+            "red" => Some("red"),
+            "amber" => Some("amber"),
+            "magenta" => Some("magenta"),
+            "white" => Some("white"),
+            _ => None,
+        }),
+        ("ds_haptics", "VICTORYX_DS_HAPTICS", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
+        ("haptics_gain", "VICTORYX_HAPTICS_GAIN_DB", |v| match v {
+            "0" => Some("0"),
+            "4" => Some("4"),
+            "6" => Some("6"),
+            "8" => Some("8"),
+            "10" => Some("10"),
+            "12" => Some("12"),
+            "14" => Some("14"),
+            _ => None,
+        }),
         ("mfg_unlocker", "VICTORYX_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
         ("fg_backend", "VICTORYX_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
-        ("perf_overlay", "VICTORYX_PERF_OVERLAY", |v| (v == "1").then_some("1")),
+        ("perf_overlay", "VICTORYX_PERF_OVERLAY", |v| match v {
+            "mini" => Some("mini"),
+            "1" | "medium" => Some("medium"),
+            _ => None,
+        }),
         ("advisor", "VICTORYX_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "VICTORYX_STRETCH", |v| (v == "1").then_some("1")),
         ("display_mode", "VICTORYX_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
+        ("panel_corner", "VICTORYX_PANEL_CORNER", |v| match v {
+            "top-right" => Some("top-right"),
+            "bottom-left" => Some("bottom-left"),
+            "bottom-right" => Some("bottom-right"),
+            _ => None,
+        }),
+        ("panel_opacity", "VICTORYX_PANEL_OPACITY", |v| match v {
+            "0" => Some("0"),
+            "25" => Some("25"),
+            "75" => Some("75"),
+            "100" => Some("100"),
+            _ => None,
+        }),
+        ("panel_small_detail", "VICTORYX_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
+        ("panel_scale", "VICTORYX_PANEL_SCALE", |v| match v {
+            "50" => Some("50"),
+            "60" => Some("60"),
+            "70" => Some("70"),
+            "80" => Some("80"),
+            "90" => Some("90"),
+            "110" => Some("110"),
+            "120" => Some("120"),
+            "130" => Some("130"),
+            "140" => Some("140"),
+            "150" => Some("150"),
+            _ => None,
+        }),
+        ("panel_color", "VICTORYX_PANEL_COLOR", |v| match v {
+            "plum" => Some("plum"),
+            "graphite" => Some("graphite"),
+            "navy" => Some("navy"),
+            "petrol" => Some("petrol"),
+            "forest" => Some("forest"),
+            "wine" => Some("wine"),
+            "violet" => Some("violet"),
+            "brown" => Some("brown"),
+            "midnight" => Some("midnight"),
+            _ => None,
+        }),
     ];
     for (key, var, to) in vars {
         if std::env::var_os(var).is_some() {

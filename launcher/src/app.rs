@@ -10,20 +10,18 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use eframe::egui::{
-    self, Color32, CornerRadius, RichText, Sense, Stroke, collapsing_header::CollapsingState,
-};
+use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, collapsing_header::CollapsingState};
 
 use crate::extra::{self, Line};
+use crate::gamedata::{CopyItem, CopyJob};
 use crate::hw::{self, HardwareInfo};
-use crate::gamedata::{CopyJob, CopyItem};
 use crate::process::{Event, Running, Wake};
 use crate::session::{self, Derived, HashCache};
-use crate::shot::{Shot, write_png};
 use crate::settings::{
-    self, BudgetChoice, Check, ConsoleChoice, DisplayChoice, FRAME_RATES, Pick, PromptsChoice, UserSettings,
-    check_dir, check_dlss, check_fidelityfx, check_game_exe, check_runtime_exe,
+    self, BudgetChoice, Check, ConsoleChoice, DisplayChoice, FRAME_RATES, Pick, PromptsChoice, UserSettings, check_dir,
+    check_dlss, check_fidelityfx, check_game_exe, check_runtime_exe,
 };
+use crate::shot::{Shot, write_png};
 use crate::state::State;
 use crate::theme::{self, BRAND, FAINT, GREEN, LABEL, MUTED, ORANGE, RED, WHITE, YELLOW};
 
@@ -32,8 +30,8 @@ pub fn run(shot: Option<Shot>) -> anyhow::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("VictoryX Launcher")
             .with_icon(Arc::new(theme::window_icon(64)))
-            .with_inner_size(shot.as_ref().and_then(|s| s.size).unwrap_or([1240.0, 820.0]))
-            .with_min_inner_size([980.0, 620.0]),
+            .with_inner_size(shot.as_ref().and_then(|s| s.size).unwrap_or([1440.0, 900.0]))
+            .with_min_inner_size([900.0, 560.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -53,9 +51,53 @@ pub fn run(shot: Option<Shot>) -> anyhow::Result<()> {
 enum Tab {
     Launch,
     Game,
+    Problems,
     FirstStart,
     Hardware,
+    Advanced,
     Contact,
+}
+
+impl Tab {
+    /// The sidebar, top to bottom.
+    const NAV: [(Tab, &'static str); 7] = [
+        (Tab::Launch, "Play"),
+        (Tab::Game, "Game Settings"),
+        (Tab::Problems, "Fix Problems"),
+        (Tab::FirstStart, "First Start"),
+        (Tab::Hardware, "Your PC"),
+        (Tab::Advanced, "Advanced"),
+        (Tab::Contact, "Help"),
+    ];
+
+    fn name(self) -> &'static str {
+        Self::NAV.iter().find(|(t, _)| *t == self).map_or("", |(_, n)| n)
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Tab::Launch => "▶",
+            Tab::Game => "⚙",
+            Tab::Problems => "⚠",
+            Tab::FirstStart => "ℹ",
+            Tab::Hardware => "🖥",
+            Tab::Advanced => "🔧",
+            Tab::Contact => "❓",
+        }
+    }
+
+    /// `--tab`'s word.
+    fn from_word(w: &str) -> Tab {
+        match w {
+            "settings" | "game" => Tab::Game,
+            "problems" | "fix" => Tab::Problems,
+            "first-start" => Tab::FirstStart,
+            "hardware" | "pc" => Tab::Hardware,
+            "advanced" => Tab::Advanced,
+            "contact" | "help" => Tab::Contact,
+            _ => Tab::Launch,
+        }
+    }
 }
 
 /// The walkthrough's pages: welcome, paths, the first start, settings, play.
@@ -101,6 +143,12 @@ struct LauncherApp {
     import_started: bool,
     /// First start: "Rebuild pipelines" was clicked, its confirmation is open.
     rebuild_confirm: bool,
+    /// The game's name and picture, for the game path they were read from.
+    game_info: Option<(PathBuf, crate::gameinfo::GameInfo)>,
+    /// The splash picture's texture, for its path (none: it did not load).
+    hero: Option<(PathBuf, Option<egui::TextureHandle>)>,
+    /// The game's square icon's texture, for its path (none: it did not load).
+    logo: Option<(PathBuf, Option<egui::TextureHandle>)>,
     /// `--screenshot`: the picture to take, the frames drawn, whether it was saved.
     shot: Option<(Shot, u32, Arc<std::sync::atomic::AtomicBool>)>,
 }
@@ -128,6 +176,7 @@ impl LauncherApp {
         let mut guide = guide;
         let mut tab = Tab::Launch;
         let mut game_page = crate::gamepage::GamePage::default();
+        game_page.vendor = hw.gpu().map_or(0, |g| g.vendor_id);
         let mut message = None;
         let mut rebuild_confirm = false;
         // Cache folders an earlier "Rebuild pipelines" set aside and did not finish deleting.
@@ -148,13 +197,7 @@ impl LauncherApp {
                     GREEN,
                 ));
             }
-            tab = match s.tab.as_str() {
-                "settings" | "game" => Tab::Game,
-                "first-start" => Tab::FirstStart,
-                "hardware" => Tab::Hardware,
-                "contact" => Tab::Contact,
-                _ => Tab::Launch,
-            };
+            tab = Tab::from_word(&s.tab);
         }
         LauncherApp {
             saved: toml::to_string(&user).unwrap_or_default(),
@@ -183,6 +226,9 @@ impl LauncherApp {
             import_cache: true,
             import_started: false,
             rebuild_confirm,
+            game_info: None,
+            hero: None,
+            logo: None,
             shot: shot.map(|s| (s, 0, Arc::default())),
         }
     }
@@ -201,7 +247,10 @@ impl LauncherApp {
             env: &self.d.plan.env,
             args: &self.d.plan.args,
         };
-        if let Some(m) = self.game_page.ui(ui, &self.d.facts.paths.data_dir, &fixed, self.game.is_some()) {
+        if let Some(m) = self
+            .game_page
+            .ui(ui, &self.d.facts.paths.data_dir, &fixed, self.game.is_some())
+        {
             self.message = Some(m);
             // The start options feed the plan (console, stream budget).
             self.rederive();
@@ -301,9 +350,10 @@ impl LauncherApp {
         ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.add(theme::small("Browse…")).clicked() {
                 let mut dlg = rfd::FileDialog::new();
-                let start = self.install_folder.clone().or_else(|| {
-                    std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Downloads"))
-                });
+                let start = self
+                    .install_folder
+                    .clone()
+                    .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Downloads")));
                 if let Some(s) = start.filter(|s| s.is_dir()) {
                     dlg = dlg.set_directory(s);
                 }
@@ -311,7 +361,11 @@ impl LauncherApp {
                     self.install_folder = Some(p);
                 }
             }
-            let mut text = self.install_folder.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+            let mut text = self
+                .install_folder
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
             let w = ui.available_width();
             if ui
                 .add(
@@ -354,7 +408,11 @@ impl LauncherApp {
         ui.add(
             egui::ProgressBar::new(p.fraction())
                 .text(RichText::new(text).monospace())
-                .fill(if p.bytes_total == 0 { theme::BAR_FILL_LO } else { theme::BAR_FILL_HI })
+                .fill(if p.bytes_total == 0 {
+                    theme::BAR_FILL_LO
+                } else {
+                    theme::BAR_FILL_HI
+                })
                 .corner_radius(0)
                 .desired_height(20.0)
                 .animate(p.bytes_total == 0),
@@ -419,27 +477,40 @@ fn exit_text(code: Option<i32>) -> String {
 impl eframe::App for LauncherApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
+        // A window narrower than the layout's: all of it smaller, the layout the same (the cards
+        // side by side, PLAY GAME on the poster).
+        {
+            // The window's width in points at zoom 1.
+            let width = ui.ctx().content_rect().width() * ui.ctx().zoom_factor();
+            let zoom = (width / LAYOUT_WIDTH).clamp(0.5, 1.0);
+            if (ui.ctx().zoom_factor() - zoom).abs() > 0.005 {
+                ui.ctx().set_zoom_factor(zoom);
+                ui.ctx().request_repaint();
+            }
+        }
         if self.game.is_some() || self.copying() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
 
-        theme::paint_ground(ui.ctx());
+        theme::paint_ground(ui.ctx(), self.tab != Tab::Launch);
 
-        egui::Panel::top("top")
+        egui::Panel::left("nav")
+            .exact_size(290.0)
+            .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::new().inner_margin(egui::Margin {
-                left: 22,
-                right: 18,
-                top: 14,
-                bottom: 10,
+            .frame(egui::Frame::new().fill(theme::GRAPH_BG).inner_margin(egui::Margin {
+                left: 0,
+                right: 0,
+                top: 20,
+                bottom: 14,
             }))
-            .show(ui, |ui| self.header(ui));
+            .show(ui, |ui| self.sidebar(ui));
 
         egui::Panel::bottom("status")
             .show_separator_line(false)
             .frame(egui::Frame::new().inner_margin(egui::Margin {
-                left: 22,
-                right: 18,
+                left: 26,
+                right: 22,
                 top: 8,
                 bottom: 10,
             }))
@@ -447,17 +518,24 @@ impl eframe::App for LauncherApp {
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(egui::Margin {
-                left: 22,
-                right: 18,
-                top: 6,
+                left: 26,
+                right: 22,
+                top: 14,
                 bottom: 0,
             }))
-            .show(ui, |ui| match self.tab {
-                Tab::Launch => self.launch_page(ui),
-                Tab::Game => self.game_page_ui(ui),
-                Tab::FirstStart => self.first_start_page(ui),
-                Tab::Hardware => self.hardware_page(ui),
-                Tab::Contact => self.contact_page(ui),
+            .show(ui, |ui| {
+                if self.tab != Tab::Launch {
+                    page_title(ui, self.tab.name());
+                }
+                match self.tab {
+                    Tab::Launch => self.launch_page(ui),
+                    Tab::Game => self.game_page_ui(ui),
+                    Tab::Problems => self.problems_page(ui),
+                    Tab::FirstStart => self.first_start_page(ui),
+                    Tab::Hardware => self.hardware_page(ui),
+                    Tab::Advanced => self.advanced_page(ui),
+                    Tab::Contact => self.contact_page(ui),
+                }
             });
         let ctx = ui.ctx().clone();
         self.guide_window(&ctx);
@@ -551,7 +629,7 @@ fn path_row(
     });
 }
 
-/// A row of joined buttons, one per choice (`label`, hover `hint`); the chosen one in the brand red.
+/// A row of joined buttons, one per choice (`label`, hover `hint`); the chosen one white.
 fn segmented<T: PartialEq + Copy>(
     ui: &mut egui::Ui,
     value: &mut T,
@@ -566,16 +644,7 @@ fn segmented<T: PartialEq + Copy>(
             if i > 0 {
                 ui.add_space(2.0);
             }
-            let button = egui::Button::new(
-                RichText::new(label(v).to_uppercase())
-                    .font(theme::cond(15.0))
-                    .color(if sel { WHITE } else { theme::LILAC }),
-            )
-            .fill(if sel { BRAND } else { theme::veil(12) })
-            .stroke(Stroke::new(1.0, if sel { BRAND } else { theme::veil(26) }))
-            .corner_radius(CornerRadius::ZERO)
-            .min_size(egui::vec2(34.0, 0.0));
-            let mut resp = ui.add(button);
+            let mut resp = choice_button(ui, label(v), sel);
             if !hint(v).is_empty() {
                 resp = resp.on_hover_text(hint(v));
             }
@@ -660,7 +729,8 @@ fn setting_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) 
     });
     // The menu's thin line under the row.
     let y = row.response.rect.bottom() + ui.spacing().item_spacing.y / 2.0;
-    ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, theme::veil(18)));
+    ui.painter()
+        .hline(ui.max_rect().x_range(), y, Stroke::new(1.0, theme::veil(18)));
 }
 
 /// What `auto` (or the plan) came to, after a control.
@@ -739,6 +809,226 @@ fn fold(
     ui.add_space(10.0);
 }
 
+/// A page in the sidebar: its icon and name; the page shown on a rounded dark-red ground with a
+/// red bar at its left and a red dot at its right; under the pointer white.
+fn nav_item(
+    ui: &mut egui::Ui,
+    icon: &str,
+    name: &str,
+    on: bool,
+    dot: Option<Color32>,
+    count: Option<&str>,
+) -> egui::Response {
+    let w = ui.available_width();
+    let item_h = if ui.ctx().content_rect().height() < 820.0 {
+        42.0
+    } else {
+        52.0
+    };
+    let (outer, resp) = ui.allocate_exact_size(egui::vec2(w, item_h), Sense::click());
+    let rect = egui::Rect::from_min_max(
+        egui::pos2(outer.left() + 16.0, outer.top() + 4.0),
+        egui::pos2(outer.right() - 16.0, outer.bottom() - 4.0),
+    );
+    let hot = resp.hovered();
+    let p = ui.painter();
+    if on {
+        p.rect_filled(rect, 10.0, Color32::from_rgb(44, 24, 28));
+        p.rect_stroke(
+            rect,
+            10.0,
+            Stroke::new(1.0, Color32::from_rgb(86, 38, 46)),
+            egui::StrokeKind::Inside,
+        );
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(outer.left(), rect.top() + 6.0),
+                egui::pos2(outer.left() + 4.0, rect.bottom() - 6.0),
+            ),
+            2.0,
+            BRAND,
+        );
+        p.circle_filled(egui::pos2(rect.right() - 26.0, rect.center().y), 5.0, BRAND);
+    } else if hot {
+        p.rect_filled(rect, 10.0, theme::veil(8));
+    }
+    let ink = if on || hot {
+        WHITE
+    } else {
+        Color32::from_rgb(196, 190, 192)
+    };
+    p.text(
+        egui::pos2(rect.left() + 32.0, rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::proportional(20.0),
+        ink,
+    );
+    let text = p.text(
+        egui::pos2(rect.left() + 62.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        name,
+        egui::FontId::proportional(19.0),
+        ink,
+    );
+    if let Some(n) = count {
+        p.text(
+            egui::pos2(text.right() + 10.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            n,
+            egui::FontId::proportional(14.0),
+            YELLOW,
+        );
+    }
+    if let Some(d) = dot.filter(|_| !on) {
+        p.circle_filled(egui::pos2(rect.right() - 26.0, rect.center().y), 4.0, d);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A ">" in `color`, centred at `c`.
+fn theme_chevron(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let s = Stroke::new(2.5, color);
+    p.line_segment([c + egui::vec2(-5.0, -9.0), c + egui::vec2(4.0, 0.0)], s);
+    p.line_segment([c + egui::vec2(4.0, 0.0), c + egui::vec2(-5.0, 9.0)], s);
+}
+
+/// A card's row: its label at the left, the control at the right, a thin line under it.
+fn card_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let row = ui.horizontal(|ui| {
+        ui.set_min_height(40.0);
+        ui.label(RichText::new(label).size(15.5).color(Color32::from_rgb(206, 200, 202)));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add);
+    });
+    let y = row.response.rect.bottom() + 2.0;
+    ui.painter()
+        .hline(ui.max_rect().x_range(), y, Stroke::new(1.0, theme::CARD_LINE));
+    ui.add_space(4.0);
+}
+
+/// A card's fact: its label at the left, the value at the right in `color`. Clickable.
+fn info_row(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 44.0), Sense::click());
+    let p = ui.painter();
+    p.text(
+        rect.left_center(),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(15.5),
+        Color32::from_rgb(206, 200, 202),
+    );
+    p.text(
+        rect.right_center(),
+        egui::Align2::RIGHT_CENTER,
+        value,
+        egui::FontId::proportional(16.0),
+        color,
+    );
+    p.hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, theme::CARD_LINE));
+    resp
+}
+
+/// A card's button: rounded, outlined, its words in the text face.
+fn card_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text).size(15.5).color(WHITE))
+        .fill(Color32::from_rgb(30, 23, 26))
+        .stroke(Stroke::new(1.0, theme::CARD_LINE))
+        .corner_radius(8)
+        .min_size(egui::vec2(0.0, 42.0))
+}
+
+/// A card's wide button, outlined in the red.
+fn card_button_wide(text: &str, width: f32) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text).size(16.0).color(WHITE))
+        .fill(Color32::from_rgb(34, 20, 24))
+        .stroke(Stroke::new(1.0, theme::BRAND_DEEP))
+        .corner_radius(8)
+        .min_size(egui::vec2(width, 46.0))
+}
+
+/// A line of This machine: an icon in a box, what it is and its name, a detail at the right.
+fn machine_row(ui: &mut egui::Ui, icon: &str, what: &str, name: &str, detail: &str) {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 64.0), Sense::hover());
+    let p = ui.painter();
+    let r = rect.shrink2(egui::vec2(0.0, 4.0));
+    p.rect_filled(r, 10.0, Color32::from_rgb(28, 22, 25));
+    p.rect_stroke(r, 10.0, Stroke::new(1.0, theme::CARD_LINE), egui::StrokeKind::Inside);
+    let ib = egui::Rect::from_center_size(egui::pos2(r.left() + 30.0, r.center().y), egui::vec2(36.0, 36.0));
+    p.rect_stroke(
+        ib,
+        8.0,
+        Stroke::new(1.0, Color32::from_rgb(70, 56, 60)),
+        egui::StrokeKind::Inside,
+    );
+    p.text(
+        ib.center(),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::proportional(17.0),
+        Color32::from_rgb(220, 214, 216),
+    );
+    let tx = ib.right() + 14.0;
+    p.text(
+        egui::pos2(tx, r.center().y - 10.0),
+        egui::Align2::LEFT_CENTER,
+        what,
+        egui::FontId::proportional(13.0),
+        MUTED,
+    );
+    // The detail first, so that the name is cut before it.
+    let mut right = r.right() - 12.0;
+    if !detail.is_empty() {
+        let dg = p.layout_no_wrap(detail.to_owned(), egui::FontId::proportional(12.5), MUTED);
+        let db = egui::Rect::from_min_size(
+            egui::pos2(right - dg.size().x - 16.0, r.center().y - 13.0),
+            egui::vec2(dg.size().x + 16.0, 26.0),
+        );
+        if db.left() > tx + 120.0 {
+            p.rect_stroke(
+                db,
+                6.0,
+                Stroke::new(1.0, Color32::from_rgb(70, 56, 60)),
+                egui::StrokeKind::Inside,
+            );
+            p.galley(db.center() - dg.size() / 2.0, dg, MUTED);
+            right = db.left() - 10.0;
+        }
+    }
+    let ng = p.layout_no_wrap(name.to_owned(), egui::FontId::proportional(16.0), WHITE);
+    let clip = egui::Rect::from_min_max(egui::pos2(tx, r.top()), egui::pos2(right, r.bottom()));
+    p.with_clip_rect(clip)
+        .galley(egui::pos2(tx, r.center().y + 1.0), ng, WHITE);
+    resp.on_hover_text(format!(
+        "{what}: {name}{}",
+        if detail.is_empty() {
+            String::new()
+        } else {
+            format!(" ({detail})")
+        }
+    ));
+}
+
+/// A page's title: its name, big, in the display face, a red slash under its start.
+fn page_title(ui: &mut egui::Ui, name: &str) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 50.0), Sense::hover());
+    let p = ui.painter();
+    let t = p.text(
+        egui::pos2(rect.left(), rect.top() + 20.0),
+        egui::Align2::LEFT_CENTER,
+        name.to_uppercase(),
+        theme::cond(38.0),
+        WHITE,
+    );
+    theme::slab(
+        p,
+        egui::Rect::from_min_size(egui::pos2(rect.left() + 2.0, t.bottom() + 4.0), egui::vec2(46.0, 5.0)),
+        BRAND,
+    );
+    ui.add_space(4.0);
+}
+
 fn summary_color(s: &str) -> Color32 {
     if s.starts_with('✖') {
         RED
@@ -785,52 +1075,88 @@ fn log_view(ui: &mut egui::Ui, id: &str, lines: &[String], height: f32) {
 // Header.
 
 impl LauncherApp {
-    fn header(&mut self, ui: &mut egui::Ui) {
-        // The menu's title row: the mark, the name in condensed capitals; the build, the guide
-        // and the card at the right.
+    /// The sidebar: the mark and the name, the pages with their icons, and at its foot the
+    /// build, the guide and the state.
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(46.0, 23.0), Sense::hover());
+            ui.add_space(26.0);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(48.0, 24.0), Sense::hover());
             theme::paint_mark(ui.painter(), rect);
+            ui.add_space(6.0);
+            theme::wordmark(ui, 40.0);
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(28.0);
+            let version = env!("CARGO_PKG_VERSION");
+            ui.label(
+                RichText::new(format!("LAUNCHER  //  V{version}"))
+                    .size(12.5)
+                    .color(MUTED),
+            );
+        });
+        ui.add_space(18.0);
+        let (line, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(line, 0.0, theme::CARD_LINE);
+        ui.add_space(18.0);
+        // Whether the cache holds pipelines yet, as a dot on First start; the problem fixes on,
+        // as a count on Fix problems.
+        let first_dot = if self.cache_filled() { GREEN } else { ORANGE };
+        let fixes = crate::problems::active_count(&self.user);
+        for (tab, name) in Tab::NAV {
+            let dot = (tab == Tab::FirstStart).then_some(first_dot);
+            let count = (tab == Tab::Problems && fixes > 0).then(|| fixes.to_string());
+            if nav_item(ui, tab.icon(), name, self.tab == tab, dot, count.as_deref()).clicked() {
+                self.tab = tab;
+            }
+        }
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.add_space(4.0);
-            ui.label(RichText::new("VICTORYX LAUNCHER").font(theme::cond(31.0)).color(WHITE));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(settings::build_text().to_uppercase()).font(theme::cond(16.0)).color(MUTED))
-                    .on_hover_text("This launcher's build. Say it when you report a problem.");
-                ui.add_space(4.0);
+            // A short window: only the state and the guide.
+            let roomy = ui.available_height() > 210.0;
+            let (state, color) = if self.game.is_some() {
+                ("game running".to_owned(), GREEN)
+            } else if session::launch_blockers(&self.d).is_empty() {
+                ("ready to play".to_owned(), GREEN)
+            } else {
+                ("cannot start yet".to_owned(), RED)
+            };
+            ui.horizontal(|ui| {
+                ui.add_space(28.0);
+                let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 3.5, color);
+                ui.label(RichText::new(state).size(13.0).color(MUTED));
+            });
+            if let Some(g) = self.hw.gpu().filter(|_| roomy) {
+                ui.horizontal(|ui| {
+                    ui.add_space(28.0);
+                    ui.add(egui::Label::new(RichText::new(&g.name).size(13.5).color(MUTED)).truncate());
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(28.0);
                 if ui
-                    .add(theme::button("GUIDE"))
+                    .add(egui::Label::new(RichText::new("Guide").size(18.0).color(WHITE)).sense(Sense::click()))
                     .on_hover_text("The walkthrough: paths, the first start, settings, play.")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
                     self.guide = Some(0);
                 }
-                ui.add_space(4.0);
-                if let Some(g) = self.hw.gpu() {
-                    ui.label(RichText::new(&g.name).small().color(FAINT));
-                }
-                if self.game.is_some() {
-                    chip(ui, "● Game running", GREEN, false);
-                }
             });
+            if !roomy {
+                return;
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.add_space(26.0);
+                theme::pill(ui, &settings::build_text(), BRAND)
+                    .on_hover_text("This launcher's build. Say it when you report a problem.");
+            });
+            ui.add_space(14.0);
+            let (line, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+            ui.painter().rect_filled(line, 0.0, theme::CARD_LINE);
         });
-        ui.add_space(8.0);
-        // The menu's tab strip. Whether the cache holds pipelines yet, as a dot on First start.
-        let first_dot = if self.cache_filled() { GREEN } else { ORANGE };
-        let tabs = [
-            (Tab::Launch, "Launch"),
-            (Tab::Game, "Game settings"),
-            (Tab::FirstStart, "First start"),
-            (Tab::Hardware, "Hardware"),
-            (Tab::Contact, "Contact"),
-        ];
-        let strip: Vec<(&str, Option<String>, Option<Color32>)> = tabs
-            .iter()
-            .map(|&(t, label)| (label, None, (t == Tab::FirstStart).then_some(first_dot)))
-            .collect();
-        let active = tabs.iter().position(|&(t, _)| t == self.tab).unwrap_or(0);
-        if let Some(i) = theme::tab_strip(ui, &strip, active, 19.0, 27.0) {
-            self.tab = tabs[i].0;
-        }
     }
 
     /// The menu's foot: what just happened at the left (or where the settings are kept), the
@@ -867,32 +1193,36 @@ impl LauncherApp {
             } else {
                 ("first start", ORANGE)
             };
-            theme::key_hint(ui, "Pipelines", word, color)
-                .on_hover_text(format!("The runtime's cache: {}", self.d.facts.paths.cache_dir.display()));
+            theme::key_hint(ui, "Pipelines", word, color).on_hover_text(format!(
+                "The runtime's cache: {}",
+                self.d.facts.paths.cache_dir.display()
+            ));
             ui.add_space(22.0);
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| match &self.message {
-                Some((m, c)) => {
-                    let room = egui::vec2((ui.available_width() - 34.0).max(80.0), 0.0);
-                    ui.allocate_ui_with_layout(room, egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.add(egui::Label::new(RichText::new(m).color(*c)).wrap());
-                    });
-                    if ui
-                        .add(egui::Button::new(RichText::new("✖").color(MUTED)).frame(false))
-                        .on_hover_text("Dismiss")
-                        .clicked()
-                    {
-                        self.message = None;
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                match &self.message {
+                    Some((m, c)) => {
+                        let room = egui::vec2((ui.available_width() - 34.0).max(80.0), 0.0);
+                        ui.allocate_ui_with_layout(room, egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.add(egui::Label::new(RichText::new(m).color(*c)).wrap());
+                        });
+                        if ui
+                            .add(egui::Button::new(RichText::new("✖").color(MUTED)).frame(false))
+                            .on_hover_text("Dismiss")
+                            .clicked()
+                        {
+                            self.message = None;
+                        }
                     }
-                }
-                None => {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("settings: {}", settings::settings_path().display()))
-                                .small()
-                                .color(FAINT),
-                        )
-                        .truncate(),
-                    );
+                    None => {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("settings: {}", settings::settings_path().display()))
+                                    .small()
+                                    .color(FAINT),
+                            )
+                            .truncate(),
+                        );
+                    }
                 }
             });
         });
@@ -905,104 +1235,645 @@ impl LauncherApp {
 // Launch page.
 
 impl LauncherApp {
+    /// Play: the poster with the game's own picture, its name and the big button; under it the
+    /// quick settings, the state and this machine; then what needs a look.
     fn launch_page(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("launch-bar")
-            .frame(egui::Frame::new().inner_margin(egui::Margin {
-                left: 0,
-                right: 0,
-                top: 0,
-                bottom: 4,
-            }))
-            .show(ui, |ui| self.launch_bar(ui));
-        egui::Panel::right("inspector")
-            .resizable(true)
-            .default_size(440.0)
-            .size_range(340.0..=760.0)
-            .frame(egui::Frame::new().inner_margin(egui::Margin {
-                left: 12,
-                right: 0,
-                top: 0,
-                bottom: 0,
-            }))
+        egui::ScrollArea::vertical()
+            .id_salt("play")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("inspector")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        self.system_fold(ui);
-                        self.variables_card(ui);
-                        self.command_card(ui);
+                self.play_hero(ui);
+                ui.add_space(22.0);
+                card_frame_start(ui);
+                let cols = if ui.available_width() >= 1080.0 { 3 } else { 1 };
+                if cols == 3 {
+                    ui.columns(3, |c| {
+                        c[0].spacing_mut().item_spacing.y = 6.0;
+                        self.quick_mini(&mut c[0]);
+                        self.status_card(&mut c[1]);
+                        self.machine_card(&mut c[2]);
                     });
+                } else {
+                    self.quick_mini(ui);
+                    ui.add_space(14.0);
+                    self.status_card(ui);
+                    ui.add_space(14.0);
+                    self.machine_card(ui);
+                }
+                ui.add_space(16.0);
+                self.launch_bar(ui);
             });
-        egui::CentralPanel::no_frame().show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("settings")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    self.quick_card(ui);
-                    self.extra_card(ui);
-                    self.paths_fold(ui);
-                    self.diagnostics_fold(ui);
-                });
-        });
     }
 
-    // --- The launch bar ---------------------------------------------------
+    /// The game's name and picture, read again when the game's path changes.
+    fn game_info(&mut self) -> crate::gameinfo::GameInfo {
+        let exe = self.d.facts.paths.game_exe.clone().unwrap_or_default();
+        match &self.game_info {
+            Some((p, info)) if *p == exe => info.clone(),
+            _ => {
+                let info = crate::gameinfo::read(&exe);
+                self.game_info = Some((exe, info.clone()));
+                info
+            }
+        }
+    }
 
-    fn launch_bar(&mut self, ui: &mut egui::Ui) {
+    /// The game's splash picture as a texture (loaded once per path), if it has one.
+    /// The game's square icon as a texture (loaded once per path), if it has one.
+    fn logo_texture(&mut self, ctx: &egui::Context, path: Option<&std::path::Path>) -> Option<egui::TextureHandle> {
+        let path = path?.to_path_buf();
+        if let Some((p, tex)) = &self.logo
+            && *p == path
+        {
+            return tex.clone();
+        }
+        let tex = image::open(&path).ok().map(|img| {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let pixels = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            ctx.load_texture("game-logo", pixels, egui::TextureOptions::LINEAR)
+        });
+        self.logo = Some((path, tex.clone()));
+        tex
+    }
+
+    fn hero_texture(&mut self, ctx: &egui::Context, path: Option<&std::path::Path>) -> Option<egui::TextureHandle> {
+        let path = path?.to_path_buf();
+        if let Some((p, tex)) = &self.hero
+            && *p == path
+        {
+            return tex.clone();
+        }
+        let tex = image::open(&path).ok().map(|img| {
+            let rgba = img.to_rgba8();
+            // A small picture made twice as large with a sharp filter (better than the card's blur).
+            let rgba = if rgba.width() < 1400 {
+                image::imageops::resize(&rgba, rgba.width() * 2, rgba.height() * 2, image::imageops::FilterType::Lanczos3)
+            } else {
+                rgba
+            };
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let pixels = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            ctx.load_texture("hero", pixels, egui::TextureOptions::LINEAR)
+        });
+        self.hero = Some((path, tex.clone()));
+        tex
+    }
+
+    /// The poster: the game's picture at the right, faded into the dark at the left and the
+    /// foot; the state, the game's name big, its full name, the start as chips, and PLAY GAME.
+    fn play_hero(&mut self, ui: &mut egui::Ui) {
         let blockers = session::launch_blockers(&self.d);
         let running = self.game.is_some();
         let can = blockers.is_empty() && !running;
         let first = !self.cache_filled();
-        theme::card(ui, |ui| {
-            ui.horizontal(|ui| {
-                // The one big button.
-                let (label, hint) = if running {
-                    ("■  GAME RUNNING", "The game is running.")
-                } else {
-                    ("▶  LAUNCH", "Start the game with the settings below.")
-                };
-                let button = theme::primary(label, 26.0).min_size(egui::vec2(230.0, 48.0));
-                let mut resp = ui.add_enabled(can, button).on_hover_text(hint);
-                if !blockers.is_empty() {
-                    resp = resp.on_disabled_hover_text(format!("Cannot launch: {}", blockers.join("; ")));
+        let info = self.game_info();
+        // The picture, shown whole: one the user put beside the settings (hero.png or .jpg), else
+        // the game's own splash from its folder (the same for everyone with the game).
+        let own = own_banner();
+        let tex = self.hero_texture(ui.ctx(), own.as_deref().or(info.splash.as_deref()));
+        let w = ui.available_width();
+        // Too narrow for PLAY GAME beside the words: it goes under the poster.
+        let narrow = w < 1180.0;
+        let h = (w * 0.36).clamp(380.0, 560.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), Sense::hover());
+        let ground = Color32::from_rgb(20, 14, 17);
+        let p = ui.painter().with_clip_rect(rect);
+        p.rect_filled(rect, 18.0, ground);
+        // The picture at the right: the top of the splash, around its left middle, where key
+        // art keeps its faces (no name of the art is assumed: a crop of any picture).
+        if let Some(t) = &tex {
+            // The whole poster, covered (cut to its shape, the cut kept right of the middle).
+            let [tw, th] = t.size().map(|v| v as f32);
+            let (ia, ra) = (tw / th, rect.width() / rect.height());
+            let uv = if ia > ra {
+                let uw = ra / ia;
+                egui::Rect::from_min_size(egui::pos2((1.0 - uw) * 0.65, 0.0), egui::vec2(uw, 1.0))
+            } else {
+                let uh = ia / ra;
+                egui::Rect::from_min_size(egui::pos2(0.0, (1.0 - uh) * 0.3), egui::vec2(1.0, uh))
+            };
+            let mut mesh = egui::Mesh::with_texture(t.id());
+            mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+            p.add(egui::Shape::mesh(mesh));
+            // Darker at the left and the foot, for the words, the chips and the button.
+            let side = egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + w * 0.6, rect.bottom()));
+            theme::gradient_h(&p, side, Color32::from_rgba_premultiplied(14, 9, 11, 190), Color32::TRANSPARENT);
+            let foot = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - h * 0.5), rect.max);
+            theme::gradient_v(&p, foot, Color32::TRANSPARENT, Color32::from_rgba_premultiplied(14, 9, 11, 215));
+        }
+        p.rect_stroke(rect, 18.0, Stroke::new(1.0, theme::CARD_LINE), egui::StrokeKind::Inside);
+
+        let left = rect.left() + 52.0;
+        // The chips of the start, at the foot.
+        let chips_y = rect.bottom() - 70.0;
+        let mut x = left;
+        for (icon, text) in self.start_chips() {
+            let r = theme::chip(&p, egui::pos2(x, chips_y), icon, &text);
+            x = r.right() + 12.0;
+            if x > rect.right() - if narrow { 200.0 } else { 380.0 } {
+                break;
+            }
+        }
+        // The full name, the name big, the state, upwards from the chips.
+        let full = info.name.clone().unwrap_or_else(|| "Xbox Series runtime".to_owned());
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            &full.to_uppercase(),
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(21.0),
+                color: Color32::from_rgb(214, 206, 208),
+                extra_letter_spacing: 3.0,
+                ..Default::default()
+            },
+        );
+        let sub = p.layout_job(job);
+        let sub_y = chips_y - 22.0 - sub.size().y;
+        p.galley(egui::pos2(left, sub_y), sub, WHITE);
+        let short = info
+            .name
+            .as_deref()
+            .map(crate::gameinfo::short_name)
+            .unwrap_or_else(|| "VICTORYX".to_owned());
+        let big = p.layout_no_wrap(short, theme::cond(112.0), WHITE);
+        let big_y = sub_y - big.size().y + 8.0;
+        p.galley(egui::pos2(left - 4.0, big_y), big, WHITE);
+        let (state, sc) = if running {
+            ("game running", GREEN)
+        } else if !blockers.is_empty() {
+            ("cannot start yet", RED)
+        } else if first {
+            ("first start ahead", ORANGE)
+        } else {
+            ("ready to play", theme::BRAND_HOT)
+        };
+        let sg = p.layout_no_wrap(
+            state.to_uppercase(),
+            egui::FontId::proportional(15.0),
+            Color32::from_rgb(246, 220, 222),
+        );
+        let pr = egui::Rect::from_min_size(egui::pos2(left, big_y - 40.0), egui::vec2(sg.size().x + 46.0, 36.0));
+        p.rect_filled(pr, 8.0, sc.gamma_multiply(0.22));
+        p.rect_stroke(pr, 8.0, Stroke::new(1.5, sc), egui::StrokeKind::Inside);
+        p.circle_filled(egui::pos2(pr.left() + 18.0, pr.center().y), 4.5, sc);
+        p.galley(
+            egui::pos2(pr.left() + 32.0, pr.center().y - sg.size().y / 2.0),
+            sg,
+            WHITE,
+        );
+
+        // PLAY GAME at the foot's right.
+        let btn = if narrow {
+            ui.add_space(14.0);
+            ui.allocate_exact_size(egui::vec2(300.0, 80.0), Sense::hover()).0
+        } else {
+            egui::Rect::from_min_size(
+                egui::pos2(rect.right() - 52.0 - 300.0, rect.bottom() - 52.0 - 88.0),
+                egui::vec2(300.0, 88.0),
+            )
+        };
+        // No picture at all: the game's own square icon over PLAY GAME, so that the poster
+        // is not bare.
+        if tex.is_none()
+            && let Some(logo) = self.logo_texture(ui.ctx(), info.logo.as_deref())
+        {
+            let size = (btn.top() - rect.top() - 64.0).clamp(80.0, 230.0);
+            let at = egui::Rect::from_min_size(
+                egui::pos2(btn.center().x - size / 2.0, btn.top() - 26.0 - size),
+                egui::vec2(size, size),
+            );
+            let shadow = egui::epaint::Shadow { offset: [0, 8], blur: 40, spread: 0, color: Color32::from_rgba_unmultiplied(226, 18, 36, 60) };
+            ui.painter().add(shadow.as_shape(at, egui::CornerRadius::same(16)));
+            egui::Image::new((logo.id(), at.size())).corner_radius(16).paint_at(ui, at);
+            ui.painter().rect_stroke(at, 16.0, Stroke::new(1.0, Color32::from_white_alpha(40)), egui::StrokeKind::Inside);
+        }
+        let resp = ui.interact(
+            btn,
+            ui.make_persistent_id("play-game"),
+            if can { Sense::click() } else { Sense::hover() },
+        );
+        let fill = if !can {
+            Color32::from_rgb(70, 52, 56)
+        } else if resp.is_pointer_button_down_on() {
+            theme::BRAND_DEEP
+        } else if resp.hovered() {
+            theme::BRAND_HOT
+        } else {
+            BRAND
+        };
+        let p = ui.painter();
+        p.rect_filled(btn, 12.0, fill);
+        p.rect_stroke(
+            btn,
+            12.0,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 120, 130, 90)),
+            egui::StrokeKind::Inside,
+        );
+        // The play sign.
+        let c = egui::pos2(btn.left() + 46.0, btn.center().y);
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                c + egui::vec2(-12.0, -16.0),
+                c + egui::vec2(16.0, 0.0),
+                c + egui::vec2(-12.0, 16.0),
+            ],
+            WHITE,
+            Stroke::NONE,
+        ));
+        let title = if running { "RUNNING" } else { "PLAY GAME" };
+        p.text(
+            egui::pos2(btn.left() + 84.0, btn.center().y - 11.0),
+            egui::Align2::LEFT_CENTER,
+            title,
+            theme::cond(34.0),
+            WHITE,
+        );
+        let res = self.launch_size();
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            &format!("LAUNCH IN {res}"),
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(13.0),
+                color: Color32::from_rgb(255, 214, 218),
+                extra_letter_spacing: 1.5,
+                ..Default::default()
+            },
+        );
+        let lg = p.layout_job(job);
+        p.galley(egui::pos2(btn.left() + 86.0, btn.center().y + 12.0), lg, WHITE);
+        theme_chevron(p, egui::pos2(btn.right() - 34.0, btn.center().y), WHITE);
+        let mut resp = resp.on_hover_text(if running {
+            "The game is running."
+        } else {
+            "Start the game with these settings."
+        });
+        if !blockers.is_empty() {
+            resp = resp.on_hover_text(format!("Cannot start: {}", blockers.join("; ")));
+        }
+        if can && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            self.start_game();
+        }
+    }
+
+    /// The size the game starts at, as players say it ("4K", "1440P"): the Game settings'
+    /// resolution, else the screen's.
+    fn launch_size(&mut self) -> String {
+        let data = self.d.facts.paths.data_dir.clone();
+        let res = self.game_page.current(&data, "resolution");
+        let width = res
+            .split('x')
+            .next()
+            .and_then(|w| w.trim().parse::<u32>().ok())
+            .or_else(|| self.hw.monitor.as_ref().map(|m| m.width));
+        match width {
+            Some(w) if w >= 3800 => "4K".into(),
+            Some(w) if w >= 3400 => "UWQHD".into(),
+            Some(w) if w >= 2500 => "1440P".into(),
+            Some(w) if w >= 1900 => "1080P".into(),
+            Some(w) => format!("{w} WIDE"),
+            None => "FULL SCREEN".into(),
+        }
+    }
+
+    /// What the start comes to, as the poster's chips: (icon, words).
+    fn start_chips(&mut self) -> Vec<(&'static str, String)> {
+        let d = &self.d.plan.decisions;
+        let mut out = vec![("🎮", format!("Xbox {}", d.console.name()))];
+        out.push((
+            "⚡",
+            match self.user.frame_rate {
+                0 => "Game's FPS cap".to_owned(),
+                n => format!("{n} FPS Cap"),
+            },
+        ));
+        out.push((
+            "⛶",
+            match self.user.display_mode {
+                DisplayChoice::Game => "Window as left".to_owned(),
+                m => {
+                    let l = m.label();
+                    let mut c = l.chars();
+                    c.next()
+                        .map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
                 }
-                let launch = resp.clicked();
-                ui.add_space(6.0);
-                ui.vertical(|ui| {
-                    ui.horizontal_wrapped(|ui| self.state_chips(ui));
-                    ui.horizontal(|ui| {
-                        if running
-                            && ui.add(theme::button_in("■ Stop game", RED)).clicked()
-                            && let Some(g) = &self.game
-                        {
-                            g.cancel();
-                        }
-                        if let Some(code) = self.game_exit {
-                            ui.label(
-                                RichText::new(format!("last exit {}", exit_text(code)))
-                                    .small()
-                                    .color(if code == Some(0) { GREEN } else { ORANGE }),
-                            );
-                        }
-                        if first && !running {
-                            ui.label(
-                                RichText::new(
-                                    "first start: every pipeline is compiled before play (5-15 min, the counter at \
-                                     the top of the game's window)",
-                                )
-                                .small()
-                                .color(YELLOW),
-                            );
-                        }
-                    });
-                });
-                if launch {
-                    self.start_game();
+            },
+        ));
+        let data = self.d.facts.paths.data_dir.clone();
+        let up = self.game_page.current(&data, "upscaler");
+        if matches!(up.as_str(), "dlss" | "fsr" | "dittosr") {
+            let mode = self.game_page.current(&data, "upscaler_mode");
+            let name = if up == "dittosr" {
+                "DittoSR".to_owned()
+            } else {
+                up.to_uppercase()
+            };
+            let mode = if mode == "default" {
+                String::new()
+            } else {
+                mode.split(' ')
+                    .map(|w| {
+                        let mut c = w.chars();
+                        c.next()
+                            .map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            out.push(("◆", format!("{name} {mode}").trim().to_owned()));
+        }
+        let fg = self.game_page.current(&data, "frame_generation");
+        if fg != "default" && fg != "off" {
+            out.push(("⏩", format!("{fg} Frame Gen")));
+        }
+        out
+    }
+
+    /// The everyday choices, compact: console, frame-rate cap, window, DualSense, mods; the
+    /// rest on Game settings and Advanced.
+    fn quick_mini(&mut self, ui: &mut egui::Ui) {
+        theme::round_card(ui, |ui| {
+            let top = ui.cursor().top();
+            ui.set_min_height(card_min(ui));
+            theme::card_title(ui, "Quick settings");
+            let u = &mut self.user;
+            card_row(ui, "Console profile", |ui| {
+                theme::seg(
+                    ui,
+                    &mut u.console,
+                    &[
+                        (ConsoleChoice::Auto, "Auto"),
+                        (ConsoleChoice::SeriesX, "Series X"),
+                        (ConsoleChoice::SeriesS, "Series S"),
+                    ],
+                );
+            });
+            card_row(ui, "Frame-rate cap", |ui| {
+                theme::seg(
+                    ui,
+                    &mut u.frame_rate,
+                    &[
+                        (0, "Menu"),
+                        (30, "30"),
+                        (40, "40"),
+                        (60, "60"),
+                        (120, "120"),
+                        (240, "240"),
+                    ],
+                );
+            });
+            card_row(ui, "Window", |ui| {
+                theme::seg(
+                    ui,
+                    &mut u.display_mode,
+                    &[
+                        (DisplayChoice::Windowed, "Windowed"),
+                        (DisplayChoice::Borderless, "Borderless"),
+                        (DisplayChoice::Fullscreen, "Fullscreen"),
+                    ],
+                );
+            });
+            card_row(ui, "DualSense triggers", |ui| {
+                theme::seg(
+                    ui,
+                    &mut u.ds_triggers,
+                    &[(Pick::Game, "Menu"), (Pick::On, "On"), (Pick::Off, "Off")],
+                );
+            });
+            card_row(ui, "Mods", |ui| {
+                switch(
+                    ui,
+                    &mut u.trainer,
+                    RichText::new("VICTORYX_TRAINER").size(12.5).color(MUTED),
+                )
+                .on_hover_text("Mod menus (Z-ROX) get the controller page they share. On by default.");
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.add(card_button("⚙  Game Settings  →")).clicked() {
+                    self.tab = Tab::Game;
+                }
+                if ui
+                    .add(card_button("All options  →"))
+                    .on_hover_text("Stream budget, intro, overlay, prompts: on Advanced.")
+                    .clicked()
+                {
+                    self.tab = Tab::Advanced;
                 }
             });
+            card_seen(ui, ui.cursor().top() - top);
+        });
+    }
+
+    /// The state: pipelines and paths as pills, the game, the settings file, the last run, and
+    /// Recommended for my PC.
+    fn status_card(&mut self, ui: &mut egui::Ui) {
+        let blockers = session::launch_blockers(&self.d);
+        let checks = self.path_checks();
+        let bad = checks.iter().filter(|c| matches!(c, Check::Bad(_))).count();
+        let warn = checks.iter().filter(|c| matches!(c, Check::Warn(_))).count();
+        theme::round_card(ui, |ui| {
+            let top = ui.cursor().top();
+            ui.set_min_height(card_min(ui));
+            theme::card_title(ui, "Status & diagnostics");
+            ui.horizontal_wrapped(|ui| {
+                let (t, c) = if self.cache_filled() {
+                    ("Pipelines cached", GREEN)
+                } else {
+                    ("First start ahead", ORANGE)
+                };
+                if theme::pill(ui, t, c)
+                    .on_hover_text(format!(
+                        "The runtime's cache: {}\nClick for the first start page.",
+                        self.d.facts.paths.cache_dir.display()
+                    ))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.tab = Tab::FirstStart;
+                }
+                let (t, c) = match (bad, warn) {
+                    (0, 0) => ("Paths: all found".to_owned(), GREEN),
+                    (0, w) => (format!("Paths: {w} to check"), YELLOW),
+                    (b, _) => (format!("Paths: {b} missing"), RED),
+                };
+                if theme::pill(ui, &t, c)
+                    .on_hover_text(checks.iter().map(Check::text).collect::<Vec<_>>().join("\n"))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.reveal_paths = true;
+                    self.tab = Tab::Advanced;
+                }
+            });
+            ui.add_space(6.0);
+            let (game, gc) = if self.game.is_some() {
+                ("Running".to_owned(), GREEN)
+            } else if blockers.is_empty() {
+                ("Ready · found".to_owned(), WHITE)
+            } else {
+                ("Cannot start".to_owned(), RED)
+            };
+            info_row(ui, "Game status", &game, gc).on_hover_text(if blockers.is_empty() {
+                "Nothing blocks a start.".to_owned()
+            } else {
+                blockers.join("\n")
+            });
+            let file = settings::settings_path();
+            let name = file
+                .file_name()
+                .map_or("launcher.toml".into(), |n| n.to_string_lossy().into_owned());
+            if info_row(ui, "Config file", &name, WHITE)
+                .on_hover_text(format!("{}\nClick to show it in Explorer.", file.display()))
+                .clicked()
+            {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(format!("/select,{}", file.display()))
+                    .spawn();
+            }
+            let (last, lc) = match self.game_exit {
+                Some(code) => (
+                    format!("Exit {}", exit_text(code)),
+                    if code == Some(0) { GREEN } else { ORANGE },
+                ),
+                None => (format!("{} starts so far", self.state.launches), WHITE),
+            };
+            info_row(ui, "Last run", &last, lc);
+            ui.add_space(12.0);
+            let running = self.game.is_some();
+            let w = ui.available_width();
+            if running
+                && ui.add(card_button_wide("■  Stop game", w)).clicked()
+                && let Some(g) = &self.game
+            {
+                g.cancel();
+            }
+            if ui
+                .add_enabled(!running, card_button_wide("⚡  Recommended for my PC", w))
+                .on_hover_text(crate::recommend::explain(&self.hw))
+                .clicked()
+            {
+                self.apply_recommended();
+            }
+            ui.add_space(8.0);
+            if ui
+                .add_enabled(!running, card_button_wide("★  Best preset: looks + FPS", w))
+                .on_hover_text(
+                    "FSR Ultra Quality (DLSS on NVIDIA), sharpening 0.3, no frame generation, Anti-Lag 2 or Reflex, full \n                     textures: the setting that measured best for picture and frame rate together. Saved at the next Play.",
+                )
+                .clicked()
+            {
+                self.apply_best();
+            }
+            card_seen(ui, ui.cursor().top() - top);
+        });
+    }
+
+    /// This machine: processor, card, memory and the upscaling it gets.
+    fn machine_card(&mut self, ui: &mut egui::Ui) {
+        let hw = &self.hw;
+        let cpu = (
+            hw.cpu.name.trim().to_owned(),
+            format!(
+                "{} cores · {} threads",
+                hw.cpu.physical_cores, hw.cpu.logical_processors
+            ),
+        );
+        let gpu = hw.gpu().map_or(("No card found".to_owned(), String::new()), |g| {
+            (g.name.clone(), format!("{} VRAM", hw::gib(g.dedicated_vram)))
+        });
+        let mem = (
+            format!("{} RAM", hw::gib(hw.memory.total_bytes)),
+            format!("{} with page file", hw::gib(hw.memory.commit_limit_bytes)),
+        );
+        let tech = hw.gpu().map_or(("—".to_owned(), String::new()), |g| {
+            let nvidia = g.vendor_id == hw::VENDOR_NVIDIA;
+            if nvidia {
+                ("DLSS · Reflex".to_owned(), "NVIDIA".to_owned())
+            } else {
+                (
+                    g.family.fsr_label().to_owned(),
+                    if g.vendor_id == hw::VENDOR_AMD {
+                        "Anti-Lag 2".to_owned()
+                    } else {
+                        String::new()
+                    },
+                )
+            }
+        });
+        theme::round_card(ui, |ui| {
+            let top = ui.cursor().top();
+            ui.set_min_height(card_min(ui));
+            theme::card_title(ui, "This machine");
+            machine_row(ui, "🔲", "Processor", &cpu.0, &cpu.1);
+            machine_row(ui, "🖥", "Graphics", &gpu.0, &gpu.1);
+            machine_row(ui, "▤", "Memory", &mem.0, &mem.1);
+            machine_row(ui, "◆", "Upscaling", &tech.0, &tech.1);
+            card_seen(ui, ui.cursor().top() - top);
+        });
+    }
+
+    /// Advanced: the test switches, paths and diagnostics; at the right the system, the
+    /// variables and the command.
+    fn advanced_page(&mut self, ui: &mut egui::Ui) {
+        // One column, every card as wide as the page: beside each other the left ones ran under
+        // the right ones.
+        egui::ScrollArea::vertical()
+            .id_salt("advanced")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.quick_card(ui);
+                self.extra_card(ui);
+                self.system_fold(ui);
+                self.variables_card(ui);
+                self.command_card(ui);
+                self.paths_fold(ui);
+                self.diagnostics_fold(ui);
+            });
+    }
+
+    /// What needs a look before or after a start: what blocks it, the plan's warnings, this
+    /// PC's, the last exit, and the game's output.
+    fn launch_bar(&mut self, ui: &mut egui::Ui) {
+        let blockers = session::launch_blockers(&self.d);
+        let running = self.game.is_some();
+        let first = !self.cache_filled();
+        let pc = crate::recommend::pc_warnings(&self.hw);
+        let anything = !blockers.is_empty()
+            || !self.d.plan.warnings.is_empty()
+            || !pc.is_empty()
+            || !self.game_log.is_empty()
+            || self.game_exit.is_some()
+            || (first && !running);
+        if !anything {
+            return;
+        }
+        theme::card(ui, |ui| {
             for b in &blockers {
-                ui.label(RichText::new(format!("✖ cannot launch: {b}")).color(RED));
+                ui.add(egui::Label::new(RichText::new(format!("✖ cannot start: {b}")).color(RED)).wrap());
+            }
+            if first && !running {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "● First start: every pipeline is compiled before you can play (5-15 min, the counter at \
+                             the top of the game's window). Leave it running.",
+                        )
+                        .color(ORANGE),
+                    )
+                    .wrap(),
+                );
+            }
+            for w in &pc {
+                ui.add(egui::Label::new(RichText::new(format!("⚠ {w}")).color(YELLOW)).wrap());
+            }
+            if let Some(code) = self.game_exit {
+                ui.label(
+                    RichText::new(format!("Last exit {}", exit_text(code)))
+                        .small()
+                        .color(if code == Some(0) { GREEN } else { ORANGE }),
+                );
             }
             if !self.d.plan.warnings.is_empty() {
                 let id = ui.make_persistent_id("warnings");
@@ -1041,7 +1912,11 @@ impl LauncherApp {
                     {
                         st.toggle(ui);
                     }
-                    if ui.add(theme::small("Copy")).on_hover_text("Copy the whole output").clicked() {
+                    if ui
+                        .add(theme::small("Copy"))
+                        .on_hover_text("Copy the whole output")
+                        .clicked()
+                    {
                         ui.ctx().copy_text(self.game_log.join("\n"));
                         self.message = Some(("Game output copied.".into(), GREEN));
                     }
@@ -1052,52 +1927,6 @@ impl LauncherApp {
                 st.show_body_unindented(ui, |ui| log_view(ui, "gamelog", &self.game_log, 200.0));
             }
         });
-    }
-
-    fn state_chips(&mut self, ui: &mut egui::Ui) {
-        // The runtime's cache: the first start fills it.
-        let (t, c) = if self.cache_filled() {
-            ("✔ Pipelines cached".to_owned(), GREEN)
-        } else {
-            ("● First start ahead".to_owned(), ORANGE)
-        };
-        if chip(ui, &t, c, true)
-            .on_hover_text(format!(
-                "The runtime's cache: {}\nClick for the first start page (and importing a cache).",
-                self.d.facts.paths.cache_dir.display()
-            ))
-            .clicked()
-        {
-            self.tab = Tab::FirstStart;
-        }
-        // Paths.
-        let checks = self.path_checks();
-        let bad = checks.iter().filter(|c| matches!(c, Check::Bad(_))).count();
-        let warn = checks.iter().filter(|c| matches!(c, Check::Warn(_))).count();
-        let (t, c) = match (bad, warn) {
-            (0, 0) => ("✔ Paths".to_owned(), GREEN),
-            (0, w) => (format!("⚠ Paths ({w})"), YELLOW),
-            (b, _) => (format!("✖ {b} path problem{}", if b == 1 { "" } else { "s" }), RED),
-        };
-        let tip = checks.iter().map(Check::text).collect::<Vec<_>>().join("\n");
-        if chip(ui, &t, c, true)
-            .on_hover_text(format!("{tip}\nClick to open Paths."))
-            .clicked()
-        {
-            self.reveal_paths = true;
-        }
-        // What the profile came to.
-        let d = &self.d.plan.decisions;
-        let mut profile = vec![d.console.name().to_owned()];
-        if let Some(mb) = d.stream_budget {
-            profile.push(format!("stream {mb} MB"));
-        }
-        profile.push(match self.user.frame_rate {
-            0 => "fps: game menu".to_owned(),
-            n => format!("{n} fps"),
-        });
-        chip(ui, &profile.join(" · "), WHITE, false)
-            .on_hover_text("What the settings come to for this PC (auto resolved).");
     }
 }
 
@@ -1121,14 +1950,16 @@ impl LauncherApp {
         };
         let budget_res = match d.stream_budget {
             Some(mb) => format!("--stream-budget {mb}"),
-            None if self.user.stream_budget == BudgetChoice::Auto && self.d.facts.start.contains_key("stream_budget") => {
+            None if self.user.stream_budget == BudgetChoice::Auto
+                && self.d.facts.start.contains_key("stream_budget") =>
+            {
                 "the game menu's start option".to_owned()
             }
             None => format!("the console's own ({} MB)", d.console.own_stream_budget()),
         };
         let u = &mut self.user;
         theme::card(ui, |ui| {
-            theme::heading(ui, "Play");
+            theme::heading(ui, "Quick settings");
             setting_row(ui, "Console", |ui| {
                 segmented(
                     ui,
@@ -1140,10 +1971,21 @@ impl LauncherApp {
                 resolved(ui, console_res);
             });
             setting_row(ui, "Stream budget", |ui| {
-                segmented(ui, &mut u.stream_budget, &BudgetChoice::ALL, BudgetChoice::label, BudgetChoice::hint);
+                segmented(
+                    ui,
+                    &mut u.stream_budget,
+                    &BudgetChoice::ALL,
+                    BudgetChoice::label,
+                    BudgetChoice::hint,
+                );
                 if u.stream_budget == BudgetChoice::Custom {
                     ui.add_space(6.0);
-                    ui.add(egui::DragValue::new(&mut u.stream_budget_mb).range(500..=6236).speed(50.0).suffix(" MB"));
+                    ui.add(
+                        egui::DragValue::new(&mut u.stream_budget_mb)
+                            .range(500..=6236)
+                            .speed(50.0)
+                            .suffix(" MB"),
+                    );
                 }
                 resolved(ui, budget_res);
             });
@@ -1163,10 +2005,16 @@ impl LauncherApp {
                 );
             });
             setting_row(ui, "Window", |ui| {
-                segmented(ui, &mut u.display_mode, &DisplayChoice::ALL, DisplayChoice::label, |c| match c {
-                    DisplayChoice::Game => "Not set: as the game menu (F10) left it; Alt+Enter switches in game.",
-                    _ => "VICTORYX_DISPLAY_MODE at the start.",
-                });
+                segmented(
+                    ui,
+                    &mut u.display_mode,
+                    &DisplayChoice::ALL,
+                    DisplayChoice::label,
+                    |c| match c {
+                        DisplayChoice::Game => "Not set: as the game menu (F10) left it; Alt+Enter switches in game.",
+                        _ => "VICTORYX_DISPLAY_MODE at the start.",
+                    },
+                );
             });
             setting_row(ui, "Perf overlay", |ui| {
                 segmented(ui, &mut u.perf_overlay, &Pick::ALL, Pick::label, |p| match p {
@@ -1177,13 +2025,19 @@ impl LauncherApp {
             // Input apart from the picture: a gap, as between the menu's groups.
             ui.add_space(12.0);
             setting_row(ui, "Button prompts", |ui| {
-                segmented(ui, &mut u.prompts, &PromptsChoice::ALL, PromptsChoice::label, |p| match p {
-                    PromptsChoice::Game => "Not set: the game menu's start option (F10).",
-                    PromptsChoice::Auto => {
-                        "Key caps without a pad, PlayStation symbols with a DualSense, else Xbox (the default)."
-                    }
-                    _ => "VICTORYX_PROMPTS: these pictures whatever is plugged in.",
-                });
+                segmented(
+                    ui,
+                    &mut u.prompts,
+                    &PromptsChoice::ALL,
+                    PromptsChoice::label,
+                    |p| match p {
+                        PromptsChoice::Game => "Not set: the game menu's start option (F10).",
+                        PromptsChoice::Auto => {
+                            "Key caps without a pad, PlayStation symbols with a DualSense, else Xbox (the default)."
+                        }
+                        _ => "VICTORYX_PROMPTS: these pictures whatever is plugged in.",
+                    },
+                );
             });
             setting_row(ui, "DualSense", |ui| {
                 segmented(ui, &mut u.ds_triggers, &Pick::ALL, Pick::label, |p| match p {
@@ -1294,28 +2148,29 @@ impl LauncherApp {
                     count.push_str(&format!(" · {bad} not understood"));
                 }
                 ui.label(RichText::new(count).small().color(if bad > 0 { RED } else { FAINT }));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if can_undo {
-                        undo = ui.add(theme::button("Undo clear")).clicked();
-                    } else {
-                        clear = ui
-                            .add_enabled(has_text, theme::button("Clear"))
-                            .on_hover_text("Remove every line (Undo brings them back)")
-                            .clicked();
-                    }
-                    copy = ui
-                        .add_enabled(has_text, theme::button("Copy"))
-                        .on_hover_text("Copy every line")
+            });
+            // The buttons on a row of their own: beside the heading they ran over it in a narrow window.
+            ui.horizontal(|ui| {
+                paste = ui
+                    .add(theme::button("Paste"))
+                    .on_hover_text(
+                        "Add the clipboard's lines at the end; a variable already in the list is replaced in \
+                         place. Takes NAME=value, set NAME=value, $env:NAME=\"value\" and PowerShell's \
+                         @{NAME='value'}. Ctrl+V in the box works too.",
+                    )
+                    .clicked();
+                copy = ui
+                    .add_enabled(has_text, theme::button("Copy"))
+                    .on_hover_text("Copy every line")
+                    .clicked();
+                if can_undo {
+                    undo = ui.add(theme::button("Undo clear")).clicked();
+                } else {
+                    clear = ui
+                        .add_enabled(has_text, theme::button("Clear"))
+                        .on_hover_text("Remove every line (Undo brings them back)")
                         .clicked();
-                    paste = ui
-                        .add(theme::button("Paste"))
-                        .on_hover_text(
-                            "Add the clipboard's lines at the end; a variable already in the list is replaced in \
-                             place. Takes NAME=value, set NAME=value, $env:NAME=\"value\" and PowerShell's \
-                             @{NAME='value'}. Ctrl+V in the box works too.",
-                        )
-                        .clicked();
-                });
+                }
             });
             ui.add(
                 egui::Label::new(
@@ -1470,8 +2325,7 @@ impl LauncherApp {
                     .selected_text("found…")
                     .show_ui(ui, |ui| {
                         for r in self.runtimes.clone() {
-                            if theme::option(ui, p.runtime_exe.as_ref() == Some(&r), r.display().to_string())
-                                .clicked()
+                            if theme::option(ui, p.runtime_exe.as_ref() == Some(&r), r.display().to_string()).clicked()
                             {
                                 self.user.runtime_exe = Some(r);
                             }
@@ -1504,7 +2358,14 @@ impl LauncherApp {
 
         if self.hw.gpu().is_some_and(|g| g.vendor_id == crate::hw::VENDOR_NVIDIA) {
             let disc_dlss = settings::discover_dlss(beside.as_deref());
-            path_row(ui, "DLSS folder (VICTORYX_DLSS_PATH)", &mut self.user.dlss_dir, disc_dlss.as_ref(), true, None);
+            path_row(
+                ui,
+                "DLSS folder (VICTORYX_DLSS_PATH)",
+                &mut self.user.dlss_dir,
+                disc_dlss.as_ref(),
+                true,
+                None,
+            );
             check_label(ui, &check_dlss(p.dlss_dir.as_deref()).0);
             ui.add(
                 egui::Label::new(
@@ -1620,7 +2481,8 @@ impl LauncherApp {
                     row(
                         ui,
                         "Stream budget",
-                        d.stream_budget.map_or("the console's own".into(), |mb| format!("{mb} MB")),
+                        d.stream_budget
+                            .map_or("the console's own".into(), |mb| format!("{mb} MB")),
                     );
                 });
             if !plan.notes.is_empty() {
@@ -1657,7 +2519,7 @@ impl LauncherApp {
                 });
             });
             ui.horizontal(|ui| {
-                let w = (ui.available_width() - 150.0).max(120.0);
+                let w = (ui.available_width() - 190.0).max(120.0);
                 ui.add(
                     egui::TextEdit::singleline(var_filter)
                         .hint_text("Filter: name, value, group or why")
@@ -1666,10 +2528,18 @@ impl LauncherApp {
                 if !var_filter.is_empty() && ui.small_button("✖").on_hover_text("Clear the filter").clicked() {
                     var_filter.clear();
                 }
-                if ui.add(theme::small("Expand")).on_hover_text("Open every group").clicked() {
+                if ui
+                    .add(theme::small("Expand"))
+                    .on_hover_text("Open every group")
+                    .clicked()
+                {
                     set_all = Some(true);
                 }
-                if ui.add(theme::small("Collapse")).on_hover_text("Close every group").clicked() {
+                if ui
+                    .add(theme::small("Collapse"))
+                    .on_hover_text("Close every group")
+                    .clicked()
+                {
                     set_all = Some(false);
                 }
             });
@@ -1853,7 +2723,12 @@ impl LauncherApp {
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(cache.display().to_string()).small().monospace().color(FAINT));
+                        ui.label(
+                            RichText::new(cache.display().to_string())
+                                .small()
+                                .monospace()
+                                .color(FAINT),
+                        );
                         if ui.add(theme::small("Open")).clicked() {
                             let _ = std::fs::create_dir_all(&cache);
                             if let Err(e) = std::process::Command::new("explorer.exe").arg(&cache).spawn() {
@@ -1939,7 +2814,10 @@ impl LauncherApp {
             .color(YELLOW),
         );
         ui.horizontal(|ui| {
-            if ui.add_enabled(can, theme::button_in("Delete and rebuild", RED)).clicked() {
+            if ui
+                .add_enabled(can, theme::button_in("Delete and rebuild", RED))
+                .clicked()
+            {
                 self.rebuild_confirm = false;
                 let cache = self.d.facts.paths.cache_dir.clone();
                 self.message = Some(match crate::gamedata::clear_compiled(&cache) {
@@ -1977,7 +2855,10 @@ impl LauncherApp {
         ui.add_space(4.0);
         let root = self.install_folder_row(ui);
         let cache = self.d.facts.paths.cache_dir.clone();
-        let items = root.as_ref().map_err(Clone::clone).and_then(|r| crate::gamedata::cache_import(r, &cache));
+        let items = root
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|r| crate::gamedata::cache_import(r, &cache));
         if let (Ok(_), Err(e)) = (&root, &items) {
             check_label(ui, &Check::Bad(e.clone()));
         }
@@ -1985,10 +2866,13 @@ impl LauncherApp {
         let can = items.is_ok() && !self.copying() && self.game.is_none();
         let go = ui
             .horizontal(|ui| {
-                ui.add_enabled(can, theme::primary("Import cache", 18.0).min_size(egui::vec2(170.0, 32.0)))
-                    .on_disabled_hover_text("Pick an earlier install that has a cache folder, and close the game.")
-                    .on_hover_text(format!("Copies its cache\\ into {}", cache.display()))
-                    .clicked()
+                ui.add_enabled(
+                    can,
+                    theme::primary("Import cache", 18.0).min_size(egui::vec2(170.0, 32.0)),
+                )
+                .on_disabled_hover_text("Pick an earlier install that has a cache folder, and close the game.")
+                .on_hover_text(format!("Copies its cache\\ into {}", cache.display()))
+                .clicked()
             })
             .inner;
         if go && let Ok(items) = items {
@@ -2004,18 +2888,13 @@ impl LauncherApp {
             .show(ui, |ui| {
                 theme::card(ui, |ui| {
                     theme::heading(ui, "Contact");
-                    ui.label(
-                        RichText::new("Updates, new builds and help are on Telegram.")
-                            .color(MUTED),
-                    );
+                    ui.label(RichText::new("Updates, new builds and help are on Telegram.").color(MUTED));
                     ui.add_space(6.0);
                     egui::Grid::new("contact-links")
                         .num_columns(3)
                         .spacing([12.0, 8.0])
                         .show(ui, |ui| {
-                            for (what, url) in [
-                                ("Updates channel", settings::TELEGRAM_CHANNEL),
-                            ] {
+                            for (what, url) in [("Updates channel", settings::TELEGRAM_CHANNEL)] {
                                 ui.label(RichText::new(what).color(LABEL));
                                 ui.label(RichText::new(url).monospace().color(WHITE));
                                 ui.horizontal(|ui| {
@@ -2062,7 +2941,10 @@ impl LauncherApp {
 
     fn open_link(&mut self, url: &str) {
         if let Err(e) = settings::open_in_browser(url) {
-            self.message = Some((format!("Could not open the browser ({e}): open {url} yourself."), ORANGE));
+            self.message = Some((
+                format!("Could not open the browser ({e}): open {url} yourself."),
+                ORANGE,
+            ));
         }
     }
 
@@ -2118,7 +3000,11 @@ impl LauncherApp {
                             .iter()
                             .filter_map(|i| i.from.file_name().map(|n| n.to_string_lossy().into_owned()))
                             .collect();
-                        ui.label(RichText::new(format!("copies: {}", names.join(", "))).small().color(MUTED));
+                        ui.label(
+                            RichText::new(format!("copies: {}", names.join(", ")))
+                                .small()
+                                .color(MUTED),
+                        );
                     }
                     Err(e) if root.is_ok() => check_label(ui, &Check::Bad(e.clone())),
                     Err(_) => {}
@@ -2178,48 +3064,52 @@ impl LauncherApp {
         let mut go = None;
         let title = format!("Getting started · {} of {GUIDE_PAGES}", page + 1);
         let shown = egui::Window::new(title.as_str())
-        .id(egui::Id::unique("walkthrough"))
-        .title_bar(false)
-        .frame(theme::dialog_frame(ctx))
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(540.0)
-        .show(ctx, |ui| {
-            ui.set_width(540.0);
-            theme::dialog_title(ui, &title);
-            match page {
-                0 => self.guide_welcome(ui),
-                1 => self.guide_paths(ui),
-                GUIDE_FIRST_START => self.guide_first_start(ui),
-                3 => self.guide_settings(ui),
-                _ => self.guide_play(ui),
-            }
-            ui.add_space(10.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.add(theme::button("Close")).on_hover_text("Open it again with Guide, top right.").clicked() {
-                    close = true;
+            .id(egui::Id::unique("walkthrough"))
+            .title_bar(false)
+            .frame(theme::dialog_frame(ctx))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(540.0)
+            .show(ctx, |ui| {
+                ui.set_width(540.0);
+                theme::dialog_title(ui, &title);
+                match page {
+                    0 => self.guide_welcome(ui),
+                    1 => self.guide_paths(ui),
+                    GUIDE_FIRST_START => self.guide_first_start(ui),
+                    3 => self.guide_settings(ui),
+                    _ => self.guide_play(ui),
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let last = page + 1 == GUIDE_PAGES;
-                    let label = if last { "Done" } else { "Next ▶" };
+                ui.add_space(10.0);
+                ui.separator();
+                ui.horizontal(|ui| {
                     if ui
-                        .add(theme::primary(label, 17.0).min_size(egui::vec2(110.0, 28.0)))
+                        .add(theme::button("Close"))
+                        .on_hover_text("Open it again with Guide, top right.")
                         .clicked()
                     {
-                        if last {
-                            close = true;
-                        } else {
-                            go = Some(page + 1);
+                        close = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let last = page + 1 == GUIDE_PAGES;
+                        let label = if last { "Done" } else { "Next ▶" };
+                        if ui
+                            .add(theme::primary(label, 17.0).min_size(egui::vec2(110.0, 28.0)))
+                            .clicked()
+                        {
+                            if last {
+                                close = true;
+                            } else {
+                                go = Some(page + 1);
+                            }
                         }
-                    }
-                    if page > 0 && ui.add(theme::button("◀ Back")).clicked() {
-                        go = Some(page - 1);
-                    }
+                        if page > 0 && ui.add(theme::button("◀ Back")).clicked() {
+                            go = Some(page - 1);
+                        }
+                    });
                 });
             });
-        });
         theme::dialog_edge(ctx, shown.as_ref().map(|s| &s.response));
         if close {
             self.guide = None;
@@ -2237,7 +3127,10 @@ impl LauncherApp {
              this launcher). The launcher finds your files, picks the console and memory settings for your graphics \
              card, and starts the game the known-stable way.",
         );
-        guide_text(ui, "Four short steps: your paths, the first start, the settings, and playing.");
+        guide_text(
+            ui,
+            "Four short steps: your paths, the first start, the settings, and playing.",
+        );
     }
 
     fn guide_paths(&mut self, ui: &mut egui::Ui) {
@@ -2259,8 +3152,8 @@ impl LauncherApp {
         }
         ui.add_space(4.0);
         if ui.add(theme::button("Open Paths")).clicked() {
-            self.tab = Tab::Launch;
             self.reveal_paths = true;
+            self.tab = Tab::Advanced;
         }
     }
 
@@ -2299,8 +3192,16 @@ impl LauncherApp {
         ui.add_space(4.0);
         let u = &self.user;
         let rows = [
-            ("Console: auto", u.console == ConsoleChoice::Auto, "Series S on a card under 12 GB"),
-            ("Stream budget: auto", u.stream_budget == BudgetChoice::Auto, "lower on a card with less memory"),
+            (
+                "Console: auto",
+                u.console == ConsoleChoice::Auto,
+                "Series S on a card under 12 GB",
+            ),
+            (
+                "Stream budget: auto",
+                u.stream_budget == BudgetChoice::Auto,
+                "lower on a card with less memory",
+            ),
             ("Frame-rate cap: 60", u.frame_rate == 60, "the default"),
             ("Intro video: skipped", !u.intro_video, "straight to the game"),
         ];
@@ -2382,4 +3283,257 @@ impl LauncherApp {
                 });
             });
     }
+}
+
+// ---------------------------------------------------------------------------
+// Fix problems.
+
+impl LauncherApp {
+    fn problems_page(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("problems")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                theme::card(ui, |ui| {
+                    theme::heading(ui, "What goes wrong?");
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Pick the fix for what you see: it applies at the next Play. Leave the rest as they \
+                                 are; each is off until picked.",
+                            )
+                            .color(MUTED),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    for fix in crate::problems::FIXES.iter().filter(|f| !f.expert) {
+                        self.fix_row(ui, fix);
+                    }
+                });
+                theme::card(ui, |ui| {
+                    theme::heading(ui, "Expert");
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Only if you know you need them, or a report asked for them.").color(ORANGE),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    for fix in crate::problems::FIXES.iter().filter(|f| f.expert) {
+                        self.fix_row(ui, fix);
+                    }
+                });
+                theme::card(ui, |ui| {
+                    theme::heading(ui, "Report a problem");
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "One zip with the newest run logs, the game's and the launcher's settings and a page \
+                                 about this PC, your user and computer names taken out. Send it with what happened.",
+                            )
+                            .color(MUTED),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::primary("Zip logs for a report", 17.0)).clicked() {
+                            self.zip_report();
+                        }
+                        let logs = crate::state::logs_dir();
+                        if ui.add(theme::button("Open logs folder")).clicked()
+                            && let Err(e) = std::process::Command::new("explorer.exe").arg(&logs).spawn()
+                        {
+                            self.message = Some((format!("Could not open {}: {e}", logs.display()), ORANGE));
+                        }
+                        let n = crate::problems::active_count(&self.user);
+                        if ui
+                            .add_enabled(n > 0, theme::button("Reset every fix"))
+                            .on_hover_text("Every fix back to its default (nothing set).")
+                            .clicked()
+                        {
+                            self.user.fixes.clear();
+                            self.message = Some(("Every fix is back to its default.".into(), GREEN));
+                        }
+                    });
+                });
+            });
+    }
+
+    /// A fix: the symptom, what it does, its values as joined buttons.
+    fn fix_row(&mut self, ui: &mut egui::Ui, fix: &'static crate::problems::Fix) {
+        let picked = crate::problems::picked(&self.user, fix);
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(300.0, 24.0), Sense::hover());
+            ui.painter().text(
+                rect.left_center(),
+                egui::Align2::LEFT_CENTER,
+                fix.symptom,
+                egui::FontId::proportional(14.0),
+                if picked.is_some() { WHITE } else { theme::LILAC },
+            );
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let mut set: Option<Option<&str>> = None;
+            if choice_button(ui, fix.default, picked.is_none()).clicked() {
+                set = Some(None);
+            }
+            for (label, v) in fix.choices {
+                if choice_button(ui, label, picked == Some(*v)).clicked() {
+                    set = Some(Some(*v));
+                }
+            }
+            if let Some(s) = set {
+                match s {
+                    None => {
+                        self.user.fixes.remove(fix.key);
+                    }
+                    Some(v) => {
+                        self.user.fixes.insert(fix.key.to_owned(), v.to_owned());
+                    }
+                }
+                if fix.rebuild && s != picked {
+                    self.message = Some((
+                        "Changed: every shader is translated again at the next start (a longer wait once).".into(),
+                        YELLOW,
+                    ));
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(0.0);
+            let text = format!("{}  ({})", fix.help, fix.env);
+            ui.add(egui::Label::new(RichText::new(text).small().color(MUTED)).wrap());
+        });
+        ui.add_space(3.0);
+        theme::row_line(ui);
+        ui.add_space(4.0);
+    }
+
+    fn zip_report(&mut self) {
+        let mut about = String::from("VictoryX report\n\n");
+        about.push_str(&format!("launcher: {}\n\n", settings::build_text()));
+        for (k, v) in hw::summary(&self.hw) {
+            about.push_str(&format!("{k}: {v}\n"));
+        }
+        about.push_str("\nThe start:\n");
+        about.push_str(&self.d.plan.preview());
+        let runtime_dir = self.d.facts.paths.runtime_exe.as_deref().and_then(|p| p.parent());
+        match crate::report::write(&self.d.facts.paths.data_dir, runtime_dir, &about) {
+            Ok(p) => {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(format!("/select,{}", p.display()))
+                    .spawn();
+                self.message = Some((format!("Report zip written: {}", p.display()), GREEN));
+            }
+            Err(e) => self.message = Some((format!("Report zip not written: {e}"), RED)),
+        }
+    }
+
+    /// The "Best" preset (`recommend::best`) as unsaved game settings, saved at the next Play.
+    fn apply_best(&mut self) {
+        let data = self.d.facts.paths.data_dir.clone();
+        let mut n = 0;
+        for (k, v) in crate::recommend::best(&self.hw) {
+            if self.game_page.propose(&data, k, v) {
+                n += 1;
+            }
+        }
+        self.message = Some((
+            if n == 0 {
+                "Already on the Best preset.".to_owned()
+            } else {
+                format!("Best preset: {n} game settings changed (see Game settings); saved at the next Play.")
+            },
+            GREEN,
+        ));
+    }
+
+    /// "Recommended for my PC": the game settings for this card as unsaved changes on the Game
+    /// settings page (saved at the next Play), the console and stream budget on auto, 60 fps.
+    fn apply_recommended(&mut self) {
+        self.user.console = ConsoleChoice::Auto;
+        self.user.stream_budget = BudgetChoice::Auto;
+        self.user.frame_rate = 60;
+        self.rederive();
+        let series_s = self.d.plan.decisions.console == crate::profile::Console::SeriesS;
+        let data = self.d.facts.paths.data_dir.clone();
+        let mut n = 0;
+        for (k, v) in crate::recommend::settings(&self.hw, series_s) {
+            if self.game_page.propose(&data, k, v) {
+                n += 1;
+            }
+        }
+        self.message = Some((
+            if n == 0 {
+                "Already as recommended for this PC.".to_owned()
+            } else {
+                format!(
+                    "Recommended for this PC: {n} game settings changed (see Game settings); saved at the next Play."
+                )
+            },
+            GREEN,
+        ));
+    }
+}
+
+/// One of a row of joined choice buttons: the chosen one white with black letters.
+fn choice_button(ui: &mut egui::Ui, label: &str, sel: bool) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(label.to_uppercase())
+                .font(theme::cond(15.0))
+                .color(if sel { theme::INK } else { theme::LILAC }),
+        )
+        .fill(if sel { WHITE } else { theme::CONTROL })
+        .stroke(Stroke::new(1.0, if sel { WHITE } else { theme::LINE }))
+        .corner_radius(CornerRadius::ZERO)
+        .min_size(egui::vec2(34.0, 0.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The Play cards' height: the tallest card's content last frame, so that all three end level.
+fn card_min(ui: &egui::Ui) -> f32 {
+    ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::NULL.with(CARD_H))).unwrap_or(0.0)
+}
+
+/// Notes a card's own content height for the next frame's [`card_min`].
+fn card_seen(ui: &egui::Ui, h: f32) {
+    ui.ctx().data_mut(|d| {
+        let next = d.get_temp::<f32>(egui::Id::NULL.with(CARD_H_NEXT)).unwrap_or(0.0);
+        d.insert_temp(egui::Id::NULL.with(CARD_H_NEXT), next.max(h));
+    });
+}
+
+/// Starts a frame's measuring: last frame's tallest becomes the height to fill.
+fn card_frame_start(ui: &egui::Ui) {
+    let changed = ui.ctx().data_mut(|d| {
+        let mut changed = false;
+        if let Some(h) = d.get_temp::<f32>(egui::Id::NULL.with(CARD_H_NEXT)).filter(|h| *h > 0.0)
+            && d.get_temp::<f32>(egui::Id::NULL.with(CARD_H)) != Some(h)
+        {
+            d.insert_temp(egui::Id::NULL.with(CARD_H), h);
+            changed = true;
+        }
+        d.insert_temp(egui::Id::NULL.with(CARD_H_NEXT), 0.0f32);
+        changed
+    });
+    if changed {
+        ui.ctx().request_repaint();
+    }
+}
+
+const CARD_H: u64 = 0x5643_4152_445f_4831;
+const CARD_H_NEXT: u64 = 0x5643_4152_445f_4832;
+
+/// The narrowest window (in points at zoom 1) that keeps the Play page's layout: the sidebar,
+/// the poster with PLAY GAME on it and the three cards side by side. Narrower, all is zoomed out.
+const LAYOUT_WIDTH: f32 = 1600.0;
+
+/// The user's own poster picture, if they put one beside the launcher's settings:
+/// `hero.png`, `hero.jpg` or `hero.jpeg` in %LOCALAPPDATA%\VictoryX.
+fn own_banner() -> Option<PathBuf> {
+    let dir = settings::app_dir();
+    ["hero.png", "hero.jpg", "hero.jpeg"].iter().map(|n| dir.join(n)).find(|p| p.is_file())
 }

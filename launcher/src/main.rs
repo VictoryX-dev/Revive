@@ -3,17 +3,21 @@
 
 mod app;
 mod extra;
-mod gamepage;
-mod gamesettings;
-mod hw;
-mod gamedata;
 /// The runtime's settings table, compiled from its own source (it has no
 /// dependencies): the Game settings tab is always the runtime's list.
 #[path = "../../runtime/crates/vx-game/src/settings.rs"]
 #[allow(dead_code, clippy::all)]
 mod game_settings_table;
+mod gamedata;
+mod gameinfo;
+mod gamepage;
+mod gamesettings;
+mod hw;
+mod problems;
 mod process;
 mod profile;
+mod recommend;
+mod report;
 mod session;
 mod settings;
 mod shot;
@@ -137,7 +141,11 @@ fn main() -> ExitCode {
         return launch(&overrides);
     }
     let shot = overrides.shot.clone();
-    if (Overrides { shot: None, ..overrides }) != Overrides::default() {
+    if (Overrides {
+        shot: None,
+        ..overrides
+    }) != Overrides::default()
+    {
         eprintln!("--console and --cache-dir go with --print-profile or --launch (the window saves its own choice)");
         return ExitCode::from(2);
     }
@@ -181,7 +189,11 @@ fn print_profile(o: &Overrides) -> ExitCode {
     println!("\n== Paths ({})", settings::settings_path().display());
     let p = &d.facts.paths;
     let show = |o: &Option<std::path::PathBuf>| o.as_ref().map_or("(none)".into(), |p| p.display().to_string());
-    println!("game exe   {}  [{}]", show(&p.game_exe), settings::check_game_exe(p.game_exe.as_deref()).text());
+    println!(
+        "game exe   {}  [{}]",
+        show(&p.game_exe),
+        settings::check_game_exe(p.game_exe.as_deref()).text()
+    );
     println!(
         "runtime    {}  [{}]",
         show(&p.runtime_exe),
@@ -192,15 +204,31 @@ fn print_profile(o: &Overrides) -> ExitCode {
         show(&p.fidelityfx_dir),
         settings::check_fidelityfx(p.fidelityfx_dir.as_deref()).check.text()
     );
-    println!("dlss       {}  [{}]", show(&p.dlss_dir), settings::check_dlss(p.dlss_dir.as_deref()).0.text());
-    println!("data       {}  [{}]", p.data_dir.display(), settings::check_dir(&p.data_dir).text());
-    println!("cache      {}  [{}]", p.cache_dir.display(), settings::check_dir(&p.cache_dir).text());
+    println!(
+        "dlss       {}  [{}]",
+        show(&p.dlss_dir),
+        settings::check_dlss(p.dlss_dir.as_deref()).0.text()
+    );
+    println!(
+        "data       {}  [{}]",
+        p.data_dir.display(),
+        settings::check_dir(&p.data_dir).text()
+    );
+    println!(
+        "cache      {}  [{}]",
+        p.cache_dir.display(),
+        settings::check_dir(&p.cache_dir).text()
+    );
     if let Some(w) = &d.plan.workdir {
         println!("workdir    {}", w.display());
     }
     println!(
         "saves      {}",
-        if gamedata::has_saves(&p.data_dir) { "found" } else { "none yet" }
+        if gamedata::has_saves(&p.data_dir) {
+            "found"
+        } else {
+            "none yet"
+        }
     );
 
     println!("\n== Decisions");
@@ -269,7 +297,14 @@ mod tests {
 
     #[test]
     fn console_and_cache_overrides_for_headless_commands() {
-        let (flags, o) = parse_args(&args(&["--print-profile", "--console", "series-s", "--cache-dir", r"D:\s"])).unwrap();
+        let (flags, o) = parse_args(&args(&[
+            "--print-profile",
+            "--console",
+            "series-s",
+            "--cache-dir",
+            r"D:\s",
+        ]))
+        .unwrap();
         assert_eq!(flags, vec!["--print-profile"]);
         assert_eq!(o.console, Some(settings::ConsoleChoice::SeriesS));
         let user = o.apply(UserSettings::default());
@@ -279,9 +314,21 @@ mod tests {
         assert_eq!(o.console, Some(settings::ConsoleChoice::SeriesX));
         let (_, o) = parse_args(&args(&["--launch"])).unwrap();
         assert_eq!(o, Overrides::default());
-        assert!(parse_args(&args(&["--console"])).unwrap_err().contains("--console needs"));
-        assert!(parse_args(&args(&["--console", "series-z"])).unwrap_err().contains("series-z"));
+        assert!(
+            parse_args(&args(&["--console"]))
+                .unwrap_err()
+                .contains("--console needs")
+        );
+        assert!(
+            parse_args(&args(&["--console", "series-z"]))
+                .unwrap_err()
+                .contains("series-z")
+        );
         // The pre-build of the earlier runtime is gone.
-        assert!(parse_args(&args(&["--pretranslate"])).unwrap_err().contains("unknown argument"));
+        assert!(
+            parse_args(&args(&["--pretranslate"]))
+                .unwrap_err()
+                .contains("unknown argument")
+        );
     }
 }

@@ -350,9 +350,12 @@ pub static SWITCHES: &[Switch] = &[
         "the runtime's shaders and pipelines (VictoryX's own folder)",
         |c| path(Some(&c.facts.paths.cache_dir))
     ),
-    row!("VICTORYX_DATA_DIR", Paths, "the game's saves, settings and storage", |c| {
-        path(Some(&c.facts.paths.data_dir))
-    }),
+    row!(
+        "VICTORYX_DATA_DIR",
+        Paths,
+        "the game's saves, settings and storage",
+        |c| { path(Some(&c.facts.paths.data_dir)) }
+    ),
     row!(
         "VICTORYX_FRAME_RATE",
         Display,
@@ -387,9 +390,12 @@ pub static SWITCHES: &[Switch] = &[
     // cache is per program, so victory.exe in a new folder finds it empty; pipelines the runtime
     // would leave to their first draw were then compiled in the world and the game stalled
     // for seconds a frame until its watchdog stopped it (runtime/crates/vx-gpu/src/pipeline/blobs.rs).
-    row!("VICTORYX_WARM_FROM_BLOBS", Paths, "every pipeline made at the menu, so none is compiled in play", |_c| {
-        Some("1".to_owned())
-    }),
+    row!(
+        "VICTORYX_WARM_FROM_BLOBS",
+        Paths,
+        "every pipeline made at the menu, so none is compiled in play",
+        |_c| { Some("1".to_owned()) }
+    ),
     row!(
         "VICTORYX_PERF_OVERLAY",
         Overlay,
@@ -487,6 +493,16 @@ pub fn plan(hw: &HardwareInfo, user: &UserSettings, facts: &Facts) -> LaunchPlan
                 why: sw.why.to_owned(),
             });
         }
+    }
+    // The fixes picked on the Fix problems page.
+    for (fix, v) in crate::problems::active(user) {
+        env.insert(fix.env.to_owned(), v.to_owned());
+        rows.push(PlanRow {
+            name: fix.env.to_owned(),
+            value: v.to_owned(),
+            group: "fixes",
+            why: format!("fix: {}", fix.symptom.to_lowercase()),
+        });
     }
     // The user's own variables win.
     for (k, v) in &user.extra_env {
@@ -596,8 +612,14 @@ mod tests {
                 "VICTORYX_WARM_FROM_BLOBS"
             ]
         );
-        assert_eq!(env(&p, "VICTORYX_CACHE_DIR").as_deref(), Some(r"C:\L\VictoryX\game\cache"));
-        assert_eq!(env(&p, "VICTORYX_DATA_DIR").as_deref(), Some(r"C:\L\VictoryX\game\data"));
+        assert_eq!(
+            env(&p, "VICTORYX_CACHE_DIR").as_deref(),
+            Some(r"C:\L\VictoryX\game\cache")
+        );
+        assert_eq!(
+            env(&p, "VICTORYX_DATA_DIR").as_deref(),
+            Some(r"C:\L\VictoryX\game\data")
+        );
         assert_eq!(env(&p, "VICTORYX_FRAME_RATE").as_deref(), Some("60"));
         assert_eq!(env(&p, "VICTORYX_FSR_PATH").as_deref(), Some(r"E:\VictoryX\fidelityfx"));
         assert_eq!(env(&p, "VICTORYX_DS_TRIGGERS").as_deref(), Some("1"));

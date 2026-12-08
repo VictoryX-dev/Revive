@@ -26,6 +26,7 @@ mod crash;
 mod detour;
 mod hooks;
 pub mod prepare;
+pub mod ps5_rumble;
 /// The title's task-queue function calls ours first, for the benchmark
 /// harness (`VICTORYX_BENCH`); applied only with it.
 pub mod queue_hook;
@@ -40,6 +41,7 @@ mod thunks;
 mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
+pub mod vehicle_notch;
 mod windows;
 
 pub use crash::{

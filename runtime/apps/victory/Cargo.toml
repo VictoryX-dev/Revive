@@ -14,6 +14,9 @@ vx-loader.workspace = true
 vx-hle.workspace = true
 vx-shader = { workspace = true, features = ["host"] }
 vx-game.workspace = true
+# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+vx-gpu.workspace = true
+mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 iced-x86.workspace = true
@@ -29,6 +32,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [
     "vx-core/diagnostics",
+    "vx-gpu/diagnostics",
     "vx-hle/diagnostics",
     "vx-loader/diagnostics",
     "vx-shader/diagnostics",

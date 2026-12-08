@@ -16,6 +16,8 @@
 
 mod font;
 pub mod perf;
+mod painted;
+pub mod panels;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -254,6 +256,11 @@ pub fn hide() {
     take_away(Place::Middle);
 }
 
+/// Shows in the corner, from the next present on, the picture `painter` paints.
+pub(crate) fn show_painted_in_corner(painter: Painter) {
+    put_content(Place::Corner, Content::Painted(painter));
+}
+
 /// Shows `panel` in the top left corner from the next present on, in place
 /// of the one shown there.
 pub(crate) fn show_in_corner(panel: Panel) {
@@ -323,20 +330,20 @@ impl Look {
 }
 
 // VictoryX's look (launcher/src/theme.rs): near-black surfaces, the brand red for the frame and
-// the row picked, cool blue for values.
-const BACKGROUND: [u8; 3] = [13, 13, 17];
+// the row picked, white for values.
+const BACKGROUND: [u8; 3] = [11, 11, 12];
 const BORDER: [u8; 3] = [226, 18, 36];
-const TITLE_BAND: [u8; 3] = [21, 21, 27];
-const SELECTED_BAND: [u8; 3] = [96, 14, 22];
-const RULE: [u8; 3] = [44, 44, 54];
-const MARK: [u8; 3] = [242, 242, 246];
+const TITLE_BAND: [u8; 3] = [20, 20, 22];
+const SELECTED_BAND: [u8; 3] = [74, 8, 15];
+const RULE: [u8; 3] = [40, 40, 43];
+const MARK: [u8; 3] = [246, 246, 246];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [242, 242, 246],
-        Tone::Text => [214, 216, 224],
-        Tone::Dim => [150, 152, 164],
-        Tone::Value => [242, 242, 246],
+        Tone::Heading => [246, 246, 246],
+        Tone::Text => [214, 214, 218],
+        Tone::Dim => [150, 150, 155],
+        Tone::Value => [246, 246, 246],
         Tone::Fixed => [255, 96, 86],
         Tone::Now => [132, 204, 148],
         Tone::Later => [212, 170, 112],
@@ -1123,7 +1130,7 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
+            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1165,12 +1172,13 @@ mod copy {
         }
         let at = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (d.inset, d.inset),
+            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
             Place::Top => ((width - f.Width) / 2, d.inset),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
     }
+
 }
 
 #[cfg(test)]

@@ -1,44 +1,48 @@
-//! The launcher's look: the in-game settings menu's (F10; its painting is in
-//! runtime/crates/vx-hle/src/settings/look.rs). A near-black ground with a faint red glow at
-//! the top right, white text, the mark's red for accents and what is on, condensed capitals
-//! (Bahnschrift SemiBold Condensed) for the title, tabs, headings and buttons over Verdana, the
-//! row under the pointer a light grey gradient with dark letters. No blue. State keeps the
-//! in-game overlay's colours: green ready, yellow working, orange attention, red error.
+//! The launcher's look, VictoryX's own: black, red and white. A flat near-black ground, a
+//! black sidebar, solid dark panels; heavy condensed capitals (Impact) for the name, the pages,
+//! headings and buttons over Segoe UI; everything that leans leans the same way, as a slash
+//! (the mark's own angle): the big button, the picked page, the heading tags, the red bands.
+//! White is what is chosen, red is what acts and what is on. No blue, no purple, no gradients.
+//! State keeps the in-game overlay's colours: green ready, yellow working, orange attention,
+//! red error.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Color32, CornerRadius, FontFamily, FontId, Margin, Mesh, Pos2, Rect, Response, RichText, Sense, Shape,
-    Stroke, TextStyle, Theme, Vec2, Visuals, epaint::text::VariationCoords, pos2, text::LayoutJob, vec2,
+    self, Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, Response, RichText, Sense, Shape, Stroke,
+    TextStyle, Theme, Vec2, Visuals, pos2, text::LayoutJob, vec2,
 };
 
 const fn c([r, g, b]: [u8; 3]) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-// The ground: the menu's gradient, by its corners.
-pub const GROUND_TL: Color32 = c([24, 24, 31]);
-pub const GROUND_TR: Color32 = c([52, 18, 24]);
-pub const GROUND_BL: Color32 = c([13, 13, 17]);
-pub const GROUND_BR: Color32 = c([13, 13, 17]);
-
-// Solid grounds: the icon's and, under the gradient, the window's.
-pub const GRAPH_BG: Color32 = c([8, 8, 11]);
-pub const BG: Color32 = c([13, 13, 17]);
+// Grounds.
+/// The window, behind everything.
+pub const BG: Color32 = c([11, 11, 12]);
+/// The sidebar and the icon's ground.
+pub const GRAPH_BG: Color32 = c([3, 3, 3]);
+/// A panel (card, dialog).
+pub const PANEL: Color32 = c([20, 20, 22]);
+/// A panel's outline and the lines between rows.
+pub const LINE: Color32 = c([40, 40, 43]);
+/// A control at rest (an unchosen choice).
+pub const CONTROL: Color32 = c([30, 30, 33]);
 
 // The mark.
 pub const BRAND: Color32 = c([226, 18, 36]);
-pub const BRAND_DIM: Color32 = c([96, 14, 22]);
+pub const BRAND_HOT: Color32 = c([246, 44, 60]);
+pub const BRAND_DEEP: Color32 = c([160, 10, 26]);
 
 // Text.
-pub const WHITE: Color32 = c([242, 242, 246]);
-/// The far end of the picked row's gradient (it starts at white).
-pub const LILAC: Color32 = c([168, 170, 182]);
-/// Letters on white or the light gradient.
-pub const INK: Color32 = c([13, 13, 17]);
-pub const MUTED: Color32 = c([150, 152, 164]);
-pub const FAINT: Color32 = c([98, 100, 112]);
+pub const WHITE: Color32 = c([246, 246, 246]);
+/// Light grey: identifiers, unchosen choices.
+pub const LILAC: Color32 = c([190, 190, 194]);
+/// Letters on white.
+pub const INK: Color32 = c([8, 8, 8]);
+pub const MUTED: Color32 = c([150, 150, 155]);
+pub const FAINT: Color32 = c([98, 98, 104]);
 /// Variable names and other identifiers: light grey, so they part from the white values.
 pub const LABEL: Color32 = LILAC;
 
@@ -52,7 +56,10 @@ pub const RED: Color32 = c([255, 96, 86]);
 pub const BAR_FILL_LO: Color32 = LILAC;
 pub const BAR_FILL_HI: Color32 = BRAND;
 
-/// White laid over the ground, `a` of 255: the menu's see-through tabs, lines and panels.
+/// How far everything leans: x moved per unit of height (the slash).
+pub const LEAN: f32 = 0.27;
+
+/// White laid over the ground, `a` of 255: see-through lines and fills.
 pub fn veil(a: u8) -> Color32 {
     Color32::from_white_alpha(a)
 }
@@ -62,7 +69,7 @@ pub fn shade(a: u8) -> Color32 {
     Color32::from_black_alpha(a)
 }
 
-/// The condensed face: the title, tabs, headings, buttons and key hints.
+/// The display face: the name, pages, headings, buttons and key hints.
 pub fn condensed() -> FontFamily {
     FontFamily::Name("condensed".into())
 }
@@ -83,9 +90,9 @@ fn system_font(file: &str) -> Option<Vec<u8>> {
         .filter(|b| b.len() > 1024)
 }
 
-/// The bundled fonts, with the menu's faces in front when Windows has them: Verdana for the
-/// text, Bahnschrift SemiBold Condensed (the variable Bahnschrift at weight 600, width 75) for
-/// the "condensed" family. Without them both families are the bundled text fonts.
+/// The bundled fonts, with Windows' faces in front when it has them: Segoe UI for the text,
+/// Impact for the "condensed" display family. Without them both families are the bundled
+/// text fonts.
 fn font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     // Hack right after Ubuntu-Light in the text family: Ubuntu-Light has no arrows or geometric
@@ -96,26 +103,30 @@ fn font_definitions() -> egui::FontDefinitions {
     {
         p.insert(1.min(p.len()), "Hack".to_owned());
     }
-    let mut cond_chain = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    if let Some(bytes) = system_font("bahnschrift.ttf") {
-        // Set a little lower: its capitals (all it shows) sit high in its line.
+    let mut cond_chain = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(bytes) = system_font("impact.ttf") {
+        // Impact's capitals sit high in its line: a little lower.
         let tweak = egui::FontTweak {
-            coords: VariationCoords::new([(b"wght", 600.0), (b"wdth", 75.0)]),
-            y_offset_factor: 0.07,
+            y_offset_factor: 0.04,
             ..Default::default()
         };
-        fonts
-            .font_data
-            .insert("Bahnschrift".into(), Arc::new(egui::FontData::from_owned(bytes).tweak(tweak)));
-        cond_chain.insert(0, "Bahnschrift".into());
+        fonts.font_data.insert(
+            "Impact".into(),
+            Arc::new(egui::FontData::from_owned(bytes).tweak(tweak)),
+        );
+        cond_chain.insert(0, "Impact".into());
     }
     fonts.families.insert(condensed(), cond_chain);
-    if let Some(bytes) = system_font("verdana.ttf") {
+    if let Some(bytes) = system_font("segoeui.ttf") {
         fonts
             .font_data
-            .insert("Verdana".into(), Arc::new(egui::FontData::from_owned(bytes)));
+            .insert("Segoe UI".into(), Arc::new(egui::FontData::from_owned(bytes)));
         if let Some(p) = fonts.families.get_mut(&FontFamily::Proportional) {
-            p.insert(0, "Verdana".into());
+            p.insert(0, "Segoe UI".into());
         }
     }
     fonts
@@ -124,48 +135,50 @@ fn font_definitions() -> egui::FontDefinitions {
 pub fn apply(ctx: &egui::Context) {
     let mut v = Visuals::dark();
     v.panel_fill = BG;
-    v.window_fill = c([19, 19, 24]);
-    v.window_stroke = Stroke::new(1.0, veil(34));
+    v.window_fill = PANEL;
+    v.window_stroke = Stroke::new(1.0, LINE);
     v.window_corner_radius = CornerRadius::ZERO;
     v.menu_corner_radius = CornerRadius::ZERO;
-    v.extreme_bg_color = shade(120);
-    v.text_edit_bg_color = Some(shade(110));
-    v.faint_bg_color = veil(6);
+    v.extreme_bg_color = c([6, 6, 7]);
+    v.text_edit_bg_color = Some(c([6, 6, 7]));
+    v.faint_bg_color = veil(5);
     v.code_bg_color = GRAPH_BG;
     v.hyperlink_color = WHITE;
     v.warn_fg_color = YELLOW;
     v.error_fg_color = RED;
-    v.selection.bg_fill = BRAND_DIM;
+    v.selection.bg_fill = BRAND_DEEP;
     v.selection.stroke = Stroke::new(1.0, WHITE);
     v.text_cursor.stroke = Stroke::new(2.0, BRAND);
     let r = CornerRadius::ZERO;
     let w = &mut v.widgets;
     // Labels, separators, frames.
-    w.noninteractive.bg_fill = veil(8);
-    w.noninteractive.weak_bg_fill = veil(8);
-    w.noninteractive.bg_stroke = Stroke::new(1.0, veil(30));
-    w.noninteractive.fg_stroke = Stroke::new(1.0, c([206, 207, 216]));
+    w.noninteractive.bg_fill = PANEL;
+    w.noninteractive.weak_bg_fill = PANEL;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, c([214, 214, 218]));
     w.noninteractive.corner_radius = r;
-    // Buttons at rest: outlined, see-through.
-    w.inactive.bg_fill = veil(16);
-    w.inactive.weak_bg_fill = veil(8);
-    w.inactive.bg_stroke = Stroke::new(1.0, veil(56));
+    // Buttons at rest: dark, outlined in grey.
+    w.inactive.bg_fill = CONTROL;
+    w.inactive.weak_bg_fill = CONTROL;
+    w.inactive.bg_stroke = Stroke::new(1.0, c([62, 62, 66]));
     w.inactive.fg_stroke = Stroke::new(1.0, WHITE);
     w.inactive.corner_radius = r;
-    w.hovered.bg_fill = veil(40);
-    w.hovered.weak_bg_fill = veil(26);
+    // Under the pointer: outlined in white.
+    w.hovered.bg_fill = c([40, 40, 44]);
+    w.hovered.weak_bg_fill = c([40, 40, 44]);
     w.hovered.bg_stroke = Stroke::new(1.0, WHITE);
     w.hovered.fg_stroke = Stroke::new(1.0, WHITE);
     w.hovered.corner_radius = r;
     w.hovered.expansion = 0.0;
-    w.active.bg_fill = BRAND_DIM;
-    w.active.weak_bg_fill = BRAND_DIM;
-    w.active.bg_stroke = Stroke::new(1.0, BRAND);
+    // Pressed: the red.
+    w.active.bg_fill = BRAND;
+    w.active.weak_bg_fill = BRAND;
+    w.active.bg_stroke = Stroke::new(1.0, BRAND_HOT);
     w.active.fg_stroke = Stroke::new(1.0, WHITE);
     w.active.corner_radius = r;
     w.active.expansion = 0.0;
-    w.open.bg_fill = veil(26);
-    w.open.weak_bg_fill = veil(26);
+    w.open.bg_fill = c([40, 40, 44]);
+    w.open.weak_bg_fill = c([40, 40, 44]);
     w.open.bg_stroke = Stroke::new(1.0, WHITE);
     w.open.fg_stroke = Stroke::new(1.0, WHITE);
     w.open.corner_radius = r;
@@ -175,13 +188,13 @@ pub fn apply(ctx: &egui::Context) {
     ctx.style_mut_of(Theme::Dark, |s| {
         s.text_styles.insert(TextStyle::Heading, cond(22.0));
         s.text_styles
-            .insert(TextStyle::Body, FontId::new(12.5, FontFamily::Proportional));
+            .insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
         s.text_styles
-            .insert(TextStyle::Button, FontId::new(12.5, FontFamily::Proportional));
+            .insert(TextStyle::Button, FontId::new(13.0, FontFamily::Proportional));
         s.text_styles
             .insert(TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace));
         s.text_styles
-            .insert(TextStyle::Small, FontId::new(11.0, FontFamily::Proportional));
+            .insert(TextStyle::Small, FontId::new(11.5, FontFamily::Proportional));
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(10.0, 3.0);
         s.spacing.interact_size.y = 24.0;
@@ -189,103 +202,105 @@ pub fn apply(ctx: &egui::Context) {
     });
 }
 
-/// Mixes two colours, `t` of the way from `a` to `b`.
-fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
-    let m = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
-    Color32::from_rgba_premultiplied(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()), m(a.a(), b.a()))
+/// `rect` leaning as a slash: its top moved right and its bottom left by `lean` of its height
+/// each, so that it keeps its width at its middle.
+pub fn slanted(rect: Rect, lean: f32) -> Vec<Pos2> {
+    let s = rect.height() * lean / 2.0;
+    vec![
+        pos2(rect.left() + s, rect.top()),
+        pos2(rect.right() + s, rect.top()),
+        pos2(rect.right() - s, rect.bottom()),
+        pos2(rect.left() - s, rect.bottom()),
+    ]
 }
 
-/// The menu's ground over the whole window: its corners' colours blended across, the red glow
-/// at the top right.
-pub fn paint_ground(ctx: &egui::Context) {
+/// A filled slash-leaning block.
+pub fn slab(painter: &egui::Painter, rect: Rect, fill: Color32) {
+    painter.add(Shape::convex_polygon(slanted(rect, LEAN), fill, Stroke::NONE));
+}
+
+/// The window's ground: flat near-black, and at the top right two red slashes, a wide one
+/// and a thin one beside it, cut off by the window's edge (not behind the Play page's large mark).
+pub fn paint_ground(ctx: &egui::Context, slashes: bool) {
     let rect = ctx.content_rect();
-    let (nx, ny) = (32u32, 24u32);
-    let mut mesh = Mesh::default();
-    for j in 0..=ny {
-        let t = j as f32 / ny as f32;
-        let (l, r) = (mix(GROUND_TL, GROUND_BL, t), mix(GROUND_TR, GROUND_BR, t));
-        for i in 0..=nx {
-            let u = i as f32 / nx as f32;
-            mesh.colored_vertex(rect.lerp_inside(vec2(u, t)), mix(l, r, u));
-        }
+    let p = ctx.layer_painter(egui::LayerId::background());
+    p.rect_filled(rect, 0.0, BG);
+    if !slashes {
+        return;
     }
-    for j in 0..ny {
-        for i in 0..nx {
-            let a = j * (nx + 1) + i;
-            let b = a + nx + 1;
-            mesh.add_triangle(a, a + 1, b);
-            mesh.add_triangle(a + 1, b + 1, b);
-        }
-    }
-    ctx.layer_painter(egui::LayerId::background()).add(Shape::mesh(mesh));
+    let h = 72.0;
+    let wide = Rect::from_min_size(pos2(rect.right() - 70.0, rect.top() - 2.0), vec2(110.0, h));
+    p.add(Shape::convex_polygon(slanted(wide, 0.9), BRAND, Stroke::NONE));
+    let thin = Rect::from_min_size(pos2(rect.right() - 112.0, rect.top() - 2.0), vec2(12.0, h));
+    p.add(Shape::convex_polygon(slanted(thin, 0.9), BRAND_DEEP, Stroke::NONE));
 }
 
-/// A rectangle shaded from `left` to `right` (the picked row's white to light grey).
-pub fn gradient(painter: &egui::Painter, rect: Rect, left: Color32, right: Color32) {
-    painter.add(gradient_shape(rect, left, right));
-}
-
-pub fn gradient_shape(rect: Rect, left: Color32, right: Color32) -> Shape {
-    let mut m = Mesh::default();
-    m.colored_vertex(rect.left_top(), left);
-    m.colored_vertex(rect.right_top(), right);
-    m.colored_vertex(rect.left_bottom(), left);
-    m.colored_vertex(rect.right_bottom(), right);
-    m.add_triangle(0, 1, 2);
-    m.add_triangle(1, 3, 2);
-    Shape::mesh(m)
-}
-
-/// The row under the pointer, as the menu's picked row: the light grey gradient.
-pub fn paint_picked(painter: &egui::Painter, rect: Rect) {
-    gradient(painter, rect, WHITE, LILAC);
-}
-
+/// The picked row (under the pointer): a little lighter, a red bar at its left.
 pub fn picked_shape(rect: Rect) -> Shape {
-    gradient_shape(rect, WHITE, LILAC)
+    Shape::Vec(vec![
+        Shape::rect_filled(rect, 0.0, c([34, 34, 37])),
+        Shape::rect_filled(
+            Rect::from_min_max(rect.min, pos2(rect.left() + 3.0, rect.bottom())),
+            0.0,
+            BRAND,
+        ),
+    ])
 }
 
-/// A heading as the menu's: condensed capitals in white.
+/// A heading: a small red slash, then the words in the display face.
 pub fn heading(ui: &mut egui::Ui, text: &str) {
     ui.add_space(1.0);
-    ui.label(RichText::new(text.to_uppercase()).font(cond(21.0)).color(WHITE));
-    ui.add_space(1.0);
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(9.0, 20.0), Sense::hover());
+        slab(ui.painter(), rect.shrink2(vec2(0.0, 1.0)), BRAND);
+        ui.add_space(3.0);
+        ui.label(RichText::new(text.to_uppercase()).font(cond(22.0)).color(WHITE));
+    });
+    ui.add_space(2.0);
 }
 
-/// A panel around a block of related controls: a little lighter than the ground, with the
-/// performance panel's red edge at its left.
+/// A panel around a block of related controls: solid dark, a thin outline, a short red bar
+/// along its top at the left.
 pub fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     let shown = card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         add(ui);
     });
     red_edge(ui, shown.response.rect);
-    ui.add_space(10.0);
+    ui.add_space(12.0);
 }
 
 pub fn card_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(veil(8))
-        .stroke(Stroke::new(1.0, veil(18)))
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, LINE))
         .inner_margin(Margin {
-            left: 17,
-            right: 13,
-            top: 9,
-            bottom: 11,
+            left: 18,
+            right: 14,
+            top: 11,
+            bottom: 12,
         })
 }
 
-/// The performance panel's red edge along the left of `rect`.
+/// The panel's mark: a short red bar along the top of `rect` at its left, its end cut as a slash.
 pub fn red_edge(ui: &egui::Ui, rect: Rect) {
-    ui.painter()
-        .rect_filled(Rect::from_min_max(rect.min, pos2(rect.left() + 3.0, rect.bottom())), 0.0, BRAND);
+    top_bar(ui.painter(), rect);
 }
 
-/// A dialog's frame: the solid dark panel, a thin light outline, the shadow.
+fn top_bar(painter: &egui::Painter, rect: Rect) {
+    let (x, y, w, h) = (rect.left(), rect.top(), 64.0_f32.min(rect.width()), 3.0);
+    painter.add(Shape::convex_polygon(
+        vec![pos2(x, y), pos2(x + w + h, y), pos2(x + w, y + h), pos2(x, y + h)],
+        BRAND,
+        Stroke::NONE,
+    ));
+}
+
+/// A dialog's frame: the solid panel, a thin outline, the shadow.
 pub fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::window(&ctx.global_style())
-        .fill(c([19, 19, 24]))
-        .stroke(Stroke::new(1.0, veil(34)))
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, c([58, 58, 62])))
         .corner_radius(0)
         .inner_margin(Margin {
             left: 22,
@@ -295,8 +310,7 @@ pub fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
         })
 }
 
-/// A dialog's title, as the performance panel's: the mark and the words in condensed capitals
-/// over a red line.
+/// A dialog's title: the mark and the words in the display face over a red line.
 pub fn dialog_title(ui: &mut egui::Ui, text: &str) {
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(36.0, 18.0), Sense::hover());
@@ -305,21 +319,19 @@ pub fn dialog_title(ui: &mut egui::Ui, text: &str) {
         ui.label(RichText::new(text.to_uppercase()).font(cond(24.0)).color(WHITE));
     });
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, BRAND.gamma_multiply(0.9));
+    ui.painter().rect_filled(rect, 0.0, BRAND);
     ui.add_space(8.0);
 }
 
-/// The performance panel's red edge along a dialog's left side, once it is shown.
+/// The panel's red bar on a dialog, once it is shown.
 pub fn dialog_edge(ctx: &egui::Context, shown: Option<&Response>) {
     if let Some(r) = shown {
-        let rect = r.rect;
-        ctx.layer_painter(r.layer_id)
-            .rect_filled(Rect::from_min_max(rect.min, pos2(rect.left() + 3.0, rect.bottom())), 0.0, BRAND);
+        top_bar(&ctx.layer_painter(r.layer_id), r.rect);
     }
 }
 
-/// The red button (LAUNCH, Import, Save): white condensed capitals centred on the brand red;
-/// grey and see-through while it cannot be pressed.
+/// The big button (PLAY, Import, Save): a white slash with black capitals; red with white
+/// ones under the pointer; grey while it cannot be pressed.
 pub fn primary(text: &str, size: f32) -> Primary {
     Primary {
         text: text.to_uppercase(),
@@ -344,30 +356,25 @@ impl Primary {
 impl egui::Widget for Primary {
     fn ui(self, ui: &mut egui::Ui) -> Response {
         let enabled = ui.is_enabled();
-        let galley = ui
-            .painter()
-            .layout_no_wrap(self.text.clone(), cond(self.size), if enabled { WHITE } else { MUTED });
-        let size = (galley.size() + vec2(self.size * 1.4, self.size * 0.5)).max(self.min);
-        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-        if ui.is_rect_visible(rect) {
+        let galley = ui.painter().layout_no_wrap(self.text.clone(), cond(self.size), WHITE);
+        let size = (galley.size() + vec2(self.size * 1.6, self.size * 0.55)).max(self.min);
+        // Room for the lean on both sides.
+        let lean = size.y * LEAN / 2.0;
+        let (outer, resp) = ui.allocate_exact_size(size + vec2(lean * 2.0, 0.0), Sense::click());
+        let rect = outer.shrink2(vec2(lean, 0.0));
+        if ui.is_rect_visible(outer) {
             let p = ui.painter();
-            if enabled {
-                let fill = if resp.is_pointer_button_down_on() {
-                    c([186, 14, 30])
-                } else if resp.hovered() {
-                    c([240, 36, 52])
-                } else {
-                    BRAND
-                };
-                p.rect_filled(rect, 0.0, fill);
-                if resp.hovered() {
-                    p.rect_stroke(rect, 0.0, Stroke::new(1.0, WHITE), egui::StrokeKind::Inside);
-                }
+            let (fill, ink) = if !enabled {
+                (c([44, 44, 48]), MUTED)
+            } else if resp.is_pointer_button_down_on() {
+                (BRAND_DEEP, WHITE)
+            } else if resp.hovered() {
+                (BRAND, WHITE)
             } else {
-                p.rect_filled(rect, 0.0, veil(12));
-                p.rect_stroke(rect, 0.0, Stroke::new(1.0, veil(30)), egui::StrokeKind::Inside);
-            }
-            p.galley(rect.center() - galley.size() / 2.0, galley, WHITE);
+                (WHITE, INK)
+            };
+            p.add(Shape::convex_polygon(slanted(rect, LEAN), fill, Stroke::NONE));
+            p.galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, ink);
         }
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &self.text));
         if enabled {
@@ -378,7 +385,7 @@ impl egui::Widget for Primary {
     }
 }
 
-/// Any other button: outlined, see-through, its word in condensed capitals.
+/// Any other button: dark, outlined, its word in the display face.
 pub fn button(text: &str) -> egui::Button<'static> {
     button_in(text, WHITE)
 }
@@ -393,9 +400,9 @@ pub fn small(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_uppercase()).font(cond(14.5)).color(WHITE)).small()
 }
 
-/// The menu's tab strip: each tab a block as wide as its name, both sides leaning as "/"; the
-/// tab shown white with dark letters, the others light and see-through with white ones. A tab
-/// is its name, maybe a count after it, and maybe a coloured dot at its corner. The tab clicked.
+/// A strip of tabs: each its name in the display face, grey; the one shown white over a red
+/// slash under it; under the pointer white. A tab is its name, maybe a count after it, and maybe
+/// a coloured dot at its corner. The tab clicked.
 pub fn tab_strip(
     ui: &mut egui::Ui,
     tabs: &[(&str, Option<String>, Option<Color32>)],
@@ -404,52 +411,33 @@ pub fn tab_strip(
     height: f32,
 ) -> Option<usize> {
     let mut clicked = None;
-    let slant = (height * 0.22).round();
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.add_space(slant / 2.0);
+        ui.spacing_mut().item_spacing.x = 18.0;
         for (i, (name, count, dot)) in tabs.iter().enumerate() {
             let on = i == active;
-            let ink = if on { INK } else { WHITE };
+            let hot_id = ui.make_persistent_id(("tab", *name));
+            let was_hot = ui.ctx().data(|d| d.get_temp::<bool>(hot_id)).unwrap_or(false);
+            let ink = if on || was_hot { WHITE } else { MUTED };
             let mut job = LayoutJob::default();
-            job.append(
-                &name.to_uppercase(),
-                0.0,
-                egui::TextFormat::simple(cond(size), ink),
-            );
+            job.append(&name.to_uppercase(), 0.0, egui::TextFormat::simple(cond(size), ink));
             if let Some(n) = count {
-                job.append(
-                    n,
-                    size * 0.4,
-                    egui::TextFormat::simple(cond(size * 0.8), if on { c([96, 98, 110]) } else { MUTED }),
-                );
+                job.append(n, size * 0.35, egui::TextFormat::simple(cond(size * 0.75), FAINT));
             }
             let galley = ui.painter().layout_job(job);
-            let w = galley.size().x + height * 1.1;
+            let w = galley.size().x + 6.0;
             let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
-            let fill = if on {
-                WHITE
-            } else if resp.hovered() {
-                veil(72)
-            } else {
-                veil(40)
-            };
-            let s = slant / 2.0;
-            ui.painter().add(Shape::convex_polygon(
-                vec![
-                    pos2(rect.left() + s, rect.top()),
-                    pos2(rect.right() + s, rect.top()),
-                    pos2(rect.right() - s, rect.bottom()),
-                    pos2(rect.left() - s, rect.bottom()),
-                ],
-                fill,
-                Stroke::NONE,
-            ));
-            let at = rect.center() - galley.size() / 2.0;
-            ui.painter().galley(at, galley, ink);
+            ui.ctx().data_mut(|d| d.insert_temp(hot_id, resp.hovered()));
+            let p = ui.painter();
+            p.galley(pos2(rect.left() + 3.0, rect.top()), galley, ink);
+            if on {
+                let bar = Rect::from_min_max(
+                    pos2(rect.left() + 2.0, rect.bottom() - 4.0),
+                    pos2(rect.right() - 2.0, rect.bottom()),
+                );
+                slab(p, bar, BRAND);
+            }
             if let Some(d) = dot {
-                ui.painter()
-                    .circle_filled(pos2(rect.right() - 3.0, rect.top() + 6.0), 3.5, *d);
+                p.circle_filled(pos2(rect.right() + 2.0, rect.top() + 5.0), 3.5, *d);
             }
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 clicked = Some(i);
@@ -459,29 +447,33 @@ pub fn tab_strip(
     clicked
 }
 
-/// The menu's foot: a WORD and its key in an outlined box (here a state: `key` in the box,
-/// outlined in `color`).
+/// The foot's state: a WORD and its state in a small block (here `key` in the block, the block
+/// outlined in `color`, filled in it when it is not white).
 pub fn key_hint(ui: &mut egui::Ui, word: &str, key: &str, color: Color32) -> Response {
-    let wg = ui
-        .painter()
-        .layout_no_wrap(word.to_uppercase(), cond(19.0), WHITE);
-    let kg = ui
-        .painter()
-        .layout_no_wrap(key.to_uppercase(), cond(13.0), WHITE);
-    let (gap, box_h): (f32, f32) = (8.0, 21.0);
-    let box_w = kg.size().x + 14.0;
+    let wg = ui.painter().layout_no_wrap(word.to_uppercase(), cond(17.0), MUTED);
+    let kg = ui.painter().layout_no_wrap(key.to_uppercase(), cond(13.0), WHITE);
+    let (gap, box_h): (f32, f32) = (8.0, 20.0);
+    let box_w = kg.size().x + 16.0;
     let size = vec2(wg.size().x + gap + box_w, box_h.max(wg.size().y));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter();
-    p.galley(pos2(rect.left(), rect.center().y - wg.size().y / 2.0), wg, WHITE);
-    let b = Rect::from_min_size(pos2(rect.right() - box_w, rect.center().y - box_h / 2.0), vec2(box_w, box_h));
-    p.rect_stroke(b, 0.0, Stroke::new(1.5, color), egui::StrokeKind::Inside);
+    p.galley(pos2(rect.left(), rect.center().y - wg.size().y / 2.0), wg, MUTED);
+    let b = Rect::from_min_size(
+        pos2(rect.right() - box_w, rect.center().y - box_h / 2.0),
+        vec2(box_w, box_h),
+    );
+    let fill = if color == WHITE {
+        CONTROL
+    } else {
+        color.gamma_multiply(0.22)
+    };
+    p.add(Shape::convex_polygon(slanted(b, LEAN), fill, Stroke::new(1.0, color)));
     p.galley(b.center() - kg.size() / 2.0, kg, WHITE);
     resp
 }
 
-/// A choice in a list (a drop-down's): under the pointer the light grey gradient with dark
-/// letters, the chosen one marked with a red dot.
+/// A choice in a list (a drop-down's): under the pointer red with white letters, the chosen
+/// one marked with a white slash.
 pub fn option(ui: &mut egui::Ui, selected: bool, text: impl Into<String>) -> Response {
     ui.spacing_mut().item_spacing.y = 0.0;
     let font = TextStyle::Body.resolve(ui.style());
@@ -492,25 +484,165 @@ pub fn option(ui: &mut egui::Ui, selected: bool, text: impl Into<String>) -> Res
     let hot = resp.hovered();
     let p = ui.painter();
     if hot {
-        paint_picked(p, rect);
+        p.rect_filled(rect, 0.0, BRAND);
     } else if selected {
-        p.rect_filled(rect, 0.0, veil(22));
+        p.rect_filled(rect, 0.0, c([36, 36, 40]));
     }
     if selected {
-        p.circle_filled(pos2(rect.left() + 9.0, rect.center().y), 3.0, BRAND);
+        let mark = Rect::from_center_size(pos2(rect.left() + 9.0, rect.center().y), vec2(4.0, 12.0));
+        slab(p, mark, WHITE);
     }
     p.galley_with_override_text_color(
         pos2(rect.left() + 20.0, rect.center().y - galley.size().y / 2.0),
         galley,
-        if hot { INK } else { WHITE },
+        WHITE,
     );
     resp
 }
 
-/// A thin line across, as under the menu's rows.
+/// A thin line across, as under the rows.
 pub fn row_line(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, veil(36));
+    ui.painter().rect_filled(rect, 0.0, LINE);
+}
+
+/// The name as a word mark: VICTORY in white, the X in red, in the display face.
+pub fn wordmark(ui: &mut egui::Ui, size: f32) -> Response {
+    let mut job = LayoutJob::default();
+    job.append("VICTORY", 0.0, egui::TextFormat::simple(cond(size), WHITE));
+    job.append("X", 0.0, egui::TextFormat::simple(cond(size), BRAND));
+    ui.label(job)
+}
+
+// ---------------------------------------------------------------------------
+// The Play page's rounded parts: warm dark cards, pills, compact choices.
+
+/// The Play page's cards: a warm near-black.
+pub const CARD: Color32 = c([22, 17, 19]);
+pub const CARD_LINE: Color32 = c([50, 37, 41]);
+
+/// A rounded card filling the width it is given.
+pub fn round_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, CARD_LINE))
+        .corner_radius(14)
+        .inner_margin(Margin::symmetric(22, 18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+}
+
+/// A card's title: a red bar, then the words in the display face.
+pub fn card_title(ui: &mut egui::Ui, text: &str) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(4.0, 24.0), Sense::hover());
+        ui.painter().rect_filled(rect, 1.0, BRAND);
+        ui.add_space(6.0);
+        ui.label(RichText::new(text.to_uppercase()).font(cond(25.0)).color(WHITE));
+    });
+    ui.add_space(8.0);
+}
+
+/// A state pill: a dot and the words in `color`, rounded, outlined in it.
+pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) -> Response {
+    let font = FontId::new(13.5, FontFamily::Proportional);
+    let g = ui.painter().layout_no_wrap(text.to_uppercase(), font, color);
+    let size = vec2(g.size().x + 34.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter();
+    p.rect_filled(rect, 6.0, color.gamma_multiply(0.13));
+    p.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.0, color.gamma_multiply(0.55)),
+        egui::StrokeKind::Inside,
+    );
+    p.circle_filled(pos2(rect.left() + 13.0, rect.center().y), 3.5, color);
+    p.galley(pos2(rect.left() + 23.0, rect.center().y - g.size().y / 2.0), g, color);
+    resp
+}
+
+/// A chip on the poster: an icon and words, rounded, on a dark see-through ground.
+pub fn chip(painter: &egui::Painter, at: Pos2, icon: &str, text: &str) -> Rect {
+    let font = FontId::new(15.0, FontFamily::Proportional);
+    let ig = painter.layout_no_wrap(icon.to_owned(), FontId::new(15.0, FontFamily::Proportional), WHITE);
+    let tg = painter.layout_no_wrap(text.to_owned(), font, WHITE);
+    let rect = Rect::from_min_size(at, vec2(ig.size().x + tg.size().x + 34.0, 36.0));
+    painter.rect_filled(rect, 8.0, Color32::from_black_alpha(150));
+    painter.rect_stroke(rect, 8.0, Stroke::new(1.0, veil(46)), egui::StrokeKind::Inside);
+    let tx = rect.left() + 13.0 + ig.size().x + 8.0;
+    painter.galley(pos2(rect.left() + 13.0, rect.center().y - ig.size().y / 2.0), ig, WHITE);
+    painter.galley(pos2(tx, rect.center().y - tg.size().y / 2.0), tg, WHITE);
+    rect
+}
+
+/// A compact row of choices in a rounded box; the chosen one red. Whether it changed.
+pub fn seg<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    let font = FontId::new(12.5, FontFamily::Proportional);
+    let galleys: Vec<_> = options
+        .iter()
+        .map(|(_, l)| ui.painter().layout_no_wrap(l.to_uppercase(), font.clone(), WHITE))
+        .collect();
+    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 18.0).collect();
+    let size = vec2(widths.iter().sum::<f32>() + 6.0, 30.0);
+    let (outer, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter()
+        .rect_stroke(outer, 6.0, Stroke::new(1.0, CARD_LINE), egui::StrokeKind::Inside);
+    let mut x = outer.left() + 3.0;
+    let mut changed = false;
+    for ((v, _), (g, w)) in options.iter().zip(galleys.into_iter().zip(widths)) {
+        let r = Rect::from_min_size(pos2(x, outer.top() + 3.0), vec2(w, outer.height() - 6.0));
+        let resp = ui.interact(
+            r,
+            ui.make_persistent_id(("seg", x as i32, outer.top() as i32)),
+            Sense::click(),
+        );
+        let on = *value == *v;
+        let p = ui.painter();
+        if on {
+            p.rect_filled(r, 4.0, BRAND);
+        } else if resp.hovered() {
+            p.rect_filled(r, 4.0, veil(14));
+        }
+        let ink = if on || resp.hovered() { WHITE } else { MUTED };
+        p.galley_with_override_text_color(r.center() - g.size() / 2.0, g, ink);
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
+            *value = *v;
+            changed = true;
+        }
+        x += w;
+    }
+    changed
+}
+
+/// A rectangle shaded from `top` to `bottom`.
+pub fn gradient_v(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(rect.left_top(), top);
+    m.colored_vertex(rect.right_top(), top);
+    m.colored_vertex(rect.left_bottom(), bottom);
+    m.colored_vertex(rect.right_bottom(), bottom);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(1, 3, 2);
+    painter.add(Shape::mesh(m));
+}
+
+/// A rectangle shaded from `left` to `right`.
+pub fn gradient_h(painter: &egui::Painter, rect: Rect, left: Color32, right: Color32) {
+    painter.add(gradient_shape(rect, left, right));
+}
+
+pub fn gradient_shape(rect: Rect, left: Color32, right: Color32) -> Shape {
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(rect.left_top(), left);
+    m.colored_vertex(rect.right_top(), right);
+    m.colored_vertex(rect.left_bottom(), left);
+    m.colored_vertex(rect.right_bottom(), right);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(1, 3, 2);
+    Shape::mesh(m)
 }
 
 // ---------------------------------------------------------------------------
@@ -610,7 +742,7 @@ mod tests {
     /// comments included, since profile notes, warnings and reasons are shown as written.
     #[test]
     fn every_character_shown_has_a_glyph() {
-        const SOURCES: [(&str, &str); 15] = [
+        const SOURCES: [(&str, &str); 18] = [
             ("app.rs", include_str!("app.rs")),
             ("extra.rs", include_str!("extra.rs")),
             ("gamepage.rs", include_str!("gamepage.rs")),
@@ -618,10 +750,16 @@ mod tests {
             ("hw.rs", include_str!("hw.rs")),
             ("gamedata.rs", include_str!("gamedata.rs")),
             // The runtime's settings table: its labels and help are shown on the Game settings tab.
-            ("vx-game settings.rs", include_str!("../../runtime/crates/vx-game/src/settings.rs")),
+            (
+                "vx-game settings.rs",
+                include_str!("../../runtime/crates/vx-game/src/settings.rs"),
+            ),
             ("main.rs", include_str!("main.rs")),
             ("process.rs", include_str!("process.rs")),
             ("profile.rs", include_str!("profile.rs")),
+            ("problems.rs", include_str!("problems.rs")),
+            ("recommend.rs", include_str!("recommend.rs")),
+            ("report.rs", include_str!("report.rs")),
             ("session.rs", include_str!("session.rs")),
             ("settings.rs", include_str!("settings.rs")),
             ("shot.rs", include_str!("shot.rs")),
@@ -663,10 +801,10 @@ mod tests {
             [icon.rgba[i], icon.rgba[i + 1], icon.rgba[i + 2]]
         };
         // Corner: ground. Inside the V's left arm: white. Bottom of the X's right leg: red.
-        assert_eq!(px(0, 0), [8, 8, 11]);
+        assert_eq!(px(0, 0), [3, 3, 3]);
         let white = (0..64)
             .flat_map(|y| (0..64).map(move |x| (x, y)))
-            .any(|(x, y)| px(x, y) == [242, 242, 246]);
+            .any(|(x, y)| px(x, y) == [246, 246, 246]);
         let red = (0..64)
             .flat_map(|y| (0..64).map(move |x| (x, y)))
             .any(|(x, y)| px(x, y) == [226, 18, 36]);

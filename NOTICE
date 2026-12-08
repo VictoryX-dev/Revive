@@ -13,9 +13,13 @@ PARTICULAR PURPOSE. See the GNU General Public License for more details.
 
 Modified work
 -------------
-The runtime (runtime/) is larp (https://github.com/gamingwithhomie/larp,
-GPL-3.0-or-later), tag v1.1.12-amd.2 (commit 470523c), imported unchanged on
-2026-12-06 (it replaced v1.1.6-amd, b7ab1fd, imported the same day). larp is itself a modified version of VIctory
+The runtime (runtime/) is larp as LarpCity maintains it
+(https://github.com/larpcity/larp, before that https://github.com/gamingwithhomie/larp;
+GPL-3.0-or-later), tag v1.2.4-amd (commit 15c6efc), imported on 2026-12-07
+(it replaced v1.1.12-amd.2, 470523c, and v1.1.6-amd, b7ab1fd, imported on
+2026-12-06), with fixes cherry-picked from larp-amd
+(https://github.com/iceboerg00/larp-amd, GPL-3.0-or-later, release amd-4.6;
+listed in CREDITS.md). larp is itself a modified version of VIctory
 (https://github.com/Marvisak/VIctory, GPL-3.0-or-later) and draws on Darner
 (GPL-3.0-or-later). The VictoryX contributors changed the runtime after the
 import only where the git history says so: a benchmark harness (off unless

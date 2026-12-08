@@ -60,7 +60,7 @@ pub fn write_png(path: &Path, width: usize, height: usize, rgba: &[u8]) -> std::
     std::fs::write(path, out)
 }
 
-fn crc32(data: &[u8]) -> u32 {
+pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
         crc ^= u32::from(b);
