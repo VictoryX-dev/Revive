@@ -302,9 +302,12 @@ pub(crate) fn holds(layout: u32, access: u32) -> bool {
 /// it back: none for a subresource whose layout holds the access. One in
 /// no layout (the title's last barrier left it UNDEFINED) is taken from
 /// and back to UNDEFINED with no access, as the specification asks.
-pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>) {
-    let mut there = Vec::new();
-    let mut back = Vec::new();
+pub(crate) fn bracket(
+    texture: &crate::resource::HostTexture,
+    access: u32,
+) -> (smallvec::SmallVec<[Texture; 4]>, smallvec::SmallVec<[Texture; 4]>) {
+    let mut there = smallvec::SmallVec::new();
+    let mut back = smallvec::SmallVec::new();
     for (sub, layout) in texture.layouts() {
         if holds(layout, access) {
             continue;

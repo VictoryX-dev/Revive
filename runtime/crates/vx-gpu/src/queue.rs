@@ -176,10 +176,9 @@ pub(crate) fn release_waited() -> [u64; 5] {
 }
 
 /// Whether a queue stands at a wait for a memory value that is not met
-/// ([`release_held`] says so each time it has looked), and the word for the
-/// thread that watches such memory ([`watch_values`]).
-static STANDS_AT_VALUE: (std::sync::Mutex<bool>, std::sync::Condvar) =
-    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+/// ([`release_held`] says so each time it has looked): `0` = no, `1` = yes,
+/// waited on via `WaitOnAddress` by [`watch_values`].
+static STANDS_AT_VALUE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// How often the memory of a value wait a queue stands at is read.
 const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
@@ -202,11 +201,17 @@ const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 fn watch_values() {
     crate::host::frame_thread();
     loop {
-        {
-            let mut stands = lock(&STANDS_AT_VALUE.0);
-            while !*stands {
-                let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-                stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
+        while STANDS_AT_VALUE.load(Ordering::Acquire) == 0 {
+            let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+            let mut zero = 0u8;
+            // SAFETY: `STANDS_AT_VALUE` is a static 1-byte `AtomicU8`.
+            unsafe {
+                windows_sys::Win32::System::Threading::WaitOnAddress(
+                    (&raw const STANDS_AT_VALUE).cast::<std::ffi::c_void>(),
+                    (&raw mut zero).cast::<std::ffi::c_void>(),
+                    size_of::<u8>(),
+                    windows_sys::Win32::System::Threading::INFINITE,
+                );
             }
         }
         std::thread::sleep(VALUE_WATCH);
@@ -235,12 +240,13 @@ fn watch_values() {
 /// Says whether a queue stands at an unmet wait for a memory value
 /// ([`STANDS_AT_VALUE`]), and starts the thread that watches for it.
 fn stands_at_value(stands: bool) {
-    let mut now = lock(&STANDS_AT_VALUE.0);
-    if *now == stands {
+    let next = u8::from(stands);
+    if STANDS_AT_VALUE.load(Ordering::Acquire) == next {
         return;
     }
-    *now = stands;
-    drop(now);
+    if STANDS_AT_VALUE.swap(next, Ordering::AcqRel) == next {
+        return;
+    }
     if stands {
         static WATCHER: std::sync::Once = std::sync::Once::new();
         WATCHER.call_once(|| {
@@ -248,7 +254,12 @@ fn stands_at_value(stands: bool) {
                 tracing::warn!(error = %e, "queues: no thread to watch the memory values they wait for");
             }
         });
-        STANDS_AT_VALUE.1.notify_one();
+        // SAFETY: `STANDS_AT_VALUE` is a static 1-byte `AtomicU8`.
+        unsafe {
+            windows_sys::Win32::System::Threading::WakeByAddressSingle(
+                (&raw const STANDS_AT_VALUE).cast::<std::ffi::c_void>(),
+            );
+        }
     }
 }
 
