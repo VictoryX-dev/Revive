@@ -1307,10 +1307,10 @@ impl LauncherApp {
         let can = blockers.is_empty() && !running;
         let first = !self.cache_filled();
         let info = self.game_info();
-        // A picture of the user's own beside the settings (hero.png or .jpg) goes before the
-        // game's splash, and is shown whole.
+        // The picture: only one the user put beside the settings (hero.png or .jpg), shown whole;
+        // without it the poster is its dark ground alone, for everyone the same.
         let own = own_banner();
-        let tex = self.hero_texture(ui.ctx(), own.as_deref().or(info.splash.as_deref()));
+        let tex = self.hero_texture(ui.ctx(), own.as_deref());
         let w = ui.available_width();
         // Too narrow for PLAY GAME beside the words: it goes under the poster.
         let narrow = w < 1180.0;
@@ -1321,7 +1321,7 @@ impl LauncherApp {
         p.rect_filled(rect, 18.0, ground);
         // The picture at the right: the top of the splash, around its left middle, where key
         // art keeps its faces (no name of the art is assumed: a crop of any picture).
-        if let (Some(t), true) = (&tex, own.is_some()) {
+        if let Some(t) = &tex {
             // The whole poster, covered (cut to its shape, the cut kept right of the middle).
             let [tw, th] = t.size().map(|v| v as f32);
             let (ia, ra) = (tw / th, rect.width() / rect.height());
@@ -1340,29 +1340,6 @@ impl LauncherApp {
             theme::gradient_h(&p, side, Color32::from_rgba_premultiplied(14, 9, 11, 190), Color32::TRANSPARENT);
             let foot = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - h * 0.5), rect.max);
             theme::gradient_v(&p, foot, Color32::TRANSPARENT, Color32::from_rgba_premultiplied(14, 9, 11, 215));
-        } else if let Some(t) = &tex {
-            let [tw, th] = t.size().map(|v| v as f32);
-            let area = egui::Rect::from_min_max(egui::pos2(rect.left() + w * 0.34, rect.top()), rect.max);
-            let aspect = area.width() / area.height();
-            let uw = 0.48_f32;
-            let uh = (uw * tw / aspect / th).min(1.0);
-            let u0 = 0.18_f32.min(1.0 - uw);
-            let uv = egui::Rect::from_min_size(egui::pos2(u0, 0.015), egui::vec2(uw, uh));
-            let mut mesh = egui::Mesh::with_texture(t.id());
-            mesh.add_rect_with_uv(area, uv, Color32::WHITE);
-            p.add(egui::Shape::mesh(mesh));
-            // Faded into the ground at its left and towards the foot.
-            let fade = egui::Rect::from_min_max(area.left_top(), egui::pos2(area.left() + w * 0.26, area.bottom()));
-            theme::gradient_h(&p, fade, ground, Color32::TRANSPARENT);
-            let foot = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - h * 0.5), rect.max);
-            theme::gradient_v(
-                &p,
-                foot,
-                Color32::TRANSPARENT,
-                Color32::from_rgba_premultiplied(14, 9, 11, 235),
-            );
-        } else {
-            theme::paint_city(&p, rect.shrink(1.0), 7, 0.5);
         }
         p.rect_stroke(rect, 18.0, Stroke::new(1.0, theme::CARD_LINE), egui::StrokeKind::Inside);
 
