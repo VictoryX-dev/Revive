@@ -26,7 +26,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::ops::{Deref, DerefMut};
-use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
@@ -35,6 +34,7 @@ use vx_formats::bcpack::{self, Tables};
 use vx_gpu::mips::Destination;
 
 mod destinations;
+mod io;
 mod stats;
 mod store;
 
@@ -53,8 +53,6 @@ const FACTORY: Guid = Guid::new(
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
-/// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
-const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
 const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
 
@@ -135,13 +133,15 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         return E_INVALIDARG;
     }
     // Goes through `files`, so paths on our virtual drives work too.
+    // Open with `FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS` so concurrent
+    // worker reads on the same archive never serialize on NT's `FileObject->Lock`.
     let handle = super::files::CreateFileW(
         path,
         GENERIC_READ,
         FILE_SHARE_READ,
         std::ptr::null(),
         OPEN_EXISTING,
-        0,
+        io::ASYNC_FILE_FLAGS,
         std::ptr::null_mut(),
     );
     // SAFETY: the title passes a NUL-terminated path.
@@ -1370,17 +1370,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .file;
-    let mut done = 0;
-    loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
-    }
+    io::read_exact_at(file, out, request.offset).map_err(|error| from_win32(&error))
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how

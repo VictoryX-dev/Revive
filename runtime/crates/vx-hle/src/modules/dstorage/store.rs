@@ -572,6 +572,7 @@ impl Reader {
             self.open = OpenOptions::new()
                 .read(true)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(super::io::ASYNC_FILE_FLAGS)
                 .open(path)
                 .ok()
                 .map(|file| (path.to_path_buf(), file));
@@ -685,7 +686,7 @@ impl Wanted<'_> {
             if record.len() < need {
                 record.resize(need, 0);
             }
-            let ok = read_all_at(file, &mut record[..need], loc.offset).is_ok();
+            let ok = super::io::read_exact_at(file, &mut record[..need], loc.offset).is_ok();
             (record, Some(ok))
         });
         let Some(read) = read else {
