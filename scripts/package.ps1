@@ -51,8 +51,9 @@ param(
     [switch]$WithMsvcRuntime,
     [string]$MsvcRuntimeDir,
     # SDL3's gamepad library (SDL3.dll and its LICENSE.txt, from the official SDL release's
-    # SDL3-<version>-win32-x64.zip): the runtime reads the DualSense and DualShock 4 through it
-    # (vx-hle gameinput/sdl.rs); without it those pads are not seen.
+    # SDL3-<version>-win32-x64.zip): the runtime reads the pads XInput does not see through it
+    # (Switch Pro, 8BitDo, generic; vx-hle gameinput/sdl.rs). PlayStation pads are read over
+    # HID either way, for their adaptive triggers and light bar.
     [switch]$WithSdl,
     [string]$SdlDir = $env:VICTORYX_SDL_DIR
 )

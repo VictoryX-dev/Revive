@@ -1,6 +1,7 @@
 //! `gameinput.dll`: input devices from the host. Gamepads (host slots 0-3)
 //! come from SDL3 when its DLL is there and starts (`sdl`: XInput's pads
-//! and the DualShock 4 and DualSense too), else from XInput (`host`);
+//! and the others it knows), else from XInput (`host`); PlayStation pads from
+//! the HID reader either way (`playstation`), while it is on;
 //! while none is connected, the keyboard drives one
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
@@ -1792,6 +1793,45 @@ mod host {
         }
     }
 
+    /// The native PlayStation HID pads now, into `cache` (asked once per poll, at slot 0).
+    /// Shared with the SDL source, which leaves those pads to the HID reader so that
+    /// their adaptive triggers, light bar and haptics get the title's effects.
+    pub(super) fn playstation_refresh(cache: &mut Vec<(u64, PadState)>) {
+        if super::playstation::mode() == super::playstation::Mode::Off {
+            cache.clear();
+        } else {
+            super::playstation::pads_into(cache);
+        }
+    }
+
+    /// `slot` has a pad from the main source: no PlayStation HID pad is routed there.
+    pub(super) fn playstation_slot_taken(slot: usize) {
+        ps_slot(slot, u64::MAX);
+    }
+
+    /// The PlayStation HID pad for `slot`, which the main source left empty.
+    pub(super) fn playstation_pad(slot: usize, cache: &[(u64, PadState)]) -> Option<PadState> {
+        if let Some((ps_id, ps_pad)) =
+            super::playstation::hid_for_slot(slot, cache, |i| PS_SLOT_IDS[i].load(Ordering::Relaxed))
+        {
+            ps_slot(slot, ps_id);
+            ACTIVITY.observe(slot, &ps_pad, now());
+            return Some(ps_pad);
+        }
+        ps_slot(slot, u64::MAX);
+        None
+    }
+
+    /// Sends motor speeds to the PlayStation HID pad in `slot`; false when none is there.
+    pub(super) fn playstation_rumble(slot: usize, low: u16, high: u16) -> bool {
+        let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
+        if ps_id == u64::MAX {
+            return false;
+        }
+        super::playstation::rumble(ps_id, low, high);
+        true
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         packets: Packets,
@@ -1814,11 +1854,7 @@ mod host {
                 });
             });
             if slot == 0 {
-                if super::playstation::mode() == super::playstation::Mode::Off {
-                    self.ps_cache.clear();
-                } else {
-                    super::playstation::pads_into(&mut self.ps_cache);
-                }
+                playstation_refresh(&mut self.ps_cache);
             }
             if CONNECTED[slot].load(Ordering::Relaxed) {
                 let mut state = XINPUT_STATE::default();
@@ -1839,15 +1875,7 @@ mod host {
                 self.packets.gone(slot);
             }
             // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
-            if let Some((ps_id, ps_pad)) = super::playstation::hid_for_slot(slot, &self.ps_cache, |i| {
-                PS_SLOT_IDS[i].load(Ordering::Relaxed)
-            }) {
-                ps_slot(slot, ps_id);
-                ACTIVITY.observe(slot, &ps_pad, now());
-                return Some(ps_pad);
-            }
-            ps_slot(slot, u64::MAX);
-            None
+            playstation_pad(slot, &self.ps_cache)
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -1856,9 +1884,7 @@ mod host {
 
         fn rumbler(&self) -> Rumbler {
             Box::new(|slot, low, high| {
-                let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
-                if ps_id != u64::MAX {
-                    super::playstation::rumble(ps_id, low, high);
+                if playstation_rumble(slot, low, high) {
                     return;
                 }
                 let speeds = XINPUT_VIBRATION {
