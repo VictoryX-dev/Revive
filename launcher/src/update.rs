@@ -173,10 +173,15 @@ impl Updater {
 /// Starts the downloaded Setup on this launcher's folder; it waits for the launcher to close.
 fn start_setup(setup: &Path) -> Result<()> {
     let dir: PathBuf = crate::settings::exe_dir().context("the launcher's folder is not known")?;
+    // No standard handles passed on: the installer is a window, and handles of a console
+    // the launcher let go make Windows refuse the start (error 50).
     std::process::Command::new(setup)
         .arg("--update")
         .arg("--dir")
         .arg(&dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .current_dir(std::env::temp_dir())
         .spawn()
         .context("the downloaded installer did not start")?;
