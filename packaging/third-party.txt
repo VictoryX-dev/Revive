@@ -1,12 +1,14 @@
 # Third-party runtime binaries a release package may carry, pinned by SHA-256.
 # Read by scripts/fetch-third-party.ps1. One file a line:
 #   component<TAB-or-2+spaces>file name<...>sha256
-# The hashes are of the files as AMD and Microsoft ship them (AMD FidelityFX SDK
+# The hashes are of the files as their publishers ship them (AMD FidelityFX SDK
 # 2.4.0, Kits/FidelityFX/signedbin and docs/license.md; Microsoft.Direct3D.D3D12
-# NuGet package 1.620.2, build/native/bin/x64 and LICENSE.txt). Changing a
-# version: change the source (FIDELITYFX_SDK_URL, AGILITY_SDK_VERSION) and these
-# lines together, and SDK_VERSION in runtime/apps/victory/src/agility.rs with the
-# Agility SDK.
+# NuGet package 1.620.2, build/native/bin/x64 and LICENSE.txt; SDL3 3.4.22
+# win32-x64 release, SDL3.dll and LICENSE.txt; Microsoft DirectXShaderCompiler
+# v1.8.2502, bin/x64 dxc.exe, dxcompiler.dll and dxil.dll). Changing a version:
+# change the source (FIDELITYFX_SDK_URL, AGILITY_SDK_VERSION, SDL3_VERSION,
+# DXC_VERSION) and these lines together, and SDK_VERSION in
+# runtime/apps/victory/src/agility.rs with the Agility SDK.
 
 fidelityfx  amd_fidelityfx_loader_dx12.dll           e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb
 fidelityfx  amd_fidelityfx_upscaler_dx12.dll         aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace
@@ -15,3 +17,8 @@ fidelityfx  amd_fidelityfx_denoiser_dx12.dll         4ca5182d5c8a855441e0c826737
 fidelityfx  license.md                               32357259b965d6a8001e9e508ba60eda6034027c5923a7d226ffbaff813c2bfb
 agility     D3D12Core.dll                            70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0
 agility     LICENSE.txt                              c30b054818f141f016901bbb6260069bed3bdb0ee30bbad52f389258ec1a50af
+sdl3        SDL3.dll                                 6cffcf8abea2d0368ac7685e1e9bdf02a4f8d02bc33f623801f5898de70c9aa1
+sdl3        LICENSE.txt                              1c040b8271b37e5076359f8fd54240e371114112924d2df81ef87c7d6a1dfdfd
+dxc         dxc.exe                                  ae4bf100b8c64ab03cdc0ee5996d5f212e96c59d6d37340359342d714ac6c004
+dxc         dxcompiler.dll                           f79943b02f73b621421b58a569fd6ee120d0023fb6bfa23844ecad6b00d6a295
+dxc         dxil.dll                                 62736e99aa534a942873f92b881a71b2cb6ad62b8d7481ea7a8ad8e9888a8056
