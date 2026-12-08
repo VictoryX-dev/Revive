@@ -39,6 +39,8 @@ pub const BRAND_DEEP: Color32 = c([160, 10, 26]);
 pub const WHITE: Color32 = c([246, 246, 246]);
 /// Light grey: identifiers, unchosen choices.
 pub const LILAC: Color32 = c([190, 190, 194]);
+/// Letters on white.
+pub const INK: Color32 = c([8, 8, 8]);
 pub const MUTED: Color32 = c([150, 150, 155]);
 pub const FAINT: Color32 = c([98, 98, 104]);
 /// Variable names and other identifiers: light grey, so they part from the white values.
@@ -135,8 +137,8 @@ pub fn apply(ctx: &egui::Context) {
     v.panel_fill = BG;
     v.window_fill = PANEL;
     v.window_stroke = Stroke::new(1.0, LINE);
-    v.window_corner_radius = CornerRadius::same(14);
-    v.menu_corner_radius = CornerRadius::same(8);
+    v.window_corner_radius = CornerRadius::ZERO;
+    v.menu_corner_radius = CornerRadius::ZERO;
     v.extreme_bg_color = c([6, 6, 7]);
     v.text_edit_bg_color = Some(c([6, 6, 7]));
     v.faint_bg_color = veil(5);
@@ -147,7 +149,7 @@ pub fn apply(ctx: &egui::Context) {
     v.selection.bg_fill = BRAND_DEEP;
     v.selection.stroke = Stroke::new(1.0, WHITE);
     v.text_cursor.stroke = Stroke::new(2.0, BRAND);
-    let r = CornerRadius::same(8);
+    let r = CornerRadius::ZERO;
     let w = &mut v.widgets;
     // Labels, separators, frames.
     w.noninteractive.bg_fill = PANEL;
@@ -156,9 +158,9 @@ pub fn apply(ctx: &egui::Context) {
     w.noninteractive.fg_stroke = Stroke::new(1.0, c([214, 214, 218]));
     w.noninteractive.corner_radius = r;
     // Buttons at rest: dark, outlined in grey.
-    w.inactive.bg_fill = CARD_INSET;
-    w.inactive.weak_bg_fill = CARD_INSET;
-    w.inactive.bg_stroke = Stroke::new(1.0, CARD_LINE);
+    w.inactive.bg_fill = CONTROL;
+    w.inactive.weak_bg_fill = CONTROL;
+    w.inactive.bg_stroke = Stroke::new(1.0, c([62, 62, 66]));
     w.inactive.fg_stroke = Stroke::new(1.0, WHITE);
     w.inactive.corner_radius = r;
     // Under the pointer: outlined in white.
@@ -249,9 +251,9 @@ pub fn picked_shape(rect: Rect) -> Shape {
 pub fn heading(ui: &mut egui::Ui, text: &str) {
     ui.add_space(1.0);
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(4.0, 22.0), Sense::hover());
-        ui.painter().rect_filled(rect, 1.0, BRAND);
-        ui.add_space(6.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(9.0, 20.0), Sense::hover());
+        slab(ui.painter(), rect.shrink2(vec2(0.0, 1.0)), BRAND);
+        ui.add_space(3.0);
         ui.label(RichText::new(text.to_uppercase()).font(cond(22.0)).color(WHITE));
     });
     ui.add_space(2.0);
@@ -270,9 +272,8 @@ pub fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 
 pub fn card_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(CARD)
-        .stroke(Stroke::new(1.0, CARD_LINE))
-        .corner_radius(14)
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, LINE))
         .inner_margin(Margin {
             left: 18,
             right: 14,
@@ -282,7 +283,9 @@ pub fn card_frame() -> egui::Frame {
 }
 
 /// The panel's mark: a short red bar along the top of `rect` at its left, its end cut as a slash.
-pub fn red_edge(_ui: &egui::Ui, _rect: Rect) {}
+pub fn red_edge(ui: &egui::Ui, rect: Rect) {
+    top_bar(ui.painter(), rect);
+}
 
 fn top_bar(painter: &egui::Painter, rect: Rect) {
     let (x, y, w, h) = (rect.left(), rect.top(), 64.0_f32.min(rect.width()), 3.0);
@@ -362,15 +365,15 @@ impl egui::Widget for Primary {
         if ui.is_rect_visible(outer) {
             let p = ui.painter();
             let (fill, ink) = if !enabled {
-                (c([60, 46, 50]), MUTED)
+                (c([44, 44, 48]), MUTED)
             } else if resp.is_pointer_button_down_on() {
                 (BRAND_DEEP, WHITE)
             } else if resp.hovered() {
-                (BRAND_HOT, WHITE)
-            } else {
                 (BRAND, WHITE)
+            } else {
+                (WHITE, INK)
             };
-            p.rect_filled(outer, 10.0, fill);
+            p.add(Shape::convex_polygon(slanted(rect, LEAN), fill, Stroke::NONE));
             p.galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, ink);
         }
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &self.text));
@@ -389,12 +392,12 @@ pub fn button(text: &str) -> egui::Button<'static> {
 
 /// [`button`] with its word in `color` (red for Stop and Cancel).
 pub fn button_in(text: &str, color: Color32) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text).size(14.5).color(color)).min_size(vec2(0.0, 32.0))
+    egui::Button::new(RichText::new(text.to_uppercase()).font(cond(16.0)).color(color))
 }
 
 /// A small [`button`], as high as the text beside it.
 pub fn small(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text).size(13.0).color(WHITE)).small()
+    egui::Button::new(RichText::new(text.to_uppercase()).font(cond(14.5)).color(WHITE)).small()
 }
 
 /// A strip of tabs: each its name in the display face, grey; the one shown white over a red
@@ -464,8 +467,7 @@ pub fn key_hint(ui: &mut egui::Ui, word: &str, key: &str, color: Color32) -> Res
     } else {
         color.gamma_multiply(0.22)
     };
-    p.rect_filled(b, 6.0, fill);
-    p.rect_stroke(b, 6.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+    p.add(Shape::convex_polygon(slanted(b, LEAN), fill, Stroke::new(1.0, color)));
     p.galley(b.center() - kg.size() / 2.0, kg, WHITE);
     resp
 }
@@ -516,17 +518,12 @@ pub fn wordmark(ui: &mut egui::Ui, size: f32) -> Response {
 // The Play page's rounded parts: warm dark cards, pills, compact choices.
 
 /// The Play page's cards: a warm near-black.
-pub const CARD: Color32 = Color32::from_rgba_premultiplied(22, 22, 25, 205);
-/// A card's outline and the lines inside it: white, faint.
-pub const CARD_LINE: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26);
-/// A part inside a card (a row's box, a button): white, fainter.
-pub const CARD_INSET: Color32 = Color32::from_rgba_premultiplied(9, 9, 9, 9);
+pub const CARD: Color32 = c([22, 17, 19]);
+pub const CARD_LINE: Color32 = c([50, 37, 41]);
 
 /// A rounded card filling the width it is given.
 pub fn round_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
-    // A faint red light behind its top left, where its title's red bar is.
-    let under = ui.painter().add(Shape::Noop);
-    let shown = egui::Frame::new()
+    egui::Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0, CARD_LINE))
         .corner_radius(14)
@@ -534,15 +531,7 @@ pub fn round_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) ->
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
-        });
-    let r = shown.response.rect;
-    let spot = Rect::from_min_size(r.min + vec2(10.0, 10.0), vec2((r.width() * 0.45).min(220.0), 40.0));
-    ui.painter().set(
-        under,
-        egui::epaint::Shadow { offset: [0, 0], blur: 110, spread: 0, color: Color32::from_rgba_unmultiplied(226, 18, 36, 34) }
-            .as_shape(spot, CornerRadius::same(20)),
-    );
-    shown
+        })
 }
 
 /// A card's title: a red bar, then the words in the display face.
@@ -563,7 +552,6 @@ pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) -> Response {
     let size = vec2(g.size().x + 34.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let p = ui.painter();
-    glow(p, rect, 6, 20, color.gamma_multiply(0.5));
     p.rect_filled(rect, 6.0, color.gamma_multiply(0.13));
     p.rect_stroke(
         rect,
@@ -614,7 +602,6 @@ pub fn seg<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T,
         let on = *value == *v;
         let p = ui.painter();
         if on {
-            glow(p, r, 4, 16, Color32::from_rgba_unmultiplied(226, 18, 36, 130));
             p.rect_filled(r, 4.0, BRAND);
         } else if resp.hovered() {
             p.rect_filled(r, 4.0, veil(14));
@@ -970,46 +957,4 @@ mod tests {
             .any(|(x, y)| px(x, y) == [226, 18, 36]);
         assert!(white && red);
     }
-}
-
-/// A soft glow of `color` around `rect` (its corners `radius`), `blur` wide: drawn before what
-/// glows. Light: a little red of the mark seen through the dark.
-pub fn glow(painter: &egui::Painter, rect: Rect, radius: u8, blur: u8, color: Color32) {
-    let shadow = egui::epaint::Shadow { offset: [0, 0], blur, spread: 0, color };
-    painter.add(shadow.as_shape(rect, CornerRadius::same(radius)));
-}
-
-/// The ambient light behind the page: faint red glows at the top left and towards the foot,
-/// as of lights off the screen.
-pub fn paint_ambient(ctx: &egui::Context) {
-    let r = ctx.content_rect();
-    let p = ctx.layer_painter(egui::LayerId::background());
-    let red = |a: u8| Color32::from_rgba_unmultiplied(226, 18, 36, a);
-    radial(&p, pos2(r.left() + 140.0, r.top() + 40.0), vec2(320.0, 220.0), red(60));
-    radial(&p, pos2(r.left() + r.width() * 0.4, r.bottom() - 120.0), vec2(r.width() * 0.45, 300.0), red(46));
-    radial(&p, pos2(r.right() - 60.0, r.top() + r.height() * 0.55), vec2(260.0, r.height() * 0.5), red(30));
-}
-
-/// A round glow of `color` at `c`, `r` its radii, fading out to nothing at its edge.
-pub fn radial(painter: &egui::Painter, c: Pos2, r: Vec2, color: Color32) {
-    let n = 64u32;
-    let mut m = egui::Mesh::default();
-    m.colored_vertex(c, color);
-    let rings = [(0.35, color.gamma_multiply(0.62)), (0.7, color.gamma_multiply(0.22)), (1.0, Color32::TRANSPARENT)];
-    for (k, col) in rings {
-        for i in 0..n {
-            let a = i as f32 / n as f32 * std::f32::consts::TAU;
-            m.colored_vertex(c + vec2(a.cos() * r.x * k, a.sin() * r.y * k), col);
-        }
-    }
-    for i in 0..n {
-        let j = (i + 1) % n;
-        m.add_triangle(0, 1 + i, 1 + j);
-        for ring in 0..2 {
-            let (a, b) = (1 + ring * n, 1 + (ring + 1) * n);
-            m.add_triangle(a + i, b + i, a + j);
-            m.add_triangle(a + j, b + i, b + j);
-        }
-    }
-    painter.add(Shape::mesh(m));
 }

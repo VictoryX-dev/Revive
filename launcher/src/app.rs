@@ -30,8 +30,8 @@ pub fn run(shot: Option<Shot>) -> anyhow::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("VictoryX Launcher")
             .with_icon(Arc::new(theme::window_icon(64)))
-            .with_inner_size(shot.as_ref().and_then(|s| s.size).unwrap_or([1240.0, 820.0]))
-            .with_min_inner_size([980.0, 620.0]),
+            .with_inner_size(shot.as_ref().and_then(|s| s.size).unwrap_or([1440.0, 900.0]))
+            .with_min_inner_size([900.0, 560.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -146,7 +146,7 @@ struct LauncherApp {
     /// The game's name and picture, for the game path they were read from.
     game_info: Option<(PathBuf, crate::gameinfo::GameInfo)>,
     /// The splash picture's texture, for its path (none: it did not load).
-    hero: Option<(PathBuf, Option<(egui::TextureHandle, egui::TextureHandle)>)>,
+    hero: Option<(PathBuf, Option<egui::TextureHandle>)>,
     /// `--screenshot`: the picture to take, the frames drawn, whether it was saved.
     shot: Option<(Shot, u32, Arc<std::sync::atomic::AtomicBool>)>,
 }
@@ -474,18 +474,28 @@ fn exit_text(code: Option<i32>) -> String {
 impl eframe::App for LauncherApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
+        // A window narrower than the layout's: all of it smaller, the layout the same (the cards
+        // side by side, PLAY GAME on the poster).
+        {
+            // The window's width in points at zoom 1.
+            let width = ui.ctx().content_rect().width() * ui.ctx().zoom_factor();
+            let zoom = (width / LAYOUT_WIDTH).clamp(0.5, 1.0);
+            if (ui.ctx().zoom_factor() - zoom).abs() > 0.005 {
+                ui.ctx().set_zoom_factor(zoom);
+                ui.ctx().request_repaint();
+            }
+        }
         if self.game.is_some() || self.copying() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
 
-        theme::paint_ground(ui.ctx(), false);
-        theme::paint_ambient(ui.ctx());
+        theme::paint_ground(ui.ctx(), self.tab != Tab::Launch);
 
         egui::Panel::left("nav")
             .exact_size(290.0)
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(Color32::from_rgba_premultiplied(4, 3, 4, 225)).inner_margin(egui::Margin {
+            .frame(egui::Frame::new().fill(theme::GRAPH_BG).inner_margin(egui::Margin {
                 left: 0,
                 right: 0,
                 top: 20,
@@ -820,7 +830,6 @@ fn nav_item(
     let hot = resp.hovered();
     let p = ui.painter();
     if on {
-        theme::glow(p, rect, 10, 34, Color32::from_rgba_unmultiplied(226, 18, 36, 85));
         p.rect_filled(rect, 10.0, Color32::from_rgb(44, 24, 28));
         p.rect_stroke(
             rect,
@@ -920,7 +929,7 @@ fn info_row(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) -> egui
 /// A card's button: rounded, outlined, its words in the text face.
 fn card_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text).size(15.5).color(WHITE))
-        .fill(Color32::from_rgba_premultiplied(12, 12, 12, 12))
+        .fill(Color32::from_rgb(30, 23, 26))
         .stroke(Stroke::new(1.0, theme::CARD_LINE))
         .corner_radius(8)
         .min_size(egui::vec2(0.0, 42.0))
@@ -929,8 +938,8 @@ fn card_button(text: &str) -> egui::Button<'static> {
 /// A card's wide button, outlined in the red.
 fn card_button_wide(text: &str, width: f32) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text).size(16.0).color(WHITE))
-        .fill(Color32::from_rgba_unmultiplied(226, 18, 36, 26))
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(246, 44, 60, 150)))
+        .fill(Color32::from_rgb(34, 20, 24))
+        .stroke(Stroke::new(1.0, theme::BRAND_DEEP))
         .corner_radius(8)
         .min_size(egui::vec2(width, 46.0))
 }
@@ -941,13 +950,13 @@ fn machine_row(ui: &mut egui::Ui, icon: &str, what: &str, name: &str, detail: &s
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 64.0), Sense::hover());
     let p = ui.painter();
     let r = rect.shrink2(egui::vec2(0.0, 4.0));
-    p.rect_filled(r, 10.0, theme::CARD_INSET);
+    p.rect_filled(r, 10.0, Color32::from_rgb(28, 22, 25));
     p.rect_stroke(r, 10.0, Stroke::new(1.0, theme::CARD_LINE), egui::StrokeKind::Inside);
     let ib = egui::Rect::from_center_size(egui::pos2(r.left() + 30.0, r.center().y), egui::vec2(36.0, 36.0));
     p.rect_stroke(
         ib,
         8.0,
-        Stroke::new(1.0, Color32::from_rgba_premultiplied(40, 40, 40, 40)),
+        Stroke::new(1.0, Color32::from_rgb(70, 56, 60)),
         egui::StrokeKind::Inside,
     );
     p.text(
@@ -977,7 +986,7 @@ fn machine_row(ui: &mut egui::Ui, icon: &str, what: &str, name: &str, detail: &s
             p.rect_stroke(
                 db,
                 6.0,
-                Stroke::new(1.0, Color32::from_rgba_premultiplied(40, 40, 40, 40)),
+                Stroke::new(1.0, Color32::from_rgb(70, 56, 60)),
                 egui::StrokeKind::Inside,
             );
             p.galley(db.center() - dg.size() / 2.0, dg, MUTED);
@@ -1009,9 +1018,9 @@ fn page_title(ui: &mut egui::Ui, name: &str) {
         theme::cond(38.0),
         WHITE,
     );
-    p.rect_filled(
-        egui::Rect::from_min_size(egui::pos2(rect.left() + 2.0, t.bottom() + 4.0), egui::vec2(46.0, 4.0)),
-        2.0,
+    theme::slab(
+        p,
+        egui::Rect::from_min_size(egui::pos2(rect.left() + 2.0, t.bottom() + 4.0), egui::vec2(46.0, 5.0)),
         BRAND,
     );
     ui.add_space(4.0);
@@ -1232,6 +1241,7 @@ impl LauncherApp {
             .show(ui, |ui| {
                 self.play_hero(ui);
                 ui.add_space(22.0);
+                card_frame_start(ui);
                 let cols = if ui.available_width() >= 1080.0 { 3 } else { 1 };
                 if cols == 3 {
                     ui.columns(3, |c| {
@@ -1265,13 +1275,8 @@ impl LauncherApp {
         }
     }
 
-    /// The splash picture as a texture (loaded once per path), and the part of it the poster
-    /// shows made very small, which drawn large is that part blurred: the poster's ground.
-    fn hero_texture(
-        &mut self,
-        ctx: &egui::Context,
-        path: Option<&std::path::Path>,
-    ) -> Option<(egui::TextureHandle, egui::TextureHandle)> {
+    /// The game's splash picture as a texture (loaded once per path), if it has one.
+    fn hero_texture(&mut self, ctx: &egui::Context, path: Option<&std::path::Path>) -> Option<egui::TextureHandle> {
         let path = path?.to_path_buf();
         if let Some((p, tex)) = &self.hero
             && *p == path
@@ -1280,19 +1285,9 @@ impl LauncherApp {
         }
         let tex = image::open(&path).ok().map(|img| {
             let rgba = img.to_rgba8();
-            let (w, h) = (rgba.width() as f32, rgba.height() as f32);
-            let load = |name: &str, img: &image::RgbaImage| {
-                let size = [img.width() as usize, img.height() as usize];
-                let pixels = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-                ctx.load_texture(name, pixels, egui::TextureOptions::LINEAR)
-            };
-            let sharp = load("hero", &rgba);
-            let (x, y) = ((HERO_U.0 * w) as u32, (HERO_V.0 * h) as u32);
-            let cw = (((HERO_U.1 - HERO_U.0) * w) as u32).max(1);
-            let ch = (((HERO_V.1 - HERO_V.0) * h) as u32).max(1);
-            let part = image::imageops::crop_imm(&rgba, x, y, cw, ch).to_image();
-            let small = image::imageops::resize(&part, 28, 16, image::imageops::FilterType::Triangle);
-            (sharp, load("hero-blur", &small))
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let pixels = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            ctx.load_texture("hero", pixels, egui::TextureOptions::LINEAR)
         });
         self.hero = Some((path, tex.clone()));
         tex
@@ -1317,47 +1312,26 @@ impl LauncherApp {
         p.rect_filled(rect, 18.0, ground);
         // The picture at the right: the top of the splash, around its left middle, where key
         // art keeps its faces (no name of the art is assumed: a crop of any picture).
-        if let Some((t, blur)) = &tex {
-            // The ground: the shown part blurred over the whole poster, darkened at the left.
-            let mut mesh = egui::Mesh::with_texture(blur.id());
-            let all = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-            mesh.add_rect_with_uv(rect, all, Color32::WHITE);
-            p.add(egui::Shape::mesh(mesh));
-            theme::gradient_h(
-                &p,
-                rect,
-                Color32::from_rgba_premultiplied(14, 9, 11, 215),
-                Color32::from_rgba_premultiplied(14, 9, 11, 90),
-            );
-            // The picture sharp at the right, coming in from nothing over a wide band.
+        if let Some(t) = &tex {
             let [tw, th] = t.size().map(|v| v as f32);
-            let area = egui::Rect::from_min_max(egui::pos2(rect.left() + w * 0.30, rect.top()), rect.max);
+            let area = egui::Rect::from_min_max(egui::pos2(rect.left() + w * 0.34, rect.top()), rect.max);
             let aspect = area.width() / area.height();
-            let uh = HERO_V.1 - HERO_V.0;
-            let uw = (uh * aspect * th / tw).min(HERO_U.1 - HERO_U.0);
-            let uh = uw / (aspect * th / tw);
-            let u0 = ((HERO_U.0 + HERO_U.1) / 2.0 - uw / 2.0).clamp(0.0, 1.0 - uw);
-            let fade = (w * 0.28).min(area.width() * 0.6);
+            let uw = 0.48_f32;
+            let uh = (uw * tw / aspect / th).min(1.0);
+            let u0 = 0.18_f32.min(1.0 - uw);
+            let uv = egui::Rect::from_min_size(egui::pos2(u0, 0.015), egui::vec2(uw, uh));
             let mut mesh = egui::Mesh::with_texture(t.id());
-            for (x, a) in [(area.left(), 0u8), (area.left() + fade, 255), (area.right(), 255)] {
-                let u = u0 + uw * (x - area.left()) / area.width();
-                let tint = Color32::from_rgba_premultiplied(a, a, a, a);
-                let v = |pos: egui::Pos2, vv: f32| egui::epaint::Vertex { pos, uv: egui::pos2(u, vv), color: tint };
-                mesh.vertices.push(v(egui::pos2(x, area.top()), HERO_V.0));
-                mesh.vertices.push(v(egui::pos2(x, area.bottom()), HERO_V.0 + uh));
-            }
-            for b in [0u32, 2] {
-                mesh.add_triangle(b, b + 2, b + 1);
-                mesh.add_triangle(b + 1, b + 2, b + 3);
-            }
+            mesh.add_rect_with_uv(area, uv, Color32::WHITE);
             p.add(egui::Shape::mesh(mesh));
-            // Darker towards the foot, for the chips and the button.
-            let foot = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - h * 0.45), rect.max);
+            // Faded into the ground at its left and towards the foot.
+            let fade = egui::Rect::from_min_max(area.left_top(), egui::pos2(area.left() + w * 0.26, area.bottom()));
+            theme::gradient_h(&p, fade, ground, Color32::TRANSPARENT);
+            let foot = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - h * 0.5), rect.max);
             theme::gradient_v(
                 &p,
                 foot,
                 Color32::TRANSPARENT,
-                Color32::from_rgba_premultiplied(14, 9, 11, 225),
+                Color32::from_rgba_premultiplied(14, 9, 11, 235),
             );
         } else {
             theme::paint_city(&p, rect.shrink(1.0), 7, 0.5);
@@ -1414,7 +1388,6 @@ impl LauncherApp {
             Color32::from_rgb(246, 220, 222),
         );
         let pr = egui::Rect::from_min_size(egui::pos2(left, big_y - 40.0), egui::vec2(sg.size().x + 46.0, 36.0));
-        theme::glow(&p, pr, 8, 26, sc.gamma_multiply(0.75));
         p.rect_filled(pr, 8.0, sc.gamma_multiply(0.22));
         p.rect_stroke(pr, 8.0, Stroke::new(1.5, sc), egui::StrokeKind::Inside);
         p.circle_filled(egui::pos2(pr.left() + 18.0, pr.center().y), 4.5, sc);
@@ -1449,11 +1422,6 @@ impl LauncherApp {
             BRAND
         };
         let p = ui.painter();
-        if can {
-            let a = if resp.hovered() { 230 } else { 175 };
-            theme::radial(p, btn.center(), egui::vec2(btn.width() * 1.05, btn.height() * 1.9), Color32::from_rgba_unmultiplied(226, 18, 36, a));
-            theme::glow(p, btn.expand(2.0), 14, 30, Color32::from_rgba_unmultiplied(226, 18, 36, a));
-        }
         p.rect_filled(btn, 12.0, fill);
         p.rect_stroke(
             btn,
@@ -1585,7 +1553,8 @@ impl LauncherApp {
     /// rest on Game settings and Advanced.
     fn quick_mini(&mut self, ui: &mut egui::Ui) {
         theme::round_card(ui, |ui| {
-            ui.set_min_height(330.0);
+            let top = ui.cursor().top();
+            ui.set_min_height(card_min(ui));
             theme::card_title(ui, "Quick settings");
             let u = &mut self.user;
             card_row(ui, "Console profile", |ui| {
@@ -1652,6 +1621,7 @@ impl LauncherApp {
                     self.tab = Tab::Advanced;
                 }
             });
+            card_seen(ui, ui.cursor().top() - top);
         });
     }
 
@@ -1663,7 +1633,8 @@ impl LauncherApp {
         let bad = checks.iter().filter(|c| matches!(c, Check::Bad(_))).count();
         let warn = checks.iter().filter(|c| matches!(c, Check::Warn(_))).count();
         theme::round_card(ui, |ui| {
-            ui.set_min_height(330.0);
+            let top = ui.cursor().top();
+            ui.set_min_height(card_min(ui));
             theme::card_title(ui, "Status & diagnostics");
             ui.horizontal_wrapped(|ui| {
                 let (t, c) = if self.cache_filled() {
@@ -1731,23 +1702,20 @@ impl LauncherApp {
             ui.add_space(12.0);
             let running = self.game.is_some();
             let w = ui.available_width();
-            let under = ui.painter().add(egui::Shape::Noop);
             if running
                 && ui.add(card_button_wide("■  Stop game", w)).clicked()
                 && let Some(g) = &self.game
             {
                 g.cancel();
             }
-            let rec = ui.add_enabled(!running, card_button_wide("⚡  Recommended for my PC", w));
-            let a = if rec.hovered() { 150 } else { 95 };
-            ui.painter().set(
-                under,
-                egui::epaint::Shadow { offset: [0, 0], blur: 30, spread: 0, color: Color32::from_rgba_unmultiplied(226, 18, 36, a) }
-                    .as_shape(rec.rect, egui::CornerRadius::same(8)),
-            );
-            if rec.on_hover_text(crate::recommend::explain(&self.hw)).clicked() {
+            if ui
+                .add_enabled(!running, card_button_wide("⚡  Recommended for my PC", w))
+                .on_hover_text(crate::recommend::explain(&self.hw))
+                .clicked()
+            {
                 self.apply_recommended();
             }
+            card_seen(ui, ui.cursor().top() - top);
         });
     }
 
@@ -1784,12 +1752,14 @@ impl LauncherApp {
             }
         });
         theme::round_card(ui, |ui| {
-            ui.set_min_height(330.0);
+            let top = ui.cursor().top();
+            ui.set_min_height(card_min(ui));
             theme::card_title(ui, "This machine");
             machine_row(ui, "🔲", "Processor", &cpu.0, &cpu.1);
             machine_row(ui, "🖥", "Graphics", &gpu.0, &gpu.1);
             machine_row(ui, "▤", "Memory", &mem.0, &mem.1);
             machine_row(ui, "◆", "Upscaling", &tech.0, &tech.1);
+            card_seen(ui, ui.cursor().top() - top);
         });
     }
 
@@ -3475,19 +3445,51 @@ fn choice_button(ui: &mut egui::Ui, label: &str, sel: bool) -> egui::Response {
     ui.add(
         egui::Button::new(
             RichText::new(label.to_uppercase())
-                .size(12.5)
-                .color(if sel { WHITE } else { theme::LILAC }),
+                .font(theme::cond(15.0))
+                .color(if sel { theme::INK } else { theme::LILAC }),
         )
-        .fill(if sel { BRAND } else { theme::CARD_INSET })
-        .stroke(Stroke::new(1.0, if sel { BRAND } else { theme::CARD_LINE }))
-        .corner_radius(CornerRadius::same(6))
-        .min_size(egui::vec2(34.0, 30.0)),
+        .fill(if sel { WHITE } else { theme::CONTROL })
+        .stroke(Stroke::new(1.0, if sel { WHITE } else { theme::LINE }))
+        .corner_radius(CornerRadius::ZERO)
+        .min_size(egui::vec2(34.0, 0.0)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// The part of a game's splash picture the poster shows, as shares of its width and height:
-/// the top, left of the middle, where key art keeps its faces (no picture is assumed: any
-/// splash is cut so).
-const HERO_U: (f32, f32) = (0.206, 0.49);
-const HERO_V: (f32, f32) = (0.03, 0.33);
+/// The Play cards' height: the tallest card's content last frame, so that all three end level.
+fn card_min(ui: &egui::Ui) -> f32 {
+    ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::NULL.with(CARD_H))).unwrap_or(0.0)
+}
+
+/// Notes a card's own content height for the next frame's [`card_min`].
+fn card_seen(ui: &egui::Ui, h: f32) {
+    ui.ctx().data_mut(|d| {
+        let next = d.get_temp::<f32>(egui::Id::NULL.with(CARD_H_NEXT)).unwrap_or(0.0);
+        d.insert_temp(egui::Id::NULL.with(CARD_H_NEXT), next.max(h));
+    });
+}
+
+/// Starts a frame's measuring: last frame's tallest becomes the height to fill.
+fn card_frame_start(ui: &egui::Ui) {
+    let changed = ui.ctx().data_mut(|d| {
+        let mut changed = false;
+        if let Some(h) = d.get_temp::<f32>(egui::Id::NULL.with(CARD_H_NEXT)).filter(|h| *h > 0.0)
+            && d.get_temp::<f32>(egui::Id::NULL.with(CARD_H)) != Some(h)
+        {
+            d.insert_temp(egui::Id::NULL.with(CARD_H), h);
+            changed = true;
+        }
+        d.insert_temp(egui::Id::NULL.with(CARD_H_NEXT), 0.0f32);
+        changed
+    });
+    if changed {
+        ui.ctx().request_repaint();
+    }
+}
+
+const CARD_H: u64 = 0x5643_4152_445f_4831;
+const CARD_H_NEXT: u64 = 0x5643_4152_445f_4832;
+
+/// The narrowest window (in points at zoom 1) that keeps the Play page's layout: the sidebar,
+/// the poster with PLAY GAME on it and the three cards side by side. Narrower, all is zoomed out.
+const LAYOUT_WIDTH: f32 = 1600.0;
