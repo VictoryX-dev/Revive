@@ -49,7 +49,12 @@ param(
     # Microsoft's Visual C++ runtime DLLs (msvcp140, vcruntime140, vcruntime140_1) the
     # runtime links to, from Visual Studio's redistributable folder (found when not given).
     [switch]$WithMsvcRuntime,
-    [string]$MsvcRuntimeDir
+    [string]$MsvcRuntimeDir,
+    # SDL3's gamepad library (SDL3.dll and its LICENSE.txt, from the official SDL release's
+    # SDL3-<version>-win32-x64.zip): the runtime reads the DualSense and DualShock 4 through it
+    # (vx-hle gameinput/sdl.rs); without it those pads are not seen.
+    [switch]$WithSdl,
+    [string]$SdlDir = $env:VICTORYX_SDL_DIR
 )
 $ErrorActionPreference = 'Stop'
 $root = Resolve-Path (Join-Path $PSScriptRoot '..')
@@ -120,6 +125,16 @@ if ($WithMsvcRuntime) {
         }
     }
     $msvcVersion = (Get-Item (Join-Path $MsvcRuntimeDir 'vcruntime140.dll')).VersionInfo.ProductVersion
+}
+
+$sdlVersion = 'not included in this package'
+if ($WithSdl) {
+    if (-not $SdlDir) { throw '-WithSdl needs -SdlDir (or VICTORYX_SDL_DIR): the unpacked SDL3-<version>-win32-x64.zip with SDL3.dll and LICENSE.txt' }
+    foreach ($f in 'SDL3.dll', 'LICENSE.txt') {
+        if (-not (Test-Path (Join-Path $SdlDir $f))) { throw "missing $(Join-Path $SdlDir $f)" }
+    }
+    $sdlDll = Join-Path $SdlDir 'SDL3.dll'
+    $sdlVersion = "$((Get-Item $sdlDll).VersionInfo.ProductVersion) (sha256 $((Get-FileHash $sdlDll -Algorithm SHA256).Hash.ToLower()))"
 }
 
 $agilityVersion = 'not included in this package'
@@ -249,6 +264,10 @@ Copy-Item $runtimeExe "$out\victory.exe"
 Copy-Item $launcherExe $out
 if ($ShaderReplaceDir) { Copy-Item -Recurse $ShaderReplaceDir "$out\shader-replace" }
 if ($WithMsvcRuntime) { foreach ($d in $msvcDlls) { Copy-Item (Join-Path $MsvcRuntimeDir $d) $out } }
+if ($WithSdl) {
+    Copy-Item (Join-Path $SdlDir 'SDL3.dll') $out
+    Copy-Item (Join-Path $SdlDir 'LICENSE.txt') "$out\LICENSE-SDL3.txt"
+}
 # The project's licence (the root LICENSE once it is there), and the notices
 # and credits the repository carries.
 $licence = @('LICENSE', 'runtime\LICENSE') | Where-Object { Test-Path (Join-Path $root $_) } | Select-Object -First 1
@@ -278,6 +297,7 @@ $binaries = @(
     ''
     "AMD FidelityFX DLLs (fidelityfx\)   : $(if ($WithFidelityFx) { "included, unchanged, $ffxVersion; licence: fidelityfx\LICENSE-AMD-FidelityFX.md" } else { 'NOT included. FSR upscaling and frame generation need them: put AMD''s signed amd_fidelityfx_*_dx12.dll files from the AMD FidelityFX SDK into a fidelityfx folder beside victory.exe.' })"
     "Microsoft Visual C++ runtime         : $(if ($WithMsvcRuntime) { "included, unchanged, $msvcVersion (msvcp140, vcruntime140, vcruntime140_1) from Visual Studio's redistributable folder" } else { 'NOT included: install the Microsoft Visual C++ 2015-2022 Redistributable (x64).' })"
+    "SDL3 (SDL3.dll)                      : $(if ($WithSdl) { "included, unchanged, $sdlVersion, from the official SDL release; licence (zlib): LICENSE-SDL3.txt" } else { 'NOT included. The DualSense and DualShock 4 need it: put SDL3.dll from the official SDL3 win32-x64 release beside victory.exe.' })"
     "Replacement shaders (shader-replace\): $shaderVersion, from runtime\shaders\replace (GPL-3.0-or-later)"
     "Microsoft D3D12 Agility SDK (D3D12\) : $(if ($WithAgilitySdk) { "included, unchanged, $agilityVersion; licence: D3D12\LICENSE-Microsoft-D3D12-Agility-SDK.txt" } else { 'NOT included. Without D3D12\D3D12Core.dll the in-box D3D12 runtime is used: a current Windows 11 may suffice; Windows 10 refuses every pipeline. Put D3D12Core.dll from the matching Microsoft.Direct3D.D3D12 NuGet package into a D3D12 folder beside victory.exe.' })"
 )
@@ -298,6 +318,7 @@ $lines = @(
     "fidelityfx   $ffxVersion"
     "agility sdk  $agilityVersion"
     "msvc runtime $msvcVersion"
+    "sdl3         $sdlVersion"
     "shaders      $shaderVersion"
     "notices      $(if ($notices) { $notices -join ', ' } else { 'none in the repository yet' })"
     ''

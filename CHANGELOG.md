@@ -25,6 +25,8 @@ This changelog follows the spirit of [Keep a Changelog](https://keepachangelog.c
 - **Fix problems page:** one fix per symptom (short stutters while driving, stutter on Intel E-cores, a cutscene crash with frame generation, "device removed" crashes), an expert part (heap first lane, wave size, FSR frame generation version), reset, and **Zip logs for a report** (newest run logs and settings, your user and computer names taken out).
 - **Warnings** for a page file too small for the game and for cards without mesh shaders; Game settings hides other makers' options (DLSS, Reflex, Anti-Lag 2) and keeps the upscaler and frame generation agreeing. RX 5000 cards are no longer taken for RDNA 2.
 - **In-game menu (F10) and performance panels** restyled to match: a flat dark ground, the tab shown over a red bar, the row picked a little lighter; the small FPS panel in grey and red, and the panel colours limited to black, graphite, wine and brown.
+- **DualSense and DualShock 4 as controllers:** the package now carries SDL3.dll (3.4.22, zlib licence), which the runtime reads these pads through; without it they were not seen.
+- **Buttons and choices** in Segoe UI Semibold (clearer than the display face at small sizes); **Recommended for my PC** and **Best preset** sink and turn red when pressed, then light up green and say how many settings they changed.
 
 ### Changed (Confirmed in benchmarks — reference AMD system)
 - **Against 2026.12.07-r5**, same scenes, 3840×2160 FSR Quality, two alternating runs each: **38.4 fps mean against 36.1**, and in driving and flying **1 % lows of 13–25 fps against 8–17** with the longest frames mostly 40–90 ms instead of 100–275 ms. No errors in the logs (r5: one), half the warnings.
