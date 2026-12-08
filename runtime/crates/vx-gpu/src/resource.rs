@@ -2548,10 +2548,8 @@ impl Drop for Resource {
             if let Some(twin) = &twin {
                 crate::descriptor::released(&twin.colour.texture);
             }
-            crate::host::retire(host);
-            if let Some(twin) = twin {
-                crate::host::retire(twin);
-            }
+            let bytes = host.bytes.min(usize::MAX as u64) as usize;
+            crate::host::retire_release(bytes, (host, twin));
         }
         if let Backing::Address(at) = self.backing {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);

@@ -1219,13 +1219,10 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
         std::thread::Builder::new()
             .name("vx-reaper".into())
             .spawn(move || {
-                #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
+                // Keep at NORMAL priority: dropping D3D12 resources briefly
+                // acquires `heaps::POOLS` and D3D12MA pool locks shared with
+                // NORMAL-priority render/recording threads, so BELOW_NORMAL
+                // risks priority inversion on busy CPUs.
                 while let Ok((bytes, batch)) = rx.recv() {
                     drop(batch);
                     if bytes != 0 {

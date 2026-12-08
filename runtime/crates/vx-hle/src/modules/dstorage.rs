@@ -473,7 +473,11 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 }
 
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
-    parallelism.max(1).min(memory_cap(ram_gib))
+    // Keep default decompression workers around physical-core count (half of
+    // logical threads on >= 8-thread CPUs) so bursts don't oversubscribe the
+    // title's recording threads, while still respecting `memory_cap(ram_gib)`.
+    let cpu_cap = if parallelism >= 8 { (parallelism / 2).max(4) } else { parallelism.max(1) };
+    cpu_cap.min(memory_cap(ram_gib))
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -549,44 +553,6 @@ fn depth_now() -> (usize, usize) {
         .lanes
         .values()
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
-}
-
-/// Maximum concurrent mip-handle `landed()` (detile + D3D12 upload) operations.
-/// With SIMD detiling, 4 concurrent workers already saturate PCIe WC upload
-/// bandwidth; bounding concurrency prevents 12-30 workers from simultaneously
-/// thrashing write-combining buffers, GPU locks, and CPU power budget during
-/// large texture bursts.
-const MAX_CONCURRENT_LAND: usize = 4;
-
-struct LandGate {
-    active: Mutex<usize>,
-    ready: Condvar,
-}
-
-static LAND_GATE: LandGate = LandGate {
-    active: Mutex::new(0),
-    ready: Condvar::new(),
-};
-
-struct LandPermit;
-
-impl LandGate {
-    fn acquire(&self) -> LandPermit {
-        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        while *active >= MAX_CONCURRENT_LAND {
-            active = self.ready.wait(active).unwrap_or_else(|e| e.into_inner());
-        }
-        *active += 1;
-        LandPermit
-    }
-}
-
-impl Drop for LandPermit {
-    fn drop(&mut self) {
-        let mut active = LAND_GATE.active.lock().unwrap_or_else(|e| e.into_inner());
-        *active = active.saturating_sub(1);
-        LAND_GATE.ready.notify_one();
-    }
 }
 
 /// Cap on per-worker reusable file-read scratch buffers (matching `store.rs`).
@@ -693,7 +659,6 @@ fn work(scheduler: &'static Scheduler) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into) = job.into.take() {
-            let _permit = matches!(into, Destination::Buffer(_)).then(|| LAND_GATE.acquire());
             vx_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
@@ -1573,15 +1538,17 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(17), 16), 6);
         assert_eq!(dstorage_workers_for(Some(23), 16), 6);
         assert_eq!(dstorage_workers_for(Some(24), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(25), 16), 12);
+        assert_eq!(dstorage_workers_for(Some(25), 16), 8);
         assert_eq!(dstorage_workers_for(Some(31), 24), 12);
-        assert_eq!(dstorage_workers_for(Some(32), 16), 12);
+        assert_eq!(dstorage_workers_for(Some(32), 16), 8);
         assert_eq!(dstorage_workers_for(Some(33), 32), 16);
         assert_eq!(dstorage_workers_for(Some(63), 32), 16);
         assert_eq!(dstorage_workers_for(Some(64), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(65), 32), 24);
-        assert_eq!(dstorage_workers_for(Some(128), 32), 24);
-        assert_eq!(dstorage_workers_for(None, 12), 8);
+        assert_eq!(dstorage_workers_for(Some(65), 32), 16);
+        assert_eq!(dstorage_workers_for(Some(65), 48), 24);
+        assert_eq!(dstorage_workers_for(Some(128), 48), 24);
+        assert_eq!(dstorage_workers_for(None, 16), 8);
+        assert_eq!(dstorage_workers_for(None, 12), 6);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
     }

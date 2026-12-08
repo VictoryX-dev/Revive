@@ -133,7 +133,7 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn release_heaps(kind: usize, released: Vec<Heap>) {
+fn release_heaps(kind: usize, released: Vec<Heap>, defer: bool) {
     if released.is_empty() {
         return;
     }
@@ -141,7 +141,11 @@ fn release_heaps(kind: usize, released: Vec<Heap>) {
     for h in released {
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        if defer {
+            crate::host::reap_now(0, h);
+        } else {
+            drop(h);
+        }
     }
 }
 
@@ -238,7 +242,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             None
         }
     };
-    release_heaps(kind as usize, expired);
+    release_heaps(kind as usize, expired, true);
     if let Some(hit) = hit {
         return Some(hit);
     }
@@ -341,7 +345,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         }
     };
     // Dropped outside the lock: the host's release of the heap.
-    release_heaps(kind, released);
+    release_heaps(kind, released, false);
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
