@@ -3482,7 +3482,7 @@ fn choice_button(ui: &mut egui::Ui, label: &str, sel: bool) -> egui::Response {
     ui.add(
         egui::Button::new(
             RichText::new(label.to_uppercase())
-                .font(theme::cond(15.0))
+                .font(theme::semi(12.5))
                 .color(if sel { theme::INK } else { theme::LILAC }),
         )
         .fill(if sel { WHITE } else { theme::CONTROL })
