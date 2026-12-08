@@ -1406,6 +1406,96 @@ impl Spans {
     }
 }
 
+/// Cache-line-isolated count of active or pending remaps in [`SPANS`].
+/// Readers check this after publishing their private [`ReaderSlot`], avoiding
+/// the global [`SPANS`] mutex whenever no remap is in flight.
+#[repr(align(64))]
+struct ActiveChanges(std::sync::atomic::AtomicU32);
+
+static ACTIVE_CHANGES: ActiveChanges = ActiveChanges(std::sync::atomic::AtomicU32::new(0));
+
+/// Maximum concurrent threads using the lock-free reader fast path; any excess
+/// threads fall back cleanly to the [`SPANS`] mutex.
+const READER_SLOTS: usize = 64;
+
+/// Cache-line-isolated per-thread slot for lock-free in-place read tracking.
+#[repr(align(64))]
+struct ReaderSlot {
+    /// Non-zero while the owning thread holds a fast-path [`Reading`] guard.
+    active: std::sync::atomic::AtomicU32,
+    /// True while owned by a live thread's TLS lease; recycled on thread exit.
+    claimed: std::sync::atomic::AtomicBool,
+}
+
+static READER_SLOTS_TABLE: [ReaderSlot; READER_SLOTS] = [const {
+    ReaderSlot {
+        active: std::sync::atomic::AtomicU32::new(0),
+        claimed: std::sync::atomic::AtomicBool::new(false),
+    }
+}; READER_SLOTS];
+
+struct ReaderSlotLease(Option<usize>);
+
+impl Drop for ReaderSlotLease {
+    fn drop(&mut self) {
+        if let Some(idx) = self.0 {
+            READER_SLOTS_TABLE[idx].claimed.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+thread_local! {
+    static READER_LEASE: ReaderSlotLease = {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        let mut found = None;
+        for (i, slot) in READER_SLOTS_TABLE.iter().enumerate() {
+            if slot.claimed.compare_exchange(false, true, AcqRel, Relaxed).is_ok() {
+                found = Some(i);
+                break;
+            }
+        }
+        ReaderSlotLease(found)
+    };
+}
+
+/// Tries to acquire a lock-free fast-path [`Reading`] guard using this thread's
+/// cache-padded [`ReaderSlot`] and a Dekker `SeqCst` handshake with
+/// [`ACTIVE_CHANGES`]. Returns `None` if a remap is active, this thread is
+/// already inside a fast-path read (reentrant), or all slots are claimed.
+#[inline]
+fn try_fast_read() -> Option<Reading> {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    let idx = READER_LEASE.try_with(|lease| lease.0).ok().flatten()?;
+    let slot = &READER_SLOTS_TABLE[idx];
+    if slot.active.load(Relaxed) != 0 {
+        return None;
+    }
+    slot.active.store(1, SeqCst);
+    if ACTIVE_CHANGES.0.load(SeqCst) == 0 {
+        return Some(Reading {
+            inner: ReadingInner::Fast(idx),
+            _not_send: std::marker::PhantomData,
+        });
+    }
+    // A remap is in flight: release our fast-path claim and wake any remapper
+    // waiting on READER_SLOTS_TABLE before falling back to exact range checks
+    // under SPANS.
+    release_fast_slot(idx);
+    None
+}
+
+#[inline]
+fn release_fast_slot(idx: usize) {
+    use std::sync::atomic::Ordering::SeqCst;
+    READER_SLOTS_TABLE[idx].active.store(0, SeqCst);
+    if ACTIVE_CHANGES.0.load(SeqCst) != 0 {
+        let s = spans();
+        if s.waiting > 0 {
+            SPANS_LEFT.notify_all();
+        }
+    }
+}
+
 /// A read's or a change's place in [`SPANS`] (its number, and whether a
 /// change), given up when dropped.
 struct Span(u64, bool);
@@ -1415,6 +1505,7 @@ impl Drop for Span {
         let mut s = spans();
         if self.1 {
             s.changes.retain(|c| c.0 != self.0);
+            ACTIVE_CHANGES.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         } else if let Some(i) = s.reads.iter().position(|r| r.0 == self.0) {
             s.reads.swap_remove(i);
         }
@@ -1595,8 +1686,12 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         s.next += 1;
         let id = s.next;
         s.changes.push((id, at, end, false));
+        ACTIVE_CHANGES.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         while s.reads.iter().any(|r| meet(r.1, r.2, at, end))
             || s.changes.iter().any(|c| c.3 && meet(c.1, c.2, at, end))
+            || READER_SLOTS_TABLE
+                .iter()
+                .any(|r| r.active.load(std::sync::atomic::Ordering::SeqCst) != 0)
         {
             s = spans_wait(s, crate::stall::Doing::ChangeWait, at);
         }
@@ -1613,32 +1708,63 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     }
 }
 
+enum ReadingInner {
+    Fast(usize),
+    Slow(#[allow(dead_code)] Span),
+}
+
+impl Drop for ReadingInner {
+    fn drop(&mut self) {
+        if let ReadingInner::Fast(idx) = *self {
+            release_fast_slot(idx);
+        }
+    }
+}
+
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] Span);
+/// Bound to the acquiring thread (`!Send` / `!Sync`) so its fast-path slot
+/// lease cannot outlive the thread.
+pub struct Reading {
+    #[allow(dead_code)]
+    inner: ReadingInner,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
 
 /// For reading title memory `[at, at + len)` in place: until what it
 /// returns is dropped, the runtime changes no mapping of those bytes, so
 /// memory found mapped stays mapped. Not to be taken twice by one thread,
 /// nor held across anything that maps title memory.
 pub fn title_memory_reading(at: usize, len: usize) -> Reading {
+    if let Some(fast) = try_fast_read() {
+        return fast;
+    }
     let end = at.saturating_add(len);
     let mut s = spans();
     while s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         s = spans_wait(s, crate::stall::Doing::ReadingWait, at);
     }
-    Reading(s.read(at, end))
+    Reading {
+        inner: ReadingInner::Slow(s.read(at, end)),
+        _not_send: std::marker::PhantomData,
+    }
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
 /// runtime changes a mapping of those bytes (or waits to), for a caller
 /// that has another way to read and would rather not wait.
 pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
+    if let Some(fast) = try_fast_read() {
+        return Some(fast);
+    }
     let end = at.saturating_add(len);
     let mut s = spans();
     if s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         return None;
     }
-    Some(Reading(s.read(at, end)))
+    Some(Reading {
+        inner: ReadingInner::Slow(s.read(at, end)),
+        _not_send: std::marker::PhantomData,
+    })
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
@@ -2456,6 +2582,152 @@ mod tests {
             "watch ahead lookup (256 runs x {} queries): old={old_ahead_ms:.2} ms -> new={new_ahead_ms:.2} ms ({:.2}x)",
             ROUNDS * queries.len(),
             old_ahead_ms / new_ahead_ms
+        );
+    }
+
+    #[test]
+    fn lock_free_reading_slots_enforce_strict_mutual_exclusion_with_remaps() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+        const BASE: usize = 0x7000_0000;
+        const LEN: usize = 0x10_0000;
+        let stop = AtomicBool::new(false);
+        let active_readers = AtomicUsize::new(0);
+        let active_remappers = AtomicUsize::new(0);
+        let violations = AtomicUsize::new(0);
+
+        // Verify reentrant nested read falls back cleanly without clobbering outer fast slot.
+        {
+            let outer = title_memory_reading_now(BASE, 4096).expect("outer fast read");
+            let inner = title_memory_reading_now(BASE + 4096, 4096).expect("nested slow read");
+            drop(inner);
+            drop(outer);
+        }
+
+        std::thread::scope(|s| {
+            // 6 reader threads pounding both title_memory_reading_now and title_memory_reading.
+            for tid in 0..6usize {
+                let stop = &stop;
+                let active_readers = &active_readers;
+                let active_remappers = &active_remappers;
+                let violations = &violations;
+                s.spawn(move || {
+                    let mut i = 0usize;
+                    while !stop.load(SeqCst) {
+                        let off = ((i.wrapping_mul(4096) + tid * 8192) % (LEN - 4096)) & !4095;
+                        let guard = if i & 3 == 0 {
+                            Some(title_memory_reading(BASE + off, 4096))
+                        } else {
+                            title_memory_reading_now(BASE + off, 4096)
+                        };
+                        if let Some(_g) = guard {
+                            active_readers.fetch_add(1, SeqCst);
+                            if active_remappers.load(SeqCst) != 0 {
+                                violations.fetch_add(1, SeqCst);
+                            }
+                            std::hint::spin_loop();
+                            if active_remappers.load(SeqCst) != 0 {
+                                violations.fetch_add(1, SeqCst);
+                            }
+                            active_readers.fetch_sub(1, SeqCst);
+                        }
+                        i += 1;
+                    }
+                });
+            }
+            // 2 remapper threads covering the entire [BASE, BASE + LEN) range.
+            for _ in 0..2 {
+                let active_readers = &active_readers;
+                let active_remappers = &active_remappers;
+                let violations = &violations;
+                s.spawn(move || {
+                    for _ in 0..400 {
+                        let _remap = title_memory_remapping(BASE, LEN);
+                        active_remappers.fetch_add(1, SeqCst);
+                        if active_readers.load(SeqCst) != 0 {
+                            violations.fetch_add(1, SeqCst);
+                        }
+                        std::hint::spin_loop();
+                        if active_readers.load(SeqCst) != 0 {
+                            violations.fetch_add(1, SeqCst);
+                        }
+                        active_remappers.fetch_sub(1, SeqCst);
+                    }
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            stop.store(true, SeqCst);
+        });
+
+        assert_eq!(violations.load(SeqCst), 0, "reader and overlapping remapper overlapped!");
+        assert_eq!(ACTIVE_CHANGES.0.load(SeqCst), 0);
+        assert!(READER_SLOTS_TABLE.iter().all(|r| r.active.load(SeqCst) == 0));
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_reading_now_lockfree_vs_mutex() {
+        use std::sync::Barrier;
+        use std::time::Instant;
+
+        const THREADS: usize = 6;
+        const ITERS: usize = 1_000_000;
+
+        // Baseline: locking SPANS mutex twice per read (old title_memory_reading_now).
+        let run_mutex = || -> f64 {
+            let barrier = Barrier::new(THREADS);
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                for tid in 0..THREADS {
+                    let b = &barrier;
+                    s.spawn(move || {
+                        let at = 0x1000_0000 + tid * 0x10_0000;
+                        b.wait();
+                        for _ in 0..ITERS {
+                            let guard = {
+                                let mut sp = spans();
+                                if sp.changes.iter().any(|c| meet(c.1, c.2, at, at + 4096)) {
+                                    None
+                                } else {
+                                    Some(sp.read(at, at + 4096))
+                                }
+                            };
+                            std::hint::black_box(&guard);
+                            drop(guard);
+                        }
+                    });
+                }
+            });
+            t0.elapsed().as_secs_f64() * 1e3
+        };
+
+        // New: lock-free per-thread ReaderSlot + ACTIVE_CHANGES handshake.
+        let run_fast = || -> f64 {
+            let barrier = Barrier::new(THREADS);
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                for tid in 0..THREADS {
+                    let b = &barrier;
+                    s.spawn(move || {
+                        let at = 0x1000_0000 + tid * 0x10_0000;
+                        b.wait();
+                        for _ in 0..ITERS {
+                            let guard = title_memory_reading_now(at, 4096);
+                            std::hint::black_box(&guard);
+                            drop(guard);
+                        }
+                    });
+                }
+            });
+            t0.elapsed().as_secs_f64() * 1e3
+        };
+
+        let mutex_ms = run_mutex();
+        let fast_ms = run_fast();
+        eprintln!(
+            "6-thread title_memory_reading_now ({ITERS} reads/thread): mutex={mutex_ms:.1} ms | \
+             lock-free={fast_ms:.1} ms ({:.2}x)",
+            mutex_ms / fast_ms
         );
     }
 }
