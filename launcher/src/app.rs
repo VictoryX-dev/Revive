@@ -1588,7 +1588,7 @@ impl LauncherApp {
         }
     }
 
-    /// Asks the running game to close (its windows get WM_CLOSE); the process tree is ended
+    /// Asks the running game to close (its windows get SC_CLOSE, as from their close button); the process tree is ended
     /// if it is still there a few seconds later. A second press ends it at once.
     fn close_game(&mut self) {
         let Some(g) = &self.game else { return };

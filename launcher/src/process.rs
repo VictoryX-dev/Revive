@@ -42,7 +42,7 @@ impl Running {
         self.job.terminate();
     }
 
-    /// Closes the game as its window's close button does (WM_CLOSE to its windows); if it has
+    /// Closes the game as its window's close button does (SC_CLOSE to its windows); if it has
     /// not ended after [`CLOSE_GRACE`], ends it and everything it started.
     pub fn close(&self) {
         close_windows_of(self.pid);
@@ -60,18 +60,22 @@ impl Running {
     }
 }
 
-/// Posts WM_CLOSE to every top-level window of process `pid`.
+/// Sends what a window's close button sends (WM_SYSCOMMAND, SC_CLOSE) to every visible
+/// top-level window of process `pid`. The runtime ends the title on that through the title's
+/// own exit path; a bare WM_CLOSE it does not act on.
 #[cfg(windows)]
 fn close_windows_of(pid: u32) {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SC_CLOSE, WM_SYSCOMMAND,
+    };
     unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
         let mut owner = 0u32;
         // SAFETY: a window handle EnumWindows gave, and a u32 to write to.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut owner));
-            if owner == lparam.0 as u32 {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            if owner == lparam.0 as u32 && IsWindowVisible(hwnd).as_bool() {
+                let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
             }
         }
         true.into()
