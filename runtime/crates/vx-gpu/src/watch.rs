@@ -20,6 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
+use crate::pagetable::{PageBits, PageU64};
+
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -31,7 +33,7 @@ struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
     /// Page number → the asking that last found it written.
-    written: BTreeMap<usize, u64>,
+    written: PageU64,
     /// Room for the kernel's answer.
     found: Vec<usize>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
@@ -47,7 +49,7 @@ struct Journal {
 
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
-    written: BTreeMap::new(),
+    written: PageU64::new(),
     found: Vec::new(),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -422,8 +424,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
-    ahead_covers(&j.ahead, first, last)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    ahead_covers(&j.ahead, first, last).then(|| (j.ahead_asked, j.written.collect_range(first, last)))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -441,26 +442,14 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     {
         let j = journal_read();
         if ahead_covers(&j.ahead, first, last) {
-            return Some((
-                j.ahead_asked,
-                j.written
-                    .range(first..last)
-                    .map(|(&p, &w)| (p, w))
-                    .collect(),
-            ));
+            return Some((j.ahead_asked, j.written.collect_range(first, last)));
         }
     }
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
     if ahead_covers(&j.ahead, first, last) {
-        return Some((
-            j.ahead_asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-        ));
+        return Some((j.ahead_asked, j.written.collect_range(first, last)));
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -523,13 +512,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     for page in guarded {
         written.insert(page, now);
     }
-    Some((
-        now,
-        written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
+    Some((now, written.collect_range(first, last)))
 }
 
 /// Guarded blocks of view memory.
@@ -537,12 +520,12 @@ const BLOCK: usize = PAGE;
 
 struct Guards {
     /// Blocks we made read-only.
-    protected: BTreeSet<usize>,
+    protected: PageBits,
     /// Of those, the ones not written since a copy took them.
-    clean: BTreeSet<usize>,
+    clean: PageBits,
     /// Blocks already copied as zeros. While they remain wholly uncommitted,
     /// the copy can skip hundreds of MB of failing kernel reads per world frame.
-    absent: BTreeSet<usize>,
+    absent: PageBits,
     /// Other addresses of guarded blocks' bytes, made read-only with them:
     /// alias block → the guarded blocks whose bytes it shows. The title
     /// maps some physical pages twice and writes them through the other
@@ -555,7 +538,7 @@ struct Guards {
     alias_of: BTreeMap<usize, BTreeSet<usize>>,
     /// Blocks found to be view memory by a guarding,
     /// kept until the runtime maps or unmaps them ([`title_memory_remapped`]).
-    views: BTreeSet<usize>,
+    views: PageBits,
     /// When each guarded block was last made read-only, kept only with
     /// [`hot`] on: a write fault soon after makes the block hot.
     guarded_at: BTreeMap<usize, std::time::Instant>,
@@ -592,12 +575,12 @@ fn hot() -> Option<std::time::Duration> {
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
-    protected: BTreeSet::new(),
-    clean: BTreeSet::new(),
-    absent: BTreeSet::new(),
+    protected: PageBits::new(),
+    clean: PageBits::new(),
+    absent: PageBits::new(),
     alias: BTreeMap::new(),
     alias_of: BTreeMap::new(),
-    views: BTreeSet::new(),
+    views: PageBits::new(),
     guarded_at: BTreeMap::new(),
     hot: BTreeMap::new(),
 });
@@ -649,7 +632,7 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// is guarded instead of watched: writes by the title's threads still fault
 /// and are noted, and the kernel's are opened by [`kernel_write_begins`].
 fn known_view(g: &Guards, block: usize) -> bool {
-    g.views.contains(&block) || g.protected.contains(&block) || g.absent.contains(&block)
+    g.views.contains(block) || g.protected.contains(block) || g.absent.contains(block)
 }
 
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
@@ -751,39 +734,15 @@ pub(crate) fn locks_state() -> (bool, bool, String) {
 /// First block in `[first, last)` absent from `set`, or `last` if every block
 /// in `[first, last)` is present. Allocates nothing and stops at the first gap.
 #[inline]
-fn first_missing(set: &BTreeSet<usize>, first: usize, last: usize) -> usize {
-    if first >= last {
-        return last;
-    }
-    let mut expected = first;
-    for &b in set.range(first..last) {
-        if b != expected {
-            break;
-        }
-        expected += 1;
-    }
-    expected
+fn first_missing(set: &PageBits, first: usize, last: usize) -> usize {
+    set.first_missing(first, last)
 }
 
 /// Maximal contiguous runs `[d_start, d_end)` of blocks in `[first, last)`
 /// that are absent from `set`. Returns an empty `Vec` (zero heap allocation)
 /// when every block in `[first, last)` is present.
-fn missing_runs(set: &BTreeSet<usize>, first: usize, last: usize) -> Vec<(usize, usize)> {
-    let mut runs = Vec::new();
-    if first >= last {
-        return runs;
-    }
-    let mut expected = first;
-    for &b in set.range(first..last) {
-        if b > expected {
-            runs.push((expected, b));
-        }
-        expected = b + 1;
-    }
-    if expected < last {
-        runs.push((expected, last));
-    }
-    runs
+fn missing_runs(set: &PageBits, first: usize, last: usize) -> Vec<(usize, usize)> {
+    set.missing_runs(first, last)
 }
 
 /// For view memory: the pages of `[start, end)`'s blocks written since
@@ -799,25 +758,25 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // of the 68 ms a frame of "guards".
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let mut g = guards();
-    let mut in_views = g.views.contains(&first);
-    if !in_views && !g.protected.contains(&first) && !g.absent.contains(&first) {
+    let mut in_views = g.views.contains(first);
+    if !in_views && !g.protected.contains(first) && !g.absent.contains(first) {
         drop(g);
         if !is_view(start, end) {
             return None;
         }
         install();
         g = guards();
-        in_views = g.views.contains(&first);
+        in_views = g.views.contains(first);
     } else if !HANDLER_INSTALLED.load(Ordering::Acquire) {
         // Never invoke AddVectoredExceptionHandler while holding GUARDS
         // (on_write acquires GUARDS inside RtlDispatchException).
         drop(g);
         install();
         g = guards();
-        in_views = g.views.contains(&first);
+        in_views = g.views.contains(first);
     }
     if !in_views {
-        g.views.extend(first..last);
+        g.views.insert_range(first, last);
     }
     Some(guard_view_locked(&mut g, first, last))
 }
@@ -827,9 +786,8 @@ fn guard_view_locked(g: &mut Guards, first: usize, last: usize) -> Vec<usize> {
     let _zone = vx_tracy::zone_fine!("guards: guard a view");
     let mut written = Vec::new();
     // Nearly all blocks queried per frame (~150,000) are clean: extract only
-    // the missing (dirty) runs in one sequential BTree leaf scan — zero heap
-    // allocation when all blocks are clean, and O(dirty runs) space & work
-    // instead of cloning every clean block when a few blocks are dirty.
+    // the missing (dirty) runs via 64-block bitwise scans — zero heap
+    // allocation when all blocks are clean.
     let dirty_runs = missing_runs(&g.clean, first, last);
     if dirty_runs.is_empty() {
         // Nothing written, mapped or new since the range was last taken.
@@ -840,7 +798,7 @@ fn guard_view_locked(g: &mut Guards, first: usize, last: usize) -> Vec<usize> {
         let mut run: Option<usize> = None;
         for block in d_start..d_end {
             let mut open = true;
-            if g.absent.contains(&block) {
+            if g.absent.contains(block) {
                 // Ordinary commits need no runtime mapping notification. Reuse
                 // this asking's query for the following blocks in the same region.
                 if block >= uncommitted_until {
@@ -848,12 +806,12 @@ fn guard_view_locked(g: &mut Guards, first: usize, last: usize) -> Vec<usize> {
                 }
                 open = block >= uncommitted_until;
                 if open {
-                    g.absent.remove(&block);
+                    g.absent.remove(block);
                 }
             }
             if open {
                 written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
-                if g.protected.contains(&block) {
+                if g.protected.contains(block) {
                     // Written through the runtime, still read-only.
                     g.clean.insert(block);
                     // A view of its bytes mapped since ([`views_mapped`]) is
@@ -964,8 +922,8 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
     };
     let now = hot().map(|_| std::time::Instant::now());
     let note = |g: &mut Guards, from: usize, to: usize| {
-        g.protected.extend(from..to);
-        g.clean.extend(from..to);
+        g.protected.insert_range(from, to);
+        g.clean.insert_range(from, to);
         if let Some(now) = now {
             g.guarded_at.extend((from..to).map(|b| (b, now)));
         }
@@ -1004,7 +962,7 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
     let g = &mut *g;
     crate::titleviews::aliases_of_range(at, len, MANY_VIEWS, |a| {
         let block = a / BLOCK;
-        if g.protected.contains(&block) && g.clean.remove(&block) {
+        if g.protected.contains(block) && g.clean.remove(block) {
             ALIASES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     });
@@ -1046,10 +1004,10 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
     if first_missing(&g.protected, first, last) == last {
         return 0;
     }
-    let known = |b: &usize| {
-        g.protected.contains(b) || g.absent.contains(b) || g.views.contains(b) || g.alias.contains_key(b) || g.alias_of.contains_key(b)
+    let known = |b: usize| {
+        g.protected.contains(b) || g.absent.contains(b) || g.views.contains(b) || g.alias.contains_key(&b) || g.alias_of.contains_key(&b)
     };
-    if (first..last).all(|b| known(&b)) { 2 } else { 3 }
+    if (first..last).all(known) { 2 } else { 3 }
 }
 
 /// Sets one block's protection; true if it was set.
@@ -1069,7 +1027,7 @@ fn set_block(block: usize, protection: u32) -> bool {
 fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::PAGE_READONLY;
     for block in from..to {
-        if !g.protected.contains(&block) {
+        if !g.protected.contains(block) {
             continue;
         }
         let aliases = crate::titleviews::aliases_of_block(block * BLOCK);
@@ -1083,7 +1041,7 @@ fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
         for alias in aliases {
             let a = alias / BLOCK;
             // Read-only already: guarded itself, or an alias of another.
-            let read_only = g.protected.contains(&a) || g.alias.contains_key(&a);
+            let read_only = g.protected.contains(a) || g.alias.contains_key(&a);
             if !read_only && !set_block(a, PAGE_READONLY) {
                 continue;
             }
@@ -1104,7 +1062,7 @@ fn release_aliases(g: &mut Guards, block: usize) -> usize {
         shown.remove(&block);
         if shown.is_empty() {
             g.alias.remove(&a);
-            if !g.protected.contains(&a) {
+            if !g.protected.contains(a) {
                 opened += usize::from(set_block(a, PAGE_READWRITE));
             }
         }
@@ -1141,8 +1099,8 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
     // Zero-allocation fast path for single-block writes (every VEH fault in
     // `on_write` and single-piece `writing`/`our_write`) when no aliases exist.
     if first + 1 == last && g.alias.is_empty() {
-        if g.protected.remove(&first) {
-            g.clean.remove(&first);
+        if g.protected.remove(first) {
+            g.clean.remove(first);
             set_block(first, windows_sys::Win32::System::Memory::PAGE_READWRITE);
             return true;
         }
@@ -1199,8 +1157,8 @@ fn open_into(g: &mut Guards, start: usize, end: usize, to_open: &mut Vec<usize>)
     // Single-block fast path (e.g. 64 KiB pieces in `opening`) when `first` is
     // not itself an alias: avoids allocating `blocks` and `shown` `Vec`s.
     if first + 1 == last && (g.alias.is_empty() || !g.alias.contains_key(&first)) {
-        if g.protected.remove(&first) {
-            g.clean.remove(&first);
+        if g.protected.remove(first) {
+            g.clean.remove(first);
             to_open.push(first);
             let _ = release_aliases(g, first);
             return true;
@@ -1208,7 +1166,8 @@ fn open_into(g: &mut Guards, start: usize, end: usize, to_open: &mut Vec<usize>)
         return false;
     }
     let range = first..last;
-    let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
+    let mut blocks = Vec::new();
+    g.protected.for_each_in_range(first, last, |b| blocks.push(b));
     // Aliases in the range: the guarded blocks whose bytes they show are
     // written as well.
     let shown: Vec<usize> = if g.alias.is_empty() {
@@ -1218,8 +1177,8 @@ fn open_into(g: &mut Guards, start: usize, end: usize, to_open: &mut Vec<usize>)
     };
     let mut opened = false;
     for block in blocks.into_iter().chain(shown) {
-        if g.protected.remove(&block) {
-            g.clean.remove(&block);
+        if g.protected.remove(block) {
+            g.clean.remove(block);
             // A block we made read-only.
             to_open.push(block);
             opened = true;
@@ -1723,16 +1682,16 @@ fn unguarded(at: usize, len: usize) {
     // Single-block fast path (common for `XMemMapPhysicalPagesScatter`
     // single-page remaps): zero `Vec` allocations under `GUARDS`.
     if first + 1 == last {
-        g.absent.remove(&first);
-        g.views.remove(&first);
+        g.absent.remove(first);
+        g.views.remove(first);
         if !g.hot.is_empty() {
             g.hot.remove(&first);
         }
         if !g.guarded_at.is_empty() {
             g.guarded_at.remove(&first);
         }
-        if g.protected.remove(&first) {
-            g.clean.remove(&first);
+        if g.protected.remove(first) {
+            g.clean.remove(first);
             let _opened = release_aliases(&mut g, first);
             #[cfg(feature = "diagnostics")]
             crate::vmcalls::aliases_released(_opened);
@@ -1751,18 +1710,8 @@ fn unguarded(at: usize, len: usize) {
         }
         return;
     }
-    if !g.absent.is_empty() {
-        let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
-        for block in absent {
-            g.absent.remove(&block);
-        }
-    }
-    if !g.views.is_empty() {
-        let views: Vec<usize> = g.views.range(range.clone()).copied().collect();
-        for block in views {
-            g.views.remove(&block);
-        }
-    }
+    g.absent.remove_range(first, last);
+    g.views.remove_range(first, last);
     if !g.hot.is_empty() || !g.guarded_at.is_empty() {
         let gone: Vec<usize> = g.hot.range(range.clone()).map(|(&b, _)| b).collect();
         for block in gone {
@@ -1774,14 +1723,20 @@ fn unguarded(at: usize, len: usize) {
         }
     }
     if !g.protected.is_empty() {
-        let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
-        for block in blocks {
-            g.protected.remove(&block);
-            g.clean.remove(&block);
-            // Its aliases elsewhere still show the old pages, read-only by us.
-            let _opened = release_aliases(&mut g, block);
-            #[cfg(feature = "diagnostics")]
-            crate::vmcalls::aliases_released(_opened);
+        if g.alias_of.is_empty() {
+            g.protected.remove_range(first, last);
+            g.clean.remove_range(first, last);
+        } else {
+            let mut blocks = Vec::new();
+            g.protected.for_each_in_range(first, last, |b| blocks.push(b));
+            g.protected.remove_range(first, last);
+            g.clean.remove_range(first, last);
+            for block in blocks {
+                // Its aliases elsewhere still show the old pages, read-only by us.
+                let _opened = release_aliases(&mut g, block);
+                #[cfg(feature = "diagnostics")]
+                crate::vmcalls::aliases_released(_opened);
+            }
         }
     }
     // Aliases mapped anew here are read-write and show other bytes now.
@@ -1896,7 +1851,7 @@ pub(crate) fn observe(start: usize, end: usize) {
     let g = guards();
     let mut observed = OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
     for block in start / BLOCK..end.div_ceil(BLOCK) {
-        if g.protected.contains(&block) || g.absent.contains(&block) || g.views.contains(&block) || observed.contains_key(&block) {
+        if g.protected.contains(block) || g.absent.contains(block) || g.views.contains(block) || observed.contains_key(&block) {
             continue;
         }
         let mut old = 0;
@@ -2078,12 +2033,12 @@ mod tests {
 
     fn empty_guards() -> Guards {
         Guards {
-            protected: BTreeSet::new(),
-            clean: BTreeSet::new(),
-            absent: BTreeSet::new(),
+            protected: PageBits::new(),
+            clean: PageBits::new(),
+            absent: PageBits::new(),
             alias: BTreeMap::new(),
             alias_of: BTreeMap::new(),
-            views: BTreeSet::new(),
+            views: PageBits::new(),
             guarded_at: BTreeMap::new(),
             hot: BTreeMap::new(),
         }
@@ -2142,10 +2097,11 @@ mod tests {
         assert!(ahead_covers(&hi, max, max));
         assert!(!ahead_covers(&hi, max - 21, max));
         assert!(!ahead_covers(&hi, max, max - 1));
-        let mut hi_set: BTreeSet<usize> = (max - 4..max).collect();
+        let mut hi_set = PageBits::new();
+        hi_set.insert_range(max - 4, max);
         assert_eq!(first_missing(&hi_set, max - 4, max), max);
         assert_eq!(missing_runs(&hi_set, max - 4, max), Vec::new());
-        hi_set.remove(&(max - 2));
+        hi_set.remove(max - 2);
         assert_eq!(first_missing(&hi_set, max - 4, max), max - 2);
         assert_eq!(missing_runs(&hi_set, max - 4, max), vec![(max - 2, max - 1)]);
         assert_eq!(first_missing(&hi_set, max, max), max);
@@ -2285,7 +2241,8 @@ mod tests {
 
     #[test]
     fn first_missing_and_missing_runs_match_reference() {
-        let full: BTreeSet<usize> = (100..200).collect();
+        let mut full = PageBits::new();
+        full.insert_range(100, 200);
         assert_eq!(first_missing(&full, 100, 200), 200);
         let runs = missing_runs(&full, 100, 200);
         assert!(runs.is_empty());
@@ -2307,7 +2264,7 @@ mod tests {
             seed
         };
         for _ in 0..500 {
-            let mut set = BTreeSet::new();
+            let mut set = PageBits::new();
             let density = (next() % 101) as usize;
             for b in 0..128usize {
                 if ((next() % 100) as usize) < density {
@@ -2316,7 +2273,7 @@ mod tests {
             }
             let first = (next() % 128) as usize;
             let last = first + (next() % (129 - first) as u64) as usize;
-            let expected_first = (first..last).find(|b| !set.contains(b)).unwrap_or(last);
+            let expected_first = (first..last).find(|&b| !set.contains(b)).unwrap_or(last);
             assert_eq!(first_missing(&set, first, last), expected_first);
 
             let runs = missing_runs(&set, first, last);
@@ -2328,7 +2285,7 @@ mod tests {
             for w in runs.windows(2) {
                 assert!(w[0].1 < w[1].0, "runs must be non-adjacent: {runs:?}");
             }
-            let expected_missing: Vec<usize> = (first..last).filter(|b| !set.contains(b)).collect();
+            let expected_missing: Vec<usize> = (first..last).filter(|&b| !set.contains(b)).collect();
             assert_eq!(expanded, expected_missing);
             if expected_missing.is_empty() {
                 assert_eq!(runs.capacity(), 0);
@@ -2345,13 +2302,13 @@ mod tests {
         assert!(to_open.is_empty());
 
         // Single-block hit (no aliases).
-        g.protected.extend([4, 5, 6]);
-        g.clean.extend([4, 5, 6]);
+        g.protected.insert_range(4, 7);
+        g.clean.insert_range(4, 7);
         assert!(open_into(&mut g, 5 * BLOCK + 128, 5 * BLOCK + 129, &mut to_open));
         assert_eq!(to_open, vec![5]);
-        assert!(!g.protected.contains(&5));
-        assert!(!g.clean.contains(&5));
-        assert!(g.protected.contains(&4) && g.protected.contains(&6));
+        assert!(!g.protected.contains(5));
+        assert!(!g.clean.contains(5));
+        assert!(g.protected.contains(4) && g.protected.contains(6));
 
         // Single-block miss (already opened).
         to_open.clear();
@@ -2370,8 +2327,8 @@ mod tests {
         assert!(open_into(&mut g, 20 * BLOCK, 20 * BLOCK + 1, &mut to_open));
         assert!(to_open.contains(&20));
         assert!(to_open.contains(&10));
-        assert!(!g.protected.contains(&10));
-        assert!(!g.protected.contains(&20));
+        assert!(!g.protected.contains(10));
+        assert!(!g.protected.contains(20));
         assert!(g.alias.is_empty());
         assert!(g.alias_of.is_empty());
     }
@@ -2385,11 +2342,18 @@ mod tests {
         // 1. Clean & sparse-dirty 174 MiB view heap (2,784 x 64 KiB blocks).
         const BLOCKS: usize = 2_784;
         const ITERS_GUARD: usize = 20_000;
-        let clean_all: BTreeSet<usize> = (0..BLOCKS).collect();
-        let mut clean_sparse = clean_all.clone();
-        clean_sparse.remove(&10);
-        clean_sparse.remove(&1_392);
-        clean_sparse.remove(&2_780);
+        let clean_all_bt: BTreeSet<usize> = (0..BLOCKS).collect();
+        let mut clean_sparse_bt = clean_all_bt.clone();
+        clean_sparse_bt.remove(&10);
+        clean_sparse_bt.remove(&1_392);
+        clean_sparse_bt.remove(&2_780);
+        let mut clean_all = PageBits::new();
+        clean_all.insert_range(0, BLOCKS);
+        let mut clean_sparse = PageBits::new();
+        clean_sparse.insert_range(0, BLOCKS);
+        clean_sparse.remove(10);
+        clean_sparse.remove(1_392);
+        clean_sparse.remove(2_780);
 
         let old_guard_scan = |set: &BTreeSet<usize>| -> usize {
             let clean: Vec<usize> = set.range(0..BLOCKS).copied().collect();
@@ -2410,7 +2374,7 @@ mod tests {
         let t0 = Instant::now();
         let mut old_clean_sum = 0usize;
         for _ in 0..ITERS_GUARD {
-            old_clean_sum += old_guard_scan(black_box(&clean_all));
+            old_clean_sum += old_guard_scan(black_box(&clean_all_bt));
         }
         let old_clean_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -2427,7 +2391,7 @@ mod tests {
         let t2 = Instant::now();
         let mut old_sparse_sum = 0usize;
         for _ in 0..ITERS_GUARD {
-            old_sparse_sum += old_guard_scan(black_box(&clean_sparse));
+            old_sparse_sum += old_guard_scan(black_box(&clean_sparse_bt));
         }
         let old_sparse_ms = t2.elapsed().as_secs_f64() * 1000.0;
 
