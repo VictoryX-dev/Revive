@@ -19,7 +19,7 @@ This changelog follows the spirit of [Keep a Changelog](https://keepachangelog.c
 - **DualSense adaptive triggers, light bar and haptics** work again in a package that carries `SDL3.dll`. In r6, SDL took over PlayStation pads and VictoryX's own HID reader, which sends those effects, did not start, so the game's trigger effects went nowhere. SDL is now told to leave PlayStation pads to the HID reader; other pads (Switch Pro, 8BitDo, generic gamepads) are still read through SDL.
 
 ### Added
-- **Close game** in the launcher: while the game runs, PLAY GAME turns into CLOSE GAME (and the status card's button reads Close game). The game is asked to quit as its window's close button does, and ended if it is still running 8 seconds later; a second press ends it at once.
+- **Close game** in the launcher: while the game runs, PLAY GAME turns into CLOSE GAME. The game is asked to quit as its window's close button does, and ended if it is still running 8 seconds later; a second press ends it at once.
 
 ### Changed
 - **Faster decompression:** libdeflate for DirectStorage, SGD5, captures and CRC-32 (#34).
