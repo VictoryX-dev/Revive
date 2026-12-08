@@ -143,9 +143,23 @@ unsafe impl Sync for Host {}
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
 static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+/// Cache-line-isolated wrapper to prevent false sharing between adjacent
+/// hot atomics accessed by different threads.
+#[repr(align(64))]
+struct Aligned<T>(T);
+
+impl<T> std::ops::Deref for Aligned<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 /// Submissions started and finished (waited for).
-static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STARTED: Aligned<std::sync::atomic::AtomicU64> = Aligned(std::sync::atomic::AtomicU64::new(0));
+static FINISHED: Aligned<std::sync::atomic::AtomicU64> = Aligned(std::sync::atomic::AtomicU64::new(0));
 
 /// Host submissions started so far, and the number up to which they have
 /// finished: what is noted at the first is read by no list the card may
@@ -8411,9 +8425,14 @@ impl Host {
                     })?;
                     crate::cardzones::layer(list, true, "layer: card copies brought up to date");
                     let copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
+                        let mut total_bytes = 0u64;
                         for &(a, b) in ranges {
-                            list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
-                            crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
+                            let len = (b - a) as u64;
+                            list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, len);
+                            total_bytes += len;
+                        }
+                        if total_bytes != 0 {
+                            crate::shadow::CARD_STATS[0].fetch_add(total_bytes, Ordering::Relaxed);
                         }
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                     };
