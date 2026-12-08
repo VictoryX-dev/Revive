@@ -1,5 +1,5 @@
 //! The settings menu's new look, as Darner's F1 menu draws it: the whole
-//! picture in a plum gradient, the tabs along the top, the rows of the tab
+//! picture on a flat near-black ground, the tabs along the top, the rows of the tab
 //! on the left and what the row picked does on the right. The rows, their
 //! values and what changing them does are the menu's (`super::menu`); this
 //! file says which tab and section a row is in and how it all looks.

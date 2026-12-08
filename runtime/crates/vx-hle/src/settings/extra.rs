@@ -160,7 +160,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "panel_color",
         store: Store::Menu,
-        values: &[("black", "look.color.black"), ("plum", "look.color.plum"), ("graphite", "look.color.graphite"), ("navy", "look.color.navy"), ("petrol", "look.color.petrol"), ("forest", "look.color.forest"), ("wine", "look.color.wine"), ("violet", "look.color.violet"), ("brown", "look.color.brown"), ("midnight", "look.color.midnight")],
+        values: &[("black", "look.color.black"), ("graphite", "look.color.graphite"), ("wine", "look.color.wine"), ("brown", "look.color.brown")],
         first: Some("VICTORYX_PANEL_COLOR"),
     },
     Start { key: "panel_small_detail", store: Store::Menu, values: ON_OFF, first: Some("VICTORYX_PANEL_SMALL_DETAIL") },
