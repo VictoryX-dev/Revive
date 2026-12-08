@@ -2217,6 +2217,7 @@ dependencies = [
  "blake3",
  "eframe",
  "egui",
+ "flate2",
  "image",
  "rfd",
  "serde",

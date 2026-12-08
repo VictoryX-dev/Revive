@@ -670,23 +670,9 @@ pub fn gradient_shape(rect: Rect, left: Color32, right: Color32) -> Shape {
 }
 
 // ---------------------------------------------------------------------------
-// The VictoryX mark, as polygons in the logo's own 0..800 x 0..394 space.
+// The VictoryX mark (its polygons are in mark.rs, shared with build.rs's icon).
 
-/// Each piece: its corners and whether it is the red half.
-const MARK: [(&[[f32; 2]], bool); 6] = [
-    // V, left arm.
-    (&[[0.0, 0.0], [120.0, 0.0], [283.0, 394.0], [213.0, 394.0]], false),
-    // V, right arm.
-    (&[[378.0, 0.0], [476.0, 0.0], [283.0, 394.0], [213.0, 394.0]], false),
-    // X, top-left to bottom-right: white above the crossing, red below.
-    (&[[358.0, 0.0], [476.0, 0.0], [634.0, 197.0], [516.0, 197.0]], false),
-    (&[[516.0, 197.0], [634.0, 197.0], [793.0, 394.0], [675.0, 394.0]], true),
-    // X, top-right to bottom-left: red above the crossing, white below.
-    (&[[678.0, 0.0], [798.0, 0.0], [637.0, 197.0], [517.0, 197.0]], true),
-    (&[[517.0, 197.0], [637.0, 197.0], [473.0, 394.0], [353.0, 394.0]], false),
-];
-const MARK_W: f32 = 800.0;
-const MARK_H: f32 = 394.0;
+use crate::mark::{MARK, MARK_H, MARK_W};
 
 /// The mark's pieces fitted into `rect` (keeping its proportions, centred).
 fn mark_polygons(rect: Rect) -> impl Iterator<Item = (Vec<Pos2>, bool)> {
@@ -707,51 +693,10 @@ pub fn paint_mark(painter: &egui::Painter, rect: Rect) {
     }
 }
 
-/// The mark on the near-black ground as a window icon (4x4 supersampled).
+/// The window icon: the same tile as the executables' icon (mark.rs, drawn by build.rs too).
 pub fn window_icon(size: u32) -> egui::IconData {
-    let n = size as usize;
-    let inset = size as f32 * 0.08;
-    let rect = Rect::from_min_max(pos2(inset, inset), pos2(size as f32 - inset, size as f32 - inset));
-    let polys: Vec<(Vec<Pos2>, bool)> = mark_polygons(rect).collect();
-    let inside = |p: Pos2, poly: &[Pos2]| {
-        // Convex, clockwise or not: the point is on the same side of every edge.
-        let mut sign = 0.0f32;
-        for i in 0..poly.len() {
-            let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
-            let cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
-            if cross != 0.0 {
-                if sign == 0.0 {
-                    sign = cross.signum();
-                } else if cross.signum() != sign {
-                    return false;
-                }
-            }
-        }
-        true
-    };
-    let mut rgba = Vec::with_capacity(n * n * 4);
-    for y in 0..n {
-        for x in 0..n {
-            let mut acc = [0.0f32; 3];
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    let p = pos2(x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0);
-                    let col = polys
-                        .iter()
-                        .rev()
-                        .find(|(poly, _)| inside(p, poly))
-                        .map_or(GRAPH_BG, |(_, red)| if *red { BRAND } else { WHITE });
-                    acc[0] += f32::from(col.r());
-                    acc[1] += f32::from(col.g());
-                    acc[2] += f32::from(col.b());
-                }
-            }
-            rgba.extend(acc.map(|v| (v / 16.0).round() as u8));
-            rgba.push(255);
-        }
-    }
     egui::IconData {
-        rgba,
+        rgba: crate::mark::icon_rgba(size),
         width: size,
         height: size,
     }
@@ -824,8 +769,10 @@ mod tests {
             let i = (y * 64 + x) * 4;
             [icon.rgba[i], icon.rgba[i + 1], icon.rgba[i + 2]]
         };
-        // Corner: ground. Inside the V's left arm: white. Bottom of the X's right leg: red.
-        assert_eq!(px(0, 0), [3, 3, 3]);
+        // Corner: outside the rounded tile (clear). Above the mark: the tile's dark ground.
+        // Somewhere white (the V) and red (the X's half, and the tile's edge).
+        assert_eq!(icon.rgba[3], 0);
+        assert_eq!(px(32, 6), [14, 12, 14]);
         let white = (0..64)
             .flat_map(|y| (0..64).map(move |x| (x, y)))
             .any(|(x, y)| px(x, y) == [246, 246, 246]);
