@@ -1,7 +1,9 @@
-# Obtains the third-party runtime binaries a release package carries, from
-# their publishers, and lays them out as scripts\package.ps1 expects:
+# Obtains the third-party runtime binaries and build tools a release package
+# needs, from their publishers, and lays them out as scripts\package.ps1 expects:
 #   <OutDir>\fidelityfx\  the four AMD FidelityFX DLLs and LICENSE-AMD-FidelityFX.md
 #   <OutDir>\agility\     the unpacked Microsoft.Direct3D.D3D12 NuGet package
+#   <OutDir>\sdl3\        SDL3.dll and LICENSE.txt from the official SDL3 win32-x64 release
+#   <OutDir>\dxc\         dxc.exe, dxcompiler.dll and dxil.dll (pinned DirectXShaderCompiler)
 # Every file is checked against packaging\third-party.txt (SHA-256) before it
 # is used; package.ps1 then checks the Authenticode signatures (AMD, Microsoft)
 # and the Agility SDK version. Nothing is kept in the repository.
@@ -15,13 +17,19 @@
 #                    default: the owner sets the repository variable.
 #   -AgilityVersion  $env:AGILITY_SDK_VERSION, default 1.620.2: the
 #                    Microsoft.Direct3D.D3D12 package from nuget.org.
-# Prints the two folders; with $env:GITHUB_OUTPUT also as step outputs
-# fidelityfx_dir and agility_dir. Exit 1 on any failure.
+#   -SdlVersion      $env:SDL3_VERSION, default 3.4.22: the official SDL3
+#                    win32-x64 release from libsdl-org/SDL.
+#   -DxcUrl          $env:DXC_URL, default Microsoft DirectXShaderCompiler
+#                    v1.8.2502 (dxc_2025_02_20.zip).
+# Prints the folders/paths; with $env:GITHUB_OUTPUT also as step outputs
+# fidelityfx_dir, agility_dir, sdl_dir and dxc_exe. Exit 1 on any failure.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$OutDir,
     [string]$FidelityFxUrl = $env:FIDELITYFX_SDK_URL,
-    [string]$AgilityVersion = $(if ($env:AGILITY_SDK_VERSION) { $env:AGILITY_SDK_VERSION } else { '1.620.2' })
+    [string]$AgilityVersion = $(if ($env:AGILITY_SDK_VERSION) { $env:AGILITY_SDK_VERSION } else { '1.620.2' }),
+    [string]$SdlVersion = $(if ($env:SDL3_VERSION) { $env:SDL3_VERSION } else { '3.4.22' }),
+    [string]$DxcUrl = $(if ($env:DXC_URL) { $env:DXC_URL } else { 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2502/dxc_2025_02_20.zip' })
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -74,10 +82,41 @@ Expand-Archive -LiteralPath $nupkg -DestinationPath $agility -Force
 [void](Get-Pinned 'agility' (Join-Path $agility 'build\native\bin\x64') 'D3D12Core.dll')
 [void](Get-Pinned 'agility' $agility 'LICENSE.txt')
 
+# SDL3 (official win32-x64 release from libsdl-org/SDL).
+if ($SdlVersion -notmatch '^\d+\.\d+\.\d+$') { throw "bad SDL3 version $SdlVersion" }
+$sdlZip = Join-Path $work "SDL3-$SdlVersion-win32-x64.zip"
+Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/libsdl-org/SDL/releases/download/release-$SdlVersion/SDL3-$SdlVersion-win32-x64.zip" -OutFile $sdlZip
+$sdlRaw = Join-Path $work 'sdl3'
+Expand-Archive -LiteralPath $sdlZip -DestinationPath $sdlRaw -Force
+$sdl = Join-Path $OutDir 'sdl3'
+New-Item -ItemType Directory -Force $sdl | Out-Null
+Copy-Item (Get-Pinned 'sdl3' $sdlRaw 'SDL3.dll') (Join-Path $sdl 'SDL3.dll')
+Copy-Item (Get-Pinned 'sdl3' $sdlRaw 'LICENSE.txt') (Join-Path $sdl 'LICENSE.txt')
+
+# Microsoft DirectXShaderCompiler (pinned dxc 1.8.2502 for replacement shaders).
+if ($DxcUrl -notmatch '^https://github\.com/microsoft/DirectXShaderCompiler/') {
+    throw "DXC must come from Microsoft's DirectXShaderCompiler GitHub repository, not $DxcUrl"
+}
+$dxcZip = Join-Path $work 'dxc.zip'
+Invoke-WebRequest -UseBasicParsing -Uri $DxcUrl -OutFile $dxcZip
+$dxcRaw = Join-Path $work 'dxc'
+Expand-Archive -LiteralPath $dxcZip -DestinationPath $dxcRaw -Force
+$dxc = Join-Path $OutDir 'dxc'
+New-Item -ItemType Directory -Force $dxc | Out-Null
+$dxcBin = Join-Path $dxcRaw 'bin\x64'
+foreach ($f in 'dxc.exe', 'dxcompiler.dll', 'dxil.dll') {
+    Copy-Item (Get-Pinned 'dxc' $dxcBin $f) (Join-Path $dxc $f)
+}
+$dxcExe = Join-Path $dxc 'dxc.exe'
+
 Remove-Item -Recurse -Force $work
 "fidelityfx_dir=$ffx"
 "agility_dir=$agility"
+"sdl_dir=$sdl"
+"dxc_exe=$dxcExe"
 if ($env:GITHUB_OUTPUT) {
     Add-Content -Encoding utf8 $env:GITHUB_OUTPUT "fidelityfx_dir=$ffx"
     Add-Content -Encoding utf8 $env:GITHUB_OUTPUT "agility_dir=$agility"
+    Add-Content -Encoding utf8 $env:GITHUB_OUTPUT "sdl_dir=$sdl"
+    Add-Content -Encoding utf8 $env:GITHUB_OUTPUT "dxc_exe=$dxcExe"
 }

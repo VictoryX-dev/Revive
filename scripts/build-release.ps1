@@ -49,6 +49,9 @@ param(
     [string]$ShaderReplaceDir = $env:VICTORYX_SHADER_REPLACE,
     # Microsoft's Visual C++ runtime DLLs beside victory.exe (package.ps1 -WithMsvcRuntime).
     [switch]$WithMsvcRuntime,
+    # SDL3's gamepad library beside victory.exe (package.ps1 -WithSdl).
+    [switch]$WithSdl,
+    [string]$SdlDir = $env:VICTORYX_SDL_DIR,
     # Require the notice files (NOTICE, CREDITS.md, THIRD_PARTY_NOTICES.md) at
     # the repository root: for builds that publish.
     [switch]$RequireNotices,
@@ -87,6 +90,7 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Fail 'cargo is not
 # Validating existing packages needs no SDK folders: the switches then only say what a package is expected to carry.
 if (-not $Validate -and $WithFidelityFx -and -not $FidelityFxDir) { Fail '-WithFidelityFx needs -FidelityFxDir (or VICTORYX_FIDELITYFX_DIR)' 2 }
 if (-not $Validate -and $WithAgilitySdk -and -not $AgilitySdkDir) { Fail '-WithAgilitySdk needs -AgilitySdkDir (or VICTORYX_AGILITY_SDK)' 2 }
+if (-not $Validate -and $WithSdl -and -not $SdlDir) { Fail '-WithSdl needs -SdlDir (or VICTORYX_SDL_DIR)' 2 }
 if ($RunNumber -lt 0) { Fail '-RunNumber must be 0 or more' 2 }
 
 $commit = (git rev-parse --short HEAD).Trim()
@@ -143,7 +147,7 @@ foreach ($line in Get-Content -Encoding UTF8 $allowFile) {
 }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-function Test-Package([string]$zip, [bool]$expectFfx, [bool]$expectAgility) {
+function Test-Package([string]$zip, [bool]$expectFfx, [bool]$expectAgility, [bool]$expectMsvc, [bool]$expectSdl, [bool]$expectShaders) {
     $name = [IO.Path]::GetFileNameWithoutExtension($zip)
     $bad = @()
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
@@ -171,8 +175,12 @@ function Test-Package([string]$zip, [bool]$expectFfx, [bool]$expectAgility) {
         }
         if ($expectFfx -ne (Test-Path (Join-Path $dir 'fidelityfx'))) { Fail "$([IO.Path]::GetFileName($zip)): FidelityFX DLLs present=$(-not $expectFfx), asked=$expectFfx" }
         if ($expectAgility -ne (Test-Path (Join-Path $dir 'D3D12'))) { Fail "$([IO.Path]::GetFileName($zip)): Agility SDK present=$(-not $expectAgility), asked=$expectAgility" }
+        if ($expectMsvc -ne (Test-Path (Join-Path $dir 'vcruntime140.dll'))) { Fail "$([IO.Path]::GetFileName($zip)): MSVC runtime present=$(-not $expectMsvc), asked=$expectMsvc" }
+        if ($expectSdl -ne (Test-Path (Join-Path $dir 'SDL3.dll'))) { Fail "$([IO.Path]::GetFileName($zip)): SDL3.dll present=$(-not $expectSdl), asked=$expectSdl" }
+        if ($expectShaders -ne (Test-Path (Join-Path $dir 'shader-replace'))) { Fail "$([IO.Path]::GetFileName($zip)): shader-replace present=$(-not $expectShaders), asked=$expectShaders" }
         if ($expectFfx -and -not (Test-Path (Join-Path $dir 'fidelityfx\LICENSE-AMD-FidelityFX.md'))) { Fail 'the FidelityFX DLLs ship without their licence' }
         if ($expectAgility -and -not (Test-Path (Join-Path $dir 'D3D12\LICENSE-Microsoft-D3D12-Agility-SDK.txt'))) { Fail 'the Agility SDK ships without its licence' }
+        if ($expectSdl -and -not (Test-Path (Join-Path $dir 'LICENSE-SDL3.txt'))) { Fail 'SDL3.dll ships without LICENSE-SDL3.txt' }
         # MANIFEST.txt's checksums against the files.
         $listed = 0
         foreach ($l in Get-Content -Encoding UTF8 (Join-Path $dir 'MANIFEST.txt')) {
@@ -198,13 +206,14 @@ function Test-Package([string]$zip, [bool]$expectFfx, [bool]$expectAgility) {
     $summary.Add("validated $([IO.Path]::GetFileName($zip)): allowlist, MANIFEST checksums, restricted-content scan")
 }
 
+$expectShaders = [bool]($ShaderReplaceDir -or $WithFidelityFx -or $WithAgilitySdk -or $WithMsvcRuntime)
 if ($Validate) {
     foreach ($z in $Validate) {
         if (-not (Test-Path $z)) { Fail "no $z" 2 }
         $zc = [regex]::Match([IO.Path]::GetFileNameWithoutExtension($z), '-([0-9a-f]{7,12})$')
         if ($zc.Success) { $commit = $zc.Groups[1].Value }
         Step "Validate $(Split-Path $z -Leaf)"
-        Test-Package (Resolve-Path $z).Path ([bool]$WithFidelityFx) ([bool]$WithAgilitySdk)
+        Test-Package (Resolve-Path $z).Path ([bool]$WithFidelityFx) ([bool]$WithAgilitySdk) ([bool]$WithMsvcRuntime) ([bool]$WithSdl) $expectShaders
     }
     $summary | ForEach-Object { $_ }
     exit 0
@@ -215,7 +224,8 @@ $zips = @()
 foreach ($c in $configs) {
     $name = if ($c -eq 'Diagnostic') { "VictoryX-AMD-diagnostic-$stem" } else { "VictoryX-AMD-$stem" }
     $zip = Join-Path $OutDir "$name.zip"
-    if ((Test-Path $zip) -or (Test-Path (Join-Path $OutDir $name))) { Fail "$zip (or its folder) exists already: use an empty -OutDir" }
+    $setup = Join-Path $OutDir "$name-Setup.exe"
+    if ((Test-Path $zip) -or (Test-Path $setup) -or (Test-Path (Join-Path $OutDir $name))) { Fail "$zip (or its folder/installer) exists already: use an empty -OutDir" }
     Step "Package $c as $name (scripts\package.ps1)"
     $pkg = @{ Version = $Version; Name = $name; OutDir = $OutDir }
     if ($c -eq 'Diagnostic') { $pkg.Diagnostic = $true }
@@ -225,6 +235,7 @@ foreach ($c in $configs) {
     if ($NoBuild) { $pkg.NoBuild = $true }
     if ($ShaderReplaceDir) { $pkg.ShaderReplaceDir = $ShaderReplaceDir }
     if ($WithMsvcRuntime) { $pkg.WithMsvcRuntime = $true }
+    if ($WithSdl) { $pkg.WithSdl = $true; $pkg.SdlDir = $SdlDir }
     # Its own process: package.ps1 stops on the first error with 'Stop'.
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'package.ps1'))
     foreach ($k in $pkg.Keys) {
@@ -236,10 +247,19 @@ foreach ($c in $configs) {
     # The unzipped folder package.ps1 leaves beside the ZIP is not a release artifact.
     Remove-Item -Recurse -Force (Join-Path $OutDir $name)
     Step "Validate $name.zip"
-    Test-Package $zip ([bool]$WithFidelityFx) ([bool]$WithAgilitySdk)
+    Test-Package $zip ([bool]$WithFidelityFx) ([bool]$WithAgilitySdk) ([bool]$WithMsvcRuntime) ([bool]$WithSdl) $expectShaders
     $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
     Set-Content -Encoding ascii "$zip.sha256" "$sha  $name.zip"
     $zips += [pscustomobject]@{ Name = "$name.zip"; Sha = $sha; Bytes = (Get-Item $zip).Length }
+    if ($c -eq 'Release') {
+        if (-not (Test-Path $setup)) { Fail "packaging $c left no $setup" }
+        $setupSha = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+        Set-Content -Encoding ascii "$setup.sha256" "$setupSha  $name-Setup.exe"
+        $zips += [pscustomobject]@{ Name = "$name-Setup.exe"; Sha = $setupSha; Bytes = (Get-Item $setup).Length }
+    } elseif (Test-Path $setup) {
+        # Only the Release build ships a -Setup.exe installer so the launcher updater never picks a diagnostic build.
+        Remove-Item -Force $setup
+    }
 }
 
 Set-Content -Encoding ascii (Join-Path $OutDir 'SHA256SUMS.txt') ($zips | ForEach-Object { "$($_.Sha)  $($_.Name)" })

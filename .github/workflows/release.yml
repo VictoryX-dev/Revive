@@ -104,17 +104,41 @@ jobs:
       - name: Rust toolchain (runtime/rust-toolchain.toml)
         shell: powershell
         run: ./scripts/ci-toolchain.ps1
-      - name: Third-party runtime binaries (pinned in packaging/third-party.txt)
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            runtime -> target
+            launcher -> target
+          shared-key: release
+          save-if: true
+      - name: Third-party runtime binaries and DXC (pinned in packaging/third-party.txt)
         id: third
         shell: powershell
         env:
           FIDELITYFX_SDK_URL: ${{ vars.FIDELITYFX_SDK_URL }}
           AGILITY_SDK_VERSION: ${{ vars.AGILITY_SDK_VERSION }}
+          SDL3_VERSION: ${{ vars.SDL3_VERSION }}
+          DXC_URL: ${{ vars.DXC_URL }}
         run: ./scripts/fetch-third-party.ps1 -OutDir "$env:RUNNER_TEMP\third-party"
+      - name: Compile replacement shaders (dxc 1.8.2502)
+        shell: powershell
+        env:
+          DXC: ${{ steps.third.outputs.dxc_exe }}
+        run: |
+          Remove-Item -Recurse -Force runtime\target\shader-replace -ErrorAction SilentlyContinue
+          Push-Location runtime
+          cmd /c "cargo check --locked -p victory 2>&1"
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { exit $code }
+          $dst = "$env:RUNNER_TEMP\third-party\shader-replace"
+          Remove-Item -Recurse -Force $dst -ErrorAction SilentlyContinue
+          Copy-Item -Recurse runtime\target\shader-replace $dst
       - name: Build Release and Diagnostic packages
         id: build
         shell: powershell
         env:
+          DXC: ${{ steps.third.outputs.dxc_exe }}
           RESTRICTED_PATTERNS: ${{ secrets.RESTRICTED_PATTERNS }}
           RESTRICTED_TOKEN_SHA256: ${{ secrets.RESTRICTED_TOKEN_SHA256 }}
           FIDELITYFX_SDK_RELEASE: ${{ vars.FIDELITYFX_SDK_RELEASE }}
@@ -123,6 +147,9 @@ jobs:
             Configuration = 'Both'; OutDir = 'out/release'; RunNumber = ${{ github.run_number }}
             WithFidelityFx = $true; FidelityFxDir = '${{ steps.third.outputs.fidelityfx_dir }}'
             WithAgilitySdk = $true; AgilitySdkDir = '${{ steps.third.outputs.agility_dir }}'
+            WithMsvcRuntime = $true
+            WithSdl = $true; SdlDir = '${{ steps.third.outputs.sdl_dir }}'
+            ShaderReplaceDir = "$env:RUNNER_TEMP\third-party\shader-replace"
             RequireNotices = $true; RequirePrivateRules = $true
           }
           if ('${{ steps.what.outputs.version }}') { $a.Version = '${{ steps.what.outputs.version }}' }
@@ -133,6 +160,7 @@ jobs:
           name: release-packages
           path: |
             out/release/*.zip
+            out/release/*-Setup.exe
             out/release/*.sha256
             out/release/SHA256SUMS.txt
             out/release/build-summary.txt
@@ -167,8 +195,13 @@ jobs:
       - name: Validate the packages again
         shell: powershell
         run: |
-          ./scripts/build-release.ps1 -WithFidelityFx -WithAgilitySdk -Validate (Get-ChildItem out/release/*.zip).FullName -OutDir out/validate
+          ./scripts/build-release.ps1 -WithFidelityFx -WithAgilitySdk -WithMsvcRuntime -WithSdl -Validate (Get-ChildItem out/release/*.zip).FullName -OutDir out/validate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setups = @(Get-ChildItem out/release/*-Setup.exe)
+          if ($setups.Count -ne 1) { throw "expected 1 Release installer in out/release, found $($setups.Count)" }
+          $want = ((Get-Content "$($setups[0].FullName).sha256" -Raw).Trim() -split '\s+')[0].ToLower()
+          $got = (Get-FileHash $setups[0].FullName -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $want) { throw "$($setups[0].Name) checksum mismatch" }
       - name: Publish
         shell: pwsh
         env:
@@ -200,8 +233,13 @@ jobs:
       - name: Validate the packages again
         shell: powershell
         run: |
-          ./scripts/build-release.ps1 -WithFidelityFx -WithAgilitySdk -Validate (Get-ChildItem out/release/*.zip).FullName -OutDir out/validate
+          ./scripts/build-release.ps1 -WithFidelityFx -WithAgilitySdk -WithMsvcRuntime -WithSdl -Validate (Get-ChildItem out/release/*.zip).FullName -OutDir out/validate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setups = @(Get-ChildItem out/release/*-Setup.exe)
+          if ($setups.Count -ne 1) { throw "expected 1 Release installer in out/release, found $($setups.Count)" }
+          $want = ((Get-Content "$($setups[0].FullName).sha256" -Raw).Trim() -split '\s+')[0].ToLower()
+          $got = (Get-FileHash $setups[0].FullName -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $want) { throw "$($setups[0].Name) checksum mismatch" }
       - name: Publish
         shell: pwsh
         env:
