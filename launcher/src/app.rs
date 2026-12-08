@@ -182,6 +182,14 @@ impl LauncherApp {
         let updater = crate::update::Updater::default();
         if shot.is_none() {
             updater.check(wake.clone());
+        } else if shot.as_ref().and_then(|s| s.dialog.as_deref()) == Some("update") {
+            updater.preview(crate::update::Release {
+                tag: "2026.12.09-r8".into(),
+                setup_name: "VictoryX-AMD-2026.12.09-r8-0000000-Setup.exe".into(),
+                url: String::new(),
+                size: 0,
+                commit: "0000000".into(),
+            });
         }
         // No saves yet: offer those of a earlier install (after the walkthrough).
         let mut import_offer = !user.import_offer_answered && !crate::gamedata::has_saves(&d.facts.paths.data_dir);
@@ -1165,6 +1173,7 @@ impl LauncherApp {
                 check = quiet(ui, "⚠  Update check failed", ORANGE, &format!("{why}\nClick to try again."));
             }
             U::Available(release) => {
+                ui.add_space(10.0);
                 let short = release.tag.rsplit('-').next().filter(|t| t.starts_with('r')).unwrap_or(&release.tag).to_owned();
                 let running = self.game.is_some();
                 ui.horizontal(|ui| {

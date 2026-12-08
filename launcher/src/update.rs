@@ -90,6 +90,11 @@ impl Updater {
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = s;
     }
 
+    /// `--screenshot --dialog update`: the sidebar as it is when a release is out.
+    pub fn preview(&self, release: Release) {
+        self.set(State::Available(release));
+    }
+
     /// Asks GitHub for the newest release (unless a check or download is under way).
     pub fn check(&self, wake: Wake) {
         if matches!(self.state(), State::Checking | State::Downloading { .. } | State::Started) {
