@@ -1,5 +1,8 @@
 //! Host pads through SDL3's gamepad API: XInput's pads, and those XInput
-//! does not see, the DualShock 4 and the DualSense over USB and Bluetooth.
+//! does not see (Switch Pro, 8BitDo and other pads). PlayStation pads stay
+//! with the HID reader (`super::playstation`) while it is on, for their
+//! adaptive triggers, light bar and haptics: SDL is told to leave them alone
+//! ([`PLAYSTATION_HINTS`]) and they take the slots SDL leaves empty.
 //! `SDL3.dll` is loaded at run time from the folder `VICTORYX_SDL_PATH` names,
 //! else from beside the executable; without it, or when SDL's gamepads do
 //! not start, the pads come from XInput (`super::host`). The keyboard is
@@ -93,6 +96,23 @@ const HINTS: [(&CStr, &CStr); 3] = [
     // The pads are read whatever window has focus, as XInput reads them;
     // focus is the layer's to judge (the keyboard's).
     (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),
+];
+
+/// The PlayStation pads read over HID by `super::playstation` (vendor/product
+/// ids, as `Sony::of` takes them). SDL's gamepad API passes on no adaptive
+/// trigger effect, light bar or haptics, so while the HID reader is on
+/// (`VICTORYX_DUALSENSE` not 0) SDL is told to leave these pads alone and
+/// they are read as with XInput: in the slots SDL leaves empty.
+const PLAYSTATION_PADS: &CStr = c"0x054C/0x05C4,0x054C/0x09CC,0x054C/0x0BA0,0x054C/0x0CE6,0x054C/0x0DF2";
+
+/// The hints that keep SDL off [`PLAYSTATION_PADS`]: its ignore list, and its
+/// own HID drivers for them off, so that it neither opens them nor writes to
+/// them.
+const PLAYSTATION_HINTS: [(&CStr, &CStr); 4] = [
+    (c"SDL_GAMECONTROLLER_IGNORE_DEVICES", PLAYSTATION_PADS),
+    (c"SDL_JOYSTICK_IGNORE_DEVICES", PLAYSTATION_PADS),
+    (c"SDL_JOYSTICK_HIDAPI_PS4", c"0"),
+    (c"SDL_JOYSTICK_HIDAPI_PS5", c"0"),
 ];
 
 type Gamepad = *mut c_void;
@@ -229,14 +249,21 @@ struct Shared {
 pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
+    /// The PlayStation HID pads, asked at each poll's slot 0.
+    playstation: Vec<(u64, PadState)>,
 }
 
 impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
+        if slot == 0 {
+            host::playstation_refresh(&mut self.playstation);
+        }
         let Some(pad) = lock(&self.shared.pads)[slot] else {
             self.packets.gone(slot);
-            return None;
+            // A PlayStation pad SDL leaves to the HID reader, as with XInput.
+            return host::playstation_pad(slot, &self.playstation);
         };
+        host::playstation_slot_taken(slot);
         self.packets.read(slot, pad.changes, pad.down, &pad.state);
         Some(pad.state)
     }
@@ -245,10 +272,15 @@ impl Source for Sdl {
         host::keys()
     }
 
-    /// Leaves the speeds for the thread, which owns SDL.
+    /// A PlayStation pad's speeds go to the HID reader; the others' are left
+    /// for the thread, which owns SDL.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
+        Box::new(move |slot, low, high| {
+            if !host::playstation_rumble(slot, low, high) {
+                lock(&shared.rumble)[slot] = Some((low, high));
+            }
+        })
     }
 }
 
@@ -273,6 +305,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
             Ok(Box::new(Sdl {
                 shared,
                 packets: Packets::default(),
+                playstation: Vec::new(),
             }))
         }
         Ok(Err(why)) => Err(why),
@@ -294,6 +327,11 @@ fn sdl() -> Result<(Api, String), String> {
         (api.set_main_ready)();
         for (name, value) in HINTS {
             (api.set_hint)(name.as_ptr(), value.as_ptr());
+        }
+        if super::playstation::mode() != super::playstation::Mode::Off {
+            for (name, value) in PLAYSTATION_HINTS {
+                (api.set_hint)(name.as_ptr(), value.as_ptr());
+            }
         }
         if !(api.init)(SDL_INIT_GAMEPAD) {
             let why = api.error();
@@ -588,6 +626,31 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SDL is kept off exactly the pads the HID reader reads: each id in the
+    /// list is one, and every one is in the list.
+    #[test]
+    fn sdl_leaves_exactly_the_playstation_pads_to_the_hid_reader() {
+        let listed: Vec<(u16, u16)> = PLAYSTATION_PADS
+            .to_str()
+            .unwrap()
+            .split(',')
+            .map(|pair| {
+                let (v, p) = pair.split_once('/').unwrap();
+                let hex = |s: &str| u16::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+                (hex(v), hex(p))
+            })
+            .collect();
+        for &(v, p) in &listed {
+            assert!(super::super::playstation::Sony::of(v, p).is_some(), "{v:04x}/{p:04x}");
+        }
+        for p in 0..=u16::MAX {
+            if super::super::playstation::Sony::of(0x054C, p).is_some() {
+                assert!(listed.contains(&(0x054C, p)), "054c/{p:04x} not left to the HID reader");
+            }
+        }
+        assert!(PLAYSTATION_HINTS.iter().all(|(_, v)| !v.is_empty()));
+    }
 
     #[test]
     fn touchpad_click_and_back_both_map_to_view() {

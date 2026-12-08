@@ -13,6 +13,19 @@ This changelog follows the spirit of [Keep a Changelog](https://keepachangelog.c
 
 ---
 
+## [2026.12.08-r7] — Close Game and DualSense Effects with SDL3
+
+### Fixed
+- **DualSense adaptive triggers, light bar and haptics** work again in a package that carries `SDL3.dll`. In r6, SDL took over PlayStation pads and VictoryX's own HID reader, which sends those effects, did not start, so the game's trigger effects went nowhere. SDL is now told to leave PlayStation pads to the HID reader; other pads (Switch Pro, 8BitDo, generic gamepads) are still read through SDL.
+
+### Added
+- **Close game** in the launcher: while the game runs, PLAY GAME turns into CLOSE GAME (and the status card's button reads Close game). The game is asked to quit as its window's close button does, and ended if it is still running 8 seconds later; a second press ends it at once.
+
+### Changed
+- **Faster decompression:** libdeflate for DirectStorage, SGD5, captures and CRC-32 (#34).
+
+---
+
 ## [2026.12.08-r6] — Runtime Update, New Launcher and Best Preset
 
 ### Changed
@@ -25,7 +38,7 @@ This changelog follows the spirit of [Keep a Changelog](https://keepachangelog.c
 - **Fix problems page:** one fix per symptom (short stutters while driving, stutter on Intel E-cores, a cutscene crash with frame generation, "device removed" crashes), an expert part (heap first lane, wave size, FSR frame generation version), reset, and **Zip logs for a report** (newest run logs and settings, your user and computer names taken out).
 - **Warnings** for a page file too small for the game and for cards without mesh shaders; Game settings hides other makers' options (DLSS, Reflex, Anti-Lag 2) and keeps the upscaler and frame generation agreeing. RX 5000 cards are no longer taken for RDNA 2.
 - **In-game menu (F10) and performance panels** restyled to match: a flat dark ground, the tab shown over a red bar, the row picked a little lighter; the small FPS panel in grey and red, and the panel colours limited to black, graphite, wine and brown.
-- **DualSense and DualShock 4 as controllers:** the package now carries SDL3.dll (3.4.22, zlib licence), which the runtime reads these pads through; without it they were not seen.
+- **DualSense and DualShock 4 as controllers:** the package now carries SDL3.dll (3.4.22, zlib licence), which the runtime reads pads through. (In r6 this kept the adaptive triggers and light bar from working; fixed in r7.)
 - **Buttons and choices** in Segoe UI Semibold (clearer than the display face at small sizes); **Recommended for my PC** and **Best preset** sink and turn red when pressed, then light up green and say how many settings they changed.
 
 ### Changed (Confirmed in benchmarks — reference AMD system)
