@@ -3269,6 +3269,20 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
     let d = unsafe { texture.GetDesc() };
     let mips = u32::from(d.MipLevels).max(1);
     let depth = u32::from(d.DepthOrArraySize).max(1);
+    in_texture_bounds(texture, mips, depth, words, at, unordered)
+}
+
+/// Like [`in_texture`], using pre-queried `(mips, depth)` bounds to skip
+/// `ID3D12Resource::GetDesc()` on the fast path (`GetDesc()` is called only
+/// if a view is out of bounds and needs warning telemetry).
+pub(crate) fn in_texture_bounds(
+    texture: &ID3D12Resource,
+    mips: u32,
+    depth: u32,
+    words: &[u32; 10],
+    at: usize,
+    unordered: bool,
+) -> bool {
     let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
     let dimension = words[1];
     let ok = if unordered {
@@ -3294,6 +3308,8 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
     if !ok {
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            // SAFETY: a live resource.
+            let d = unsafe { texture.GetDesc() };
             tracing::warn!(
                 unordered,
                 view = ?words,
