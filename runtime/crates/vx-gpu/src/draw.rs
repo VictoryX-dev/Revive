@@ -1728,7 +1728,7 @@ struct Span {
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
 /// for the run, and a recycled `HostHeap` address would reuse stale passes,
 /// slots, spans and copies — the stale state is the worse half of the bug.
-static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
+static HEAP_PICKS: std::sync::Mutex<Option<crate::host::FastMap<usize, Picks>>> =
     std::sync::Mutex::new(None);
 
 /// Drops the per-heap buffer-view cache when a title descriptor heap's

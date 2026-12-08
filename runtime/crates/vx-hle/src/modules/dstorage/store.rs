@@ -28,9 +28,9 @@
 //! (256 by default).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fs::OpenOptions;
-use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
@@ -100,32 +100,7 @@ static DIFFERENT: AtomicU64 = AtomicU64::new(0);
 static ENTRIES: AtomicU64 = AtomicU64::new(0);
 static DATA_END: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Default)]
-struct KeyHasher(u64);
-
-impl Hasher for KeyHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        let mut h = self.0;
-        h ^= h >> 33;
-        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        h ^= h >> 33;
-        h
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-}
-
-type IndexMap = HashMap<Key, Loc, BuildHasherDefault<KeyHasher>>;
+type IndexMap = rustc_hash::FxHashMap<Key, Loc>;
 
 struct Store {
     data: PathBuf,
@@ -1172,7 +1147,7 @@ mod tests {
             let dir_old = TempDir::new(&format!("bench-old-{label}"));
             let store_old = Store::new(&dir_old.0, 256 << 20);
             let mut files_old = load(&store_old, &dir_old.0).expect("load old");
-            let mut old_index: HashMap<u64, Loc> = HashMap::new();
+            let mut old_index: rustc_hash::FxHashMap<u64, Loc> = Default::default();
             let t2 = Instant::now();
             for i in 0..count {
                 let key = fake_key(&file, (i as u64 + 1) * 0x10000, chunk.len() as u32);

@@ -95,7 +95,7 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1709,9 +1709,9 @@ struct Shown {
 /// and what it shows (`None`: a null view, made before [`Ready`]).
 #[derive(Default)]
 struct Slots {
-    by_handle: HashMap<u64, (u64, Option<Shown>)>,
+    by_handle: crate::host::FastMap<u64, (u64, Option<Shown>)>,
     /// By title address, the newest top level whose build has finished: what a slot shows.
-    built: HashMap<u64, Shown>,
+    built: crate::host::FastMap<u64, Shown>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.

@@ -19,7 +19,7 @@ const _: () = assert!(super::BLOCK_SIZE == CFFT_SIZE);
 
 /// SoA spectrum of `HALF_BINS` complex frequency bins (`0..HALF_BINS`),
 /// also used as the 1024-point complex FFT working buffer (`CFFT_SIZE == HALF_BINS`).
-#[repr(C, align(32))]
+#[repr(C, align(64))]
 #[derive(Clone)]
 pub(super) struct Spectrum {
     pub(super) re: [f32; HALF_BINS],

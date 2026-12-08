@@ -5,5 +5,12 @@
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
 # libdeflate 1.27 checks `__STDC_NO_ATOMICS__` before including `<stdatomic.h>`.
 # MSVC only defines `__STDC_NO_ATOMICS__` under `/std:c11` (matching upstream
-# libdeflate's CMake configuration).
-CFLAGS_x86_64_pc_windows_msvc = "/std:c11"
+# libdeflate's CMake configuration). VictoryX requires an AVX2-capable CPU, so
+# align C codegen with `x86-64-v3`.
+CFLAGS_x86_64_pc_windows_msvc = "/std:c11 /arch:AVX2"
+
+[target.x86_64-pc-windows-msvc]
+# Xbox Series title code runs natively in-process as Zen 2 (a superset of
+# x86-64-v3), and VictoryX's minimum CPU requirement is x86-64 with AVX2.
+# Unlocks 256-bit AVX2/FMA/BMI1/BMI2/POPCNT/LZCNT across all hot Rust paths.
+rustflags = ["-C", "target-cpu=x86-64-v3"]

@@ -71,9 +71,9 @@ pub(crate) struct Readback {
     /// Odd while the layer writes its title memory (a landing); moved by
     /// every landing and every upload.
     seq: AtomicU64,
-    /// The hash of its title memory as the layer last left it (a landing)
-    /// or sent it up (an upload); `None` before either.
-    hash: Mutex<Option<[u8; 32]>>,
+    /// The transient 128-bit checksum of its title memory as the layer last
+    /// left it (a landing) or sent it up (an upload); `None` before either.
+    hash: Mutex<Option<u128>>,
     #[cfg(feature = "diagnostics")]
     landings: AtomicU64,
     /// Read locks by what they found ([`Found`]).
@@ -86,7 +86,7 @@ pub(crate) struct Readback {
     /// air, with `seq` and `sent` then, for a copy that only compares; and
     /// the frame of the last such read, plus one.
     #[cfg(feature = "diagnostics")]
-    verify: Mutex<Option<([u8; 32], u64, u64)>>,
+    verify: Mutex<Option<(u128, u64, u64)>>,
     #[cfg(feature = "diagnostics")]
     verified: AtomicU64,
     /// The frame the check last judged a read in, plus one.
@@ -338,7 +338,7 @@ pub(super) struct Copy {
     /// A copy that only compares (the check): title memory's hash at a
     /// read, with the object's `seq` and `sent` then.
     #[cfg(feature = "diagnostics")]
-    verify: Option<([u8; 32], u64, u64)>,
+    verify: Option<(u128, u64, u64)>,
 }
 
 impl Copy {
@@ -472,15 +472,15 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
     last.defer_readback_backs(backs);
 }
 
-/// The hash of the object's title memory now; `None` if not readable.
-fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
+/// The transient 128-bit checksum of the object's title memory now; `None` if not readable.
+fn title_hash(rb: &Readback) -> Option<u128> {
     thread_local! {
         static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     SCRATCH.with(|s| {
         let mut s = s.borrow_mut();
         s.resize(rb.len, 0);
-        crate::host::read_title(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes())
+        crate::host::read_title(rb.start as *const u8, &mut s).then(|| xxhash_rust::xxh3::xxh3_128(&s))
     })
 }
 
@@ -541,7 +541,7 @@ pub(crate) fn land(backs: Vec<Back>) {
 /// `bytes`, the object's title memory, went up to its card copy
 /// (`crate::shadow`'s uploads): what the layer left on the card.
 pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
-    *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(*blake3::hash(bytes).as_bytes());
+    *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(xxhash_rust::xxh3::xxh3_128(bytes));
     rb.seq.fetch_add(2, Relaxed);
 }
 
@@ -666,7 +666,7 @@ fn check(rb: &Readback, nothing_in_air: bool, frame: u64) {
 /// A copy that only compares: the card's bytes, unchanged by any landing,
 /// upload or copy sent since the read, against title memory's hash then.
 #[cfg(feature = "diagnostics")]
-fn verify(copy: &Copy, (hash, seq, sent): ([u8; 32], u64, u64)) {
+fn verify(copy: &Copy, (hash, seq, sent): (u128, u64, u64)) {
     let rb = &copy.rb;
     if !*rb.lock_alive() || rb.seq.load(Relaxed) != seq || rb.sent.load(Relaxed) != sent {
         add(VERIFY_SKIPPED, 1);
@@ -681,7 +681,9 @@ fn verify(copy: &Copy, (hash, seq, sent): ([u8; 32], u64, u64)) {
         return;
     }
     // SAFETY: mapped above, `len` bytes.
-    let card = *blake3::hash(unsafe { std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len) }).as_bytes();
+    let card = xxhash_rust::xxh3::xxh3_128(unsafe {
+        std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len)
+    });
     // SAFETY: mapped above; nothing written.
     unsafe { copy.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
     if card == hash {

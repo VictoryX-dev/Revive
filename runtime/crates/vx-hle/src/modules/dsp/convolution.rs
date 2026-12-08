@@ -26,6 +26,89 @@ fn ring_next(head: usize, len: usize) -> usize {
     if head + 1 == len { 0 } else { head + 1 }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx512bw() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let yes = std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw");
+            STATE.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
+            yes
+        }
+    }
+}
+
+#[inline]
+fn cmul_first_scalar(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
+    for b in 0..HALF_BINS {
+        dst.re[b] = x.re[b] * h.re[b] - x.im[b] * h.im[b];
+        dst.im[b] = x.re[b] * h.im[b] + x.im[b] * h.re[b];
+    }
+}
+
+#[inline]
+fn cmul_acc_scalar(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
+    for b in 0..HALF_BINS {
+        dst.re[b] += x.re[b] * h.re[b] - x.im[b] * h.im[b];
+        dst.im[b] += x.re[b] * h.im[b] + x.im[b] * h.re[b];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn cmul_first_avx512(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
+    use std::arch::x86_64::{
+        _mm512_fmadd_ps, _mm512_fmsub_ps, _mm512_load_ps, _mm512_mul_ps, _mm512_store_ps,
+    };
+    const _: () = assert!(HALF_BINS.is_multiple_of(16));
+    let mut b = 0;
+    while b < HALF_BINS {
+        // SAFETY: `Spectrum` is 64-byte aligned and `b + 16 <= HALF_BINS`.
+        unsafe {
+            let xr = _mm512_load_ps(x.re.as_ptr().add(b));
+            let xi = _mm512_load_ps(x.im.as_ptr().add(b));
+            let hr = _mm512_load_ps(h.re.as_ptr().add(b));
+            let hi = _mm512_load_ps(h.im.as_ptr().add(b));
+            let re = _mm512_fmsub_ps(xr, hr, _mm512_mul_ps(xi, hi));
+            let im = _mm512_fmadd_ps(xr, hi, _mm512_mul_ps(xi, hr));
+            _mm512_store_ps(dst.re.as_mut_ptr().add(b), re);
+            _mm512_store_ps(dst.im.as_mut_ptr().add(b), im);
+        }
+        b += 16;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn cmul_acc_avx512(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
+    use std::arch::x86_64::{
+        _mm512_fmadd_ps, _mm512_fnmadd_ps, _mm512_load_ps, _mm512_store_ps,
+    };
+    const _: () = assert!(HALF_BINS.is_multiple_of(16));
+    let mut b = 0;
+    while b < HALF_BINS {
+        // SAFETY: `Spectrum` is 64-byte aligned and `b + 16 <= HALF_BINS`.
+        unsafe {
+            let ar = _mm512_load_ps(dst.re.as_ptr().add(b));
+            let ai = _mm512_load_ps(dst.im.as_ptr().add(b));
+            let xr = _mm512_load_ps(x.re.as_ptr().add(b));
+            let xi = _mm512_load_ps(x.im.as_ptr().add(b));
+            let hr = _mm512_load_ps(h.re.as_ptr().add(b));
+            let hi = _mm512_load_ps(h.im.as_ptr().add(b));
+            let re = _mm512_fnmadd_ps(xi, hi, _mm512_fmadd_ps(xr, hr, ar));
+            let im = _mm512_fmadd_ps(xi, hr, _mm512_fmadd_ps(xr, hi, ai));
+            _mm512_store_ps(dst.re.as_mut_ptr().add(b), re);
+            _mm512_store_ps(dst.im.as_mut_ptr().add(b), im);
+        }
+        b += 16;
+    }
+}
+
 pub(super) struct ConvolutionState {
     ir_partitions: Vec<Spectrum>,
     num_partitions: usize,
@@ -91,21 +174,33 @@ impl ConvolutionState {
 
         let n = self.num_partitions;
         let head = self.ring_head;
+        #[cfg(target_arch = "x86_64")]
+        let use_avx512 = has_avx512bw();
         {
             let x0 = &self.ring[head];
             let h0 = &self.ir_partitions[0];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
-                self.fft_buf.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
+            #[cfg(target_arch = "x86_64")]
+            if use_avx512 {
+                // SAFETY: `has_avx512bw()` verified AVX-512F/BW support at runtime.
+                unsafe { cmul_first_avx512(&mut self.fft_buf, x0, h0) };
+            } else {
+                cmul_first_scalar(&mut self.fft_buf, x0, h0);
             }
+            #[cfg(not(target_arch = "x86_64"))]
+            cmul_first_scalar(&mut self.fft_buf, x0, h0);
         }
         for k in 1..n {
             let x_part = &self.ring[ring_slot(head, n, k)];
             let ir_part = &self.ir_partitions[k];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
-                self.fft_buf.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
+            #[cfg(target_arch = "x86_64")]
+            if use_avx512 {
+                // SAFETY: `has_avx512bw()` verified AVX-512F/BW support at runtime.
+                unsafe { cmul_acc_avx512(&mut self.fft_buf, x_part, ir_part) };
+            } else {
+                cmul_acc_scalar(&mut self.fft_buf, x_part, ir_part);
             }
+            #[cfg(not(target_arch = "x86_64"))]
+            cmul_acc_scalar(&mut self.fft_buf, x_part, ir_part);
         }
         self.ring_head = ring_next(head, n);
 

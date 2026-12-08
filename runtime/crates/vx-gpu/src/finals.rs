@@ -1039,10 +1039,7 @@ pub(crate) mod check {
                 return None;
             }
             counts::add(class, counts::CHECK_BYTES, (end - start) as u64);
-            let hash = blake3::hash(&s);
-            let mut first = [0u8; 8];
-            first.copy_from_slice(&hash.as_bytes()[..8]);
-            Some(u64::from_le_bytes(first))
+            Some(xxhash_rust::xxh3::xxh3_64(&s))
         })
     }
 
