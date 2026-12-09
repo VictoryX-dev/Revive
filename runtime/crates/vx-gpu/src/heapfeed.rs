@@ -215,9 +215,202 @@ struct Heap {
 /// submission takes this lock ([`send`]). Where a range needs upload memory
 /// not yet made, the announcement lets the lock go, has it made, takes the
 /// lock again and goes on from that range ([`written`], [`fill`]).
+/// Maximum single announcement size buffered in the CPU coalescing batch
+/// before flushing directly to upload staging.
+const PENDING_MAX_SPAN: usize = 64 << 10;
+/// Maximum buffered CPU bytes in `PendingBatch` before forcing a flush.
+const PENDING_MAX_BYTES: usize = 8 << 20;
+/// Maximum buffered span count in `PendingBatch` before forcing a flush.
+const PENDING_MAX_SPANS: usize = 32_768;
+
+/// One small announcement buffered in CPU memory for overlap/adjacency
+/// coalescing before staging to the copy queue.
+#[derive(Clone, Copy, Debug)]
+struct PendingSpan {
+    /// Destination byte offset from the fed heap start.
+    at: u64,
+    /// Byte length (`> 0`).
+    len: u32,
+    /// Offset in `PendingBatch::bytes`.
+    buf_off: u32,
+    /// Chronological sequence number so later announcements overwrite earlier ones.
+    seq: u32,
+}
+
+/// CPU-side staging buffer for small fed-heap announcements.
+///
+/// Accumulates out-of-order and overlapping small announcements in cached RAM
+/// and flattens them into strictly disjoint, ascending, maximally coalesced
+/// destination runs at submission time (`flatten_pending`), eliminating
+/// intra-send `CopyBufferRegion` overlaps and copy-queue barriers.
+struct PendingBatch {
+    bytes: Vec<u8>,
+    spans: Vec<PendingSpan>,
+    next_seq: u32,
+}
+
+impl PendingBatch {
+    const fn new() -> Self {
+        Self { bytes: Vec::new(), spans: Vec::new(), next_seq: 0 }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    #[inline]
+    fn can_fit(&self, len: usize) -> bool {
+        len <= PENDING_MAX_SPAN
+            && self.bytes.len().saturating_add(len) <= PENDING_MAX_BYTES
+            && self.spans.len() < PENDING_MAX_SPANS
+    }
+
+    /// Reserves `len` bytes for destination offset `at` and returns the
+    /// writable slice pointer.
+    #[inline]
+    fn alloc(&mut self, at: u64, len: usize) -> *mut u8 {
+        let buf_off = self.bytes.len();
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.bytes.resize(buf_off + len, 0);
+        self.spans.push(PendingSpan {
+            at,
+            len: len as u32,
+            buf_off: buf_off as u32,
+            seq,
+        });
+        // SAFETY: `buf_off + len == self.bytes.len()`.
+        unsafe { self.bytes.as_mut_ptr().add(buf_off) }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[inline]
+    fn push_slice(&mut self, at: u64, data: &[u8]) {
+        let buf_off = self.bytes.len();
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.bytes.extend_from_slice(data);
+        self.spans.push(PendingSpan {
+            at,
+            len: data.len() as u32,
+            buf_off: buf_off as u32,
+            seq,
+        });
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.spans.clear();
+        self.next_seq = 0;
+        if self.bytes.capacity() > (2 << 20) {
+            self.bytes.shrink_to(1 << 20);
+        }
+        if self.spans.capacity() > 8192 {
+            self.spans.shrink_to(4096);
+        }
+    }
+}
+
+/// Flattened, disjoint, ascending destination runs waiting to finish staging
+/// into upload memory (`Feed::flushing`). Keeping this inside `Feed` ensures
+/// exact chronological ordering (`queued < flushing < pending`) even when the
+/// lock is temporarily dropped to allocate a new upload arena.
+struct FlushingBatch {
+    bytes: Vec<u8>,
+    runs: Vec<(u64, usize, usize)>,
+    idx: usize,
+}
+
+impl FlushingBatch {
+    const fn new() -> Self {
+        Self { bytes: Vec::new(), runs: Vec::new(), idx: 0 }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.idx >= self.runs.len()
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.runs.clear();
+        self.idx = 0;
+        if self.bytes.capacity() > (2 << 20) {
+            self.bytes.shrink_to(1 << 20);
+        }
+        if self.runs.capacity() > 4096 {
+            self.runs.shrink_to(2048);
+        }
+    }
+}
+
+/// Flattens arbitrary (possibly overlapping, out-of-order, or adjacent)
+/// `spans` referencing `src_bytes` into strictly sorted, strictly disjoint,
+/// non-touching destination runs `(dst_at, out_off, run_len)` in `out_runs`
+/// with their merged bytes in `out_bytes` (later `seq` overwrites earlier).
+fn flatten_pending(
+    spans: &mut [PendingSpan],
+    src_bytes: &[u8],
+    out_bytes: &mut Vec<u8>,
+    out_runs: &mut Vec<(u64, usize, usize)>,
+) {
+    out_bytes.clear();
+    out_runs.clear();
+    if spans.is_empty() {
+        return;
+    }
+    spans.sort_unstable_by_key(|s| (s.at, s.seq));
+    let mut i = 0usize;
+    while i < spans.len() {
+        let comp_start = spans[i].at;
+        let mut comp_end = comp_start + u64::from(spans[i].len);
+        let mut has_overlap = false;
+        let mut j = i + 1;
+        while j < spans.len() && spans[j].at <= comp_end {
+            if spans[j].at < comp_end {
+                has_overlap = true;
+            }
+            let end = spans[j].at + u64::from(spans[j].len);
+            if end > comp_end {
+                comp_end = end;
+            }
+            j += 1;
+        }
+        let comp_len = (comp_end - comp_start) as usize;
+        let out_off = out_bytes.len();
+        if j == i + 1 {
+            let s = spans[i];
+            let bo = s.buf_off as usize;
+            out_bytes.extend_from_slice(&src_bytes[bo..bo + s.len as usize]);
+        } else if !has_overlap {
+            out_bytes.reserve(comp_len);
+            for s in &spans[i..j] {
+                let bo = s.buf_off as usize;
+                out_bytes.extend_from_slice(&src_bytes[bo..bo + s.len as usize]);
+            }
+        } else {
+            let comp = &mut spans[i..j];
+            comp.sort_unstable_by_key(|s| s.seq);
+            out_bytes.resize(out_off + comp_len, 0);
+            let dst = &mut out_bytes[out_off..out_off + comp_len];
+            for s in comp.iter() {
+                let rel = (s.at - comp_start) as usize;
+                let len = s.len as usize;
+                let bo = s.buf_off as usize;
+                dst[rel..rel + len].copy_from_slice(&src_bytes[bo..bo + len]);
+            }
+        }
+        out_runs.push((comp_start, out_off, comp_len));
+        i = j;
+    }
+}
+
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    flushing: FlushingBatch,
+    pending: PendingBatch,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -238,6 +431,8 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    flushing: FlushingBatch::new(),
+    pending: PendingBatch::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -379,29 +574,89 @@ impl Feed {
         }
     }
 
-    /// Title bytes `[from, to)` of the heap into upload memory, and their
-    /// copy queued, in this one section of the feed's lock. `made`: upload
-    /// memory made for this range's [`Want`] with the lock let go, taken
-    /// first; what of it is not used stays there for the caller to drop
-    /// with the lock let go. `Err`: the range needs upload memory not yet
-    /// made, and nothing was taken or queued.
+    /// Stages all in-flight `flushing` runs, then flattens `pending` into
+    /// `flushing` and stages it into `queued`. Returns `Err(want)` without
+    /// losing any progress if upload staging needs a new arena.
+    fn flush_pending(&mut self, made: &mut Option<Made>) -> Result<(), Want> {
+        loop {
+            while self.flushing.idx < self.flushing.runs.len() {
+                let (at, off, len) = self.flushing.runs[self.flushing.idx];
+                let Piece { buffer, offset, data, arena } = self.staging.cut_from(len as u64, made)?;
+                // SAFETY: `data` is mapped upload memory of `len` bytes;
+                // `off..off + len` lies in `self.flushing.bytes`.
+                unsafe { std::ptr::copy_nonoverlapping(self.flushing.bytes.as_ptr().add(off), data, len) };
+                self.push_queued(buffer, offset, arena, at, len as u64);
+                self.flushing.idx += 1;
+            }
+            if !self.flushing.runs.is_empty() {
+                self.flushing.clear();
+            }
+            if self.pending.is_empty() {
+                return Ok(());
+            }
+            self.flushing.idx = 0;
+            flatten_pending(
+                &mut self.pending.spans,
+                &self.pending.bytes,
+                &mut self.flushing.bytes,
+                &mut self.flushing.runs,
+            );
+            self.pending.clear();
+        }
+    }
+
+    /// Title bytes `[from, to)` of the heap into upload memory (or the CPU
+    /// coalescing batch for small announcements), and their copy queued, in
+    /// this one section of the feed's lock. `made`: upload memory made for
+    /// this range's [`Want`] with the lock let go, taken first; what of it is
+    /// not used stays there for the caller to drop with the lock let go.
+    /// `Err`: the range needs upload memory not yet made, and nothing was
+    /// taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
-        let len = (to - from) as u64;
+        let len_usize = to - from;
+        let at = (from - start) as u64;
+        if self.pending.can_fit(len_usize) {
+            let was_empty = self.queued.is_empty() && self.flushing.is_empty() && self.pending.is_empty();
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                let beside = &mut model[from - start..to - start];
+                take(from, beside.as_mut_ptr(), len_usize);
+                self.pending.push_slice(at, beside);
+            } else {
+                let dst = self.pending.alloc(at, len_usize);
+                take(from, dst, len_usize);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                let dst = self.pending.alloc(at, len_usize);
+                take(from, dst, len_usize);
+            }
+            if was_empty {
+                QUEUED.store(true, Ordering::Release);
+            }
+            return Ok(());
+        }
+        // Large announcement or pending batch cap reached: flush earlier small
+        // announcements first so strict chronological ordering is preserved.
+        if !self.flushing.is_empty() || !self.pending.is_empty() {
+            self.flush_pending(made)?;
+        }
+        let len = len_usize as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
-            take(from, beside.as_mut_ptr(), to - from);
-            // SAFETY: `data` is mapped upload memory of `to - from` bytes,
+            take(from, beside.as_mut_ptr(), len_usize);
+            // SAFETY: `data` is mapped upload memory of `len_usize` bytes,
             // apart from the model.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, len_usize) };
+            self.push_queued(buffer, offset, arena, at, len);
             return Ok(());
         }
-        take(from, data, to - from);
-        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+        take(from, data, len_usize);
+        self.push_queued(buffer, offset, arena, at, len);
         Ok(())
     }
 }
@@ -1767,20 +2022,61 @@ fn take_queued_pieces<T>(
     }
 }
 
-/// Drains queued fed-heap copies for submission `number` so `Host::submit`
-/// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+/// Flushes any CPU-buffered small announcements into staging (allocating upload
+/// arenas unlocked if needed) and drains all queued copies for submission `number`.
+fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let mut made: Option<Made> = None;
+    loop {
         let mut feed = feed();
+        if feed.queued.is_empty() && feed.flushing.is_empty() && feed.pending.is_empty() {
+            QUEUED.store(false, Ordering::Release);
+            drop(feed);
+            drop(made);
+            return None;
+        }
+        if let Err(want) = feed.flush_pending(&mut made) {
+            drop(feed);
+            drop(made.take());
+            match want.make() {
+                Some(m) => {
+                    made = Some(m);
+                    continue;
+                }
+                None => {
+                    no_upload_memory();
+                    let mut guard = self::feed();
+                    guard.flushing.clear();
+                    guard.pending.clear();
+                    QUEUED.store(false, Ordering::Release);
+                    if guard.queued.is_empty() {
+                        return None;
+                    }
+                    let queued = std::mem::take(&mut guard.queued);
+                    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+                    let heap = guard.heap.as_ref()?;
+                    return Some((queued, heap.shadow.buffer.clone()));
+                }
+            }
+        }
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
+            drop(feed);
+            drop(made);
             return None;
         }
         let queued = std::mem::take(&mut feed.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
-    };
+        let buffer = feed.heap.as_ref().map(|h| h.shadow.buffer.clone());
+        drop(feed);
+        drop(made);
+        return buffer.map(|b| (queued, b));
+    }
+}
+
+/// Drains queued fed-heap copies for submission `number` so `Host::submit`
+/// can batch them with disjoint `small_send` copies in one `copy_send` call.
+pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let (queued, buffer) = drain_for_send(number)?;
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -1792,16 +2088,8 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
-            return;
-        }
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+    let Some((queued, buffer)) = drain_for_send(number) else {
+        return;
     };
     if crate::cardzones::times() {
         lie(&queued);
@@ -2124,6 +2412,173 @@ mod tests {
         );
         assert!(!feed.flag.load(Ordering::Acquire));
         assert_eq!(drained_pieces.load(Ordering::Relaxed), PRODUCERS * ITEMS_PER_PRODUCER);
+    }
+
+    #[test]
+    fn flatten_pending_merges_overlaps_and_touching_with_latest_wins() {
+        let mut batch = PendingBatch::new();
+        let mut push = |at: u64, data: &[u8]| {
+            let dst = batch.alloc(at, data.len());
+            // SAFETY: `dst` points to `data.len()` freshly allocated bytes.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
+        };
+
+        // Out-of-order touching + overlapping writes:
+        // seq 0: [100..108) = 1
+        // seq 1: [108..116) = 2 (touches [100..108))
+        // seq 2: [104..112) = 3 (overlaps both seq 0 and seq 1 -> wins on [104..112))
+        // seq 3: [200..204) = 4 (separate island)
+        // seq 4: [196..200) = 5 (out-of-order touching before [200..204))
+        // seq 5: [102..106) = 6 (later partial overwrite of seq 0 & seq 2)
+        push(100, &[1; 8]);
+        push(108, &[2; 8]);
+        push(104, &[3; 8]);
+        push(200, &[4; 4]);
+        push(196, &[5; 4]);
+        push(102, &[6; 4]);
+
+        let mut out_bytes = Vec::new();
+        let mut out_runs = Vec::new();
+        flatten_pending(&mut batch.spans, &batch.bytes, &mut out_bytes, &mut out_runs);
+
+        assert_eq!(out_runs.len(), 2);
+        assert_eq!(out_runs[0].0, 100);
+        assert_eq!(out_runs[0].2, 16);
+        assert_eq!(
+            &out_bytes[out_runs[0].1..out_runs[0].1 + out_runs[0].2],
+            &[1, 1, 6, 6, 6, 6, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2]
+        );
+        assert_eq!(out_runs[1].0, 196);
+        assert_eq!(out_runs[1].2, 8);
+        assert_eq!(
+            &out_bytes[out_runs[1].1..out_runs[1].1 + out_runs[1].2],
+            &[5, 5, 5, 5, 4, 4, 4, 4]
+        );
+    }
+
+    #[test]
+    fn flatten_pending_randomized_matches_reference_memory_image() {
+        const MEM_LEN: usize = 8192;
+        let mut expected = vec![0u8; MEM_LEN];
+        let mut written = vec![false; MEM_LEN];
+        let mut batch = PendingBatch::new();
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for step in 0..500u32 {
+            let at = (next_u64() as usize) % (MEM_LEN - 128);
+            let len = 1 + ((next_u64() as usize) % 128);
+            let val = ((step & 0xff) as u8).wrapping_add(1);
+            let dst = batch.alloc(at as u64, len);
+            for i in 0..len {
+                let b = val.wrapping_add(i as u8);
+                // SAFETY: `dst` has `len` bytes.
+                unsafe { *dst.add(i) = b };
+                expected[at + i] = b;
+                written[at + i] = true;
+            }
+        }
+
+        let mut out_bytes = Vec::new();
+        let mut out_runs = Vec::new();
+        flatten_pending(&mut batch.spans, &batch.bytes, &mut out_bytes, &mut out_runs);
+
+        // Verify strictly sorted, strictly non-touching runs.
+        for pair in out_runs.windows(2) {
+            assert!(
+                pair[0].0 + (pair[0].2 as u64) < pair[1].0,
+                "runs must be strictly disjoint and non-touching"
+            );
+        }
+
+        let mut actual = vec![0u8; MEM_LEN];
+        let mut actual_written = vec![false; MEM_LEN];
+        for &(at, off, len) in &out_runs {
+            let at = at as usize;
+            actual[at..at + len].copy_from_slice(&out_bytes[off..off + len]);
+            for f in &mut actual_written[at..at + len] {
+                assert!(!*f, "overlapping byte emitted");
+                *f = true;
+            }
+        }
+        assert_eq!(actual_written, written);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn benchmark_heapfeed_flatten_workload() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Reproduce live gameplay workload: 8 sends/frame x 1,000 small copies/send
+        // with ~23% overlaps and ~55% adjacent/touching clusters.
+        const SENDS: usize = 800; // 100 frames
+        const PER_SEND: usize = 1000;
+        let mut template: Vec<(u64, Vec<u8>)> = Vec::with_capacity(PER_SEND);
+        let mut state = 0xfeed_face_cafe_babeu64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut cursor = 0u64;
+        for i in 0..PER_SEND {
+            let r = next() % 100;
+            let len = 32 + ((next() as usize) % 224);
+            let at = if r < 23 && i > 0 {
+                // Overlap an earlier hot slot.
+                let back = (next() as usize) % i.min(32) + 1;
+                template[i - back].0.saturating_add((next() % 16) * 4)
+            } else if r < 78 {
+                // Touching cluster.
+                cursor
+            } else {
+                // Jump to a new block.
+                cursor += 4096 + (next() % 16384);
+                cursor
+            };
+            cursor = at + len as u64;
+            template.push((at, vec![(i & 0xff) as u8; len]));
+        }
+
+        let mut batch = PendingBatch::new();
+        let mut out_bytes = Vec::new();
+        let mut out_runs = Vec::new();
+        let mut total_in = 0usize;
+        let mut total_out = 0usize;
+
+        let t0 = Instant::now();
+        for _ in 0..SENDS {
+            batch.clear();
+            for (at, data) in &template {
+                let dst = batch.alloc(*at, data.len());
+                // SAFETY: `dst` has `data.len()` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
+            }
+            total_in += batch.spans.len();
+            flatten_pending(&mut batch.spans, &batch.bytes, &mut out_bytes, &mut out_runs);
+            total_out += out_runs.len();
+            black_box((out_runs.len(), out_bytes.len()));
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "PR A2 heapfeed flatten --release benchmark ({SENDS} sends = 100 frames):\n\
+             Input copies:  {total_in} ({:.1}/send)\n\
+             Output copies: {total_out} ({:.1}/send, {:.1}x fewer CopyBufferRegions, 0 overlaps -> 0 SYNC_COPY barriers)\n\
+             Total CPU:     {elapsed_ms:.2} ms ({:.3} ms/frame, {:.1} us/send)",
+            total_in as f64 / SENDS as f64,
+            total_out as f64 / SENDS as f64,
+            total_in as f64 / total_out.max(1) as f64,
+            elapsed_ms / 100.0,
+            elapsed_ms * 1000.0 / SENDS as f64,
+        );
     }
 
     #[test]
