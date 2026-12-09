@@ -130,7 +130,7 @@ pub const OPTIONS: [HudOption; 17] = [
     HudOption {
         key: "hud_theme",
         label: "Theme",
-        help: "The HUD's colours. High contrast stays at least 85% solid; text only has no background.",
+        help: "The HUD's colours. High contrast stays at least 95% solid; text only has no background.",
         kind: Kind::Choice(THEMES),
     },
     HudOption {
@@ -167,7 +167,7 @@ pub const OPTIONS: [HudOption; 17] = [
     HudOption {
         key: "hud_colors",
         label: "Colour by target",
-        help: "Frame rates and times green at the target or above, yellow under it, red under the warning's rate.",
+        help: "Figures white; amber more than a tenth under the target, red under the warning's rate (and for VRAM near or past its budget).",
         kind: Kind::Switch,
     },
     HudOption {
@@ -343,7 +343,9 @@ fn row(
                 changes.push((o.key, v));
             }
             if let Some(mut v) = now.fps_warn
-                && ui.add(egui::DragValue::new(&mut v).range(5..=1000).speed(0.5).suffix(" FPS")).changed()
+                && ui
+                    .add(egui::DragValue::new(&mut v).range(5..=1000).speed(0.5).suffix(" FPS"))
+                    .changed()
             {
                 changes.push((o.key, v.to_string()));
             }
@@ -485,32 +487,35 @@ fn size_at_1080(c: &Config) -> (f32, f32) {
     let widgets = c.widgets_now();
     if c.orientation_now() == Orientation::Horizontal {
         let cell = |w: &Widget| match w {
-            Widget::Fps => 70.0,
-            Widget::MinMaxAvg => 190.0,
+            Widget::Fps => 96.0,
+            Widget::MinMaxAvg => 170.0,
             Widget::Resolution => 170.0,
-            Widget::Graph => 84.0,
-            Widget::FrameTime | Widget::Upscaler => 125.0,
+            Widget::Graph => 64.0,
+            Widget::FrameTime => 60.0,
+            Widget::Upscaler | Widget::Vram => 120.0,
             Widget::VramPools => 0.0,
-            _ => 100.0,
+            _ => 95.0,
         };
+        let spark = if c.preset == Preset::Compact { 64.0 + 15.0 } else { 0.0 };
         let cells: f32 = widgets.iter().map(cell).sum();
-        (cells + 18.0 * widgets.len().saturating_sub(1) as f32 + 33.0, 30.0)
+        (
+            cells + 15.0 * widgets.len().saturating_sub(1) as f32 + 52.0 + spark,
+            32.0,
+        )
     } else {
+        // As the runtime lays it out (`paint.rs`, `px`): the frame time beside the rate, the
+        // longest frame under the 0.1 % low, a line under the graph, about six pools.
         let row = |w: &Widget| match w {
-            Widget::Fps => 40.0,
-            Widget::Graph => 52.0,
+            Widget::Fps => 46.0,
+            Widget::FrameTime if widgets.contains(&Widget::Fps) => 0.0,
+            Widget::Graph => 42.0,
             Widget::Vram => 27.0,
-            Widget::Ram => 40.0,
-            Widget::VramPools => 118.0,
-            _ => 20.0,
+            Widget::Ram | Widget::Low01 => 38.0,
+            Widget::VramPools => 120.0,
+            _ => 19.0,
         };
-        let header = if c.header { 22.0 } else { 0.0 };
-        let wide = if widgets.contains(&Widget::Resolution) || widgets.contains(&Widget::MinMaxAvg) {
-            236.0
-        } else {
-            196.0
-        };
-        (wide, 17.0 + header + widgets.iter().map(row).sum::<f32>())
+        let header = if c.header { 28.0 } else { 0.0 };
+        (272.0, 20.0 + header + 7.0 + widgets.iter().map(row).sum::<f32>())
     }
 }
 
@@ -555,6 +560,15 @@ fn preview(ui: &mut egui::Ui, c: &Config, changes: &mut Vec<(&'static str, Strin
     let drag = ui.interact(hud, ui.make_persistent_id("hud-preview-drag"), Sense::drag());
     let p = c.palette();
     let radius = CornerRadius::same((f32::from(c.radius) * k * s).round().clamp(0.0, 255.0) as u8);
+    let u = k * s;
+    let bar = c.orientation_now() == Orientation::Horizontal;
+    let fill = |r: egui::Rect, colour: [u8; 3]| painter.rect_filled(r, CornerRadius::ZERO, rgb(colour));
+    let block = |x: f32, mid: f32, w: f32, h: f32, colour: [u8; 3]| {
+        fill(
+            egui::Rect::from_min_size(pos2(x, mid - h * u / 2.0), vec2((w * u).max(1.0), (h * u).max(1.0))),
+            colour,
+        )
+    };
     if let Some((top, _)) = p.ground {
         let a = (c.ground_opacity() * 255.0).round() as u8;
         painter.rect_filled(hud, radius, Color32::from_rgba_unmultiplied(top[0], top[1], top[2], a));
@@ -562,94 +576,137 @@ fn preview(ui: &mut egui::Ui, c: &Config, changes: &mut Vec<(&'static str, Strin
             painter.rect_stroke(hud, radius, Stroke::new(1.0, rgb(b)), egui::StrokeKind::Inside);
         }
         if c.accent_bar {
-            let bar = if c.orientation_now() == Orientation::Horizontal {
-                egui::Rect::from_min_size(hud.min, vec2((3.0 * k * s).max(1.0), hud.height()))
+            let edge = if bar {
+                egui::Rect::from_min_size(hud.min, vec2((3.0 * u).max(1.0), hud.height()))
             } else {
-                egui::Rect::from_min_size(hud.min, vec2(hud.width(), (2.4 * k * s).max(1.0)))
+                egui::Rect::from_min_size(hud.min, vec2(67.0 * u, (3.0 * u).max(1.0)))
             };
-            painter.rect_filled(bar, CornerRadius::ZERO, rgb(p.accent));
+            fill(edge, p.accent);
         }
     }
-    // The rows (or cells) as strokes: labels in the label colour, figures in theirs.
-    let u = k * s;
-    let good = if c.colors { p.good } else { p.value };
-    if c.orientation_now() == Orientation::Horizontal {
-        let mut at = hud.left() + 12.0 * u;
-        for wdg in c.widgets_now() {
-            let mid = hud.center().y;
-            let (lw, vw) = if *wdg == Widget::Fps { (0.0, 22.0) } else { (40.0, 30.0) };
-            if lw > 0.0 {
-                painter.rect_filled(
-                    egui::Rect::from_min_size(pos2(at, mid - 3.0 * u), vec2(lw * u, 6.0 * u)),
-                    CornerRadius::ZERO,
-                    rgb(p.label),
-                );
-                at += (lw + 6.0) * u;
-            }
-            let tall = if *wdg == Widget::Fps { 16.0 } else { 10.0 };
-            painter.rect_filled(
-                egui::Rect::from_min_size(pos2(at, mid - tall / 2.0 * u), vec2(vw * u, tall * u)),
-                CornerRadius::ZERO,
-                rgb(if *wdg == Widget::Fps { good } else { p.value }),
-            );
-            at += (vw + 24.0) * u;
+    // The look as strokes (the letters are too small to read at this size): the mark and the
+    // name, the rate large with its red unit, the frames' bars, the rows' grey labels and white
+    // figures in their columns.
+    let bars = |x0: f32, x1: f32, base: f32, tall: f32| {
+        let n = ((x1 - x0) / 2.0).max(1.0) as usize;
+        for i in 0..n {
+            let x = x0 + i as f32 * (x1 - x0) / n as f32;
+            let hitch = i % 37 == 23;
+            let h = if hitch {
+                tall
+            } else {
+                tall * (0.55 + 0.1 * ((i * 7 % 5) as f32 / 4.0))
+            };
+            let colour = if hitch { p.accent } else { [206, 206, 210] };
+            fill(egui::Rect::from_min_max(pos2(x, base - h), pos2(x + 1.0, base)), colour);
         }
-    } else {
-        let mut at = hud.top() + (9.0 + if c.header { 22.0 } else { 0.0 }) * u;
-        let (l, r) = (hud.left() + 12.0 * u, hud.right() - 12.0 * u);
-        if c.header {
-            painter.rect_filled(
-                egui::Rect::from_min_size(pos2(l, at - 15.0 * u), vec2(40.0 * u, 7.0 * u)),
-                CornerRadius::ZERO,
-                rgb(p.accent),
-            );
-        }
+    };
+    if bar {
+        let mid = hud.center().y;
+        let mut at = hud.left() + (12.0 + if c.accent_bar { 3.0 } else { 0.0 }) * u;
+        block(at, mid, 22.0, 9.0, p.value);
+        at += 31.0 * u;
         for wdg in c.widgets_now() {
-            let mid = at + 10.0 * u;
             match wdg {
                 Widget::Fps => {
-                    painter.rect_filled(
-                        egui::Rect::from_min_size(pos2(l, at + 8.0 * u), vec2(30.0 * u, 24.0 * u)),
-                        CornerRadius::ZERO,
-                        rgb(good),
-                    );
-                    at += 40.0 * u;
+                    block(at, mid, 26.0, 18.0, p.value);
+                    block(at + 30.0 * u, mid + 3.0 * u, 14.0, 8.0, p.accent);
+                    at += 59.0 * u;
                 }
                 Widget::Graph => {
-                    let g = egui::Rect::from_min_max(pos2(l, at + 3.0 * u), pos2(r, at + 49.0 * u));
-                    painter.rect_filled(
-                        g,
-                        CornerRadius::same(2),
-                        Color32::from_rgba_unmultiplied(p.track[0], p.track[1], p.track[2], 90),
-                    );
-                    let pts: Vec<egui::Pos2> = (0..40)
-                        .map(|i| {
-                            pos2(
-                                l + (r - l) * i as f32 / 39.0,
-                                g.bottom() - g.height() * (0.45 + 0.08 * ((i * 7 % 5) as f32 / 4.0)),
-                            )
-                        })
-                        .collect();
-                    painter.add(egui::Shape::line(pts, Stroke::new(1.0, rgb(p.value))));
-                    at += 52.0 * u;
+                    bars(at, at + 64.0 * u, mid + 9.0 * u, 18.0 * u);
+                    at += 79.0 * u;
                 }
-                Widget::VramPools => at += 118.0 * u,
+                Widget::VramPools => {}
                 _ => {
-                    painter.rect_filled(
-                        egui::Rect::from_min_size(pos2(l, mid - 3.0 * u), vec2(60.0 * u, 6.0 * u)),
-                        CornerRadius::ZERO,
-                        rgb(p.label),
+                    block(at, mid, 34.0, 6.0, p.label);
+                    block(at + 38.0 * u, mid, 30.0, 9.0, p.value);
+                    at += 83.0 * u;
+                }
+            }
+        }
+        if c.preset == Preset::Compact && !c.widgets_now().contains(&Widget::Graph) {
+            bars(at, at + 64.0 * u, mid + 9.0 * u, 18.0 * u);
+        }
+    } else {
+        let (l, r) = (hud.left() + 12.0 * u, hud.right() - 12.0 * u);
+        let mut at = hud.top() + 6.0 * u;
+        if c.header {
+            let mid = at + 13.0 * u;
+            block(l, mid, 26.0, 13.0, p.value);
+            block(l + 33.0 * u, mid, 66.0, 15.0, p.value);
+            block(r - 74.0 * u, mid, 74.0, 9.0, p.label);
+            fill(
+                egui::Rect::from_min_max(pos2(l, at + 26.5 * u), pos2(r, at + 28.0 * u)),
+                p.accent,
+            );
+            at += 28.0 * u;
+        }
+        at += 2.0 * u;
+        for wdg in c.widgets_now() {
+            match wdg {
+                Widget::Fps => {
+                    let mid = at + 23.0 * u;
+                    block(l, mid, 44.0, 30.0, p.value);
+                    block(l + 49.0 * u, mid + 7.0 * u, 22.0, 12.0, p.accent);
+                    block(r - 46.0 * u, mid + 7.0 * u, 46.0, 11.0, p.value);
+                    at += 46.0 * u;
+                }
+                Widget::FrameTime if c.widgets_now().contains(&Widget::Fps) => {}
+                Widget::Graph => {
+                    bars(l, r, at + 38.0 * u, 34.0 * u);
+                    fill(
+                        egui::Rect::from_min_max(pos2(l, at + 45.0 * u), pos2(r, at + 46.0 * u)),
+                        p.track,
                     );
-                    painter.rect_filled(
-                        egui::Rect::from_min_size(pos2(r - 40.0 * u, mid - 4.0 * u), vec2(40.0 * u, 8.0 * u)),
-                        CornerRadius::ZERO,
-                        rgb(p.value),
-                    );
-                    at += match wdg {
-                        Widget::Vram => 27.0,
-                        Widget::Ram => 40.0,
-                        _ => 20.0,
-                    } * u;
+                    at += 49.0 * u;
+                }
+                Widget::VramPools => {
+                    for i in 0..6 {
+                        let mid = at + (7.5 + 20.0 * i as f32) * u;
+                        let colour = if i < 2 { p.accent } else { p.value };
+                        block(l, mid, 70.0 - 8.0 * i as f32, 8.0, colour);
+                        block(r - 36.0 * u, mid, 36.0, 9.0, p.value);
+                        fill(
+                            egui::Rect::from_min_size(
+                                pos2(l, mid + 9.0 * u),
+                                vec2((150.0 - 22.0 * i as f32) * u, (1.5 * u).max(1.0)),
+                            ),
+                            colour,
+                        );
+                    }
+                    at += 120.0 * u;
+                }
+                _ => {
+                    let rows = match wdg {
+                        Widget::Ram | Widget::Low01 => 2,
+                        _ => 1,
+                    };
+                    for _ in 0..rows {
+                        let mid = at + 9.5 * u;
+                        block(l, mid, 56.0, 8.0, p.label);
+                        block(r - 40.0 * u, mid, 40.0, 9.0, p.value);
+                        if matches!(wdg, Widget::Low1 | Widget::Low01 | Widget::Gpu | Widget::Cpu) {
+                            block(r - 100.0 * u, mid, 36.0, 9.0, p.value);
+                        }
+                        at += 19.0 * u;
+                    }
+                    if *wdg == Widget::Vram {
+                        let y = at + 1.0 * u;
+                        fill(egui::Rect::from_min_max(pos2(l, y), pos2(r, y + 4.0 * u)), p.track);
+                        fill(
+                            egui::Rect::from_min_max(pos2(l, y), pos2(l + (r - l) * 0.45, y + 4.0 * u)),
+                            p.accent,
+                        );
+                        fill(
+                            egui::Rect::from_min_max(
+                                pos2(l + (r - l) * 0.45, y),
+                                pos2(l + (r - l) * 0.62, y + 4.0 * u),
+                            ),
+                            p.value,
+                        );
+                        at += 8.0 * u;
+                    }
                 }
             }
         }
