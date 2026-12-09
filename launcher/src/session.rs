@@ -113,8 +113,7 @@ pub fn launch_blockers(d: &Derived) -> Vec<String> {
     v
 }
 
-/// Starts the game. Returns the process, its log file and notes.
-pub fn start_launch(d: &Derived, wake: Wake) -> anyhow::Result<(Running, PathBuf, Vec<String>)> {
+fn prepare_launch(d: &Derived) -> anyhow::Result<(PathBuf, PathBuf, Vec<String>)> {
     let mut notes: Vec<String> = Vec::new();
     let program = d
         .plan
@@ -131,6 +130,12 @@ pub fn start_launch(d: &Derived, wake: Wake) -> anyhow::Result<(Running, PathBuf
         Err(e) => notes.push(format!("menu_style.ini not written: {e}")),
     }
     let log = state::logs_dir().join(format!("run-{}.log", state::stamp()));
+    Ok((program, log, notes))
+}
+
+/// Starts the game. Returns the process, its log file and notes.
+pub fn start_launch(d: &Derived, wake: Wake) -> anyhow::Result<(Running, PathBuf, Vec<String>)> {
+    let (program, log, notes) = prepare_launch(d)?;
     let r = process::spawn(
         Spec {
             program: &program,
@@ -143,4 +148,18 @@ pub fn start_launch(d: &Derived, wake: Wake) -> anyhow::Result<(Running, PathBuf
         wake,
     )?;
     Ok((r, log, notes))
+}
+
+/// Starts the game detached so the launcher process can exit immediately.
+pub fn start_launch_detached(d: &Derived) -> anyhow::Result<(PathBuf, Vec<String>)> {
+    let (program, log, notes) = prepare_launch(d)?;
+    process::spawn_detached(Spec {
+        program: &program,
+        args: &d.plan.args,
+        workdir: d.plan.workdir.as_deref(),
+        env: &d.plan.env,
+        kill_on_close: false,
+        log_file: Some(log.clone()),
+    })?;
+    Ok((log, notes))
 }

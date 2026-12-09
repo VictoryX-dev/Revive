@@ -150,6 +150,8 @@ struct LauncherApp {
     /// Recommended or Best was pressed: which, when, and how many settings it changed (the
     /// button shows it for a moment).
     applied: Option<(&'static str, std::time::Instant, usize)>,
+    /// Desktop shortcut was created: when (the button shows a green confirmation for a moment).
+    shortcut_created: Option<std::time::Instant>,
     /// When Close game was pressed for the running game (asked to close, not yet gone).
     closing: Option<std::time::Instant>,
     /// The update check (GitHub's newest release) and download.
@@ -249,6 +251,7 @@ impl LauncherApp {
             game_info: None,
             hero: None,
             applied: None,
+            shortcut_created: None,
             closing: None,
             updater,
             logo: None,
@@ -316,6 +319,45 @@ impl LauncherApp {
                 ));
             }
             Err(e) => self.message = Some((format!("Launch failed: {e}"), RED)),
+        }
+    }
+
+    /// Saves the current launcher and game settings, then creates (or updates) a Desktop
+    /// shortcut that starts the game directly via `victoryx.exe --play` without opening the launcher.
+    fn create_desktop_shortcut(&mut self) {
+        let blockers = session::launch_blockers(&self.d);
+        if !blockers.is_empty() {
+            self.message = Some((format!("Cannot create shortcut: {}", blockers.join("; ")), RED));
+            return;
+        }
+        if self.game_page.dirty() {
+            if let Err(e) = self.game_page.save(&self.d.facts.paths.data_dir) {
+                self.message = Some((format!("Game settings not saved: {e}"), RED));
+                return;
+            }
+            self.rederive();
+        }
+        // If game_exe was discovered only via VICTORYX_GAME_DIR in this shell, save it explicitly
+        // so the shortcut finds the game when launched from Explorer.
+        if self.user.game_exe.is_none()
+            && std::env::var_os("VICTORYX_GAME_DIR").is_some()
+            && let Some(exe) = self.d.facts.paths.game_exe.clone()
+        {
+            self.user.game_exe = Some(exe);
+        }
+        if let Err(e) = self.user.save() {
+            self.message = Some((format!("Saving settings failed: {e}"), RED));
+            return;
+        }
+        self.saved = toml::to_string(&self.user).unwrap_or_default();
+        self.rederive();
+        let info = self.game_info();
+        match crate::shortcut::create_desktop_shortcut(&info) {
+            Ok(path) => {
+                self.shortcut_created = Some(std::time::Instant::now());
+                self.message = Some((format!("Desktop shortcut created: {}", path.display()), GREEN));
+            }
+            Err(e) => self.message = Some((format!("Desktop shortcut not created: {e}"), RED)),
         }
     }
 
@@ -961,6 +1003,64 @@ fn card_button(text: &str) -> egui::Button<'static> {
         .stroke(Stroke::new(1.0, theme::CARD_LINE))
         .corner_radius(8)
         .min_size(egui::vec2(0.0, 42.0))
+}
+
+/// Full-width card action button that briefly flashes green after succeeding (`flash`: 0..1 progress).
+fn action_card_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    done_text: &str,
+    width: f32,
+    enabled: bool,
+    flash: Option<f32>,
+) -> egui::Response {
+    let (outer, resp) = ui.allocate_exact_size(
+        egui::vec2(width, 42.0),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let down = enabled && resp.is_pointer_button_down_on();
+    let rect = if down { outer.shrink(1.5) } else { outer };
+    let p = ui.painter();
+    let (fill, edge) = if !enabled {
+        (Color32::from_rgb(26, 20, 22), Color32::from_rgb(48, 36, 40))
+    } else if down {
+        (theme::BRAND, theme::BRAND_HOT)
+    } else if resp.hovered() {
+        (Color32::from_rgb(42, 32, 36), WHITE)
+    } else {
+        (Color32::from_rgb(30, 23, 26), theme::CARD_LINE)
+    };
+    p.rect_filled(rect, 8.0, fill);
+    let mut label = text;
+    let mut ink = if enabled { WHITE } else { MUTED };
+    if let Some(t) = flash {
+        let k = (1.0 - t).clamp(0.0, 1.0);
+        let green = Color32::from_rgb(46, 160, 84);
+        p.rect_filled(rect, 8.0, green.gamma_multiply(0.55 * k));
+        p.rect_stroke(
+            rect,
+            8.0,
+            Stroke::new(2.0, GREEN.gamma_multiply(k.max(0.3))),
+            egui::StrokeKind::Inside,
+        );
+        label = done_text;
+        ink = WHITE;
+        ui.ctx().request_repaint();
+    } else {
+        p.rect_stroke(rect, 8.0, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    }
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(15.5),
+        ink,
+    );
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 /// How long a preset button shows what it did, in seconds.
@@ -1836,6 +1936,32 @@ impl LauncherApp {
                     self.tab = Tab::Advanced;
                 }
             });
+            ui.add_space(8.0);
+            let blockers = session::launch_blockers(&self.d);
+            let can_shortcut = blockers.is_empty();
+            let shortcut_flash = self
+                .shortcut_created
+                .map(|at| at.elapsed().as_secs_f32() / APPLIED_FOR)
+                .filter(|t| *t < 1.0);
+            let w = ui.available_width();
+            let mut btn = action_card_button(
+                ui,
+                "▶  Create desktop shortcut",
+                "✔  Shortcut created on Desktop",
+                w,
+                can_shortcut,
+                shortcut_flash,
+            )
+            .on_hover_text(
+                "Saves your current settings and creates a Desktop shortcut that starts the game directly without \
+                 opening the launcher.",
+            );
+            if !can_shortcut {
+                btn = btn.on_hover_text(format!("Cannot create shortcut: {}", blockers.join("; ")));
+            }
+            if can_shortcut && btn.clicked() {
+                self.create_desktop_shortcut();
+            }
             card_seen(ui, ui.cursor().top() - top);
         });
     }
@@ -2822,12 +2948,23 @@ impl LauncherApp {
 
     fn command_card(&mut self, ui: &mut egui::Ui) {
         let line = self.d.plan.command();
+        let blockers = session::launch_blockers(&self.d);
+        let can_shortcut = blockers.is_empty();
         let mut copy = false;
+        let mut make_shortcut = false;
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
                 theme::heading(ui, "Command");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     copy = ui.add(theme::button("Copy")).clicked();
+                    make_shortcut = ui
+                        .add_enabled(can_shortcut, theme::button("Desktop shortcut"))
+                        .on_hover_text(
+                            "Saves your current settings and creates a Desktop shortcut that starts the game directly \
+                             without opening the launcher.",
+                        )
+                        .on_disabled_hover_text(format!("Cannot create shortcut: {}", blockers.join("; ")))
+                        .clicked();
                 });
             });
             ui.add(egui::Label::new(RichText::new(&line).monospace().color(WHITE)).wrap());
@@ -2846,6 +2983,9 @@ impl LauncherApp {
         if copy {
             ui.ctx().copy_text(line);
             self.message = Some(("Command copied.".into(), GREEN));
+        }
+        if make_shortcut {
+            self.create_desktop_shortcut();
         }
     }
 }
