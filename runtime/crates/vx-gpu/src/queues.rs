@@ -75,10 +75,10 @@ pub(crate) const GRAPHICS: usize = 0;
 pub(crate) const COMPUTE: usize = 1;
 
 /// Whether host queue [`COMPUTE`] uses a true hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE`
-/// queue (allowing GPU async compute overlap on AMD ACE / hardware compute engines).
-/// Defaults on unless `VICTORYX_ONE_QUEUE=1` or `VICTORYX_ASYNC_COMPUTE_QUEUE=0`.
+/// queue (opt-in via `VICTORYX_ASYNC_COMPUTE_QUEUE=1`; defaults off to `DIRECT`
+/// to avoid cross-queue layout-sanitization and alias-pool hazards).
 fn parse_async_compute_queue(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 pub(crate) fn async_compute_queue() -> bool {
@@ -87,7 +87,7 @@ pub(crate) fn async_compute_queue() -> bool {
         let on = !one() && parse_async_compute_queue(std::env::var("VICTORYX_ASYNC_COMPUTE_QUEUE").ok().as_deref());
         tracing::info!(
             async_compute_queue = on,
-            "host compute queue: {} (VICTORYX_ASYNC_COMPUTE_QUEUE=0 to fall back to DIRECT)",
+            "host compute queue: {} (VICTORYX_ASYNC_COMPUTE_QUEUE=1 to opt into COMPUTE)",
             if on { "D3D12_COMMAND_LIST_TYPE_COMPUTE" } else { "D3D12_COMMAND_LIST_TYPE_DIRECT" }
         );
         on
@@ -491,12 +491,13 @@ mod tests {
     }
 
     #[test]
-    fn async_compute_queue_flag_defaults_on_and_respects_disable_values() {
-        assert!(parse_async_compute_queue(None));
-        assert!(parse_async_compute_queue(Some("1")));
+    fn async_compute_queue_flag_defaults_off_and_respects_enable_values() {
+        assert!(!parse_async_compute_queue(None));
         assert!(!parse_async_compute_queue(Some("0")));
         assert!(!parse_async_compute_queue(Some(" off ")));
-        assert!(!parse_async_compute_queue(Some("FALSE")));
-        assert!(!parse_async_compute_queue(Some("no")));
+        assert!(parse_async_compute_queue(Some("1")));
+        assert!(parse_async_compute_queue(Some(" on ")));
+        assert!(parse_async_compute_queue(Some("TRUE")));
+        assert!(parse_async_compute_queue(Some("yes")));
     }
 }
