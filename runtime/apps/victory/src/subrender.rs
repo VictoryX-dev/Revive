@@ -684,20 +684,27 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `VICTORYX_SUBRENDER_WORKERS` asks for, else `most`.
+/// The recording threads to run, if more than the build's: defaults to the
+/// title's native 5 workers so hardware async compute stays enabled (set
+/// `VICTORYX_SUBRENDER_WORKERS=6..8` or `VICTORYX_ASYNC_COMPUTE=0` to expand
+/// recording workers and turn off async compute).
 fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("VICTORYX_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
-    };
-    match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            tracing::warn!("recording threads: VICTORYX_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
-            None
-        }
+    if let Ok(text) = std::env::var("VICTORYX_SUBRENDER_WORKERS") {
+        return match text.trim().parse::<usize>() {
+            Ok(n) if n == BUILT => None,
+            Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
+            _ => {
+                tracing::warn!("recording threads: VICTORYX_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
+                None
+            }
+        };
     }
+    if let Ok(v) = std::env::var("VICTORYX_ASYNC_COMPUTE")
+        && matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    {
+        return (most > BUILT).then_some(most);
+    }
+    None
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -711,7 +718,12 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(vx_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(vx_loader::MAX_ADDED)).min(8)) else {
+        tracing::info!(
+            "recording threads: {BUILT} (native, async compute enabled; set VICTORYX_SUBRENDER_WORKERS=8 or VICTORYX_ASYNC_COMPUTE=0 to expand workers)"
+        );
+        return;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = vx_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");

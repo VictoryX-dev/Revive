@@ -153,6 +153,112 @@ const ACCESS_IMAGE: u32 =
 /// access bits are a buffer's, which has no layout.
 const LAYOUTS: [u32; 5] = [0x80 | 0x400 | 0x800 | 0x10, 0x80 | 0x800 | 0x40 | 0x2000 | 0x10000, 0x8, 0x20 | 0x40, 0x1000];
 
+// D3D12_BARRIER_SYNC bits legal on a D3D12_COMMAND_LIST_TYPE_COMPUTE command list
+// (DirectX-Specs D3D12EnhancedBarriers.md): ALL, COMPUTE_SHADING, RAYTRACING, COPY,
+// EXECUTE_INDIRECT, CLEAR_UAV, BUILD_RTAS, COPY_RTAS, EMIT_RTAS_POSTBUILD_INFO, SPLIT.
+const SYNC_COMPUTE_LEGAL: u32 = SYNC_ALL
+    | SYNC_COMPUTE_SHADING
+    | SYNC_RAYTRACING
+    | SYNC_COPY
+    | SYNC_EXECUTE_INDIRECT
+    | SYNC_CLEAR_UAV
+    | 0x4000
+    | 0x80_0000
+    | 0x100_0000
+    | 0x8000_0000;
+// D3D12_BARRIER_ACCESS bits legal on a D3D12_COMMAND_LIST_TYPE_COMPUTE command list:
+// CONSTANT_BUFFER, UNORDERED_ACCESS, SHADER_RESOURCE, INDIRECT_ARGUMENT, COPY_DEST,
+// COPY_SOURCE, RTAS_READ, RTAS_WRITE.
+const ACCESS_COMPUTE_LEGAL: u32 = 0x2
+    | ACCESS_UNORDERED_ACCESS
+    | ACCESS_SHADER_RESOURCE
+    | ACCESS_INDIRECT_ARGUMENT
+    | ACCESS_COPY_DEST
+    | ACCESS_COPY_SOURCE
+    | 0x4000
+    | 0x8000;
+
+/// Sanitizes a `D3D12_BARRIER_SYNC` bitmask for a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+/// command list, mapping `SYNC_ALL_SHADING` to `COMPUTE_SHADING | RAYTRACING` and
+/// stripping graphics-only stages (falling back to `SYNC_ALL` if all bits were graphics-only).
+#[inline]
+pub(crate) fn sanitize_compute_sync(sync: u32) -> u32 {
+    if sync == SYNC_NONE {
+        return SYNC_NONE;
+    }
+    if sync & SYNC_ALL != 0 {
+        return SYNC_ALL;
+    }
+    let mut s = sync;
+    if s & SYNC_ALL_SHADING != 0 {
+        s = (s & !SYNC_ALL_SHADING) | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+    }
+    let legal = s & SYNC_COMPUTE_LEGAL;
+    if legal == 0 { SYNC_ALL } else { legal }
+}
+
+/// Sanitizes a `D3D12_BARRIER_ACCESS` bitmask for a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+/// command list, stripping graphics-only accesses (falling back to `ACCESS_COMMON`
+/// if all bits were graphics-only).
+#[inline]
+pub(crate) fn sanitize_compute_access(access: u32) -> u32 {
+    if access == ACCESS_COMMON || access == ACCESS_NO_ACCESS {
+        return access;
+    }
+    let legal = access & ACCESS_COMPUTE_LEGAL;
+    if legal == 0 { ACCESS_COMMON } else { legal }
+}
+
+/// Sanitizes a `D3D12_BARRIER_LAYOUT` value for a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+/// command list (mapping direct-only and graphics-only layouts to legal compute layouts).
+#[inline]
+pub(crate) fn sanitize_compute_layout(layout: u32) -> u32 {
+    match layout {
+        LAYOUT_UNDEFINED
+        | LAYOUT_COMMON
+        | LAYOUT_GENERIC_READ
+        | LAYOUT_UNORDERED_ACCESS
+        | LAYOUT_SHADER_RESOURCE
+        | LAYOUT_COPY_SOURCE
+        | LAYOUT_COPY_DEST
+        | 24..=29 => layout,
+        LAYOUT_DIRECT_GENERIC_READ => LAYOUT_GENERIC_READ,
+        _ => LAYOUT_COMMON,
+    }
+}
+
+/// Sanitizes a global barrier for a `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list.
+#[inline]
+fn sanitize_compute_global(mut g: Global) -> Global {
+    g.sync = [sanitize_compute_sync(g.sync[0]), sanitize_compute_sync(g.sync[1])];
+    g.access = [sanitize_compute_access(g.access[0]), sanitize_compute_access(g.access[1])];
+    if !g.global_takes() {
+        g.access = [ACCESS_COMMON, ACCESS_COMMON];
+    }
+    g
+}
+
+/// Sanitizes texture barriers in place for a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+/// command list.
+pub(crate) fn sanitize_compute_textures(textures: &mut [Texture]) {
+    for t in textures {
+        t.sync = [sanitize_compute_sync(t.sync[0]), sanitize_compute_sync(t.sync[1])];
+        t.layout = [sanitize_compute_layout(t.layout[0]), sanitize_compute_layout(t.layout[1])];
+        t.access = [
+            if t.sync[0] == SYNC_NONE || t.layout[0] == LAYOUT_UNDEFINED {
+                ACCESS_NO_ACCESS
+            } else {
+                sanitize_compute_access(t.access[0])
+            },
+            if t.sync[1] == SYNC_NONE || t.layout[1] == LAYOUT_UNDEFINED {
+                ACCESS_NO_ACCESS
+            } else {
+                sanitize_compute_access(t.access[1])
+            },
+        ];
+    }
+}
+
 /// The most groups a title call has (its batch holds 256), and records of
 /// one kind (1,024).
 const MOST_GROUPS: u32 = 256;
@@ -1114,7 +1220,8 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
     list.mark_work();
-    record(&list.list7, &[wait.global()], &[]);
+    let g = if list.is_compute() { sanitize_compute_global(wait.global()) } else { wait.global() };
+    record(&list.list7, &[g], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1160,6 +1267,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        if list.is_compute() {
+            for g in &mut read.kept {
+                *g = sanitize_compute_global(*g);
+            }
+            sanitize_compute_textures(&mut read.textures);
+        }
         read.dedup_global();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -1823,6 +1936,151 @@ mod tests {
             (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ)
         );
         assert_eq!(layout_sync_access(LAYOUT_COMMON), (SYNC_ALL, ACCESS_COMMON));
+    }
+
+    #[test]
+    fn compute_barrier_sanitization_strips_graphics_stages_and_layouts() {
+        assert_eq!(sanitize_compute_sync(SYNC_ALL_SHADING), SYNC_COMPUTE_SHADING | SYNC_RAYTRACING);
+        assert_eq!(sanitize_compute_sync(SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING), SYNC_COMPUTE_SHADING);
+        assert_eq!(sanitize_compute_sync(SYNC_RENDER_TARGET), SYNC_ALL);
+        assert_eq!(sanitize_compute_sync(SYNC_NONE), SYNC_NONE);
+
+        assert_eq!(sanitize_compute_access(ACCESS_RENDER_TARGET), ACCESS_COMMON);
+        assert_eq!(
+            sanitize_compute_access(ACCESS_UNORDERED_ACCESS | ACCESS_RENDER_TARGET),
+            ACCESS_UNORDERED_ACCESS
+        );
+        assert_eq!(sanitize_compute_layout(LAYOUT_DIRECT_GENERIC_READ), LAYOUT_GENERIC_READ);
+        assert_eq!(sanitize_compute_layout(LAYOUT_RENDER_TARGET), LAYOUT_COMMON);
+        assert_eq!(sanitize_compute_layout(LAYOUT_UNORDERED_ACCESS), LAYOUT_UNORDERED_ACCESS);
+    }
+
+    #[test]
+    #[ignore = "hardware async compute validation"]
+    fn hardware_compute_queue_sanitized_barriers_and_dispatch_succeed() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
+            D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+            D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12CreateDevice,
+            ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device,
+            ID3D12Fence, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12QueryHeap,
+            ID3D12Resource,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+        };
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::Interface;
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: standard D3D12 device creation.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+
+        // SAFETY: creating hardware compute queue, allocator, list, fence, and resources.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    ..Default::default()
+                })
+                .unwrap();
+            let alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &alloc, None).unwrap();
+            let list7: ID3D12GraphicsCommandList7 = list.cast().unwrap();
+
+            let mut tex: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 64,
+                        Height: 64,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut tex,
+                )
+                .unwrap();
+            let tex = tex.unwrap();
+
+            let mut ts_buf: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 256,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_UNKNOWN,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut ts_buf,
+                )
+                .unwrap();
+            let ts_buf = ts_buf.unwrap();
+
+            let mut qheap: Option<ID3D12QueryHeap> = None;
+            device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: 2,
+                        NodeMask: 0,
+                    },
+                    &mut qheap,
+                )
+                .unwrap();
+            let qheap = qheap.unwrap();
+
+            let g = sanitize_compute_global(Global {
+                sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            });
+            let mut tb = around(&tex, WHOLE, LAYOUT_COMMON, ACCESS_COPY_SOURCE);
+            sanitize_compute_textures(&mut tb);
+
+            list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            record(&list7, &[g], &[tb[0]]);
+            record(&list7, &[], &[tb[1]]);
+            list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            list.ResolveQueryData(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &ts_buf, 0);
+            list.Close().unwrap();
+
+            let cl: ID3D12CommandList = list.cast().unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            queue.ExecuteCommandLists(&[Some(cl)]);
+            queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            assert_eq!(WaitForSingleObject(event, INFINITE), windows::Win32::Foundation::WAIT_OBJECT_0);
+            assert_eq!(fence.GetCompletedValue(), 1);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            println!("Hardware D3D12_COMMAND_LIST_TYPE_COMPUTE queue + sanitized enhanced barriers + timestamps: OK");
+        }
     }
 
     #[test]
