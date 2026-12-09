@@ -924,5 +924,239 @@ mod tests {
                 );
             });
         }
+
+        /// SOP2 `op sdst, ssrc0, ssrc1`.
+        const fn sop2(op: u8, sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+            0x8000_0000 | (op as u32) << 23 | (sdst as u32) << 16 | (ssrc1 as u32) << 8 | ssrc0 as u32
+        }
+
+        #[test]
+        fn bfe_u24_mad_med3_rcp_and_max_min_match_rdna2() {
+            // 1. v_bfe_u32 / v_bfe_i32 (dx.op.Ubfe / Ibfe)
+            let ubfe_model = |val: u32, off: u32, width: u32| -> u32 {
+                let off = off & 31;
+                let width = width & 31;
+                if width == 0 {
+                    0
+                } else if off + width < 32 {
+                    (val << (32 - width - off)) >> (32 - width)
+                } else {
+                    val >> off
+                }
+            };
+            let ibfe_model = |val: u32, off: u32, width: u32| -> u32 {
+                let off = off & 31;
+                let width = width & 31;
+                if width == 0 {
+                    0
+                } else if off + width < 32 {
+                    (((val << (32 - width - off)) as i32) >> (32 - width)) as u32
+                } else {
+                    ((val as i32) >> off) as u32
+                }
+            };
+            let ubfe_sh = build_cs(&vop3(0x148, 0, vgpr(1), vgpr(2), vgpr(3)));
+            let ibfe_sh = build_cs(&vop3(0x149, 0, vgpr(1), vgpr(2), vgpr(3)));
+            let bfe_cases: Vec<[u32; 4]> = [
+                (0x8142_F304u32, 0, 0),
+                (0x8142_F304, 0, 1),
+                (0x8142_F304, 7, 5),
+                (0x8142_F304, 16, 16),
+                (0x8142_F304, 24, 12), // off + width > 32
+                (0x8142_F304, 31, 31),
+                (0x7FFF_FFFF, 28, 8),
+                (0xFFFF_FFFF, 3, 7),
+                (0x8000_0000, 31, 1),
+                (0xDEAD_BEEF, 35, 37), // >31 masked to 5 bits
+            ]
+            .into_iter()
+            .map(|(a, o, w)| [a, o, w, 0])
+            .collect();
+            run_cases(&ubfe_sh, &bfe_cases, 1, |backend, i, got| {
+                let [a, o, w, _] = bfe_cases[i];
+                assert_eq!(got[0], ubfe_model(a, o, w), "{backend} v_bfe_u32({a:#x}, {o}, {w})");
+            });
+            run_cases(&ibfe_sh, &bfe_cases, 1, |backend, i, got| {
+                let [a, o, w, _] = bfe_cases[i];
+                assert_eq!(got[0], ibfe_model(a, o, w), "{backend} v_bfe_i32({a:#x}, {o}, {w})");
+            });
+
+            // 2. s_bfe_u32 / s_bfe_i32 with dynamic 7-bit width (including width >= 32!)
+            let sbfe_u_sh = build_cs(&[sop2(0x27, 12, 0, 1), vop1(0x001, 0, sgpr(12))]);
+            let sbfe_i_sh = build_cs(&[sop2(0x28, 12, 0, 1), vop1(0x001, 0, sgpr(12))]);
+            let sbfe_cases: Vec<[u32; 4]> = [
+                (0x8142_F304u32, (0 << 16) | 4),
+                (0x8142_F304, (8 << 16) | 4),
+                (0x8142_F304, (32 << 16) | 4),
+                (0x8142_F304, (40 << 16) | 28),
+                (0x7FFF_FFFF, (32 << 16) | 1),
+            ]
+            .into_iter()
+            .map(|(a, b)| [a, b, 0, 0])
+            .collect();
+            run_cases(&sbfe_u_sh, &sbfe_cases, 1, |backend, i, got| {
+                let [a, b, _, _] = sbfe_cases[i];
+                let (o, w) = (b & 31, (b >> 16) & 0x7F);
+                let want = if w >= 32 { a >> o } else { ubfe_model(a, o, w) };
+                assert_eq!(got[0], want, "{backend} s_bfe_u32({a:#x}, off={o}, w={w})");
+            });
+            run_cases(&sbfe_i_sh, &sbfe_cases, 1, |backend, i, got| {
+                let [a, b, _, _] = sbfe_cases[i];
+                let (o, w) = (b & 31, (b >> 16) & 0x7F);
+                let want = if w >= 32 { ((a as i32) >> o) as u32 } else { ibfe_model(a, o, w) };
+                assert_eq!(got[0], want, "{backend} s_bfe_i32({a:#x}, off={o}, w={w})");
+            });
+
+            // 3. v_mul_u32_u24 and v_mad_u32_u24
+            let mul24_sh = build_cs(&[vop2(0x0b, 0, vgpr(1), 2)]);
+            let mad24_sh = build_cs(&vop3(0x143, 0, vgpr(1), vgpr(2), vgpr(3)));
+            let u24_cases = [
+                [0xFF00_0003, 0xAA00_0005, 0x10, 0],
+                [0xFFFF_FFFF, 0xFFFF_FFFF, 0x1234_5678, 0],
+                [0x8000_1234, 0x7F00_4321, 0, 0],
+            ];
+            run_cases(&mul24_sh, &u24_cases, 1, |backend, i, got| {
+                let [a, b, _, _] = u24_cases[i];
+                let want = (a & 0x00FF_FFFF).wrapping_mul(b & 0x00FF_FFFF);
+                assert_eq!(got[0], want, "{backend} v_mul_u32_u24");
+            });
+            run_cases(&mad24_sh, &u24_cases, 1, |backend, i, got| {
+                let [a, b, c, _] = u24_cases[i];
+                let want = (a & 0x00FF_FFFF).wrapping_mul(b & 0x00FF_FFFF).wrapping_add(c);
+                assert_eq!(got[0], want, "{backend} v_mad_u32_u24");
+            });
+
+            // 4. v_rcp_f32 with fmf::ARCP (must pass DXIL validation + keep NaN/Inf/±0 semantics)
+            let rcp_sh = build_cs(&[vop1(0x02a, 0, vgpr(1))]);
+            let rcp_inputs = [
+                1.0f32.to_bits(),
+                2.0f32.to_bits(),
+                (-4.0f32).to_bits(),
+                3.0f32.to_bits(),
+                0.0f32.to_bits(),
+                (-0.0f32).to_bits(),
+                f32::INFINITY.to_bits(),
+                f32::NEG_INFINITY.to_bits(),
+                0x7FC0_0001u32, // NaN
+            ];
+            let rcp_cases: Vec<[u32; 4]> = rcp_inputs.iter().map(|&x| [x, 0, 0, 0]).collect();
+            run_cases(&rcp_sh, &rcp_cases, 1, |backend, i, got| {
+                let x = f32::from_bits(rcp_inputs[i]);
+                let y = f32::from_bits(got[0]);
+                if x.is_nan() {
+                    assert!(y.is_nan(), "{backend} rcp(NaN)={y:?}");
+                } else if x == 0.0 {
+                    assert!(y.is_infinite() && y.is_sign_negative() == x.is_sign_negative(), "{backend} rcp({x})={y}");
+                } else if x.is_infinite() {
+                    assert!(y == 0.0 && y.is_sign_negative() == x.is_sign_negative(), "{backend} rcp({x})={y}");
+                } else {
+                    let want = 1.0f32 / x;
+                    let ulps = got[0].abs_diff(want.to_bits());
+                    assert!(ulps <= 1, "{backend} rcp({x})={y} (want {want}, ulps={ulps})");
+                }
+            });
+
+            // 5. v_med3_f32 with constant bounds [0.0, 1.0] (Saturate) and [-2.0, 2.0] (FMin/FMax)
+            // Inline constants: 128 = 0.0, 242 = 1.0, 245 = -2.0, 244 = 2.0.
+            let sat_sh = build_cs(&vop3(0x157, 0, vgpr(1), 128, 242));
+            let clamp_sh = build_cs(&vop3(0x157, 0, vgpr(1), 245, 244));
+            let med_inputs = [
+                (-5.0f32).to_bits(),
+                (-0.0f32).to_bits(),
+                0.0f32.to_bits(),
+                0.5f32.to_bits(),
+                1.0f32.to_bits(),
+                5.0f32.to_bits(),
+                0x7FC0_0001u32, // NaN -> lo!
+            ];
+            let med_cases: Vec<[u32; 4]> = med_inputs.iter().map(|&x| [x, 0, 0, 0]).collect();
+            run_cases(&sat_sh, &med_cases, 1, |backend, i, got| {
+                let x = f32::from_bits(med_inputs[i]);
+                let want = if x.is_nan() || x <= 0.0 { 0.0f32 } else if x >= 1.0 { 1.0 } else { x };
+                assert_eq!(got[0], want.to_bits(), "{backend} med3({x}, 0.0, 1.0)");
+            });
+            run_cases(&clamp_sh, &med_cases, 1, |backend, i, got| {
+                let x = f32::from_bits(med_inputs[i]);
+                let want = if x.is_nan() || x < -2.0 { -2.0f32 } else if x > 2.0 { 2.0 } else { x };
+                assert_eq!(got[0], want.to_bits(), "{backend} med3({x}, -2.0, 2.0)");
+            });
+
+            // 6. v_max_f32 / v_min_f32 on AMD fast path (verify hardware -0.0 < +0.0 & NaN).
+            let prev_amd = crate::emit::host_is_amd();
+            crate::emit::set_host_amd(true);
+            let max_sh = build_cs(&[vop2(0x10, 0, vgpr(1), 2)]);
+            let min_sh = build_cs(&[vop2(0x0f, 0, vgpr(1), 2)]);
+            crate::emit::set_host_amd(prev_amd);
+            let mm_cases = [
+                [(-0.0f32).to_bits(), 0.0f32.to_bits(), 0, 0],
+                [0.0f32.to_bits(), (-0.0f32).to_bits(), 0, 0],
+                [(-0.0f32).to_bits(), (-0.0f32).to_bits(), 0, 0],
+                [0.0f32.to_bits(), 0.0f32.to_bits(), 0, 0],
+                [0x7FC0_0001u32, 3.0f32.to_bits(), 0, 0],
+                [3.0f32.to_bits(), 0x7FC0_0001u32, 0, 0],
+            ];
+            let max_want = [0x0000_0000, 0x0000_0000, 0x8000_0000, 0x0000_0000, 3.0f32.to_bits(), 3.0f32.to_bits()];
+            let min_want = [0x8000_0000, 0x8000_0000, 0x8000_0000, 0x0000_0000, 3.0f32.to_bits(), 3.0f32.to_bits()];
+            // Only assert exact -0/+0 ordering on an actual AMD hardware adapter.
+            let _one = crate::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(host) = device(false) {
+                let is_amd_adapter = unsafe {
+                    CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                        .ok()
+                        .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()).ok())
+                        .and_then(|a| a.GetDesc1().ok())
+                        .is_some_and(|d| d.VendorId == 0x1002)
+                };
+                if is_amd_adapter {
+                    let got_max = run_dwords(&host, &max_sh, &mm_cases, 1).expect("hw v_max_f32");
+                    let got_min = run_dwords(&host, &min_sh, &mm_cases, 1).expect("hw v_min_f32");
+                    for i in 0..mm_cases.len() {
+                        assert_eq!(got_max[i][0], max_want[i], "hw AMD v_max_f32 case {i}");
+                        assert_eq!(got_min[i][0], min_want[i], "hw AMD v_min_f32 case {i}");
+                    }
+
+                    // 7. v_cvt_pkrtz_f16_f32: hardware `dx.op.legacyF32ToF16` on AMD must
+                    // match the software RTZ bit-conversion bit-for-bit across all edge cases.
+                    crate::emit::set_host_amd(false);
+                    let pkrtz_sw = build_cs(&[vop2(0x2f, 0, vgpr(1), 2)]);
+                    crate::emit::set_host_amd(true);
+                    let pkrtz_hw = build_cs(&[vop2(0x2f, 0, vgpr(1), 2)]);
+                    crate::emit::set_host_amd(prev_amd);
+                    let f16_inputs: [u32; 20] = [
+                        0.0f32.to_bits(),
+                        (-0.0f32).to_bits(),
+                        1.0f32.to_bits(),
+                        (-1.0f32).to_bits(),
+                        1.5f32.to_bits(),
+                        0.33333334f32.to_bits(),
+                        65504.0f32.to_bits(),
+                        65519.0f32.to_bits(),
+                        65520.0f32.to_bits(),
+                        1e10f32.to_bits(),
+                        (-1e10f32).to_bits(),
+                        6.1035156e-5f32.to_bits(),
+                        3.0517578e-5f32.to_bits(),
+                        5.9604645e-8f32.to_bits(),
+                        1e-9f32.to_bits(),
+                        0x0000_0001u32,
+                        f32::INFINITY.to_bits(),
+                        f32::NEG_INFINITY.to_bits(),
+                        0x7FC0_0001u32,
+                        0x7FC1_2345u32,
+                    ];
+                    let f16_cases: Vec<[u32; 4]> =
+                        f16_inputs.iter().map(|&b| [b, b, 0, 0]).collect();
+                    let sw = run_dwords(&host, &pkrtz_sw, &f16_cases, 1).expect("sw pkrtz");
+                    let hw = run_dwords(&host, &pkrtz_hw, &f16_cases, 1).expect("hw pkrtz");
+                    for i in 0..f16_cases.len() {
+                        assert_eq!(
+                            hw[i][0], sw[i][0],
+                            "hw AMD v_cvt_pkrtz_f16_f32 mismatch on input {:#010x}",
+                            f16_inputs[i]
+                        );
+                    }
+                }
+            }
+        }
     }
 }

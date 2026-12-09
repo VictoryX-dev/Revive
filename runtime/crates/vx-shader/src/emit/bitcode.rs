@@ -209,9 +209,16 @@ pub(crate) mod pred {
     pub const SLE: u8 = 41;
 }
 
+/// LLVM 3.7 `FastMathMap` flags for floating-point `Op::Bin` (`FUNC_CODE_INST_BINOP`).
+pub(crate) mod fmf {
+    /// `AllowReciprocal` (`arcp`): permits lowering `1.0 / x` to hardware `rcp(x)`
+    /// without assuming inputs are non-NaN/non-Inf or ignoring signed zeros.
+    pub const ARCP: u8 = 1 << 4;
+}
+
 #[derive(Debug, Clone)]
 enum Op {
-    Bin(Bin, V, V),
+    Bin(Bin, V, V, u8),
     Cast(Cast, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -429,6 +436,17 @@ impl Module {
         }
     }
 
+    /// The IEEE 754 bit pattern of an f32 constant; `None` for anything else.
+    pub fn float_bits(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     #[cfg(all(test, windows))]
     pub(super) fn typed_buffer_accesses(&self) -> impl Iterator<Item = (&str, [i64; 2], Option<i64>)> {
         self.insts.iter().filter_map(move |inst| {
@@ -570,7 +588,11 @@ impl Module {
 
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
-        self.push(block, ty, Op::Bin(op, a, b))
+        self.push(block, ty, Op::Bin(op, a, b, 0))
+    }
+    pub fn bin_fmf(&mut self, block: usize, op: Bin, a: V, b: V, fmf: u8) -> V {
+        let ty = self.type_of(a);
+        self.push(block, ty, Op::Bin(op, a, b, fmf))
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -1409,7 +1431,13 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b, fmf) => {
+                        if *fmf != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(*fmf)]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -1479,7 +1507,7 @@ const TYPE_BLOCK: u64 = 17;
 /// Calls `f` with every value `op` reads, in operand order.
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
     match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b, _) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             f(*a);
             f(*b);
         }
@@ -1500,7 +1528,7 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
 
 fn map_operands(op: &mut Op, mut f: impl FnMut(&mut V)) {
     match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b, _) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             f(a);
             f(b);
         }
@@ -1892,7 +1920,7 @@ mod pixel_discard_tests {
         };
         assert!(matches!(
             module.insts[or_id as usize].op,
-            Op::Bin(Bin::Or, left, right) if left == first && right == second
+            Op::Bin(Bin::Or, left, right, 0) if left == first && right == second
         ));
         assert_eq!(module.blocks[exit].body.len(), 1);
         assert!(!module.write().is_empty());
