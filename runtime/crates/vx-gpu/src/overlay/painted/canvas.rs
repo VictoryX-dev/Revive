@@ -27,6 +27,10 @@ pub(crate) enum Face {
     #[default]
     Plain,
     Names,
+    /// Impact: the performance HUD's figures and headings (the settings menu's title face).
+    Impact,
+    /// Segoe UI: the performance HUD's labels and values (the settings menu's body face).
+    Segoe,
 }
 
 impl Face {
@@ -35,6 +39,8 @@ impl Face {
         match self {
             Face::Plain => "Verdana",
             Face::Names => "Bahnschrift SemiBold Condensed",
+            Face::Impact => "Impact",
+            Face::Segoe => "Segoe UI",
         }
     }
 }
@@ -183,11 +189,20 @@ fn is_digit(unit: u16) -> bool {
     (u16::from(b'0')..=u16::from(b'9')).contains(&unit)
 }
 
-/// Whether a text is laid out digit by digit: Segoe UI's semibold digits differ in width (its
-/// regular and bold ones do not). (Not with a surrogate pair, which must not be split.)
-fn tabular(weight: i32, wide: &[u16]) -> bool {
-    weight == 600
-        && wide.iter().any(|&u| is_digit(u))
+/// Whether `face` lays its figures out digit by digit at `weight`: Verdana's semibold (the old
+/// panels'), and the HUD's faces always, so that a live figure keeps its width.
+fn tabular_in(face: Face, weight: i32) -> bool {
+    match face {
+        Face::Plain => weight == 600,
+        Face::Names => false,
+        Face::Impact | Face::Segoe => true,
+    }
+}
+
+/// Whether a text has figures to lay out digit by digit (not with a surrogate pair, which must
+/// not be split).
+fn tabular(wide: &[u16]) -> bool {
+    wide.iter().any(|&u| is_digit(u))
         && !wide.iter().any(|u| (0xD800..0xE000).contains(u))
 }
 
@@ -385,7 +400,7 @@ impl Gdi {
         unsafe {
             GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
             let places =
-                (self.face == Face::Plain && tabular(weight, &wide)).then(|| self.places(&wide));
+                (tabular_in(self.face, weight) && tabular(&wide)).then(|| self.places(&wide));
             if let Some((_, total)) = &places {
                 sz.cx = *total as i32;
             }

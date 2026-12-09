@@ -45,14 +45,18 @@ pub enum Widget {
     Copied,
     /// The time of day.
     Clock,
+    /// Hitches a minute: frames more than twice as long as the median.
+    Hitches,
+    /// Frame pacing: the share of frames within 2 ms of the median, and the frame times' spread.
+    Pacing,
 }
 
 use Widget::*;
 
 impl Widget {
-    pub const ALL: [Widget; 17] = [
+    pub const ALL: [Widget; 19] = [
         Fps, FrameTime, Low1, Low01, MinMaxAvg, Graph, Gpu, Cpu, Vram, VramPools, Ram, Upscaler,
-        FrameGen, Resolution, Pipelines, Copied, Clock,
+        FrameGen, Resolution, Pipelines, Copied, Clock, Hitches, Pacing,
     ];
 
     /// Its name in `hud_widgets`.
@@ -74,6 +78,8 @@ impl Widget {
             Resolution => "resolution",
             Pipelines => "pipelines",
             Copied => "copied",
+            Hitches => "hitches",
+            Pacing => "pacing",
             Clock => "clock",
         }
     }
@@ -97,6 +103,8 @@ impl Widget {
             Resolution => "Resolution (render → output)",
             Pipelines => "Pipeline compiles",
             Copied => "Memory copied per frame",
+            Hitches => "Hitches per minute",
+            Pacing => "Frame pacing",
             Clock => "Clock",
         }
     }
@@ -120,6 +128,8 @@ impl Widget {
             "resolution" | "res" => Resolution,
             "pipelines" | "shaders" | "compiles" => Pipelines,
             "copied" | "copy" => Copied,
+            "hitches" | "stutter" => Hitches,
+            "pacing" | "consistency" => Pacing,
             "clock" | "time" => Clock,
             _ => return None,
         })
@@ -164,10 +174,12 @@ const STANDARD: &[Widget] = &[
     Fps, FrameTime, Graph, Low1, Low01, Gpu, Cpu, Vram, Ram, Upscaler, FrameGen,
 ];
 const DETAILED: &[Widget] = &[
-    Fps, FrameTime, Graph, Low1, Low01, MinMaxAvg, Gpu, Cpu, Copied, Vram, VramPools, Ram,
-    Upscaler, FrameGen, Resolution, Pipelines, Clock,
+    Fps, FrameTime, Graph, Low1, Low01, MinMaxAvg, Gpu, Cpu, Copied, Vram, VramPools, Ram, Hitches,
+    Pacing, Upscaler, FrameGen, Resolution, Pipelines, Clock,
 ];
-const BENCHMARK: &[Widget] = &[Fps, FrameTime, Low1, Low01, MinMaxAvg, Graph];
+const BENCHMARK: &[Widget] = &[
+    Fps, FrameTime, Graph, Low1, Low01, MinMaxAvg, Hitches, Pacing,
+];
 
 impl Preset {
     pub const ALL: [Preset; 6] = [
@@ -474,61 +486,64 @@ impl Theme {
             })
     }
 
+    /// The theme's colours. Every theme is a variation of VictoryX's: a flat ground with a thin
+    /// border, grey labels, white figures and one accent; red marks only what is bad, amber what
+    /// is near it.
     pub fn palette(self) -> Palette {
         let base = Palette {
-            ground: Some(([16, 16, 18], [8, 8, 9])),
-            border: None,
+            ground: Some(([11, 11, 12], [11, 11, 12])),
+            border: Some([44, 44, 48]),
             least_opacity: 0,
             value: [246, 246, 246],
-            label: [156, 156, 162],
+            label: [150, 150, 155],
             accent: BRAND,
-            track: [52, 52, 57],
-            good: [98, 214, 130],
-            warn: [244, 190, 66],
-            bad: [244, 64, 76],
+            track: [40, 40, 44],
+            good: [206, 206, 210],
+            warn: [240, 168, 48],
+            bad: [255, 56, 72],
         };
         match self {
             Theme::VictoryX => base,
             Theme::Graphite => Palette {
-                ground: Some(([54, 54, 58], [38, 38, 41])),
-                label: [178, 178, 184],
-                accent: [222, 222, 228],
-                track: [78, 78, 84],
-                good: [168, 226, 178],
-                warn: [236, 208, 132],
-                bad: [244, 128, 128],
+                ground: Some(([42, 42, 45], [36, 36, 39])),
+                border: Some([72, 72, 78]),
+                label: [170, 170, 176],
+                accent: [232, 232, 236],
+                track: [64, 64, 70],
                 ..base
             },
             Theme::Contrast => Palette {
                 ground: Some(([0, 0, 0], [0, 0, 0])),
                 border: Some([255, 255, 255]),
-                least_opacity: 85,
+                least_opacity: 95,
                 value: [255, 255, 255],
-                label: [228, 228, 228],
-                accent: [255, 40, 58],
-                track: [96, 96, 96],
-                good: [40, 255, 120],
-                warn: [255, 226, 0],
-                bad: [255, 56, 56],
+                label: [222, 222, 222],
+                accent: [255, 36, 56],
+                track: [90, 90, 90],
+                good: [255, 255, 255],
+                warn: [255, 200, 0],
+                bad: [255, 48, 64],
             },
             Theme::Text => Palette {
                 ground: None,
+                border: None,
                 label: [222, 222, 226],
-                track: [200, 200, 206],
+                track: [160, 160, 166],
                 ..base
             },
             Theme::Wine => Palette {
-                ground: Some(([86, 18, 34], [58, 10, 22])),
-                label: [224, 186, 192],
+                ground: Some(([58, 10, 22], [52, 9, 20])),
+                border: Some([96, 30, 46]),
+                label: [214, 176, 182],
                 accent: [246, 246, 246],
-                track: [110, 46, 60],
+                track: [92, 34, 48],
                 ..base
             },
             Theme::Brown => Palette {
-                ground: Some(([72, 46, 26], [50, 30, 16])),
-                label: [222, 196, 172],
-                accent: [255, 120, 84],
-                track: [100, 72, 50],
+                ground: Some(([48, 30, 17], [44, 27, 15])),
+                border: Some([84, 58, 38]),
+                label: [214, 190, 166],
+                track: [84, 60, 42],
                 ..base
             },
         }
@@ -622,8 +637,8 @@ impl Default for Config {
             layout: Orientation::Auto,
             theme: Theme::VictoryX,
             accent: Accent::Theme,
-            opacity: 70,
-            radius: 8,
+            opacity: 90,
+            radius: 2,
             accent_bar: true,
             header: true,
             colors: true,
@@ -881,16 +896,17 @@ pub fn legacy_key(key: &str) -> Option<&'static str> {
     }
 }
 
-/// The colour of a rate `fps`: good at the target, warning under it, bad under the warning's.
+/// The colour of a rate `fps`: the figures' own (white), amber when it is near the warning's
+/// rate (more than a tenth under the target), red under the warning's rate.
 pub fn rate_colour(config: &Config, palette: &Palette, fps: f32) -> [u8; 3] {
     if !config.colors || !fps.is_finite() {
         palette.value
-    } else if fps + 0.5 >= f32::from(config.fps_target) {
-        palette.good
-    } else if fps + 0.5 >= f32::from(config.warn_fps()) {
+    } else if fps + 0.5 < f32::from(config.warn_fps()) {
+        palette.bad
+    } else if fps + 0.5 < 0.9 * f32::from(config.fps_target) {
         palette.warn
     } else {
-        palette.bad
+        palette.value
     }
 }
 
@@ -1072,8 +1088,8 @@ mod tests {
     fn rates_are_coloured_by_the_target() {
         let mut c = Config::default();
         let p = c.palette();
-        assert_eq!(rate_colour(&c, &p, 60.0), p.good);
-        assert_eq!(rate_colour(&c, &p, 59.7), p.good);
+        assert_eq!(rate_colour(&c, &p, 60.0), p.value);
+        assert_eq!(rate_colour(&c, &p, 54.0), p.value);
         assert_eq!(rate_colour(&c, &p, 45.0), p.warn);
         assert_eq!(rate_colour(&c, &p, 29.0), p.bad);
         c.fps_warn = Some(50);
@@ -1095,7 +1111,7 @@ mod tests {
                 ..Config::default()
             }
             .ground_opacity(),
-            0.85
+            0.95
         );
     }
 

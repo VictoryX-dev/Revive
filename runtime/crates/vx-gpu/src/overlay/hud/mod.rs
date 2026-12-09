@@ -311,7 +311,7 @@ fn output() -> (u32, u32) {
 }
 
 /// The frames the graph has: at most one each two of the reference's pixels across.
-const GRAPH: usize = 180;
+const GRAPH: usize = 150;
 
 /// The painting thread of `session`: paints, hands the picture over, waits for the refresh (or
 /// a change), until the HUD hides.
@@ -356,7 +356,7 @@ fn painter(picture: Arc<(u32, u32, Vec<[u8; 4]>)>, painted_for: (u32, u32)) -> s
 #[cfg(test)]
 mod tests {
     use super::config::{Theme, Widget};
-    use super::snapshot::{Rates, Snapshot};
+    use super::snapshot::{self, Rates, Snapshot};
     use super::*;
 
     #[test]
@@ -400,6 +400,11 @@ mod tests {
                 min: Some(26.0),
                 avg: Some(60.5),
                 max: Some(71.0),
+                longest_ms: Some(38.5),
+                median_ms: Some(16.9),
+                hitches_per_min: Some(3.0),
+                even_share: Some(0.94),
+                spread_ms: Some(1.8),
             },
             shown_fps: Some(124.0),
             graph,
@@ -408,12 +413,27 @@ mod tests {
             cpu_load: Some(34.0),
             cpu_ms: Some(3.1),
             vram: Some((7_400 << 20, 11_800 << 20)),
-            pools: vec![
-                ("streamed textures".into(), 3_200 << 20, [226, 18, 36]),
-                ("texture objects".into(), 2_100 << 20, [246, 246, 246]),
-                ("geometry".into(), 900 << 20, [190, 190, 194]),
-                ("copies".into(), 400 << 20, [176, 178, 190]),
-            ],
+            vram_target: Some(11_200 << 20),
+            vram_delta: Some(300 << 20),
+            pools: [
+                ("streamed textures", 3_200u64 << 20, Some(320i64 << 20)),
+                ("texture objects", 2_100 << 20, None),
+                ("geometry pieces", 900 << 20, Some(-40 << 20)),
+                ("title memory copies", 400 << 20, None),
+                ("ray tracing", 285 << 20, None),
+                ("bind scratch, tables", 40 << 20, None),
+                ("sharpening", 12 << 20, None),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(rank, (name, bytes, delta))| snapshot::Pool {
+                name: name.into(),
+                bytes,
+                colour: snapshot::pool_colour(rank),
+                delta,
+            })
+            .collect(),
+            commit_delta: Some(40 << 20),
             commit: Some(9_800 << 20),
             ram: Some((21_300 << 20, 32_000 << 20)),
             upscaler: Some(("DLSS", 2.0 / 3.0)),
@@ -443,11 +463,8 @@ mod tests {
                         w <= 1920 && h <= 1080,
                         "{preset:?} {theme:?} {scale}: {w}x{h}"
                     );
-                    // Something is drawn, and a ground's corner is rounded away.
+                    // Something is drawn solid.
                     assert!(px.iter().any(|p| p[3] > 200), "{preset:?} {theme:?}");
-                    if theme != Theme::Text {
-                        assert_eq!(px[0][3], 0, "{preset:?} {theme:?}: the corner");
-                    }
                 }
             }
         }
@@ -538,13 +555,16 @@ mod tests {
         let (w, h) = (1920u32, 1080u32);
         let mut shots: Vec<(String, Config)> = Vec::new();
         for preset in Preset::ALL {
-            shots.push((
-                format!("preset-{}", preset.key()),
-                Config {
-                    preset,
-                    ..Config::default()
-                },
-            ));
+            for scale in [100, 150] {
+                shots.push((
+                    format!("preset-{}-{scale}", preset.key()),
+                    Config {
+                        preset,
+                        scale,
+                        ..Config::default()
+                    },
+                ));
+            }
         }
         for theme in Theme::ALL {
             shots.push((
@@ -647,6 +667,36 @@ mod tests {
                 png(cw * 2, ch * 2, &zoom),
             )
             .expect("written");
+        }
+        // A P6 picture left in the folder (r6's panel, from `vx_hle`'s `perf_picture` test with
+        // `VICTORYX_PERF_SHOT`), made a PNG beside these for comparing.
+        for entry in std::fs::read_dir(&dir).expect("the folder").flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "ppm") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).expect("read");
+            let mut fields = Vec::new();
+            let mut at = 0;
+            while fields.len() < 4 && at < bytes.len() {
+                while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                    at += 1;
+                }
+                let start = at;
+                while at < bytes.len() && !bytes[at].is_ascii_whitespace() {
+                    at += 1;
+                }
+                fields.push(String::from_utf8_lossy(&bytes[start..at]).into_owned());
+            }
+            let (Ok(pw), Ok(ph)) = (fields[1].parse::<u32>(), fields[2].parse::<u32>()) else {
+                continue;
+            };
+            let pixels: Vec<[u8; 3]> = bytes[at + 1..]
+                .chunks_exact(3)
+                .take((pw * ph) as usize)
+                .map(|c| [c[0], c[1], c[2]])
+                .collect();
+            std::fs::write(path.with_extension("png"), png(pw, ph, &pixels)).expect("written");
         }
     }
 

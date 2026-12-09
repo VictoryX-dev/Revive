@@ -125,34 +125,6 @@ impl Surface<'_> {
         }
     }
 
-    /// A straight line from `a` to `b`, `width` pixels wide, its ends round.
-    pub fn line(&mut self, a: (f32, f32), b: (f32, f32), width: f32, rgb: [u8; 3], alpha: f32) {
-        let half = width / 2.0;
-        let (x0, y0, x1, y1) = self.span(
-            a.0.min(b.0) - half - 1.0,
-            a.1.min(b.1) - half - 1.0,
-            a.0.max(b.0) + half + 1.0,
-            a.1.max(b.1) + half + 1.0,
-        );
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        let long = dx * dx + dy * dy;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-                let t = if long > 0.0 {
-                    (((px - a.0) * dx + (py - a.1) * dy) / long).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let (cx, cy) = (a.0 + t * dx - px, a.1 + t * dy - py);
-                let c = (half + 0.5 - (cx * cx + cy * cy).sqrt()).clamp(0.0, 1.0);
-                if c > 0.0 {
-                    self.put(x, y, rgb, alpha * c);
-                }
-            }
-        }
-    }
-
     /// A level dashed line at `y` from `x0` to `x1`: dashes `on` long, `off` apart.
     #[allow(clippy::too_many_arguments)]
     pub fn dashes(
@@ -177,6 +149,99 @@ impl Surface<'_> {
             );
             x = end + off;
         }
+    }
+
+    /// A convex polygon filled, its edges smoothed: the distance to it is the largest of the
+    /// distances to its edges' lines (as the settings menu draws its mark).
+    pub fn polygon(&mut self, pts: &[(f32, f32)], rgb: [u8; 3], alpha: f32) {
+        if pts.len() < 3 {
+            return;
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for &(x, y) in pts {
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+        let area: f32 = (0..pts.len())
+            .map(|i| {
+                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                a.0 * b.1 - b.0 * a.1
+            })
+            .sum();
+        let turn = if area >= 0.0 { 1.0 } else { -1.0 };
+        let edges: Vec<(f32, f32, f32, f32)> = (0..pts.len())
+            .map(|i| {
+                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+                (a.0, a.1, dx / len, dy / len)
+            })
+            .collect();
+        let (sx0, sy0, sx1, sy1) = self.span(x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0);
+        for y in sy0..sy1 {
+            for x in sx0..sx1 {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let d = edges
+                    .iter()
+                    .map(|&(ax, ay, ux, uy)| turn * ((px - ax) * uy - (py - ay) * ux))
+                    .fold(f32::MIN, f32::max);
+                let c = (0.5 - d).clamp(0.0, 1.0);
+                if c > 0.0 {
+                    self.put(x, y, rgb, alpha * c);
+                }
+            }
+        }
+    }
+
+    /// The VictoryX mark (`launcher/src/theme.rs` `MARK`, its 800 x 394 space, as the settings
+    /// menu draws it) with its left edge at `x`, its middle at `y`, `h` high: the V and the X in
+    /// `white`, the X's two red strokes in `red`. Its width.
+    pub fn mark(&mut self, x: f32, y: f32, h: f32, white: [u8; 3], red: [u8; 3]) -> f32 {
+        const MARK: [(&[(f32, f32)], bool); 6] = [
+            (
+                &[(0.0, 0.0), (120.0, 0.0), (283.0, 394.0), (213.0, 394.0)],
+                false,
+            ),
+            (
+                &[(378.0, 0.0), (476.0, 0.0), (283.0, 394.0), (213.0, 394.0)],
+                false,
+            ),
+            (
+                &[(358.0, 0.0), (476.0, 0.0), (634.0, 197.0), (516.0, 197.0)],
+                false,
+            ),
+            (
+                &[
+                    (516.0, 197.0),
+                    (634.0, 197.0),
+                    (793.0, 394.0),
+                    (675.0, 394.0),
+                ],
+                true,
+            ),
+            (
+                &[(678.0, 0.0), (798.0, 0.0), (637.0, 197.0), (517.0, 197.0)],
+                true,
+            ),
+            (
+                &[
+                    (517.0, 197.0),
+                    (637.0, 197.0),
+                    (473.0, 394.0),
+                    (353.0, 394.0),
+                ],
+                false,
+            ),
+        ];
+        let s = h / 394.0;
+        let top = y - h / 2.0;
+        for (pts, is_red) in MARK {
+            let pts: Vec<(f32, f32)> = pts
+                .iter()
+                .map(|&(px, py)| (x + px * s, top + py * s))
+                .collect();
+            self.polygon(&pts, if is_red { red } else { white }, 1.0);
+        }
+        800.0 * s
     }
 
     /// Premultiplied pixels as straight-alpha ones (what the overlay blends).
@@ -234,15 +299,15 @@ mod tests {
         assert!(out.iter().all(|p| p[3] == 128
             && (p[0] as i32 - 200).abs() <= 1
             && (p[1] as i32 - 100).abs() <= 1));
-        // A line across leaves the pixels it does not touch alone.
+        // A triangle covers its inside and leaves what is outside it alone.
         let mut px = vec![0u8; 8 * 8 * 4];
         let mut s = Surface {
             px: &mut px,
             w: 8,
             h: 8,
         };
-        s.line((0.0, 4.0), (8.0, 4.0), 1.0, [255, 255, 255], 1.0);
-        assert!(s.px[(4 * 8 + 3) * 4 + 3] > 0 || s.px[(3 * 8 + 3) * 4 + 3] > 0);
+        s.polygon(&[(0.0, 8.0), (8.0, 8.0), (8.0, 0.0)], [255, 255, 255], 1.0);
+        assert_eq!(s.px[(7 * 8 + 7) * 4 + 3], 255);
         assert_eq!(s.px[3], 0);
     }
 }

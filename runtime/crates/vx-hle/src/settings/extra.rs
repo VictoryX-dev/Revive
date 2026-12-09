@@ -246,7 +246,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "hud_radius",
         store: Store::Menu,
-        values: &[("0", "0 px"), ("4", "4 px"), ("8", "8 px"), ("12", "12 px"), ("16", "16 px")],
+        values: &[("0", "0 px"), ("2", "2 px"), ("4", "4 px"), ("8", "8 px"), ("12", "12 px")],
         first: None,
     },
     Start { key: "hud_accent_bar", store: Store::Menu, values: ON_OFF, first: None },
