@@ -98,9 +98,10 @@ pub(crate) fn tight_alignment_supported(device: &ID3D12Device) -> bool {
     })
 }
 
-/// Queries the placement alignment (at least 256 bytes for CBV compatibility)
-/// of a tight-aligned `UAV` buffer on `device`, or `None` if Tight Alignment is
-/// unavailable or does not shrink buffer placement below 4 KiB.
+/// Queries the placement alignment (at least 512 bytes for CBV and
+/// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT` compatibility) of a tight-aligned
+/// `UAV` buffer on `device`, or `None` if Tight Alignment is unavailable or
+/// does not shrink buffer placement below 4 KiB.
 pub(crate) fn probe_tight_buffer_align(device: &ID3D12Device) -> Option<u64> {
     if !probe_tight_alignment(device) {
         return None;
@@ -108,7 +109,7 @@ pub(crate) fn probe_tight_buffer_align(device: &ID3D12Device) -> Option<u64> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Alignment: 0,
-        Width: 256,
+        Width: 512,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -122,7 +123,7 @@ pub(crate) fn probe_tight_buffer_align(device: &ID3D12Device) -> Option<u64> {
     if info.SizeInBytes == u64::MAX || info.Alignment == 0 || info.Alignment > 4096 || info.SizeInBytes > 4096 {
         return None;
     }
-    Some(info.Alignment.max(256))
+    Some(info.Alignment.max(512))
 }
 
 /// Cached tight-aligned buffer placement alignment for the host device.
