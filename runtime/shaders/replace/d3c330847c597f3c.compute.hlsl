@@ -125,9 +125,9 @@ float max0(float a, float b)
 // A clip-space point through table +0x80's rows (0x1a8-0x2cc).
 float3 to_world(float nx, float ny, float3 r0, float3 r1, float3 r2, float4 r3)
 {
-    precise float x = r0.z + mad(r0.x, nx, legacy(r0.y, ny));
-    precise float y = r1.z + mad(r1.x, nx, legacy(r1.y, ny));
-    precise float z = r2.z + mad(r2.x, nx, legacy(r2.y, ny));
+    float x = r0.z + mad(r0.x, nx, legacy(r0.y, ny));
+    float y = r1.z + mad(r1.x, nx, legacy(r1.y, ny));
+    float z = r2.z + mad(r2.x, nx, legacy(r2.y, ny));
     return float3(mad(r3.w, x, r3.x), mad(r3.w, y, r3.y), mad(r3.w, z, r3.z));
 }
 
@@ -176,14 +176,14 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     uint tx = cb0.x + t % cb0.z;                                 // v1, 0xa8-0x148
 
     // 0x14c-0x1a0: the tile's edges in clip space.
-    precise float rw = 1.0f / float(cb1.x);
-    precise float rh = 1.0f / float(cb1.y);
+    float rw = 1.0f / float(cb1.x);
+    float rh = 1.0f / float(cb1.y);
     uint px = tx << 4u, py = ty << 4u;
     float fx0 = float(px), fy0 = float(py);
     float fx1 = float(px | 15u), fy1 = float(py | 15u);
     float xl = mad(legacy(fx0, rw), 2.0f, -1.0f);
     float yt = mad(legacy(fy0, rh), -2.0f, 1.0f);
-    precise float sx1 = fx1 * rw, sy1 = fy1 * rh;               // 0x184, 0x188: legacy multiplies, see the header
+    float sx1 = fx1 * rw, sy1 = fy1 * rh;               // 0x184, 0x188: legacy multiplies, see the header
     float xr = mad(sx1, 2.0f, -1.0f);
     float yb = mad(sy1, -2.0f, 1.0f);
 
@@ -292,7 +292,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         cls = c;
         if (c == 2u || bm != bn)                                // 0x408-0x41c
         {
-            precise float dz = maxz - minz;                     // 0x30c
+            float dz = maxz - minz;                     // 0x30c
             uint count = records.Load(rs);                      // 0x420
             uint inside[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
             if (count != 0u)
@@ -308,7 +308,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                     // min z + (k & 4 ? max z - min z : 0)).
                     [unroll] for (uint k = 0u; k < 8u; ++k)
                     {
-                        precise float z = (((k >> 2u) & 1u) != 0u ? dz : 0.0f) + minz;
+                        float z = (((k >> 2u) & 1u) != 0u ? dz : 0.0f) + minz;
                         float x = (k & 1u) != 0u ? maxx : minx;
                         float y = (k & 2u) != 0u ? maxy : miny;
                         uint in2 = (k & 3u) == 0u ? sign_all(a00, b00, c00)
