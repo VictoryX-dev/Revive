@@ -77,5 +77,5 @@ The pre-r4 legacy core ran the same scenes at 7–19 FPS with ray tracing and 13
 
 ## 5. In-game observation
 
-- **F9 performance panel** (`VICTORYX_PERF_OVERLAY=1` from the start): frame rate and time over the last second, 1% and 0.1% lows and the longest frame of the last minute, card load, memory per pool, pipelines made. Useful for spotting problems; use the harness for numbers.
+- **F9 performance HUD** (`VICTORYX_PERF_OVERLAY=1` from the start, `VICTORYX_PERF_OVERLAY=benchmark` for the benchmark preset; Shift+F9 goes through the presets): frame rate and time over the last second, 1% and 0.1% lows and min/avg/max of the last minute, a frame-time graph with the target line, card load, CPU load, memory (per pool in the detailed preset), upscaler, frame generation, resolution and pipelines made. Presets, position, size and look: `runtime/docs/environment-variables.md`, Performance HUD. Useful for spotting problems; use the harness for numbers.
 - **Tracy:** a `tracy` build is a Tracy client on 127.0.0.1 (port 8086, `TRACY_PORT`); `VICTORYX_TRACY_FINE=1` adds zones on very hot paths. See `runtime/crates/vx-tracy/src/lib.rs`.

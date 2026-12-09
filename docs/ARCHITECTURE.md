@@ -88,7 +88,7 @@ On the console, CPU and GPU share unified memory and GPU addresses are CPU addre
 - **Ray tracing (`rt.rs`, `bvh.rs`):** Translates title BVH builds into native DXR 1.1 acceleration structures (`VICTORYX_RT=0` disables host RT).
 - **Upscaling & smooth frame generation (`ffx.rs`, `fsr.rs`, `fsrfg.rs`, `dlss.rs`, `dlssfg.rs`, `host.rs`):** Supports AMD FSR 4 (RX 9000) / FSR 3.1, FSR frame generation, and NVIDIA DLSS (user-supplied DLLs). The swap chain presents on its own dedicated high-priority command queue (`VICTORYX_PRESENT_QUEUE`, on by default), spacing generated and native frames evenly without blocking the game thread behind graphics-queue work.
 - **Input (`vx-hle/src/modules/gameinput`):** Remappable keyboard/mouse, XInput/Xbox controllers, native HID driver for PlayStation DualSense and DualShock 4 (adaptive triggers, light bar, haptics over USB and Bluetooth), and `SDL3.dll` for Switch Pro, 8BitDo, and generic gamepads (configured to leave PlayStation pads to native HID).
-- **In-game F10 menu & F9 overlay:** F10 writes settings to `%LOCALAPPDATA%\VictoryX\game\data\7952987A\{settings.ini,menu_style.ini}`; F9 displays FPS, 1% / 0.1% lows, GPU load, VRAM pools, and pipeline counts.
+- **In-game F10 menu & F9 overlay:** F10 writes settings to `%LOCALAPPDATA%\VictoryX\game\data\7952987A\{settings.ini,menu_style.ini}`; F9 shows the performance HUD (presets, nine positions with offsets, size, themes; `hud_*` keys in `menu_style.ini`): FPS, frame time, 1% / 0.1% lows, min/avg/max, a frame-time graph, GPU and CPU load, VRAM (and its pools), RAM, upscaler, frame generation, resolution, pipeline compiles and a clock.
 
 ---
 

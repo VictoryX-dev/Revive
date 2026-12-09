@@ -28,7 +28,7 @@ The runtime (`victory.exe`) is configured through environment variables prefixed
 | `VICTORYX_PROMPTS` | `auto` by default (`xbox`, `playstation`, `keys`) | The button pictures the game shows |
 | `VICTORYX_TRAINER` | `1` (on by default) | Mod menus' shared controller page |
 | `VICTORYX_WARM_FROM_BLOBS` | `1`, always | Every pipeline made at the menu, so none is compiled in play |
-| `VICTORYX_PERF_OVERLAY` | your choice; left to the game menu by default | The performance panel at the start (F9 in game) |
+| `VICTORYX_PERF_OVERLAY` | your choice; left to the game menu by default | The performance HUD at the start (F9 in game, Shift+F9 next preset) |
 | `VICTORYX_DISPLAY_MODE` | your choice; left to the game menu by default | The window at the start |
 | `VICTORYX_LOG` | your filter, when set | Log filter |
 
@@ -49,7 +49,7 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `VICTORYX_SHADER_REPLACE` | Folder of compiled replacement shaders; `0` runs every shader as translated (for bisecting) |
 | `VICTORYX_PRELOAD_THREADS` | Worker threads for pipeline compilation (`low`, `medium`, `high`, `max` or a number) |
 | `VICTORYX_FRAME_RATE` | Frame-rate cap, `<1..1000>`; `1000` for uncapped measurements |
-| `VICTORYX_PERF_OVERLAY` | `1` shows the F9 performance panel from the start |
+| `VICTORYX_PERF_OVERLAY` | `1` shows the F9 performance HUD from the start (`benchmark` with the benchmark preset) |
 | `VICTORYX_RT` | `0` turns host ray tracing off |
 | `VICTORYX_PRESENT_QUEUE` | `0` puts swap-chain presents back on the graphics queue instead of the dedicated high-priority present queue (on by default) |
 | `VICTORYX_BENCH`, `VICTORYX_BENCH_COORDS` | The automated benchmark harness and its bookmark recorder ([BENCHMARKING.md](BENCHMARKING.md)) |
