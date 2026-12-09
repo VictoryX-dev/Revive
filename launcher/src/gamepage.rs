@@ -18,18 +18,21 @@ use crate::theme::{self, BRAND, FAINT, GREEN, MUTED, ORANGE, RED, WHITE, YELLOW}
 enum View {
     Settings(Page),
     Start,
+    Hud,
 }
 
 impl View {
-    const ALL: [View; 3] = [
+    const ALL: [View; 4] = [
         View::Settings(Page::Picture),
         View::Settings(Page::Untested),
         View::Start,
+        View::Hud,
     ];
     fn title(self) -> &'static str {
         match self {
             View::Settings(p) => gamesettings::page_title(p),
             View::Start => "Start options",
+            View::Hud => "Performance HUD",
         }
     }
 }
@@ -220,6 +223,8 @@ impl GamePage {
         for (key, value) in &self.pending_start {
             if let Some(o) = START_OPTIONS.iter().find(|o| o.key == *key) {
                 gamesettings::set_start(&mut menu, o, value);
+            } else if crate::hud::option(key).is_some() {
+                crate::hud::set_in(&mut menu, key, value);
             }
         }
         if !self.pending.is_empty() {
@@ -255,6 +260,7 @@ impl GamePage {
                     let n = match v {
                         View::Settings(p) => SETTINGS.iter().filter(|s| s.page == p).count(),
                         View::Start => START_OPTIONS.len(),
+                        View::Hud => crate::hud::OPTIONS.len(),
                     };
                     (v.title(), Some(n.to_string()), None)
                 })
@@ -308,6 +314,10 @@ impl GamePage {
             .show(ui, |ui| match self.view {
                 View::Settings(page) => self.settings_page(ui, page, fixed, data),
                 View::Start => self.start_page(ui, fixed, data),
+                View::Hud => {
+                    let path = gamesettings::menu_path(data).display().to_string();
+                    crate::hud::page(ui, &self.menu, &mut self.pending_start, &path);
+                }
             });
         if let Some(n) = self.note.take() {
             out = Some((n, YELLOW));
@@ -334,6 +344,18 @@ impl GamePage {
                 for o in START_OPTIONS.iter().filter(|o| !o.keep) {
                     if gamesettings::start_value(&self.menu, o) != o.default {
                         self.pending_start.insert(o.key, o.default.to_owned());
+                    } else {
+                        self.pending_start.remove(o.key);
+                    }
+                }
+            }
+            View::Hud => {
+                let saved = crate::hud::from_ini(&self.menu);
+                let default = crate::hud_config::Config::default();
+                for o in &crate::hud::OPTIONS {
+                    let d = default.get(o.key).unwrap_or_default();
+                    if saved.get(o.key).as_deref() != Some(d.as_str()) {
+                        self.pending_start.insert(o.key, d);
                     } else {
                         self.pending_start.remove(o.key);
                     }
@@ -549,7 +571,7 @@ impl GamePage {
 /// A row as the menu's: its label at the left, a red dot before it while unsaved, the controls
 /// after it (`add` is told whether the row is under the pointer). Under the pointer the row is
 /// the picked row: a little lighter, a red bar at its left.
-fn menu_row(
+pub(crate) fn menu_row(
     ui: &mut egui::Ui,
     id: egui::Id,
     label: &str,
@@ -589,7 +611,7 @@ fn menu_row(
 }
 
 /// A row's help under it, then the menu's thin line.
-fn row_help(ui: &mut egui::Ui, text: &str) {
+pub(crate) fn row_help(ui: &mut egui::Ui, text: &str) {
     ui.horizontal(|ui| {
         ui.add_space(16.0);
         ui.add(egui::Label::new(RichText::new(text).small().color(MUTED)).wrap());

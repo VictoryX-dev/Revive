@@ -12,6 +12,12 @@ mod gamedata;
 mod gameinfo;
 mod gamepage;
 mod gamesettings;
+mod hud;
+/// The runtime's performance HUD options (keys, presets, placement), compiled from its own source
+/// (it has no dependencies): the HUD page reads and writes them as the game's menu does.
+#[path = "../../runtime/crates/vx-gpu/src/overlay/hud/config.rs"]
+#[allow(dead_code)]
+mod hud_config;
 mod hw;
 mod mark;
 mod problems;
