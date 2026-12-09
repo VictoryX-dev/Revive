@@ -124,46 +124,160 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "perf_overlay",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[("0", "menu.choice.off"), ("mini", "hud.preset.compact"), ("1", "menu.choice.on")],
         first: Some("VICTORYX_PERF_OVERLAY"),
     },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("VICTORYX_NO_ADVISOR") },
+    // What shows now (F9 changes it too): not kept.
+    Start { key: "panel_shown", store: Store::Menu, values: OFF_ON, first: None },
+    // The performance HUD (`vx_gpu::overlay::hud`): applied at once, kept in the menu's file and
+    // given to the next start in `VICTORYX_HUD`. Each row's default is the HUD's
+    // (`hud::config::Config::default`), which need not be its first value; a value the launcher
+    // set between these shows as the nearest.
     Start {
-        key: "panel_shown",
+        key: "hud_preset",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[
+            ("minimal", "hud.preset.minimal"),
+            ("compact", "hud.preset.compact"),
+            ("standard", "hud.preset.standard"),
+            ("detailed", "hud.preset.detailed"),
+            ("benchmark", "hud.preset.benchmark"),
+            ("custom", "hud.preset.custom"),
+        ],
         first: None,
     },
     Start {
-        key: "panel_scale",
+        key: "hud_layout",
         store: Store::Menu,
-        values: &[("50", "50%"), ("60", "60%"), ("70", "70%"), ("80", "80%"), ("90", "90%"), ("100", "100%"), ("110", "110%"), ("120", "120%"), ("130", "130%"), ("140", "140%"), ("150", "150%")],
-        first: Some("VICTORYX_PANEL_SCALE"),
+        values: &[("auto", "hud.layout.auto"), ("horizontal", "hud.layout.horizontal"), ("vertical", "hud.layout.vertical")],
+        first: None,
     },
     Start {
-        key: "panel_corner",
+        key: "hud_anchor",
         store: Store::Menu,
         values: &[
-            ("top-left", "look.corner.top_left"),
-            ("top-right", "look.corner.top_right"),
-            ("bottom-left", "look.corner.bottom_left"),
-            ("bottom-right", "look.corner.bottom_right"),
+            ("top-left", "hud.anchor.top_left"),
+            ("top", "hud.anchor.top"),
+            ("top-right", "hud.anchor.top_right"),
+            ("left", "hud.anchor.left"),
+            ("center", "hud.anchor.center"),
+            ("right", "hud.anchor.right"),
+            ("bottom-left", "hud.anchor.bottom_left"),
+            ("bottom", "hud.anchor.bottom"),
+            ("bottom-right", "hud.anchor.bottom_right"),
         ],
-        first: Some("VICTORYX_PANEL_CORNER"),
+        first: None,
     },
     Start {
-        key: "panel_opacity",
+        key: "hud_offset_x",
         store: Store::Menu,
-        values: &[("50", "50%"), ("0", "0%"), ("25", "25%"), ("75", "75%"), ("100", "100%")],
-        first: Some("VICTORYX_PANEL_OPACITY"),
+        values: &[("-400", "-400 px"), ("-200", "-200 px"), ("-100", "-100 px"), ("-50", "-50 px"), ("-20", "-20 px"), ("0", "0 px"), ("20", "+20 px"), ("50", "+50 px"), ("100", "+100 px"), ("200", "+200 px"), ("400", "+400 px")],
+        first: None,
     },
     Start {
-        key: "panel_color",
+        key: "hud_offset_y",
         store: Store::Menu,
-        values: &[("black", "look.color.black"), ("graphite", "look.color.graphite"), ("wine", "look.color.wine"), ("brown", "look.color.brown")],
-        first: Some("VICTORYX_PANEL_COLOR"),
+        values: &[("-400", "-400 px"), ("-200", "-200 px"), ("-100", "-100 px"), ("-50", "-50 px"), ("-20", "-20 px"), ("0", "0 px"), ("20", "+20 px"), ("50", "+50 px"), ("100", "+100 px"), ("200", "+200 px"), ("400", "+400 px")],
+        first: None,
     },
-    Start { key: "panel_small_detail", store: Store::Menu, values: ON_OFF, first: Some("VICTORYX_PANEL_SMALL_DETAIL") },
+    Start {
+        key: "hud_scale",
+        store: Store::Menu,
+        values: &[
+            ("50", "50%"),
+            ("60", "60%"),
+            ("70", "70%"),
+            ("80", "80%"),
+            ("90", "90%"),
+            ("100", "100%"),
+            ("110", "110%"),
+            ("125", "125%"),
+            ("150", "150%"),
+            ("175", "175%"),
+            ("200", "200%"),
+        ],
+        first: None,
+    },
+    Start {
+        key: "hud_theme",
+        store: Store::Menu,
+        values: &[
+            ("victoryx", "hud.theme.victoryx"),
+            ("graphite", "hud.theme.graphite"),
+            ("contrast", "hud.theme.contrast"),
+            ("text", "hud.theme.text"),
+            ("wine", "hud.theme.wine"),
+            ("brown", "hud.theme.brown"),
+        ],
+        first: None,
+    },
+    Start {
+        key: "hud_accent",
+        store: Store::Menu,
+        values: &[
+            ("auto", "hud.accent.auto"),
+            ("red", "hud.accent.red"),
+            ("white", "hud.accent.white"),
+            ("amber", "hud.accent.amber"),
+            ("green", "hud.accent.green"),
+            ("cyan", "hud.accent.cyan"),
+        ],
+        first: None,
+    },
+    Start {
+        key: "hud_opacity",
+        store: Store::Menu,
+        values: &[
+            ("0", "0%"),
+            ("10", "10%"),
+            ("20", "20%"),
+            ("30", "30%"),
+            ("40", "40%"),
+            ("50", "50%"),
+            ("60", "60%"),
+            ("70", "70%"),
+            ("80", "80%"),
+            ("90", "90%"),
+            ("100", "100%"),
+        ],
+        first: None,
+    },
+    Start {
+        key: "hud_radius",
+        store: Store::Menu,
+        values: &[("0", "0 px"), ("4", "4 px"), ("8", "8 px"), ("12", "12 px"), ("16", "16 px")],
+        first: None,
+    },
+    Start { key: "hud_accent_bar", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "hud_header", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "hud_colors", store: Store::Menu, values: ON_OFF, first: None },
+    Start {
+        key: "hud_fps_target",
+        store: Store::Menu,
+        values: &[
+            ("30", "30 FPS"),
+            ("40", "40 FPS"),
+            ("45", "45 FPS"),
+            ("50", "50 FPS"),
+            ("60", "60 FPS"),
+            ("72", "72 FPS"),
+            ("75", "75 FPS"),
+            ("90", "90 FPS"),
+            ("100", "100 FPS"),
+            ("120", "120 FPS"),
+            ("144", "144 FPS"),
+            ("165", "165 FPS"),
+            ("240", "240 FPS"),
+        ],
+        first: None,
+    },
+    Start {
+        key: "hud_refresh",
+        store: Store::Menu,
+        values: &[("1", "1 Hz"), ("2", "2 Hz"), ("4", "4 Hz"), ("10", "10 Hz")],
+        first: None,
+    },
     Start {
         key: "display_mode",
         store: Store::Menu,
@@ -288,7 +402,11 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     let o = &STARTS[i];
     if o.key == "panel_shown" {
         // (What shows now: F9 changes it too.)
-        return vx_gpu::overlay::perf::size() as usize;
+        return usize::from(vx_gpu::overlay::hud::shown());
+    }
+    if o.key.starts_with("hud_") {
+        // (What the HUD has now: the menu's file at the start, Shift+F9 and the menu since.)
+        return vx_gpu::overlay::hud::get(o.key).and_then(|v| nearest(o, &v)).unwrap_or_else(|| default_of(o));
     }
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
@@ -297,10 +415,33 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
 }
 
-/// The value an option has when the file has none: the first, but for the panels' size, whose
-/// default (100 %) is in the middle so that smaller sizes come before it.
+/// The value an option has when the file has none: the first, but for the HUD's options, whose
+/// defaults are the HUD's own (a size of 100 % in the middle, so that smaller sizes come before it).
 fn default_of(o: &Start) -> usize {
-    if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
+    if o.key.starts_with("hud_") {
+        let default = vx_gpu::overlay::hud::config::Config::default().get(o.key).unwrap_or_default();
+        return nearest(o, &default).unwrap_or(0);
+    }
+    0
+}
+
+/// The index of an option's default value (what a reset of the row sets).
+pub(super) fn default_index(i: usize) -> usize {
+    default_of(&STARTS[i])
+}
+
+/// The value of `o` that is `value`, or for a number the nearest one (the launcher sets any).
+fn nearest(o: &Start, value: &str) -> Option<usize> {
+    if let Some(at) = o.values.iter().position(|(v, _)| v.eq_ignore_ascii_case(value)) {
+        return Some(at);
+    }
+    let n = value.trim().parse::<f64>().ok()?;
+    o.values
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (v, _))| Some((i, (v.parse::<f64>().ok()? - n).abs())))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.
@@ -325,10 +466,16 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
     let value = o.values[to].0;
     if o.key == "panel_shown" {
-        // At once and not kept: the panel at the start is `perf_overlay`'s.
-        vx_gpu::overlay::perf::set_size(vx_gpu::overlay::perf::Size::of(to as u32));
+        // At once and not kept: the HUD at the start is `perf_overlay`'s.
+        vx_gpu::overlay::hud::set_shown(value == "1");
         println!("settings       menu: panel_shown -> {}", name(o.values[to].1));
         return;
+    }
+    if let Some(old) = vx_gpu::overlay::hud::config::legacy_key(o.key).filter(|_| o.key.starts_with("hud_"))
+        && menu::value(s, old).is_some()
+    {
+        // (r6's key it took over goes: read first at the next start, it would undo a reset.)
+        menu::set_value(s, old, None);
     }
     match o.store {
         Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
@@ -338,9 +485,9 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             }
         }
     }
-    if o.key.starts_with("panel_") {
-        // At once: the panels read it at their next painting.
-        vx_gpu::overlay::panels::set(o.key, value);
+    if o.key.starts_with("hud_") {
+        // At once: the HUD reads it at its next painting.
+        vx_gpu::overlay::hud::set(o.key, value);
         println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
         return;
     }
@@ -710,6 +857,29 @@ mod tests {
         assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
         assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
         assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
+    }
+
+    #[test]
+    fn the_hud_rows_take_only_values_the_hud_reads_and_reset_to_its_defaults() {
+        use vx_gpu::overlay::hud::config::{Config, KEYS};
+        let mut seen = 0;
+        for (i, o) in STARTS.iter().enumerate().filter(|(_, o)| o.key.starts_with("hud_")) {
+            assert!(KEYS.contains(&&o.key[4..]), "{} is no option of the HUD", o.key);
+            assert_eq!(o.store, Store::Menu, "{}", o.key);
+            for (v, _) in o.values {
+                let mut c = Config::default();
+                assert!(c.set(o.key, v), "{} = {v}", o.key);
+                assert_eq!(c.get(o.key).as_deref(), Some(*v), "{} = {v} reads back", o.key);
+            }
+            let default = Config::default().get(o.key).unwrap();
+            assert_eq!(o.values[default_index(i)].0, default, "{}: the default is a value of the row", o.key);
+            seen += 1;
+        }
+        assert!(seen >= 10, "the F10 menu offers the HUD's preset, place, size, opacity and theme at least");
+        // A number set elsewhere shows as the nearest value.
+        let scale = &STARTS[start("hud_scale").unwrap()];
+        assert_eq!(scale.values[nearest(scale, "130").unwrap()].0, "125");
+        assert_eq!(nearest(scale, "nonsense"), None);
     }
 
     #[test]

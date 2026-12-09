@@ -14664,6 +14664,7 @@ impl Meter {
             busy,
         );
         crate::overlay::perf::second(busy, copy_mb);
+        crate::overlay::perf::submit_ms(cpu);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);

@@ -959,9 +959,59 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             println!("settings       menu: {var}={to}");
         }
     }
+    hud_from_menu(&value);
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
     (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
 }
+/// The performance HUD's options in the menu's file (`hud_preset = ...` and the rest,
+/// `vx_gpu::overlay::hud::config::KEYS`), given to the HUD as one variable, `VICTORYX_HUD`
+/// (`preset=...;anchor=...`), unless the environment sets it.
+fn hud_from_menu(value: &dyn Fn(&str) -> Option<String>) {
+    if std::env::var_os("VICTORYX_HUD").is_some() {
+        return;
+    }
+    let spec = hud_spec(|key| value(&format!("hud_{key}")));
+    if spec.is_empty() {
+        return;
+    }
+    // SAFETY: at the start, before any thread of ours reads the environment.
+    unsafe { std::env::set_var("VICTORYX_HUD", &spec) };
+    vx_hle::settings::set_by_menu("VICTORYX_HUD");
+    println!("settings       menu: VICTORYX_HUD={spec}");
+}
+
+/// The `VICTORYX_HUD` value of the HUD's options `value` gives (by their keys without `hud_`):
+/// each set one as `key=value`, `;` between.
+fn hud_spec(value: impl Fn(&str) -> Option<String>) -> String {
+    vx_gpu::overlay::hud::config::KEYS
+        .iter()
+        .filter_map(|key| {
+            let v = value(key)?;
+            let v = v.trim();
+            (!v.is_empty() && !v.contains(['=', ';'])).then(|| format!("{key}={v}"))
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+#[cfg(test)]
+#[test]
+fn the_huds_menu_keys_become_one_variable_the_hud_reads() {
+    let menu = |key: &str| match key {
+        "preset" => Some("benchmark".to_owned()),
+        "anchor" => Some(" bottom-right ".to_owned()),
+        "widgets" => Some("fps,graph,clock".to_owned()),
+        "theme" => Some(String::new()),
+        "accent" => Some("bad;value".to_owned()),
+        _ => None,
+    };
+    let spec = hud_spec(menu);
+    assert_eq!(spec, "preset=benchmark;widgets=fps,graph,clock;anchor=bottom-right");
+    let mut c = vx_gpu::overlay::hud::config::Config::default();
+    assert_eq!(c.apply_spec(&spec), ["preset", "widgets", "anchor"]);
+    assert_eq!(c.anchor, vx_gpu::overlay::hud::config::Anchor::BottomRight);
+}
+
 /// `VICTORYX_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
 /// the process when its heartbeat has not changed for 30 one-second ticks,
 /// by writing to address 0 (`+0x23cf683`, which reads as a crash); VictoryX

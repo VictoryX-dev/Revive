@@ -319,7 +319,35 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
-    (side(width), side(height))
+    let (w, h) = (side(width), side(height));
+    // (For the performance HUD: one store, read a few times a second.)
+    let sides = [w, h, width, height].map(|v| u64::from(v.clamp(0, 0xFFFF) as u16));
+    RENDER_SIZE.store(sides[0] | sides[1] << 16 | sides[2] << 32 | sides[3] << 48, Relaxed);
+    (w, h)
+}
+
+/// The last render size [`render_size`] gave and the output it was for (each side in 16 bits),
+/// 0 before the first.
+static RENDER_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// For the performance HUD (`crate::overlay::hud`): the upscaler that answers as the title was
+/// last told and the part of the output it renders at; none while the title's own upscales or
+/// before it was told anything. Reads only.
+pub(crate) fn hud_upscaler() -> Option<(&'static str, f32)> {
+    let taken = TAKEN.load(Relaxed);
+    if taken == NOT_TAKEN || !wanted() || NOT_USED.get().is_some() {
+        return None;
+    }
+    let upscaler = upscaler_of(taken);
+    (upscaler != OWN).then(|| (name(upscaler), f32::from_bits(taken as u32)))
+}
+
+/// For the performance HUD: the last render size the title was given on the path DLSS or FSR
+/// answers, and the output size it was for ([`render_size`]).
+pub(crate) fn hud_render_size() -> Option<((u32, u32), (u32, u32))> {
+    let v = RENDER_SIZE.load(Relaxed);
+    let side = |at: u32| (v >> at & 0xFFFF) as u32;
+    (v != 0).then(|| ((side(0), side(16)), (side(32), side(48))))
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).

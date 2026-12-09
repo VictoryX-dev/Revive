@@ -98,10 +98,13 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.indicators", &["+advisor"]),
             (
-                "look.section.panels",
-                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
+                "look.section.hud",
+                &["+panel_shown", "+perf_overlay", "+hud_preset", "+hud_layout", "+hud_anchor", "+hud_offset_x", "+hud_offset_y", "+hud_scale"],
             ),
-            ("look.section.panel_small", &["+panel_small_detail"]),
+            (
+                "look.section.hud_look",
+                &["+hud_theme", "+hud_accent", "+hud_opacity", "+hud_radius", "+hud_accent_bar", "+hud_header", "+hud_colors", "+hud_fps_target", "+hud_refresh"],
+            ),
         ],
     ),
     (
@@ -411,7 +414,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(&Item::Start(i)) => {
                 let n = super::extra::STARTS[i].values.len();
                 let now = super::extra::current(s, i);
-                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                let to = if act & RESET != 0 { super::extra::default_index(i) } else if back { (now + n - 1) % n } else { (now + 1) % n };
                 super::extra::set(s, i, to);
             }
             Some(Item::See) => {
@@ -764,7 +767,8 @@ fn view(s: &State) -> View {
                     | "ds_trigger_strength"
                     | "ds_lightbar"
                     | "haptics_gain"
-            ) || o.key.starts_with("panel_")
+            ) || o.key.starts_with("hud_")
+                || o.key == "panel_shown"
                 || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
             {
                 Vec::new()

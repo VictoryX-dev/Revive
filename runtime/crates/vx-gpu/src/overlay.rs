@@ -1,6 +1,6 @@
 //! Panels of text the layer draws over the frame it presents: the settings
-//! menu (`vx_hle::settings`) in the middle, the performance panel
-//! ([`perf`]) in the top left corner, and the pipelines' progress
+//! menu (`vx_hle::settings`) in the middle, the performance HUD
+//! ([`hud`], F9) at the place it is set to, and the pipelines' progress
 //! (`crate::pipeline`) in the middle of the top, each shown and hidden on
 //! its own.
 //! Drawn on the host side, at the output size, after the title's frame is
@@ -15,6 +15,7 @@
 //! on the recording threads.
 
 mod font;
+pub mod hud;
 pub mod perf;
 mod painted;
 pub mod panels;
@@ -195,12 +196,6 @@ pub(crate) fn corner_skin() -> Option<Skin> {
 /// the first), for the corner's scale off the present path.
 static OUTPUT_HEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1080);
 
-/// Shows in the top left corner, from the next present on, a picture
-/// painted already (blended over the frame).
-pub(crate) fn show_picture_in_corner(picture: std::sync::Arc<(u32, u32, Vec<[u8; 4]>)>) {
-    put_content(Place::Corner, Content::Picture(picture));
-}
-
 /// Shows in the middle of the top, from the next present on, a picture
 /// painted already (blended over the frame).
 pub(crate) fn show_picture_at_top(picture: std::sync::Arc<(u32, u32, Vec<[u8; 4]>)>) {
@@ -259,12 +254,6 @@ pub fn hide() {
 /// Shows in the corner, from the next present on, the picture `painter` paints.
 pub(crate) fn show_painted_in_corner(painter: Painter) {
     put_content(Place::Corner, Content::Painted(painter));
-}
-
-/// Shows `panel` in the top left corner from the next present on, in place
-/// of the one shown there.
-pub(crate) fn show_in_corner(panel: Panel) {
-    put(Place::Corner, panel);
 }
 
 /// Shows no panel in the corner from the next present on.
