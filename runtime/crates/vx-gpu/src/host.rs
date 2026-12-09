@@ -2678,6 +2678,9 @@ pub(crate) struct HostList {
     /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
     /// already cleared in `release()`.
     dirty: std::sync::atomic::AtomicBool,
+    /// True once any GPU-executing command (draw, dispatch, copy, clear,
+    /// resolve, barrier, query, RT build/copy) has been recorded on this list.
+    has_gpu_work: std::sync::atomic::AtomicBool,
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
@@ -7232,6 +7235,7 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
+                has_gpu_work: std::sync::atomic::AtomicBool::new(false),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
@@ -9778,9 +9782,11 @@ impl Host {
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
-            crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            if end > start {
+                crate::cardzones::sending(self, queue);
+                // SAFETY: closed lists and our queue.
+                unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            }
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -10492,11 +10498,12 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
-            } else {
+            } else if list.untouched() {
                 #[cfg(feature = "diagnostics")]
-                if list.untouched() {
-                    crate::allocators::sent_untouched();
-                }
+                crate::allocators::sent_untouched();
+                list.layouts_submitted();
+                crate::hudless::submitted(list.take_hudless());
+            } else {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
@@ -11318,7 +11325,9 @@ impl HostList {
         self.deferred().at_close.run(true);
         // After everything else the list records.
         self.own_back();
-        crate::cardzones::close(self);
+        if !self.untouched() {
+            crate::cardzones::close(self);
+        }
         let open = self.pix_depth.swap(0, Ordering::Relaxed);
         for _ in 0..open {
             // SAFETY: an open host list; balances open BeginEvent calls before Close.
@@ -11427,6 +11436,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
+        self.has_gpu_work.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -11624,6 +11634,7 @@ impl HostList {
             })
             .collect();
         if !barriers.is_empty() {
+            self.mark_work();
             // SAFETY: an open list and live textures (`away`).
             unsafe { self.list.ResourceBarrier(&barriers) };
         }
@@ -11669,6 +11680,7 @@ impl HostList {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
         }
+        self.mark_work();
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
         record_twin_copy(&self.list, depth, twin, sub, colour);
@@ -11943,11 +11955,22 @@ impl HostList {
         self.hudless.swap(0, Ordering::Relaxed)
     }
 
+    /// Records that this list contains at least one GPU-executing command
+    /// (draw, dispatch, copy, clear, resolve, barrier, query, or RT build).
+    #[inline]
+    pub(crate) fn mark_work(&self) {
+        self.has_gpu_work.store(true, Ordering::Relaxed);
+    }
+
     /// Whether nothing recorded since the list was opened does any work:
     /// no draw or dispatch (the first keeps its pipeline), no copy, clear,
     /// upload or resolve (they defer a step or name a texture), no barrier
-    /// of a texture, no bottom-of-pipe write. State set on the list does not count.
+    /// of a texture or buffer, no query, no bottom-of-pipe write. State set
+    /// on the list does not count.
     pub(crate) fn untouched(&self) -> bool {
+        if self.has_gpu_work.load(Ordering::Relaxed) {
+            return false;
+        }
         {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
@@ -12077,15 +12100,28 @@ impl HostList {
             | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
+        self.mark_work();
         unsafe {
-            if *readable {
-                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            }
-            // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            let shadow_uav = D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        // SAFETY: borrowed pointer; ResourceBarrier does not take ownership.
+                        pResource: std::mem::transmute_copy(&shadow.buffer),
+                    }),
+                },
+            };
+            // What shaders of this list wrote to `shadow.buffer` before, batched
+            // with transitioning the constant scratch buffer into COPY_DEST.
+            if *readable {
+                self.list.ResourceBarrier(&[
+                    transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
+                    shadow_uav,
+                ]);
+            } else {
+                self.list.ResourceBarrier(&[shadow_uav]);
+            }
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
@@ -17675,6 +17711,7 @@ pub(crate) mod pix_test_support {
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             dirty: std::sync::atomic::AtomicBool::new(false),
+            has_gpu_work: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
             uses_changed: std::sync::atomic::AtomicU64::new(0),

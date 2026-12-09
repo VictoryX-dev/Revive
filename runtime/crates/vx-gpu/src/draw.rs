@@ -4289,6 +4289,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        list.mark_work();
         if x > crate::indirect::PART
             && let Some((param, dword)) = group_base(p)
         {
@@ -5122,6 +5123,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             // SAFETY: an open list7 (inherits CommandList6) with everything set.
+            list.mark_work();
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -6492,6 +6494,7 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
+            list.mark_work();
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
@@ -6775,6 +6778,7 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
+            list.mark_work();
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
@@ -6994,6 +6998,7 @@ impl State {
         });
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
+        list.mark_work();
         unsafe {
             if let Some(((param, dword), signature)) = &parts {
                 for part in 0..crate::indirect::SPLIT {
