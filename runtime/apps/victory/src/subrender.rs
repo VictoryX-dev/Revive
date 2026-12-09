@@ -684,10 +684,9 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: defaults to the
-/// title's native 5 workers so hardware async compute stays enabled (set
-/// `VICTORYX_SUBRENDER_WORKERS=6..8` or `VICTORYX_ASYNC_COMPUTE=0` to expand
-/// recording workers and turn off async compute).
+/// The recording threads to run, if more than the build's: defaults to `most`
+/// (8 workers, async compute off) unless `VICTORYX_SUBRENDER_WORKERS=5` or
+/// `VICTORYX_ASYNC_COMPUTE=1` opts into native 5 workers with async compute.
 fn asked(most: usize) -> Option<usize> {
     if let Ok(text) = std::env::var("VICTORYX_SUBRENDER_WORKERS") {
         return match text.trim().parse::<usize>() {
@@ -700,11 +699,11 @@ fn asked(most: usize) -> Option<usize> {
         };
     }
     if let Ok(v) = std::env::var("VICTORYX_ASYNC_COMPUTE")
-        && matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        && matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
     {
-        return (most > BUILT).then_some(most);
+        return None;
     }
-    None
+    (most > BUILT).then_some(most)
 }
 
 /// Gives the title in the image at `base` the recording threads
