@@ -82,12 +82,17 @@ impl Drop for Placed {
 }
 
 /// Where in a heap whose next free offset is `next` a buffer of `size`
-/// bytes goes (the offset, and the next free one after it); `None` if it
-/// does not fit.
-fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
-    let at = next.checked_next_multiple_of(ALIGN)?;
-    let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
+/// bytes goes with placement alignment `align` (the offset, and the next
+/// free one after it); `None` if it does not fit.
+fn fit_aligned(next: u64, size: u64, align: u64) -> Option<(u64, u64)> {
+    let at = next.checked_next_multiple_of(align)?;
+    let end = at.checked_add(size.checked_next_multiple_of(align)?)?;
     (end <= HEAP).then_some((at, end))
+}
+
+#[cfg(test)]
+fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
+    fit_aligned(next, size, ALIGN)
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
@@ -116,16 +121,21 @@ struct Slabs<H> {
 
 impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes, made by `make` if the last does not hold it; `None`
-    /// for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+    /// `size` bytes aligned to `align`, made by `make` if the last does not
+    /// hold it; `None` for a copy to commit on its own.
+    fn place_aligned(
+        &mut self,
+        size: u64,
+        align: u64,
+        make: impl FnOnce() -> Option<H>,
+    ) -> Option<(H, u64, Placed, u64)> {
         if size == 0 || size > LARGEST {
             return None;
         }
-        let bytes = size.next_multiple_of(ALIGN);
+        let bytes = size.next_multiple_of(align);
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
+            && let Some((at, end)) = fit_aligned(n.next, bytes, align)
         {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
@@ -133,7 +143,7 @@ impl<H: Clone> Slabs<H> {
                 book: n.book.clone(),
                 bytes,
             };
-            return Some((n.heap.clone(), at, placed));
+            return Some((n.heap.clone(), at, placed, bytes));
         }
         // The last heap is let go here: the copies in it hold it.
         self.now = None;
@@ -143,7 +153,7 @@ impl<H: Clone> Slabs<H> {
         let heap = make()?;
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });
-        let (at, end) = fit(0, bytes)?;
+        let (at, end) = fit_aligned(0, bytes, align)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -154,7 +164,13 @@ impl<H: Clone> Slabs<H> {
             next: end,
             book,
         });
-        Some((heap, at, placed))
+        Some((heap, at, placed, bytes))
+    }
+
+    #[cfg(test)]
+    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+        let (h, at, p, _) = self.place_aligned(size, ALIGN, make)?;
+        Some((h, at, p))
     }
 }
 
@@ -163,14 +179,20 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     now: None,
 });
 
-/// A heap and an offset in it, never placed before, for a buffer of
-/// `size` bytes, and the place to keep with the copy; `None` for a copy to
-/// commit on its own.
-pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    SLABS
+/// A heap, offset, lifetime guard, aligned buffer width, and whether D3D12
+/// Tight Alignment (`D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`) should be set
+/// on the placed buffer; `None` for a copy to commit on its own.
+pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed, u64, bool)> {
+    let host = crate::host::host()?;
+    let (align, tight) = match crate::texheap::tight_buffer_align(&host.device) {
+        Some(a) => (a, true),
+        None => (ALIGN, false),
+    };
+    let (heap, at, placed, width) = SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+        .place_aligned(size, align, make)?;
+    Some((heap, at, placed, width, tight))
 }
 
 fn make() -> Option<ID3D12Heap> {
@@ -195,6 +217,7 @@ fn make() -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     tracing::debug!(
         live_mb = COUNTS.live.load(Relaxed) >> 20,
@@ -323,6 +346,125 @@ mod tests {
         assert!(
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
+        );
+    }
+
+    #[test]
+    fn tight_aligned_slab_packs_256_byte_buffers_densely() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> { counts: c, now: None };
+        let mut held = Vec::new();
+        let mut heaps_made = 0u32;
+        for _ in 0..4_000 {
+            let (h, _, p, width) = slabs
+                .place_aligned(1024, 256, || {
+                    heaps_made += 1;
+                    Some(heaps_made)
+                })
+                .unwrap();
+            assert_eq!(width, 1024);
+            assert_eq!(h, 1, "4000 x 1 KiB tight-aligned buffers (~4 MiB) must fit in one 16 MiB heap");
+            held.push(p);
+        }
+        assert_eq!(heaps_made, 1);
+        assert_eq!(c.live.load(Relaxed), 4_000 * 1024);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_tight_alignment_vram_and_placement() {
+        use std::time::Instant;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_RESOURCE_DESC1,
+            D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12CreateDevice, ID3D12Device, ID3D12Device10,
+            ID3D12Resource,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::core::Interface;
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: standard D3D12 device creation for benchmark.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+        let tight_align = crate::texheap::probe_tight_buffer_align(&device);
+
+        // Simulate 4,000 realistic small-to-medium title buffers (512 B .. 8 KiB).
+        let sizes: Vec<u64> = (0..4_000u64)
+            .map(|i| 512 + ((i * 397) % 16) * 512)
+            .collect();
+
+        // 64 KiB placement VRAM footprint vs tight alignment footprint.
+        let vram_64k: u64 = sizes.iter().map(|s| s.next_multiple_of(ALIGN)).sum();
+        let align_tight = tight_align.unwrap_or(256);
+        let vram_tight: u64 = sizes.iter().map(|s| s.next_multiple_of(align_tight)).sum();
+
+        // Real D3D12 CreatePlacedResource2 verification if Tight Alignment is supported on this GPU.
+        let mut placed_ok = 0usize;
+        let mut placed_ms = 0.0f64;
+        if let (Some(align), Ok(dev10)) = (tight_align, device.cast::<ID3D12Device10>()) {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: 32 << 20,
+                Properties: D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: valid default buffer heap.
+            unsafe { device.CreateHeap(&desc, &mut heap) }.unwrap();
+            let heap = heap.unwrap();
+            let mut offset = 0u64;
+            let mut kept: Vec<ID3D12Resource> = Vec::with_capacity(sizes.len());
+            let t0 = Instant::now();
+            for &sz in &sizes {
+                let width = sz.next_multiple_of(align);
+                let rdesc = D3D12_RESOURCE_DESC1 {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: width,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                        | crate::texheap::D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT,
+                    ..Default::default()
+                };
+                let mut res: Option<ID3D12Resource> = None;
+                // SAFETY: valid tight-aligned placed buffer in live heap.
+                unsafe {
+                    dev10.CreatePlacedResource2(
+                        &heap,
+                        offset,
+                        &rdesc,
+                        D3D12_BARRIER_LAYOUT_UNDEFINED,
+                        None,
+                        None,
+                        &mut res,
+                    )
+                }
+                .unwrap();
+                kept.push(res.unwrap());
+                offset += width;
+                placed_ok += 1;
+            }
+            placed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        }
+
+        eprintln!(
+            "PR A1 Tight Alignment --release benchmark (4,000 buffers 0.5-8 KiB):\n\
+             Hardware Tight Alignment support: {tight_align:?}\n\
+             VRAM footprint: 64 KiB align = {:.2} MiB -> {align_tight} B align = {:.2} MiB ({:.1}x denser, saved {:.2} MiB)\n\
+             Real D3D12 CreatePlacedResource2 tight-aligned buffers created: {placed_ok} in {placed_ms:.2} ms",
+            vram_64k as f64 / (1024.0 * 1024.0),
+            vram_tight as f64 / (1024.0 * 1024.0),
+            vram_64k as f64 / vram_tight.max(1) as f64,
+            (vram_64k - vram_tight) as f64 / (1024.0 * 1024.0),
         );
     }
 }

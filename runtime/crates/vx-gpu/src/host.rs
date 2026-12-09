@@ -902,6 +902,7 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::heaps::trim_card_spares();
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -16576,8 +16577,13 @@ impl Host {
         &self,
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
+        tight: bool,
     ) -> Option<ID3D12Resource> {
         let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let mut flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if tight {
+            flags |= crate::texheap::D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT;
+        }
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
@@ -16586,7 +16592,7 @@ impl Host {
             MipLevels: 1,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Flags: flags,
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;

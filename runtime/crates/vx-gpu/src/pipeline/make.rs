@@ -435,9 +435,10 @@ static KEEP_GRAPHICS_PIPELINES: OnceLock<bool> = OnceLock::new();
 const STARTUP_COMMIT_HEADROOM_BYTES: u64 = 64 << 30;
 const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
 /// Stop retaining additional previously-drawn graphics pipelines once Windows
-/// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
-const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
-const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
+/// commit headroom drops below 8 GiB so resident PSOs do not exhaust commit
+/// or squeeze WDDM's GPU budget.
+const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
+const DRAWN_COMMIT_CHECK_STRIDE: u64 = 16;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
@@ -477,7 +478,7 @@ fn refresh_drawn_commit_guard() {
                 limit_mib = commit.limit >> 20,
                 headroom_mib = commit.headroom() >> 20,
                 floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
-                "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
+                "pipelines: Windows commit headroom fell below 8 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
             );
         }
     }
