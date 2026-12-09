@@ -210,6 +210,9 @@ impl LauncherApp {
             if s.dialog.as_deref() == Some("combo") {
                 game_page.shot_open = Some("upscaler_mode");
             }
+            if s.dialog.as_deref() == Some("hud") {
+                game_page.show_hud();
+            }
             rebuild_confirm = s.dialog.as_deref() == Some("rebuild");
             if s.dialog.as_deref() == Some("message") {
                 message = Some((

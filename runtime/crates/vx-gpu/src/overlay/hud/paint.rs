@@ -303,7 +303,7 @@ pub(super) fn items(s: &Snapshot, c: &Config, p: &Palette, bar: bool) -> Vec<Ite
             Widget::Copied => out.push(line(
                 t("hud.label.copied"),
                 match s.copied_mb {
-                    Some(mb) => vec![value(tenth(mb)), unit("MB")],
+                    Some(mb) => vec![value(tenth(mb)), unit("MB/frame")],
                     None => missing(),
                 },
             )),
@@ -438,16 +438,15 @@ pub(super) fn paint(
     c: &Config,
     output: (u32, u32),
 ) -> Option<(u32, u32, Vec<[u8; 4]>)> {
-    let k = scale_for(output.1, c.scale);
     let p = c.palette();
     let bar = c.orientation_now() == Orientation::Horizontal;
     let items = items(s, c, &p, bar);
     if items.is_empty() {
         return None;
     }
-    let mut measure = Canvas::new(1, 1);
-    measure.k = k;
-    let (w, h, layout) = {
+    let lay = |k: f32| {
+        let mut measure = Canvas::new(1, 1);
+        measure.k = k;
         let mut pen = Pen { c: &mut measure, k };
         if bar {
             lay_bar(&mut pen, &items, c)
@@ -455,6 +454,18 @@ pub(super) fn paint(
             lay_panel(&mut pen, &items, c)
         }
     };
+    let mut k = scale_for(output.1, c.scale);
+    let (mut w, mut h, mut layout) = lay(k);
+    // Kept on the output (the overlay draws nothing that does not fit): made smaller as needed.
+    let room = (output.0 as f32 * 0.96, output.1 as f32 * 0.96);
+    // (Text does not shrink quite in step with the scale: a few tries.)
+    for _ in 0..4 {
+        if w <= room.0 && h <= room.1 {
+            break;
+        }
+        k *= (room.0 / w).min(room.1 / h) * 0.98;
+        (w, h, layout) = lay(k);
+    }
     let (w, h) = (
         (w.ceil() as u32).clamp(8, 4096),
         (h.ceil() as u32).clamp(8, 4096),

@@ -185,6 +185,11 @@ impl GamePage {
         }
     }
 
+    /// `--screenshot --dialog hud`: the Performance HUD view.
+    pub fn show_hud(&mut self) {
+        self.view = View::Hud;
+    }
+
     pub fn dirty(&self) -> bool {
         !self.pending.is_empty() || !self.pending_start.is_empty()
     }

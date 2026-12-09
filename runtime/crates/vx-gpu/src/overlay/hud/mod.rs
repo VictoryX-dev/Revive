@@ -488,6 +488,26 @@ mod tests {
     }
 
     #[test]
+    fn a_hud_too_large_for_the_output_is_made_smaller() {
+        // Everything in one bar at twice the size on a small window.
+        let c = Config {
+            preset: Preset::Detailed,
+            layout: config::Orientation::Horizontal,
+            scale: 200,
+            ..Config::default()
+        };
+        let (w, h, _) = paint::paint(&sample(), &c, (1280, 720)).unwrap();
+        assert!(w <= 1280 && h <= 720, "{w}x{h}");
+        let tall = Config {
+            preset: Preset::Detailed,
+            scale: 200,
+            ..Config::default()
+        };
+        let (w, h, _) = paint::paint(&sample(), &tall, (1280, 720)).unwrap();
+        assert!(w <= 1280 && h <= 720, "{w}x{h}");
+    }
+
+    #[test]
     fn missing_figures_paint_as_dashes_not_panics() {
         let c = Config {
             preset: Preset::Detailed,

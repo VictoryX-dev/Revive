@@ -734,7 +734,8 @@ impl Config {
                     value.trim().to_ascii_lowercase().as_str(),
                     "auto" | "" | "default"
                 ) {
-                    Some(self.fps_warn = None)
+                    self.fps_warn = None;
+                    Some(())
                 } else {
                     ranged(key, value).map(|v| self.fps_warn = Some(v as u16))
                 }

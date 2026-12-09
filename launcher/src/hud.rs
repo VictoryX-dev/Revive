@@ -342,13 +342,10 @@ fn row(
                 };
                 changes.push((o.key, v));
             }
-            if let Some(mut v) = now.fps_warn {
-                if ui
-                    .add(egui::DragValue::new(&mut v).range(5..=1000).speed(0.5).suffix(" FPS"))
-                    .changed()
-                {
-                    changes.push((o.key, v.to_string()));
-                }
+            if let Some(mut v) = now.fps_warn
+                && ui.add(egui::DragValue::new(&mut v).range(5..=1000).speed(0.5).suffix(" FPS")).changed()
+            {
+                changes.push((o.key, v.to_string()));
             }
         }
         Kind::Accent => accent(ui, o.key, now, changes),
@@ -411,15 +408,24 @@ fn accent(ui: &mut egui::Ui, key: &'static str, now: &Config, changes: &mut Vec<
 fn widgets(ui: &mut egui::Ui, now: &Config, changes: &mut Vec<(&'static str, String)>) {
     let mut list = now.widgets.clone();
     let mut changed = false;
-    ui.indent("hud-widgets", |ui| {
+    let open = now.preset == Preset::Custom;
+    let header = egui::CollapsingHeader::new(RichText::new("Edit the custom list").color(WHITE))
+        .id_salt("hud-widgets")
+        .open(open.then_some(true))
+        .default_open(open);
+    header.show(ui, |ui| {
         let n = list.len();
         let mut action: Option<(usize, i32)> = None;
         for (i, w) in list.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{:>2}.", i + 1)).monospace().color(FAINT));
-                ui.add_sized(
+                ui.allocate_ui_with_layout(
                     vec2(230.0, 20.0),
-                    egui::Label::new(RichText::new(w.name()).color(WHITE)),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_width(230.0);
+                        ui.label(RichText::new(w.name()).color(WHITE));
+                    },
                 );
                 if ui.add_enabled(i > 0, theme::small("up")).clicked() {
                     action = Some((i, -1));
