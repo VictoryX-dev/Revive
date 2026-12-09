@@ -10549,7 +10549,7 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
-            } else if list.untouched() {
+            } else if should_elide_untouched(own, late, list.untouched()) {
                 #[cfg(feature = "diagnostics")]
                 crate::allocators::sent_untouched();
                 list.layouts_submitted();
@@ -11678,6 +11678,7 @@ impl HostList {
             from
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
+        self.mark_work();
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
     }
@@ -12605,6 +12606,7 @@ impl HostList {
         });
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
+        self.mark_work();
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
@@ -12634,6 +12636,7 @@ impl HostList {
         };
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
+        self.mark_work();
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
@@ -15805,6 +15808,7 @@ impl Host {
                 (None, None) => &p.copy,
             };
             copy.reset();
+            copy.mark_work();
             let list = &copy.list;
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
@@ -17557,6 +17561,18 @@ mod timing_switch_tests {
     }
 }
 
+/// Whether `Host::submit` may elide a command list with no tracked GPU work.
+///
+/// Layer-owned lists (`own == true`, e.g. `present`'s copy via `execute_own`)
+/// and synchronous `execute` calls (`late == false`, e.g. `present`, `capture`,
+/// `passrec`, `rt::empty_top_level`) record commands directly onto the host
+/// list without going through title deferred steps, so only late title
+/// submissions (`!own && late`) may elide untouched lists.
+#[inline]
+const fn should_elide_untouched(own: bool, late: bool, untouched: bool) -> bool {
+    !own && late && untouched
+}
+
 #[cfg(test)]
 mod initialized_host_tests {
     use super::initialized;
@@ -18248,5 +18264,23 @@ mod differs_ring_tests {
             kernel_ms / inplace_ms.max(1e-6),
             kernel_ms / direct_ms.max(1e-6),
         );
+    }
+}
+
+#[cfg(test)]
+mod elision_tests {
+    use super::should_elide_untouched;
+
+    #[test]
+    fn elide_only_late_title_lists_never_own_or_sync_execute() {
+        // Layer-owned present lists (`execute_own`: own=true, late=true) must never be skipped.
+        assert!(!should_elide_untouched(true, true, true));
+        assert!(!should_elide_untouched(true, true, false));
+        // Synchronous `execute` lists (`present`, `capture`, `passrec`, `rt`: late=false) must never be skipped.
+        assert!(!should_elide_untouched(false, false, true));
+        assert!(!should_elide_untouched(true, false, true));
+        // Late title lists (`!own && late`) elide only when untouched.
+        assert!(should_elide_untouched(false, true, true));
+        assert!(!should_elide_untouched(false, true, false));
     }
 }
