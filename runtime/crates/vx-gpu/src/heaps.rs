@@ -142,7 +142,7 @@ fn release_heaps(kind: usize, released: Vec<Heap>, defer: bool) {
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         if defer {
-            crate::host::reap_now(0, h);
+            crate::host::reap_now(HEAP as usize, h);
         } else {
             drop(h);
         }
@@ -336,8 +336,9 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             }
             collect_expired_upload_spares(pool, now)
         } else {
+            let keep_one = kind != Kind::Card as usize || !crate::cardmem::tight();
             let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-            if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+            if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && (!keep_one || other_empty()) {
                 pool.heaps[heap].take().into_iter().collect()
             } else {
                 Vec::new()
@@ -346,6 +347,28 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     release_heaps(kind, released, false);
+}
+
+/// Releases any idle empty `Kind::Card` spare heap (128 MiB) when VRAM usage is
+/// near or over the system's budget target.
+pub(crate) fn trim_card_spares() {
+    if !crate::cardmem::tight() {
+        return;
+    }
+    let released = {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::Card as usize];
+        let mut out = Vec::new();
+        for slot in &mut pool.heaps {
+            if slot.as_ref().is_some_and(Heap::empty) {
+                if let Some(h) = slot.take() {
+                    out.push(h);
+                }
+            }
+        }
+        out
+    };
+    release_heaps(Kind::Card as usize, released, false);
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the

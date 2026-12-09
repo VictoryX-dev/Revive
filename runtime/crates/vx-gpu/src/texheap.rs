@@ -42,13 +42,107 @@ use std::sync::{OnceLock, RwLock};
 
 use rustc_hash::FxHashMap;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATES,
-    D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Device,
-    ID3D12Resource,
+    D3D12_FEATURE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES, D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT,
+    D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Device, ID3D12Resource,
 };
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
+
+/// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` (Agility SDK 1.616+).
+pub(crate) const D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT: D3D12_RESOURCE_FLAGS =
+    D3D12_RESOURCE_FLAGS(0x400);
+/// `D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT` (Agility SDK 1.616+).
+const D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT: D3D12_FEATURE = D3D12_FEATURE(54);
+
+#[repr(C)]
+#[derive(Default)]
+struct TightAlignmentFeature {
+    support_tier: u32,
+}
+
+/// Queries whether `device` supports D3D12 Tight Alignment (Tier 1+).
+pub(crate) fn probe_tight_alignment(device: &ID3D12Device) -> bool {
+    if let Ok(v) = std::env::var("VICTORYX_TIGHT_ALIGNMENT") {
+        if matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+            return false;
+        }
+    }
+    let mut feat = TightAlignmentFeature::default();
+    // SAFETY: plain CheckFeatureSupport query for D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT (54).
+    let ok = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT,
+            (&raw mut feat).cast(),
+            size_of::<TightAlignmentFeature>() as u32,
+        )
+    }
+    .is_ok();
+    ok && feat.support_tier >= 1
+}
+
+/// Cached Tight Alignment availability for the active host device.
+pub(crate) fn tight_alignment_supported(device: &ID3D12Device) -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let on = probe_tight_alignment(device);
+        tracing::info!(
+            tight_alignment = on,
+            "placed resources: D3D12 Tight Alignment support probed (VICTORYX_TIGHT_ALIGNMENT=0 to disable)"
+        );
+        on
+    })
+}
+
+/// Queries the placement alignment (at least 256 bytes for CBV compatibility)
+/// of a tight-aligned `UAV` buffer on `device`, or `None` if Tight Alignment is
+/// unavailable or does not shrink buffer placement below 4 KiB.
+pub(crate) fn probe_tight_buffer_align(device: &ID3D12Device) -> Option<u64> {
+    if !probe_tight_alignment(device) {
+        return None;
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: 256,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT,
+    };
+    // SAFETY: plain device query for a valid buffer description.
+    let info = unsafe { device.GetResourceAllocationInfo(0, &[desc]) };
+    if info.SizeInBytes == u64::MAX || info.Alignment == 0 || info.Alignment > 4096 || info.SizeInBytes > 4096 {
+        return None;
+    }
+    Some(info.Alignment.max(256))
+}
+
+/// Cached tight-aligned buffer placement alignment for the host device.
+pub(crate) fn tight_buffer_align(device: &ID3D12Device) -> Option<u64> {
+    static ALIGN: OnceLock<Option<u64>> = OnceLock::new();
+    *ALIGN.get_or_init(|| {
+        let align = if tight_alignment_supported(device) {
+            probe_tight_buffer_align(device)
+        } else {
+            None
+        };
+        if let Some(a) = align {
+            tracing::info!(
+                align_bytes = a,
+                "placed buffers: using D3D12 Tight Alignment instead of 64 KiB placement"
+            );
+        }
+        align
+    })
+}
 
 unsafe extern "C" {
     fn vx_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
@@ -59,6 +153,8 @@ unsafe extern "C" {
         whole_size: u64,
         whole_align: u64,
         small_size: u64,
+        small_align: u64,
+        small_tight: i32,
         state: i32,
         grow: i32,
         texture: *mut *mut c_void,
@@ -116,8 +212,10 @@ impl DescKey {
 struct CachedAlloc {
     whole_size: u64,
     whole_align: u64,
-    /// Non-zero when 4 KiB placement is allowed and strictly smaller than `whole_size`.
+    /// Non-zero when 4 KiB or Tight Alignment placement is allowed and strictly smaller than `whole_size`.
     small_size: u64,
+    small_align: u64,
+    small_tight: bool,
 }
 
 /// Descriptor-keyed cache for `ID3D12Device::GetResourceAllocationInfo`
@@ -149,6 +247,8 @@ fn query_alloc_info(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option
         return None;
     }
     let mut small_size = 0u64;
+    let mut small_align = 0u64;
+    let mut small_tight = false;
     let rt_or_ds = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     let eligible_4k = whole.SizeInBytes <= SMALL_MOST
         && desc.Alignment == 0
@@ -157,25 +257,47 @@ fn query_alloc_info(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option
         && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
         && (desc.Flags & rt_or_ds).0 == 0;
     if eligible_4k {
-        let small_align = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+        let align_4k = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
         let mut desc_4k = *desc;
-        desc_4k.Alignment = small_align;
+        desc_4k.Alignment = align_4k;
         // SAFETY: plain device query probing 4 KiB small-resource placement.
         let on = unsafe { device.GetResourceAllocationInfo(0, &[desc_4k]) };
-        if on.SizeInBytes != u64::MAX && on.Alignment == small_align && on.SizeInBytes < whole.SizeInBytes {
+        if on.SizeInBytes != u64::MAX && on.Alignment == align_4k && on.SizeInBytes < whole.SizeInBytes {
             small_size = on.SizeInBytes;
+            small_align = align_4k;
+        }
+    }
+    let eligible_tight = desc.Alignment == 0
+        && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER).0 == 0
+        && desc.Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE
+        && desc.Layout != D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
+        && tight_alignment_supported(device);
+    if eligible_tight {
+        let mut desc_tight = *desc;
+        desc_tight.Flags |= D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT;
+        // SAFETY: plain device query probing D3D12 Tight Alignment placement.
+        let tight = unsafe { device.GetResourceAllocationInfo(0, &[desc_tight]) };
+        let best_so_far = if small_size != 0 { small_size } else { whole.SizeInBytes };
+        if tight.SizeInBytes != u64::MAX && tight.Alignment > 0 && tight.SizeInBytes < best_so_far {
+            small_size = tight.SizeInBytes;
+            small_align = tight.Alignment;
+            small_tight = true;
         }
     }
     Some(CachedAlloc {
         whole_size: whole.SizeInBytes,
         whole_align: whole.Alignment,
         small_size,
+        small_align,
+        small_tight,
     })
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+/// such heaps (32 MiB standard blocks, 16 MiB small-texture blocks so
+/// transient streamed mips empty and return heaps to WDDM faster).
+pub(crate) const BLOCK: u64 = 32 << 20;
 
 /// The allocator, its pools (the shim's `Heaps`), and its descriptor-keyed
 /// allocation-info cache, kept for the run.
@@ -252,6 +374,8 @@ pub(crate) fn texture(
             info.whole_size,
             info.whole_align,
             info.small_size,
+            info.small_align,
+            info.small_tight.into(),
             state.0,
             grow.into(),
             &mut texture,

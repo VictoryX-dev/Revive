@@ -230,6 +230,12 @@ pub fn texture_drop_status() -> String {
     }
 }
 
+/// Whether VRAM usage is currently at or near the layer's target (`used + reserve >= target`),
+/// signaling that optional idle VRAM spares (e.g. empty `Kind::Card` heaps) should be released.
+pub(crate) fn tight() -> bool {
+    figures().is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target())
+}
+
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
@@ -276,10 +282,10 @@ pub(crate) fn share_pool() -> bool {
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// ([`share_pool`]): 16 GiB covers 8–16 GB cards whose live Windows DXGI
+/// budget can drop to 10–14 GB under desktop/driver load, saving ~1.0–1.6 GB
+/// of VRAM without per-frame GPU cost.
+const SHARE_UNDER: u64 = 16 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
