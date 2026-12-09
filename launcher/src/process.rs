@@ -129,12 +129,9 @@ pub struct Spec<'a> {
     pub log_file: Option<PathBuf>,
 }
 
-pub fn spawn(spec: Spec, wake: Wake) -> anyhow::Result<Running> {
+fn build_command(spec: &Spec) -> (Command, Vec<String>) {
     let mut cmd = Command::new(spec.program);
-    cmd.args(spec.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(spec.args).stdin(Stdio::null());
     if let Some(w) = spec.workdir {
         cmd.current_dir(w);
     }
@@ -156,36 +153,39 @@ pub fn spawn(spec: Spec, wake: Wake) -> anyhow::Result<Running> {
         const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
         cmd.creation_flags(CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS);
     }
+    (cmd, discarded)
+}
+
+fn open_log(spec: &Spec) -> Option<std::fs::File> {
+    let p = spec.log_file.as_ref()?;
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p).ok()?;
+    let _ = writeln!(
+        f,
+        "> {} {}  (in {})",
+        spec.program.display(),
+        spec.args.join(" "),
+        spec.workdir.map_or("-".into(), |w| w.display().to_string())
+    );
+    for (k, v) in spec.env {
+        let _ = writeln!(f, "  {k}={v}");
+    }
+    let _ = f.flush();
+    Some(f)
+}
+
+pub fn spawn(spec: Spec, wake: Wake) -> anyhow::Result<Running> {
+    let (mut cmd, discarded) = build_command(&spec);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|e| anyhow::anyhow!("starting {}: {e}", spec.program.display()))?;
     let job = Arc::new(Job::new(spec.kill_on_close));
     job.assign(&child);
     let (tx, rx) = channel();
-    let log: Option<Arc<Mutex<std::fs::File>>> = spec.log_file.as_ref().and_then(|p| {
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(p)
-            .ok()
-            .map(|f| Arc::new(Mutex::new(f)))
-    });
-    if let Some(log) = &log {
-        let mut f = log.lock().unwrap();
-        let _ = writeln!(
-            f,
-            "> {} {}  (in {})",
-            spec.program.display(),
-            spec.args.join(" "),
-            spec.workdir.map_or("-".into(), |w| w.display().to_string())
-        );
-        for (k, v) in spec.env {
-            let _ = writeln!(f, "  {k}={v}");
-        }
-    }
+    let log = open_log(&spec).map(|f| Arc::new(Mutex::new(f)));
     let pid = child.id();
     let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let exited_set = exited.clone();
@@ -209,6 +209,29 @@ pub fn spawn(spec: Spec, wake: Wake) -> anyhow::Result<Running> {
         wake();
     });
     Ok(Running { rx, discarded, job, pid, exited })
+}
+
+/// Starts the process detached and returns immediately, redirecting stdout and stderr
+/// directly to `spec.log_file` (or null) so the caller can exit while the game runs.
+pub fn spawn_detached(spec: Spec) -> anyhow::Result<Vec<String>> {
+    let (mut cmd, discarded) = build_command(&spec);
+    if let Some(mut f) = open_log(&spec) {
+        if !discarded.is_empty() {
+            let _ = writeln!(f, "Discarded inherited values for {}.", discarded.join(", "));
+            let _ = f.flush();
+        }
+        if let Ok(err) = f.try_clone() {
+            cmd.stdout(Stdio::from(f)).stderr(Stdio::from(err));
+        } else {
+            cmd.stdout(Stdio::from(f)).stderr(Stdio::null());
+        }
+    } else {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    let _child = cmd
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("starting {}: {e}", spec.program.display()))?;
+    Ok(discarded)
 }
 
 fn reader(
@@ -428,6 +451,45 @@ mod tests {
         let (lines, _) = collect(&r);
         assert!(!lines.contains(&"never".to_owned()));
         assert!(t.elapsed().as_secs() < 10);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawn_detached_sets_env_clears_inherited_and_writes_log() {
+        // SAFETY: a name no other test reads or writes.
+        unsafe { std::env::set_var("VICTORYX_ZZ_DETACHED_TEST", "leak") };
+        let marker = batch("detached.done", "");
+        let _ = std::fs::remove_file(&marker);
+        let p = batch(
+            "detached.cmd",
+            &format!(
+                "@echo off\r\necho detached-ok\r\necho in=[%VICTORYX_ZZ_DETACHED_TEST%]\r\necho set=[%VICTORYX_TRAINER%]\r\necho done>\"{}\"\r\n",
+                marker.display()
+            ),
+        );
+        let mut env = BTreeMap::new();
+        env.insert("VICTORYX_TRAINER".to_owned(), "1".to_owned());
+        let log = p.with_extension("log");
+        let _ = std::fs::remove_file(&log);
+        let discarded = spawn_detached(Spec {
+            program: &p,
+            args: &[],
+            workdir: None,
+            env: &env,
+            kill_on_close: false,
+            log_file: Some(log.clone()),
+        })
+        .unwrap();
+        assert!(discarded.contains(&"VICTORYX_ZZ_DETACHED_TEST".to_owned()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(marker.exists(), "detached child did not finish in time");
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("detached-ok"), "{logged}");
+        assert!(logged.contains("in=[]"), "{logged}");
+        assert!(logged.contains("set=[1]"), "{logged}");
     }
 
     #[test]

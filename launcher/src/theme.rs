@@ -711,7 +711,7 @@ mod tests {
     /// comments included, since profile notes, warnings and reasons are shown as written.
     #[test]
     fn every_character_shown_has_a_glyph() {
-        const SOURCES: [(&str, &str); 18] = [
+        const SOURCES: [(&str, &str); 19] = [
             ("app.rs", include_str!("app.rs")),
             ("extra.rs", include_str!("extra.rs")),
             ("gamepage.rs", include_str!("gamepage.rs")),
@@ -731,6 +731,7 @@ mod tests {
             ("report.rs", include_str!("report.rs")),
             ("session.rs", include_str!("session.rs")),
             ("settings.rs", include_str!("settings.rs")),
+            ("shortcut.rs", include_str!("shortcut.rs")),
             ("shot.rs", include_str!("shot.rs")),
             ("state.rs", include_str!("state.rs")),
             ("theme.rs", include_str!("theme.rs")),

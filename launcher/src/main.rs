@@ -1,5 +1,5 @@
-//! VictoryX Launcher: `victoryx.exe` opens the GUI; `--print-profile` and
-//! `--launch` run headless.
+//! VictoryX Launcher: `victoryx.exe` opens the GUI; `--print-profile`,
+//! `--launch` and `--play` run headless.
 
 mod app;
 mod extra;
@@ -21,6 +21,7 @@ mod recommend;
 mod report;
 mod session;
 mod settings;
+mod shortcut;
 mod shot;
 mod state;
 mod theme;
@@ -37,11 +38,12 @@ victoryx - VictoryX Launcher for the VictoryX runtime (victory.exe)
 
 Usage:
   victoryx.exe                      open the launcher window
+  victoryx.exe --play               start the game directly without opening the launcher window
   victoryx.exe --print-profile      print detected hardware, the paths, the environment and the command
   victoryx.exe --launch             start the game with the plan and stream its output
 Options:
-  --console auto|series-x|series-s  with the two above: this console instead of the saved choice; not saved
-  --cache-dir <folder>              with the two above: this VICTORYX_CACHE_DIR instead of the saved one; not saved
+  --console auto|series-x|series-s  with the commands above: this console instead of the saved choice; not saved
+  --cache-dir <folder>              with the commands above: this VICTORYX_CACHE_DIR instead of the saved one; not saved
   -h, --help                        this text
 
 Settings: %LOCALAPPDATA%\\VictoryX\\launcher.toml; the game's data and the runtime's cache:
@@ -77,7 +79,7 @@ fn parse_args(args: &[String]) -> Result<(Vec<String>, Overrides), String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--print-profile" | "--launch" | "-h" | "--help" => flags.push(a.clone()),
+            "--print-profile" | "--launch" | "--play" | "-h" | "--help" => flags.push(a.clone()),
             "--console" => {
                 let v = it.next().ok_or("--console needs auto, series-x or series-s")?;
                 o.console = Some(
@@ -136,6 +138,9 @@ fn main() -> ExitCode {
     if let Err(e) = settings::move_old_game_dir() {
         eprintln!("victoryx: {e}");
     }
+    if has("--play") {
+        return play(&overrides);
+    }
     if has("--print-profile") {
         return print_profile(&overrides);
     }
@@ -148,11 +153,11 @@ fn main() -> ExitCode {
         ..overrides
     }) != Overrides::default()
     {
-        eprintln!("--console and --cache-dir go with --print-profile or --launch (the window saves its own choice)");
+        eprintln!("--console and --cache-dir go with --play, --print-profile or --launch (the window saves its own choice)");
         return ExitCode::from(2);
     }
     if shot.is_none() {
-        hide_own_console();
+        let _ = hide_own_console();
     }
     match app::run(shot) {
         Ok(()) => ExitCode::SUCCESS,
@@ -164,13 +169,14 @@ fn main() -> ExitCode {
 }
 
 /// A double-clicked console exe gets a console window of its own: let it go
-/// (the GUI does not use it). Started from a terminal, the terminal stays.
+/// (the GUI and `--play` do not use it). Started from a terminal, the terminal stays.
+/// Returns `true` when a standalone console was detached.
 ///
 /// The standard handles still name the console let go: a program started with them
 /// inherited (`std::process::Command`'s default) is refused by Windows (error 50, the
 /// request is not supported), as the installer the Update button downloads was. They
 /// are set to none, which a started program inherits as none.
-fn hide_own_console() {
+fn hide_own_console() -> bool {
     #[cfg(windows)]
     // SAFETY: plain console queries; null standard handles.
     unsafe {
@@ -183,8 +189,30 @@ fn hide_own_console() {
             for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
                 let _ = SetStdHandle(which, HANDLE::default());
             }
+            return true;
         }
     }
+    false
+}
+
+/// Shows a native error box when `--play` was started from a shortcut (no terminal attached).
+fn show_error_dialog(message: &str) {
+    #[cfg(windows)]
+    // SAFETY: null-terminated UTF-16 strings that outlive the modal MessageBoxW call.
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        use windows::core::PCWSTR;
+        let title: Vec<u16> = "VictoryX".encode_utf16().chain([0]).collect();
+        let body: Vec<u16> = message.encode_utf16().chain([0]).collect();
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(body.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+    #[cfg(not(windows))]
+    eprintln!("{message}");
 }
 
 fn print_profile(o: &Overrides) -> ExitCode {
@@ -260,6 +288,46 @@ fn print_profile(o: &Overrides) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn play(o: &Overrides) -> ExitCode {
+    let detached = hide_own_console();
+    let fail = |msg: String, code: ExitCode| -> ExitCode {
+        if detached {
+            show_error_dialog(&msg);
+        } else {
+            eprintln!("{msg}");
+        }
+        code
+    };
+    let hw = hw::detect();
+    let user = o.apply(UserSettings::load());
+    let mut state = State::load();
+    let mut hashes = HashCache::default();
+    let d = session::derive(&hw, &user, &mut state, &mut hashes);
+    let blockers = session::launch_blockers(&d);
+    if !blockers.is_empty() {
+        return fail(
+            format!(
+                "VictoryX could not start the game:\n\n{}\n\nOpen VictoryX Launcher to check your settings.",
+                blockers.join("\n")
+            ),
+            ExitCode::from(2),
+        );
+    }
+    let (log, notes) = match session::start_launch_detached(&d) {
+        Ok(r) => r,
+        Err(e) => return fail(format!("VictoryX could not start the game:\n\n{e}"), ExitCode::FAILURE),
+    };
+    state.launches += 1;
+    let _ = state.save();
+    if !detached {
+        println!("log: {}", log.display());
+        for n in &notes {
+            println!("{n}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn launch(o: &Overrides) -> ExitCode {
     let hw = hw::detect();
     let user = o.apply(UserSettings::load());
@@ -324,6 +392,9 @@ mod tests {
         assert_eq!(user.game_cache_dir.as_deref(), Some(std::path::Path::new(r"D:\s")));
         let (_, o) = parse_args(&args(&["--launch", "--console", "Series-X"])).unwrap();
         assert_eq!(o.console, Some(settings::ConsoleChoice::SeriesX));
+        let (flags, o) = parse_args(&args(&["--play", "--console", "Series-S"])).unwrap();
+        assert_eq!(flags, vec!["--play"]);
+        assert_eq!(o.console, Some(settings::ConsoleChoice::SeriesS));
         let (_, o) = parse_args(&args(&["--launch"])).unwrap();
         assert_eq!(o, Overrides::default());
         assert!(

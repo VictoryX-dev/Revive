@@ -19,9 +19,10 @@ Built with Rust 2024 edition, `eframe`/`egui` 0.37 (glow renderer), `windows` 0.
 | Command | What it does |
 | :--- | :--- |
 | `victoryx.exe` | Opens the desktop launcher window. |
+| `victoryx.exe --play` | Launches the game directly with the saved settings (detached, no launcher window) and exits immediately. Used by Desktop shortcuts. |
 | `victoryx.exe --print-profile` | Prints detected hardware, resolved paths, profile decisions, environment variables, and command line. |
 | `victoryx.exe --launch` | Launches the game headless with the resolved plan, streams output, and returns its exit code. |
-| `--console auto\|series-x\|series-s`, `--cache-dir <folder>` | One-shot overrides for the two commands above (not saved). |
+| `--console auto\|series-x\|series-s`, `--cache-dir <folder>` | One-shot overrides for the headless commands above (not saved). |
 | `--screenshot <png> [--tab ...] [--dialog ...] [--size WxH]` | Renders a specific page/dialog off-screen and saves a PNG for visual checks. |
 
 ## Data layout (`%LOCALAPPDATA%\VictoryX\`)
@@ -36,7 +37,7 @@ Built with Rust 2024 edition, `eframe`/`egui` 0.37 (glow renderer), `windows` 0.
 
 ## Pages
 
-- **Play:** Opens on your game's poster (read from your local game folder) with a large **PLAY GAME** button (switches to **CLOSE GAME** while the game is running), quick-start status chips, one-click **★ Best preset**, **Recommended for my PC**, quick settings, status/diagnostics, and machine summary cards.
+- **Play:** Opens on your game's poster (read from your local game folder) with a large **PLAY GAME** button (switches to **CLOSE GAME** while the game is running), quick-start status chips, one-click **★ Best preset**, **Recommended for my PC**, quick settings, **Create desktop shortcut** (creates a Desktop `.lnk` that starts the game directly without opening the launcher), status/diagnostics, and machine summary cards.
 - **Game Settings:** Every runtime setting (Picture, Untested, and F10 Start options) with choices, help text, apply timing, and hardware-aware filtering (hiding other GPU vendors' options and keeping upscaler/frame-generation selections consistent). Preserves comments and unknown keys in `settings.ini` and `menu_style.ini`.
 - **Fix Problems:** Symptom-based toggles (driving stutters, Intel E-core stutter, cutscene crashes with frame generation, device-removed crashes), expert overrides, reset, and **Zip logs for a report** (bundles newest run logs and settings with your Windows user and computer names scrubbed).
 - **First Start:** Explains the one-time pipeline warm-up, imports saves/settings/caches from earlier installs, and offers **Rebuild pipelines**.
