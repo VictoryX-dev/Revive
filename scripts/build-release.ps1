@@ -1,4 +1,4 @@
-# Builds VictoryX release packages, the same way on a workstation and in
+# Builds Project ReVIve release packages, the same way on a workstation and in
 # GitHub Actions: version, packaging (scripts\package.ps1), checksums and
 # validation.
 #
@@ -8,16 +8,16 @@
 #       -WithFidelityFx -FidelityFxDir <sdk> -WithAgilitySdk -AgilitySdkDir <nuget>
 #
 # Produces in -OutDir:
-#   VictoryX-AMD-<version>.msi                 Release Windows Installer
-#   VictoryX-AMD-<version>.zip                 Release (plain release build, portable)
-#   VictoryX-AMD-diagnostic-<version>.zip      Diagnostic (--features diagnostics)
+#   ReVIve-AMD-<version>.msi                   Release Windows Installer
+#   ReVIve-AMD-<version>.zip                   Release (plain release build, portable)
+#   ReVIve-AMD-diagnostic-<version>.zip        Diagnostic (--features diagnostics)
 #   <artifact>.sha256 for each, and SHA256SUMS.txt over all of them
 #   build-summary.txt                          what was built and checked
 # The version defaults to dev-YYYY.MM.DD-<run>-<short commit> (UTC date of
 # the commit, so a re-run of the same commit gives the same name); a version
 # that does not already end in the commit gets -<commit> appended to the ZIP
 # name. The runtime embeds the version and commit exactly as package.ps1
-# does (VICTORYX_VERSION, VICTORYX_COMMIT; `victory build-info`).
+# does (VICTORYX_VERSION, VICTORYX_COMMIT; `revive-runtime build-info`).
 #
 # Validation (any failure stops the build with a non-zero exit code):
 #   - the repository passes scripts\check-restricted.ps1 (denylist);
@@ -46,11 +46,11 @@ param(
     [string]$FidelityFxRelease = $env:FIDELITYFX_SDK_RELEASE,
     [switch]$WithAgilitySdk,
     [string]$AgilitySdkDir = $env:VICTORYX_AGILITY_SDK,
-    # VictoryX's compiled replacement shaders (package.ps1 -ShaderReplaceDir).
+    # ReVIve's compiled replacement shaders (package.ps1 -ShaderReplaceDir).
     [string]$ShaderReplaceDir = $env:VICTORYX_SHADER_REPLACE,
-    # Microsoft's Visual C++ runtime DLLs beside victory.exe (package.ps1 -WithMsvcRuntime).
+    # Microsoft's Visual C++ runtime DLLs beside revive-runtime.exe (package.ps1 -WithMsvcRuntime).
     [switch]$WithMsvcRuntime,
-    # SDL3's gamepad library beside victory.exe (package.ps1 -WithSdl).
+    # SDL3's gamepad library beside revive-runtime.exe (package.ps1 -WithSdl).
     [switch]$WithSdl,
     [string]$SdlDir = $env:VICTORYX_SDL_DIR,
     # Require the notice files (NOTICE, CREDITS.md, THIRD_PARTY_NOTICES.md) at
@@ -106,7 +106,7 @@ $stem = if ($Version.EndsWith("-$commit")) { $Version } else { "$Version-$commit
 if (-not $OutDir) { $OutDir = Join-Path $root 'out\release' }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path
-$summary.Add("VictoryX build-release $Version (commit $(git rev-parse HEAD))")
+$summary.Add("Project ReVIve build-release $Version (commit $(git rev-parse HEAD))")
 $summary.Add("configuration $Configuration; started $([DateTime]::UtcNow.ToString('s'))Z")
 
 $check = Join-Path $PSScriptRoot 'check-restricted.ps1'
@@ -167,11 +167,11 @@ function Test-Package([string]$zip, [bool]$expectFfx, [bool]$expectAgility, [boo
     } finally { $archive.Dispose() }
     if ($bad) { Fail "$([IO.Path]::GetFileName($zip)) holds files packaging\allowlist.txt does not allow: $($bad -join ', ')" }
     # Unpacked: what the package says it holds, and the content scan.
-    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("victoryx-validate-" + [Guid]::NewGuid().ToString('N'))
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("revive-validate-" + [Guid]::NewGuid().ToString('N'))
     try {
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, $tmp)
         $dir = Join-Path $tmp $name
-        foreach ($must in 'victory.exe', 'victoryx.exe', 'LICENSE.txt', 'READ-ME-FIRST.txt', 'MANIFEST.txt', 'THIRD-PARTY-BINARIES.txt', "source-$commit.zip") {
+        foreach ($must in 'revive-runtime.exe', 'revive.exe', 'LICENSE.txt', 'READ-ME-FIRST.txt', 'MANIFEST.txt', 'THIRD-PARTY-BINARIES.txt', "source-$commit.zip") {
             if (-not (Test-Path (Join-Path $dir $must))) { Fail "$([IO.Path]::GetFileName($zip)) lacks $must" }
         }
         if ($expectFfx -ne (Test-Path (Join-Path $dir 'fidelityfx'))) { Fail "$([IO.Path]::GetFileName($zip)): FidelityFX DLLs present=$(-not $expectFfx), asked=$expectFfx" }
@@ -224,7 +224,7 @@ $configs = if ($Configuration -eq 'Both') { @('Release', 'Diagnostic') } else { 
 $zips = @()
 $launcherBuilt = $false
 foreach ($c in $configs) {
-    $name = if ($c -eq 'Diagnostic') { "VictoryX-AMD-diagnostic-$stem" } else { "VictoryX-AMD-$stem" }
+    $name = if ($c -eq 'Diagnostic') { "ReVIve-AMD-diagnostic-$stem" } else { "ReVIve-AMD-$stem" }
     $zip = Join-Path $OutDir "$name.zip"
     $msi = Join-Path $OutDir "$name.msi"
     if ((Test-Path $zip) -or (Test-Path $msi) -or (Test-Path (Join-Path $OutDir $name))) { Fail "$zip (or its folder/installer) exists already: use an empty -OutDir" }

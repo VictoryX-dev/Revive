@@ -4,17 +4,20 @@
 
 # The one binary the tree holds by the owner's decision (decoder tables; provenance in docs/PERMISSIONS.md).
 binary             ^runtime/crates/vx-formats/src/bcpack-tables\.bin$
+# Project ReVIve's emblem and banner, and the emblem's raw RGBA bitmaps the launcher draws its
+# logo and builds its executable icon from (launcher/src/mark.rs, launcher/build.rs).
+binary             ^assets/revive-(?:logo\.png|banner\.jpg)$|^assets/raw/revive-logo-(?:96|256)\.rgba$
 
 # Inside a package: our own executables and the source archive are binaries by nature
 # (still scanned for embedded paths); AMD's and Microsoft's signed files are shipped unchanged.
-binary             ^(?:victory|victoryx)\.exe$
+binary             ^(?:revive|revive-runtime)\.exe$
 binary             ^source-[0-9a-f]{7,12}\.zip$
 binary             ^(?:fidelityfx|D3D12)/[^/]+\.dll$|^SDL3\.dll$|^(?:msvcp140|vcruntime140|vcruntime140_1)\.dll$
 binary             ^shader-replace/(?:nvidia-od/)?(?:heap-2097152/)?[0-9a-f]{16}\.(?:compute|pixel|vertex|mesh)\.dxil$
 user-path          ^(?:fidelityfx|D3D12)/[^/]+\.dll$|^SDL3\.dll$|^(?:msvcp140|vcruntime140|vcruntime140_1)\.dll$
 # The measuring tool's tests check that it scrubs user paths out of reports, so they hold made-up ones.
 user-path          ^runtime/tools/measure/tests/(?:support|test_analyze)\.py$
-committed-binary   ^(?:victory|victoryx)\.exe$|^source-[0-9a-f]{7,12}\.zip$|^(?:fidelityfx|D3D12)/[^/]+\.dll$|^SDL3\.dll$|^(?:msvcp140|vcruntime140|vcruntime140_1)\.dll$
+committed-binary   ^(?:revive|revive-runtime)\.exe$|^source-[0-9a-f]{7,12}\.zip$|^(?:fidelityfx|D3D12)/[^/]+\.dll$|^SDL3\.dll$|^(?:msvcp140|vcruntime140|vcruntime140_1)\.dll$
 
 # The owner has stated the publication rights for the title-specific compatibility code
 # (offsets, compared code bytes, shader identifiers and names in code). The name families
