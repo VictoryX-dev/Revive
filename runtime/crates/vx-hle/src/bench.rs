@@ -404,28 +404,37 @@ fn step_label(step: &Step) -> String {
     }
 }
 
+/// Key Lento's two ends at street height, the route's fixed points (where
+/// players stood in this title's own crash reports there).
+const KEY_LENTO_A: (f32, f32, f32) = (-2316.7, -5518.8, 12.0);
+const KEY_LENTO_B: (f32, f32, f32) = (-3187.5, -6603.5, 12.0);
+/// The flight height over the keys.
+const FLIGHT_Z: f32 = 120.0;
+
 /// Built-in spike benchmark (`VICTORYX_BENCH=builtin:spikes`): the same
-/// route every run, from a fixed point near the title's start (so the save's
-/// position does not change it): idle, a camera spin, a long fast glide out
-/// and back at street height, a flight out and back at 120 m, a 90 m/s
-/// streaming sprint and a closing idle, about four minutes in the world.
-/// Made for comparing builds on frame-time spikes and 1 % lows, with
+/// route every run, between fixed points (never relative to where the player
+/// faces, so a camera turn or the save's position cannot change it): idle at
+/// Key Lento, a camera spin, a glide across Key Lento and back at street
+/// height, the same out and back at 120 m, and a closing idle. Made for
+/// comparing builds on frame-time spikes and 1 % lows, with
 /// `VICTORYX_BENCH_CSV` recording every frame.
 pub fn builtin_spikes_config() -> BenchConfig {
-    let glide = |name: &str, heading_offset: f32, z_offset: f32, speed: f32, seconds: f64| Step::Glide {
+    let glide = |name: &str, from: (f32, f32, f32), to: (f32, f32, f32), speed: f32| Step::Glide {
         name: name.to_owned(),
-        start: None,
-        end: None,
+        start: Some(from),
+        end: Some(to),
         heading: None,
-        heading_offset,
-        z_offset,
+        heading_offset: 0.0,
+        z_offset: 0.0,
         speed,
-        seconds: Some(seconds),
-        settle_s: 0.5,
+        seconds: None,
+        settle_s: 1.0,
         measure: true,
         exit_vehicle: false,
         nudge_s: 0.0,
     };
+    let high = |p: (f32, f32, f32)| (p.0, p.1, FLIGHT_Z);
+    let (a, b) = (KEY_LENTO_A, KEY_LENTO_B);
     BenchConfig {
         steps: vec![
             Step::WaitWorld { press_a: true, timeout_s: 180.0, settle_s: 16.0 },
@@ -433,10 +442,10 @@ pub fn builtin_spikes_config() -> BenchConfig {
             Step::FreePlayer { exit_vehicle: true, nudge_s: 1.0 },
             Step::Teleport {
                 name: "start".to_owned(),
-                x: -2353.66,
-                y: -5527.43,
-                z: 7.0,
-                heading: Some(270.0),
+                x: a.0,
+                y: a.1,
+                z: a.2,
+                heading: Some(heading_from_forward(b.0 - a.0, b.1 - a.1)),
                 exit_vehicle: true,
                 nudge_s: 0.0,
             },
@@ -446,11 +455,19 @@ pub fn builtin_spikes_config() -> BenchConfig {
                 pad: BenchPad { right_x: 1.0, ..BenchPad::default() },
                 seconds: 8.0,
             },
-            glide("drive_out", 0.0, 2.0, 35.0, 45.0),
-            glide("drive_back", 180.0, 0.0, 35.0, 45.0),
-            glide("fly_out", 90.0, 120.0, 60.0, 30.0),
-            glide("fly_back", 180.0, 0.0, 60.0, 30.0),
-            glide("sprint", 270.0, 10.0, 90.0, 20.0),
+            glide("keys_out", a, b, 35.0),
+            glide("keys_back", b, a, 35.0),
+            glide("fly_out", high(a), high(b), 60.0),
+            glide("fly_back", high(b), high(a), 60.0),
+            Step::Teleport {
+                name: "end".to_owned(),
+                x: a.0,
+                y: a.1,
+                z: a.2,
+                heading: Some(heading_from_forward(b.0 - a.0, b.1 - a.1)),
+                exit_vehicle: false,
+                nudge_s: 0.0,
+            },
             Step::Measure { name: "idle_end".to_owned(), settle_s: 3.0, seconds: 15.0 },
             Step::Exit,
         ],
@@ -1992,6 +2009,28 @@ pub(crate) fn queue_point() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_spike_route_glides_between_fixed_points_only() {
+        // Never relative to where the player faces: every run flies the same lines.
+        let cfg = builtin_spikes_config();
+        let glides: Vec<_> = cfg
+            .steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Glide { name, start, end, .. } => Some((name.clone(), *start, *end)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(glides.len(), 4);
+        for (name, start, end) in &glides {
+            assert!(start.is_some() && end.is_some(), "{name} has no fixed start and end");
+        }
+        assert_eq!(glides[0].1, Some(KEY_LENTO_A));
+        assert_eq!(glides[0].2, Some(KEY_LENTO_B));
+        assert_eq!(glides[1].1, Some(KEY_LENTO_B));
+        assert_eq!(glides[1].2, Some(KEY_LENTO_A));
+    }
 
     #[test]
     fn sector_pack_unpack_round_trips_across_quadrants() {
