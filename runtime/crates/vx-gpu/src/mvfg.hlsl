@@ -1,4 +1,4 @@
-// mvfg.hlsl - VictoryX's own frame generation from the title's motion vectors and depth (crate::mvfg). Ported from the
+// mvfg.hlsl - ReVIve's own frame generation from the title's motion vectors and depth (crate::mvfg). Ported from the
 // PS5 frame generator of the same title (ps5-mvfg fork, native/m3b3/mvfg.comp); the rules and their numbers were tuned
 // there against real frames. One source, compiled once per pass with PASS defined.
 //

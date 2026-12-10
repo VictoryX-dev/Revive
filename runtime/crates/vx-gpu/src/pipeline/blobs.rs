@@ -736,7 +736,7 @@ pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 
-/// VictoryX, `VICTORYX_WARM_FROM_BLOBS=1`: at the menu's warm-up, a pipeline
+/// ReVIve, `VICTORYX_WARM_FROM_BLOBS=1`: at the menu's warm-up, a pipeline
 /// whose blob is on disk is created from it too instead of passed over.
 /// The driver's own shader cache is kept per program (AMD keys it by the
 /// executable), so a program started from a new place, or a new build,

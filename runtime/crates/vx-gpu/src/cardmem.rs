@@ -14,7 +14,7 @@
 //! **The figures.** The system's budget and use ([`figures`]) are asked once
 //! a frame and held: every reader in a frame goes by the same figures, and
 //! a copy made on a title thread costs no call into the system. The launch
-//! may name a lower budget (`VictoryX run --card-budget`, [`ask`]): for a
+//! may name a lower budget (`revive-runtime run --card-budget`, [`ask`]): for a
 //! card other programs share, and for a run on a large card that is to
 //! behave as a small one.
 //!
@@ -92,7 +92,7 @@ pub(crate) fn class(pool: Pool) -> Class {
 /// The budget the launch asked for, in bytes; 0: the system's.
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
-/// The launch names a budget of the card's memory (`VictoryX run
+/// The launch names a budget of the card's memory (`revive-runtime run
 /// --card-budget`), in bytes: it takes the place of the system's where it
 /// is lower. Call before the title runs.
 pub fn ask(budget: Option<u64>) {

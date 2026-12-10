@@ -1,28 +1,28 @@
 //! Automated multi-location benchmark runner, scripted gamepad input, and
 //! live coordinate bookmarker (`VICTORYX_BENCH`, `VICTORYX_BENCH_COORDS`).
 //!
-//! Ported from VictoryX's `victory_hle::bench` (itself ReVIctory's;
+//! Ported from ReVIve's `victory_hle::bench` (itself ReVIctory's;
 //! measurement only: the same config files, steps and `BENCH_*` log lines,
-//! so VictoryX, VictoryX and ReVIctory can be run on the same spots). What
-//! differs from VictoryX's copy:
+//! so ReVIve, ReVIve and ReVIctory can be run on the same spots). What
+//! differs from ReVIve's copy:
 //! - Game operations (teleport, time and weather) run in a closure on the
 //!   game's task queue 4, reached through the title's task-queue function
 //!   (`vx_loader::queue_hook`), which is patched only when
-//!   `VICTORYX_BENCH` or `VICTORYX_BENCH_COORDS` is set. As in VictoryX the noclip
+//!   `VICTORYX_BENCH` or `VICTORYX_BENCH_COORDS` is set. As in ReVIve the noclip
 //!   glide is stepped by a closure queued at most once per begun frame
 //!   from that same call-in; without the call-in the operations fail at
 //!   once and are logged (`BENCH_TELEPORT_FAILED`, `BENCH_ENV_FAILED`).
-//! - The bookmark key is `Ctrl+F11` (VictoryX's F9 toggles its performance
+//! - The bookmark key is `Ctrl+F11` (ReVIve's F9 toggles its performance
 //!   panel) and bookmarks go to `%LOCALAPPDATA%\VictoryX\bench_bookmarks.toml`.
-//! - `wait_world`: VictoryX keeps the title at its menu, with every pad at rest,
+//! - `wait_world`: ReVIve keeps the title at its menu, with every pad at rest,
 //!   while the pipelines it creates are made (`vx_gpu::pipeline::
 //!   holding_input`, the "shader compilation" count). The harness's presses
 //!   go through the same gate, so the step does not press while that hold
 //!   lasts, and the hold does not count against its time-out
 //!   (`BENCH_WAIT_PIPELINES` lines say how long it waited).
-//! - At `exit`: what VictoryX's own end of a run does (the pipeline cache saved,
+//! - At `exit`: what ReVIve's own end of a run does (the pipeline cache saved,
 //!   `vx_gpu::pipeline::save_pipeline_cache`), then the process ends with
-//!   code 0 (`TerminateProcess`, as VictoryX's own end does).
+//!   code 0 (`TerminateProcess`, as ReVIve's own end does).
 //! - Each measured spot also logs `BENCH_FRAMES` (`vx_gpu::bench_frames`).
 //!
 //! All game-memory operations are guarded by code-byte verification
@@ -49,8 +49,8 @@ pub fn enabled() -> bool {
         || std::env::var("VICTORYX_BENCH_COORDS").as_deref() == Ok("1")
 }
 
-/// Frames the title has begun (its frame waits that ended): VictoryX's
-/// `frames_begun`, VictoryX's `vx_gpu::frame::current`.
+/// Frames the title has begun (its frame waits that ended): ReVIve's
+/// `frames_begun`, ReVIve's `vx_gpu::frame::current`.
 #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 fn frames_begun() -> u64 {
     vx_gpu::frame::current()
@@ -1088,7 +1088,7 @@ mod title {
         }
         let fallback = peek(base + PHASE_FALLBACK + PHASE as usize * 4, 4).map(|v| v as u32 as i32);
         // The title's slot in the thread's TLS array (0 before the image is
-        // mapped, as VictoryX's `image_tls_index`).
+        // mapped, as ReVIve's `image_tls_index`).
         let index = vx_loader::title_tls_index().unwrap_or(0);
         let ready = || -> Option<bool> {
             let block = peek(tls + index as usize * 8, 8)? as usize;
@@ -1184,7 +1184,7 @@ mod title {
                 dispatch_to_queue(base, BENCH_OP_MAGIC);
             }
             // One glide step per begun frame (ReVIctory steps it from its
-            // settings-update hook; this is VictoryX's way).
+            // settings-update hook; this is ReVIve's way).
             if glide_due && !GLIDE_QUEUED.swap(true, Relaxed) {
                 GLIDE_FRAME.store(frames_begun(), Relaxed);
                 dispatch_to_queue(base, GLIDE_STEP_MAGIC);
@@ -1356,7 +1356,7 @@ mod title {
                     "BENCH_BOOKMARK: saved spot (Ctrl+F11)"
                 );
                 eprintln!(
-                    "VictoryX bench: saved bookmark '{name}' ({:.2}, {:.2}, {:.2}, hdg {:.1}) -> {}",
+                    "ReVIve bench: saved bookmark '{name}' ({:.2}, {:.2}, {:.2}, hdg {:.1}) -> {}",
                     pos.x, pos.y, pos.z, pos.heading_deg, path.display()
                 );
             }
@@ -1366,7 +1366,7 @@ mod title {
         }
     }
 
-    /// `Ctrl+F11` held (VictoryX's F9 alone toggles its performance panel).
+    /// `Ctrl+F11` held (ReVIve's F9 alone toggles its performance panel).
     fn bookmark_keys_down() -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_F11};
         // SAFETY: plain Windows keyboard state queries.
@@ -1501,7 +1501,7 @@ mod title {
                     let limit = Duration::from_secs_f64((*timeout_s).max(1.0));
                     let mut last_press = Instant::now() - Duration::from_secs(10);
                     let mut entered = false;
-                    // VictoryX holds the title at its menu (every pad at rest,
+                    // ReVIve holds the title at its menu (every pad at rest,
                     // the harness's presses too) while its pipelines are
                     // made: that time is not the step's.
                     let mut held = Duration::ZERO;
@@ -1516,7 +1516,7 @@ mod title {
                                 hold_logged = now;
                                 tracing::info!(
                                     elapsed_s = format_args!("{:.1}", start.elapsed().as_secs_f64()),
-                                    "BENCH_WAIT_PIPELINES: VictoryX holds input while its pipelines are made; waiting (not counted against the time-out)"
+                                    "BENCH_WAIT_PIPELINES: ReVIve holds input while its pipelines are made; waiting (not counted against the time-out)"
                                 );
                             } else if hold_logged.elapsed() >= Duration::from_secs(30) {
                                 hold_logged = now;
@@ -1832,14 +1832,14 @@ mod title {
                         "BENCH_COMPLETE: flushing caches and exiting cleanly"
                     );
                     clear_pad_state();
-                    // What VictoryX's own end of a run does
+                    // What ReVIve's own end of a run does
                     // (`modules::lifecycle`): the pipeline cache saved, then
-                    // the process ended (VictoryX: its frame samples and
+                    // the process ended (ReVIve: its frame samples and
                     // pipeline list flushed, then `ExitProcess(0)`).
                     vx_gpu::pipeline::save_pipeline_cache();
                     std::thread::sleep(Duration::from_millis(500));
                     // SAFETY: intentional benchmark termination after saving the
-                    // pipeline cache; ends this process, as VictoryX's own end does.
+                    // pipeline cache; ends this process, as ReVIve's own end does.
                     unsafe {
                         use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
                         TerminateProcess(GetCurrentProcess(), 0);

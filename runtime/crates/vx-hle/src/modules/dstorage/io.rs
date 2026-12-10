@@ -423,7 +423,7 @@ mod tests {
     };
 
     fn temp_test_file(name: &str, data: &[u8]) -> (std::path::PathBuf, std::fs::File) {
-        let dir = std::env::temp_dir().join("victoryx-dstorage-io-tests");
+        let dir = std::env::temp_dir().join("revive-dstorage-io-tests");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("{}-{name}", std::process::id()));
         std::fs::write(&path, data).unwrap();
@@ -743,7 +743,7 @@ mod tests {
     #[test]
     #[ignore]
     fn benchmark_dstorage_io_backends() {
-        let dir = std::env::temp_dir().join("victoryx-io-bench");
+        let dir = std::env::temp_dir().join("revive-io-bench");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("archive-256m.bin");
         const FILE_BYTES: usize = 256 << 20;

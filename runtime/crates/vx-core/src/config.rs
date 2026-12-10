@@ -122,15 +122,15 @@ mod tests {
     #[test]
     fn the_settings_file_names_the_pipelines_folder() {
         assert_eq!(
-            pipelines_override(None, Some(r"E:\VictoryX\pipelines")),
-            Some((PathBuf::from(r"E:\VictoryX\pipelines"), PipelinesFrom::Settings))
+            pipelines_override(None, Some(r"E:\ReVIve\pipelines")),
+            Some((PathBuf::from(r"E:\ReVIve\pipelines"), PipelinesFrom::Settings))
         );
     }
 
     #[test]
     fn the_environment_wins_over_the_settings_file() {
         assert_eq!(
-            pipelines_override(env(r"D:\pso"), Some(r"E:\VictoryX\pipelines")),
+            pipelines_override(env(r"D:\pso"), Some(r"E:\ReVIve\pipelines")),
             Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
         );
     }
@@ -139,8 +139,8 @@ mod tests {
     fn an_empty_environment_value_is_as_unset() {
         assert_eq!(pipelines_override(env(""), None), None);
         assert_eq!(
-            pipelines_override(env(""), Some(r"E:\VictoryX\pipelines")),
-            Some((PathBuf::from(r"E:\VictoryX\pipelines"), PipelinesFrom::Settings))
+            pipelines_override(env(""), Some(r"E:\ReVIve\pipelines")),
+            Some((PathBuf::from(r"E:\ReVIve\pipelines"), PipelinesFrom::Settings))
         );
     }
 

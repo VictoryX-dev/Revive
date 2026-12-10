@@ -14,7 +14,7 @@
 //!
 //! A second runtime of the same API is DittoSR ([`Library::Ditto`]): one
 //! DLL, `amd_fidelityfx_dx12.dll` of its build, from the folder
-//! `VICTORYX_DITTOSR_PATH` names, else `dittosr\` beside `victory.exe`. It answers
+//! `VICTORYX_DITTOSR_PATH` names, else `dittosr\` beside `revive-runtime.exe`. It answers
 //! the upscaler itself and, with `frame_gen=1` in the `dittosr.ini` beside
 //! it, frame generation with a context of its own (prepare and dispatch
 //! alone, as [`crate::fsrfg`] drives it). Without AMD's DLL beside it (as
@@ -359,7 +359,7 @@ pub fn provider(library: Library, context: &mut Context) -> Option<String> {
 
 /// Loads a runtime once the host device is made: AMD's from
 /// `VICTORYX_FSR_PATH`, DittoSR's from `VICTORYX_DITTOSR_PATH` (else `dittosr\`
-/// beside `victory.exe`). Ok: the line to print, with the versions offered on
+/// beside `revive-runtime.exe`). Ok: the line to print, with the versions offered on
 /// this device; Err: why it is not there. Calling again returns the first
 /// answer.
 pub fn prepare(library: Library) -> Result<String, String> {
@@ -367,7 +367,7 @@ pub fn prepare(library: Library) -> Result<String, String> {
     ANSWER[library.index()].get_or_init(|| load(library)).clone()
 }
 
-/// Resolves `<exe_dir>\<dir_name>` as a fallback folder beside `victory.exe`.
+/// Resolves `<exe_dir>\<dir_name>` as a fallback folder beside `revive-runtime.exe`.
 fn beside_exe(dir_name: &str) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("the executable's folder is not known ({e})"))?;
     let beside = exe.parent().map(|d| d.join(dir_name)).ok_or("the executable has no folder")?;

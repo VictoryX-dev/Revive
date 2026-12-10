@@ -1,4 +1,4 @@
-//! Native mod DLL/ASI loader and MFG Unlocker loader for `VictoryX`.
+//! Native mod DLL/ASI loader and MFG Unlocker loader for `revive-runtime`.
 //!
 //! - `VICTORYX_MFG_UNLOCKER=1` (or `true`/`on`) or `VICTORYX_MFG_UNLOCKER_DLL=<path>`: enables the
 //!   built-in native MFG unlocker (`2x`–`6x` on RTX 40 Ada / RTX 50 Blackwell) and also loads
@@ -7,7 +7,7 @@
 //!   Streamline files exist on RTX 30/20-series GPUs via `fg_choice`).
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<vx-root>\mods`, `<exe-dir>\mods`,
 //!   and `%LOCALAPPDATA%\VictoryX\mods` (deduplicated by filename). Set `VICTORYX_NO_MODS=1` to disable.
-//! - A `winmm.dll` proxy beside `victory.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
+//! - A `winmm.dll` proxy beside `revive-runtime.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
 //!   loaded here, first, by its full path, instead of while Windows starts the process (the
 //!   log and the run summary say which `winmm.dll` was loaded and from where).
 //! - `VICTORYX_HOST_NAME=<file name>` (`host_name`): the main module goes by that name while all of
@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// Non-system `winmm.dll` proxy loaded beside `victory.exe` by [`load_winmm`].
+/// Non-system `winmm.dll` proxy loaded beside `revive-runtime.exe` by [`load_winmm`].
 static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
 
 #[cfg(windows)]
@@ -56,7 +56,7 @@ fn mfg_asked() -> bool {
 
 /// Where an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) is
 /// looked for, in order: `VICTORYX_MFG_UNLOCKER_DLL` alone when set, else the
-/// `mfg` folders, falling back to a `winmm.dll` proxy beside `victory.exe`.
+/// `mfg` folders, falling back to a `winmm.dll` proxy beside `revive-runtime.exe`.
 fn mfg_candidates() -> Vec<PathBuf> {
     if let Some(explicit) = std::env::var_os("VICTORYX_MFG_UNLOCKER_DLL")
         .filter(|v| !v.is_empty())
@@ -113,7 +113,7 @@ struct FgChoice {
 }
 
 /// The frame generation backend with MFG Unlocker. The unlocker lets DLSS
-/// frame generation through only once Streamline has started; on VictoryX's own
+/// frame generation through only once Streamline has started; on ReVIve's own
 /// NGX path it refuses every creation (`0xBAD00001`). So with the unlocker
 /// asked for (`unlocker`), no backend named by the user (`backend_named`:
 /// `VICTORYX_FG_BACKEND` is set), Streamline's files found (`streamline`) and
@@ -153,7 +153,7 @@ fn fg_warning(missing: Missing, streamline: Option<&vx_hle::slfg::MissingFile>, 
             "MFG Unlocker: its winmm.dll was not found (looked for: {}), so it is not loaded",
             folders(proxy)
         ));
-        lines.push("put it in the mfg folder beside victory.exe, or set VICTORYX_MFG_UNLOCKER_DLL to the file".to_owned());
+        lines.push("put it in the mfg folder beside revive-runtime.exe, or set VICTORYX_MFG_UNLOCKER_DLL to the file".to_owned());
     }
     if matches!(missing, Missing::Streamline | Missing::Both) {
         let nowhere: &[PathBuf] = &[];
@@ -165,7 +165,7 @@ fn fg_warning(missing: Missing, streamline: Option<&vx_hle::slfg::MissingFile>, 
         ));
         lines.push(
             "put sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll and sl.pcl.dll in the streamline \
-             folder beside victory.exe, or set VICTORYX_STREAMLINE_DIR to their folder"
+             folder beside revive-runtime.exe, or set VICTORYX_STREAMLINE_DIR to their folder"
                 .to_owned(),
         );
     }
@@ -223,7 +223,7 @@ pub fn load_mfg() {
         }
         tracing::info!(
             path = %proxy.display(),
-            "MFG Unlocker active via winmm.dll proxy already loaded beside victory.exe (Backspace opens its menu)"
+            "MFG Unlocker active via winmm.dll proxy already loaded beside revive-runtime.exe (Backspace opens its menu)"
         );
         eprintln!("MFG Unlocker active ({}). Backspace opens its menu.", proxy.display());
         warn_ampere_external_unlocker_dlss();
@@ -260,7 +260,7 @@ pub fn load_mfg() {
     }
 }
 
-/// External MFG Unlocker detours NGX; on Ampere/Turing that often breaks VictoryX's
+/// External MFG Unlocker detours NGX; on Ampere/Turing that often breaks ReVIve's
 /// direct DLSS SuperSampling init (`0xBAD00004`) while Streamline FG still works
 /// (#818, #1080). Ada/Blackwell use the built-in unlocker path above and skip this.
 fn warn_ampere_external_unlocker_dlss() {
@@ -268,7 +268,7 @@ fn warn_ampere_external_unlocker_dlss() {
         return;
     }
     tracing::warn!(
-        "MFG Unlocker (external): on RTX 20/30 the unlocker's NGX detours often make VictoryX's DLSS \
+        "MFG Unlocker (external): on RTX 20/30 the unlocker's NGX detours often make ReVIve's DLSS \
          upscaler fail with 0xBAD00004; Streamline frame generation still works. For DLSS \
          SuperSampling without that error, unset VICTORYX_MFG_UNLOCKER or remove the unlocker DLL \
          (see #818 / #1080)."
@@ -338,7 +338,7 @@ pub fn load_mods() {
     }
 }
 
-/// Loads MFG Unlocker, `winmm.dll` (a proxy beside `victory.exe`, else Windows'
+/// Loads MFG Unlocker, `winmm.dll` (a proxy beside `revive-runtime.exe`, else Windows'
 /// own), and `mods\`, in that order. `host` (from `host_name::apply`,
 /// called before anything else that can load a mod) is dropped, and the main
 /// module's real name back, when they are loaded.
@@ -350,7 +350,7 @@ pub fn load_all(host: crate::host_name::Guard) {
 }
 
 /// Loads (or finds) `winmm.dll` and says which one it is: the proxy beside
-/// `victory.exe`, loaded by its full path, or Windows' own. Skips loading if
+/// `revive-runtime.exe`, loaded by its full path, or Windows' own. Skips loading if
 /// an external MFG Unlocker already loaded.
 #[cfg(windows)]
 fn load_winmm(host_name: Option<&str>) {
@@ -409,7 +409,7 @@ fn load_winmm(host_name: Option<&str>) {
     if !is_system {
         let _ = WINMM_PROXY.set(PathBuf::from(&path));
     }
-    let kind = if is_system { "Windows' own" } else { "proxy beside VictoryX" };
+    let kind = if is_system { "Windows' own" } else { "proxy beside ReVIve" };
     let when = if already { "already loaded at startup" } else { "loaded now" };
     let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
     tracing::info!(path = %path, kind, when, host = %host, "winmm.dll");
@@ -420,8 +420,8 @@ fn load_winmm(host_name: Option<&str>) {
         );
     }
     if is_system && beside.is_some() {
-        tracing::warn!("a winmm.dll beside victory.exe exists, but Windows' own is the one loaded");
-        println!("mods           winmm.dll beside victory.exe NOT in use: Windows' own was loaded first");
+        tracing::warn!("a winmm.dll beside revive-runtime.exe exists, but Windows' own is the one loaded");
+        println!("mods           winmm.dll beside revive-runtime.exe NOT in use: Windows' own was loaded first");
     }
 }
 
@@ -492,10 +492,10 @@ mod fg_choice_tests {
 
     #[test]
     fn the_warning_names_the_missing_streamline_file_and_its_folders() {
-        let streamline = missed("sl.interposer.dll", &[r"C:\VictoryX\bin\streamline", r"C:\VictoryX\bin\dlss"]);
+        let streamline = missed("sl.interposer.dll", &[r"C:\ReVIve\bin\streamline", r"C:\ReVIve\bin\dlss"]);
         let text = fg_warning(Missing::Streamline, Some(&streamline), &[]);
         assert!(text.contains("Streamline's sl.interposer.dll was not found"), "{text}");
-        assert!(text.contains(r"C:\VictoryX\bin\streamline, C:\VictoryX\bin\dlss"), "{text}");
+        assert!(text.contains(r"C:\ReVIve\bin\streamline, C:\ReVIve\bin\dlss"), "{text}");
         assert!(text.contains("VICTORYX_STREAMLINE_DIR"), "{text}");
         assert!(!text.contains("winmm.dll"), "{text}");
         assert_eq!(text.lines().count(), 2, "{text}");
@@ -510,9 +510,9 @@ mod fg_choice_tests {
 
     #[test]
     fn the_warning_names_the_missing_proxy_and_where_it_was_looked_for() {
-        let proxy = [PathBuf::from(r"C:\VictoryX\bin\mfg\winmm.dll"), PathBuf::from(r"C:\VictoryX\mfg\winmm.dll")];
+        let proxy = [PathBuf::from(r"C:\ReVIve\bin\mfg\winmm.dll"), PathBuf::from(r"C:\ReVIve\mfg\winmm.dll")];
         let text = fg_warning(Missing::Proxy, None, &proxy);
-        assert!(text.contains(r"looked for: C:\VictoryX\bin\mfg\winmm.dll, C:\VictoryX\mfg\winmm.dll"), "{text}");
+        assert!(text.contains(r"looked for: C:\ReVIve\bin\mfg\winmm.dll, C:\ReVIve\mfg\winmm.dll"), "{text}");
         assert!(text.contains("VICTORYX_MFG_UNLOCKER_DLL"), "{text}");
         assert!(!text.contains("Streamline"), "{text}");
         assert_eq!(text.lines().count(), 2, "{text}");
@@ -520,8 +520,8 @@ mod fg_choice_tests {
 
     #[test]
     fn the_warning_of_both_says_each_and_what_to_do_on_indented_lines() {
-        let streamline = missed("sl.interposer.dll", &[r"C:\VictoryX\bin\streamline"]);
-        let proxy = [PathBuf::from(r"C:\VictoryX\bin\mfg\winmm.dll")];
+        let streamline = missed("sl.interposer.dll", &[r"C:\ReVIve\bin\streamline"]);
+        let proxy = [PathBuf::from(r"C:\ReVIve\bin\mfg\winmm.dll")];
         let text = fg_warning(Missing::Both, Some(&streamline), &proxy);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 4, "{text}");

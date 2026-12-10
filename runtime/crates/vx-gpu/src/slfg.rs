@@ -16,7 +16,7 @@
 //!   [`crate::dlssfg`] takes at the title's upscaler dispatch, and with
 //!   constants made from the same camera. Reflex's sleep and PCL markers
 //!   ([`crate::reflex`]) go through Streamline (DLSS-G needs them).
-//! - `ngx` (the default, on Windows and under Wine alike): VictoryX's own path, NGX's frame generation
+//! - `ngx` (the default, on Windows and under Wine alike): ReVIve's own path, NGX's frame generation
 //!   evaluated by the layer and paced by its own thread ([`crate::dlssfg`]).
 //!
 //! `VICTORYX_STREAMLINE_DIR` names the folder; without it the first of
@@ -31,7 +31,7 @@
 //! Anything missing leaves our plain present as it was, with a warning.
 //!
 //! With MFG Unlocker asked for (`VICTORYX_MFG_UNLOCKER`), `VICTORYX_FG_BACKEND` not
-//! set and Streamline's files found ([`find_runtime`]), `VictoryX run` picks
+//! set and Streamline's files found ([`find_runtime`]), `revive-runtime run` picks
 //! this backend itself ([`prefer`]): the unlocker lets DLSS frame generation
 //! through only once Streamline has started (`slInit`, `slSetD3DDevice`),
 //! and refuses every creation on the `ngx` path (`0xBAD00001`).
@@ -56,7 +56,7 @@ use windows::core::Interface;
 const INTERPOSER: &str = "sl.interposer.dll";
 /// The project id NGX is given (engine "custom", no NVIDIA application id).
 const PROJECT_ID: &CStr = c"4e1b7a3c-52d9-4f60-8c2e-91a7d3b5f04c";
-const ENGINE_VERSION: &CStr = c"VictoryX 0.1";
+const ENGINE_VERSION: &CStr = c"ReVIve 0.1";
 /// Frame generation wants viewport 0.
 const VIEWPORT_FG: u32 = 0;
 /// `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`: the state of rest of
@@ -71,8 +71,8 @@ macro_rules! once {
 }
 
 /// Whether DLSS frame generation goes through Streamline: only with
-/// `VICTORYX_FG_BACKEND=streamline` (or `sl`), or when `VictoryX run` picked it for
-/// MFG Unlocker ([`prefer`]). Else VictoryX's own NGX path, on Windows and
+/// `VICTORYX_FG_BACKEND=streamline` (or `sl`), or when `revive-runtime run` picked it for
+/// MFG Unlocker ([`prefer`]). Else ReVIve's own NGX path, on Windows and
 /// under Wine alike.
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -96,7 +96,7 @@ fn asks_streamline(value: Option<&std::ffi::OsStr>) -> bool {
 /// [`prefer`] was called.
 static PREFERRED: AtomicBool = AtomicBool::new(false);
 
-/// Picks the Streamline backend without `VICTORYX_FG_BACKEND`: `VictoryX run` does
+/// Picks the Streamline backend without `VICTORYX_FG_BACKEND`: `revive-runtime run` does
 /// when MFG Unlocker is asked for, the variable is not set and
 /// [`find_runtime`] found Streamline (the unlocker lets DLSS frame
 /// generation through only after Streamline's start). Call before the host
@@ -257,7 +257,7 @@ pub(crate) fn init() {
         match load_and_init() {
             Ok(()) => {}
             Err(why) => {
-                tracing::warn!("Streamline frame generation (VICTORYX_FG_BACKEND=streamline): {why}; VictoryX's own present stays");
+                tracing::warn!("Streamline frame generation (VICTORYX_FG_BACKEND=streamline): {why}; ReVIve's own present stays");
                 let _ = WHY_NOT.set(why);
             }
         }
@@ -421,7 +421,7 @@ fn wide(path: &Path) -> Vec<u16> {
 /// followed by the DLSS model folder (`VICTORYX_DLSS_PATH` / `<exe>\dlss`) when
 /// distinct. Streamline's `sl.common` forwards all `paths_to_plugins` entries
 /// to `NVSDK_NGX_FeatureCommonInfo::PathListInfo` on `slSetD3DDevice`, so
-/// omitting the DLSS folder causes VictoryX's subsequent NGX DLSS Super Resolution
+/// omitting the DLSS folder causes ReVIve's subsequent NGX DLSS Super Resolution
 /// init to fail with `0xBAD00004` (`FeatureNotFound`) unless `nvngx_dlss.dll`
 /// is duplicated into `<exe>\streamline` (issue #1080).
 fn plugin_search_paths(streamline_dir: &Path, dlss_dir: Option<&Path>) -> Vec<PathBuf> {
@@ -1032,8 +1032,8 @@ mod tests {
 
     #[test]
     fn plugin_search_paths_includes_distinct_dlss_folder_second() {
-        let sl = Path::new(r"C:\VictoryX\bin\streamline");
-        let dlss = Path::new(r"C:\VictoryX\bin\dlss");
+        let sl = Path::new(r"C:\ReVIve\bin\streamline");
+        let dlss = Path::new(r"C:\ReVIve\bin\dlss");
         let paths = plugin_search_paths(sl, Some(dlss));
         assert_eq!(paths.len(), 2);
         assert!(same_path(&paths[0], sl));
@@ -1042,8 +1042,8 @@ mod tests {
 
     #[test]
     fn plugin_search_paths_deduplicates_same_folder_and_omits_none() {
-        let sl = Path::new(r"C:\VictoryX\bin\streamline");
-        let sl_variant = Path::new(r"c:/VictoryX/bin/streamline/");
+        let sl = Path::new(r"C:\ReVIve\bin\streamline");
+        let sl_variant = Path::new(r"c:/ReVIve/bin/streamline/");
         assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
         assert_eq!(plugin_search_paths(sl, None).len(), 1);
     }

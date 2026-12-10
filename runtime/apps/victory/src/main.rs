@@ -1,4 +1,4 @@
-//! `VictoryX`: the command-line front end.
+//! `revive-runtime` (Project ReVIve's runtime, `revive-runtime.exe`): the command-line front end.
 //!
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
@@ -59,7 +59,7 @@ static HEAP: vx_gpu::Counting<mimalloc::MiMalloc> = vx_gpu::Counting(mimalloc::M
 
 #[derive(Parser)]
 #[command(
-    name = "victoryx-runtime",
+    name = "revive-runtime",
     version,
     about = "Run an Xbox Series title natively on Windows"
 )]
@@ -176,15 +176,16 @@ enum Command {
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
-        /// Remove the "VictoryX (shader heap)" profile (requires Administrator).
+        /// Remove the "ReVIve (shader heap)" profile, and "VictoryX (shader heap)" from before the
+        /// rename (requires Administrator).
         #[arg(long, conflicts_with_all = ["mb", "exes"])]
         remove: bool,
-        /// Extra executable names to include alongside `victory.exe`.
+        /// Extra executable names to include alongside `revive-runtime.exe` (and `victory.exe`).
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
     /// What this executable was built from, one `key=value` a line: version,
-    /// commit, cargo profile, features, compiler (VictoryX's scripts/package.ps1
+    /// commit, cargo profile, features, compiler (ReVIve's scripts/package.ps1
     /// checks it).
     BuildInfo,
 }
@@ -266,7 +267,7 @@ fn main() -> Result<()> {
         } => {
             // Save the real profile name, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
-            // `winmm.dll` proxy beside victory.exe as its own dependency.
+            // `winmm.dll` proxy beside revive-runtime.exe as its own dependency.
             // A proxy or mod reads the process' name once, in its
             // `DllMain`, so `VICTORYX_HOST_NAME` (see `host_name::apply`) has to
             // be in place by then, or a patch gated on that name stays off.

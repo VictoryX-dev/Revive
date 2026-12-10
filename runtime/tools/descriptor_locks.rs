@@ -6,7 +6,7 @@
 //! shared slots and mixed access. Compare median elapsed_ms and failed
 //! try-lock counts across modes within each pattern. This measures CPU
 //! lock contention only. Two warm-up rounds are excluded from the CSV.
-// Compare the actual VictoryX 64-stripe map with Darner-derived 1024/16384 caps.
+// Compare the actual ReVIve 64-stripe map with Darner-derived 1024/16384 caps.
 // Adapted from Darner scripts/rtx3070/descriptor_locks.rs.
 #[allow(dead_code)]
 #[path = "../crates/vx-gpu/src/descriptor/host/stripes.rs"]

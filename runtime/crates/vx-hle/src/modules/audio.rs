@@ -33,7 +33,7 @@ pub fn timing_probe() {
     if !tracing::enabled!(tracing::Level::TRACE) {
         return;
     }
-    let _ = std::thread::Builder::new().name("VictoryX timing probe".into()).spawn(|| {
+    let _ = std::thread::Builder::new().name("ReVIve timing probe".into()).spawn(|| {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
             let at = Instant::now();
@@ -232,7 +232,7 @@ fn env_switch_on_value(var: Option<&str>) -> bool {
 
 /// Whether APU heap blocks stay in the process's working set
 /// (`VICTORYX_AUDIO_LOCK=1`: yes). The title's XMA input and rings live on this
-/// heap; when a long session has paged most of VictoryX's committed memory out,
+/// heap; when a long session has paged most of ReVIve's committed memory out,
 /// a burst of new voices (a camera move) waits on those pages and the mixer
 /// misses its deadline, which is heard as crackle. Locking the heap keeps
 /// those pages resident. Off until asked; at most 1 GiB is locked.
@@ -1250,7 +1250,7 @@ fn wake_decoder() {
             .map_or(1, |p| p.clamp(-2, 2));
         tracing::info!(priority, "XMA decoder: thread (VICTORYX_XMA_PRIORITY)");
         decoder_thread(std::thread::Builder::new()
-            .name("VictoryX XMA decoder".into())
+            .name("ReVIve XMA decoder".into())
             .spawn(move || {
                 #[cfg(windows)]
                 if priority != 0 {

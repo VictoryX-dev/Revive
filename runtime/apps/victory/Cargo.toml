@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# The runtime ships as `revive-runtime.exe` (Project ReVIve; `victory.exe` before the rename);
+# the package and its folder keep their name.
+[[bin]]
+name = "revive-runtime"
+path = "src/main.rs"
+
 [dependencies]
 vx-core.workspace = true
 vx-pe.workspace = true

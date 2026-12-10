@@ -1,6 +1,6 @@
 //! Instrumentation for the Tracy profiler, in one place.
 //!
-//! With the `tracy` feature (`VictoryX`'s `tracy`, which turns this crate's
+//! With the `tracy` feature (`revive-runtime`'s `tracy`, which turns this crate's
 //! on) the process is a Tracy client: it listens on 127.0.0.1 (port 8086,
 //! `TRACY_PORT` to change it) and gathers nothing until a profiler
 //! (`tracy-profiler`, `tracy-capture -a 127.0.0.1`) connects. Without the

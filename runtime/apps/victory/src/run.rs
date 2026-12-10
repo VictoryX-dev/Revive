@@ -271,7 +271,7 @@ pub fn run(
     unsafe { vx_hle::vehicle::install(&hash, image.base()) };
     // The benchmark harness (`VICTORYX_BENCH`, `VICTORYX_BENCH_COORDS`; nothing of
     // it without them): the title's task-queue function calls ours first,
-    // after every hook of VictoryX's (it compares the function's first bytes
+    // after every hook of ReVIve's (it compares the function's first bytes
     // and leaves anything else alone), then the harness's thread starts.
     #[cfg(all(windows, target_arch = "x86_64"))]
     if vx_hle::bench::enabled() {
@@ -375,7 +375,7 @@ mod pipeline_residency_tests {
 
     #[test]
     fn the_environment_value_is_read_trimmed() {
-        // cmd's `set NAME=1 && VictoryX ...` keeps the space before `&&`.
+        // cmd's `set NAME=1 && revive-runtime ...` keeps the space before `&&`.
         assert!(keep_graphics_pipelines(Some(OsStr::new("1 ")), None));
         assert!(keep_graphics_pipelines(Some(OsStr::new(" 1\t")), Some("off")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("0 ")), Some("on")));
@@ -1014,7 +1014,7 @@ fn the_huds_menu_keys_become_one_variable_the_hud_reads() {
 
 /// `VICTORYX_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
 /// the process when its heartbeat has not changed for 30 one-second ticks,
-/// by writing to address 0 (`+0x23cf683`, which reads as a crash); VictoryX
+/// by writing to address 0 (`+0x23cf683`, which reads as a crash); ReVIve
 /// feeds the heartbeat while a draw waits for its pipeline, but a stall
 /// elsewhere (stream-in, a long driver call) still trips it. In
 /// VIctory-NVIDIA every run on an RTX 5060 Laptop that ended at

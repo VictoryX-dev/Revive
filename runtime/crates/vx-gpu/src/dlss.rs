@@ -851,7 +851,7 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     }
 }
 
-/// The model folder (`VICTORYX_DLSS_PATH`), or `dlss\` beside `victory.exe` if present:
+/// The model folder (`VICTORYX_DLSS_PATH`), or `dlss\` beside `revive-runtime.exe` if present:
 /// NGX looks for its models there after the program's own folder.
 pub(crate) fn model_folder() -> Option<String> {
     folder_of(std::env::var("VICTORYX_DLSS_PATH").ok()).or_else(|| {
@@ -875,7 +875,7 @@ fn a_variable_that_is_unset_empty_or_blank_names_no_folder() {
     for value in [None, Some(""), Some("  "), Some("\t")] {
         assert_eq!(folder_of(value.map(str::to_owned)), None, "{value:?}");
     }
-    let named = Some(r"C:\VictoryX\bin\dlss".to_owned());
+    let named = Some(r"C:\ReVIve\bin\dlss".to_owned());
     assert_eq!(folder_of(named.clone()), named);
 }
 
@@ -905,10 +905,10 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
             return None;
         }
         let map = Map { params, layout };
-        map.set_u32(c"VictoryX.probe.u32", 0x1234_5678);
-        map.set_f32(c"VictoryX.probe.f32", 2.5);
-        let whole = map.get_u32(c"VictoryX.probe.u32") == Some(0x1234_5678)
-            && map.get(layout.get_f32, c"VictoryX.probe.f32").map(|v| v as u32) == Some(2.5f32.to_bits());
+        map.set_u32(c"ReVIve.probe.u32", 0x1234_5678);
+        map.set_f32(c"ReVIve.probe.f32", 2.5);
+        let whole = map.get_u32(c"ReVIve.probe.u32") == Some(0x1234_5678)
+            && map.get(layout.get_f32, c"ReVIve.probe.f32").map(|v| v as u32) == Some(2.5f32.to_bits());
         // SAFETY: a map from `allocate`.
         unsafe { destroy(params) };
         if whole {
@@ -977,7 +977,7 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
-    // The model's folder, searched after the program's own (or `dlss\` beside `victory.exe`).
+    // The model's folder, searched after the program's own (or `dlss\` beside `revive-runtime.exe`).
     let model = model_folder();
     // Kept for the run: NGX may look in the folder after init returns.
     let paths: &'static [*const u16] = Box::leak(

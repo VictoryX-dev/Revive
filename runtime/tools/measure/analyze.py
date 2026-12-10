@@ -483,12 +483,12 @@ def decide(
 
     if log_error:
         flags.append(log_error)
-        evidence.append("the VictoryX log could not be read")
+        evidence.append("the ReVIve log could not be read")
         return "inconclusive", flags, evidence
 
     if not log_signals.get("recognized"):
         flags.append("unknown_log_format")
-        evidence.append("the log is empty or not in a recognized VictoryX log format")
+        evidence.append("the log is empty or not in a recognized ReVIve log format")
         return "inconclusive", flags, evidence
 
     if presentmon_exit is not None and presentmon_exit != 0:
@@ -722,7 +722,7 @@ def write_summary_md(path: Path, report: dict) -> None:
         return "n/a" if not digest else digest[:12]
 
     lines = [
-        "# VictoryX measurement report",
+        "# ReVIve measurement report",
         "",
         f"- tag: {report.get('tag')}",
         f"- scene: {report.get('scene_id') or 'n/a'}",
@@ -730,7 +730,7 @@ def write_summary_md(path: Path, report: dict) -> None:
         f"- reason: {capture.get('reason') or 'n/a'}",
         f"- valid: {capture.get('valid')}",
         f"- duration: {capture.get('seconds')} s",
-        f"- VictoryX: {identity.get('vx_name') or 'n/a'} ({short(identity.get('vx_sha256'))})",
+        f"- ReVIve: {identity.get('vx_name') or 'n/a'} ({short(identity.get('vx_sha256'))})",
         "",
         "## Metrics (observations, not gates)",
         "",
@@ -774,14 +774,14 @@ def _run(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="analyze.py",
         description=(
-            "Read one tools/measure run (summary, PresentMon CSV and VictoryX log), "
+            "Read one tools/measure run (summary, PresentMon CSV and ReVIve log), "
             "check the evidence, and write a redacted report.json plus summary.md. "
             "Exits 0 pass, 1 fail, 2 inconclusive."
         ),
     )
     parser.add_argument("--summary", required=True, help="<tag>.summary.json from Measure-Scene.ps1")
     parser.add_argument("--csv", help="PresentMon CSV (default: <tag>.presentmon.csv beside the summary)")
-    parser.add_argument("--log", help="VictoryX log (default: <tag>.log beside the summary)")
+    parser.add_argument("--log", help="ReVIve log (default: <tag>.log beside the summary)")
     parser.add_argument("--report", help="output report.json (default: <tag>.report.json)")
     parser.add_argument("--summary-md", help="output summary.md (default: <tag>.summary.md)")
     parser.add_argument("--scene-id", help="stable scene name for comparable reports")

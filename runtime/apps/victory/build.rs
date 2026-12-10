@@ -37,7 +37,7 @@ use shader_sources::source_files;
 
 /// The cargo profile this build is made with (the folder above `build` in
 /// `OUT_DIR`, `<target>/<profile>/build/<crate>/out`) and the compiler's
-/// version, for `build-info` (VictoryX's scripts/package.ps1 checks them).
+/// version, for `build-info` (ReVIve's scripts/package.ps1 checks them).
 fn identify() {
     println!("cargo:rerun-if-env-changed=VICTORYX_VERSION");
     println!("cargo:rerun-if-env-changed=VICTORYX_COMMIT");
