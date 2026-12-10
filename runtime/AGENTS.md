@@ -1,4 +1,4 @@
-# AGENTS.md — Contributor & AI Agent Rules for `VictoryX-dev/VictoryX`
+# AGENTS.md — Contributor & AI Agent Rules for `VictoryX-dev/Revive`
 
 Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex, Cursor, Copilot, custom harnesses) and contributors must follow these rules before creating issues, opening PRs, or posting reviews.
 
@@ -13,13 +13,13 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
   - `Cache: PARTIAL` / `Cache: FULL` (touches `crates/vx-shader/`, `shaders/`, or `crates/vx-gpu/src/shader_cache.rs`) -> batch into the active `Cache: FULL` milestone. Any new `crates/vx-shader/src/` module outside `emit/by_hash/*.rs` and `emit/sites/table.rs` must be registered in `vx_shader::sources()` (`crates/vx-shader/src/lib.rs`) so stale translations are never silently reused.
 
 ## 2. Issues & Bug Reports (NEVER Create Duplicates)
-- **Mandatory search before filing:** Before running `gh issue create` (or opening a new issue), **always search** open and recently closed issues (`gh issue list -R VictoryX-dev/VictoryX --state all --search "<keywords>"`).
+- **Mandatory search before filing:** Before running `gh issue create` (or opening a new issue), **always search** open and recently closed issues (`gh issue list -R VictoryX-dev/Revive --state all --search "<keywords>"`).
 - **Append to existing issues instead of opening a new one:** If a matching open issue already exists (same crash code, same GPU/driver symptom, or same feature), **post your hardware, build commit, and logs as a comment (`gh issue comment`) on that existing issue** — do NOT open a duplicate.
 - **Required fields for bug reports:** Exact ReVIve version/commit, GPU + driver, OS/Proton, profile (`series-s` / `series-x`), env vars/mods, and `bin\revive-runtime.exe zip-logs` (plus `VICTORYX_D3D12_DRED=1` for `0x887A0005` / `0x887A0006` GPU hangs).
 - **Stay strictly on-topic:** No speculative threads, off-topic chat, or logless one-liners.
 
 ## 3. Opening Pull Requests ("Should This Land?" Gate)
-- **Check existing PRs first:** Search open PRs (`gh pr list -R VictoryX-dev/VictoryX --search "<keywords>"`) before opening a competing PR; list any overlapping PRs in the description and explain why yours is needed or how it stacks.
+- **Check existing PRs first:** Search open PRs (`gh pr list -R VictoryX-dev/Revive --search "<keywords>"`) before opening a competing PR; list any overlapping PRs in the description and explain why yours is needed or how it stacks.
 - **Map to one Project Goal (`goal:*` label):** Every PR should clearly serve one of the 8 active goals:
   1. `goal:shader-compile-speed` — Faster cold shader translation & pipeline compilation (bit-exact DXIL, zero visual regression)
   2. `goal:pipeline-caching` — Reliable pipeline/blob caching & fewer rebuilds (preserving PR #376)

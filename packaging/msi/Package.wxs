@@ -25,8 +25,8 @@
     <!-- Reuse ReVIve's own executable icon for Add/Remove Programs and shortcuts. -->
     <Icon Id="ReVIve.exe" SourceFile="$(var.PayloadDir)\revive.exe" />
     <Property Id="ARPPRODUCTICON" Value="ReVIve.exe" />
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/VictoryX-dev/VictoryX" />
-    <Property Id="ARPHELPLINK" Value="https://github.com/VictoryX-dev/VictoryX/issues" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/VictoryX-dev/Revive" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/VictoryX-dev/Revive/issues" />
     <Property Id="ARPCOMMENTS" Value="Project ReVIve $(var.DisplayVersion)" />
 
     <!-- Remember the user's chosen install folder across upgrades unless overridden via INSTALLFOLDER=... -->

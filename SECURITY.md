@@ -14,7 +14,7 @@ If you discover a security vulnerability in ReVIve, **please do not open a publi
 Instead, report it privately using **GitHub Security Advisories**:
 
 - Go to the repository's **Security** tab → **Advisories** → **Report a vulnerability**:
-  `https://github.com/VictoryX-dev/VictoryX/security/advisories/new`
+  `https://github.com/VictoryX-dev/Revive/security/advisories/new`
 
 Please include:
 

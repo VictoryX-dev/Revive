@@ -12,7 +12,7 @@
 The repository settings the project relies on, as a checklist for a maintainer with admin rights. **Nothing here applies itself.** The `gh api` calls are written out to be run after the owner approves them, in this order, from a shell signed in with `gh auth login` as an admin. Each block can be checked afterwards with the `gh api` GET of the same path.
 
 ```powershell
-$REPO = 'VictoryX-dev/VictoryX'
+$REPO = 'VictoryX-dev/Revive'
 ```
 
 ## Status
