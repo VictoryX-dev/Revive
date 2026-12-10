@@ -1,4 +1,5 @@
-# The ONE Telegram link the project may carry: the official VictoryX community channel.
+# The ONE Telegram link the project may carry: the official community channel (Project ReVIve's;
+# its address keeps the project's earlier name, VictoryX).
 # scripts/check-restricted.ps1 fails on every other t.me / telegram.me / telegram.dog link,
 # in text and in the strings of built binaries (the launcher), packages included.
 # One non-comment line: the full URL (https://t.me/<channel>). If it reads

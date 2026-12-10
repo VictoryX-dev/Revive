@@ -1,12 +1,12 @@
-# What a VictoryX package may hold, read by scripts/build-release.ps1.
+# What a ReVIve package may hold, read by scripts/build-release.ps1.
 # Paths are relative to the package folder, with forward slashes, compared
 # without regard to case. A line is an exact path, or "re:" and a regex that
 # must match the whole path. Anything else in a package fails the build:
 # add a file here only together with the change that ships it.
 
 # Built from this repository.
-victory.exe
-victoryx.exe
+revive-runtime.exe
+revive.exe
 # The exact source of the build (git archive of the commit).
 re:source-[0-9a-f]{7,12}\.zip
 
@@ -19,7 +19,7 @@ NOTICE
 CREDITS.md
 THIRD_PARTY_NOTICES.md
 
-# VictoryX's compiled replacement shaders (always): <16 hex>.<stage>.dxil with their .views and
+# ReVIve's compiled replacement shaders (always): <16 hex>.<stage>.dxil with their .views and
 # .interface declarations, in both descriptor-heap layouts; nvidia-od\ holds the variants for NVIDIA cards.
 re:shader-replace/(nvidia-od/)?(heap-2097152/)?[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)
 

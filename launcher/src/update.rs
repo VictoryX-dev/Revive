@@ -1,5 +1,6 @@
-//! Updates from GitHub: the newest release of VictoryX-dev/VictoryX that carries a Windows
-//! Installer (`VictoryX-...-<commit>.msi`), compared by commit with this build's
+//! Updates from GitHub: the newest release of VictoryX-dev/VictoryX (the project's repository,
+//! under its earlier name) that carries a Windows Installer (`ReVIve-AMD-...-<commit>.msi`, or
+//! `VictoryX-AMD-...-<commit>.msi` from before the rename), compared by commit with this build's
 //! (`VICTORYX_COMMIT`, set by package.ps1). The MSI is downloaded into the temp folder and
 //! handed to a detached helper that waits for this launcher to close, runs `msiexec /i <msi>
 //! /qb INSTALLFOLDER=<this launcher's folder>`, and starts the updated launcher on success.
@@ -50,23 +51,37 @@ pub fn own_commit() -> Option<&'static str> {
     option_env!("VICTORYX_COMMIT").filter(|c| !c.is_empty())
 }
 
+/// The installers' names, preferred first: ReVIve's, then VictoryX's (the releases before the
+/// rename, and a release that carries both for the launchers that know only the old name).
+const SETUP_PREFIXES: [&str; 2] = ["revive-amd-", "victoryx-amd-"];
+
 /// The newest release with an MSI installer, from the API's list (newest first).
 pub fn newest(releases: &serde_json::Value) -> Option<Release> {
     releases.as_array()?.iter().filter(|r| r["draft"] != true).find_map(|r| {
-        r["assets"].as_array()?.iter().find_map(|a| {
-            let name = a["name"].as_str()?;
-            if name.contains("-diagnostic-") {
-                return None;
-            }
-            let stem = name.strip_suffix(".msi")?;
-            let commit = stem.rsplit_once('-')?.1;
-            (commit.len() >= 7 && commit.chars().all(|c| c.is_ascii_hexdigit())).then(|| Release {
-                tag: r["tag_name"].as_str().unwrap_or_default().to_owned(),
-                setup_name: name.to_owned(),
-                url: a["browser_download_url"].as_str().unwrap_or_default().to_owned(),
-                size: a["size"].as_u64().unwrap_or_default(),
-                commit: commit.to_owned(),
+        let setups: Vec<Release> = r["assets"]
+            .as_array()?
+            .iter()
+            .filter_map(|a| {
+                let name = a["name"].as_str()?;
+                if name.contains("-diagnostic-") {
+                    return None;
+                }
+                let stem = name.strip_suffix(".msi")?;
+                let commit = stem.rsplit_once('-')?.1;
+                (commit.len() >= 7 && commit.chars().all(|c| c.is_ascii_hexdigit())).then(|| Release {
+                    tag: r["tag_name"].as_str().unwrap_or_default().to_owned(),
+                    setup_name: name.to_owned(),
+                    url: a["browser_download_url"].as_str().unwrap_or_default().to_owned(),
+                    size: a["size"].as_u64().unwrap_or_default(),
+                    commit: commit.to_owned(),
+                })
             })
+            .collect();
+        SETUP_PREFIXES.iter().find_map(|prefix| {
+            setups
+                .iter()
+                .find(|s| s.setup_name.to_ascii_lowercase().starts_with(prefix))
+                .cloned()
         })
     })
 }
@@ -133,7 +148,7 @@ impl Updater {
         let me = self.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<()> {
-                let dir = std::env::temp_dir().join("VictoryX-update");
+                let dir = std::env::temp_dir().join("ReVIve-update");
                 std::fs::create_dir_all(&dir)?;
                 let path = dir.join(&release.setup_name);
                 let mut file = std::io::BufWriter::new(std::fs::File::create(&path)?);
@@ -173,7 +188,8 @@ impl Updater {
 }
 
 /// Starts a detached helper that waits for this launcher to exit, runs `msiexec /i <msi> /qb`
-/// into this launcher's folder, and starts the updated launcher when the install succeeds.
+/// into this launcher's folder, and starts the updated launcher when the install succeeds
+/// (`revive.exe`, or `victoryx.exe` if the Setup was an older one).
 fn start_setup(msi: &Path) -> Result<()> {
     let dir: PathBuf = crate::settings::exe_dir().context("the launcher's folder is not known")?;
     let mut cmd = std::process::Command::new("powershell.exe");
@@ -193,7 +209,8 @@ fn start_setup(msi: &Path) -> Result<()> {
             "$msiArgs = '/i \"' + $msi + '\" /qb INSTALLFOLDER=\"' + $dir + '\"'; ",
             "$p = Start-Process -FilePath msiexec.exe -ArgumentList $msiArgs -Wait -PassThru; ",
             "if ($p.ExitCode -eq 0) { ",
-            "$exe = Join-Path $dir 'victoryx.exe'; ",
+            "$exe = Join-Path $dir 'revive.exe'; ",
+            "if (-not (Test-Path -LiteralPath $exe)) { $exe = Join-Path $dir 'victoryx.exe' }; ",
             "if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -WorkingDirectory $dir } ",
             "}"
         ),
@@ -250,7 +267,7 @@ mod http {
     pub fn get(url: &str, accept: &str, mut sink: impl FnMut(&[u8], Option<u64>) -> bool) -> Result<()> {
         let Some(rest) = url.strip_prefix("https://") else { bail!("not an https URL: {url}") };
         let (host, path) = rest.split_once('/').map_or((rest, "/".to_owned()), |(h, p)| (h, format!("/{p}")));
-        let (agent, host_w, path_w, get) = (wide("VictoryX-Launcher"), wide(host), wide(&path), wide("GET"));
+        let (agent, host_w, path_w, get) = (wide("ReVIve-Launcher"), wide(host), wide(&path), wide("GET"));
         // SAFETY: terminated strings that outlive the calls; handles closed by `Handle`.
         unsafe {
             let session = Handle(WinHttpOpen(
@@ -350,6 +367,27 @@ mod tests {
         assert_eq!(r.commit, "1a2b3c4");
         assert_eq!(r.url, "https://x/8");
         assert_eq!(r.size, 8);
+    }
+
+    /// A release under the new name, and one that carries both names: ReVIve's installer wins.
+    #[test]
+    fn revive_installers_are_taken_before_victoryx_ones() {
+        let both = serde_json::json!([
+            { "tag_name": "2026.12.10-r10", "draft": false, "assets": [
+                { "name": "VictoryX-AMD-2026.12.10-r10-bbbbbbb.msi", "browser_download_url": "https://x/v", "size": 3 },
+                { "name": "ReVIve-AMD-diagnostic-2026.12.10-r10-bbbbbbb.zip", "browser_download_url": "https://x/d", "size": 2 },
+                { "name": "ReVIve-AMD-2026.12.10-r10-bbbbbbb.msi", "browser_download_url": "https://x/r", "size": 4 } ] }
+        ]);
+        let r = newest(&both).unwrap();
+        assert_eq!(r.setup_name, "ReVIve-AMD-2026.12.10-r10-bbbbbbb.msi");
+        assert_eq!((r.url.as_str(), r.commit.as_str()), ("https://x/r", "bbbbbbb"));
+        let mut only_new = list();
+        only_new[1]["assets"][2]["name"] = "ReVIve-AMD-2026.12.09-r8-1a2b3c4.msi".into();
+        assert_eq!(newest(&only_new).unwrap().url, "https://x/8");
+        // Some other installer is not one of ours.
+        let other = serde_json::json!([{ "tag_name": "x", "assets": [
+            { "name": "Something-2026-1a2b3c4.msi", "browser_download_url": "https://x/o", "size": 1 } ] }]);
+        assert!(newest(&other).is_none());
     }
 
     #[test]

@@ -5,13 +5,13 @@ body:
   - type: markdown
     attributes:
       value: |
-        ![VictoryX](https://img.shields.io/badge/V%20I%20C%20T%20O%20R%20Y%20X-Performance%20report-E21224?style=for-the-badge)
+        ![ReVIve](https://img.shields.io/badge/R%20E%20V%20I%20V%20E-Performance%20report-FF1A27?style=for-the-badge)
 
         Numbers make a performance report useful: say how they were measured, over how long, and compare like with like (same place, same settings). Label estimates as estimates. Keep it title-neutral.
   - type: input
     id: version
     attributes:
-      label: VictoryX version
+      label: ReVIve version
       placeholder: dev-2026.12.08-53-703a620
     validations:
       required: true

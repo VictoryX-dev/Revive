@@ -3,14 +3,15 @@ name = "victoryx"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "VictoryX Launcher: a desktop launcher for the VictoryX runtime"
+description = "Project ReVIve launcher: a desktop launcher for the ReVIve runtime"
 publish = false
 
 # Its own workspace: deliberately not a member of runtime/'s.
 [workspace]
 
+# The package keeps its crate name; the executable is revive.exe.
 [[bin]]
-name = "victoryx"
+name = "revive"
 path = "src/main.rs"
 
 [dependencies]

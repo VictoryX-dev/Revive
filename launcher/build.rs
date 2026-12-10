@@ -1,7 +1,7 @@
-//! The launcher executable's icon (the VictoryX mark, rendered from src/mark.rs): written
+//! The launcher executable's icon (the ReVIve emblem on a tile, rendered by src/mark.rs): written
 //! as a compiled Windows resource (.res) that the MSVC linker takes as it is. No resource
-//! compiler and no committed picture: the icon is drawn here from the same polygons the
-//! launcher draws.
+//! compiler and no committed icon file: the icon is drawn here from the same emblem bitmap
+//! (assets/raw/revive-logo-256.rgba) the launcher draws.
 
 #[path = "src/mark.rs"]
 #[allow(dead_code)]
@@ -18,6 +18,7 @@ const RT_GROUP_ICON: u16 = 14;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/mark.rs");
+    println!("cargo:rerun-if-changed=../assets/raw/revive-logo-256.rgba");
     // settings::build_text and the update check read them (package.ps1 sets them).
     println!("cargo:rerun-if-env-changed=VICTORYX_VERSION");
     println!("cargo:rerun-if-env-changed=VICTORYX_COMMIT");
@@ -28,8 +29,8 @@ fn main() {
     }
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let icons: Vec<(u16, Vec<u8>)> = SIZES.iter().enumerate().map(|(i, &s)| (i as u16 + 1, icon_image(s))).collect();
-    let launcher = write_res(&out.join("victoryx.res"), &icons);
-    println!("cargo:rustc-link-arg-bin=victoryx={}", launcher.display());
+    let launcher = write_res(&out.join("revive.res"), &icons);
+    println!("cargo:rustc-link-arg-bin=revive={}", launcher.display());
 }
 
 /// One icon image as an icon resource holds it: a 32-bit DIB (height doubled for the mask),

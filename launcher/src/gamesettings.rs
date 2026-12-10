@@ -261,9 +261,9 @@ pub const START_OPTIONS: &[StartOption] = &[
     StartOption {
         key: "style",
         label: "Menu look",
-        help: "The look of the menu over the game (F10): VictoryX's, or the classic panel. The launcher writes \
-               the VictoryX look when the file has none.",
-        values: &[("new", "VictoryX"), ("classic", "classic")],
+        help: "The look of the menu over the game (F10): ReVIve's, or the classic panel. The launcher writes \
+               the ReVIve look when the file has none.",
+        values: &[("new", "ReVIve"), ("classic", "classic")],
         default: "classic",
         keep: true,
         first: None,
@@ -271,7 +271,7 @@ pub const START_OPTIONS: &[StartOption] = &[
     StartOption {
         key: "see",
         label: "Menu see-through",
-        help: "How much of the game shows through the VictoryX look's background, in percent.",
+        help: "How much of the game shows through the ReVIve look's background, in percent.",
         values: &[
             ("0", "0%"),
             ("10", "10%"),
@@ -290,7 +290,7 @@ pub const START_OPTIONS: &[StartOption] = &[
     StartOption {
         key: "text",
         label: "Menu text size",
-        help: "The size of the VictoryX look's text.",
+        help: "The size of the ReVIve look's text.",
         values: &[
             ("small", "small"),
             ("medium", "medium"),
@@ -406,7 +406,7 @@ pub const START_OPTIONS: &[StartOption] = &[
     StartOption {
         key: "mfg_unlocker",
         label: "MFG unlocker",
-        help: "Loads winmm.dll from mfg\\ beside victory.exe before DLSS starts, to unlock DLSS frame generation on \
+        help: "Loads winmm.dll from mfg\\ beside revive-runtime.exe before DLSS starts, to unlock DLSS frame generation on \
                RTX 30 cards.",
         values: OFF_ON,
         default: "0",
@@ -417,7 +417,7 @@ pub const START_OPTIONS: &[StartOption] = &[
         key: "fg_backend",
         label: "Frame generation pacing",
         help: "Who presents and paces DLSS's generated frames: the runtime's own pacer, or NVIDIA Streamline \
-               (its DLLs in a streamline folder beside victory.exe). NVIDIA cards only.",
+               (its DLLs in a streamline folder beside revive-runtime.exe). NVIDIA cards only.",
         values: &[("ngx", "own"), ("streamline", "Streamline")],
         default: "ngx",
         keep: false,
@@ -503,7 +503,7 @@ pub fn menu_path(data: &Path) -> PathBuf {
     crate::gamedata::menu_style_ini(data)
 }
 
-/// `style = new` (the VictoryX look of the F10 menu) when the menu's file has no style yet.
+/// `style = new` (the ReVIve look of the F10 menu) when the menu's file has no style yet.
 pub fn ensure_new_style(data: &Path) -> std::io::Result<bool> {
     let path = menu_path(data);
     let mut ini = Ini::load(&path);

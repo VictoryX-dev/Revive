@@ -48,7 +48,7 @@ $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
 
 $assets = @(Get-ChildItem $PackageDir -File | Where-Object { $_.Name -match '\.zip$|\.msi$|\.sha256$|^SHA256SUMS\.txt$' } | ForEach-Object FullName)
 if ($assets.Count -lt 3) { throw "too few assets in $PackageDir" }
-$title = if ($Channel -eq 'dev') { "VictoryX development build $Tag" } else { "VictoryX $Tag" }
+$title = if ($Channel -eq 'dev') { "Project ReVIve development build $Tag" } else { "Project ReVIve $Tag" }
 gh release view $Tag --repo $Repository *> $null
 if ($LASTEXITCODE -eq 0) {
     gh release upload $Tag --repo $Repository --clobber @assets

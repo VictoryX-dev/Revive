@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
-/// The runtime as the package ships it: the runtime exe.
-pub const RUNTIME_EXE: &str = "victory.exe";
-/// The runtime's own name, as a source tree builds it.
-pub const RUNTIME_EXE_DEV: &str = "victory.exe";
+/// The runtime as the package ships it and a source tree builds it (`cargo build -p victory`).
+pub const RUNTIME_EXE: &str = "revive-runtime.exe";
+/// The runtime's earlier name (VictoryX's packages, older source trees): looked for after [`RUNTIME_EXE`],
+/// so that a folder with either works.
+pub const RUNTIME_EXE_OLD: &str = "victory.exe";
 /// What the runtime loads FidelityFX through (`VICTORYX_FSR_PATH`'s folder).
 pub const FSR_LOADER_DLL: &str = "amd_fidelityfx_loader_dx12.dll";
 pub const FSR_UPSCALER_DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
@@ -326,7 +327,7 @@ pub fn build_text() -> String {
     }
 }
 
-/// The Telegram channel of VictoryX's updates.
+/// The Telegram channel of the project's updates (its address keeps the earlier name).
 pub const TELEGRAM_CHANNEL: &str = "https://t.me/victoryx_updates";
 
 /// Opens `url` in the default browser (Explorer hands it on).
@@ -371,7 +372,13 @@ impl UserSettings {
 
     /// The settings with every unset path filled in by discovery.
     pub fn resolved_paths(&self) -> ResolvedPaths {
-        let runtime_exe = chosen(&self.runtime_exe).or_else(|| discover_runtimes().into_iter().next());
+        // A chosen runtime that is gone (an update moved the package to ReVIve's folder, or
+        // victory.exe became revive-runtime.exe) gives way to one found; with none found it
+        // stays, so that its check says what is missing.
+        let runtime_exe = match chosen(&self.runtime_exe) {
+            Some(p) if p.is_file() => Some(p),
+            picked => discover_runtimes().into_iter().next().or(picked),
+        };
         let beside = runtime_exe.as_deref().and_then(Path::parent).map(Path::to_path_buf);
         ResolvedPaths {
             game_exe: chosen(&self.game_exe).or_else(discover_game_exe),
@@ -450,20 +457,20 @@ pub fn check_game_exe(p: Option<&Path>) -> Check {
     }
 }
 
-/// The runtime exe, and what its `--version` said when it was asked (`victoryx-runtime <version>`).
+/// The runtime exe, and what its `--version` said when it was asked (`revive-runtime <version>`).
 pub fn check_runtime_exe(p: Option<&Path>, version: Option<&str>) -> Check {
     match p {
         None => Check::Bad(format!(
-            "no {RUNTIME_EXE} beside the launcher (or runtime\\target\\release\\{RUNTIME_EXE_DEV} in a source tree): pick it"
+            "no {RUNTIME_EXE} beside the launcher (or runtime\\target\\release\\{RUNTIME_EXE} in a source tree): pick it"
         )),
         Some(p) if !p.is_file() => Check::Bad(format!("{} does not exist", p.display())),
         Some(_) if version.is_some_and(|v| !is_vx_runtime_version(v)) => Check::Bad(format!(
-            "not the VictoryX runtime (its --version says \"{}\"): an older VictoryX runtime does not take these settings",
+            "not the ReVIve runtime (its --version says \"{}\"): an older runtime does not take these settings",
             version.unwrap_or_default().trim()
         )),
         Some(p)
             if p.file_name()
-                .is_some_and(|n| !n.eq_ignore_ascii_case(RUNTIME_EXE) && !n.eq_ignore_ascii_case(RUNTIME_EXE_DEV)) =>
+                .is_some_and(|n| !n.eq_ignore_ascii_case(RUNTIME_EXE) && !n.eq_ignore_ascii_case(RUNTIME_EXE_OLD)) =>
         {
             Check::Warn(format!("not named {RUNTIME_EXE}"))
         }
@@ -487,10 +494,12 @@ pub fn runtime_shaders(runtime_exe: &Path) -> Option<PathBuf> {
         .find(|d| d.is_dir())
 }
 
-/// `victoryx-runtime <version>`, as clap prints the runtime's `--version`.
+/// `revive-runtime <version>` (or `victoryx-runtime <version>`, the same runtime before the rename),
+/// as clap prints the runtime's `--version`.
 pub fn is_vx_runtime_version(v: &str) -> bool {
     v.lines()
-        .any(|l| l.trim_start().to_ascii_lowercase().starts_with("victoryx-runtime "))
+        .map(|l| l.trim_start().to_ascii_lowercase())
+        .any(|l| l.starts_with("revive-runtime ") || l.starts_with("victoryx-runtime "))
 }
 
 /// The FidelityFX folder: what the runtime loads (the loader), and the
@@ -511,7 +520,7 @@ pub fn check_fidelityfx(p: Option<&Path>) -> FsrCheck {
     };
     let Some(p) = p else {
         return none(Check::Warn(
-            "no fidelityfx\\ (or fsr\\) folder beside victory.exe: FSR is not offered in the game menu".into(),
+            "no fidelityfx\\ (or fsr\\) folder beside the runtime: FSR is not offered in the game menu".into(),
         ));
     };
     if !p.is_dir() {
@@ -540,7 +549,7 @@ pub fn check_fidelityfx(p: Option<&Path>) -> FsrCheck {
 pub fn check_dlss(p: Option<&Path>) -> (Check, bool) {
     let Some(p) = p else {
         return (
-            Check::Warn("no dlss\\ folder beside victory.exe: DLSS is not offered in the game menu".into()),
+            Check::Warn("no dlss\\ folder beside the runtime: DLSS is not offered in the game menu".into()),
             false,
         );
     };
@@ -568,11 +577,11 @@ pub fn check_dir(p: &Path) -> Check {
 // ---------------------------------------------------------------------------
 // Discovery.
 
-/// Known places, most preferred first: `victory.exe` beside the launcher (the
+/// Known places, most preferred first: `revive-runtime.exe`, then `victory.exe`, beside the launcher (the
 /// package), then a source tree's builds found by walking up from the
 /// launcher's exe and the working directory, release before diag.
 pub fn runtime_candidates() -> Vec<PathBuf> {
-    let beside = exe_dir().map(|d| d.join(RUNTIME_EXE));
+    let beside = exe_dir().map(|d| [d.join(RUNTIME_EXE), d.join(RUNTIME_EXE_OLD)]);
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut walk = |start: Option<PathBuf>| {
         let mut at = start;
@@ -583,10 +592,10 @@ pub fn runtime_candidates() -> Vec<PathBuf> {
     };
     walk(exe_dir());
     walk(std::env::current_dir().ok());
-    let mut out: Vec<PathBuf> = beside.into_iter().collect();
+    let mut out: Vec<PathBuf> = beside.into_iter().flatten().collect();
     for root in roots {
         for build in ["release", "diag"] {
-            for name in [RUNTIME_EXE_DEV, RUNTIME_EXE] {
+            for name in [RUNTIME_EXE, RUNTIME_EXE_OLD] {
                 let p = root.join("target").join(build).join(name);
                 if !out.contains(&p) {
                     out.push(p);
@@ -633,7 +642,7 @@ pub fn discover_dlss(runtime_dir: Option<&Path>) -> Option<PathBuf> {
     runtime_dir.map(|d| d.join("dlss")).filter(|d| d.is_dir())
 }
 
-/// The folder victoryx.exe runs from.
+/// The folder revive.exe runs from.
 pub fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
@@ -711,10 +720,10 @@ mod tests {
         assert_eq!(runtime_shaders(&exe), None);
         std::fs::create_dir_all(pkg.join("shader-replace")).unwrap();
         assert_eq!(runtime_shaders(&exe), Some(pkg.join("shader-replace")));
-        // A source tree's build: runtime\target\release\victory.exe; build.rs writes
+        // A source tree's build: runtime\target\release\revive-runtime.exe; build.rs writes
         // runtime\target\shader-replace.
         let target = d.join("runtime").join("target");
-        let dev = target.join("release").join(RUNTIME_EXE_DEV);
+        let dev = target.join("release").join(RUNTIME_EXE);
         std::fs::create_dir_all(target.join("release")).unwrap();
         assert_eq!(runtime_shaders(&dev), None);
         std::fs::create_dir_all(target.join("shader-replace")).unwrap();
@@ -729,7 +738,9 @@ mod tests {
     }
 
     #[test]
-    fn runtime_check_wants_victoryx() {
+    fn runtime_check_wants_revive_or_victoryx() {
+        assert!(is_vx_runtime_version("revive-runtime 1.2.0\n"));
+        assert!(is_vx_runtime_version("ReVIve-Runtime 1.2.0"));
         assert!(is_vx_runtime_version("victoryx-runtime 1.1.6\n"));
         assert!(!is_vx_runtime_version("victory 0.1.0"));
         let me = std::env::current_exe().unwrap();
