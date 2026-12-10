@@ -217,9 +217,9 @@ struct Heap {
 /// lock again and goes on from that range ([`written`], [`fill`]).
 /// Maximum single announcement size buffered in the CPU coalescing batch
 /// before flushing directly to upload staging.
-const PENDING_MAX_SPAN: usize = 64 << 10;
+const PENDING_MAX_SPAN: usize = 512 << 10;
 /// Maximum buffered CPU bytes in `PendingBatch` before forcing a flush.
-const PENDING_MAX_BYTES: usize = 8 << 20;
+const PENDING_MAX_BYTES: usize = 16 << 20;
 /// Maximum buffered span count in `PendingBatch` before forcing a flush.
 const PENDING_MAX_SPANS: usize = 32_768;
 

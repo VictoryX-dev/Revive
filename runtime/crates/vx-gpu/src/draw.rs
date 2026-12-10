@@ -6922,8 +6922,11 @@ impl State {
         let exempt = based
             .and(p.stages.first())
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+        let native_large_1d = based.is_some()
+            && exempt.is_none()
+            && crate::host::host().is_some_and(|h| crate::byteviews::skip_indirect_split(&h.device));
         let parts = based
-            .filter(|_| exempt.is_none())
+            .filter(|_| exempt.is_none() && !native_large_1d)
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));

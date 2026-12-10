@@ -1255,7 +1255,7 @@ void comp_main()
                                         if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                            RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                            RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                             rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _800, rq_ray);
                                             while (rq.Proceed())
                                             {
@@ -1762,8 +1762,8 @@ void comp_main()
                                                                 uint _8484 = asuint(asfloat(view_shifts.Load<uint>((_8416 >> 2u) * 4 + 0)));
                                                                 uint _8485 = _8478 + _8484;
                                                                 uint _8493 = asuint(asfloat(_hb_8412.Load<uint>((min(((_8485 < _8484) ? _8478 : _8485), 2147483584u) >> 2u) * 4 + 0)));
-                                                                float _8498 = float(int(uint(int((_8493 & 65535u) << 16u) >> int(16u)))) / 32767.0f;
-                                                                float _8505 = float(int(uint(int(((_8493 >> 16u) & 65535u) << 16u) >> int(16u)))) / 32767.0f;
+                                                                float _8498 = float(int(uint(int((_8493 & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
+                                                                float _8505 = float(int(uint(int(((_8493 >> 16u) & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
                                                                 uint _8507 = 124u + _8484;
                                                                 float _8514 = asfloat(_hb_8412.Load<uint>((((_8507 < _8484) ? 124u : _8507) >> 2u) * 4 + 0));
                                                                 float _8516 = _8514 * max(_8498, -1.0f);
@@ -1803,8 +1803,8 @@ void comp_main()
                                                                 uint _8554 = asuint(asfloat(view_shifts.Load<uint>((_8416 >> 2u) * 4 + 0)));
                                                                 uint _8555 = _8526 + _8554;
                                                                 uint _8563 = asuint(asfloat(_hb_8412.Load<uint>((((_8555 < _8554) ? _8526 : _8555) >> 2u) * 4 + 0)));
-                                                                float _8568 = float(int(uint(int((_8563 & 65535u) << 16u) >> int(16u)))) / 32767.0f;
-                                                                float _8575 = float(int(uint(int(((_8563 >> 16u) & 65535u) << 16u) >> int(16u)))) / 32767.0f;
+                                                                float _8568 = float(int(uint(int((_8563 & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
+                                                                float _8575 = float(int(uint(int(((_8563 >> 16u) & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
                                                                 uint _8577 = 124u + _8554;
                                                                 float _8584 = asfloat(_hb_8412.Load<uint>((((_8577 < _8554) ? 124u : _8577) >> 2u) * 4 + 0));
                                                                 float _8586 = _8584 * max(_8568, -1.0f);
@@ -1842,8 +1842,8 @@ void comp_main()
                                                                 uint _8624 = asuint(asfloat(view_shifts.Load<uint>((_8416 >> 2u) * 4 + 0)));
                                                                 uint _8625 = _8618 + _8624;
                                                                 uint _8633 = asuint(asfloat(_hb_8412.Load<uint>((min(((_8625 < _8624) ? _8618 : _8625), 2147483584u) >> 2u) * 4 + 0)));
-                                                                float _8638 = float(int(uint(int((_8633 & 65535u) << 16u) >> int(16u)))) / 32767.0f;
-                                                                float _8645 = float(int(uint(int(((_8633 >> 16u) & 65535u) << 16u) >> int(16u)))) / 32767.0f;
+                                                                float _8638 = float(int(uint(int((_8633 & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
+                                                                float _8645 = float(int(uint(int(((_8633 >> 16u) & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
                                                                 uint _8647 = 124u + _8624;
                                                                 float _8654 = asfloat(_hb_8412.Load<uint>((((_8647 < _8624) ? 124u : _8647) >> 2u) * 4 + 0));
                                                                 float _8655 = _8654 * max(_8638, -1.0f);
@@ -4067,7 +4067,7 @@ void comp_main()
                                         if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                            RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                            RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                             rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _800, rq_ray);
                                             while (rq.Proceed())
                                             {
@@ -4332,8 +4332,8 @@ void comp_main()
                                                                     uint _3708 = asuint(asfloat(view_shifts.Load<uint>((_3640 >> 2u) * 4 + 0)));
                                                                     uint _3709 = _3702 + _3708;
                                                                     uint _3717 = asuint(asfloat(_hb_3636.Load<uint>((min(((_3709 < _3708) ? _3702 : _3709), 2147483584u) >> 2u) * 4 + 0)));
-                                                                    float _3722 = float(int(uint(int((_3717 & 65535u) << 16u) >> int(16u)))) / 32767.0f;
-                                                                    float _3730 = float(int(uint(int(((_3717 >> 16u) & 65535u) << 16u) >> int(16u)))) / 32767.0f;
+                                                                    float _3722 = float(int(uint(int((_3717 & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
+                                                                    float _3730 = float(int(uint(int(((_3717 >> 16u) & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
                                                                     uint _3732 = 124u + _3708;
                                                                     float _3740 = asfloat(_hb_3636.Load<uint>((((_3732 < _3708) ? 124u : _3732) >> 2u) * 4 + 0));
                                                                     float _3742 = _3740 * max(_3722, -1.0f);
@@ -4373,8 +4373,8 @@ void comp_main()
                                                                     uint _3780 = asuint(asfloat(view_shifts.Load<uint>((_3640 >> 2u) * 4 + 0)));
                                                                     uint _3781 = _3774 + _3780;
                                                                     uint _3789 = asuint(asfloat(_hb_3636.Load<uint>((min(((_3781 < _3780) ? _3774 : _3781), 2147483584u) >> 2u) * 4 + 0)));
-                                                                    float _3794 = float(int(uint(int((_3789 & 65535u) << 16u) >> int(16u)))) / 32767.0f;
-                                                                    float _3801 = float(int(uint(int(((_3789 >> 16u) & 65535u) << 16u) >> int(16u)))) / 32767.0f;
+                                                                    float _3794 = float(int(uint(int((_3789 & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
+                                                                    float _3801 = float(int(uint(int(((_3789 >> 16u) & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
                                                                     uint _3803 = 124u + _3780;
                                                                     float _3810 = asfloat(_hb_3636.Load<uint>((((_3803 < _3780) ? 124u : _3803) >> 2u) * 4 + 0));
                                                                     float _3812 = _3810 * max(_3794, -1.0f);
@@ -4412,8 +4412,8 @@ void comp_main()
                                                                     uint _3850 = asuint(asfloat(view_shifts.Load<uint>((_3640 >> 2u) * 4 + 0)));
                                                                     uint _3851 = _3822 + _3850;
                                                                     uint _3859 = asuint(asfloat(_hb_3636.Load<uint>((((_3851 < _3850) ? _3822 : _3851) >> 2u) * 4 + 0)));
-                                                                    float _3864 = float(int(uint(int((_3859 & 65535u) << 16u) >> int(16u)))) / 32767.0f;
-                                                                    float _3871 = float(int(uint(int(((_3859 >> 16u) & 65535u) << 16u) >> int(16u)))) / 32767.0f;
+                                                                    float _3864 = float(int(uint(int((_3859 & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
+                                                                    float _3871 = float(int(uint(int(((_3859 >> 16u) & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
                                                                     uint _3873 = 124u + _3850;
                                                                     float _3880 = asfloat(_hb_3636.Load<uint>((((_3873 < _3850) ? 124u : _3873) >> 2u) * 4 + 0));
                                                                     float _3881 = _3880 * max(_3864, -1.0f);
@@ -7786,7 +7786,7 @@ void comp_main()
                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq;
+                                                RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                 rq.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
                                                 while (rq.Proceed())
                                                 {
