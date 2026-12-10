@@ -1,12 +1,12 @@
 <div align="center">
 
-# V I C T O R Y X
+# R E V I V E
 
 ### {{TITLE}}
 
-![Build](https://img.shields.io/badge/Build-{{BADGE_VERSION}}-E21224?style=for-the-badge)
+![Build](https://img.shields.io/badge/Build-{{BADGE_VERSION}}-FF1A27?style=for-the-badge)
 ![Channel](https://img.shields.io/badge/Channel-{{BADGE_CHANNEL}}-{{CHANNEL_COLOUR}}?style=for-the-badge)
-![Platform](https://img.shields.io/badge/Platform-Windows%20x64-E21224?style=for-the-badge)
+![Platform](https://img.shields.io/badge/Platform-Windows%20x64-FF1A27?style=for-the-badge)
 
 </div>
 
@@ -48,9 +48,11 @@
 
 | File | Contents |
 | :--- | :--- |
-| `VictoryX-AMD-{{STEM}}.msi` | Windows Installer package (recommended; per-user install with shortcuts, Apps integration, and launcher self-updates) |
-| `VictoryX-AMD-{{STEM}}.zip` | Release build (portable archive) |
-| `VictoryX-AMD-diagnostic-{{STEM}}.zip` | Diagnostics build (more logging and debugging switches; slower) |
+| `ReVIve-AMD-{{STEM}}.msi` | Windows Installer package (recommended; per-user install with shortcuts, Apps integration, and launcher self-updates) |
+| `ReVIve-AMD-{{STEM}}.zip` | Release build (portable archive) |
+| `ReVIve-AMD-diagnostic-{{STEM}}.zip` | Diagnostics build (more logging and debugging switches; slower) |
+
+Coming from VictoryX: the `.msi` installs over it and replaces it, shortcuts included (the launcher is now `revive.exe`, the runtime `revive-runtime.exe`). Settings, saves and the pipeline cache in `%LOCALAPPDATA%\VictoryX` stay where they are.
 
 {{THIRD_PARTY}}
 
@@ -62,4 +64,4 @@
 
 Verify on Windows: `Get-FileHash <file> -Algorithm SHA256`.
 
-No game files, console firmware or keys are included or ever distributed. VictoryX is licensed under the GNU General Public License v3.0 or later; each package carries the licence, the notices and the exact source of the build.
+No game files, console firmware or keys are included or ever distributed. Project ReVIve is licensed under the GNU General Public License v3.0 or later; each package carries the licence, the notices and the exact source of the build.

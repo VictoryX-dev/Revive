@@ -1,4 +1,4 @@
-# VictoryX continuous integration. Every check runs a script that runs the
+# Project ReVIve continuous integration. Every check runs a script that runs the
 # same way locally (scripts/ci.ps1, scripts/check-restricted.ps1,
 # scripts/build-release.ps1); what is gated and which tests are quarantined is
 # in .github/ci-exceptions.psd1. The job names below are the required status
@@ -430,7 +430,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.nuget/packages
-          key: nuget-msi-v1-${{ runner.os }}-${{ hashFiles('packaging/msi/VictoryX.wixproj') }}
+          key: nuget-msi-v1-${{ runner.os }}-${{ hashFiles('packaging/msi/ReVIve.wixproj') }}
       - name: Cache compiled replacement shaders
         id: shaders-cache
         if: needs.changes.outputs.package == 'true'
