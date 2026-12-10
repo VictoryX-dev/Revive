@@ -1492,4 +1492,246 @@ mod gpu {
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
     }
+
+    /// SMEM `s_buffer_load_dwordx4 s[dst:dst+3], s[srsrc:srsrc+3], 0` (soffset = null).
+    const fn s_buffer_load_dwordx4(dst: u8, srsrc: u8) -> [u32; 2] {
+        [0x3D << 26 | 0x0A << 18 | (dst as u32) << 6 | (srsrc as u32 >> 1), 125 << 25]
+    }
+
+    /// Programs that pick buffers from the view heap by computed index
+    /// (`BatchCullMeshlets` pattern: `s_load_dwordx4` from `ResourceHeap` then
+    /// `s_buffer_load_dwordx4`) must:
+    /// - emit 4 scalar `rawBufferLoad.f32` calls when `view_shift` is active
+    ///   (no multi-dword wrap past 2^32 missing `shift`),
+    /// - return 0 without faulting when `SLOT_STRIDES[slot] == 0` and the slot
+    ///   holds a live 2D Texture `T#` (on AMD RDNA, reading a `T#` as a `V#`
+    ///   interprets `T#.WORD0 = texture_va >> 8` as a base address and faults),
+    /// - read the CBV when `SLOT_STRIDES[slot] == VIEW_CONSTANT`,
+    /// - read the raw buffer SRV when `SLOT_STRIDES[slot] & VIEW_STRIDE_BITS != 0`.
+    #[test]
+    fn smem_heap_load_skips_live_texture_and_reads_cbv_and_raw_buffer() {
+        use super::super::{SLOT_STRIDES, VIEW_CONSTANT};
+
+        // s7 = 0 (heap high dword), s[12:15] = heap[s3], s[16:19] = s_buffer_load_dwordx4(s[12:15], 0),
+        // v0 = s16 (stored by build_cs epilogue into output slot 0).
+        let mut body = vec![s_mov_b32(7, 0x80)];
+        body.extend(s_load_dwordx4_at(12, 6, 3));
+        body.extend(s_buffer_load_dwordx4(16, 12));
+        body.push(vop1(0x001, 0, sgpr(16)));
+
+        let (shader, ops) = super::super::shader::recording(|| build_cs(&body, true));
+        // ResourceHeap always reads SLOT_SHIFTS (`shift.is_some()`), so s_buffer_load_dwordx4
+        // must emit 4 scalar rawBufferLoad.f32 calls (plus 2 for SLOT_STRIDES/SLOT_SHIFTS).
+        let raw_loads = ops.iter().filter(|o| o.as_str() == "rawBufferLoad.f32").count();
+        assert!(raw_loads >= 6, "expected scalarized rawBufferLoad.f32 on shifted ResourceHeap: {ops:?}");
+
+        let Ok(host) = Host::new() else {
+            return;
+        };
+        let (root, pso) = host.compute_pipeline(&shader).expect("compute_pipeline");
+        let device = &host.device;
+        // SAFETY: valid D3D12 objects, all kept alive until GPU fence completes.
+        let results = unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("CreateCommandQueue");
+            let alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("CreateCommandAllocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("CreateCommandList");
+
+            let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let back = buffer(device, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut p = std::ptr::null_mut();
+            zeros.Map(0, None, Some(&mut p)).expect("map zeros");
+            std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
+            zeros.Unmap(0, None);
+
+            // Live 2D Texture (`T#`) for slot 1.
+            let tex_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let tex_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 256,
+                Height: 256,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                ..Default::default()
+            };
+            let mut tex: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &tex_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &tex_desc,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    None,
+                    &mut tex,
+                )
+                .expect("CreateCommittedResource tex");
+            let tex = tex.expect("tex");
+
+            // CBV buffer for slot 2 (0xCAFE_BABE) and Raw SRV buffer for slot 3 (0xDEAD_BEEF).
+            let cbv_buf = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            cbv_buf.Map(0, None, Some(&mut p)).expect("map cbv");
+            std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+            p.cast::<u32>().write(0xCAFE_BABE);
+            cbv_buf.Unmap(0, None);
+
+            let raw_buf = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            raw_buf.Map(0, None, Some(&mut p)).expect("map raw");
+            std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+            p.cast::<u32>().write(0xDEAD_BEEF);
+            raw_buf.Unmap(0, None);
+
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 16,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .expect("CreateDescriptorHeap");
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+            let out_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: 64,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            device.CreateUnorderedAccessView(&target, None, Some(&out_uav), cpu);
+
+            // Slot 1: live Texture2D SRV (T#), SLOT_STRIDES[1] = 0.
+            let tex_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                },
+            };
+            device.CreateShaderResourceView(
+                &tex,
+                Some(&tex_srv),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step },
+            );
+
+            // Slot 2: CBV, SLOT_STRIDES[2] = VIEW_CONSTANT.
+            let cbv_desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                BufferLocation: cbv_buf.GetGPUVirtualAddress(),
+                SizeInBytes: 256,
+            };
+            device.CreateConstantBufferView(Some(&cbv_desc), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + 2 * step });
+
+            // Slot 3: Raw Buffer SRV, SLOT_STRIDES[3] = 16.
+            let raw_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 0,
+                        NumElements: 64,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            device.CreateShaderResourceView(
+                &raw_buf,
+                Some(&raw_srv),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + 3 * step },
+            );
+
+            let strides = buffer(device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            strides.Map(0, None, Some(&mut p)).expect("map strides");
+            std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
+            p.cast::<u32>().add(1).write(0); // live texture T#
+            p.cast::<u32>().add(2).write(VIEW_CONSTANT); // CBV
+            p.cast::<u32>().add(3).write(16); // raw buffer SRV
+            strides.Unmap(0, None);
+
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            let mut views: Vec<(u8, u8)> = shader
+                .root_cbvs
+                .iter()
+                .map(|&r| (r, 0))
+                .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                .collect();
+            views.sort_unstable();
+            views.dedup();
+            let zero_va = zeros.GetGPUVirtualAddress();
+            for (k, &(slot, kind)) in views.iter().enumerate() {
+                let param = 1 + k as u32;
+                match kind {
+                    0 => list.SetComputeRootConstantBufferView(param, zero_va),
+                    1 if slot == SLOT_STRIDES => {
+                        list.SetComputeRootShaderResourceView(param, strides.GetGPUVirtualAddress())
+                    }
+                    1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                    _ => list.SetComputeRootUnorderedAccessView(param, zero_va),
+                }
+            }
+
+            let dwords = shader.user_data_dwords().max(1) as usize;
+            let cases = [[0u32, 0, 0, 32 * 1], [0, 0, 0, 32 * 2], [0, 0, 0, 32 * 3]];
+            for (i, case) in cases.iter().enumerate() {
+                let mut ud = vec![0u32; dwords];
+                for u in &shader.user_data {
+                    ud[u.index as usize] = match (u.root, u.slot) {
+                        (RootType::Constants, 0) => case[u.dword as usize],
+                        (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
+                        other => panic!("unexpected user data {other:?}"),
+                    };
+                }
+                list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[transition(
+                    &target,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyBufferRegion(&back, 4 * i as u64, &target, 0, 4);
+                list.ResourceBarrier(&[transition(
+                    &target,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
+            list.Close().expect("Close");
+            queue.ExecuteCommandLists(&[Some(list.cast().expect("cast"))]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            queue.Signal(&fence, 1).expect("Signal");
+            while fence.GetCompletedValue() < 1 {
+                if let Err(e) = device.GetDeviceRemovedReason() {
+                    panic!("device removed (T#-as-V# page fault regression!): {e}");
+                }
+                std::thread::yield_now();
+            }
+            back.Map(0, None, Some(&mut p)).expect("map back");
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), 3).to_vec();
+            back.Unmap(0, None);
+            out
+        };
+
+        assert_eq!(results[0], 0, "live Texture2D T# slot (stride == 0) must return 0 without faulting");
+        assert_eq!(results[1], 0xCAFE_BABE, "CBV slot (VIEW_CONSTANT) must return CBV payload");
+        assert_eq!(results[2], 0xDEAD_BEEF, "Raw buffer SRV slot (stride == 16) must return buffer payload");
+    }
 }
