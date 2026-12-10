@@ -1,12 +1,12 @@
 <div align="center">
 
-# V I C T O R Y X
+# R E V I V E
 
 ### Development and testing
 
-![Rust](https://img.shields.io/badge/Rust-1.98.1-E21224?style=for-the-badge&logo=rust&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-1.98.1-FF1A27?style=for-the-badge&logo=rust&logoColor=white)
 ![Tests](https://img.shields.io/badge/Fixtures-Synthetic%20Only-22A06B?style=for-the-badge)
-![Windows](https://img.shields.io/badge/Platform-Windows%20x64-E21224?style=for-the-badge)
+![Windows](https://img.shields.io/badge/Platform-Windows%20x64-FF1A27?style=for-the-badge)
 
 </div>
 

@@ -2,7 +2,7 @@
 
 # Roadmap
 
-![Status](https://img.shields.io/badge/Phase-Active%20Optimization-E21224?style=for-the-badge)
+![Status](https://img.shields.io/badge/Phase-Active%20Optimization-FF1A27?style=for-the-badge)
 ![Evidence](https://img.shields.io/badge/Policy-Measured%20vs%20Targets-F59E0B?style=for-the-badge)
 
 </div>
@@ -38,7 +38,7 @@ This roadmap separates **achieved milestones** from **engineering targets**. Tar
 - [x] 🟡 Emulation of console AMD-only CPU instructions for Intel CPUs (`console_insn.rs`, `crash.rs`; wider validation needed).
 
 ### Launcher, input, packaging & CI
-- [x] 🟢 Redesigned black/red/white desktop launcher (`victoryx.exe`): game poster, PLAY / CLOSE GAME, ★ Best preset, Recommended for my PC, Fix Problems, anonymized report zip, full F10/F9 parity.
+- [x] 🟢 Redesigned black/red/white desktop launcher (`revive.exe`): game poster, PLAY / CLOSE GAME, ★ Best preset, Recommended for my PC, Fix Problems, anonymized report zip, full F10/F9 parity.
 - [x] 🟢 DualSense/DualShock 4 native HID (adaptive triggers, light bar, haptics) coexisting with `SDL3.dll` (Switch Pro, 8BitDo, generic pads).
 - [x] 🟢 Standard Windows Installer (`.msi`, WiX Toolset v5) with per-user install, shortcuts, Apps integration, `msiexec` CLI support, and in-launcher GitHub self-updates.
 - [x] 🟢 Automated development pre-releases (`dev-…`) on every merge to `main` (`.github/workflows/release.yml`).

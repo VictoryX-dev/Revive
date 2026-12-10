@@ -1,10 +1,10 @@
 <div align="center">
 
-# V I C T O R Y X
+# R E V I V E
 
 ### Repository governance
 
-![Settings](https://img.shields.io/badge/Settings-Checklist-E21224?style=for-the-badge)
+![Settings](https://img.shields.io/badge/Settings-Checklist-FF1A27?style=for-the-badge)
 ![Status](https://img.shields.io/badge/Status-Applied-22A06B?style=for-the-badge)
 
 </div>
@@ -26,7 +26,7 @@ $REPO = 'VictoryX-dev/VictoryX'
 | Tag rules for `v*` and `dev-*` | 🟢 Applied 2026-12-03 |
 | Secrets and variables for CI and releases | 🟢 Applied 2026-12-03 |
 | Discussions and labels | 🟢 Enabled; the discussion categories are set in the web interface |
-| CODEOWNERS | 🟢 `@VictoryX-dev`, the repository owner |
+| CODEOWNERS | 🟢 `@ReVIve-dev`, the repository owner |
 
 ### As applied with one maintainer
 
@@ -114,7 +114,7 @@ gh api -X PUT "repos/$REPO/actions/permissions/fork-pr-contributor-approval" -f 
 - [ ] They deploy only from `main` and from `v*.*.*` tags.
 
 ```powershell
-$team = gh api "orgs/VictoryX-dev/teams/maintainers" --jq .id   # the real team, see CODEOWNERS
+$team = gh api "orgs/ReVIve-dev/teams/maintainers" --jq .id   # the real team, see CODEOWNERS
 @"
 {
   "wait_timer": 0,

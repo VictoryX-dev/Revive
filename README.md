@@ -1,26 +1,26 @@
 <div align="center">
 
-<img src="assets/victoryx-banner.svg" alt="VictoryX — Xbox Series Compatibility Runtime for Windows" width="920" />
+<img src="assets/revive-banner.jpg" alt="Project ReVIve — Xbox Series Compatibility Runtime for Windows" width="920" />
 
-# V I C T O R Y X
+# Project ReVIve
 
 ### Xbox Series Compatibility Runtime for Windows
 
 **Native execution. Accurate rendering. Modern performance.**
 
-![Rust](https://img.shields.io/badge/Rust-1.98.1%20(Edition%202024)-E21224?style=for-the-badge&logo=rust&logoColor=white)
-![Direct3D 12](https://img.shields.io/badge/Graphics-Direct3D%2012-E21224?style=for-the-badge)
-![Windows](https://img.shields.io/badge/Platform-Windows%20x64-E21224?style=for-the-badge)
+![Rust](https://img.shields.io/badge/Rust-1.98.1%20(Edition%202024)-FF1A27?style=for-the-badge&logo=rust&logoColor=white)
+![Direct3D 12](https://img.shields.io/badge/Graphics-Direct3D%2012-FF1A27?style=for-the-badge)
+![Windows](https://img.shields.io/badge/Platform-Windows%20x64-FF1A27?style=for-the-badge)
 ![Status](https://img.shields.io/badge/Status-Experimental-F59E0B?style=for-the-badge)
 ![Contributions](https://img.shields.io/badge/Contributions-Welcome-22A06B?style=for-the-badge)
 
-[![GitHub stars](https://img.shields.io/github/stars/VictoryX-dev/VictoryX?style=for-the-badge&logo=github&color=E21224)](https://github.com/VictoryX-dev/VictoryX/stargazers)
-[![Releases](https://img.shields.io/github/v/release/VictoryX-dev/VictoryX?include_prereleases&style=for-the-badge&logo=github&color=E21224)](https://github.com/VictoryX-dev/VictoryX/releases)
-[![Telegram](https://img.shields.io/badge/Telegram-Join%20the%20VictoryX%20channel-E21224?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/victoryx_updates)
+[![GitHub stars](https://img.shields.io/github/stars/VictoryX-dev/VictoryX?style=for-the-badge&logo=github&color=FF1A27)](https://github.com/VictoryX-dev/VictoryX/stargazers)
+[![Releases](https://img.shields.io/github/v/release/VictoryX-dev/VictoryX?include_prereleases&style=for-the-badge&logo=github&color=FF1A27)](https://github.com/VictoryX-dev/VictoryX/releases)
+[![Telegram](https://img.shields.io/badge/Telegram-Join%20the%20ReVIve%20channel-FF1A27?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/victoryx_updates)
 
 ### Follow development and get new builds first: **[t.me/victoryx_updates](https://t.me/victoryx_updates)**
 
-[About](#about-victoryx) · [Install](#install-and-update) · [What's New](#whats-new) · [Progress](#development-progress) · [Performance](#performance) · [Architecture](#architecture) · [Roadmap](#roadmap) · [Documentation](#documentation) · [Contribute](#we-need-your-help) · [Licence](#licence)
+[About](#about-revive) · [Install](#install-and-update) · [What's New](#whats-new) · [Progress](#development-progress) · [Performance](#performance) · [Architecture](#architecture) · [Roadmap](#roadmap) · [Documentation](#documentation) · [Contribute](#we-need-your-help) · [Licence](#licence)
 
 ---
 
@@ -28,19 +28,23 @@
 
 </div>
 
-## About VictoryX
+## About ReVIve
 
-VictoryX is an experimental compatibility runtime written primarily in Rust. Rather than emulating an entire console, it executes compatible x86-64 title code natively in-process on Windows and translates the required console operating-system, memory, storage, input, audio and Direct3D 12.X graphics behaviour directly onto the host PC.
+**Project ReVIve** (formerly **VictoryX**) is an experimental compatibility runtime written primarily in Rust. Rather than emulating an entire console, it executes compatible x86-64 title code natively in-process on Windows and translates the required console operating-system, memory, storage, input, audio and Direct3D 12.X graphics behaviour directly onto the host PC.
 
 Our goal is a **correct, fast and maintainable** runtime that makes effective use of modern PC hardware — without hiding rendering defects or cutting correctness corners to inflate FPS numbers.
 
-VictoryX is under active development. It is not a general-purpose Xbox emulator, and broad title compatibility has not been established.
+ReVIve is under active development. It is not a general-purpose Xbox emulator, and broad title compatibility has not been established.
 
 ## What's new
 
+> **VictoryX is now Project ReVIve:** new name, logo and look across the launcher (`revive.exe`), the runtime (`revive-runtime.exe`), the installer (`ReVIve-AMD-….msi`) and the in-game menus. Your saves, settings and shader cache stay where they were (`%LOCALAPPDATA%\VictoryX`), every `VICTORYX_*` switch keeps working, and installing the ReVIve `.msi` upgrades an installed VictoryX in place.
+
+> **New performance HUD (F9):** the in-game panel rebuilt in the same black-and-red look, with presets (minimal, compact, standard, detailed, benchmark, custom; Shift+F9 cycles them), nine screen positions with offset and scale, themes, a frame-time bar graph that marks hitches, hitches per minute, frame-pacing quality, memory changes over the last minute and warning badges (VRAM near budget, pipelines compiling). Every option is in F10 and in the launcher's Game settings.
+
 > **Smooth frame generation:** The swap chain now presents on its own dedicated high-priority queue (`VICTORYX_PRESENT_QUEUE`, on by default), pacing generated and native frames evenly (~10 ms apart at 2× instead of alternating ~20 ms and 6–9 ms) without blocking the game thread. On the reference RX 9070 XT (FSR FG 2×, 7-scene benchmark), 1% lows jumped from **~20 FPS to 28–43 FPS**.
 
-> **Standard Windows Installer (`.msi`) & automatic builds:** Releases now ship as a native Windows Installer (**`VictoryX-AMD-….msi`**) alongside a portable ZIP. Every merge to `main` publishes a `dev-…` pre-release automatically on [Releases](https://github.com/VictoryX-dev/VictoryX/releases), and the launcher's **Update** button downloads and installs newer `.msi` builds in place.
+> **Standard Windows Installer (`.msi`) & automatic builds:** Releases now ship as a native Windows Installer (**`ReVIve-AMD-….msi`**) alongside a portable ZIP. Every merge to `main` publishes a `dev-…` pre-release automatically on [Releases](https://github.com/VictoryX-dev/VictoryX/releases), and the launcher's **Update** button downloads and installs newer `.msi` builds in place.
 
 > **Under-the-hood runtime upgrades:**
 > - **Packed LZ4 pipeline blob cache:** Cached PSO blobs are LZ4-compressed (`VICBLOB2`) and stored in an append-only data/index pack container (`pack.rs`), cutting cache size and warm-up I/O.
@@ -72,15 +76,15 @@ VictoryX is under active development. It is not a general-purpose Xbox emulator,
 
 ### Install steps
 
-1. **Download** the newest **`VictoryX-AMD-….msi`** from [Releases](https://github.com/VictoryX-dev/VictoryX/releases) (the portable `.zip` beside it contains the exact same build if you prefer extracting by hand).
-2. **Run the `.msi` installer.** VictoryX installs per-user into `%LOCALAPPDATA%\Programs\VictoryX` (you can choose any folder) with **no administrator rights required**, creates **Desktop and Start Menu shortcuts**, and registers cleanly in Windows Apps & Features. Because installers are not code-signed, if Windows SmartScreen warns, choose *More info* → *Run anyway*.
-   - For scripted/unattended installs, standard Windows Installer flags work out of the box (e.g. `msiexec /i VictoryX-AMD-….msi /qn INSTALLFOLDER="D:\Games\VictoryX"`).
-3. **Launch VictoryX** from the Desktop or Start Menu shortcut. On the first start, the walkthrough asks for your dump's main executable, then press **PLAY GAME**. The first start compiles every pipeline up front (about 6–15 minutes with an on-screen progress counter; ~6.5 min on a 16-thread CPU) so gameplay has zero shader-compile stutters. Subsequent starts take seconds.
+1. **Download** the newest **`ReVIve-AMD-….msi`** from [Releases](https://github.com/VictoryX-dev/VictoryX/releases) (the portable `.zip` beside it contains the exact same build if you prefer extracting by hand).
+2. **Run the `.msi` installer.** ReVIve installs per-user into `%LOCALAPPDATA%\Programs\ReVIve` (you can choose any folder) with **no administrator rights required**, creates **Desktop and Start Menu shortcuts**, and registers cleanly in Windows Apps & Features. Because installers are not code-signed, if Windows SmartScreen warns, choose *More info* → *Run anyway*.
+   - For scripted/unattended installs, standard Windows Installer flags work out of the box (e.g. `msiexec /i ReVIve-AMD-….msi /qn INSTALLFOLDER="D:\Games\ReVIve"`).
+3. **Launch ReVIve** from the Desktop or Start Menu shortcut. On the first start, the walkthrough asks for your dump's main executable, then press **PLAY GAME**. The first start compiles every pipeline up front (about 6–15 minutes with an on-screen progress counter; ~6.5 min on a 16-thread CPU) so gameplay has zero shader-compile stutters. Subsequent starts take seconds.
 
 ### Automatic updates & uninstall
 
-- **In-launcher updates:** On startup, the launcher checks GitHub Releases for a newer `.msi` build. When one is available, **UPDATE TO …** appears at the bottom of the sidebar: one click downloads the `.msi`, closes the launcher, runs Windows Installer in place (preserving your chosen install folder, settings, saves and shader cache), and reopens VictoryX automatically.
-- **Clean uninstall:** Open **Windows Settings → Apps → Installed apps → VictoryX → Uninstall** (or run `msiexec /x`). Program files and shortcuts are removed cleanly; your saves, settings, logs and shader cache in `%LOCALAPPDATA%\VictoryX` are kept for future installs unless you delete that folder yourself.
+- **In-launcher updates:** On startup, the launcher checks GitHub Releases for a newer `.msi` build. When one is available, **UPDATE TO …** appears at the bottom of the sidebar: one click downloads the `.msi`, closes the launcher, runs Windows Installer in place (preserving your chosen install folder, settings, saves and shader cache), and reopens ReVIve automatically.
+- **Clean uninstall:** Open **Windows Settings → Apps → Installed apps → ReVIve → Uninstall** (or run `msiexec /x`). Program files and shortcuts are removed cleanly; your saves, settings, logs and shader cache in `%LOCALAPPDATA%\VictoryX` are kept for future installs unless you delete that folder yourself.
 
 > **Note:** Saves from builds before `2026.12.06-r4` do not load in the current runtime core.
 
@@ -156,7 +160,7 @@ The launcher's **★ Best preset** selects FSR Ultra Quality (DLSS on NVIDIA), s
 
 ```mermaid
 flowchart TD
-    L["victoryx.exe (Desktop Launcher)"] --> A["Compatible x86-64 Title Code"]
+    L["revive.exe (Desktop Launcher)"] --> A["Compatible x86-64 Title Code"]
     A --> B["vx-loader (Map, Bind, TLS, Hooks, Crash Handler, CPU Insn Emulation)"]
     B --> C["vx-hle (Console OS, Memory, Files, IoRing DirectStorage, Input/SDL3, Audio, F10 Menu)"]
     C --> D["vx-gpu (D3D12.X Translation)"]
@@ -174,9 +178,9 @@ flowchart TD
 No game files are ever stored in this repository. The runtime refuses to write game-derived data inside the source tree (`runtime/crates/vx-core/src/policy.rs`), and CI scans every change for restricted content ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)).
 
 The codebase is split into two independent Cargo workspaces plus the WiX MSI project:
-- **`runtime/`**: ten `vx-*` library crates and the `victory` front end (`victory.exe`), plus `shaders/replace/`, `locales/`, and `runtime/docs/`.
-- **`launcher/`**: the Windows desktop launcher (`victoryx.exe`, `eframe`/`egui`).
-- **`packaging/msi/`**: the WiX Toolset v5 project (`VictoryX.wixproj`) that builds the standard Windows Installer (`.msi`).
+- **`runtime/`**: ten `vx-*` library crates and the `victory` front end (`revive-runtime.exe`), plus `shaders/replace/`, `locales/`, and `runtime/docs/`.
+- **`launcher/`**: the Windows desktop launcher (`revive.exe`, `eframe`/`egui`).
+- **`packaging/msi/`**: the WiX Toolset v5 project (`ReVIve.wixproj`) that builds the standard Windows Installer (`.msi`).
 
 *See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full crate map and subsystem breakdown.*
 
@@ -217,7 +221,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for full details.
 
 ## We need your help
 
-VictoryX is at a stage where focused contributions make an immediate difference. You do not need to know the entire runtime to contribute.
+ReVIve is at a stage where focused contributions make an immediate difference. You do not need to know the entire runtime to contribute.
 
 | If you know… | You can help with… |
 | :--- | :--- |
@@ -254,11 +258,11 @@ See [docs/BUILDING.md](docs/BUILDING.md) and [docs/DEVELOPMENT.md](docs/DEVELOPM
 In short (Windows 10/11 x64 with Rust 1.98.1, Visual Studio C++ Build Tools, DXC, and .NET SDK for `.msi` packaging):
 
 ```powershell
-# Runtime (victory.exe + compiled replacement shaders)
+# Runtime (revive-runtime.exe + compiled replacement shaders)
 cd runtime
 cargo build --release --locked -p victory
 
-# Desktop launcher (victoryx.exe)
+# Desktop launcher (revive.exe)
 cd ..\launcher
 cargo build --release --locked
 ```
@@ -279,7 +283,7 @@ Run local CI checks before opening a pull request:
 
 - **Development builds (`dev-…`)** are built and published automatically on [Releases](https://github.com/VictoryX-dev/VictoryX/releases) for every merge to `main` after CI passes, carrying the `.msi` installer, portable `.zip`, diagnostic `.zip`, and SHA-256 checksums.
 - **Stable releases (`vX.Y.Z`)** remain under manual maintainer approval after verification.
-- Each release ships a **`VictoryX-AMD-….msi`** (standard per-user Windows Installer with Desktop/Start Menu shortcuts, Windows Apps integration, and in-launcher self-updates) and a portable **`.zip`**.
+- Each release ships a **`ReVIve-AMD-….msi`** (standard per-user Windows Installer with Desktop/Start Menu shortcuts, Windows Apps integration, and in-launcher self-updates) and a portable **`.zip`**.
 - Release packages include AMD FidelityFX SDK 2.4.0 DLLs, Microsoft D3D12 Agility SDK 1.620.2, SDL3 3.4.22, the Visual C++ runtime, and the compiled replacement shaders (built with pinned DXC 1.8.2502), together with their licences, notices ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)), and exact source archive (`source-<commit>.zip`). Third-party binaries are never committed to Git.
 
 ## Acknowledgements
@@ -287,11 +291,11 @@ Run local CI checks before opening a pull request:
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its contributors: the runtime is a modified fork of it and several of its forks.
 - Every upstream project, fork and developer whose work is in the tree is listed in [CREDITS.md](CREDITS.md) and [NOTICE](NOTICE); licences and notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - **[XCL](https://github.com/ivall/xcl)**: builds before `2026.12.06-r4` used XCL's emulation of console-only CPU instructions ([docs/PERMISSIONS.md](docs/PERMISSIONS.md)); the current runtime has its own implementation.
-- **AI-assisted engineering:** VictoryX is developed with substantial AI assistance under human direction. AI coding assistants wrote and changed much of the code, tests and documentation; the maintainers set the goals and decide what is merged ([CREDITS.md](CREDITS.md#ai-assisted-engineering)).
+- **AI-assisted engineering:** ReVIve is developed with substantial AI assistance under human direction. AI coding assistants wrote and changed much of the code, tests and documentation; the maintainers set the goals and decide what is merged ([CREDITS.md](CREDITS.md#ai-assisted-engineering)).
 
 ## Legal and project scope
 
-VictoryX is an independent, unofficial software research project. It is not affiliated with, endorsed by or sponsored by Microsoft, Xbox or any game publisher.
+ReVIve is an independent, unofficial software research project. It is not affiliated with, endorsed by or sponsored by Microsoft, Xbox or any game publisher.
 
 The project publishes independently distributable runtime source code and synthetic test materials only. Do not submit proprietary game files, console firmware, SDK materials, copyrighted shader binaries, encryption keys or other unauthorized content, including through issues, discussions and pull requests.
 
@@ -299,7 +303,7 @@ Users and contributors are responsible for complying with applicable laws and li
 
 ## Licence
 
-**VictoryX is licensed under GPL-3.0-or-later.** See [LICENSE](LICENSE) and [NOTICE](NOTICE); upstream credits are in [CREDITS.md](CREDITS.md), third-party licences and notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and recorded permissions in [docs/PERMISSIONS.md](docs/PERMISSIONS.md).
+**ReVIve is licensed under GPL-3.0-or-later.** See [LICENSE](LICENSE) and [NOTICE](NOTICE); upstream credits are in [CREDITS.md](CREDITS.md), third-party licences and notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and recorded permissions in [docs/PERMISSIONS.md](docs/PERMISSIONS.md).
 
 ---
 
@@ -307,12 +311,12 @@ Users and contributors are responsible for complying with applicable laws and li
 
 ### Built with ambition. Improved through collaboration.
 
-VictoryX has come a long way, but the most important work is still ahead.
+ReVIve has come a long way, but the most important work is still ahead.
 
 **If you can help us make it faster, more accurate or more stable, we'd love to hear from you.**
 
 ⭐ Star the project · 💬 Join the discussion · 🛠️ Contribute
 
-**VICTORYX**
+**PROJECT REVIVE**
 
 </div>

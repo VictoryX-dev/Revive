@@ -1,7 +1,7 @@
-VictoryX
-Copyright (C) 2026 VictoryX contributors
+Project ReVIve (formerly VictoryX)
+Copyright (C) 2026 Project ReVIve contributors (formerly the VictoryX contributors)
 
-VictoryX is a compatibility runtime for Xbox Series titles on Windows, with a
+ReVIve is a compatibility runtime for Xbox Series titles on Windows, with a
 launcher. It is free software: you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
 Foundation, either version 3 of the License, or (at your option) any later
@@ -21,16 +21,16 @@ GPL-3.0-or-later), tag v1.2.4-amd (commit 15c6efc), imported on 2026-12-07
 (https://github.com/iceboerg00/larp-amd, GPL-3.0-or-later, release amd-4.6;
 listed in CREDITS.md). larp is itself a modified version of VIctory
 (https://github.com/Marvisak/VIctory, GPL-3.0-or-later) and draws on Darner
-(GPL-3.0-or-later). The VictoryX contributors changed the runtime after the
+(GPL-3.0-or-later). The Project ReVIve contributors changed the runtime after the
 import only where the git history says so: a benchmark harness (off unless
-asked for), a build-info command, VictoryX's name and colours in the
+asked for), a build-info command, ReVIve's name and colours in the
 window title, the settings menu and the performance panel, a switch that
 makes every cached pipeline at the start, and, on 2026-12-06, the renaming of
 the runtime's crates (larp-* to vx-*), its program (larp to victory), its
-environment variables (LARP_* to VICTORYX_*) and its messages to VictoryX's
+environment variables (LARP_* to VICTORYX_*) and its messages to ReVIve's
 names; the upstream project's own release documents were left out. The launcher
 (launcher/), the scripts (scripts/) and the packaging (packaging/) were
-written for VictoryX.
+written for ReVIve.
 
 Third-party material
 --------------------
@@ -46,4 +46,4 @@ licences (THIRD_PARTY_NOTICES.md), and the compiled replacement shaders of larp'
 (built from runtime/shaders/replace, GPL-3.0-or-later).
 
 Not affiliated with or endorsed by Microsoft, AMD, NVIDIA or any title's
-developer or publisher. No game files are part of VictoryX.
+developer or publisher. No game files are part of ReVIve.

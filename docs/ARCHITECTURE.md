@@ -2,12 +2,12 @@
 
 # Architecture
 
-![Workspace](https://img.shields.io/badge/Workspace-10%20Runtime%20Crates%20%2B%20Launcher-E21224?style=for-the-badge)
-![Backend](https://img.shields.io/badge/Graphics-Direct3D%2012-E21224?style=for-the-badge)
+![Workspace](https://img.shields.io/badge/Workspace-10%20Runtime%20Crates%20%2B%20Launcher-FF1A27?style=for-the-badge)
+![Backend](https://img.shields.io/badge/Graphics-Direct3D%2012-FF1A27?style=for-the-badge)
 
 </div>
 
-VictoryX is an in-process compatibility runtime written in Rust (edition 2024, targeting `x86-64-v3`). Compatible title x86-64 code executes natively inside the host Windows process; VictoryX implements the console system APIs it imports and translates its Direct3D 12.X command streams and shaders onto host Direct3D 12.
+ReVIve is an in-process compatibility runtime written in Rust (edition 2024, targeting `x86-64-v3`). Compatible title x86-64 code executes natively inside the host Windows process; ReVIve implements the console system APIs it imports and translates its Direct3D 12.X command streams and shaders onto host Direct3D 12.
 
 ---
 
@@ -15,9 +15,9 @@ VictoryX is an in-process compatibility runtime written in Rust (edition 2024, t
 
 Two independent Cargo workspaces plus the WiX MSI installer project:
 
-- **`runtime/`**: ten `vx-*` library crates and the front end `apps/victory` (`victory.exe`; `--version` prints `victoryx-runtime …`). Also `shaders/replace/` (hand-written HLSL replacement shaders), `locales/` (F10 menu translations), and `runtime/docs/` (environment variables, controls, benchmark harness).
-- **`launcher/`**: the Windows desktop launcher (`victoryx.exe`, `eframe`/`egui`). Compiles one runtime file directly (`runtime/crates/vx-game/src/settings.rs`, the table of game settings).
-- **`packaging/msi/`**: WiX Toolset v5 project (`VictoryX.wixproj`, `Package.wxs`) building the standard per-user Windows Installer (`.msi`).
+- **`runtime/`**: ten `vx-*` library crates and the front end `apps/victory` (`revive-runtime.exe`; `--version` prints `revive-runtime …`). Also `shaders/replace/` (hand-written HLSL replacement shaders), `locales/` (F10 menu translations), and `runtime/docs/` (environment variables, controls, benchmark harness).
+- **`launcher/`**: the Windows desktop launcher (`revive.exe`, `eframe`/`egui`). Compiles one runtime file directly (`runtime/crates/vx-game/src/settings.rs`, the table of game settings).
+- **`packaging/msi/`**: WiX Toolset v5 project (`ReVIve.wixproj`, `Package.wxs`) building the standard per-user Windows Installer (`.msi`).
 
 ### Runtime crates (`runtime/crates/*`)
 
@@ -34,7 +34,7 @@ Two independent Cargo workspaces plus the WiX MSI installer project:
 | `vx-game` | Title-specific metadata: containers, build identities, hook tables, settings table, and patches |
 | `vx-tracy` | Tracy profiler instrumentation; compiles to zero-cost no-ops without the `tracy` feature |
 
-Front-end subcommands (`victory.exe <command>`): `run`, `inspect`, `census`, `lib-exports`, `shader-info`, `translate`, `config`, `zip-logs`, `nv-profile`, `build-info`.
+Front-end subcommands (`revive-runtime.exe <command>`): `run`, `inspect`, `census`, `lib-exports`, `shader-info`, `translate`, `config`, `zip-logs`, `nv-profile`, `build-info`.
 
 ---
 
@@ -42,7 +42,7 @@ Front-end subcommands (`victory.exe <command>`): `run`, `inspect`, `census`, `li
 
 ```mermaid
 flowchart TD
-    Launcher["victoryx.exe (environment, command line, MSI self-updates)"] --> Front["victory.exe run <exe> --execute"]
+    Launcher["revive.exe (environment, command line, MSI self-updates)"] --> Front["revive-runtime.exe run <exe> --execute"]
     Front --> Loader["vx-loader (prepare, map, bind, TLS, hooks, crash handler)"]
     Loader --> Title["Native x86-64 Title Code"]
     Title -->|"OS / memory / files / IoRing / input / audio"| HLE["vx-hle"]
@@ -57,13 +57,13 @@ flowchart TD
 
 `vx-loader` prepares a lightly patched copy of the title image (no entry point, import directory, or TLS callbacks), lets Windows map and relocate it, maps companion DLLs the same way, and binds every import itself: `vx-hle::modules` first, then host DLLs allowed by `HostPolicy`, then the title's own DLLs, with unresolved imports routed to generated stubs (`--unimplemented trap|zero`). Before execution begins, `apps/victory` installs build-verified hooks from `vx_game::hooks` (verifying expected prologue bytes before patching).
 
-Because console title code targets Zen 2, the vectored exception handler (`vx-loader/src/crash.rs`, `console_insn.rs`) emulates instructions that non-AMD CPUs may lack (`clzero` loops in a single exception, `monitorx`/`mwaitx`, `clwb` loops, `rdpru`, `rdpid`, SSE4a `extrq`/`insertq`). VictoryX itself targets `x86-64-v3` (AVX2/FMA/BMI1/BMI2/POPCNT/LZCNT) with runtime AVX-512BW fast paths on hot loops, `rustc-hash` (`FxHashMap`), SIMD `xxhash-rust` (XXH3-128 transient checksums), `WaitOnAddress` atomic waits, and stack-allocated `SmallVec` hot range/barrier lists.
+Because console title code targets Zen 2, the vectored exception handler (`vx-loader/src/crash.rs`, `console_insn.rs`) emulates instructions that non-AMD CPUs may lack (`clzero` loops in a single exception, `monitorx`/`mwaitx`, `clwb` loops, `rdpru`, `rdpid`, SSE4a `extrq`/`insertq`). ReVIve itself targets `x86-64-v3` (AVX2/FMA/BMI1/BMI2/POPCNT/LZCNT) with runtime AVX-512BW fast paths on hot loops, `rustc-hash` (`FxHashMap`), SIMD `xxhash-rust` (XXH3-128 transient checksums), `WaitOnAddress` atomic waits, and stack-allocated `SmallVec` hot range/barrier lists.
 
 ---
 
 ## Title memory, storage, and GPU resources
 
-On the console, CPU and GPU share unified memory and GPU addresses are CPU addresses. VictoryX follows the title's own memory and texture events rather than polling pages per frame:
+On the console, CPU and GPU share unified memory and GPU addresses are CPU addresses. ReVIve follows the title's own memory and texture events rather than polling pages per frame:
 
 - **Graphics heap (`heapfeed.rs`):** The title's graphics heap lives in a single device-local buffer uploaded once; front-end hooks (`apps/victory/src/heap_events.rs`) convert CPU write notifications into queued copy-queue uploads ahead of submission. GPU-only ranges are never read back or overwritten.
 - **Placed textures (`texevents.rs`, `texheap.rs`):** Texture views are created, updated, and retired in exact event order inside persistent D3D12 Memory Allocator heaps, with texture-streaming burst pacing to flatten CPU stutter cliffs.
@@ -77,9 +77,9 @@ On the console, CPU and GPU share unified memory and GPU addresses are CPU addre
 ## Pipelines and shaders
 
 - **Packed LZ4 blob cache (`vx-gpu/src/pipeline/blobs.rs`, `blobs/pack.rs`):** Each host pipeline's `GetCachedBlob` is compressed with LZ4 (`VICBLOB2`, backward-compatible with earlier blobs) and appended into a packed data/index container keyed by a full hash of the host pipeline description. Driver-rejected blobs (after driver or GPU changes) are recompiled and replaced automatically.
-- **Start-up warm-up:** While the title is held at its menu, VictoryX warms every known pipeline across parallel workers (up to 24 logical processors during start-up on AMD, capped in gameplay) with an on-screen progress counter (~6.5 minutes on a 16-thread CPU from an empty cache; seconds on warm starts). With `VICTORYX_WARM_FROM_BLOBS=1` (always set by the launcher), cached blobs are also instantiated before play so the driver never stalls mid-world.
+- **Start-up warm-up:** While the title is held at its menu, ReVIve warms every known pipeline across parallel workers (up to 24 logical processors during start-up on AMD, capped in gameplay) with an on-screen progress counter (~6.5 minutes on a 16-thread CPU from an empty cache; seconds on warm starts). With `VICTORYX_WARM_FROM_BLOBS=1` (always set by the launcher), cached blobs are also instantiated before play so the driver never stalls mid-world.
 - **Shader translation (`vx-shader`) & cache (`shader_cache.rs`):** Console DXBC/DXIL containers with precompiled GFX10 code are lifted to IR, structured, resource-traced, and emitted as host DXIL. Cached entries key on container bytes, translator source BLAKE3, and per-hash rules so edits retranslate only affected shaders.
-- **Replacement shaders (`vx-gpu/src/shader_replace.rs`, `runtime/shaders/replace/`):** Hand-written HLSL programs (`<16-hex>.<stage>.hlsl`) compiled by `apps/victory/build.rs` with DXC (for both 1,000,000-slot and 2,097,152-slot descriptor heap layouts, plus `nvidia-od/` variants) alongside `.views` and `.interface` files. Release packages compile these with pinned DXC 1.8.2502 and ship `shader-replace\` beside `victory.exe`.
+- **Replacement shaders (`vx-gpu/src/shader_replace.rs`, `runtime/shaders/replace/`):** Hand-written HLSL programs (`<16-hex>.<stage>.hlsl`) compiled by `apps/victory/build.rs` with DXC (for both 1,000,000-slot and 2,097,152-slot descriptor heap layouts, plus `nvidia-od/` variants) alongside `.views` and `.interface` files. Release packages compile these with pinned DXC 1.8.2502 and ship `shader-replace\` beside `revive-runtime.exe`.
 
 ---
 
@@ -94,5 +94,5 @@ On the console, CPU and GPU share unified memory and GPU addresses are CPU addre
 
 ## Desktop launcher and MSI installer
 
-- **`victoryx.exe` (`launcher/`):** Hardware detection (`hw.rs`), profile & switch planning (`profile.rs`), Play page with game poster and **★ Best preset** / **Recommended for my PC**, **Game Settings**, **Fix Problems** (plus anonymized report zip), **First Start**, **Your PC**, **Advanced**, **Help**, and GitHub Release `.msi` self-updates (`update.rs`).
-- **`packaging/msi/` (`VictoryX.wixproj`):** Standard per-user WiX Toolset v5 Windows Installer targeting `%LOCALAPPDATA%\Programs\VictoryX` (customizable, remembered across upgrades), creating Desktop and Start Menu shortcuts, registering in Windows Apps & Features, and leaving `%LOCALAPPDATA%\VictoryX` user data untouched across upgrades and uninstalls.
+- **`revive.exe` (`launcher/`):** Hardware detection (`hw.rs`), profile & switch planning (`profile.rs`), Play page with game poster and **★ Best preset** / **Recommended for my PC**, **Game Settings**, **Fix Problems** (plus anonymized report zip), **First Start**, **Your PC**, **Advanced**, **Help**, and GitHub Release `.msi` self-updates (`update.rs`).
+- **`packaging/msi/` (`ReVIve.wixproj`):** Standard per-user WiX Toolset v5 Windows Installer targeting `%LOCALAPPDATA%\Programs\ReVIve` (customizable, remembered across upgrades), creating Desktop and Start Menu shortcuts, registering in Windows Apps & Features, and leaving `%LOCALAPPDATA%\VictoryX` user data untouched across upgrades and uninstalls.

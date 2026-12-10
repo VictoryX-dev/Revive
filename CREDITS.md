@@ -1,8 +1,8 @@
 # Credits
 
-VictoryX is built on other people's work. This file names the upstream projects
+ReVIve is built on other people's work. This file names the upstream projects
 and developers whose work is in this source tree, what was taken, and under
-which licence. Nothing listed here is presented as VictoryX's own.
+which licence. Nothing listed here is presented as ReVIve's own.
 
 - Third-party licence texts and notices are in
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
@@ -80,12 +80,12 @@ which licence. Nothing listed here is presented as VictoryX's own.
 
 ## AI-assisted engineering
 
-VictoryX is developed with substantial AI assistance. AI coding assistants wrote
+ReVIve is developed with substantial AI assistance. AI coding assistants wrote
 and changed much of the launcher, the scripts and the documentation, and the
-VictoryX changes to the runtime, under the direction of the project's
+ReVIve changes to the runtime, under the direction of the project's
 maintainer, who set the goals and decided what was merged.
 
-## VictoryX contributors
+## Project ReVIve contributors
 
-The launcher, the scripts, the packaging and the VictoryX changes to the runtime
-after its import on 2026-12-06 are the work of the VictoryX contributors.
+The launcher, the scripts, the packaging and the ReVIve changes to the runtime
+after its import on 2026-12-06 are the work of the Project ReVIve contributors.

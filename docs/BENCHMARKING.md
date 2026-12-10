@@ -2,12 +2,12 @@
 
 # Benchmarking & Measurement Guide
 
-![Build](https://img.shields.io/badge/Benchmarks-Release%20Build%20Only-E21224?style=for-the-badge)
+![Build](https://img.shields.io/badge/Benchmarks-Release%20Build%20Only-FF1A27?style=for-the-badge)
 ![Methodology](https://img.shields.io/badge/Validation-Fixed%20Scenes%20%2B%20Repeated%20Runs-22A06B?style=for-the-badge)
 
 </div>
 
-VictoryX holds performance claims to a strict bar: **every number states its evidence class, hardware, profile and workload**, and **synthetic tests are never mixed with gameplay results**.
+ReVIve holds performance claims to a strict bar: **every number states its evidence class, hardware, profile and workload**, and **synthetic tests are never mixed with gameplay results**.
 
 ---
 
@@ -20,7 +20,7 @@ VictoryX holds performance claims to a strict bar: **every number states its evi
 | **Diagnostics build** | `--profile diag --features diagnostics` | No: debug-level logs and debugging switches, not what players run |
 | **Profiling build** | `--profile tracy --features tracy` | No: for Tracy captures only |
 
-Check the build with `victory.exe build-info` (`version`, `commit`, `profile`, `features`, `rustc`).
+Check the build with `revive-runtime.exe build-info` (`version`, `commit`, `profile`, `features`, `rustc`).
 
 Run through the launcher, or set what it sets ([RUNTIME_SWITCHES.md](RUNTIME_SWITCHES.md)); in particular `VICTORYX_WARM_FROM_BLOBS=1`, so no pipeline is compiled during a measurement. Measure only after the first-start compile has finished.
 
