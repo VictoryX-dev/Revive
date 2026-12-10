@@ -466,6 +466,7 @@ fn keep_drawn_pipelines_enabled() -> bool {
     })
 }
 
+#[cfg(test)]
 fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
 }

@@ -315,11 +315,8 @@ impl InstSet {
 /// instruction loops compare integer IDs instead of matching `dx.op.` strings.
 struct FixedFuncs {
     buf_load: Vec<bool>,
-    cbuf_load: Vec<bool>,
     annotate: Option<u32>,
     binding: Option<u32>,
-    wave_first: Option<u32>,
-    bin_i32: Option<u32>,
 }
 
 /// Precomputed per-function category for [`Module::usage`].
@@ -1060,74 +1057,19 @@ impl Module {
 
     fn fixed_funcs(&self) -> FixedFuncs {
         let mut buf_load = Vec::with_capacity(self.funcs.len());
-        let mut cbuf_load = Vec::with_capacity(self.funcs.len());
         let mut annotate = None;
         let mut binding = None;
-        let mut wave_first = None;
-        let mut bin_i32 = None;
         for (idx, f) in self.funcs.iter().enumerate() {
             let name = f.name.as_str();
             let short = name.strip_prefix("dx.op.").unwrap_or(name);
             buf_load.push(short.starts_with("rawBufferLoad") || short.starts_with("bufferLoad"));
-            cbuf_load.push(short.starts_with("cbufferLoadLegacy"));
             if name == "dx.op.annotateHandle" {
                 annotate = Some(idx as u32);
             } else if name == "dx.op.createHandleFromBinding" {
                 binding = Some(idx as u32);
-            } else if name == "dx.op.waveReadLaneFirst.i32" {
-                wave_first = Some(idx as u32);
-            } else if name == "dx.op.binary.i32" {
-                bin_i32 = Some(idx as u32);
             }
         }
-        FixedFuncs {
-            buf_load,
-            cbuf_load,
-            annotate,
-            binding,
-            wave_first,
-            bin_i32,
-        }
-    }
-
-    /// Whether `v` is provably identical across every lane of a wave, so
-    /// `waveReadLaneFirst(v)` returns the same value in any dominated block
-    /// regardless of active-lane divergence (restores cross-block CSE for
-    /// uniform pixel-shader heap handles on Windows AMD).
-    fn is_wave_uniform(&self, v: V, ff: &FixedFuncs, depth: u8) -> bool {
-        let V::Inst(id) = v else {
-            return true;
-        };
-        if depth == 0 {
-            return false;
-        }
-        match &self.insts[id as usize].op {
-            Op::Bin(_, a, b, _) | Op::Cmp(_, a, b) => {
-                self.is_wave_uniform(*a, ff, depth - 1) && self.is_wave_uniform(*b, ff, depth - 1)
-            }
-            Op::Cast(_, a) | Op::Extract(a, _) => self.is_wave_uniform(*a, ff, depth - 1),
-            Op::Select(c, t, f) => {
-                self.is_wave_uniform(*c, ff, depth - 1)
-                    && self.is_wave_uniform(*t, ff, depth - 1)
-                    && self.is_wave_uniform(*f, ff, depth - 1)
-            }
-            Op::Call(f, args) => {
-                let fi = *f as usize;
-                if ff.cbuf_load[fi] {
-                    // (opcode, handle, row)
-                    args.get(1).is_some_and(|&h| self.is_wave_uniform(h, ff, depth - 1))
-                        && args.get(2).is_some_and(|&r| self.is_wave_uniform(r, ff, depth - 1))
-                } else if ff.buf_load[fi] && self.fixed_read(id, false, ff) {
-                    // Fixed host descriptor table read at a uniform byte offset.
-                    args.get(2).is_some_and(|&off| self.is_wave_uniform(off, ff, depth - 1))
-                } else if ff.annotate == Some(*f) || ff.binding == Some(*f) || ff.bin_i32 == Some(*f) {
-                    args.iter().all(|&a| self.is_wave_uniform(a, ff, depth - 1))
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        }
+        FixedFuncs { buf_load, annotate, binding }
     }
 
     /// [`FIXED`]: whether `i` reads a buffer the program cannot change:
@@ -1256,7 +1198,12 @@ impl Module {
                                 Some(_) => same = false,
                             }
                         }
-                        if let (true, Some(v)) = (same, one) {
+                        if let (true, Some(v)) = (same, one)
+                            && !kinds_apart(&index_kinds, p, v)
+                        {
+                            if let V::Inst(f) = v {
+                                index_kinds[f as usize] |= index_kinds[p as usize];
+                            }
                             repl[p as usize] = Some(v);
                             again = true;
                             changed = true;
@@ -1392,7 +1339,11 @@ impl Module {
                 }
                 if passes & FOLD != 0
                     && let Some(v) = self.simplify(i, &mut changed)
+                    && !kinds_apart(&index_kinds, i, v)
                 {
+                    if let V::Inst(f) = v {
+                        index_kinds[f as usize] |= index_kinds[i as usize];
+                    }
                     repl[i as usize] = Some(v);
                     changed = true;
                     continue;
@@ -1403,14 +1354,6 @@ impl Module {
                     Effect::Reads => fixed
                         .as_ref()
                         .is_some_and(|(every, ff)| self.fixed_read(i, *every, ff)),
-                    Effect::Lanes if passes & REUSE != 0 => fixed.as_ref().is_some_and(|(_, ff)| {
-                        matches!(
-                            &self.insts[i as usize].op,
-                            Op::Call(f, args)
-                                if ff.wave_first == Some(*f)
-                                    && args.get(1).is_some_and(|&a| self.is_wave_uniform(a, ff, 8))
-                        )
-                    }),
                     _ => false,
                 };
                 if unchanging {
@@ -2378,7 +2321,10 @@ mod tests {
     }
 
     #[test]
-    fn uniform_wave_read_lane_first_cses_across_blocks_but_divergent_stays_local() {
+    fn wave_read_lane_first_stays_local_to_its_block() {
+        // Windows AMD pixel shaders (`d36148c34da53e8c`, `35dff73759428365`) rely on
+        // `waveReadLaneFirst` staying inside the block where `createHandleFromHeap` runs;
+        // intra-block `LOADS` CSE may deduplicate it, but cross-block GVN must not hoist it.
         let mut m = Module::default();
         let void = m.void();
         let i32t = m.int(32);
@@ -2440,18 +2386,17 @@ mod tests {
         let uniform_slot = m.extract(b0, r0, 0);
         let lane = m.call(b0, f_tid, vec![op_tid, c0]);
         let wu0 = m.call(b0, f_wave, vec![op_wave, uniform_slot]);
-        let wd0 = m.call(b0, f_wave, vec![op_wave, lane]);
         let cond = m.cmp(b0, pred::NE, lane, c0);
         m.terminate(b0, Term::CondBr(cond, b1, b2));
 
-        // Dominated block repeats both `waveReadLaneFirst` calls.
+        // Dominated block repeats `waveReadLaneFirst` twice: intra-block dedup collapses
+        // the pair to 1, while keeping it separate from `b0`.
         let r1 = m.call(b1, f_load, vec![op_load, h, c0, undef, mask1, c4]);
         let uniform_slot_1 = m.extract(b1, r1, 0);
         let wu1 = m.call(b1, f_wave, vec![op_wave, uniform_slot_1]);
-        let wd1 = m.call(b1, f_wave, vec![op_wave, lane]);
-        let sum_u = m.bin(b1, Bin::Add, wu0, wu1);
-        let sum_d = m.bin(b1, Bin::Add, wd0, wd1);
-        m.call(b1, f_sink, vec![c0, sum_u, sum_d]);
+        let wu2 = m.call(b1, f_wave, vec![op_wave, uniform_slot_1]);
+        let sum = m.bin(b1, Bin::Add, wu0, wu1);
+        m.call(b1, f_sink, vec![c0, sum, wu2]);
         m.terminate(b1, Term::Br(b2));
         m.terminate(b2, Term::Ret);
 
@@ -2466,11 +2411,58 @@ mod tests {
                 })
                 .count()
         };
-        assert_eq!(wave_calls_in(b0), 2, "entry keeps both uniform and divergent waveReadLaneFirst");
-        assert_eq!(
-            wave_calls_in(b1),
-            1,
-            "dominated block CSEs uniform waveReadLaneFirst while keeping divergent one"
+        assert_eq!(wave_calls_in(b0), 1);
+        assert_eq!(wave_calls_in(b1), 1);
+    }
+
+    #[test]
+    fn simplify_preserves_separation_of_uniform_and_non_uniform_heap_indices() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_ty);
+        let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(bin_ty);
+        let bin_i32 = m.function("dx.op.binary.i32", bin_ty, Some(Attr::ReadNone), false);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        m.ptr(heap_ty);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t, i32t, i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let (k93, k0, k40, k218, mask, limit) =
+            (m.i32(93), m.i32(0), m.i32(40), m.i32(218), m.i32(0xFF), m.i32(1_000_000));
+        let (no, yes) = (m.bool(false), m.bool(true));
+        let x = m.call(b, tid, vec![k93, k0]);
+        let masked = m.bin(b, Bin::And, x, mask);
+        // Both `UMin(x & 0xFF, 1_000_000)` simplify to `masked`, but one feeds a uniform
+        // heap handle and the other a non-uniform heap handle: they must stay distinct.
+        let idx_u = m.call(b, bin_i32, vec![k40, masked, limit]);
+        let idx_nu = m.call(b, bin_i32, vec![k40, masked, limit]);
+        let h_u = m.call(b, heap, vec![k218, idx_u, no, no]);
+        let h_nu = m.call(b, heap, vec![k218, idx_nu, no, yes]);
+        m.call(b, sink, vec![k0, h_u, h_nu]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(ALL);
+
+        let index_of = |h: V| {
+            let V::Inst(i) = h else { panic!() };
+            let Op::Call(_, args) = &m.insts[i as usize].op else { panic!() };
+            args[1]
+        };
+        assert_ne!(
+            index_of(h_u),
+            index_of(h_nu),
+            "simplify() must not merge uniform and non-uniform heap handle indices"
         );
     }
 }
