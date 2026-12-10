@@ -1,6 +1,6 @@
 //! Panels of text the layer draws over the frame it presents: the settings
-//! menu (`vx_hle::settings`) in the middle, the performance panel
-//! ([`perf`]) in the top left corner, and the pipelines' progress
+//! menu (`vx_hle::settings`) in the middle, the performance HUD
+//! ([`hud`], F9) at the place it is set to, and the pipelines' progress
 //! (`crate::pipeline`) in the middle of the top, each shown and hidden on
 //! its own.
 //! Drawn on the host side, at the output size, after the title's frame is
@@ -14,7 +14,9 @@
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+pub mod brand;
 mod font;
+pub mod hud;
 pub mod perf;
 mod painted;
 pub mod panels;
@@ -175,7 +177,7 @@ enum Content {
     Picture(std::sync::Arc<(u32, u32, Vec<[u8; 4]>)>),
 }
 
-/// Paints a corner panel in another look (VictoryX: the settings menu's,
+/// Paints a corner panel in another look (ReVIve: the settings menu's,
 /// `vx_hle::settings`), at the corner's scale: its size and RGBA pixels,
 /// or none (the plain panel is drawn then).
 pub type Skin = fn(&Panel, f32) -> Option<(u32, u32, Vec<[u8; 4]>)>;
@@ -194,12 +196,6 @@ pub(crate) fn corner_skin() -> Option<Skin> {
 /// The height of the last output a panel was recorded for (1080 before
 /// the first), for the corner's scale off the present path.
 static OUTPUT_HEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1080);
-
-/// Shows in the top left corner, from the next present on, a picture
-/// painted already (blended over the frame).
-pub(crate) fn show_picture_in_corner(picture: std::sync::Arc<(u32, u32, Vec<[u8; 4]>)>) {
-    put_content(Place::Corner, Content::Picture(picture));
-}
 
 /// Shows in the middle of the top, from the next present on, a picture
 /// painted already (blended over the frame).
@@ -259,12 +255,6 @@ pub fn hide() {
 /// Shows in the corner, from the next present on, the picture `painter` paints.
 pub(crate) fn show_painted_in_corner(painter: Painter) {
     put_content(Place::Corner, Content::Painted(painter));
-}
-
-/// Shows `panel` in the top left corner from the next present on, in place
-/// of the one shown there.
-pub(crate) fn show_in_corner(panel: Panel) {
-    put(Place::Corner, panel);
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -329,10 +319,10 @@ impl Look {
     }
 }
 
-// VictoryX's look (launcher/src/theme.rs): near-black surfaces, the brand red for the frame and
+// ReVIve's look (launcher/src/theme.rs): near-black surfaces, the brand red for the frame and
 // the row picked, white for values.
 const BACKGROUND: [u8; 3] = [11, 11, 12];
-const BORDER: [u8; 3] = [226, 18, 36];
+const BORDER: [u8; 3] = brand::RED;
 const TITLE_BAND: [u8; 3] = [20, 20, 22];
 const SELECTED_BAND: [u8; 3] = [74, 8, 15];
 const RULE: [u8; 3] = [40, 40, 43];

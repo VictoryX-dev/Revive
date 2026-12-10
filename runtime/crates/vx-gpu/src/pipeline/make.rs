@@ -157,7 +157,7 @@ impl Pending {
         }
         // The driver's compiler crashed on this pipeline before: never made,
         // without waking a worker. Ported from RedHex, from eikkapine/jaxe
-        // amd 09023980 (VictoryX #208: amdxc64.dll+0x861b9f).
+        // amd 09023980 (issue #208: amdxc64.dll+0x861b9f).
         if is_bad_key(&self.key) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, the driver's compiler crashed on it before (VICTORYX_WARM_BAD=0: the list is unread)");
@@ -965,6 +965,11 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// or not, including time in a compile past the frame's budget. Sequential
 /// waits for one draw add up; the scopes do not nest.
 static BLOCKED_US: AtomicU64 = AtomicU64::new(0);
+
+/// [`BLOCKED_US`]: microseconds since the start (`crate::framerec`).
+pub(crate) fn blocked_us_total() -> u64 {
+    BLOCKED_US.load(Ordering::Relaxed)
+}
 
 /// [`BLOCKED_US`] in ms, for the log.
 fn blocked_ms() -> f64 {
@@ -1936,7 +1941,7 @@ fn progress() {
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
                 let panel = progress_panel(made, of, loading_cache);
-                // In VictoryX's look where the skin paints it (this thread is not the present's).
+                // In ReVIve's look where the skin paints it (this thread is not the present's).
                 match crate::overlay::corner_skin().and_then(|skin| skin(&panel, crate::overlay::corner_scale_now())) {
                     Some(picture) => crate::overlay::show_picture_at_top(std::sync::Arc::new(picture)),
                     None => crate::overlay::show_at_top(panel),
@@ -1961,7 +1966,7 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
     let count = format!("{made} / {of}");
     let count_w = vx_core::i18n::display_width(&count) as u16;
     let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
-    // VictoryX: its name over the bar, the bar in its red.
+    // ReVIve: its wordmark over the bar, the bar in its red.
     let percent = if of == 0 { 100 } else { made * 100 / of };
     let title_upper = title.to_uppercase();
     let title_w = vx_core::i18n::display_width(&title_upper) as u16;
@@ -1970,10 +1975,10 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
         rows: vec![
             Row {
                 band: Band::Title,
-                spans: vec![
-                    Span { column: 0, text: "VICTORYX".into(), tone: Tone::Rgb([226, 18, 36]) },
-                    Span { column: COLUMNS.saturating_sub(title_w), text: title_upper, tone: Tone::Dim },
-                ],
+                spans: crate::overlay::brand::spans(0)
+                    .into_iter()
+                    .chain([Span { column: COLUMNS.saturating_sub(title_w), text: title_upper, tone: Tone::Dim }])
+                    .collect(),
             },
             Row {
                 band: Band::Plain,
@@ -1982,7 +1987,7 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
                     Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Value },
                 ],
             },
-            Row { band: Band::Meter { parts: vec![(filled, [226, 18, 36])], mark: None, thick: 4 }, spans: Vec::new() },
+            Row { band: Band::Meter { parts: vec![(filled, crate::overlay::brand::RED)], mark: None, thick: 4 }, spans: Vec::new() },
         ],
     }
     .fit(COLUMNS)
@@ -2201,7 +2206,7 @@ fn next(worker: usize) -> Arc<Pending> {
 /// while the title is held at its menu ([`hold_workers_for`]): the second
 /// count, of which those past the first leave when the hold ends.
 /// On AMD the count in play is capped at 8: the driver's compiler (amdxc64)
-/// crashes under parallel load (VictoryX #208); a crash is caught and that
+/// crashes under parallel load (issue #208); a crash is caught and that
 /// pipeline left out (`VICTORYX_COMPILER_GUARD`). The
 /// hold's count is not: a first start from nothing took 14.7 minutes with 8
 /// and 6.4 with 16 on a 16-thread Ryzen with an RX 9070 XT, one caught crash
@@ -2234,7 +2239,7 @@ fn worker_count() -> (usize, usize) {
             workers,
             while_held,
             logical,
-            "host pipeline workers: AMD default capped at 8 in play (amdxc64 compiler crashes, VictoryX #208), not while the title is held; VICTORYX_PRELOAD_THREADS wins"
+            "host pipeline workers: AMD default capped at 8 in play (amdxc64 compiler crashes, issue #208), not while the title is held; VICTORYX_PRELOAD_THREADS wins"
         );
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
@@ -3015,7 +3020,7 @@ impl Drop for Compile {
 
 /// Installs the handler for the driver's compiler crashing (AMD's does on an
 /// RX 9070 XT, and not on the same pipelines in every run: an access of the
-/// first pages in `amdxc64.dll`, VictoryX #208) and the thread that deals with
+/// first pages in `amdxc64.dll`, issue #208) and the thread that deals with
 /// what it left. The handler does the least there is: it notes where,
 /// signals, and leaves the worker asleep for good. No allocation, no lock,
 /// no file: the crash may have been under any of them. The watcher puts the
@@ -3180,7 +3185,7 @@ fn watch() {
                 crate::host::fail(format_args!(
                     "pipelines: none created in {} s since the driver's compiler crashed, with {} in the making: \
                      the driver is stuck where the crash left it. The pipeline it crashed on is in warm-bad.txt, \
-                     and the next run passes over it (VictoryX #208; VICTORYX_COMPILER_GUARD=0: not caught)",
+                     and the next run passes over it (issue #208; VICTORYX_COMPILER_GUARD=0: not caught)",
                     STUCK_AFTER_CRASH.as_secs(),
                     making_now()
                 ));
@@ -3204,7 +3209,7 @@ fn lost(slot: usize) {
         shaders = ?p.shaders,
         rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
-        "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (VictoryX #208; VICTORYX_COMPILER_GUARD=0: not caught)"
+        "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (issue #208; VICTORYX_COMPILER_GUARD=0: not caught)"
     );
     // Left out for the rest of this run either way.
     let known = bad_keys(|keys| !keys.insert(p.key.clone()));
@@ -3244,7 +3249,7 @@ fn lost(slot: usize) {
     if caught > MAX_GUARD_REPLACEMENTS {
         crate::host::fail(format_args!(
             "pipelines: the driver's compiler crashed {caught} times in this run; each crash is noted in warm-bad.txt \
-             and a pipeline that crashes it in two runs is left out from then on (VictoryX #208; VICTORYX_COMPILER_GUARD=0: \
+             and a pipeline that crashes it in two runs is left out from then on (issue #208; VICTORYX_COMPILER_GUARD=0: \
              not caught)"
         ));
     } else if !spawn_worker() {
@@ -3376,7 +3381,7 @@ mod tests {
     #[test]
     fn preload_runs_only_when_asked_for() {
         assert!(!preload_asked(None));
-        // `set VICTORYX_PRELOAD=0 && VictoryX ...` in cmd keeps the space before `&&`.
+        // `set VICTORYX_PRELOAD=0 && revive-runtime ...` in cmd keeps the space before `&&`.
         for off in ["0", "0 ", " 0", "", " ", "off", "OFF", "false", "no"] {
             assert!(!preload_asked(Some(off)), "{off:?}");
         }

@@ -28,14 +28,14 @@ use crate::theme::{self, BRAND, FAINT, GREEN, LABEL, MUTED, ORANGE, RED, WHITE, 
 pub fn run(shot: Option<Shot>) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("VictoryX Launcher")
+            .with_title("Project ReVIve")
             .with_icon(Arc::new(theme::window_icon(64)))
             .with_inner_size(shot.as_ref().and_then(|s| s.size).unwrap_or([1440.0, 900.0]))
             .with_min_inner_size([900.0, 560.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "VictoryX Launcher",
+        "Project ReVIve",
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
@@ -184,10 +184,12 @@ impl LauncherApp {
         let updater = crate::update::Updater::default();
         if shot.is_none() {
             updater.check(wake.clone());
+            // Desktop shortcuts a VictoryX launcher made, whose victoryx.exe the update removed.
+            std::thread::spawn(crate::shortcut::migrate_old_shortcuts);
         } else if shot.as_ref().and_then(|s| s.dialog.as_deref()) == Some("update") {
             updater.preview(crate::update::Release {
                 tag: "2026.12.09-r9".into(),
-                setup_name: "VictoryX-AMD-2026.12.09-r9-0000000.msi".into(),
+                setup_name: "ReVIve-AMD-2026.12.09-r9-0000000.msi".into(),
                 url: String::new(),
                 size: 0,
                 commit: "0000000".into(),
@@ -209,6 +211,9 @@ impl LauncherApp {
             import_offer = s.dialog.as_deref() == Some("import");
             if s.dialog.as_deref() == Some("combo") {
                 game_page.shot_open = Some("upscaler_mode");
+            }
+            if s.dialog.as_deref() == Some("hud") {
+                game_page.show_hud();
             }
             rebuild_confirm = s.dialog.as_deref() == Some("rebuild");
             if s.dialog.as_deref() == Some("message") {
@@ -323,7 +328,7 @@ impl LauncherApp {
     }
 
     /// Saves the current launcher and game settings, then creates (or updates) a Desktop
-    /// shortcut that starts the game directly via `victoryx.exe --play` without opening the launcher.
+    /// shortcut that starts the game directly via `revive.exe --play` without opening the launcher.
     fn create_desktop_shortcut(&mut self) {
         let blockers = session::launch_blockers(&self.d);
         if !blockers.is_empty() {
@@ -1282,7 +1287,7 @@ impl LauncherApp {
                     let b = ui
                         .add_enabled(!running, theme::primary(&format!("Update to {short}"), 20.0).min_size(egui::vec2(w, 0.0)))
                         .on_hover_text(format!(
-                            "VictoryX {} is out ({}). It downloads, VictoryX closes, updates itself in its folder and \
+                            "ReVIve {} is out ({}). It downloads, ReVIve closes, updates itself in its folder and \
                              opens again. Your settings, saves and cache stay.",
                             release.tag, release.setup_name
                         ))
@@ -1316,7 +1321,7 @@ impl LauncherApp {
                 );
             }
             U::Started => {
-                quiet(ui, "Updating: VictoryX opens again", GREEN, "The installer updates this folder.");
+                quiet(ui, "Updating: ReVIve opens again", GREEN, "The installer updates this folder.");
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
@@ -1328,12 +1333,14 @@ impl LauncherApp {
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.add_space(26.0);
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(48.0, 24.0), Sense::hover());
-            theme::paint_mark(ui.painter(), rect);
-            ui.add_space(6.0);
-            theme::wordmark(ui, 40.0);
+            ui.add_space(24.0);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(62.0, 42.0), Sense::hover());
+            ui.add_space(8.0);
+            let word = theme::wordmark(ui, 40.0);
+            theme::paint_mark(ui.painter(), theme::beside_caps(rect, &word, 40.0));
         });
+        // Clear of the emblem's point.
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.add_space(28.0);
             let version = env!("CARGO_PKG_VERSION");
@@ -1644,7 +1651,7 @@ impl LauncherApp {
             .name
             .as_deref()
             .map(crate::gameinfo::short_name)
-            .unwrap_or_else(|| "VICTORYX".to_owned());
+            .unwrap_or_else(|| "REVIVE".to_owned());
         let big = p.layout_no_wrap(short, theme::cond(112.0), WHITE);
         let big_y = sub_y - big.size().y + 8.0;
         p.galley(egui::pos2(left - 4.0, big_y), big, WHITE);
@@ -1692,7 +1699,7 @@ impl LauncherApp {
                 egui::pos2(btn.center().x - size / 2.0, btn.top() - 26.0 - size),
                 egui::vec2(size, size),
             );
-            let shadow = egui::epaint::Shadow { offset: [0, 8], blur: 40, spread: 0, color: Color32::from_rgba_unmultiplied(226, 18, 36, 60) };
+            let shadow = egui::epaint::Shadow { offset: [0, 8], blur: 40, spread: 0, color: Color32::from_rgba_unmultiplied(255, 26, 39, 60) };
             ui.painter().add(shadow.as_shape(at, egui::CornerRadius::same(16)));
             egui::Image::new((logo.id(), at.size())).corner_radius(16).paint_at(ui, at);
             ui.painter().rect_stroke(at, 16.0, Stroke::new(1.0, Color32::from_white_alpha(40)), egui::StrokeKind::Inside);
@@ -2612,11 +2619,11 @@ impl LauncherApp {
         let disc_rt = self.runtimes.first().cloned();
         path_row(
             ui,
-            "Runtime victory.exe",
+            "Runtime revive-runtime.exe",
             &mut self.user.runtime_exe,
             disc_rt.as_ref(),
             false,
-            Some(("victory.exe", &["exe"])),
+            Some(("revive-runtime.exe", &["exe"])),
         );
         ui.horizontal(|ui| {
             check_label(ui, &checks[1]);
@@ -2672,7 +2679,7 @@ impl LauncherApp {
                 egui::Label::new(
                     RichText::new(
                         "NVIDIA's nvngx_dlss.dll (and nvngx_dlssg.dll for its frame generation) in a dlss folder \
-                         beside victory.exe. VictoryX ships nothing of NVIDIA's.",
+                         beside revive-runtime.exe. ReVIve ships nothing of NVIDIA's.",
                     )
                     .small()
                     .color(FAINT),
@@ -3021,7 +3028,7 @@ impl LauncherApp {
                         egui::Label::new(
                             RichText::new(
                                 "Leave the window open while the counter runs: closing it throws the work away. \
-                                 After a graphics driver update or a new VictoryX build the pipelines are compiled \
+                                 After a graphics driver update or a new ReVIve build the pipelines are compiled \
                                  again, the same way.",
                             )
                             .color(MUTED),
@@ -3063,9 +3070,9 @@ impl LauncherApp {
                     ui.add(
                         egui::Label::new(
                             RichText::new(if has {
-                                "VictoryX's data folder has saves. Importing again replaces those with the same names."
+                                "ReVIve's data folder has saves. Importing again replaces those with the same names."
                             } else {
-                                "VictoryX's data folder has no saves yet."
+                                "ReVIve's data folder has no saves yet."
                             })
                             .color(MUTED),
                         )
@@ -3098,7 +3105,7 @@ impl LauncherApp {
             egui::Label::new(
                 RichText::new(
                     "Every start already warms the pipelines from the cache (the short counter before you can play). \
-                     If the game stutters, shows broken shaders or crashes while compiling, rebuild them: VictoryX's \
+                     If the game stutters, shows broken shaders or crashes while compiling, rebuild them: ReVIve's \
                      compiled shaders and pipelines are deleted and the next start compiles all of them again \
                      (5 to 15 minutes). Saves, settings and the streaming cache are not touched.",
                 )
@@ -3159,9 +3166,9 @@ impl LauncherApp {
             egui::Label::new(
                 RichText::new(
                     "Played with an earlier install on this PC? Its cache folder holds the pipelines it compiled. \
-                     Copied into VictoryX's cache, the first start loads them instead of compiling most of them again. \
+                     Copied into ReVIve's cache, the first start loads them instead of compiling most of them again. \
                      Pipelines of another runtime build or another graphics driver are compiled again by the runtime, \
-                     so nothing breaks when they do not match. Files already in VictoryX's cache are replaced.",
+                     so nothing breaks when they do not match. Files already in ReVIve's cache are replaced.",
                 )
                 .color(MUTED),
             )
@@ -3285,7 +3292,7 @@ impl LauncherApp {
                 theme::dialog_title(ui, "Bring your saves?");
                 guide_text(
                     ui,
-                    "VictoryX keeps the game's saves and settings in a folder of its own, and it has none yet. If \
+                    "ReVIve keeps the game's saves and settings in a folder of its own, and it has none yet. If \
                      you played with an earlier install, its saves, storage, game settings, menu options and \
                      controls.ini can be copied over: that folder itself is left as it is.",
                 );
@@ -3326,7 +3333,7 @@ impl LauncherApp {
                 }
                 if runtime_dir.is_none() {
                     ui.label(
-                        RichText::new("No runtime found yet: controls.ini is left out (it goes beside victory.exe).")
+                        RichText::new("No runtime found yet: controls.ini is left out (it goes beside revive-runtime.exe).")
                             .small()
                             .color(YELLOW),
                     );
@@ -3435,10 +3442,10 @@ impl LauncherApp {
     }
 
     fn guide_welcome(&mut self, ui: &mut egui::Ui) {
-        theme::heading(ui, "Welcome to VictoryX");
+        theme::heading(ui, "Welcome to Project ReVIve");
         guide_text(
             ui,
-            "VictoryX runs your Xbox Series dump of the game on this PC with the VictoryX runtime (victory.exe, next to \
+            "ReVIve runs your Xbox Series dump of the game on this PC with the ReVIve runtime (revive-runtime.exe, next to \
              this launcher). The launcher finds your files, picks the console and memory settings for your graphics \
              card, and starts the game the known-stable way.",
         );
@@ -3452,7 +3459,7 @@ impl LauncherApp {
         theme::heading(ui, "1 · Your paths");
         guide_text(
             ui,
-            "VictoryX needs your dump's game_scarlett_master.exe and the runtime (victory.exe, next to this \
+            "ReVIve needs your dump's game_scarlett_master.exe and the runtime (revive-runtime.exe, next to this \
              launcher). Most are found by themselves; a red line below needs you to pick it.",
         );
         ui.add_space(4.0);
@@ -3482,7 +3489,7 @@ impl LauncherApp {
         );
         guide_text(
             ui,
-            "It happens again after a graphics driver update or a new VictoryX build. Already played with an earlier install? The First \
+            "It happens again after a graphics driver update or a new ReVIve build. Already played with an earlier install? The First \
              start page imports its cache, which can save most of that wait.",
         );
         ui.add_space(4.0);
@@ -3726,7 +3733,7 @@ impl LauncherApp {
     }
 
     fn zip_report(&mut self) {
-        let mut about = String::from("VictoryX report\n\n");
+        let mut about = String::from("ReVIve report\n\n");
         about.push_str(&format!("launcher: {}\n\n", settings::build_text()));
         for (k, v) in hw::summary(&self.hw) {
             about.push_str(&format!("{k}: {v}\n"));

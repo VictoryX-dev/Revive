@@ -2,15 +2,15 @@
 
 # Code of Conduct
 
-![Community](https://img.shields.io/badge/Standard-Contributor%20Covenant%202.1-E21224?style=for-the-badge)
+![Community](https://img.shields.io/badge/Standard-Contributor%20Covenant%202.1-FF1A27?style=for-the-badge)
 
 </div>
 
-VictoryX adopts the **[Contributor Covenant Code of Conduct, version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/)**.
+ReVIve adopts the **[Contributor Covenant Code of Conduct, version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/)**.
 
 ## Summary
 
-We pledge to make participation in the VictoryX community a harassment-free experience for everyone, regardless of age, body size, visible or invisible disability, ethnicity, sex characteristics, gender identity and expression, level of experience, education, socio-economic status, nationality, personal appearance, race, caste, color, religion, or sexual identity and orientation.
+We pledge to make participation in the ReVIve community a harassment-free experience for everyone, regardless of age, body size, visible or invisible disability, ethnicity, sex characteristics, gender identity and expression, level of experience, education, socio-economic status, nationality, personal appearance, race, caste, color, religion, or sexual identity and orientation.
 
 ### Expected behavior
 

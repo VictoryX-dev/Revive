@@ -2,12 +2,12 @@
 
 # Known Issues
 
-![Honesty](https://img.shields.io/badge/Evidence-Explicitly%20Classed-E21224?style=for-the-badge)
+![Honesty](https://img.shields.io/badge/Evidence-Explicitly%20Classed-FF1A27?style=for-the-badge)
 ![Status](https://img.shields.io/badge/Defects-Active%20Investigation-F59E0B?style=for-the-badge)
 
 </div>
 
-Open defects and limitations of current VictoryX builds (`2026.12.08-r8` / `main` development builds). Measurements are from the reference system in [README.md](../README.md#reference-test-system) (Ryzen 7 7800X3D, RX 9070 XT 16 GB, 32 GB RAM, Windows 11, Series X profile, 3840×2160 output, FSR 4 Quality, ray tracing on).
+Open defects and limitations of current ReVIve builds (`2026.12.08-r8` / `main` development builds). Measurements are from the reference system in [README.md](../README.md#reference-test-system) (Ryzen 7 7800X3D, RX 9070 XT 16 GB, 32 GB RAM, Windows 11, Series X profile, 3840×2160 output, FSR 4 Quality, ray tracing on).
 
 Defects and tested dead ends from the pre-r4 legacy core remain in Git history before `2026.12.06-r4`.
 
@@ -36,7 +36,7 @@ Moving rapidly into unloaded areas can still cause short hitches. Although r6 an
 - **Severity:** High (breaking change)
 - **Evidence class:** 🟢 Confirmed
 
-Saves created on builds earlier than `2026.12.06-r4` are incompatible with the current runtime core. Saves and settings live under `%LOCALAPPDATA%\VictoryX\game\data` when launched through `victoryx.exe`.
+Saves created on builds earlier than `2026.12.06-r4` are incompatible with the current runtime core. Saves and settings live under `%LOCALAPPDATA%\VictoryX\game\data` when launched through `revive.exe`.
 
 ---
 
@@ -54,7 +54,7 @@ Frame generation presents generated and native frames evenly from a dedicated sw
 - **Severity:** Medium
 - **Evidence class:** ⚪ Wider validation needed
 
-Reference gameplay benchmarks are from a single AMD system. NVIDIA paths (DLSS with user-supplied DLLs, `nvidia-od/` replacement shader variants, `victory.exe nv-profile`) and Intel CPU emulation of console AMD-only instructions (`vx-loader/src/crash.rs`, `console_insn.rs`) are implemented, but broader validation across NVIDIA GPUs and Intel CPUs is still needed.
+Reference gameplay benchmarks are from a single AMD system. NVIDIA paths (DLSS with user-supplied DLLs, `nvidia-od/` replacement shader variants, `revive-runtime.exe nv-profile`) and Intel CPU emulation of console AMD-only instructions (`vx-loader/src/crash.rs`, `console_insn.rs`) are implemented, but broader validation across NVIDIA GPUs and Intel CPUs is still needed.
 
 ---
 
@@ -63,7 +63,7 @@ Reference gameplay benchmarks are from a single AMD system. NVIDIA paths (DLSS w
 - **Severity:** Low (distribution)
 - **Evidence class:** 🟢 Confirmed
 
-Neither the `.msi` installer nor `victoryx.exe` / `victory.exe` is EV code-signed, so Windows SmartScreen may warn on fresh downloads (*More info → Run anyway*). All official release artifacts include SHA-256 checksums (`SHA256SUMS.txt`).
+Neither the `.msi` installer nor `revive.exe` / `revive-runtime.exe` is EV code-signed, so Windows SmartScreen may warn on fresh downloads (*More info → Run anyway*). All official release artifacts include SHA-256 checksums (`SHA256SUMS.txt`).
 
 ---
 

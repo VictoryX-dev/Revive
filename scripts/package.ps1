@@ -1,4 +1,4 @@
-# Builds a shareable VictoryX package: <OutDir>\<Name>\, <OutDir>\<Name>.zip, and the
+# Builds a shareable Project ReVIve package: <OutDir>\<Name>\, <OutDir>\<Name>.zip, and the
 # Windows Installer package <OutDir>\<Name>.msi (built with WiX Toolset v5 via dotnet).
 #
 #   scripts\package.ps1 -Version 1.0                                  # no third-party binaries
@@ -17,7 +17,7 @@
 # -WithAgilitySdk: Microsoft's D3D12 Agility SDK runtime (D3D12Core.dll, from the
 #   unpacked Microsoft.Direct3D.D3D12 NuGet package in -AgilitySdkDir or
 #   $env:VICTORYX_AGILITY_SDK) into D3D12\ with Microsoft's licence: Windows 10's
-#   in-box D3D12 runtime refuses every pipeline without it, and victory.exe
+#   in-box D3D12 runtime refuses every pipeline without it, and revive-runtime.exe
 #   exports D3D12SDKVersion/D3D12SDKPath so Windows loads it from there.
 # Without them the runtime still starts: without D3D12\D3D12Core.dll it uses the
 # in-box D3D12 runtime (agility.rs), which a current Windows 11 may provide;
@@ -27,7 +27,7 @@
 # go into the repository itself.
 param(
     [string]$Version = '1.0',
-    # The package's folder and ZIP name (default VictoryX-AMD-<Version>-<commit>).
+    # The package's folder and ZIP name (default ReVIve-AMD-<Version>-<commit>).
     [string]$Name,
     # Where the package goes (default dist\ at the repository root).
     [string]$OutDir,
@@ -43,7 +43,7 @@ param(
     # SDK) whose version runtime\apps\victory\src\agility.rs declares.
     [string]$AgilitySdkDir = $env:VICTORYX_AGILITY_SDK,
     [switch]$NoBuild,
-    # VictoryX's compiled replacement shaders (a shader-replace folder with its heap-2097152
+    # ReVIve's compiled replacement shaders (a shader-replace folder with its heap-2097152
     # subfolder), as shipped with the runtime release: they were made with dxc 1.8.2502,
     # and a build with another dxc gave containers the card hung on. Required.
     [string]$ShaderReplaceDir = $env:VICTORYX_SHADER_REPLACE,
@@ -146,7 +146,7 @@ if ($WithSdl) {
 $agilityVersion = 'not included in this package'
 if ($WithAgilitySdk) {
     # Microsoft's D3D12 Agility SDK runtime: signed by Microsoft, and the SDK
-    # version victory.exe declares (D3D12SDKVersion), or Windows ignores it.
+    # version revive-runtime.exe declares (D3D12SDKVersion), or Windows ignores it.
     if (-not $AgilitySdkDir) {
         throw '-WithAgilitySdk needs -AgilitySdkDir (the unpacked Microsoft.Direct3D.D3D12 NuGet package) or VICTORYX_AGILITY_SDK'
     }
@@ -167,7 +167,7 @@ if ($WithAgilitySdk) {
     # is only read, never loaded): Get-PeExportU32.
     $shipped = Get-PeExportU32 $agilityCore 'D3D12SDKVersion'
     if ($shipped -ne $declared) {
-        throw "D3D12Core.dll in $AgilitySdkDir is SDK version $shipped but victory.exe declares $declared (agility.rs): use the matching Agility SDK, or change SDK_VERSION with it"
+        throw "D3D12Core.dll in $AgilitySdkDir is SDK version $shipped but revive-runtime.exe declares $declared (agility.rs): use the matching Agility SDK, or change SDK_VERSION with it"
     }
     $agilityVersion = "$((Get-Item $agilityCore).VersionInfo.ProductVersion -replace '^(\d+\.\d+\.\d+).*', '$1'), SDK version $shipped"
 }
@@ -218,7 +218,7 @@ function Set-Remap([string]$workspace, [string[]]$base) {
     $flags = New-Object System.Collections.Generic.List[string]
     foreach ($b in @($base)) { if ($b) { $flags.Add($b) } }
     if ($env:USERPROFILE) { $flags.Add("--remap-path-prefix=$($env:USERPROFILE)=~") }
-    $flags.Add("--remap-path-prefix=$root=victoryx")
+    $flags.Add("--remap-path-prefix=$root=revive")
     $flags.Add("--remap-path-prefix=$cargoHome=cargo")
     $flags.Add("--remap-path-prefix=$rustupHome=rustup")
     $flags.Add("--remap-path-prefix=$(Get-TargetDir $workspace)=target")
@@ -243,12 +243,13 @@ if (-not $NoBuild) {
         Remove-Item Env:\CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
     }
 }
-# VictoryX's front end, shipped as victory.exe (the name the launcher starts).
-$runtimeExe = Join-Path (Get-TargetDir 'runtime') 'release\victory.exe'
-$launcherExe = Join-Path (Get-TargetDir 'launcher') 'release\victoryx.exe'
+# The runtime (`cargo build -p victory`), revive-runtime.exe: the name the launcher starts,
+# and the launcher, revive.exe.
+$runtimeExe = Join-Path (Get-TargetDir 'runtime') 'release\revive-runtime.exe'
+$launcherExe = Join-Path (Get-TargetDir 'launcher') 'release\revive.exe'
 foreach ($e in $runtimeExe, $launcherExe) { if (-not (Test-Path $e)) { throw "missing ${e}: build it (without -NoBuild)" } }
 # The runtime must be the one built from this revision, as a release build
-# with the asked-for features: what it says it was built from (victory
+# with the asked-for features: what it says it was built from (revive-runtime
 # build-info), with -NoBuild too.
 $info = @{}
 cmd /c "`"$runtimeExe`" build-info 2>nul" | ForEach-Object { $k, $v = $_ -split '=', 2; if ($k) { $info[$k] = $v } }
@@ -259,7 +260,7 @@ foreach ($k in $expected.Keys) {
     }
 }
 
-if (-not $Name) { $Name = "VictoryX-AMD-$Version-$hash" }
+if (-not $Name) { $Name = "ReVIve-AMD-$Version-$hash" }
 if (-not $OutDir) { $OutDir = Join-Path $root 'dist' }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 $out = Join-Path (Resolve-Path $OutDir) $Name
@@ -270,7 +271,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 # The long form of the path: MANIFEST.txt's relative names are cut from it.
 $out = (Get-Item -LiteralPath $out).FullName
 
-Copy-Item $runtimeExe "$out\victory.exe"
+Copy-Item $runtimeExe "$out\revive-runtime.exe"
 Copy-Item $launcherExe $out
 if ($ShaderReplaceDir) { Copy-Item -Recurse $ShaderReplaceDir "$out\shader-replace" }
 if ($WithMsvcRuntime) { foreach ($d in $msvcDlls) { Copy-Item (Join-Path $MsvcRuntimeDir $d) $out } }
@@ -299,17 +300,17 @@ if ($WithAgilitySdk) {
     Copy-Item $agilityCore "$out\D3D12\"
     Copy-Item $agilityLicense "$out\D3D12\LICENSE-Microsoft-D3D12-Agility-SDK.txt"
     # The exe must declare what is shipped: read back from the built exe.
-    $exported = Get-PeExportU32 "$out\victory.exe" 'D3D12SDKVersion'
-    if ($exported -ne $shipped) { throw "victory.exe exports D3D12SDKVersion $exported, the package ships $shipped" }
+    $exported = Get-PeExportU32 "$out\revive-runtime.exe" 'D3D12SDKVersion'
+    if ($exported -ne $shipped) { throw "revive-runtime.exe exports D3D12SDKVersion $exported, the package ships $shipped" }
 }
 $binaries = @(
     'Third-party runtime binaries in this package'
     ''
-    "AMD FidelityFX DLLs (fidelityfx\)   : $(if ($WithFidelityFx) { "included, unchanged, $ffxVersion; licence: fidelityfx\LICENSE-AMD-FidelityFX.md" } else { 'NOT included. FSR upscaling and frame generation need them: put AMD''s signed amd_fidelityfx_*_dx12.dll files from the AMD FidelityFX SDK into a fidelityfx folder beside victory.exe.' })"
+    "AMD FidelityFX DLLs (fidelityfx\)   : $(if ($WithFidelityFx) { "included, unchanged, $ffxVersion; licence: fidelityfx\LICENSE-AMD-FidelityFX.md" } else { 'NOT included. FSR upscaling and frame generation need them: put AMD''s signed amd_fidelityfx_*_dx12.dll files from the AMD FidelityFX SDK into a fidelityfx folder beside revive-runtime.exe.' })"
     "Microsoft Visual C++ runtime         : $(if ($WithMsvcRuntime) { "included, unchanged, $msvcVersion (msvcp140, vcruntime140, vcruntime140_1) from Visual Studio's redistributable folder" } else { 'NOT included: install the Microsoft Visual C++ 2015-2022 Redistributable (x64).' })"
-    "SDL3 (SDL3.dll)                      : $(if ($WithSdl) { "included, unchanged, $sdlVersion, from the official SDL release; licence (zlib): LICENSE-SDL3.txt" } else { 'NOT included. The DualSense and DualShock 4 need it: put SDL3.dll from the official SDL3 win32-x64 release beside victory.exe.' })"
+    "SDL3 (SDL3.dll)                      : $(if ($WithSdl) { "included, unchanged, $sdlVersion, from the official SDL release; licence (zlib): LICENSE-SDL3.txt" } else { 'NOT included. The DualSense and DualShock 4 need it: put SDL3.dll from the official SDL3 win32-x64 release beside revive-runtime.exe.' })"
     "Replacement shaders (shader-replace\): $shaderVersion, from runtime\shaders\replace (GPL-3.0-or-later)"
-    "Microsoft D3D12 Agility SDK (D3D12\) : $(if ($WithAgilitySdk) { "included, unchanged, $agilityVersion; licence: D3D12\LICENSE-Microsoft-D3D12-Agility-SDK.txt" } else { 'NOT included. Without D3D12\D3D12Core.dll the in-box D3D12 runtime is used: a current Windows 11 may suffice; Windows 10 refuses every pipeline. Put D3D12Core.dll from the matching Microsoft.Direct3D.D3D12 NuGet package into a D3D12 folder beside victory.exe.' })"
+    "Microsoft D3D12 Agility SDK (D3D12\) : $(if ($WithAgilitySdk) { "included, unchanged, $agilityVersion; licence: D3D12\LICENSE-Microsoft-D3D12-Agility-SDK.txt" } else { 'NOT included. Without D3D12\D3D12Core.dll the in-box D3D12 runtime is used: a current Windows 11 may suffice; Windows 10 refuses every pipeline. Put D3D12Core.dll from the matching Microsoft.Direct3D.D3D12 NuGet package into a D3D12 folder beside revive-runtime.exe.' })"
 )
 Set-Content -Encoding utf8 "$out\THIRD-PARTY-BINARIES.txt" $binaries
 $guide = [IO.File]::ReadAllText((Join-Path $root 'packaging\READ-ME-FIRST.txt'))
@@ -318,7 +319,7 @@ $guide = $guide.Replace('{HASH}', $hash).Replace('{FFX_VERSION}', $ffxVersion).R
 # What the package is, for anyone checking it later: the source, how it was
 # built, and the SHA-256 of every file in it.
 $lines = @(
-    "VictoryX package $Name"
+    "Project ReVIve package $Name"
     "source       $(git rev-parse HEAD)"
     "version      $($info.version)"
     "profile      $($info.profile)"
@@ -373,8 +374,8 @@ if (-not $NoMsi) {
         $build = [Math]::Min(65535, ([int]$Matches[3] * 1000) + ([int]$Matches[4] % 1000))
         $msiVersion = "$yr.$mo.$build"
     }
-    $wixProj = Join-Path $root 'packaging\msi\VictoryX.wixproj'
-    $wixWork = Join-Path ([IO.Path]::GetTempPath()) ('victoryx-msi-' + [Guid]::NewGuid().ToString('N'))
+    $wixProj = Join-Path $root 'packaging\msi\ReVIve.wixproj'
+    $wixWork = Join-Path ([IO.Path]::GetTempPath()) ('revive-msi-' + [Guid]::NewGuid().ToString('N'))
     $wixOut = Join-Path $wixWork 'out'
     $wixObj = Join-Path $wixWork 'obj'
     try {

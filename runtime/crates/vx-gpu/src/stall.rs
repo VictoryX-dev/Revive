@@ -122,6 +122,39 @@ fn coarse() -> u64 {
 }
 static TAKEN: AtomicU32 = AtomicU32::new(0);
 
+/// The slots that note a wait now (not nothing, not idle): thread id, what
+/// ([`Doing`] as a number) and the argument, for the benchmark's wait
+/// sampler (`crate::framerec`). Relaxed loads only.
+pub(crate) fn waits_now(out: &mut Vec<(u32, u32, u64)>) {
+    out.clear();
+    let n = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    for slot in &SLOT[..n] {
+        let thread = slot.thread.load(Relaxed);
+        let what = slot.what.load(Relaxed);
+        if thread != 0 && what > Doing::Idle as u32 {
+            out.push((thread, what, slot.arg.load(Relaxed)));
+        }
+    }
+}
+
+/// [`Doing`] by its number, as a word (`crate::framerec`).
+pub(crate) fn doing_name(what: u32) -> &'static str {
+    match Doing::from(what) {
+        Doing::Nothing => "nothing",
+        Doing::Idle => "idle",
+        Doing::GuardsLock => "guards_lock",
+        Doing::JournalLock => "journal_lock",
+        Doing::ReadingWait => "reading_wait",
+        Doing::ChangeWait => "change_wait",
+        Doing::Handler => "write_handler",
+        Doing::CardWait => "card_wait",
+        Doing::LineWait => "line_wait",
+        Doing::WideWait => "wide_wait",
+        Doing::PipelineWait => "pipeline_wait",
+        Doing::PipelineMake => "pipeline_make",
+    }
+}
+
 thread_local! {
     /// This thread's slot (`u32::MAX`: none yet; `SLOTS`: none left).
     static MINE: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };

@@ -134,9 +134,11 @@ pub fn suggested_install_folders() -> Vec<PathBuf> {
     found
 }
 
-/// What marks a folder of VictoryX or of ReVIctory (their runtime and
+/// What marks a folder of ReVIve, of VictoryX or of ReVIctory (their runtime and
 /// launcher, their settings file): their saves are never offered.
-const NOT_AN_INSTALL: [&str; 5] = [
+const NOT_AN_INSTALL: [&str; 7] = [
+    "revive.exe",
+    "revive-runtime.exe",
     "victoryx.exe",
     "victory.exe",
     "victory.toml",
@@ -152,7 +154,7 @@ pub fn install_root(picked: &Path) -> Result<PathBuf, String> {
         crate::settings::local_appdata().join("victory"),
     ];
     if ours.iter().any(|o| picked.starts_with(o)) {
-        return Err("a folder of VictoryX's own: pick the folder of the earlier install".into());
+        return Err("a folder of ReVIve's own: pick the folder of the earlier install".into());
     }
     for root in [picked.join(INSTALL_FOLDER), picked.to_path_buf()] {
         if !root.is_dir() {
@@ -161,7 +163,7 @@ pub fn install_root(picked: &Path) -> Result<PathBuf, String> {
         let marked = |d: &Path| NOT_AN_INSTALL.iter().any(|n| d.join(n).exists());
         if marked(&root) || marked(&root.join("bin")) {
             return Err(format!(
-                "{} is a VictoryX or ReVIctory folder: saves and settings are taken only from the earlier install",
+                "{} is a ReVIve, VictoryX or ReVIctory folder: saves and settings are taken only from the earlier install",
                 root.display()
             ));
         }
@@ -334,7 +336,7 @@ pub fn cache_import(install: &Path, cache: &Path) -> Result<Vec<CopyItem>, Strin
 /// What the first run takes from an earlier install: the game's saves, storage,
 /// settings and the menu's file into the data folder, `controls.ini` beside the
 /// runtime exe (where the runtime keeps it in this package), and with
-/// `cache` its cache. Nothing of VictoryX's or ReVIctory's: [`install_root`] refuses their folders.
+/// `cache` its cache. Nothing of ReVIve's, VictoryX's or ReVIctory's: [`install_root`] refuses their folders.
 pub fn saves_import(
     install: &Path,
     data: &Path,
@@ -433,7 +435,12 @@ mod tests {
         let vx = d.join("VictoryX");
         std::fs::create_dir_all(title_dir(&vx.join("data"))).unwrap();
         std::fs::write(vx.join("victoryx.exe"), b"x").unwrap();
-        assert!(install_root(&vx).unwrap_err().contains("VictoryX or ReVIctory"));
+        assert!(install_root(&vx).unwrap_err().contains("ReVIve, VictoryX or ReVIctory"));
+        // A ReVIve package.
+        let rv = d.join("ReVIve");
+        std::fs::create_dir_all(title_dir(&rv.join("data"))).unwrap();
+        std::fs::write(rv.join("revive.exe"), b"x").unwrap();
+        assert!(install_root(&rv).is_err());
         assert!(install_root(&d).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }

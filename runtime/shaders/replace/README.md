@@ -52,7 +52,7 @@ s0..s-1 space0
 To see it before writing anything, put the translator's own output for the program in a folder of its own under the
 replacement's name (it is saved by `VICTORYX_SHADER_SAVE=<dir>` as `<hash>.<stage>.dxil`) and translate the
 program's console container offline
-with that folder named: `VICTORYX_SHADER_REPLACE=<folder> VictoryX translate <hash>.<stage>.cdxil
+with that folder named: `VICTORYX_SHADER_REPLACE=<folder> revive-runtime translate <hash>.<stage>.cdxil
 --pipelines --list`. The translated program's DXIL, disassembled, shows how it
 reads each binding.
 

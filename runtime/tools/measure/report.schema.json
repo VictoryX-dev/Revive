@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "vx-measure-report@1",
-  "title": "VictoryX measurement report",
+  "title": "ReVIve measurement report",
   "description": "Redacted report for one tools/measure run, written by tools/measure/analyze.py.",
   "type": "object",
   "additionalProperties": false,

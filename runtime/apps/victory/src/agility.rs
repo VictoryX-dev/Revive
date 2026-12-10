@@ -11,7 +11,7 @@
 //! With the exports and no such folder the loader makes no device, so the
 //! two files (the package `Microsoft.Direct3D.D3D12` on nuget.org, its
 //! `build/native/bin/x64`; both redistributable) go into `D3D12\` beside
-//! `victory.exe`. vkd3d-proton reads neither export.
+//! `revive-runtime.exe`. vkd3d-proton reads neither export.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -42,7 +42,7 @@ pub fn choose() {
     let bytes = core.as_ref().and_then(|c| std::fs::read(c).ok());
     let (version, why) = match (off, bytes.as_deref().map(agility_version)) {
         (true, _) => (os_runtime(), "VICTORYX_AGILITY=0"),
-        (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside victory.exe"),
+        (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside revive-runtime.exe"),
         (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
         (false, Some(Some(620))) => return,
         (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll"),

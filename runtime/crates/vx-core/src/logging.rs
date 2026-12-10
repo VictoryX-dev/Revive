@@ -53,9 +53,9 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
 };
 
 /// The filter without `VICTORYX_LOG`: info, and in a diagnostics build the
-/// debug lines of the layer's own crates (every target starting `VictoryX`).
+/// debug lines of the layer's own crates (every target starting `ReVIve`).
 const DEFAULT: &str = if cfg!(feature = "diagnostics") {
-    "info,VictoryX=debug"
+    "info,ReVIve=debug"
 } else {
     "info"
 };

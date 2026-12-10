@@ -1,5 +1,5 @@
 //! What the user's own game folder says about the game: its name and its splash picture, from
-//! the package's MicrosoftGame.config. Read at run time from the user's copy; VictoryX ships
+//! the package's MicrosoftGame.config. Read at run time from the user's copy; ReVIve ships
 //! neither (and names no title in its sources).
 
 use std::path::{Path, PathBuf};

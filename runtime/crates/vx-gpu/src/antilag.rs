@@ -159,7 +159,7 @@ fn wanted() -> bool {
 /// takes its generation gate by, so Anti-Lag yields exactly while a
 /// generated frame is pacing the queue.
 ///
-/// - VictoryX's own NGX/FSR path: a count was taken at a present
+/// - ReVIve's own NGX/FSR path: a count was taken at a present
 ///   (`generated_each() != 0`);
 /// - Streamline's DLSS-G: it owns the frame generation and a count is asked
 ///   for (`slfg::live() && dlssfg::asked_count() != 0`), since that backend

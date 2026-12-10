@@ -1,13 +1,13 @@
-VictoryX AMD ({HASH}): release package
-======================================
+Project ReVIve AMD ({HASH}): release package
+============================================
 
-VictoryX is a desktop launcher (victoryx.exe) plus the VictoryX runtime
-(victory.exe), a GPL-3.0-or-later compatibility layer that runs a compatible
-Xbox Series dump natively on Windows. Title code executes natively on the CPU,
-and the runtime follows the title's own memory and texture events rather than
-watching memory page by page. AMD FSR 4 / FSR 3.1 upscaling and smooth FSR
-frame generation (presented on a dedicated swap-chain queue) use AMD's signed
-PC FidelityFX DLLs.
+Project ReVIve is a desktop launcher (revive.exe) plus the ReVIve runtime
+(revive-runtime.exe), a GPL-3.0-or-later compatibility layer that runs a
+compatible Xbox Series dump natively on Windows. Title code executes natively
+on the CPU, and the runtime follows the title's own memory and texture events
+rather than watching memory page by page. AMD FSR 4 / FSR 3.1 upscaling and
+smooth FSR frame generation (presented on a dedicated swap-chain queue) use
+AMD's signed PC FidelityFX DLLs.
 
 This package contains NO game files. You need your own complete dump (the
 folder with the title's main executable and its archives).
@@ -19,7 +19,7 @@ What you need
   and a current GPU driver.
 - Nothing extra for DirectX: Microsoft's D3D12 Agility SDK runtime
   ({AGILITY_VERSION}) is included in the "D3D12" folder. Keep it next to
-  victory.exe. It is Microsoft's file, unchanged, under Microsoft's licence
+  revive-runtime.exe. It is Microsoft's file, unchanged, under Microsoft's licence
   in D3D12\LICENSE-Microsoft-D3D12-Agility-SDK.txt.
 - A DirectX 12 GPU with Shader Model 6.6, mesh shaders and, for ray tracing,
   DXR 1.1. AMD RDNA 2/3/4 and recent NVIDIA GPUs work. FSR 4 needs an AMD
@@ -31,8 +31,9 @@ What you need
 - About 6 GB free on C: for the pipeline cache in
   %LOCALAPPDATA%\VictoryX\game\cache, and the game dump on an SSD.
 - Microsoft Visual C++ runtime DLLs and SDL3.dll (for Switch Pro, 8BitDo and
-  generic controllers; DualSense/DualShock 4 use VictoryX's native HID driver
-  for adaptive triggers, light bar and haptics) are included beside victory.exe.
+  generic controllers; DualSense/DualShock 4 use ReVIve's native HID driver
+  for adaptive triggers, light bar and haptics) are included beside
+  revive-runtime.exe.
 - Nothing extra for FSR: AMD's signed FidelityFX DLLs (AMD FSR SDK
   {FFX_VERSION}) are included in the "fidelityfx" folder. They are AMD's
   files, unchanged, under AMD's licence in
@@ -42,10 +43,11 @@ What you need
 
 How to run
 ----------
-- If you installed via the .msi installer, start VictoryX from the Desktop or
-  Start Menu shortcut.
+- If you installed via the .msi installer, start ReVIve from the "ReVIve"
+  Desktop or Start Menu shortcut. Installed over VictoryX, it replaces it:
+  your settings, saves and cache (%LOCALAPPDATA%\VictoryX) stay.
 - If you are using the portable .zip, extract all files together into a normal
-  folder (do not run as administrator) and start victoryx.exe.
+  folder (do not run as administrator) and start revive.exe.
 1. On the first start, the walkthrough guides you to select your dump's main
    executable and optionally import saves/caches from an earlier install.
 2. On the Play page, pick ★ Best preset or Recommended for my PC if desired,
@@ -55,7 +57,7 @@ How to run
    threads (about 6.5 minutes on a 16-thread CPU). Later starts take seconds.
    Pipelines rebuild once after a GPU driver update or runtime shader change.
 4. In game:
-   F10  VictoryX settings menu (picture, upscaler, frame generation, controls,
+   F10  ReVIve settings menu (picture, upscaler, frame generation, controls,
         start options). Changes are saved for future sessions.
    F9   Performance overlay (FPS, 1% / 0.1% lows, GPU, VRAM, RAM).
    Ray tracing is enabled automatically whenever the GPU supports it.

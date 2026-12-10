@@ -98,10 +98,13 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.indicators", &["+advisor"]),
             (
-                "look.section.panels",
-                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
+                "look.section.hud",
+                &["+panel_shown", "+perf_overlay", "+hud_preset", "+hud_layout", "+hud_anchor", "+hud_offset_x", "+hud_offset_y", "+hud_scale"],
             ),
-            ("look.section.panel_small", &["+panel_small_detail"]),
+            (
+                "look.section.hud_look",
+                &["+hud_theme", "+hud_accent", "+hud_opacity", "+hud_radius", "+hud_accent_bar", "+hud_header", "+hud_colors", "+hud_fps_target", "+hud_refresh"],
+            ),
         ],
     ),
     (
@@ -411,7 +414,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(&Item::Start(i)) => {
                 let n = super::extra::STARTS[i].values.len();
                 let now = super::extra::current(s, i);
-                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                let to = if act & RESET != 0 { super::extra::default_index(i) } else if back { (now + n - 1) % n } else { (now + 1) % n };
                 super::extra::set(s, i, to);
             }
             Some(Item::See) => {
@@ -764,7 +767,8 @@ fn view(s: &State) -> View {
                     | "ds_trigger_strength"
                     | "ds_lightbar"
                     | "haptics_gain"
-            ) || o.key.starts_with("panel_")
+            ) || o.key.starts_with("hud_")
+                || o.key == "panel_shown"
                 || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
             {
                 Vec::new()
@@ -809,7 +813,7 @@ fn view(s: &State) -> View {
             let short = vx_core::i18n::text(if layer { "menu.value.default" } else { "menu.value.title" });
             let shown = opt.display_text(None);
             let whose = t(if layer { "look.default.layer_name" } else { "look.default.title_name" });
-            // "Default (VictoryX): DLSS ...", the value known after a colon.
+            // "Default (ReVIve): DLSS ...", the value known after a colon.
             let detail = shown.strip_prefix(short).map(str::trim).and_then(|d| d.strip_prefix('(')).and_then(|d| d.strip_suffix(')'));
             let default_text = match detail {
                 Some(d) if !d.is_empty() => format!("{whose}: {d}"),
@@ -979,7 +983,7 @@ pub(super) fn show(s: &State) -> bool {
 
 type Rgb = (u8, u8, u8);
 
-// VictoryX's look (launcher/src/theme.rs): black, red and white. A flat near-black ground
+// ReVIve's look (launcher/src/theme.rs): black, red and white. A flat near-black ground
 // with two red slashes at the top right, white text, Impact for the title, tabs and headings
 // over Segoe UI, the tab shown over a red slash, the row picked a little lighter with a red bar
 // at its left. The names stay those of the palette this replaced, so the painting code reads
@@ -992,7 +996,10 @@ const WHITE: Rgb = (246, 246, 246);
 const IVORY: Rgb = (246, 246, 246);
 /// The row picked: a little lighter than the ground.
 const PICKED: Rgb = (36, 36, 40);
-const PINK: Rgb = (226, 18, 36);
+const PINK: Rgb = (BRAND[0], BRAND[1], BRAND[2]);
+const BRAND: [u8; 3] = vx_gpu::overlay::brand::RED;
+/// The emblem's height before the menu's title, in its 1080-line reference's pixels.
+const MENU_LOGO_H: f32 = 40.0;
 /// The brand red's deep shade: the thin slash beside the wide one.
 const DEEP: Rgb = (160, 10, 26);
 const DIM: Rgb = (150, 150, 155);
@@ -1347,24 +1354,31 @@ impl Canvas {
         });
     }
 
-    /// The VictoryX mark (launcher/src/theme.rs `MARK`, its 800 x 394 space) with its left edge at
-    /// `x`, its middle at `y`, `h` high: white V and X, the X's red halves in the brand red.
-    fn mark(&mut self, x: f32, y: f32, h: f32) -> f32 {
-        const MARK: [(&[(f32, f32)], bool); 6] = [
-            (&[(0.0, 0.0), (120.0, 0.0), (283.0, 394.0), (213.0, 394.0)], false),
-            (&[(378.0, 0.0), (476.0, 0.0), (283.0, 394.0), (213.0, 394.0)], false),
-            (&[(358.0, 0.0), (476.0, 0.0), (634.0, 197.0), (516.0, 197.0)], false),
-            (&[(516.0, 197.0), (634.0, 197.0), (793.0, 394.0), (675.0, 394.0)], true),
-            (&[(678.0, 0.0), (798.0, 0.0), (637.0, 197.0), (517.0, 197.0)], true),
-            (&[(517.0, 197.0), (637.0, 197.0), (473.0, 394.0), (353.0, 394.0)], false),
-        ];
-        let s = h / 394.0;
-        let top = y - h / 2.0;
-        for (pts, red) in MARK {
-            let pts: Vec<(f32, f32)> = pts.iter().map(|&(px, py)| (x + px * s, top + py * s)).collect();
-            self.polygon(&pts, if red { PINK } else { WHITE });
+    /// Project ReVIve's emblem (`vx_gpu::overlay::brand`) with its left edge at `x`, its middle
+    /// at `y`, `h` high, blended over what is there. Its width.
+    fn logo(&mut self, x: f32, y: f32, h: f32) -> f32 {
+        let (w, hh) = (self.w, self.h);
+        let px = self.px();
+        vx_gpu::overlay::brand::paint_logo(x, y, h, |x, y, [r, g, b], a| Canvas::put(px, w, hh, x, y, (r, g, b), a, true))
+    }
+
+    /// `text` as [`Canvas::text`] draws it, but its (first) REVIVE as the wordmark, wherever the
+    /// language puts it: its V and I in the brand red, the rest in `rgb`.
+    fn branded(&mut self, x: f32, mid: f32, text: &str, font: Font, rgb: Rgb) {
+        use vx_gpu::overlay::brand::{WORD, WORDMARK};
+        let Some(start) = text.find(WORD) else {
+            self.text(x, mid, text, font, rgb);
+            return;
+        };
+        let (before, rest) = (&text[..start], &text[start + WORD.len()..]);
+        let pieces = std::iter::once((before, rgb))
+            .chain(WORDMARK.iter().map(|&(piece, red)| (piece, if red { PINK } else { rgb })))
+            .chain([(rest, rgb)]);
+        let mut at = x;
+        for (piece, colour) in pieces.filter(|(piece, _)| !piece.is_empty()) {
+            self.text(at, mid, piece, font, colour);
+            at += self.width(piece, font);
         }
-        800.0 * s
     }
 
     /// The picture as RGBA: GDI's letters (alpha left at 0) made solid.
@@ -1554,9 +1568,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let help_strong = (BODY_FACE, geo.px(25.0), 600);
 
     // The title and the tabs.
-    // The VictoryX mark before the title.
-    let mark_w = c.mark(geo.x(33.0), geo.y(45.0), geo.s(30.0));
-    c.text(geo.x(33.0) + mark_w + geo.s(14.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
+    // The ReVIve emblem before the title, its REVIVE as the wordmark.
+    let logo_w = c.logo(geo.x(33.0), geo.y(45.0), geo.s(MENU_LOGO_H));
+    c.branded(geo.x(33.0) + logo_w + geo.s(14.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
     // The tab bar: a strip over the list's width, each tab its name, grey; the tab shown white
     // over a red slash.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
@@ -1819,7 +1833,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
 /// The performance panel (`vx_gpu::overlay::perf`, F9) painted in this look, for the corner
 /// at `scale` (`vx_gpu::overlay` draws its own panels at it: 3/4 at 96 DPI): the flat
-/// ground, the VictoryX mark and name over a red rule, a large condensed frame rate, labels and
+/// ground, the ReVIve emblem and wordmark over a red rule, a large condensed frame rate, labels and
 /// values in the body face, the frame graph and the memory bars. Its size and RGBA pixels, or
 /// none where GDI paints nothing (the plain panel is drawn then).
 pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
@@ -1883,11 +1897,14 @@ pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<
         let mid = y + rh / 2.0;
         match &row.band {
             Band::Title => {
-                let mark_w = c.mark(pad, mid, 15.0 * u);
-                if let Some(first) = row.spans.first() {
-                    c.text(pad + mark_w + 8.0 * u, mid, &first.text, cond(22.0), WHITE);
-                }
-                for s in row.spans.iter().skip(1) {
+                let logo_w = c.logo(pad, mid, 21.0 * u);
+                // The wordmark's spans (`vx_gpu::overlay::brand::spans`) as one REVIVE, else the
+                // first span: the title at the left, the rest held at the right.
+                let wordmark = vx_gpu::overlay::brand::starts_with_wordmark(&row.spans);
+                let left = if wordmark { vx_gpu::overlay::brand::WORDMARK.len() } else { 1 };
+                let title: String = row.spans.iter().take(left).map(|s| s.text.as_str()).collect();
+                c.branded(pad + logo_w + 8.0 * u, mid, &title, cond(22.0), WHITE);
+                for s in row.spans.iter().skip(left) {
                     let f = cond(15.0);
                     let tw = c.width(&s.text, f);
                     c.text(width - pad - tw, mid, &s.text, f, DIM);
@@ -2004,7 +2021,7 @@ mod tests {
         };
         View {
             chinese: false,
-            title: "VICTORYX SETTINGS".into(),
+            title: "REVIVE SETTINGS".into(),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
             lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))],
@@ -2067,7 +2084,7 @@ mod tests {
         let panel = Panel {
             columns: 30,
             rows: vec![
-                Row { band: Band::Title, spans: vec![span(0, "VICTORYX", Tone::Rgb([226, 18, 36])), span(19, "PERFORMANCE", Tone::Dim)] },
+                Row { band: Band::Title, spans: vx_gpu::overlay::brand::spans(0).into_iter().chain([span(19, "PERFORMANCE", Tone::Dim)]).collect() },
                 Row { band: Band::Head, spans: vec![span(0, "41", Tone::Heading), span(5, "fps", Tone::Dim), span(23, "24.3 ms", Tone::Value)] },
                 Row { band: Band::Bars(bars), spans: Vec::new() },
                 line("1% low", " 31 fps   32.3 ms"),
@@ -2077,19 +2094,37 @@ mod tests {
                 line("GPU", "86%  0.3 MB/frame"),
                 line("RAM", "9.8 GB"),
                 line("VRAM", "11.2 / 14.8 GB"),
-                Row { band: Band::Meter { parts: vec![(30000, [226, 18, 36]), (12000, [242, 242, 246]), (8000, [168, 170, 182])], mark: Some(58000), thick: 4 }, spans: Vec::new() },
-                Row { band: Band::Plain, spans: vec![span(0, "Streamed", Tone::Rgb([226, 18, 36])), span(24, "5.2 GB", Tone::Text)] },
-                Row { band: Band::Meter { parts: vec![(30000, [226, 18, 36])], mark: None, thick: 2 }, spans: Vec::new() },
+                Row { band: Band::Meter { parts: vec![(30000, BRAND), (12000, [242, 242, 246]), (8000, [168, 170, 182])], mark: Some(58000), thick: 4 }, spans: Vec::new() },
+                Row { band: Band::Plain, spans: vec![span(0, "Streamed", Tone::Rgb(BRAND)), span(24, "5.2 GB", Tone::Text)] },
+                Row { band: Band::Meter { parts: vec![(30000, BRAND)], mark: None, thick: 2 }, spans: Vec::new() },
                 line("Pipelines", "89215"),
             ],
         };
-        let (w, h, px) = paint_panel(&panel, 1.5).unwrap();
-        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
-        for p in px {
-            // Over black, as the panel's alpha would show it over a dark frame.
-            let a = u16::from(p[3]);
-            ppm.extend(p[..3].iter().map(|&v| (u16::from(v) * a / 255) as u8));
-        }
-        std::fs::write(path, ppm).unwrap();
+        let shot = |panel: &Panel, path: &std::path::Path| {
+            let (w, h, px) = paint_panel(panel, 1.5).unwrap();
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for p in px {
+                // Over black, as the panel's alpha would show it over a dark frame.
+                let a = u16::from(p[3]);
+                ppm.extend(p[..3].iter().map(|&v| (u16::from(v) * a / 255) as u8));
+            }
+            std::fs::write(path, ppm).unwrap();
+        };
+        let path = std::path::PathBuf::from(path);
+        shot(&panel, &path);
+        // And the pipelines' progress panel (`vx_gpu::pipeline` `progress_panel`) beside it.
+        let progress = Panel {
+            columns: 40,
+            rows: vec![
+                Row {
+                    band: Band::Title,
+                    spans: vx_gpu::overlay::brand::spans(0).into_iter().chain([span(21, "COMPILING PIPELINES", Tone::Dim)]).collect(),
+                },
+                Row { band: Band::Plain, spans: vec![span(0, "42%", Tone::Heading), span(27, "37470 / 89215", Tone::Value)] },
+                Row { band: Band::Meter { parts: vec![(27525, BRAND)], mark: None, thick: 4 }, spans: Vec::new() },
+            ],
+        };
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        shot(&progress, &path.with_file_name(format!("{stem}-progress.ppm")));
     }
 }

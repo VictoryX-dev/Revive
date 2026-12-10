@@ -1,13 +1,13 @@
 <div align="center">
 
-# Building VictoryX
+# Building ReVIve
 
-![Rust](https://img.shields.io/badge/Rust-1.98.1%20(Edition%202024)-E21224?style=for-the-badge&logo=rust&logoColor=white)
-![Platform](https://img.shields.io/badge/Platform-Windows%20x64-E21224?style=for-the-badge)
+![Rust](https://img.shields.io/badge/Rust-1.98.1%20(Edition%202024)-FF1A27?style=for-the-badge&logo=rust&logoColor=white)
+![Platform](https://img.shields.io/badge/Platform-Windows%20x64-FF1A27?style=for-the-badge)
 
 </div>
 
-This guide covers building the runtime (`runtime/`, `victory.exe`), the desktop launcher (`launcher/`, `victoryx.exe`), the compiled replacement shaders, and release packages (`.msi` installer and `.zip` archives) on Windows.
+This guide covers building the runtime (`runtime/`, `revive-runtime.exe`), the desktop launcher (`launcher/`, `revive.exe`), the compiled replacement shaders, and release packages (`.msi` installer and `.zip` archives) on Windows.
 
 ---
 
@@ -17,7 +17,7 @@ This guide covers building the runtime (`runtime/`, `victory.exe`), the desktop 
 - **Rust:** Toolchain pinned in `runtime/rust-toolchain.toml` (`1.98.1`, `rustfmt`, `clippy`, target `x86_64-pc-windows-msvc`). `rustup` installs it automatically on the first `cargo` call in `runtime/`. Manifests declare edition 2024 and `rust-version = "1.89"`. CI and release workflows install it via `scripts/ci-toolchain.ps1`.
 - **Visual Studio 2022 Build Tools** (Desktop development with C++): MSVC linker, Windows SDK, and C/C++ compilers used by `vx-gpu/build.rs` (D3D12 Memory Allocator), `libdeflate-sys`, and `mimalloc`.
 - **DXC:** `runtime/apps/victory/build.rs` compiles the replacement shaders using `DXC` if set, else the newest Windows Kits `dxc.exe`, else `dxc` on `PATH`. Shipped release packages pin Microsoft DirectXShaderCompiler **1.8.2502**.
-- **.NET SDK (8/9/10):** Required to build the standard Windows Installer (`.msi`) via `packaging/msi/VictoryX.wixproj` (`WixToolset.Sdk` 5.0.2, restored automatically from NuGet). Not needed if building only binaries or passing `-NoMsi` to `package.ps1`.
+- **.NET SDK (8/9/10):** Required to build the standard Windows Installer (`.msi`) via `packaging/msi/ReVIve.wixproj` (`WixToolset.Sdk` 5.0.2, restored automatically from NuGet). Not needed if building only binaries or passing `-NoMsi` to `package.ps1`.
 - **Git** and **PowerShell** (Windows PowerShell 5.1 or PowerShell 7+).
 
 ---
@@ -30,7 +30,7 @@ This guide covers building the runtime (`runtime/`, `victory.exe`), the desktop 
 | `runtime/` | `fast` | `lto = false`, `codegen-units = 64`, `incremental = true` | Fast local iteration (`scripts\dev-build.ps1`) — never for benchmarks or shipping |
 | `runtime/` | `diag` | inherits `release`, separate target dir | With `--features diagnostics` (debug logs and debugging switches) |
 | `runtime/` | `tracy` | inherits `release`, separate target dir | With `--features tracy` (Tracy profiler client, `vx-tracy`) |
-| `launcher/` | `release` | `opt-level = 3`, `lto = "thin"`, `codegen-units = 4`, `strip = true`, `+crt-static` | Desktop launcher (`victoryx.exe`) |
+| `launcher/` | `release` | `opt-level = 3`, `lto = "thin"`, `codegen-units = 4`, `strip = true`, `+crt-static` | Desktop launcher (`revive.exe`) |
 
 `launcher/` is its own Cargo workspace (`[workspace]` in `launcher/Cargo.toml`) so GUI dependencies stay out of `runtime/`. Because it compiles `runtime/crates/vx-game/src/settings.rs`, build from a complete checkout.
 
@@ -40,17 +40,17 @@ This guide covers building the runtime (`runtime/`, `victory.exe`), the desktop 
 
 ```powershell
 cd runtime
-cargo build --release --locked -p victory                              # target\release\victory.exe
-cargo build --profile diag --locked -p victory --features diagnostics  # target\diag\victory.exe
-cargo build --profile tracy --locked -p victory --features tracy       # target\tracy\victory.exe
+cargo build --release --locked -p victory                              # target\release\revive-runtime.exe
+cargo build --profile diag --locked -p victory --features diagnostics  # target\diag\revive-runtime.exe
+cargo build --profile tracy --locked -p victory --features tracy       # target\tracy\revive-runtime.exe
 
 cd ..\launcher
-cargo build --release --locked                                         # target\release\victoryx.exe
+cargo build --release --locked                                         # target\release\revive.exe
 ```
 
 Verify your build:
-- `victory.exe build-info` prints `version`, `commit`, `profile`, `features`, and `rustc`.
-- `victory.exe --version` prints `victoryx-runtime …` (checked by the launcher before starting).
+- `revive-runtime.exe build-info` prints `version`, `commit`, `profile`, `features`, and `rustc`.
+- `revive-runtime.exe --version` prints `revive-runtime …` (checked by the launcher before starting).
 
 For fast local gameplay testing: `scripts\dev-build.ps1` builds with `--profile fast` into `dist\dev` alongside the launcher and replacement shaders (`-ShaderReplaceDir` can reuse a release package's shader folder).
 
@@ -60,15 +60,15 @@ For fast local gameplay testing: `scripts\dev-build.ps1` builds with `--profile 
 
 The runtime requires its compiled replacement shaders (`runtime/shaders/replace/*.hlsl`; see that folder's `README.md` for the binding contract):
 
-- **In a build tree:** `cargo build` invokes `apps/victory/build.rs`, compiling each shader into `runtime\target\shader-replace\<hash>.<stage>.dxil` (validated, reflection and debug info stripped), plus `heap-2097152\` variants for shaders including `view_heap_layout.hlsli` and `nvidia-od\` variants where required, and copies `.views`/`.interface` files beside them. `victory.exe` automatically checks `shader-replace\` beside itself and up to two parent folders (finding `target\shader-replace`).
-- **In a package:** `shader-replace\` sits beside `victory.exe` (or override with `VICTORYX_SHADER_REPLACE=<folder>`).
+- **In a build tree:** `cargo build` invokes `apps/victory/build.rs`, compiling each shader into `runtime\target\shader-replace\<hash>.<stage>.dxil` (validated, reflection and debug info stripped), plus `heap-2097152\` variants for shaders including `view_heap_layout.hlsli` and `nvidia-od\` variants where required, and copies `.views`/`.interface` files beside them. `revive-runtime.exe` automatically checks `shader-replace\` beside itself and up to two parent folders (finding `target\shader-replace`).
+- **In a package:** `shader-replace\` sits beside `revive-runtime.exe` (or override with `VICTORYX_SHADER_REPLACE=<folder>`).
 - **Pinned release DXC:** Official packages compile replacement shaders with pinned **DXC 1.8.2502** (fetched and SHA-256-verified by `scripts/fetch-third-party.ps1`), because other DXC versions previously emitted containers that caused GPU hangs.
 
 ---
 
 ## Packaging (`scripts/package.ps1`)
 
-`scripts/package.ps1` is the single packaging procedure. It requires a clean Git tree under `launcher/`, `runtime/`, `packaging/`, and `scripts/`, builds `victory.exe` and `victoryx.exe` with remapped source/toolchain paths (`--remap-path-prefix` + `/PDBALTPATH:%_PDB%`), verifies `victory build-info`, stages `<OutDir>\<Name>\`, writes `<Name>.zip`, and builds the standard Windows Installer `<Name>.msi` via `dotnet build packaging\msi\VictoryX.wixproj` (skip with `-NoMsi`).
+`scripts/package.ps1` is the single packaging procedure. It requires a clean Git tree under `launcher/`, `runtime/`, `packaging/`, and `scripts/`, builds `revive-runtime.exe` and `revive.exe` with remapped source/toolchain paths (`--remap-path-prefix` + `/PDBALTPATH:%_PDB%`), verifies `victory build-info`, stages `<OutDir>\<Name>\`, writes `<Name>.zip`, and builds the standard Windows Installer `<Name>.msi` via `dotnet build packaging\msi\ReVIve.wixproj` (skip with `-NoMsi`).
 
 ```powershell
 # Check package (no shaders or third-party binaries)
@@ -91,16 +91,16 @@ The runtime requires its compiled replacement shaders (`runtime/shaders/replace/
 | `-WithSdl -SdlDir` | `SDL3.dll` and `LICENSE-SDL3.txt` (zlib licence) |
 | `-WithMsvcRuntime [-MsvcRuntimeDir]` | `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll` from Visual Studio's redistributable folder |
 | `-NoMsi` | Skip building `<Name>.msi` (used for Diagnostic packages) |
-| `-SkipLauncherBuild` | Reuse an already-built `victoryx.exe` (used on the Diagnostic pass of `-Configuration Both`) |
+| `-SkipLauncherBuild` | Reuse an already-built `revive.exe` (used on the Diagnostic pass of `-Configuration Both`) |
 
-Every package includes `victory.exe`, `victoryx.exe`, `READ-ME-FIRST.txt`, `LICENSE.txt`, `NOTICE`, `CREDITS.md`, `THIRD_PARTY_NOTICES.md`, `THIRD-PARTY-BINARIES.txt`, `source-<commit>.zip` (exact GPL source archive), and `MANIFEST.txt` (SHA-256 of every file). Authenticode signatures are verified on AMD and Microsoft DLLs; a package with any third-party binaries refuses to build without `-ShaderReplaceDir`.
+Every package includes `revive-runtime.exe`, `revive.exe`, `READ-ME-FIRST.txt`, `LICENSE.txt`, `NOTICE`, `CREDITS.md`, `THIRD_PARTY_NOTICES.md`, `THIRD-PARTY-BINARIES.txt`, `source-<commit>.zip` (exact GPL source archive), and `MANIFEST.txt` (SHA-256 of every file). Authenticode signatures are verified on AMD and Microsoft DLLs; a package with any third-party binaries refuses to build without `-ShaderReplaceDir`.
 
 ---
 
 ## Release packages & GitHub Releases (`scripts/build-release.ps1`)
 
 `scripts/build-release.ps1` wraps `package.ps1` for CI and releases (`-Configuration Release|Diagnostic|Both`):
-- Produces `VictoryX-AMD-<version>.msi` (Release only), `VictoryX-AMD-<version>.zip`, `VictoryX-AMD-diagnostic-<version>.zip`, individual `.sha256` files, `SHA256SUMS.txt`, and `build-summary.txt`.
+- Produces `ReVIve-AMD-<version>.msi` (Release only), `ReVIve-AMD-<version>.zip`, `ReVIve-AMD-diagnostic-<version>.zip`, individual `.sha256` files, `SHA256SUMS.txt`, and `build-summary.txt`.
 - Validates every ZIP against `packaging/allowlist.txt`, verifies every `MANIFEST.txt` checksum, and runs `scripts/check-restricted.ps1` on both the repository and the unpacked package contents.
 
 `scripts/fetch-third-party.ps1` downloads and SHA-256-verifies (against `packaging/third-party.txt`):

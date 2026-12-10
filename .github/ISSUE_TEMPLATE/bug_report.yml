@@ -5,14 +5,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        ![VictoryX](https://img.shields.io/badge/V%20I%20C%20T%20O%20R%20Y%20X-Bug%20report-E21224?style=for-the-badge)
+        ![ReVIve](https://img.shields.io/badge/R%20E%20V%20I%20V%20E-Bug%20report-FF1A27?style=for-the-badge)
 
         Thanks for reporting. Please keep the report **title-neutral**: no game names, file or asset names from a game, and no screenshots of game content. Never attach game files, dumps of a game, firmware or keys. For a rendering defect use the *Rendering defect* form; for speed or pacing, *Performance report*. Security problems: see SECURITY.md, not a public issue.
   - type: input
     id: version
     attributes:
-      label: VictoryX version
-      description: The package name or `victory build-info` output (version and commit).
+      label: ReVIve version
+      description: The package name or `revive-runtime build-info` output (version and commit).
       placeholder: dev-2026.12.08-53-703a620
     validations:
       required: true

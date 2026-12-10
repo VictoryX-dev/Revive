@@ -319,7 +319,35 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
-    (side(width), side(height))
+    let (w, h) = (side(width), side(height));
+    // (For the performance HUD: one store, read a few times a second.)
+    let sides = [w, h, width, height].map(|v| u64::from(v.clamp(0, 0xFFFF) as u16));
+    RENDER_SIZE.store(sides[0] | sides[1] << 16 | sides[2] << 32 | sides[3] << 48, Relaxed);
+    (w, h)
+}
+
+/// The last render size [`render_size`] gave and the output it was for (each side in 16 bits),
+/// 0 before the first.
+static RENDER_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// For the performance HUD (`crate::overlay::hud`): the upscaler that answers as the title was
+/// last told and the part of the output it renders at; none while the title's own upscales or
+/// before it was told anything. Reads only.
+pub(crate) fn hud_upscaler() -> Option<(&'static str, f32)> {
+    let taken = TAKEN.load(Relaxed);
+    if taken == NOT_TAKEN || !wanted() || NOT_USED.get().is_some() {
+        return None;
+    }
+    let upscaler = upscaler_of(taken);
+    (upscaler != OWN).then(|| (name(upscaler), f32::from_bits(taken as u32)))
+}
+
+/// For the performance HUD: the last render size the title was given on the path DLSS or FSR
+/// answers, and the output size it was for ([`render_size`]).
+pub(crate) fn hud_render_size() -> Option<((u32, u32), (u32, u32))> {
+    let v = RENDER_SIZE.load(Relaxed);
+    let side = |at: u32| (v >> at & 0xFFFF) as u32;
+    (v != 0).then(|| ((side(0), side(16)), (side(32), side(48))))
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -823,7 +851,7 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     }
 }
 
-/// The model folder (`VICTORYX_DLSS_PATH`), or `dlss\` beside `victory.exe` if present:
+/// The model folder (`VICTORYX_DLSS_PATH`), or `dlss\` beside `revive-runtime.exe` if present:
 /// NGX looks for its models there after the program's own folder.
 pub(crate) fn model_folder() -> Option<String> {
     folder_of(std::env::var("VICTORYX_DLSS_PATH").ok()).or_else(|| {
@@ -847,7 +875,7 @@ fn a_variable_that_is_unset_empty_or_blank_names_no_folder() {
     for value in [None, Some(""), Some("  "), Some("\t")] {
         assert_eq!(folder_of(value.map(str::to_owned)), None, "{value:?}");
     }
-    let named = Some(r"C:\VictoryX\bin\dlss".to_owned());
+    let named = Some(r"C:\ReVIve\bin\dlss".to_owned());
     assert_eq!(folder_of(named.clone()), named);
 }
 
@@ -877,10 +905,10 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
             return None;
         }
         let map = Map { params, layout };
-        map.set_u32(c"VictoryX.probe.u32", 0x1234_5678);
-        map.set_f32(c"VictoryX.probe.f32", 2.5);
-        let whole = map.get_u32(c"VictoryX.probe.u32") == Some(0x1234_5678)
-            && map.get(layout.get_f32, c"VictoryX.probe.f32").map(|v| v as u32) == Some(2.5f32.to_bits());
+        map.set_u32(c"ReVIve.probe.u32", 0x1234_5678);
+        map.set_f32(c"ReVIve.probe.f32", 2.5);
+        let whole = map.get_u32(c"ReVIve.probe.u32") == Some(0x1234_5678)
+            && map.get(layout.get_f32, c"ReVIve.probe.f32").map(|v| v as u32) == Some(2.5f32.to_bits());
         // SAFETY: a map from `allocate`.
         unsafe { destroy(params) };
         if whole {
@@ -949,7 +977,7 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
-    // The model's folder, searched after the program's own (or `dlss\` beside `victory.exe`).
+    // The model's folder, searched after the program's own (or `dlss\` beside `revive-runtime.exe`).
     let model = model_folder();
     // Kept for the run: NGX may look in the folder after init returns.
     let paths: &'static [*const u16] = Box::leak(

@@ -330,7 +330,7 @@ pub(crate) fn report() {
                 s.highest,
                 chain(&key.0),
                 match layers_frame(&key.0) {
-                    Some(off) => format!(" (the layer's write, at victory.exe+{off:#x})"),
+                    Some(off) => format!(" (the layer's write, at revive-runtime.exe+{off:#x})"),
                     None => String::new(),
                 },
                 at_words(&w.at),

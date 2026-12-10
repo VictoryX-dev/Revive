@@ -1060,7 +1060,7 @@ mod tests {
     #[test]
     fn dlssg_provider_path_matches_dll_and_ota_bin() {
         assert!(is_dlssg_provider_path(
-            r"C:\VictoryX\bin\dlss\nvngx_dlssg.dll",
+            r"C:\ReVIve\bin\dlss\nvngx_dlssg.dll",
             "nvngx_dlssg.dll"
         ));
         assert!(is_dlssg_provider_path(
@@ -1071,7 +1071,7 @@ mod tests {
             r"C:\ProgramData\NVIDIA\NGX\models\dlss\versions\190_E658703.bin",
             "190_E658703.bin"
         ));
-        assert!(!is_dlssg_provider_path(r"C:\VictoryX\bin\dlss\nvngx_dlss.dll", "nvngx_dlss.dll"));
+        assert!(!is_dlssg_provider_path(r"C:\ReVIve\bin\dlss\nvngx_dlss.dll", "nvngx_dlss.dll"));
     }
 
     #[test]

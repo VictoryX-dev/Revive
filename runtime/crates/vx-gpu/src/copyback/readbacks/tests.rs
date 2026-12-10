@@ -265,7 +265,7 @@ fn compare_full_object(
 #[test]
 #[ignore = "requires a hardware D3D12 adapter with enhanced barriers"]
 fn readback_write_ranges_on_hardware() {
-    let host = crate::host::host().expect("VICTORYX D3D12 host");
+    let host = crate::host::host().expect("REVIVE D3D12 host");
     let queue = adapter_and_queue(host);
     let mut guest = Guest::new();
     let ptr = guest.pointer().cast_const();

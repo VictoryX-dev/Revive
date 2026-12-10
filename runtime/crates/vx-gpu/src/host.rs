@@ -1499,6 +1499,49 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
 static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// The counters the per-frame recorder (`crate::framerec`) follows, in its
+/// `COUNTERS` order. Most are set back to 0 once a second or every 5 s by
+/// their log lines; the recorder takes a counter lower than before as set
+/// back. Relaxed loads only.
+pub(crate) fn rec_counters() -> [u64; crate::framerec::COUNTERS] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [blocked, in_play] = crate::pipeline::rec_counters();
+    let pager = crate::pager::rec_counters();
+    [
+        SUBMISSION_US[0].load(Relaxed),
+        SUBMISSION_US[1].load(Relaxed),
+        PREPARING[0].load(Relaxed),
+        PREPARING[1].load(Relaxed),
+        COPY_BACK[0].load(Relaxed),
+        COPY_BACK[1].load(Relaxed),
+        LATE_STATS[1].load(Relaxed),
+        LATE_STATS[12].load(Relaxed),
+        CARD_CLOCK_US[0].load(Relaxed),
+        STARTED.load(Relaxed),
+        blocked,
+        in_play,
+        crate::draw::drawn(),
+        crate::draw::dropped_now(),
+        LATE_WAITED[WHY_SYNC].load(Relaxed),
+        LATE_WAITED[WHY_VALUE].load(Relaxed),
+        LATE_WAITED[WHY_STALE].load(Relaxed),
+        LATE_WAITED[WHY_READ].load(Relaxed),
+        LATE_WAITED[WHY_RUN].load(Relaxed),
+        LATE_WAITED[WHY_MOST].load(Relaxed),
+        LATE_WAITED[WHY_FENCE].load(Relaxed),
+        crate::queue::release_waited_us(),
+        crate::watch::REMAPS[0].load(Relaxed),
+        crate::watch::REMAPS[1].load(Relaxed),
+        pager[0],
+        pager[1],
+    ]
+}
+
+/// Bytes queued for the reaper thread now (`crate::framerec`).
+pub(crate) fn reaper_bytes() -> usize {
+    REAPER_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The card's clock, for the frame line of every run, in microseconds since
 /// the last one: how long the card had nothing of ours queued on either
 /// host queue; how much of that while the thread that holds the submission
@@ -2246,7 +2289,7 @@ pub(crate) fn tier_text(tier: i32) -> String {
     format!("{}.{}", tier / 10, tier % 10)
 }
 
-/// Where the GPUs VictoryX supports are listed.
+/// Where the GPUs ReVIve supports are listed.
 const SUPPORTED_GPUS: &str = "https://github.com/VictoryX-dev/VictoryX/blob/main/docs/troubleshooting-and-crashes.md";
 
 /// Under Wine/Proton the tier is vkd3d-proton's answer, which settings can
@@ -2254,11 +2297,11 @@ const SUPPORTED_GPUS: &str = "https://github.com/VictoryX-dev/VictoryX/blob/main
 const WINE_TIER: &str = " Under Wine/Proton the tier comes from vkd3d-proton: check that VKD3D_CONFIG has no \
                          `nodxr` and that the driver is current.";
 
-/// The text a refused run stops with: the tier found, what VictoryX needs, the
+/// The text a refused run stops with: the tier found, what ReVIve needs, the
 /// cards it hits, where the supported GPUs are listed and how to run anyway.
 fn ray_queries_refusal(tier: i32, wine: bool) -> String {
     format!(
-        "host device: unsupported GPU: it reports no DirectX ray tracing (DXR tier {}), and VictoryX needs DXR \
+        "host device: unsupported GPU: it reports no DirectX ray tracing (DXR tier {}), and ReVIve needs DXR \
          (tier 1.1 for full lighting); without it the title stalls or crashes once it reaches its first 3D scene. \
          This is a missing GPU capability, not a lost device. GPUs below DXR 1.1 (GTX 10- and 16-series, \
          RX 5000 / RDNA 1, many integrated GPUs) are not supported: {SUPPORTED_GPUS}. VICTORYX_ALLOW_NO_RT=1 starts \
@@ -2481,7 +2524,7 @@ fn create() -> windows::core::Result<Host> {
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
-        tracing::info!(build = build_name(), "VictoryX (github.com/VictoryX-dev/VictoryX): VictoryX build {}", build_name());
+        tracing::info!(build = build_name(), "Project ReVIve (github.com/VictoryX-dev/VictoryX): ReVIve build {}", build_name());
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
@@ -11177,7 +11220,7 @@ impl Host {
             if progress.is_empty() && fault_va.is_none() {
                 text.push_str(
                     "; no list was in flight and no page fault: the device was removed outside our command \
-                     lists (on NVIDIA check the shader heap: victory.exe nv-profile)",
+                     lists (on NVIDIA check the shader heap: revive-runtime.exe nv-profile)",
                 );
             }
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
@@ -14609,6 +14652,8 @@ impl Meter {
     /// Counts a frame at `now`, also allowing the meter's interval boundaries
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
+        // Before the per-second counters below are set back (`crate::framerec`).
+        crate::framerec::frame(now);
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
         }
@@ -14734,6 +14779,7 @@ impl Meter {
             busy,
         );
         crate::overlay::perf::second(busy, copy_mb);
+        crate::overlay::perf::submit_ms(cpu);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -14952,7 +14998,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VictoryX {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
+        let text = format!(" | ReVIve {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -15148,7 +15194,7 @@ mod meter_tests {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 windows::core::w!("STATIC"),
-                windows::core::w!("VictoryX meter test"),
+                windows::core::w!("ReVIve meter test"),
                 WINDOW_STYLE(0),
                 0,
                 0,
@@ -15784,7 +15830,7 @@ impl Host {
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
-        // its own and generates at our present; VictoryX's own stays out.
+        // its own and generates at our present; ReVIve's own stays out.
         let streamline = crate::slfg::live();
         if !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
@@ -17303,7 +17349,7 @@ mod alt_enter_tests {
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    const CLASS: PCWSTR = w!("VictoryX");
+    const CLASS: PCWSTR = w!("ReVIve");
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -17326,7 +17372,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("VictoryX"),
+            w!("ReVIve"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

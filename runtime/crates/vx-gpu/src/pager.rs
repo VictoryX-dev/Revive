@@ -203,7 +203,7 @@ fn budget_from(from: u8) -> &'static str {
     }
 }
 
-/// The budget the launch asked for (`VictoryX run --stream-budget`) takes
+/// The budget the launch asked for (`revive-runtime run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
 /// ratio. Where the launch asked for none and the adapter's dedicated
 /// memory is under 10 GiB, a third of the smaller of that and the
@@ -1432,4 +1432,11 @@ mod tests {
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
     }
+}
+
+/// Nanoseconds in the system's commits and decommits, and hand-outs refused
+/// for the budget or for room, since the last pager line (`crate::framerec`).
+pub(crate) fn rec_counters() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [FRAME[SYSTEM_NS].load(Relaxed), FRAME[REFUSED_BUDGET_BYTES].load(Relaxed) + FRAME[REFUSED_ROOM_BYTES].load(Relaxed)]
 }

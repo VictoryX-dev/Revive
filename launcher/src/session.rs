@@ -33,7 +33,7 @@ impl HashCache {
     }
 }
 
-/// The runtime's `--version` line (`victoryx-runtime <version>`), asked once per runtime
+/// The runtime's `--version` line (`revive-runtime <version>`), asked once per runtime
 /// build and kept in state.json.
 pub fn runtime_version(state: &mut State, runtime: &Path, hash: &str) -> String {
     if let Some(p) = &state.runtime_probe
@@ -98,7 +98,7 @@ pub fn launch_blockers(d: &Derived) -> Vec<String> {
         && crate::settings::runtime_shaders(exe).is_none()
     {
         v.push(format!(
-            "no shader-replace folder beside {}: extract the whole package into one folder and start victoryx.exe \
+            "no shader-replace folder beside {}: extract the whole package into one folder and start revive.exe \
              from there (not from the game folder)",
             exe.display()
         ));
@@ -106,7 +106,7 @@ pub fn launch_blockers(d: &Derived) -> Vec<String> {
         && !crate::settings::is_vx_runtime_version(ver)
     {
         v.push(format!(
-            "{} is not the VictoryX runtime (its --version says \"{ver}\")",
+            "{} is not the ReVIve runtime (its --version says \"{ver}\")",
             crate::settings::RUNTIME_EXE
         ));
     }
@@ -123,9 +123,9 @@ fn prepare_launch(d: &Derived) -> anyhow::Result<(PathBuf, PathBuf, Vec<String>)
     for dir in [&d.facts.paths.cache_dir, &d.facts.paths.data_dir] {
         std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("creating {}: {e}", dir.display()))?;
     }
-    // The F10 menu in the VictoryX look, unless a look was chosen there.
+    // The F10 menu in the ReVIve look, unless a look was chosen there.
     match crate::gamesettings::ensure_new_style(&d.facts.paths.data_dir) {
-        Ok(true) => notes.push("menu_style.ini: style = new (the VictoryX look of the menu, F10)".into()),
+        Ok(true) => notes.push("menu_style.ini: style = new (the ReVIve look of the menu, F10)".into()),
         Ok(false) => {}
         Err(e) => notes.push(format!("menu_style.ini not written: {e}")),
     }

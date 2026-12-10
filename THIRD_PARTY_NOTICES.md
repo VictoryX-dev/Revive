@@ -1,6 +1,6 @@
 # Third-party notices
 
-VictoryX is licensed GPL-3.0-or-later (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
+ReVIve is licensed GPL-3.0-or-later (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 Its runtime is larp (GPL-3.0-or-later; see [CREDITS.md](CREDITS.md)). It contains, derives
 from or ships the third-party material below, each under its own licence.
 
@@ -74,7 +74,7 @@ THE SOFTWARE.
 
 ## 2. Fonts embedded in the launcher
 
-The launcher (`victoryx.exe`) embeds the default fonts of the `epaint_default_fonts`
+The launcher (`revive.exe`) embeds the default fonts of the `epaint_default_fonts`
 crate (0.37.0; licence `(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0`):
 Ubuntu Light (Ubuntu Font Licence 1.0), Noto Emoji (SIL OFL 1.1), Hack (MIT and the
 Bitstream Vera licence), and an emoji icon font with its subset (MIT). Their
@@ -356,7 +356,7 @@ The license is that of emoji-icon-font.ttf: see emoji-icon-font-mit-license.txt.
 
 Every crate in `runtime/Cargo.lock` and `launcher/Cargo.lock` that comes from crates.io, with the
 licence its manifest declares. No crate is vendored, patched or taken from git; where a crate offers
-a choice, VictoryX uses it under a licence compatible with GPL-3.0-or-later.
+a choice, ReVIve uses it under a licence compatible with GPL-3.0-or-later.
 
 To regenerate (offline, from the cargo cache), in `runtime/` and in `launcher/`:
 

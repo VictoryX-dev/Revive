@@ -1,4 +1,4 @@
-"""Summarize VictoryX windows. A median of window P95s is not a global percentile."""
+"""Summarize ReVIve windows. A median of window P95s is not a global percentile."""
 import argparse
 import csv
 from datetime import datetime, timezone

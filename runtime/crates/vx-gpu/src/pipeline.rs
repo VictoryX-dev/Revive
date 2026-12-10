@@ -1149,3 +1149,15 @@ mod stream_tests {
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
     }
 }
+
+/// Host pipelines queued and not made yet (the per-frame recorder, `crate::framerec`).
+pub(crate) fn make_waiting() -> u64 {
+    make::waiting()
+}
+
+/// Microseconds title threads have stood blocked on pipelines since the start,
+/// and pipelines made in play (from a blob or compiled), for `crate::framerec`.
+pub(crate) fn rec_counters() -> [u64; 2] {
+    let (from_blob, compiled) = blobs::in_play_counts();
+    [make::blocked_us_total(), from_blob.n + compiled.n]
+}

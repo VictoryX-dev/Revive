@@ -3,34 +3,37 @@
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
 
-  <Package Name="VictoryX"
-           Manufacturer="VictoryX"
+  <!-- The UpgradeCode is VictoryX's, unchanged: a ReVIve MSI is a major upgrade of an installed
+       VictoryX, which Windows Installer removes first (files, shortcuts and registry value). -->
+  <Package Name="Project ReVIve"
+           Manufacturer="Project ReVIve contributors"
            Version="$(var.ProductVersion)"
            UpgradeCode="8D4E6F2A-9B3C-4E1D-A7F5-2C8B6E4A1D9F"
            Scope="perUser"
            InstallerVersion="500"
            Compressed="yes">
 
-    <SummaryInformation Description="VictoryX $(var.DisplayVersion) - Xbox Series Compatibility Runtime for Windows"
-                        Manufacturer="VictoryX" />
+    <SummaryInformation Description="Project ReVIve $(var.DisplayVersion) - Xbox Series Compatibility Runtime for Windows"
+                        Manufacturer="Project ReVIve contributors" />
 
-    <!-- Clean in-place upgrades across dev, test, and stable builds (including switching channels). -->
+    <!-- Clean in-place upgrades across dev, test, and stable builds (including switching channels),
+         and from VictoryX: the installed product is removed before this one is installed. -->
     <MajorUpgrade AllowDowngrades="yes" Schedule="afterInstallInitialize" />
 
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
-    <!-- Reuse VictoryX's own executable icon for Add/Remove Programs and shortcuts. -->
-    <Icon Id="VictoryX.exe" SourceFile="$(var.PayloadDir)\victoryx.exe" />
-    <Property Id="ARPPRODUCTICON" Value="VictoryX.exe" />
+    <!-- Reuse ReVIve's own executable icon for Add/Remove Programs and shortcuts. -->
+    <Icon Id="ReVIve.exe" SourceFile="$(var.PayloadDir)\revive.exe" />
+    <Property Id="ARPPRODUCTICON" Value="ReVIve.exe" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/VictoryX-dev/VictoryX" />
     <Property Id="ARPHELPLINK" Value="https://github.com/VictoryX-dev/VictoryX/issues" />
-    <Property Id="ARPCOMMENTS" Value="VictoryX $(var.DisplayVersion)" />
+    <Property Id="ARPCOMMENTS" Value="Project ReVIve $(var.DisplayVersion)" />
 
     <!-- Remember the user's chosen install folder across upgrades unless overridden via INSTALLFOLDER=... -->
     <Property Id="SAVED_INSTALLFOLDER">
       <RegistrySearch Id="FindSavedInstallFolder"
                       Root="HKCU"
-                      Key="Software\VictoryX"
+                      Key="Software\ReVIve"
                       Name="InstallFolder"
                       Type="raw" />
     </Property>
@@ -39,12 +42,31 @@
                  Before="CostFinalize"
                  Condition="NOT INSTALLFOLDER AND SAVED_INSTALLFOLDER" />
 
-    <!-- Standard Windows Installer folder-picker UI with optional "Launch VictoryX" on finish. -->
+    <!-- Upgrading VictoryX: a folder the user chose for it is kept; VictoryX's default folder
+         (%LOCALAPPDATA%\Programs\VictoryX) gives way to ReVIve's, and the removal of VictoryX
+         empties it. -->
+    <Property Id="VICTORYX_INSTALLFOLDER">
+      <RegistrySearch Id="FindVictoryXInstallFolder"
+                      Root="HKCU"
+                      Key="Software\VictoryX"
+                      Name="InstallFolder"
+                      Type="raw" />
+    </Property>
+    <SetProperty Id="VICTORYX_DEFAULT_FOLDER"
+                 Value="[LocalAppDataFolder]Programs\VictoryX\"
+                 After="AppSearch" />
+    <SetProperty Id="INSTALLFOLDER"
+                 Action="SetInstallFolderFromVictoryX"
+                 Value="[VICTORYX_INSTALLFOLDER]"
+                 Before="CostFinalize"
+                 Condition="NOT INSTALLFOLDER AND NOT SAVED_INSTALLFOLDER AND VICTORYX_INSTALLFOLDER AND (VICTORYX_INSTALLFOLDER ~&lt;&gt; VICTORYX_DEFAULT_FOLDER)" />
+
+    <!-- Standard Windows Installer folder-picker UI with optional "Launch ReVIve" on finish. -->
     <WixVariable Id="WixUILicenseRtf" Value="License.rtf" />
-    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch VictoryX" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch ReVIve" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
-    <Property Id="WixShellExecTarget" Value="[#VictoryXLauncherExe]" />
-    <CustomAction Id="LaunchVictoryX"
+    <Property Id="WixShellExecTarget" Value="[#ReVIveLauncherExe]" />
+    <CustomAction Id="LaunchReVIve"
                   DllEntry="WixShellExec"
                   Impersonate="yes"
                   BinaryRef="Wix4UtilCA_X86" />
@@ -54,37 +76,41 @@
       <Publish Dialog="ExitDialog"
                Control="Finish"
                Event="DoAction"
-               Value="LaunchVictoryX"
+               Value="LaunchReVIve"
                Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed" />
     </UI>
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="LocalProgramsFolder" Name="Programs">
-        <Directory Id="INSTALLFOLDER" Name="VictoryX" />
+        <Directory Id="INSTALLFOLDER" Name="ReVIve" />
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
     <StandardDirectory Id="DesktopFolder" />
 
-    <ComponentGroup Id="VictoryXPayload" Directory="INSTALLFOLDER">
-      <Component Id="LauncherComponent" Guid="3A1C7F54-2E9B-4A6D-8F12-6D4E9C0B5A31">
-        <File Id="VictoryXLauncherExe" Source="$(var.PayloadDir)\victoryx.exe" />
+    <ComponentGroup Id="ReVIvePayload" Directory="INSTALLFOLDER">
+      <!-- A new GUID: its key path (the registry value) is ReVIve's, not VictoryX's. -->
+      <Component Id="LauncherComponent" Guid="5B7E2C90-4F1A-4D63-9E28-71C3A0D86F14">
+        <File Id="ReVIveLauncherExe" Source="$(var.PayloadDir)\revive.exe" />
         <Shortcut Id="StartMenuShortcut"
                   Directory="ProgramMenuFolder"
-                  Name="VictoryX"
-                  Description="VictoryX - Xbox Series Compatibility Runtime for Windows"
-                  Target="[#VictoryXLauncherExe]"
+                  Name="ReVIve"
+                  Description="Project ReVIve - Xbox Series Compatibility Runtime for Windows"
+                  Target="[#ReVIveLauncherExe]"
                   WorkingDirectory="INSTALLFOLDER"
-                  Icon="VictoryX.exe" />
+                  Icon="ReVIve.exe" />
         <Shortcut Id="DesktopShortcut"
                   Directory="DesktopFolder"
-                  Name="VictoryX"
-                  Description="VictoryX - Xbox Series Compatibility Runtime for Windows"
-                  Target="[#VictoryXLauncherExe]"
+                  Name="ReVIve"
+                  Description="Project ReVIve - Xbox Series Compatibility Runtime for Windows"
+                  Target="[#ReVIveLauncherExe]"
                   WorkingDirectory="INSTALLFOLDER"
-                  Icon="VictoryX.exe" />
+                  Icon="ReVIve.exe" />
+        <!-- VictoryX's own shortcuts go with VictoryX's removal; these catch any left behind. -->
+        <RemoveFile Id="RemoveVictoryXStartMenuShortcut" Directory="ProgramMenuFolder" Name="VictoryX.lnk" On="install" />
+        <RemoveFile Id="RemoveVictoryXDesktopShortcut" Directory="DesktopFolder" Name="VictoryX.lnk" On="install" />
         <RegistryValue Root="HKCU"
-                       Key="Software\VictoryX"
+                       Key="Software\ReVIve"
                        Name="InstallFolder"
                        Type="string"
                        Value="[INSTALLFOLDER]"
@@ -92,14 +118,14 @@
         <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
       </Component>
 
-      <!-- Harvest every other file and subfolder in the staged package (victory.exe, shader-replace\, fidelityfx\, D3D12\, SDL3.dll, notices, source zip). -->
+      <!-- Harvest every other file and subfolder in the staged package (revive-runtime.exe, shader-replace\, fidelityfx\, D3D12\, SDL3.dll, notices, source zip). -->
       <Files Include="$(var.PayloadDir)\**">
-        <Exclude Files="$(var.PayloadDir)\victoryx.exe" />
+        <Exclude Files="$(var.PayloadDir)\revive.exe" />
       </Files>
     </ComponentGroup>
 
-    <Feature Id="ProductFeature" Title="VictoryX" Level="1">
-      <ComponentGroupRef Id="VictoryXPayload" />
+    <Feature Id="ProductFeature" Title="Project ReVIve" Level="1">
+      <ComponentGroupRef Id="ReVIvePayload" />
     </Feature>
   </Package>
 </Wix>

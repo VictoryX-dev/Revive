@@ -261,9 +261,9 @@ pub const START_OPTIONS: &[StartOption] = &[
     StartOption {
         key: "style",
         label: "Menu look",
-        help: "The look of the menu over the game (F10): VictoryX's, or the classic panel. The launcher writes \
-               the VictoryX look when the file has none.",
-        values: &[("new", "VictoryX"), ("classic", "classic")],
+        help: "The look of the menu over the game (F10): ReVIve's, or the classic panel. The launcher writes \
+               the ReVIve look when the file has none.",
+        values: &[("new", "ReVIve"), ("classic", "classic")],
         default: "classic",
         keep: true,
         first: None,
@@ -271,7 +271,7 @@ pub const START_OPTIONS: &[StartOption] = &[
     StartOption {
         key: "see",
         label: "Menu see-through",
-        help: "How much of the game shows through the VictoryX look's background, in percent.",
+        help: "How much of the game shows through the ReVIve look's background, in percent.",
         values: &[
             ("0", "0%"),
             ("10", "10%"),
@@ -290,7 +290,7 @@ pub const START_OPTIONS: &[StartOption] = &[
     StartOption {
         key: "text",
         label: "Menu text size",
-        help: "The size of the VictoryX look's text.",
+        help: "The size of the ReVIve look's text.",
         values: &[
             ("small", "small"),
             ("medium", "medium"),
@@ -406,7 +406,7 @@ pub const START_OPTIONS: &[StartOption] = &[
     StartOption {
         key: "mfg_unlocker",
         label: "MFG unlocker",
-        help: "Loads winmm.dll from mfg\\ beside victory.exe before DLSS starts, to unlock DLSS frame generation on \
+        help: "Loads winmm.dll from mfg\\ beside revive-runtime.exe before DLSS starts, to unlock DLSS frame generation on \
                RTX 30 cards.",
         values: OFF_ON,
         default: "0",
@@ -417,7 +417,7 @@ pub const START_OPTIONS: &[StartOption] = &[
         key: "fg_backend",
         label: "Frame generation pacing",
         help: "Who presents and paces DLSS's generated frames: the runtime's own pacer, or NVIDIA Streamline \
-               (its DLLs in a streamline folder beside victory.exe). NVIDIA cards only.",
+               (its DLLs in a streamline folder beside revive-runtime.exe). NVIDIA cards only.",
         values: &[("ngx", "own"), ("streamline", "Streamline")],
         default: "ngx",
         keep: false,
@@ -425,10 +425,11 @@ pub const START_OPTIONS: &[StartOption] = &[
     },
     StartOption {
         key: "perf_overlay",
-        label: "Performance panel",
-        help: "The performance panel (F9) at the start: off, small or medium. F9 goes through small, medium, \
-               large and off while playing.",
-        values: &[("0", "off"), ("mini", "small"), ("1", "medium")],
+        label: "Performance HUD at start",
+        help: "Whether the performance HUD (F9) shows from the start: off, with the compact preset, or with the \
+               preset chosen on the Performance HUD page. F9 shows and hides it while playing, Shift+F9 goes to \
+               the next preset.",
+        values: &[("0", "off"), ("mini", "compact"), ("1", "on")],
         default: "0",
         keep: false,
         first: Some("VICTORYX_PERF_OVERLAY"),
@@ -441,79 +442,6 @@ pub const START_OPTIONS: &[StartOption] = &[
         default: "1",
         keep: false,
         first: Some("VICTORYX_NO_ADVISOR"),
-    },
-    StartOption {
-        key: "panel_scale",
-        label: "Panel size",
-        help: "How large the performance panels and their letters are.",
-        values: &[
-            ("50", "50%"),
-            ("60", "60%"),
-            ("70", "70%"),
-            ("80", "80%"),
-            ("90", "90%"),
-            ("100", "100%"),
-            ("110", "110%"),
-            ("120", "120%"),
-            ("130", "130%"),
-            ("140", "140%"),
-            ("150", "150%"),
-        ],
-        default: "50",
-        keep: false,
-        first: Some("VICTORYX_PANEL_SCALE"),
-    },
-    StartOption {
-        key: "panel_corner",
-        label: "Panel corner",
-        help: "The corner the small and medium performance panels sit in.",
-        values: &[
-            ("top-left", "top left"),
-            ("top-right", "top right"),
-            ("bottom-left", "bottom left"),
-            ("bottom-right", "bottom right"),
-        ],
-        default: "top-left",
-        keep: false,
-        first: Some("VICTORYX_PANEL_CORNER"),
-    },
-    StartOption {
-        key: "panel_opacity",
-        label: "Panel background",
-        help: "How solid the background behind the medium and large performance panels is.",
-        values: &[
-            ("50", "50%"),
-            ("0", "0%"),
-            ("25", "25%"),
-            ("75", "75%"),
-            ("100", "100%"),
-        ],
-        default: "50",
-        keep: false,
-        first: Some("VICTORYX_PANEL_OPACITY"),
-    },
-    StartOption {
-        key: "panel_color",
-        label: "Panel colour",
-        help: "The colour of the background behind the performance panels.",
-        values: &[
-            ("black", "black"),
-            ("graphite", "graphite"),
-            ("wine", "wine"),
-            ("brown", "brown"),
-        ],
-        default: "black",
-        keep: false,
-        first: Some("VICTORYX_PANEL_COLOR"),
-    },
-    StartOption {
-        key: "panel_small_detail",
-        label: "Small panel detail",
-        help: "The frame time and the 1% low after the frame rate in the small performance panel.",
-        values: &[("1", "on"), ("0", "off")],
-        default: "1",
-        keep: false,
-        first: Some("VICTORYX_PANEL_SMALL_DETAIL"),
     },
     StartOption {
         key: "display_mode",
@@ -575,7 +503,7 @@ pub fn menu_path(data: &Path) -> PathBuf {
     crate::gamedata::menu_style_ini(data)
 }
 
-/// `style = new` (the VictoryX look of the F10 menu) when the menu's file has no style yet.
+/// `style = new` (the ReVIve look of the F10 menu) when the menu's file has no style yet.
 pub fn ensure_new_style(data: &Path) -> std::io::Result<bool> {
     let path = menu_path(data);
     let mut ini = Ini::load(&path);
@@ -678,7 +606,7 @@ mod tests {
         let look = std::fs::read_to_string(root.join("look.rs")).unwrap();
         let ours = |k: &str| START_OPTIONS.iter().find(|o| o.key == k);
         // Each `Start { key: "...", store: Store::Menu, values: ..., first: ... }`.
-        let mut seen = 0;
+        let (mut seen, mut hud_seen) = (0, 0);
         for part in extra.split("Start {").skip(1) {
             if !part.contains("Store::Menu") {
                 continue;
@@ -688,9 +616,19 @@ mod tests {
             if key == "graphics_preset" || key == "panel_shown" {
                 continue;
             }
-            let o = ours(key).unwrap_or_else(|| panic!("start option {key} is missing here"));
             let vals = part.split("values:").nth(1).unwrap();
             let vals = &vals[..vals.find("first:").unwrap_or(vals.len())];
+            if key.starts_with("hud_") {
+                // The HUD's own page (`crate::hud`) has every one, with any value the menu offers.
+                let h = crate::hud::option(key).unwrap_or_else(|| panic!("HUD option {key} is missing here"));
+                for v in vals.split("(\"").skip(1).filter_map(|v| v.split('"').next()) {
+                    let mut c = crate::hud_config::Config::default();
+                    assert!(c.set(h.key, v), "{key}: the menu's {v}");
+                }
+                hud_seen += 1;
+                continue;
+            }
+            let o = ours(key).unwrap_or_else(|| panic!("start option {key} is missing here"));
             let theirs: Vec<String> = if vals.trim_start().starts_with("OFF_ON") {
                 vec!["0".into(), "1".into()]
             } else if vals.trim_start().starts_with("ON_OFF") {
@@ -713,7 +651,8 @@ mod tests {
             assert_eq!(first, o.first, "{key}: what goes first");
             seen += 1;
         }
-        assert_eq!(seen, 20, "start options kept in the menu's file");
+        assert_eq!(seen, 15, "start options kept in the menu's file");
+        assert!(hud_seen >= 10, "the HUD's options in the menu ({hud_seen})");
         // The look's keys.
         assert!(menu.contains("value(s, \"style\").as_deref() != Some(\"new\")"));
         assert!(menu.contains("Some(\"series-s\") => true"));

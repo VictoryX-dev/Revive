@@ -2,7 +2,7 @@
 //!
 //! Adding an API: write an `extern "system"` function named exactly like
 //! the import, then list it with `hle_export!` in the module's `module()`.
-//! Run `VictoryX census` over your titles to see what is still missing.
+//! Run `revive-runtime census` over your titles to see what is still missing.
 //!
 //! Planned areas (driven by census results, not by completeness):
 //! `file` (package paths), `thread` (TLS callbacks for title threads),
@@ -94,7 +94,7 @@ fn trainer_said(value: Option<&std::ffi::OsStr>) -> bool {
 #[test]
 fn the_trainer_switch_ignores_surrounding_whitespace() {
     use std::ffi::OsStr;
-    // cmd keeps the space in `set VICTORYX_TRAINER=1 && VictoryX ...`.
+    // cmd keeps the space in `set VICTORYX_TRAINER=1 && revive-runtime ...`.
     for on in ["1", "1 ", " 1", "1\r\n"] {
         assert!(trainer_said(Some(OsStr::new(on))), "{on:?} turns it on");
     }

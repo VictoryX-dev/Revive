@@ -1,4 +1,4 @@
-//! `VictoryX nv-profile`: NVIDIA's shader heap for the game, through the driver's own profiles.
+//! `revive-runtime nv-profile`: NVIDIA's shader heap for the game, through the driver's own profiles.
 //!
 //! Ported from Darner (`nvprofile.rs`, GPL-3.0-or-later).
 //! The driver keeps the compiled code of every pipeline in a heap of 512 MiB by default.
@@ -12,7 +12,12 @@ use anyhow::{Context, Result, bail};
 /// The driver setting: the size of the shader heap, in bytes (a DWORD).
 pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
 /// Our profile's name.
-pub const PROFILE: &str = "VictoryX (shader heap)";
+pub const PROFILE: &str = "ReVIve (shader heap)";
+/// Our profile's name before Project ReVIve's rename: found, updated and removed as ours, so that
+/// an older install's profile is not left behind (or doubled).
+pub const OLD_PROFILES: [&str; 1] = ["VictoryX (shader heap)"];
+/// The runtime's executable, and its name before the rename (older installs, kept in the profile).
+pub const EXES: [&str; 2] = ["revive-runtime.exe", "victory.exe"];
 /// The sizes offered, MiB.
 pub const SIZES_MB: [u32; 2] = [1024, 2048];
 
@@ -106,12 +111,13 @@ pub fn own_name() -> String {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "victory.exe".to_owned())
+        .unwrap_or_else(|| EXES[0].to_owned())
 }
 
 pub fn exe_names(own: Option<&str>, extra: &[String]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    let candidates = std::iter::once("victory.exe")
+    let candidates = EXES
+        .into_iter()
         .chain(own)
         .chain(extra.iter().map(String::as_str));
     for name in candidates {
@@ -369,14 +375,23 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     }
     let bytes = bytes_of(mb);
     let drs = Drs::open()?;
-    let ours = match drs.find_profile(PROFILE)? {
-        Some(handle) => handle,
-        None => drs.create_profile(PROFILE)?,
+    // Ours under its name, else under its name before the rename (kept: NvAPI renames none), else
+    // a new one.
+    let mut found = None;
+    for name in std::iter::once(PROFILE).chain(OLD_PROFILES) {
+        if let Some(handle) = drs.find_profile(name)? {
+            found = Some((handle, name));
+            break;
+        }
+    }
+    let (ours, profile) = match found {
+        Some(found) => found,
+        None => (drs.create_profile(PROFILE)?, PROFILE),
     };
     drs.set_heap(ours, bytes)?;
     for exe in exes {
         match drs.profile_of(exe)? {
-            Some((_, name)) if name == PROFILE => println!("{exe}: already in \"{PROFILE}\""),
+            Some((_, name)) if is_ours(&name) => println!("{exe}: already in \"{name}\""),
             Some((handle, name)) => {
                 drs.set_heap(handle, bytes)?;
                 println!(
@@ -385,28 +400,38 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
             }
             None => {
                 drs.add_app(ours, exe)?;
-                println!("{exe}: added to \"{PROFILE}\"");
+                println!("{exe}: added to \"{profile}\"");
             }
         }
     }
     drs.save()?;
     println!(
-        "shader heap set to {mb} MiB. Start the game again for it to apply; `VictoryX nv-profile --remove` takes it away."
+        "shader heap set to {mb} MiB. Start the game again for it to apply; `revive-runtime nv-profile --remove` takes it away."
     );
     Ok(())
 }
 
+/// Whether a profile of that name is ours (under its name now or before the rename).
+fn is_ours(name: &str) -> bool {
+    name == PROFILE || OLD_PROFILES.contains(&name)
+}
+
 pub fn remove() -> Result<()> {
     let drs = Drs::open()?;
-    match drs.find_profile(PROFILE)? {
-        Some(handle) => {
+    let mut removed = Vec::new();
+    for name in std::iter::once(PROFILE).chain(OLD_PROFILES) {
+        if let Some(handle) = drs.find_profile(name)? {
             drs.delete_profile(handle)?;
-            drs.save()?;
-            println!(
-                "removed the profile \"{PROFILE}\"; the driver's own settings apply again"
-            );
+            removed.push(name);
         }
-        None => println!("there is no profile \"{PROFILE}\": nothing to remove"),
+    }
+    if removed.is_empty() {
+        println!("there is no profile \"{PROFILE}\": nothing to remove");
+        return Ok(());
+    }
+    drs.save()?;
+    for name in removed {
+        println!("removed the profile \"{name}\"; the driver's own settings apply again");
     }
     Ok(())
 }
@@ -422,5 +447,13 @@ mod tests {
         assert!(refused.starts_with("NvAPI_DRS_SetSetting"), "{refused}");
         let other = write_failed("NvAPI_DRS_SetSetting", SETTING_NOT_FOUND).to_string();
         assert_eq!(other, "NvAPI_DRS_SetSetting failed (-160)");
+    }
+
+    #[test]
+    fn the_profile_lists_both_runtime_names_and_owns_its_old_name() {
+        let names = exe_names(Some(r"C:\ReVIve\revive-runtime.exe"), &["game".to_owned()]);
+        assert_eq!(names, ["revive-runtime.exe", "victory.exe", "game.exe"]);
+        assert!(is_ours("ReVIve (shader heap)") && is_ours("VictoryX (shader heap)"));
+        assert!(!is_ours("Some game"));
     }
 }

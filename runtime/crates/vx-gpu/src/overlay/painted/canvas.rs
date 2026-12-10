@@ -27,6 +27,10 @@ pub(crate) enum Face {
     #[default]
     Plain,
     Names,
+    /// Impact: the performance HUD's figures and headings (the settings menu's title face).
+    Impact,
+    /// Segoe UI: the performance HUD's labels and values (the settings menu's body face).
+    Segoe,
 }
 
 impl Face {
@@ -35,6 +39,8 @@ impl Face {
         match self {
             Face::Plain => "Verdana",
             Face::Names => "Bahnschrift SemiBold Condensed",
+            Face::Impact => "Impact",
+            Face::Segoe => "Segoe UI",
         }
     }
 }
@@ -69,6 +75,26 @@ impl Canvas {
         p[1] = (f32::from(g) * a + f32::from(p[1]) * keep).round() as u8;
         p[2] = (f32::from(b) * a + f32::from(p[2]) * keep).round() as u8;
         p[3] = (255.0 * a + f32::from(p[3]) * keep).round() as u8;
+    }
+
+    /// The width [`Canvas::text`] gives `text` of `size` and `weight`, nothing drawn (the
+    /// HUD lays its rows out before it paints them).
+    pub fn measure(&mut self, size: f32, weight: i32, text: &str) -> f32 {
+        let size = if weight >= 600 && size <= 18.0 * self.k {
+            size * FIGURES
+        } else {
+            size
+        };
+        GDI.with(|g| {
+            let mut g = g.borrow_mut();
+            let g = g.get_or_insert_with(Gdi::new);
+            g.choose(if weight >= 600 {
+                Face::Names
+            } else {
+                self.face
+            });
+            g.cached(size, weight, text).map_or(0.0, |found| found.0 as f32)
+        })
     }
 
     /// `text` in Segoe UI of `size` pixels and `weight` (400 normal, 600 semibold, 700 bold),
@@ -163,11 +189,20 @@ fn is_digit(unit: u16) -> bool {
     (u16::from(b'0')..=u16::from(b'9')).contains(&unit)
 }
 
-/// Whether a text is laid out digit by digit: Segoe UI's semibold digits differ in width (its
-/// regular and bold ones do not). (Not with a surrogate pair, which must not be split.)
-fn tabular(weight: i32, wide: &[u16]) -> bool {
-    weight == 600
-        && wide.iter().any(|&u| is_digit(u))
+/// Whether `face` lays its figures out digit by digit at `weight`: Verdana's semibold (the old
+/// panels'), and the HUD's faces always, so that a live figure keeps its width.
+fn tabular_in(face: Face, weight: i32) -> bool {
+    match face {
+        Face::Plain => weight == 600,
+        Face::Names => false,
+        Face::Impact | Face::Segoe => true,
+    }
+}
+
+/// Whether a text has figures to lay out digit by digit (not with a surrogate pair, which must
+/// not be split).
+fn tabular(wide: &[u16]) -> bool {
+    wide.iter().any(|&u| is_digit(u))
         && !wide.iter().any(|u| (0xD800..0xE000).contains(u))
 }
 
@@ -365,7 +400,7 @@ impl Gdi {
         unsafe {
             GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
             let places =
-                (self.face == Face::Plain && tabular(weight, &wide)).then(|| self.places(&wide));
+                (tabular_in(self.face, weight) && tabular(&wide)).then(|| self.places(&wide));
             if let Some((_, total)) = &places {
                 sz.cx = *total as i32;
             }

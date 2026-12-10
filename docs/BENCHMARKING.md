@@ -2,12 +2,12 @@
 
 # Benchmarking & Measurement Guide
 
-![Build](https://img.shields.io/badge/Benchmarks-Release%20Build%20Only-E21224?style=for-the-badge)
+![Build](https://img.shields.io/badge/Benchmarks-Release%20Build%20Only-FF1A27?style=for-the-badge)
 ![Methodology](https://img.shields.io/badge/Validation-Fixed%20Scenes%20%2B%20Repeated%20Runs-22A06B?style=for-the-badge)
 
 </div>
 
-VictoryX holds performance claims to a strict bar: **every number states its evidence class, hardware, profile and workload**, and **synthetic tests are never mixed with gameplay results**.
+ReVIve holds performance claims to a strict bar: **every number states its evidence class, hardware, profile and workload**, and **synthetic tests are never mixed with gameplay results**.
 
 ---
 
@@ -20,7 +20,7 @@ VictoryX holds performance claims to a strict bar: **every number states its evi
 | **Diagnostics build** | `--profile diag --features diagnostics` | No: debug-level logs and debugging switches, not what players run |
 | **Profiling build** | `--profile tracy --features tracy` | No: for Tracy captures only |
 
-Check the build with `victory.exe build-info` (`version`, `commit`, `profile`, `features`, `rustc`).
+Check the build with `revive-runtime.exe build-info` (`version`, `commit`, `profile`, `features`, `rustc`).
 
 Run through the launcher, or set what it sets ([RUNTIME_SWITCHES.md](RUNTIME_SWITCHES.md)); in particular `VICTORYX_WARM_FROM_BLOBS=1`, so no pipeline is compiled during a measurement. Measure only after the first-start compile has finished.
 
@@ -77,5 +77,5 @@ The pre-r4 legacy core ran the same scenes at 7–19 FPS with ray tracing and 13
 
 ## 5. In-game observation
 
-- **F9 performance panel** (`VICTORYX_PERF_OVERLAY=1` from the start): frame rate and time over the last second, 1% and 0.1% lows and the longest frame of the last minute, card load, memory per pool, pipelines made. Useful for spotting problems; use the harness for numbers.
+- **F9 performance HUD** (`VICTORYX_PERF_OVERLAY=1` from the start, `VICTORYX_PERF_OVERLAY=benchmark` for the benchmark preset; Shift+F9 goes through the presets): frame rate and time over the last second, 1% and 0.1% lows and min/avg/max of the last minute, a frame-time graph with the target line, card load, CPU load, memory (per pool in the detailed preset), upscaler, frame generation, resolution and pipelines made. Presets, position, size and look: `runtime/docs/environment-variables.md`, Performance HUD. Useful for spotting problems; use the harness for numbers.
 - **Tracy:** a `tracy` build is a Tracy client on 127.0.0.1 (port 8086, `TRACY_PORT`); `VICTORYX_TRACY_FINE=1` adds zones on very hot paths. See `runtime/crates/vx-tracy/src/lib.rs`.

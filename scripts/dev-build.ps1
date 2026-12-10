@@ -7,22 +7,22 @@
 #   scripts\dev-build.ps1 -Diag           # dist\dev-diag   (--features diagnostics)
 #
 # What it does:
-# - builds `victory` with `--profile fast` (or `diag` with -Diag; each has its
+# - builds `victory` (revive-runtime.exe) with `--profile fast` (or `diag` with -Diag; each has its
 #   own folder under cargo's target directory, so switching does not evict the
 #   other), and the launcher (`cargo build --release`: a no-op when it did not
 #   change); CARGO_TARGET_DIR and [build] target-dir are honoured;
-# - fails, and leaves no runnable victory.exe in the folder, when a binary is
+# - fails, and leaves no runnable revive-runtime.exe in the folder, when a binary is
 #   missing or the runtime does not say it was built as this build
-#   (`victory build-info`: commit label, profile, features);
+#   (`revive-runtime build-info`: commit label, profile, features);
 # - names the build after the source it was built from: `dev <hash>` or
 #   `dev <hash>-dirty` (uncommitted changes under runtime\ or launcher\), shown
 #   in the overlay and the log (runinfo), and written to BUILD.txt;
 # - copies into the folder only files that differ (by size and content);
 #   FidelityFX and D3D12 Agility SDK DLLs only when missing or different, so
 #   they are not copied again each time;
-# - checks that victory.exe exports the D3D12SDKVersion the shipped
+# - checks that revive-runtime.exe exports the D3D12SDKVersion the shipped
 #   D3D12Core.dll has;
-# - on a failed build, renames the folder's victory.exe to victory.exe.stale
+# - on a failed build, renames the folder's revive-runtime.exe to revive-runtime.exe.stale
 #   and writes FAILED into BUILD.txt, so an old binary is not run by mistake.
 #
 # No source archive, no ZIP. Shader and pipeline caches live under
@@ -64,7 +64,7 @@ $env:VICTORYX_VERSION = 'dev'
 $env:VICTORYX_COMMIT = $label
 
 function Fail([string]$why) {
-    $exe = Join-Path $Out 'victory.exe'
+    $exe = Join-Path $Out 'revive-runtime.exe'
     if (Test-Path $exe) { Move-Item -Force $exe "$exe.stale" }
     Set-Content -Encoding utf8 (Join-Path $Out 'BUILD.txt') "FAILED $(Get-Date -Format s): $why"
     throw $why
@@ -109,9 +109,9 @@ function Get-TargetDir([string]$workspace) {
     $meta.target_directory
 }
 $built = Join-Path (Get-TargetDir 'runtime') $cargoProfile
-$runtimeExe = Join-Path $built 'victory.exe'
-$launcherExe = Join-Path (Get-TargetDir 'launcher') 'release\victoryx.exe'
-foreach ($e in @($runtimeExe, (Join-Path $built 'victory.pdb')) + $(if ($NoLauncher) { @() } else { @($launcherExe) })) {
+$runtimeExe = Join-Path $built 'revive-runtime.exe'
+$launcherExe = Join-Path (Get-TargetDir 'launcher') 'release\revive.exe'
+foreach ($e in @($runtimeExe, (Join-Path $built 'revive-runtime.pdb')) + $(if ($NoLauncher) { @() } else { @($launcherExe) })) {
     if (-not (Test-Path $e)) { Fail "the build left no $e" }
 }
 # The runtime must say it is this build (its build line), not an older one.
@@ -122,10 +122,13 @@ foreach ($k in $wanted.Keys) {
     if ($info[$k] -ne $wanted[$k]) { Fail "$runtimeExe says $k=$($info[$k]), not $($wanted[$k])" }
 }
 $copied = @()
-foreach ($f in 'victory.exe', 'victory.pdb') {
+foreach ($f in 'revive-runtime.exe', 'revive-runtime.pdb') {
     if (Copy-Changed (Join-Path $built $f) (Join-Path $Out $f)) { $copied += $f }
 }
-Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Out 'victory.exe.stale')
+Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Out 'revive-runtime.exe.stale')
+# The names before the rename (VictoryX's): a folder built earlier would keep offering them.
+$oldNames = @('victory.exe', 'victory.pdb', 'victory.exe.stale') + $(if ($NoLauncher) { @() } else { @('victoryx.exe') })
+foreach ($f in $oldNames) { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Out $f) }
 # The runtime does not start without its replacement shaders (shader-replace\ beside it).
 $shaderFrom = if ($ShaderReplaceDir) { $ShaderReplaceDir } else { Join-Path $root 'runtime\target\shader-replace' }
 if (-not (Test-Path $shaderFrom)) { Fail "no compiled replacement shaders in $shaderFrom (the build compiles them with dxc; or pass -ShaderReplaceDir)" }
@@ -136,7 +139,7 @@ foreach ($f in Get-ChildItem -LiteralPath $shaderFrom -Recurse -File) {
     New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
     if (Copy-Changed $f.FullName $to) { $copied += "shader-replace\$rel" }
 }
-if (-not $NoLauncher -and (Copy-Changed $launcherExe (Join-Path $Out 'victoryx.exe'))) { $copied += 'victoryx.exe' }
+if (-not $NoLauncher -and (Copy-Changed $launcherExe (Join-Path $Out 'revive.exe'))) { $copied += 'revive.exe' }
 
 # Runtime dependencies, from the SDK folders when given; kept when present.
 $dlls = 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_upscaler_dx12.dll',
@@ -151,19 +154,19 @@ $agilityCore = if ($AgilitySdkDir) { Join-Path $AgilitySdkDir 'build\native\bin\
 if ($agilityCore -and (Test-Path $agilityCore) -and (Copy-Changed $agilityCore $core)) { $copied += 'D3D12\D3D12Core.dll' }
 if (Test-Path $core) {
     $shipped = Get-PeExportU32 $core 'D3D12SDKVersion'
-    $exported = Get-PeExportU32 (Join-Path $Out 'victory.exe') 'D3D12SDKVersion'
-    if ($exported -ne $shipped) { Fail "victory.exe exports D3D12SDKVersion $exported, D3D12\D3D12Core.dll is $shipped" }
+    $exported = Get-PeExportU32 (Join-Path $Out 'revive-runtime.exe') 'D3D12SDKVersion'
+    if ($exported -ne $shipped) { Fail "revive-runtime.exe exports D3D12SDKVersion $exported, D3D12\D3D12Core.dll is $shipped" }
 } else {
     Write-Warning 'D3D12\D3D12Core.dll is missing: pass -AgilitySdkDir once (Windows 10 needs it)'
 }
 
-$exeHash = (Get-FileHash (Join-Path $Out 'victory.exe')).Hash.Substring(0, 12)
+$exeHash = (Get-FileHash (Join-Path $Out 'revive-runtime.exe')).Hash.Substring(0, 12)
 $info = @(
-    "VictoryX development build: dev $label"
+    "Project ReVIve development build: dev $label"
     "source       $(git rev-parse HEAD)$(if ($dirty) { ' with uncommitted changes under runtime\ or launcher\' })"
     "profile      $cargoProfile$(if ($Diag) { ' (--features diagnostics)' })"
     "built        $(Get-Date -Format s)"
-    "victory.exe  sha256 $exeHash..."
+    "revive-runtime.exe sha256 $exeHash..."
     'Not a release: definitive benchmarks and shared packages come from scripts\package.ps1.'
 )
 Set-Content -Encoding utf8 (Join-Path $Out 'BUILD.txt') $info

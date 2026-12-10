@@ -63,7 +63,7 @@ $hwText = if (Test-Path $hw) { ([IO.File]::ReadAllText($hw)).Trim() } else {
 $sums = Join-Path $PackageDir 'SHA256SUMS.txt'
 if (-not (Test-Path $sums)) { throw "no $sums" }
 $checksums = ([IO.File]::ReadAllText($sums)).Trim()
-$stem = [regex]::Match($checksums, 'VictoryX-AMD-(?!diagnostic-)(\S+)\.zip').Groups[1].Value
+$stem = [regex]::Match($checksums, 'ReVIve-AMD-(?!diagnostic-)(\S+)\.zip').Groups[1].Value
 $third = 'Third-party runtime binaries: each package''s `THIRD-PARTY-BINARIES.txt` says which are included, with their licences beside them.'
 # The toolchain runtime/rust-toolchain.toml pins (rustup reads it there).
 Push-Location (Join-Path $root 'runtime'); $compiler = (cmd /c 'rustc -V 2>nul'); Pop-Location

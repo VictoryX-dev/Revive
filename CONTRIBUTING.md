@@ -1,14 +1,14 @@
 <div align="center">
 
-# Contributing to V I C T O R Y X
+# Contributing to R E V I V E
 
 ![Contributions](https://img.shields.io/badge/Contributions-Welcome-22A06B?style=for-the-badge)
-![Correctness First](https://img.shields.io/badge/Principle-Correctness%20First-E21224?style=for-the-badge)
+![Correctness First](https://img.shields.io/badge/Principle-Correctness%20First-FF1A27?style=for-the-badge)
 ![Clean Room](https://img.shields.io/badge/Asset%20Policy-Enforced-F59E0B?style=for-the-badge)
 
 </div>
 
-Thank you for your interest in contributing to VictoryX! Whether you are fixing a clippy warning, writing a synthetic test, profiling traversal hitches or validating the runtime on new hardware, you are welcome here.
+Thank you for your interest in contributing to ReVIve! Whether you are fixing a clippy warning, writing a synthetic test, profiling traversal hitches or validating the runtime on new hardware, you are welcome here.
 
 All contributors are expected to follow our [Code of Conduct](CODE_OF_CONDUCT.md).
 
@@ -16,7 +16,7 @@ All contributors are expected to follow our [Code of Conduct](CODE_OF_CONDUCT.md
 
 ## Hard policy: no proprietary materials
 
-VictoryX publishes **independently authored runtime source code and synthetic test fixtures only**. Before opening any issue, discussion or pull request, make sure your contribution contains **none** of the following:
+ReVIve publishes **independently authored runtime source code and synthetic test fixtures only**. Before opening any issue, discussion or pull request, make sure your contribution contains **none** of the following:
 
 - Game or title executables, archives, textures, meshes, audio or save files.
 - Console firmware, encryption keys or proprietary console SDK headers, libraries or documentation text.
@@ -82,4 +82,4 @@ Before marking a pull request ready for review, verify:
 
 ## Licensing
 
-VictoryX is licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE), [NOTICE](NOTICE)). Contributions are accepted under GPL-3.0-or-later. By submitting a pull request, you confirm that your contribution is your own work (or carries compatible attribution and notices) and contains no proprietary or unauthorized third-party code or data.
+ReVIve is licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE), [NOTICE](NOTICE)). Contributions are accepted under GPL-3.0-or-later. By submitting a pull request, you confirm that your contribution is your own work (or carries compatible attribution and notices) and contains no proprietary or unauthorized third-party code or data.
