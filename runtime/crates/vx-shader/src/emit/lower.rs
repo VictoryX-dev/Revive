@@ -8714,6 +8714,10 @@ impl<'a> Lower<'a> {
         // `T#`, ray-tracing structure, or null slot). Only the load matching
         // the slot runs; non-buffer/non-CBV slots safely return 0 so a live
         // texture descriptor is never interpreted as a `V#` buffer descriptor.
+        let const_nonneg = matches!(
+            (addr, soffset, extra),
+            (V::Const(_), Operand::Scalar { code: NULL, .. }, None) if *offset >= 0
+        );
         let picked = match kind {
             None => self.slot_word(src)?,
             Some(_) => None,
@@ -8727,14 +8731,14 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
+            // Vectorize when there is no per-view shift, or when `addr` is a
+            // non-negative immediate (`<= 0x1F_FFFF`): `addr + 4*count + shift`
+            // stays well below 2^32 and cannot wrap around for later components.
+            let can_vec = shift.is_none() || const_nonneg;
             let mut raw = Vec::with_capacity(count as usize);
             let mut k = 0u32;
             while k < count {
-                // Only vectorize when no per-view byte shift is added; with a
-                // non-zero shift, `addr + 4*k` near 0xFFFF_FFFC can wrap past
-                // 2^32 for later components in a multi-dword rawBufferLoad,
-                // reading from offset 0 without `shift`.
-                let n = if shift.is_some() { 1 } else { (count - k).min(4) };
+                let n = if can_vec { (count - k).min(4) } else { 1 };
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(b, Bin::Add, addr, off);
@@ -8783,10 +8787,11 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
+            let can_vec = shift.is_none() || const_nonneg;
             let c = self.cur;
             let mut k = 0u32;
             while k < count {
-                let n = if shift.is_some() { 1 } else { (count - k).min(4) };
+                let n = if can_vec { (count - k).min(4) } else { 1 };
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
                 let a = match shift {

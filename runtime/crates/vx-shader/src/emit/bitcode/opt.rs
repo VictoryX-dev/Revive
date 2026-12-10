@@ -334,6 +334,7 @@ enum UsageCall {
 struct Tree {
     order: Vec<usize>,
     children: Vec<Vec<usize>>,
+    idom: Vec<usize>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
 }
@@ -472,6 +473,9 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
+                if passes & FIXED != 0 {
+                    changed |= self.hoist_loop_invariants();
+                }
                 if !changed {
                     break;
                 }
@@ -581,6 +585,7 @@ impl Module {
         Tree {
             order,
             children,
+            idom,
             preds,
         }
     }
@@ -947,6 +952,9 @@ impl Module {
                         if k == u32::MAX {
                             return Some(var);
                         }
+                        if self.max_u32(var, 4) <= k {
+                            return Some(var);
+                        }
                         if let V::Inst(vid) = var {
                             match &self.insts[vid as usize].op {
                                 // `UMin(UMin(x, k1), k2)`: redundant when `k1 <= k2`, tighten to `k2` otherwise.
@@ -971,18 +979,6 @@ impl Module {
                                         *changed = true;
                                     }
                                 }
-                                // `UMin(x & m, k)` is `x & m` whenever `m <= k`.
-                                Op::Bin(Bin::And, x, y, 0) => {
-                                    let m = match (self.int_k(*x), self.int_k(*y)) {
-                                        (None, Some((_, m))) | (Some((_, m)), None) => {
-                                            Some(m as u32)
-                                        }
-                                        _ => None,
-                                    };
-                                    if m.is_some_and(|m| m <= k) {
-                                        return Some(var);
-                                    }
-                                }
                                 _ => {}
                             }
                         }
@@ -1003,6 +999,261 @@ impl Module {
             }
             _ => None,
         }
+    }
+
+    /// Conservative unsigned 32-bit upper bound for value `v` (`u32::MAX` if unknown).
+    /// Used by `UMin(v, k)` elision to drop redundant `rawBufferLoad` bounds clamps on
+    /// values already bounded by shifts, masks, or earlier `UMin` clamps (such as
+    /// `t252`/`t253`/`t255` host-table byte offsets).
+    fn max_u32(&self, v: V, depth: u8) -> u32 {
+        if let Some((_, x)) = self.int_k(v) {
+            return x as u32;
+        }
+        if depth == 0 {
+            return u32::MAX;
+        }
+        let V::Inst(id) = v else {
+            return u32::MAX;
+        };
+        match &self.insts[id as usize].op {
+            Op::Bin(Bin::And, a, b, 0) => {
+                self.max_u32(*a, depth - 1).min(self.max_u32(*b, depth - 1))
+            }
+            Op::Bin(Bin::LShr, a, b, 0) => match self.int_k(*b) {
+                Some((_, s)) if (s as u32) < 32 => self.max_u32(*a, depth - 1) >> (s as u32),
+                _ => u32::MAX,
+            },
+            Op::Bin(Bin::Shl, a, b, 0) => match self.int_k(*b) {
+                Some((_, s)) if (s as u32) < 32 => {
+                    let s = s as u32;
+                    let ma = self.max_u32(*a, depth - 1);
+                    if ma <= (u32::MAX >> s) {
+                        ma << s
+                    } else {
+                        u32::MAX
+                    }
+                }
+                _ => u32::MAX,
+            },
+            Op::Select(_, t, f) => self.max_u32(*t, depth - 1).max(self.max_u32(*f, depth - 1)),
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3
+                    && self.int_k(args[0]) == Some((32, 40)) =>
+            {
+                self.max_u32(args[1], depth - 1)
+                    .min(self.max_u32(args[2], depth - 1))
+            }
+            _ => u32::MAX,
+        }
+    }
+
+    /// [`FIXED`]: Budgeted Loop-Invariant Code Motion (LICM) for descriptor-table loads
+    /// (`t252`/`t253`/`t255`), resource handles, constant-buffer loads, read-only fixed
+    /// buffer loads, and their invariant integer address/extract expressions.
+    ///
+    /// Hoists only into a natural loop's unique unconditional preheader (`Term::Br(head)`):
+    /// - From blocks guaranteed to execute on entry into the loop: allows hoisting all
+    ///   invariant fixed buffer reads (when `!stores_to_buffers`) as well as host tables,
+    ///   handles, CBVs, and integer ops.
+    /// - From blocks dominating all loop latches (unconditional per-iteration body of a
+    ///   `while` loop): allows hoisting only guaranteed non-faulting ops (`t252`/`t253`/`t255`
+    ///   host-table loads, `cbufferLoadLegacy`, handles, and pure integer/extract ops).
+    /// Capped per loop to avoid inflating live register pressure into VGPR/SGPR spills.
+    fn hoist_loop_invariants(&mut self) -> bool {
+        if self.blocks.len() < 2 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        let dominates = |a: usize, mut b: usize| -> bool {
+            if tree.idom[b] == usize::MAX {
+                return false;
+            }
+            loop {
+                if b == a {
+                    return true;
+                }
+                let p = tree.idom[b];
+                if p == b || p == usize::MAX {
+                    return false;
+                }
+                b = p;
+            }
+        };
+
+        let mut header_latches: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        for &u in &tree.order {
+            for &h in successors(self.blocks[u].term).iter() {
+                if dominates(h, u) {
+                    header_latches.entry(h).or_default().push(u);
+                }
+            }
+        }
+        if header_latches.is_empty() {
+            return false;
+        }
+
+        let mut loops: Vec<(usize, usize, Vec<usize>, Vec<usize>, Vec<bool>)> = Vec::new();
+        for (h, latches) in header_latches {
+            let mut in_loop = vec![false; n];
+            in_loop[h] = true;
+            let mut stack = Vec::new();
+            for &u in &latches {
+                if !in_loop[u] {
+                    in_loop[u] = true;
+                    stack.push(u);
+                }
+            }
+            while let Some(b) = stack.pop() {
+                for &p in &tree.preds[b] {
+                    if !in_loop[p] && tree.idom[p] != usize::MAX {
+                        in_loop[p] = true;
+                        stack.push(p);
+                    }
+                }
+            }
+            let mut pre = None;
+            let mut single_pre = true;
+            for &p in &tree.preds[h] {
+                if in_loop[p] || tree.idom[p] == usize::MAX {
+                    continue;
+                }
+                if pre.is_some() {
+                    single_pre = false;
+                    break;
+                }
+                pre = Some(p);
+            }
+            let Some(pre) = pre.filter(|&p| {
+                single_pre && matches!(self.blocks[p].term, Some(Term::Br(t)) if t == h)
+            }) else {
+                continue;
+            };
+            let body_rpo: Vec<usize> = tree
+                .order
+                .iter()
+                .copied()
+                .filter(|&b| in_loop[b])
+                .collect();
+            loops.push((h, pre, latches, body_rpo, in_loop));
+        }
+        if loops.is_empty() {
+            return false;
+        }
+        loops.sort_by_key(|l| l.3.len());
+
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                def_block[i as usize] = b;
+            }
+        }
+
+        let effects = self.effects();
+        let every = !self.stores_to_buffers(&tree.order);
+        let ff = self.fixed_funcs();
+        let mut safe_pure_call = vec![false; self.funcs.len()];
+        let mut heap_handle_call = vec![false; self.funcs.len()];
+        for (idx, f) in self.funcs.iter().enumerate() {
+            let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+            heap_handle_call[idx] = name == "createHandleFromHeap";
+            safe_pure_call[idx] = effects[idx] == Effect::Pure
+                && (name == "createHandleFromBinding"
+                    || name == "annotateHandle"
+                    || name.starts_with("cbufferLoadLegacy")
+                    || name.starts_with("binary.i32")
+                    || name.starts_with("unary.i32"));
+        }
+
+        const MAX_HOIST_PER_LOOP: usize = 96;
+        let mut changed = false;
+
+        for (h, pre, latches, body_rpo, in_loop) in loops {
+            let mut guaranteed = vec![false; n];
+            let mut cur = h;
+            loop {
+                guaranteed[cur] = true;
+                match self.blocks[cur].term {
+                    Some(Term::Br(next)) if in_loop[next] && !guaranteed[next] => cur = next,
+                    _ => break,
+                }
+            }
+            let mut dom_latches = vec![false; n];
+            for &b in &body_rpo {
+                if latches.iter().all(|&u| dominates(b, u)) {
+                    dom_latches[b] = true;
+                }
+            }
+
+            let mut hoisted_count = 0usize;
+            let mut loop_changed = true;
+            while loop_changed && hoisted_count < MAX_HOIST_PER_LOOP {
+                loop_changed = false;
+                for &b in &body_rpo {
+                    if !guaranteed[b] && !dom_latches[b] {
+                        continue;
+                    }
+                    let allow_any_fixed = guaranteed[b] && every;
+                    let mut keep = Vec::with_capacity(self.blocks[b].body.len());
+                    let body = std::mem::take(&mut self.blocks[b].body);
+                    for i in body {
+                        if hoisted_count >= MAX_HOIST_PER_LOOP {
+                            keep.push(i);
+                            continue;
+                        }
+                        let hoistable = match &self.insts[i as usize].op {
+                            Op::Bin(
+                                Bin::Add
+                                | Bin::Sub
+                                | Bin::Mul
+                                | Bin::And
+                                | Bin::Or
+                                | Bin::Xor
+                                | Bin::Shl
+                                | Bin::LShr
+                                | Bin::AShr,
+                                ..,
+                            )
+                            | Op::Cast(..)
+                            | Op::Cmp(..)
+                            | Op::Select(..)
+                            | Op::Extract(..) => true,
+                            Op::Call(f, _) => {
+                                safe_pure_call[*f as usize]
+                                    || heap_handle_call[*f as usize]
+                                    || self.fixed_read(i, allow_any_fixed, &ff)
+                            }
+                            _ => false,
+                        };
+                        if !hoistable {
+                            keep.push(i);
+                            continue;
+                        }
+                        let mut invariant = true;
+                        for_each_operand(&self.insts[i as usize].op, |v| {
+                            if let V::Inst(op) = v {
+                                let db = def_block[op as usize];
+                                if db == usize::MAX || in_loop[db] {
+                                    invariant = false;
+                                }
+                            }
+                        });
+                        if invariant {
+                            self.blocks[pre].body.push(i);
+                            def_block[i as usize] = pre;
+                            hoisted_count += 1;
+                            loop_changed = true;
+                            changed = true;
+                        } else {
+                            keep.push(i);
+                        }
+                    }
+                    self.blocks[b].body = keep;
+                }
+            }
+        }
+        changed
     }
 
     /// What kind of instruction `i` is for merging.
@@ -2466,5 +2717,100 @@ mod tests {
             index_of(h_nu),
             "simplify() must not merge uniform and non-uniform heap handle indices"
         );
+    }
+
+    #[test]
+    fn max_u32_elides_redundant_shift_and_clamp_umin() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_ty);
+        let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(bin_ty);
+        let bin_i32 = m.function("dx.op.binary.i32", bin_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let (k93, k0, k40, k5, k2) = (m.i32(93), m.i32(0), m.i32(40), m.i32(5), m.i32(2));
+        let limit = m.i32(0x7FFF_FFC0);
+        let max_slot = m.i32(2_097_151);
+        let x = m.call(b, tid, vec![k93, k0]);
+        // `(x >> 5) << 2` has max 0x1FFF_FFFC <= 0x7FFF_FFC0 -> outer UMin must vanish.
+        let shr = m.bin(b, Bin::LShr, x, k5);
+        let off1 = m.bin(b, Bin::Shl, shr, k2);
+        let cl1 = m.call(b, bin_i32, vec![k40, off1, limit]);
+        // `UMin(x, 2_097_151) << 2` has max 0x007F_FFFC <= 0x7FFF_FFC0 -> outer UMin must vanish.
+        let slot = m.call(b, bin_i32, vec![k40, x, max_slot]);
+        let off2 = m.bin(b, Bin::Shl, slot, k2);
+        let cl2 = m.call(b, bin_i32, vec![k40, off2, limit]);
+        m.call(b, sink, vec![cl1, cl2]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(ALL);
+
+        // Only the inner `UMin(x, 2_097_151)` should remain; both `0x7FFF_FFC0` clamps are gone.
+        let umin_count = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| {
+                matches!(m.insts[i as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.binary.i32")
+            })
+            .count();
+        assert_eq!(umin_count, 1, "both 0x7FFF_FFC0 clamps should be elided by max_u32");
+    }
+
+    #[test]
+    fn licm_hoists_invariant_ops_out_of_natural_loop() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_ty);
+        let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+
+        let pre = m.new_block();
+        let head = m.new_block();
+        let exit = m.new_block();
+
+        let (k93, k0, k1, k7, k16) = (m.i32(93), m.i32(0), m.i32(1), m.i32(7), m.i32(16));
+        let x = m.call(pre, tid, vec![k93, k0]);
+        m.terminate(pre, Term::Br(head));
+
+        let iv = m.phi(head, i32t);
+        let acc = m.phi(head, i32t);
+        // Loop-invariant computation inside loop header: `(x << 1) ^ 7`.
+        let inv1 = m.bin(head, Bin::Shl, x, k1);
+        let inv2 = m.bin(head, Bin::Xor, inv1, k7);
+        let next_acc = m.bin(head, Bin::Add, acc, inv2);
+        let next_iv = m.bin(head, Bin::Add, iv, k1);
+        let cont = m.cmp(head, pred::IULT, next_iv, k16);
+        m.set_phi(iv, vec![(k0, pre), (next_iv, head)]);
+        m.set_phi(acc, vec![(k0, pre), (next_acc, head)]);
+        m.terminate(head, Term::CondBr(cont, head, exit));
+
+        m.call(exit, sink, vec![next_acc]);
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(ALL);
+
+        let V::Inst(inv1_id) = inv1 else { panic!() };
+        let V::Inst(inv2_id) = inv2 else { panic!() };
+        assert!(m.blocks[pre].body.contains(&inv1_id), "inv1 should be hoisted to preheader");
+        assert!(m.blocks[pre].body.contains(&inv2_id), "inv2 should be hoisted to preheader");
+        assert!(!m.blocks[head].body.contains(&inv1_id));
+        assert!(!m.blocks[head].body.contains(&inv2_id));
     }
 }

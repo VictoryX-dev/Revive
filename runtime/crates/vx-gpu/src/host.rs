@@ -8718,13 +8718,6 @@ impl Host {
                 crate::queues::untold_send(crate::queues::SEND_COPIES);
             }
         }
-        // A copy between host copies may write or read a buffer the copy
-        // queue was sent bytes for (a taken buffer's copy, a buffer
-        // object's): the graphics queue, which runs them, goes behind
-        // those first, as the submission's lists do.
-        if !copies.is_empty() {
-            self.behind_copies(crate::queues::GRAPHICS);
-        }
         let mut used: Vec<(u8, Prelude)> = Vec::new();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
@@ -8824,6 +8817,11 @@ impl Host {
         // order, the compute queue's by the wait above), ahead of the
         // submission's lists.
         if !copies.is_empty() {
+            // A copy between host copies may write or read a buffer the copy
+            // queue was sent bytes for (a taken buffer's copy, a buffer
+            // object's): defer the copy-queue wait until after `dirty` so
+            // carded-copy uploads/hashes overlap with copy-queue completion.
+            self.behind_copies(crate::queues::GRAPHICS);
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for copies between host copies on the card"));
             };
