@@ -64,8 +64,8 @@ const ANCHORS: &[(&str, &str)] = &[
     ("bottom-right", "bottom right"),
 ];
 
+const THEMES: &[(&str, &str)] = &[
     // The brand theme; the runtime still reads the old key `victoryx` as it.
-    // The brand theme keeps its key, which every runtime reads.
     ("revive", "ReVIve red"),
     ("graphite", "graphite mono"),
     ("contrast", "high contrast"),
