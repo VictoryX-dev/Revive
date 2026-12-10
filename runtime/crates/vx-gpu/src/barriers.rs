@@ -586,7 +586,7 @@ impl Global {
         if before == ACCESS_COMMON || after == ACCESS_COMMON {
             return after == ACCESS_COMMON && before != ACCESS_NO_ACCESS;
         }
-        if before == ACCESS_NO_ACCESS || after == ACCESS_NO_ACCESS {
+        if (before & ACCESS_NO_ACCESS) != 0 || (after & ACCESS_NO_ACCESS) != 0 {
             return false;
         }
         let textures = (before | after) & LAYOUTS.iter().fold(0, |all, l| all | l);

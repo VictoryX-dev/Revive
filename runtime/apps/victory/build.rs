@@ -141,7 +141,22 @@ fn compile(
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
-    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
+    // `-Gis` (IEEE strictness) prevents dxc `-O3` from attaching LLVM `fast`
+    // (`nnan ninf nsz`) flags to float ops in replacement shaders, preserving
+    // console `v_mul_legacy_f32` (`0 * Inf/NaN -> 0`) and signed-zero guards.
+    command.args([
+        "-nologo",
+        "-T",
+        profile,
+        "-E",
+        "main",
+        "-HV",
+        "2021",
+        opt_flag,
+        "-Gis",
+        "-Qstrip_reflect",
+        "-Qstrip_debug",
+    ]);
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.

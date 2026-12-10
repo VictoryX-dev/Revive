@@ -31,7 +31,8 @@ use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Heap,
 };
 
 /// The bytes of a heap.
@@ -184,14 +185,36 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
 /// on the placed buffer; `None` for a copy to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed, u64, bool)> {
     let host = crate::host::host()?;
-    let (align, tight) = match crate::texheap::tight_buffer_align(&host.device) {
-        Some(a) => (a, true),
-        None => (ALIGN, false),
+    let (align, alloc_size, tight) = match crate::texheap::tight_buffer_align(&host.device) {
+        Some(min_align) => {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Alignment: 0,
+                Width: size.max(1),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                    | crate::texheap::D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT,
+            };
+            // SAFETY: plain device query for a valid buffer description.
+            let info = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
+            if info.SizeInBytes != u64::MAX && info.Alignment > 0 && info.Alignment <= ALIGN {
+                let a = info.Alignment.max(min_align);
+                (a, info.SizeInBytes.max(size.max(1)), true)
+            } else {
+                (ALIGN, size, false)
+            }
+        }
+        None => (ALIGN, size, false),
     };
     let (heap, at, placed, width) = SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place_aligned(size, align, make)?;
+        .place_aligned(alloc_size, align, make)?;
     Some((heap, at, placed, width, tight))
 }
 

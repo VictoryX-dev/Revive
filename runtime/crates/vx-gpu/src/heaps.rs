@@ -460,14 +460,14 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
-    let tight = crate::texheap::tight_buffer_align(device);
-    let align = tight.unwrap_or(STEP);
-    let len = size.max(1).next_multiple_of(align);
-    if len > MOST {
-        return None;
-    }
-    let (heap, number, at) = take_aligned(device, kind, len, align)?;
-    let desc = D3D12_RESOURCE_DESC {
+    // Restrict D3D12 Tight Alignment to non-RTAS default-heap (`Kind::Card`)
+    // buffers and query `GetResourceAllocationInfo` per resource so RTAS
+    // alignment (256 B) and CPU-mapped upload/readback/write-back page
+    // isolation are never violated across AMD or NVIDIA drivers.
+    let allow_tight = matches!(kind, Kind::Card)
+        && state != D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+    let tight = allow_tight.then(|| crate::texheap::tight_buffer_align(device)).flatten();
+    let mut desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
         Height: 1,
@@ -482,6 +482,24 @@ pub(crate) fn buffer(
         },
         ..Default::default()
     };
+    let (align, len) = if let Some(min_align) = tight {
+        // SAFETY: plain device query for a valid buffer description.
+        let info = unsafe { device.GetResourceAllocationInfo(0, &[desc]) };
+        if info.SizeInBytes != u64::MAX && info.Alignment > 0 && info.Alignment <= STEP {
+            let align = info.Alignment.max(min_align);
+            let len = info.SizeInBytes.max(size.max(1)).next_multiple_of(align);
+            (align, len)
+        } else {
+            desc.Flags = flags;
+            (STEP, size.max(1).next_multiple_of(STEP))
+        }
+    } else {
+        (STEP, size.max(1).next_multiple_of(STEP))
+    };
+    if len > MOST {
+        return None;
+    }
+    let (heap, number, at) = take_aligned(device, kind, len, align)?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };

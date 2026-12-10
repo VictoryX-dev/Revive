@@ -5430,11 +5430,9 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
-        if rtz && host_is_amd() {
-            return self
-                .s
-                .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
-        }
+        // Always use the exact bitwise conversion: D3D12 `legacyF32ToF16` maps
+        // finite HDR values > 65504.0 to `+Inf` (0x7C00), whereas RDNA2's
+        // `v_cvt_pkrtz_f16_f32` clamps overflow to finite `0x7BFF` (65504.0).
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
@@ -14703,7 +14701,7 @@ impl<'a> Lower<'a> {
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
                 let r = self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu]);
-                if uav && self.s.coherent_views && super::on_wine() {
+                if uav && self.s.coherent_views {
                     self.written_too(c, h, false);
                 }
                 r
@@ -14717,7 +14715,7 @@ impl<'a> Lower<'a> {
                     68,
                     &[h, index, iu],
                 );
-                if uav && self.s.coherent_views && super::on_wine() {
+                if uav && self.s.coherent_views {
                     self.written_too(c, h, true);
                 }
                 r

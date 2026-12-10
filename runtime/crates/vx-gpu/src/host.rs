@@ -2103,6 +2103,9 @@ pub(crate) fn disable_background_processing() {
             return;
         }
         let Some(host) = host() else { return };
+        if host.is_discrete_nvidia() {
+            return;
+        }
         if let Ok(d6) = host.device.cast::<ID3D12Device6>() {
             // SAFETY: valid live device; disabling background work needs no event or feedback flag.
             match unsafe {
@@ -8932,8 +8935,16 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
-                    // What the submission's shaders wrote to the compared copies, first.
-                    uav_barriers_for(list, plan.ranges.iter().filter(|r| r.compared).map(|r| &r.shadow.buffer));
+                    // What the submission's shaders wrote to the compared copies
+                    // and any prior compare dispatch's writes to `work.differs`, first.
+                    uav_barriers_for(
+                        list,
+                        plan.ranges
+                            .iter()
+                            .filter(|r| r.compared)
+                            .map(|r| &r.shadow.buffer)
+                            .chain(std::iter::once(&work.differs.0)),
+                    );
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
