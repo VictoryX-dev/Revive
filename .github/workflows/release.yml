@@ -1,4 +1,4 @@
-# Project ReVIve releases.
+# VictoryX releases.
 #
 # Development pre-releases: automatically, after CI passed for a push to main
 # (workflow_run of "CI", conclusion success, this repository only; never for
@@ -125,7 +125,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.nuget/packages
-          key: nuget-msi-v1-${{ runner.os }}-${{ hashFiles('packaging/msi/ReVIve.wixproj') }}
+          key: nuget-msi-v1-${{ runner.os }}-${{ hashFiles('packaging/msi/VictoryX.wixproj') }}
       - name: Cache pinned third-party binaries and DXC
         id: third-cache
         uses: actions/cache@v4
