@@ -157,7 +157,7 @@ impl Pending {
         }
         // The driver's compiler crashed on this pipeline before: never made,
         // without waking a worker. Ported from RedHex, from eikkapine/jaxe
-        // amd 09023980 (VictoryX #208: amdxc64.dll+0x861b9f).
+        // amd 09023980 (issue #208: amdxc64.dll+0x861b9f).
         if is_bad_key(&self.key) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, the driver's compiler crashed on it before (VICTORYX_WARM_BAD=0: the list is unread)");
@@ -2206,7 +2206,7 @@ fn next(worker: usize) -> Arc<Pending> {
 /// while the title is held at its menu ([`hold_workers_for`]): the second
 /// count, of which those past the first leave when the hold ends.
 /// On AMD the count in play is capped at 8: the driver's compiler (amdxc64)
-/// crashes under parallel load (VictoryX #208); a crash is caught and that
+/// crashes under parallel load (issue #208); a crash is caught and that
 /// pipeline left out (`VICTORYX_COMPILER_GUARD`). The
 /// hold's count is not: a first start from nothing took 14.7 minutes with 8
 /// and 6.4 with 16 on a 16-thread Ryzen with an RX 9070 XT, one caught crash
@@ -2239,7 +2239,7 @@ fn worker_count() -> (usize, usize) {
             workers,
             while_held,
             logical,
-            "host pipeline workers: AMD default capped at 8 in play (amdxc64 compiler crashes, VictoryX #208), not while the title is held; VICTORYX_PRELOAD_THREADS wins"
+            "host pipeline workers: AMD default capped at 8 in play (amdxc64 compiler crashes, issue #208), not while the title is held; VICTORYX_PRELOAD_THREADS wins"
         );
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
@@ -3020,7 +3020,7 @@ impl Drop for Compile {
 
 /// Installs the handler for the driver's compiler crashing (AMD's does on an
 /// RX 9070 XT, and not on the same pipelines in every run: an access of the
-/// first pages in `amdxc64.dll`, VictoryX #208) and the thread that deals with
+/// first pages in `amdxc64.dll`, issue #208) and the thread that deals with
 /// what it left. The handler does the least there is: it notes where,
 /// signals, and leaves the worker asleep for good. No allocation, no lock,
 /// no file: the crash may have been under any of them. The watcher puts the
@@ -3185,7 +3185,7 @@ fn watch() {
                 crate::host::fail(format_args!(
                     "pipelines: none created in {} s since the driver's compiler crashed, with {} in the making: \
                      the driver is stuck where the crash left it. The pipeline it crashed on is in warm-bad.txt, \
-                     and the next run passes over it (VictoryX #208; VICTORYX_COMPILER_GUARD=0: not caught)",
+                     and the next run passes over it (issue #208; VICTORYX_COMPILER_GUARD=0: not caught)",
                     STUCK_AFTER_CRASH.as_secs(),
                     making_now()
                 ));
@@ -3209,7 +3209,7 @@ fn lost(slot: usize) {
         shaders = ?p.shaders,
         rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
-        "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (VictoryX #208; VICTORYX_COMPILER_GUARD=0: not caught)"
+        "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (issue #208; VICTORYX_COMPILER_GUARD=0: not caught)"
     );
     // Left out for the rest of this run either way.
     let known = bad_keys(|keys| !keys.insert(p.key.clone()));
@@ -3249,7 +3249,7 @@ fn lost(slot: usize) {
     if caught > MAX_GUARD_REPLACEMENTS {
         crate::host::fail(format_args!(
             "pipelines: the driver's compiler crashed {caught} times in this run; each crash is noted in warm-bad.txt \
-             and a pipeline that crashes it in two runs is left out from then on (VictoryX #208; VICTORYX_COMPILER_GUARD=0: \
+             and a pipeline that crashes it in two runs is left out from then on (issue #208; VICTORYX_COMPILER_GUARD=0: \
              not caught)"
         ));
     } else if !spawn_worker() {
