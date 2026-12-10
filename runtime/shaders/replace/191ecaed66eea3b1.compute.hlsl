@@ -176,6 +176,9 @@ uint2 raw_at(uint e, uint sh, uint off)
     return uint2(min(e, NULL_SLOT), min(x < sh ? off : x, MAX_BYTE) >> 2u);
 }
 uint view_dword(uint2 w, uint k) { return heap_bab(w.x).Load((w.y + k) << 2u); }
+uint2 view_dword2(uint2 w, uint k) { return heap_bab(w.x).Load2((w.y + k) << 2u); }
+uint3 view_dword3(uint2 w, uint k) { return heap_bab(w.x).Load3((w.y + k) << 2u); }
+uint4 view_dword4(uint2 w, uint k) { return heap_bab(w.x).Load4((w.y + k) << 2u); }
 
 // The element strides of the views read by index, as the translation takes them.
 static const uint STRIDE_0_260 = 48u, STRIDE_0_60 = 32u, STRIDE_0_1e0 = 32u, STRIDE_0_220 = 4u, STRIDE_1_e0 = 16u;
@@ -371,20 +374,23 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 
     // table 1 +0x0 dwords 272..287 (0x1034, 0x1684, 0x2678, 0x2b1c; 0x4d0c, 0x5d00, 0x61a4)
     uint2 w_c_1_0_272 = raw_const(e_1_0, sh_1_0, 272u);
-    uint c_1_0_272_0 = view_dword(w_c_1_0_272, 0u);
-    uint c_1_0_272_1 = view_dword(w_c_1_0_272, 1u);
-    uint c_1_0_272_2 = view_dword(w_c_1_0_272, 2u);
-    uint c_1_0_272_3 = view_dword(w_c_1_0_272, 3u);
+    uint4 _w_c_1_0_272_v0 = view_dword4(w_c_1_0_272, 0u);
+    uint c_1_0_272_0 = _w_c_1_0_272_v0.x;
+    uint c_1_0_272_1 = _w_c_1_0_272_v0.y;
+    uint c_1_0_272_2 = _w_c_1_0_272_v0.z;
+    uint c_1_0_272_3 = _w_c_1_0_272_v0.w;
     // table 1 +0xe0 dwords 80..111 (0x13c4, 0x1b14, 0x1bbc; 0x4a4c, 0x519c, 0x5244)
     uint2 w_c_1_e0_80 = cbv_at(e_1_e0, 80u);
-    uint c_1_e0_80_0 = view_dword(w_c_1_e0_80, 0u);
-    uint c_1_e0_80_1 = view_dword(w_c_1_e0_80, 1u);
-    uint c_1_e0_80_2 = view_dword(w_c_1_e0_80, 2u);
-    uint c_1_e0_80_3 = view_dword(w_c_1_e0_80, 3u);
-    uint c_1_e0_80_4 = view_dword(w_c_1_e0_80, 4u);
-    uint c_1_e0_80_5 = view_dword(w_c_1_e0_80, 5u);
-    uint c_1_e0_80_6 = view_dword(w_c_1_e0_80, 6u);
-    uint c_1_e0_80_7 = view_dword(w_c_1_e0_80, 7u);
+    uint4 _w_c_1_e0_80_v0 = view_dword4(w_c_1_e0_80, 0u);
+    uint c_1_e0_80_0 = _w_c_1_e0_80_v0.x;
+    uint c_1_e0_80_1 = _w_c_1_e0_80_v0.y;
+    uint c_1_e0_80_2 = _w_c_1_e0_80_v0.z;
+    uint c_1_e0_80_3 = _w_c_1_e0_80_v0.w;
+    uint4 _w_c_1_e0_80_v4 = view_dword4(w_c_1_e0_80, 4u);
+    uint c_1_e0_80_4 = _w_c_1_e0_80_v4.x;
+    uint c_1_e0_80_5 = _w_c_1_e0_80_v4.y;
+    uint c_1_e0_80_6 = _w_c_1_e0_80_v4.z;
+    uint c_1_e0_80_7 = _w_c_1_e0_80_v4.w;
 
     // ---- 0x00-0x110: the tile. The console's first lane reads it and passes it to the wave
     // (v_readfirstlane at 0xc4, 0x104-0x10c); its address is the same for every thread, which reads it
@@ -408,7 +414,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
 
     if (live) {
-        { uint2 w = raw_const(e_1_80, sh_1_80, 68u); s64 = view_dword(w, 0u); s65 = view_dword(w, 1u); s66 = view_dword(w, 2u); s67 = view_dword(w, 3u); } // 000fc
+        { uint2 w = raw_const(e_1_80, sh_1_80, 68u); uint4 _vd0 = view_dword4(w, 0u); s64 = _vd0.x; s65 = _vd0.y; s66 = _vd0.z; s67 = _vd0.w; } // 000fc
         s7 = 0x0u; // 00110
         if (ex) v0 = s87 + v0; // 00114
         if (ex) v1 = s86 + v1; // 00118
@@ -433,15 +439,15 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v8 = asuint(fmad(asfloat(v7), 2.0f, -1.0f)); // 001b4
         scc = s88 == 0x0u; // 001bc
         if (ex) v9 = asuint(mul_legacy(asfloat(s67), asfloat(v3))); // 001c0
-        { uint2 w = cbv_at(e_1_e0, 32u); s68 = view_dword(w, 0u); s69 = view_dword(w, 1u); s70 = view_dword(w, 2u); s71 = view_dword(w, 3u); } // 001c8
+        { uint2 w = cbv_at(e_1_e0, 32u); uint4 _vd0 = view_dword4(w, 0u); s68 = _vd0.x; s69 = _vd0.y; s70 = _vd0.z; s71 = _vd0.w; } // 001c8
         if (ex) { float4 t = tex(e_0_680).Load(int3(uint2(v22, v21), 0)); v40 = asuint(t.x); v41 = asuint(t.y); v42 = asuint(t.z); v43 = asuint(t.w); } // 001d0
-        { uint2 w = cbv_at(e_1_120, 32u); s0 = view_dword(w, 0u); s1 = view_dword(w, 1u); s2 = view_dword(w, 2u); s3 = view_dword(w, 3u); } // 001dc
-        { uint2 w = cbv_at(e_1_120, 64u); s82 = view_dword(w, 0u); s83 = view_dword(w, 1u); } // 001e4
+        { uint2 w = cbv_at(e_1_120, 32u); uint4 _vd0 = view_dword4(w, 0u); s0 = _vd0.x; s1 = _vd0.y; s2 = _vd0.z; s3 = _vd0.w; } // 001dc
+        { uint2 w = cbv_at(e_1_120, 64u); uint2 _vd0 = view_dword2(w, 0u); s82 = _vd0.x; s83 = _vd0.y; } // 001e4
         if (ex) { float4 t = tex(e_0_3c0).Load(int3(uint2(v22, v21), 0)); v2 = asuint(t.w); } // 001ec
         if (ex) { float4 t = tex(e_0_560).Load(int3(uint2(v22, v21), 0)); v37 = asuint(t.x); v38 = asuint(t.z); v39 = asuint(t.w); } // 001f8
         if (ex) { float4 t = tex(e_0_540).Load(int3(uint2(v22, v21), 0)); v6 = asuint(t.x); } // 00204
-        { uint2 w = cbv_at(e_1_120, 0u); s16 = view_dword(w, 0u); s17 = view_dword(w, 1u); s18 = view_dword(w, 2u); s19 = view_dword(w, 3u); s20 = view_dword(w, 4u); s21 = view_dword(w, 5u); s22 = view_dword(w, 6u); s23 = view_dword(w, 7u); } // 00214
-        { uint2 w = cbv_at(e_1_e0, 0u); s8 = view_dword(w, 0u); s9 = view_dword(w, 1u); s10 = view_dword(w, 2u); s11 = view_dword(w, 3u); s12 = view_dword(w, 4u); s13 = view_dword(w, 5u); s14 = view_dword(w, 6u); s15 = view_dword(w, 7u); } // 0021c
+        { uint2 w = cbv_at(e_1_120, 0u); uint4 _vd0 = view_dword4(w, 0u); s16 = _vd0.x; s17 = _vd0.y; s18 = _vd0.z; s19 = _vd0.w; uint4 _vd4 = view_dword4(w, 4u); s20 = _vd4.x; s21 = _vd4.y; s22 = _vd4.z; s23 = _vd4.w; } // 00214
+        { uint2 w = cbv_at(e_1_e0, 0u); uint4 _vd0 = view_dword4(w, 0u); s8 = _vd0.x; s9 = _vd0.y; s10 = _vd0.z; s11 = _vd0.w; uint4 _vd4 = view_dword4(w, 4u); s12 = _vd4.x; s13 = _vd4.y; s14 = _vd4.z; s15 = _vd4.w; } // 0021c
         if (ex) v10 = asuint(fmad(asfloat(v9), -2.0f, 1.0f)); // 00224
         { uint2 w = raw_const(e_0_140, sh_0_140, 308u); s88 = view_dword(w, 0u); } // 0022c
         if (ex) { float4 t = tex(e_0_320).Load(int3(uint2(v22, v21), 0)); v13 = asuint(t.y); } // 00234
@@ -711,8 +717,8 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) { float4 t = tex(e_0_540).Load(int3(uint2(v8, v14), 0)); v8 = asuint(t.x); } // 0068c
         if (ex) v14 = asuint(fmul(fadd(asfloat(v19), 0.5f), 2.0f)); // 006a0
         if (ex) v14 = asuint(fmad(fneg(asfloat(v14)), asfloat(s67), 1.0f)); // 006a8
-        { uint2 w = raw_const(e_1_80, sh_1_80, 8u); s8 = view_dword(w, 0u); s9 = view_dword(w, 1u); s10 = view_dword(w, 2u); s11 = view_dword(w, 3u); s12 = view_dword(w, 4u); s13 = view_dword(w, 5u); s14 = view_dword(w, 6u); s15 = view_dword(w, 7u); } // 006b4
-        { uint2 w = raw_const(e_1_80, sh_1_80, 40u); s0 = view_dword(w, 0u); s1 = view_dword(w, 1u); s2 = view_dword(w, 2u); s3 = view_dword(w, 3u); } // 006bc
+        { uint2 w = raw_const(e_1_80, sh_1_80, 8u); uint4 _vd0 = view_dword4(w, 0u); s8 = _vd0.x; s9 = _vd0.y; s10 = _vd0.z; s11 = _vd0.w; uint4 _vd4 = view_dword4(w, 4u); s12 = _vd4.x; s13 = _vd4.y; s14 = _vd4.z; s15 = _vd4.w; } // 006b4
+        { uint2 w = raw_const(e_1_80, sh_1_80, 40u); uint4 _vd0 = view_dword4(w, 0u); s0 = _vd0.x; s1 = _vd0.y; s2 = _vd0.z; s3 = _vd0.w; } // 006bc
         if (ex) v34 = asuint(fadd(asfloat(s9), 1.0f)); // 006c8
         if (ex) v19 = asuint(fmad(asfloat(s11), asfloat(v14), asfloat(s12))); // 006d0
         if (ex) v23 = asuint(fmad(asfloat(s14), asfloat(v14), asfloat(s15))); // 006d8
@@ -1009,8 +1015,8 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v51 = v12; // 00bec
         if (ex) v52 = v11; // 00bf0
         m30 = ex; // 00bf4
-        if (ex) { uint2 w = raw_at(e_0_1e0, sh_0_1e0, v37 * STRIDE_0_1e0 + 0u); v53 = view_dword(w, 0u); v54 = view_dword(w, 1u); v55 = view_dword(w, 2u); } // 00bfc
-        if (ex) { uint2 w = raw_at(e_0_1e0, sh_0_1e0, v37 * STRIDE_0_1e0 + 12u); v43 = view_dword(w, 0u); v44 = view_dword(w, 1u); v45 = view_dword(w, 2u); } // 00c04
+        if (ex) { uint2 w = raw_at(e_0_1e0, sh_0_1e0, v37 * STRIDE_0_1e0 + 0u); uint3 _vd0 = view_dword3(w, 0u); v53 = _vd0.x; v54 = _vd0.y; v55 = _vd0.z; } // 00bfc
+        if (ex) { uint2 w = raw_at(e_0_1e0, sh_0_1e0, v37 * STRIDE_0_1e0 + 12u); uint3 _vd0 = view_dword3(w, 0u); v43 = _vd0.x; v44 = _vd0.y; v45 = _vd0.z; } // 00c04
         if (ex) v40 = asuint(mul_legacy(asfloat(v54), asfloat(v44))); // 00c10
         if (ex) v40 = asuint(fmad(asfloat(v53), asfloat(v43), asfloat(v40))); // 00c14
         if (ex) v40 = asuint(fmad(asfloat(v55), asfloat(v45), asfloat(v40))); // 00c18
@@ -1041,7 +1047,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         j_00d44 = j_00d44 || (!ex); live = !(!ex); // 00c94
     }
     if (live) {
-        { uint2 w = cbv_at(e_0_840, 56u); s32 = view_dword(w, 0u); s33 = view_dword(w, 1u); } // 00c98
+        { uint2 w = cbv_at(e_0_840, 56u); uint2 _vd0 = view_dword2(w, 0u); s32 = _vd0.x; s33 = _vd0.y; } // 00c98
         s0 = 0x0u; // 00ca8
         s1 = 0xc00000u; // 00cac
         s2 = 0x18500000u; // 00cb4
@@ -1097,7 +1103,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     if (live) {
         if (ex) v4 = asuint(fmad(asfloat(v4), 2.0f, -1.0f)); // 00da0
         if (ex) v3 = asuint(fmad(asfloat(v3), 2.0f, -1.0f)); // 00da8
-        { uint2 w = cbv_at(e_0_840, 80u); s0 = view_dword(w, 0u); s1 = view_dword(w, 1u); s2 = view_dword(w, 2u); s3 = view_dword(w, 3u); } // 00db4
+        { uint2 w = cbv_at(e_0_840, 80u); uint4 _vd0 = view_dword4(w, 0u); s0 = _vd0.x; s1 = _vd0.y; s2 = _vd0.z; s3 = _vd0.w; } // 00db4
         if (ex) v37 = 0x805u | v17; // 00dbc
         { uint2 w = cbv_at(e_0_840, 64u); s10 = view_dword(w, 0u); } // 00dc4
         if (ex) v36 = asuint(mul_legacy(asfloat(v4), asfloat(v4))); // 00dcc
@@ -1277,7 +1283,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v8 = 0x3f800000u; // 010ac
         if (ex) v4 = 0x1u & v4; // 010b0
         { uint2 w = cbv_at(e_1_120, 280u); s20 = view_dword(w, 0u); } // 010b8
-        { uint2 w = cbv_at(e_1_120, 48u); s52 = view_dword(w, 0u); s53 = view_dword(w, 1u); s54 = view_dword(w, 2u); s55 = view_dword(w, 3u); } // 010c0
+        { uint2 w = cbv_at(e_1_120, 48u); uint4 _vd0 = view_dword4(w, 0u); s52 = _vd0.x; s53 = _vd0.y; s54 = _vd0.z; s55 = _vd0.w; } // 010c0
         m0 = ex && (0x1u == v4); // 010cc
         vcc = vcc && m0; scc = vcc; // 010d4
         s2 = s20 >> (0x1u & 31u); scc = s2 != 0u; // 010dc
@@ -1297,9 +1303,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     if (live) {
         if (ex) v3 = 0x0u; // 01130
         if (ex) v37 = 0x3f800000u; // 01134
-        { uint2 w = raw_const(e_0_120, sh_0_120, 580u); s16 = view_dword(w, 0u); s17 = view_dword(w, 1u); } // 0113c
-        { uint2 w = cbv_at(e_1_e0, 528u); s8 = view_dword(w, 0u); s9 = view_dword(w, 1u); s10 = view_dword(w, 2u); s11 = view_dword(w, 3u); s12 = view_dword(w, 4u); s13 = view_dword(w, 5u); s14 = view_dword(w, 6u); s15 = view_dword(w, 7u); } // 01144
-        { uint2 w = cbv_at(e_1_e0, 560u); s0 = view_dword(w, 0u); s1 = view_dword(w, 1u); s2 = view_dword(w, 2u); s3 = view_dword(w, 3u); } // 0114c
+        { uint2 w = raw_const(e_0_120, sh_0_120, 580u); uint2 _vd0 = view_dword2(w, 0u); s16 = _vd0.x; s17 = _vd0.y; } // 0113c
+        { uint2 w = cbv_at(e_1_e0, 528u); uint4 _vd0 = view_dword4(w, 0u); s8 = _vd0.x; s9 = _vd0.y; s10 = _vd0.z; s11 = _vd0.w; uint4 _vd4 = view_dword4(w, 4u); s12 = _vd4.x; s13 = _vd4.y; s14 = _vd4.z; s15 = _vd4.w; } // 01144
+        { uint2 w = cbv_at(e_1_e0, 560u); uint4 _vd0 = view_dword4(w, 0u); s0 = _vd0.x; s1 = _vd0.y; s2 = _vd0.z; s3 = _vd0.w; } // 0114c
         if (ex) v4 = asuint(mul_legacy(asfloat(s8), asfloat(v39))); // 01158
         if (ex) v5 = asuint(mul_legacy(asfloat(s12), asfloat(v39))); // 0115c
         if (ex) v6 = asuint(mul_legacy(asfloat(s0), asfloat(v39))); // 01160
@@ -1364,7 +1370,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) { float4 t = tex_array(e_0_5e0).Load(int4(uint3(v3, v5, v4), 0)); v3 = asuint(t.x); } // 012a4
         s2 = s54 & 0x3fu; scc = s2 != 0u; // 012b4
         if (ex) v5 = asuint(float(s2 & 0xffu)); // 012b8
-        { uint2 w = cbv_at(e_1_e0, 136u); s52 = view_dword(w, 0u); s53 = view_dword(w, 1u); } // 012bc
+        { uint2 w = cbv_at(e_1_e0, 136u); uint2 _vd0 = view_dword2(w, 0u); s52 = _vd0.x; s53 = _vd0.y; } // 012bc
         { uint2 w = cbv_at(e_1_e0, 452u); s2 = view_dword(w, 0u); } // 012c4
         scc = s2 != 0x0u; // 012d0
         m84 = scc ? ex : false; // 012d4
@@ -1408,7 +1414,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v3 = asuint(mul_legacy(asfloat(v5), asfloat(v35))); // 013b4
         if (ex) v5 = asuint(mul_legacy(asfloat(s88), -0.5f)); // 013b8
         { s12 = c_1_e0_80_0; s13 = c_1_e0_80_1; s14 = c_1_e0_80_2; s15 = c_1_e0_80_3; s16 = c_1_e0_80_4; s17 = c_1_e0_80_5; s18 = c_1_e0_80_6; s19 = c_1_e0_80_7; } // 013c4
-        { uint2 w = cbv_at(e_1_e0, 336u); s56 = view_dword(w, 0u); s57 = view_dword(w, 1u); s58 = view_dword(w, 2u); s59 = view_dword(w, 3u); } // 013cc
+        { uint2 w = cbv_at(e_1_e0, 336u); uint4 _vd0 = view_dword4(w, 0u); s56 = _vd0.x; s57 = _vd0.y; s58 = _vd0.z; s59 = _vd0.w; } // 013cc
         m14 = ex && (0x0u != v4); // 013d8
         if (ex) v4 = asuint(mul_legacy(asfloat(s88), 0.5f)); // 013e0
         if (ex) v3 = asuint(med3_f32(asfloat(v3), asfloat(v5), asfloat(v4))); // 013e8
@@ -1422,8 +1428,8 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v4 = asuint(fmad(asfloat(s16), fneg(asfloat(s58)), asfloat(v3))); // 01424
         if (ex) v5 = asuint(fmad(asfloat(s17), fneg(asfloat(s58)), asfloat(v3))); // 0142c
         if (ex) v33 = asuint(fmad(asfloat(s18), fneg(asfloat(s58)), asfloat(v3))); // 01434
-        { uint2 w = cbv_at(e_1_e0, 144u); s16 = view_dword(w, 0u); s17 = view_dword(w, 1u); s18 = view_dword(w, 2u); s19 = view_dword(w, 3u); s20 = view_dword(w, 4u); s21 = view_dword(w, 5u); s22 = view_dword(w, 6u); s23 = view_dword(w, 7u); s24 = view_dword(w, 8u); s25 = view_dword(w, 9u); s26 = view_dword(w, 10u); s27 = view_dword(w, 11u); s28 = view_dword(w, 12u); s29 = view_dword(w, 13u); s30 = view_dword(w, 14u); s31 = view_dword(w, 15u); } // 0143c
-        { uint2 w = cbv_at(e_1_e0, 208u); s32 = view_dword(w, 0u); s33 = view_dword(w, 1u); s34 = view_dword(w, 2u); s35 = view_dword(w, 3u); s36 = view_dword(w, 4u); s37 = view_dword(w, 5u); s38 = view_dword(w, 6u); s39 = view_dword(w, 7u); s40 = view_dword(w, 8u); s41 = view_dword(w, 9u); s42 = view_dword(w, 10u); s43 = view_dword(w, 11u); s44 = view_dword(w, 12u); s45 = view_dword(w, 13u); s46 = view_dword(w, 14u); s47 = view_dword(w, 15u); } // 01444
+        { uint2 w = cbv_at(e_1_e0, 144u); uint4 _vd0 = view_dword4(w, 0u); s16 = _vd0.x; s17 = _vd0.y; s18 = _vd0.z; s19 = _vd0.w; uint4 _vd4 = view_dword4(w, 4u); s20 = _vd4.x; s21 = _vd4.y; s22 = _vd4.z; s23 = _vd4.w; uint4 _vd8 = view_dword4(w, 8u); s24 = _vd8.x; s25 = _vd8.y; s26 = _vd8.z; s27 = _vd8.w; uint4 _vd12 = view_dword4(w, 12u); s28 = _vd12.x; s29 = _vd12.y; s30 = _vd12.z; s31 = _vd12.w; } // 0143c
+        { uint2 w = cbv_at(e_1_e0, 208u); uint4 _vd0 = view_dword4(w, 0u); s32 = _vd0.x; s33 = _vd0.y; s34 = _vd0.z; s35 = _vd0.w; uint4 _vd4 = view_dword4(w, 4u); s36 = _vd4.x; s37 = _vd4.y; s38 = _vd4.z; s39 = _vd4.w; uint4 _vd8 = view_dword4(w, 8u); s40 = _vd8.x; s41 = _vd8.y; s42 = _vd8.z; s43 = _vd8.w; uint4 _vd12 = view_dword4(w, 12u); s44 = _vd12.x; s45 = _vd12.y; s46 = _vd12.z; s47 = _vd12.w; } // 01444
         if (ex) v25 = asuint(fmad(asfloat(s16), asfloat(v6), asfloat(s32))); // 01450
         if (ex) v27 = asuint(fmad(asfloat(s17), asfloat(v38), asfloat(s33))); // 01458
         if (ex) v28 = asuint(fmad(asfloat(s18), asfloat(v32), asfloat(s34))); // 01460
@@ -1540,10 +1546,10 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v42 = m12 ? v46 : v28; // 01678
         { s32 = c_1_0_272_0; s33 = c_1_0_272_1; s34 = c_1_0_272_2; s35 = c_1_0_272_3; } // 01684
         if (ex) { uint2 w = cbv_at_index(e_1_e0, v38 * STRIDE_1_e0 + 8u); v33 = view_dword(w, 0u); } // 0168c
-        { uint2 w = cbv_at(e_1_e0, 272u); s20 = view_dword(w, 0u); s21 = view_dword(w, 1u); s22 = view_dword(w, 2u); s23 = view_dword(w, 3u); s24 = view_dword(w, 4u); s25 = view_dword(w, 5u); s26 = view_dword(w, 6u); s27 = view_dword(w, 7u); } // 01694
+        { uint2 w = cbv_at(e_1_e0, 272u); uint4 _vd0 = view_dword4(w, 0u); s20 = _vd0.x; s21 = _vd0.y; s22 = _vd0.z; s23 = _vd0.w; uint4 _vd4 = view_dword4(w, 4u); s24 = _vd4.x; s25 = _vd4.y; s26 = _vd4.z; s27 = _vd4.w; } // 01694
         if (ex) v25 = m12 ? v45 : v25; // 0169c
         { uint2 w = cbv_at(e_1_120, 292u); s35 = view_dword(w, 0u); } // 016a8
-        { uint2 w = cbv_at(e_1_e0, 304u); s28 = view_dword(w, 0u); s29 = view_dword(w, 1u); s30 = view_dword(w, 2u); s31 = view_dword(w, 3u); } // 016b0
+        { uint2 w = cbv_at(e_1_e0, 304u); uint4 _vd0 = view_dword4(w, 0u); s28 = _vd0.x; s29 = _vd0.y; s30 = _vd0.z; s31 = _vd0.w; } // 016b0
         if (ex) v27 = m12 ? v44 : v27; // 016b8
         m16 = ex && (0x0u == v32); // 016c4
         if (ex) v32 = asuint(fadd(asfloat(v50), asfloat(v50))); // 016cc
@@ -1593,9 +1599,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v28 = asuint(fsub(1.0f, asfloat(v8))); // 017dc
         if (ex) v27 = asuint(fmad(fneg(asfloat(v35)), asfloat(v38), asfloat(v27))); // 017e0
         if (ex) v28 = asuint(saturate(mul_legacy(1.33333337f, asfloat(v28)))); // 017e8
-        { uint2 w = cbv_at(e_1_100, 192u); s16 = view_dword(w, 0u); s17 = view_dword(w, 1u); s18 = view_dword(w, 2u); s19 = view_dword(w, 3u); } // 017f8
+        { uint2 w = cbv_at(e_1_100, 192u); uint4 _vd0 = view_dword4(w, 0u); s16 = _vd0.x; s17 = _vd0.y; s18 = _vd0.z; s19 = _vd0.w; } // 017f8
         { uint2 w = cbv_at(e_0_860, 1852u); s42 = view_dword(w, 0u); } // 01800
-        { uint2 w = cbv_at(e_0_860, 1856u); s28 = view_dword(w, 0u); s29 = view_dword(w, 1u); s30 = view_dword(w, 2u); s31 = view_dword(w, 3u); } // 01808
+        { uint2 w = cbv_at(e_0_860, 1856u); uint4 _vd0 = view_dword4(w, 0u); s28 = _vd0.x; s29 = _vd0.y; s30 = _vd0.z; s31 = _vd0.w; } // 01808
         if (ex) v35 = asuint(fsub(asfloat(v41), asfloat(s18))); // 01814
         s18 = s42 & 0x3u; scc = s18 != 0u; // 01818
         scc = s18 != 0x0u; // 0181c
@@ -1611,7 +1617,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v45 = s28; // 01848
         s18 = s42 & 0x8u; scc = s18 != 0u; // 0184c
         scc = s18 != 0x0u; // 01850
-        { uint2 w = cbv_at(e_0_860, 1840u); s32 = view_dword(w, 0u); s33 = view_dword(w, 1u); s34 = view_dword(w, 2u); s35 = view_dword(w, 3u); } // 01858
+        { uint2 w = cbv_at(e_0_860, 1840u); uint4 _vd0 = view_dword4(w, 0u); s32 = _vd0.x; s33 = _vd0.y; s34 = _vd0.z; s35 = _vd0.w; } // 01858
         if (ex) v38 = s34; // 01864
         if (ex) v42 = s33; // 01868
         if (ex) v44 = s32; // 0186c
@@ -1624,7 +1630,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         s45 = 0xc00000u; // 01888
         s46 = 0x14500000u; // 01890
         s47 = 0x0u; // 01898
-        { uint2 w = cbv_at(e_0_8a0, 0u); s16 = view_dword(w, 0u); s17 = view_dword(w, 1u); s18 = view_dword(w, 2u); s19 = view_dword(w, 3u); s20 = view_dword(w, 4u); s21 = view_dword(w, 5u); s22 = view_dword(w, 6u); s23 = view_dword(w, 7u); } // 018a0
+        { uint2 w = cbv_at(e_0_8a0, 0u); uint4 _vd0 = view_dword4(w, 0u); s16 = _vd0.x; s17 = _vd0.y; s18 = _vd0.z; s19 = _vd0.w; uint4 _vd4 = view_dword4(w, 4u); s20 = _vd4.x; s21 = _vd4.y; s22 = _vd4.z; s23 = _vd4.w; } // 018a0
         if (ex) v40 = asuint(mul_legacy(asfloat(s22), 0.5f)); // 018ac
         if (ex) v41 = asuint(mul_legacy(asfloat(s23), 0.5f)); // 018b4
         if (ex) v44 = asuint(fmad(-0.5f, asfloat(s22), asfloat(v42))); // 018bc
@@ -1701,7 +1707,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         j_01aa4 = j_01aa4 || (!scc); live = !(!scc); // 01a58
     }
     if (live) {
-        { uint2 w = cbv_at(e_0_860, 1792u); s16 = view_dword(w, 0u); s17 = view_dword(w, 1u); s18 = view_dword(w, 2u); s19 = view_dword(w, 3u); s20 = view_dword(w, 4u); s21 = view_dword(w, 5u); s22 = view_dword(w, 6u); s23 = view_dword(w, 7u); } // 01a68
+        { uint2 w = cbv_at(e_0_860, 1792u); uint4 _vd0 = view_dword4(w, 0u); s16 = _vd0.x; s17 = _vd0.y; s18 = _vd0.z; s19 = _vd0.w; uint4 _vd4 = view_dword4(w, 4u); s20 = _vd4.x; s21 = _vd4.y; s22 = _vd4.z; s23 = _vd4.w; } // 01a68
         if (ex) v39 = asuint(fsub(asfloat(s16), asfloat(v44))); // 01a74
         if (ex) v40 = asuint(fsub(asfloat(s17), asfloat(v42))); // 01a78
         if (ex) v46 = asuint(fsub(asfloat(s18), asfloat(v38))); // 01a7c
@@ -1741,7 +1747,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         { s16 = c_1_e0_80_0; s17 = c_1_e0_80_1; s18 = c_1_e0_80_2; s19 = c_1_e0_80_3; s20 = c_1_e0_80_4; s21 = c_1_e0_80_5; s22 = c_1_e0_80_6; s23 = c_1_e0_80_7; } // 01b14
         if (ex) v28 = asuint(saturate(pmax(asfloat(v28), asfloat(v28)))); // 01b1c
         if (ex) v39 = 0x8u & v13; // 01b24
-        { uint2 w = cbv_at(e_1_e0, 112u); s24 = view_dword(w, 0u); s25 = view_dword(w, 1u); s26 = view_dword(w, 2u); s27 = view_dword(w, 3u); } // 01b2c
+        { uint2 w = cbv_at(e_1_e0, 112u); uint4 _vd0 = view_dword4(w, 0u); s24 = _vd0.x; s25 = _vd0.y; s26 = _vd0.z; s27 = _vd0.w; } // 01b2c
         if (ex) v30 = m10 ? s21 : v30; // 01b34
         if (ex) v28 = asuint(fmad(asfloat(s17), asfloat(v28), asfloat(s16))); // 01b3c
         if (ex) v30 = m12 ? s22 : v30; // 01b44
@@ -2215,7 +2221,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         j_02a74 = j_02a74 || (!scc); live = !(!scc); // 026f8
     }
     if (live) {
-        { uint2 w = raw_const(e_0_140, sh_0_140, 1532u); s2 = view_dword(w, 0u); s3 = view_dword(w, 1u); } // 02708
+        { uint2 w = raw_const(e_0_140, sh_0_140, 1532u); uint2 _vd0 = view_dword2(w, 0u); s2 = _vd0.x; s3 = _vd0.y; } // 02708
         if (ex) v27 = s2 + v22; // 02714
         if (ex) v28 = s3 + v21; // 02718
         m2 = ex; // 0271c
@@ -2383,7 +2389,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         vcc = ex && (0x1u == v22); // 02af8
         m2 = ex && (0.0f == asfloat(v25)); // 02afc
         if (ex) v22 = asuint(mul_legacy(asfloat(v10), asfloat(v2))); // 02b04
-        { uint2 w = cbv_at(e_1_120, 96u); s16 = view_dword(w, 0u); s17 = view_dword(w, 1u); s18 = view_dword(w, 2u); s19 = view_dword(w, 3u); } // 02b0c
+        { uint2 w = cbv_at(e_1_120, 96u); uint4 _vd0 = view_dword4(w, 0u); s16 = _vd0.x; s17 = _vd0.y; s18 = _vd0.z; s19 = _vd0.w; } // 02b0c
         { uint2 w = cbv_at(e_1_120, 296u); s20 = view_dword(w, 0u); } // 02b14
         { s12 = c_1_0_272_0; s13 = c_1_0_272_1; s14 = c_1_0_272_2; s15 = c_1_0_272_3; } // 02b1c
         m8 = ex && (0x1u == v21); // 02b28
@@ -2435,7 +2441,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     live = live || j_02bf4; // 02bf4
     if (live) {
         ex = m10; // 02bf4
-        { uint2 w = cbv_at(e_1_120, 240u); s16 = view_dword(w, 0u); s17 = view_dword(w, 1u); s18 = view_dword(w, 2u); s19 = view_dword(w, 3u); } // 02c04
+        { uint2 w = cbv_at(e_1_120, 240u); uint4 _vd0 = view_dword4(w, 0u); s16 = _vd0.x; s17 = _vd0.y; s18 = _vd0.z; s19 = _vd0.w; } // 02c04
         { bool t = vcc; m10 = ex; ex = ex && t; scc = ex; } // 02c0c
         j_02c1c = j_02c1c || (!ex); live = !(!ex); // 02c10
     }
@@ -2477,7 +2483,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         j_02cf8 = j_02cf8 || (!ex); live = !(!ex); // 02c94
     }
     if (live) {
-        { uint2 w = cbv_at(e_1_120, 256u); s16 = view_dword(w, 0u); s17 = view_dword(w, 1u); s18 = view_dword(w, 2u); s19 = view_dword(w, 3u); } // 02ca4
+        { uint2 w = cbv_at(e_1_120, 256u); uint4 _vd0 = view_dword4(w, 0u); s16 = _vd0.x; s17 = _vd0.y; s18 = _vd0.z; s19 = _vd0.w; } // 02ca4
         { uint2 w = cbv_at(e_1_120, 272u); s15 = view_dword(w, 0u); } // 02cac
         if (ex) v26 = asuint(fsub(asfloat(s17), asfloat(s16))); // 02cb8
         if (ex) v29 = asuint(fsub(asfloat(v2), asfloat(s16))); // 02cc0
@@ -2622,15 +2628,15 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v23 = vcc ? v23 : 0x42000000u; // 02f4c
         if (ex) v30 = 0x1u & v30; // 02f54
         if (ex) v23 = asuint(rcp_(asfloat(v23))); // 02f58
-        { uint2 w = cbv_at(e_1_100, 360u); s30 = view_dword(w, 0u); s31 = view_dword(w, 1u); } // 02f60
-        { uint2 w = cbv_at(e_1_120, 496u); s8 = view_dword(w, 0u); s9 = view_dword(w, 1u); s10 = view_dword(w, 2u); s11 = view_dword(w, 3u); s12 = view_dword(w, 4u); s13 = view_dword(w, 5u); s14 = view_dword(w, 6u); s15 = view_dword(w, 7u); s16 = view_dword(w, 8u); s17 = view_dword(w, 9u); s18 = view_dword(w, 10u); s19 = view_dword(w, 11u); s20 = view_dword(w, 12u); s21 = view_dword(w, 13u); s22 = view_dword(w, 14u); s23 = view_dword(w, 15u); } // 02f68
-        { uint2 w = cbv_at(e_1_100, 376u); s28 = view_dword(w, 0u); s29 = view_dword(w, 1u); } // 02f70
+        { uint2 w = cbv_at(e_1_100, 360u); uint2 _vd0 = view_dword2(w, 0u); s30 = _vd0.x; s31 = _vd0.y; } // 02f60
+        { uint2 w = cbv_at(e_1_120, 496u); uint4 _vd0 = view_dword4(w, 0u); s8 = _vd0.x; s9 = _vd0.y; s10 = _vd0.z; s11 = _vd0.w; uint4 _vd4 = view_dword4(w, 4u); s12 = _vd4.x; s13 = _vd4.y; s14 = _vd4.z; s15 = _vd4.w; uint4 _vd8 = view_dword4(w, 8u); s16 = _vd8.x; s17 = _vd8.y; s18 = _vd8.z; s19 = _vd8.w; uint4 _vd12 = view_dword4(w, 12u); s20 = _vd12.x; s21 = _vd12.y; s22 = _vd12.z; s23 = _vd12.w; } // 02f68
+        { uint2 w = cbv_at(e_1_100, 376u); uint2 _vd0 = view_dword2(w, 0u); s28 = _vd0.x; s29 = _vd0.y; } // 02f70
         if (ex) v33 = asuint(mul_legacy(asfloat(s31), asfloat(v16))); // 02f7c
         if (ex) v20 = asuint(mul_legacy(asfloat(s11), asfloat(v25))); // 02f80
         if (ex) v27 = asuint(mul_legacy(asfloat(s9), asfloat(v25))); // 02f84
         if (ex) v31 = asuint(mul_legacy(asfloat(s8), asfloat(v25))); // 02f88
-        { uint2 w = cbv_at(e_1_100, 392u); s8 = view_dword(w, 0u); s9 = view_dword(w, 1u); } // 02f8c
-        { uint2 w = cbv_at(e_1_100, 408u); s0 = view_dword(w, 0u); s1 = view_dword(w, 1u); } // 02f94
+        { uint2 w = cbv_at(e_1_100, 392u); uint2 _vd0 = view_dword2(w, 0u); s8 = _vd0.x; s9 = _vd0.y; } // 02f8c
+        { uint2 w = cbv_at(e_1_100, 408u); uint2 _vd0 = view_dword2(w, 0u); s0 = _vd0.x; s1 = _vd0.y; } // 02f94
         if (ex) v20 = asuint(fmad(asfloat(s15), asfloat(v17), asfloat(v20))); // 02f9c
         if (ex) v27 = asuint(fmad(asfloat(s13), asfloat(v17), asfloat(v27))); // 02fa0
         if (ex) v31 = asuint(fmad(asfloat(s12), asfloat(v17), asfloat(v31))); // 02fa4
@@ -3905,7 +3911,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) { float4 t = tex(e_0_4a0).Load(int3(uint2(v22, v21), 0)); v3 = asuint(t.x); } // 0471c
         { uint2 w = raw_const(e_1_80, sh_1_80, 8u); s8 = view_dword(w, 0u); } // 04734
         { uint2 w = cbv_at(e_1_120, 280u); s20 = view_dword(w, 0u); } // 04740
-        { uint2 w = cbv_at(e_1_120, 48u); s48 = view_dword(w, 0u); s49 = view_dword(w, 1u); s50 = view_dword(w, 2u); s51 = view_dword(w, 3u); } // 04748
+        { uint2 w = cbv_at(e_1_120, 48u); uint4 _vd0 = view_dword4(w, 0u); s48 = _vd0.x; s49 = _vd0.y; s50 = _vd0.z; s51 = _vd0.w; } // 04748
         m0 = ex && (0x1u == v4); // 04754
         vcc = vcc && m0; scc = vcc; // 0475c
         s2 = s20 >> (0x1u & 31u); scc = s2 != 0u; // 04764
@@ -3925,9 +3931,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     if (live) {
         if (ex) v3 = 0x0u; // 047b8
         if (ex) v37 = 0x3f800000u; // 047bc
-        { uint2 w = raw_const(e_0_120, sh_0_120, 580u); s16 = view_dword(w, 0u); s17 = view_dword(w, 1u); } // 047c4
-        { uint2 w = cbv_at(e_1_e0, 528u); s8 = view_dword(w, 0u); s9 = view_dword(w, 1u); s10 = view_dword(w, 2u); s11 = view_dword(w, 3u); s12 = view_dword(w, 4u); s13 = view_dword(w, 5u); s14 = view_dword(w, 6u); s15 = view_dword(w, 7u); } // 047cc
-        { uint2 w = cbv_at(e_1_e0, 560u); s0 = view_dword(w, 0u); s1 = view_dword(w, 1u); s2 = view_dword(w, 2u); s3 = view_dword(w, 3u); } // 047d4
+        { uint2 w = raw_const(e_0_120, sh_0_120, 580u); uint2 _vd0 = view_dword2(w, 0u); s16 = _vd0.x; s17 = _vd0.y; } // 047c4
+        { uint2 w = cbv_at(e_1_e0, 528u); uint4 _vd0 = view_dword4(w, 0u); s8 = _vd0.x; s9 = _vd0.y; s10 = _vd0.z; s11 = _vd0.w; uint4 _vd4 = view_dword4(w, 4u); s12 = _vd4.x; s13 = _vd4.y; s14 = _vd4.z; s15 = _vd4.w; } // 047cc
+        { uint2 w = cbv_at(e_1_e0, 560u); uint4 _vd0 = view_dword4(w, 0u); s0 = _vd0.x; s1 = _vd0.y; s2 = _vd0.z; s3 = _vd0.w; } // 047d4
         if (ex) v4 = asuint(mul_legacy(asfloat(s8), asfloat(v39))); // 047e0
         if (ex) v5 = asuint(mul_legacy(asfloat(s12), asfloat(v39))); // 047e4
         if (ex) v6 = asuint(mul_legacy(asfloat(s0), asfloat(v39))); // 047e8
@@ -3992,7 +3998,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) { float4 t = tex_array(e_0_5e0).Load(int4(uint3(v3, v5, v4), 0)); v3 = asuint(t.x); } // 0492c
         s2 = s50 & 0x3fu; scc = s2 != 0u; // 0493c
         if (ex) v5 = asuint(float(s2 & 0xffu)); // 04940
-        { uint2 w = cbv_at(e_1_e0, 136u); s48 = view_dword(w, 0u); s49 = view_dword(w, 1u); } // 04944
+        { uint2 w = cbv_at(e_1_e0, 136u); uint2 _vd0 = view_dword2(w, 0u); s48 = _vd0.x; s49 = _vd0.y; } // 04944
         { uint2 w = cbv_at(e_1_e0, 452u); s2 = view_dword(w, 0u); } // 0494c
         scc = s2 != 0x0u; // 04958
         m72 = scc ? ex : false; // 0495c
@@ -4036,7 +4042,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v3 = asuint(mul_legacy(asfloat(v5), asfloat(v35))); // 04a3c
         if (ex) v5 = asuint(mul_legacy(asfloat(s88), -0.5f)); // 04a40
         { s12 = c_1_e0_80_0; s13 = c_1_e0_80_1; s14 = c_1_e0_80_2; s15 = c_1_e0_80_3; s16 = c_1_e0_80_4; s17 = c_1_e0_80_5; s18 = c_1_e0_80_6; s19 = c_1_e0_80_7; } // 04a4c
-        { uint2 w = cbv_at(e_1_e0, 336u); s52 = view_dword(w, 0u); s53 = view_dword(w, 1u); s54 = view_dword(w, 2u); s55 = view_dword(w, 3u); } // 04a54
+        { uint2 w = cbv_at(e_1_e0, 336u); uint4 _vd0 = view_dword4(w, 0u); s52 = _vd0.x; s53 = _vd0.y; s54 = _vd0.z; s55 = _vd0.w; } // 04a54
         m14 = ex && (0x0u != v4); // 04a60
         if (ex) v4 = asuint(mul_legacy(asfloat(s88), 0.5f)); // 04a68
         if (ex) v3 = asuint(med3_f32(asfloat(v3), asfloat(v5), asfloat(v4))); // 04a70
@@ -4050,8 +4056,8 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v4 = asuint(fmad(asfloat(s16), fneg(asfloat(s54)), asfloat(v3))); // 04aac
         if (ex) v5 = asuint(fmad(asfloat(s17), fneg(asfloat(s54)), asfloat(v3))); // 04ab4
         if (ex) v33 = asuint(fmad(asfloat(s18), fneg(asfloat(s54)), asfloat(v3))); // 04abc
-        { uint2 w = cbv_at(e_1_e0, 144u); s16 = view_dword(w, 0u); s17 = view_dword(w, 1u); s18 = view_dword(w, 2u); s19 = view_dword(w, 3u); s20 = view_dword(w, 4u); s21 = view_dword(w, 5u); s22 = view_dword(w, 6u); s23 = view_dword(w, 7u); s24 = view_dword(w, 8u); s25 = view_dword(w, 9u); s26 = view_dword(w, 10u); s27 = view_dword(w, 11u); s28 = view_dword(w, 12u); s29 = view_dword(w, 13u); s30 = view_dword(w, 14u); s31 = view_dword(w, 15u); } // 04ac4
-        { uint2 w = cbv_at(e_1_e0, 208u); s32 = view_dword(w, 0u); s33 = view_dword(w, 1u); s34 = view_dword(w, 2u); s35 = view_dword(w, 3u); s36 = view_dword(w, 4u); s37 = view_dword(w, 5u); s38 = view_dword(w, 6u); s39 = view_dword(w, 7u); s40 = view_dword(w, 8u); s41 = view_dword(w, 9u); s42 = view_dword(w, 10u); s43 = view_dword(w, 11u); s44 = view_dword(w, 12u); s45 = view_dword(w, 13u); s46 = view_dword(w, 14u); s47 = view_dword(w, 15u); } // 04acc
+        { uint2 w = cbv_at(e_1_e0, 144u); uint4 _vd0 = view_dword4(w, 0u); s16 = _vd0.x; s17 = _vd0.y; s18 = _vd0.z; s19 = _vd0.w; uint4 _vd4 = view_dword4(w, 4u); s20 = _vd4.x; s21 = _vd4.y; s22 = _vd4.z; s23 = _vd4.w; uint4 _vd8 = view_dword4(w, 8u); s24 = _vd8.x; s25 = _vd8.y; s26 = _vd8.z; s27 = _vd8.w; uint4 _vd12 = view_dword4(w, 12u); s28 = _vd12.x; s29 = _vd12.y; s30 = _vd12.z; s31 = _vd12.w; } // 04ac4
+        { uint2 w = cbv_at(e_1_e0, 208u); uint4 _vd0 = view_dword4(w, 0u); s32 = _vd0.x; s33 = _vd0.y; s34 = _vd0.z; s35 = _vd0.w; uint4 _vd4 = view_dword4(w, 4u); s36 = _vd4.x; s37 = _vd4.y; s38 = _vd4.z; s39 = _vd4.w; uint4 _vd8 = view_dword4(w, 8u); s40 = _vd8.x; s41 = _vd8.y; s42 = _vd8.z; s43 = _vd8.w; uint4 _vd12 = view_dword4(w, 12u); s44 = _vd12.x; s45 = _vd12.y; s46 = _vd12.z; s47 = _vd12.w; } // 04acc
         if (ex) v25 = asuint(fmad(asfloat(s16), asfloat(v6), asfloat(s32))); // 04ad8
         if (ex) v27 = asuint(fmad(asfloat(s17), asfloat(v38), asfloat(s33))); // 04ae0
         if (ex) v28 = asuint(fmad(asfloat(s18), asfloat(v32), asfloat(s34))); // 04ae8
@@ -4168,10 +4174,10 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v42 = m12 ? v46 : v28; // 04d00
         { s32 = c_1_0_272_0; s33 = c_1_0_272_1; s34 = c_1_0_272_2; s35 = c_1_0_272_3; } // 04d0c
         if (ex) { uint2 w = cbv_at_index(e_1_e0, v38 * STRIDE_1_e0 + 8u); v33 = view_dword(w, 0u); } // 04d14
-        { uint2 w = cbv_at(e_1_e0, 272u); s20 = view_dword(w, 0u); s21 = view_dword(w, 1u); s22 = view_dword(w, 2u); s23 = view_dword(w, 3u); s24 = view_dword(w, 4u); s25 = view_dword(w, 5u); s26 = view_dword(w, 6u); s27 = view_dword(w, 7u); } // 04d1c
+        { uint2 w = cbv_at(e_1_e0, 272u); uint4 _vd0 = view_dword4(w, 0u); s20 = _vd0.x; s21 = _vd0.y; s22 = _vd0.z; s23 = _vd0.w; uint4 _vd4 = view_dword4(w, 4u); s24 = _vd4.x; s25 = _vd4.y; s26 = _vd4.z; s27 = _vd4.w; } // 04d1c
         if (ex) v25 = m12 ? v45 : v25; // 04d24
         { uint2 w = cbv_at(e_1_120, 292u); s35 = view_dword(w, 0u); } // 04d30
-        { uint2 w = cbv_at(e_1_e0, 304u); s28 = view_dword(w, 0u); s29 = view_dword(w, 1u); s30 = view_dword(w, 2u); s31 = view_dword(w, 3u); } // 04d38
+        { uint2 w = cbv_at(e_1_e0, 304u); uint4 _vd0 = view_dword4(w, 0u); s28 = _vd0.x; s29 = _vd0.y; s30 = _vd0.z; s31 = _vd0.w; } // 04d38
         if (ex) v27 = m12 ? v44 : v27; // 04d40
         m16 = ex && (0x0u == v32); // 04d4c
         if (ex) v32 = asuint(fadd(asfloat(v50), asfloat(v50))); // 04d54
@@ -4221,9 +4227,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v28 = asuint(fsub(1.0f, asfloat(v8))); // 04e64
         if (ex) v27 = asuint(fmad(fneg(asfloat(v35)), asfloat(v38), asfloat(v27))); // 04e68
         if (ex) v28 = asuint(saturate(mul_legacy(1.33333337f, asfloat(v28)))); // 04e70
-        { uint2 w = cbv_at(e_1_100, 192u); s16 = view_dword(w, 0u); s17 = view_dword(w, 1u); s18 = view_dword(w, 2u); s19 = view_dword(w, 3u); } // 04e80
+        { uint2 w = cbv_at(e_1_100, 192u); uint4 _vd0 = view_dword4(w, 0u); s16 = _vd0.x; s17 = _vd0.y; s18 = _vd0.z; s19 = _vd0.w; } // 04e80
         { uint2 w = cbv_at(e_0_860, 1852u); s42 = view_dword(w, 0u); } // 04e88
-        { uint2 w = cbv_at(e_0_860, 1856u); s28 = view_dword(w, 0u); s29 = view_dword(w, 1u); s30 = view_dword(w, 2u); s31 = view_dword(w, 3u); } // 04e90
+        { uint2 w = cbv_at(e_0_860, 1856u); uint4 _vd0 = view_dword4(w, 0u); s28 = _vd0.x; s29 = _vd0.y; s30 = _vd0.z; s31 = _vd0.w; } // 04e90
         if (ex) v35 = asuint(fsub(asfloat(v41), asfloat(s18))); // 04e9c
         s18 = s42 & 0x3u; scc = s18 != 0u; // 04ea0
         scc = s18 != 0x0u; // 04ea4
@@ -4239,7 +4245,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v45 = s28; // 04ed0
         s18 = s42 & 0x8u; scc = s18 != 0u; // 04ed4
         scc = s18 != 0x0u; // 04ed8
-        { uint2 w = cbv_at(e_0_860, 1840u); s32 = view_dword(w, 0u); s33 = view_dword(w, 1u); s34 = view_dword(w, 2u); s35 = view_dword(w, 3u); } // 04ee0
+        { uint2 w = cbv_at(e_0_860, 1840u); uint4 _vd0 = view_dword4(w, 0u); s32 = _vd0.x; s33 = _vd0.y; s34 = _vd0.z; s35 = _vd0.w; } // 04ee0
         if (ex) v38 = s34; // 04eec
         if (ex) v42 = s33; // 04ef0
         if (ex) v44 = s32; // 04ef4
@@ -4252,7 +4258,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         s45 = 0xc00000u; // 04f10
         s46 = 0x14500000u; // 04f18
         s47 = 0x0u; // 04f20
-        { uint2 w = cbv_at(e_0_8a0, 0u); s16 = view_dword(w, 0u); s17 = view_dword(w, 1u); s18 = view_dword(w, 2u); s19 = view_dword(w, 3u); s20 = view_dword(w, 4u); s21 = view_dword(w, 5u); s22 = view_dword(w, 6u); s23 = view_dword(w, 7u); } // 04f28
+        { uint2 w = cbv_at(e_0_8a0, 0u); uint4 _vd0 = view_dword4(w, 0u); s16 = _vd0.x; s17 = _vd0.y; s18 = _vd0.z; s19 = _vd0.w; uint4 _vd4 = view_dword4(w, 4u); s20 = _vd4.x; s21 = _vd4.y; s22 = _vd4.z; s23 = _vd4.w; } // 04f28
         if (ex) v40 = asuint(mul_legacy(asfloat(s22), 0.5f)); // 04f34
         if (ex) v41 = asuint(mul_legacy(asfloat(s23), 0.5f)); // 04f3c
         if (ex) v44 = asuint(fmad(-0.5f, asfloat(s22), asfloat(v42))); // 04f44
@@ -4329,7 +4335,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         j_0512c = j_0512c || (!scc); live = !(!scc); // 050e0
     }
     if (live) {
-        { uint2 w = cbv_at(e_0_860, 1792u); s16 = view_dword(w, 0u); s17 = view_dword(w, 1u); s18 = view_dword(w, 2u); s19 = view_dword(w, 3u); s20 = view_dword(w, 4u); s21 = view_dword(w, 5u); s22 = view_dword(w, 6u); s23 = view_dword(w, 7u); } // 050f0
+        { uint2 w = cbv_at(e_0_860, 1792u); uint4 _vd0 = view_dword4(w, 0u); s16 = _vd0.x; s17 = _vd0.y; s18 = _vd0.z; s19 = _vd0.w; uint4 _vd4 = view_dword4(w, 4u); s20 = _vd4.x; s21 = _vd4.y; s22 = _vd4.z; s23 = _vd4.w; } // 050f0
         if (ex) v39 = asuint(fsub(asfloat(s16), asfloat(v44))); // 050fc
         if (ex) v40 = asuint(fsub(asfloat(s17), asfloat(v42))); // 05100
         if (ex) v46 = asuint(fsub(asfloat(s18), asfloat(v38))); // 05104
@@ -4369,7 +4375,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         { s16 = c_1_e0_80_0; s17 = c_1_e0_80_1; s18 = c_1_e0_80_2; s19 = c_1_e0_80_3; s20 = c_1_e0_80_4; s21 = c_1_e0_80_5; s22 = c_1_e0_80_6; s23 = c_1_e0_80_7; } // 0519c
         if (ex) v28 = asuint(saturate(pmax(asfloat(v28), asfloat(v28)))); // 051a4
         if (ex) v39 = 0x8u & v13; // 051ac
-        { uint2 w = cbv_at(e_1_e0, 112u); s24 = view_dword(w, 0u); s25 = view_dword(w, 1u); s26 = view_dword(w, 2u); s27 = view_dword(w, 3u); } // 051b4
+        { uint2 w = cbv_at(e_1_e0, 112u); uint4 _vd0 = view_dword4(w, 0u); s24 = _vd0.x; s25 = _vd0.y; s26 = _vd0.z; s27 = _vd0.w; } // 051b4
         if (ex) v30 = m10 ? s21 : v30; // 051bc
         if (ex) v28 = asuint(fmad(asfloat(s17), asfloat(v28), asfloat(s16))); // 051c4
         if (ex) v30 = m12 ? s22 : v30; // 051cc
@@ -4843,7 +4849,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         j_060fc = j_060fc || (!scc); live = !(!scc); // 05d80
     }
     if (live) {
-        { uint2 w = raw_const(e_0_140, sh_0_140, 1532u); s2 = view_dword(w, 0u); s3 = view_dword(w, 1u); } // 05d90
+        { uint2 w = raw_const(e_0_140, sh_0_140, 1532u); uint2 _vd0 = view_dword2(w, 0u); s2 = _vd0.x; s3 = _vd0.y; } // 05d90
         if (ex) v27 = s2 + v22; // 05d9c
         if (ex) v28 = s3 + v21; // 05da0
         m2 = ex; // 05da4
@@ -5011,7 +5017,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         vcc = ex && (0x1u == v22); // 06180
         m2 = ex && (0.0f == asfloat(v25)); // 06184
         if (ex) v22 = asuint(mul_legacy(asfloat(v10), asfloat(v2))); // 0618c
-        { uint2 w = cbv_at(e_1_120, 96u); s16 = view_dword(w, 0u); s17 = view_dword(w, 1u); s18 = view_dword(w, 2u); s19 = view_dword(w, 3u); } // 06194
+        { uint2 w = cbv_at(e_1_120, 96u); uint4 _vd0 = view_dword4(w, 0u); s16 = _vd0.x; s17 = _vd0.y; s18 = _vd0.z; s19 = _vd0.w; } // 06194
         { uint2 w = cbv_at(e_1_120, 296u); s20 = view_dword(w, 0u); } // 0619c
         { s12 = c_1_0_272_0; s13 = c_1_0_272_1; s14 = c_1_0_272_2; s15 = c_1_0_272_3; } // 061a4
         m8 = ex && (0x1u == v21); // 061b0
@@ -5063,7 +5069,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     live = live || j_0627c; // 0627c
     if (live) {
         ex = m10; // 0627c
-        { uint2 w = cbv_at(e_1_120, 240u); s16 = view_dword(w, 0u); s17 = view_dword(w, 1u); s18 = view_dword(w, 2u); s19 = view_dword(w, 3u); } // 0628c
+        { uint2 w = cbv_at(e_1_120, 240u); uint4 _vd0 = view_dword4(w, 0u); s16 = _vd0.x; s17 = _vd0.y; s18 = _vd0.z; s19 = _vd0.w; } // 0628c
         { bool t = vcc; m10 = ex; ex = ex && t; scc = ex; } // 06294
         j_062a4 = j_062a4 || (!ex); live = !(!ex); // 06298
     }
@@ -5105,7 +5111,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         j_06380 = j_06380 || (!ex); live = !(!ex); // 0631c
     }
     if (live) {
-        { uint2 w = cbv_at(e_1_120, 256u); s16 = view_dword(w, 0u); s17 = view_dword(w, 1u); s18 = view_dword(w, 2u); s19 = view_dword(w, 3u); } // 0632c
+        { uint2 w = cbv_at(e_1_120, 256u); uint4 _vd0 = view_dword4(w, 0u); s16 = _vd0.x; s17 = _vd0.y; s18 = _vd0.z; s19 = _vd0.w; } // 0632c
         { uint2 w = cbv_at(e_1_120, 272u); s15 = view_dword(w, 0u); } // 06334
         if (ex) v26 = asuint(fsub(asfloat(s17), asfloat(s16))); // 06340
         if (ex) v29 = asuint(fsub(asfloat(v2), asfloat(s16))); // 06348
@@ -5250,15 +5256,15 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v23 = vcc ? v23 : 0x42000000u; // 065d4
         if (ex) v31 = 0x1u & v31; // 065dc
         if (ex) v23 = asuint(rcp_(asfloat(v23))); // 065e0
-        { uint2 w = cbv_at(e_1_100, 360u); s30 = view_dword(w, 0u); s31 = view_dword(w, 1u); } // 065e8
-        { uint2 w = cbv_at(e_1_120, 496u); s8 = view_dword(w, 0u); s9 = view_dword(w, 1u); s10 = view_dword(w, 2u); s11 = view_dword(w, 3u); s12 = view_dword(w, 4u); s13 = view_dword(w, 5u); s14 = view_dword(w, 6u); s15 = view_dword(w, 7u); s16 = view_dword(w, 8u); s17 = view_dword(w, 9u); s18 = view_dword(w, 10u); s19 = view_dword(w, 11u); s20 = view_dword(w, 12u); s21 = view_dword(w, 13u); s22 = view_dword(w, 14u); s23 = view_dword(w, 15u); } // 065f0
-        { uint2 w = cbv_at(e_1_100, 376u); s28 = view_dword(w, 0u); s29 = view_dword(w, 1u); } // 065f8
+        { uint2 w = cbv_at(e_1_100, 360u); uint2 _vd0 = view_dword2(w, 0u); s30 = _vd0.x; s31 = _vd0.y; } // 065e8
+        { uint2 w = cbv_at(e_1_120, 496u); uint4 _vd0 = view_dword4(w, 0u); s8 = _vd0.x; s9 = _vd0.y; s10 = _vd0.z; s11 = _vd0.w; uint4 _vd4 = view_dword4(w, 4u); s12 = _vd4.x; s13 = _vd4.y; s14 = _vd4.z; s15 = _vd4.w; uint4 _vd8 = view_dword4(w, 8u); s16 = _vd8.x; s17 = _vd8.y; s18 = _vd8.z; s19 = _vd8.w; uint4 _vd12 = view_dword4(w, 12u); s20 = _vd12.x; s21 = _vd12.y; s22 = _vd12.z; s23 = _vd12.w; } // 065f0
+        { uint2 w = cbv_at(e_1_100, 376u); uint2 _vd0 = view_dword2(w, 0u); s28 = _vd0.x; s29 = _vd0.y; } // 065f8
         if (ex) v33 = asuint(mul_legacy(asfloat(s31), asfloat(v16))); // 06604
         if (ex) v20 = asuint(mul_legacy(asfloat(s11), asfloat(v25))); // 06608
         if (ex) v27 = asuint(mul_legacy(asfloat(s9), asfloat(v25))); // 0660c
         if (ex) v29 = asuint(mul_legacy(asfloat(s8), asfloat(v25))); // 06610
-        { uint2 w = cbv_at(e_1_100, 392u); s8 = view_dword(w, 0u); s9 = view_dword(w, 1u); } // 06614
-        { uint2 w = cbv_at(e_1_100, 408u); s0 = view_dword(w, 0u); s1 = view_dword(w, 1u); } // 0661c
+        { uint2 w = cbv_at(e_1_100, 392u); uint2 _vd0 = view_dword2(w, 0u); s8 = _vd0.x; s9 = _vd0.y; } // 06614
+        { uint2 w = cbv_at(e_1_100, 408u); uint2 _vd0 = view_dword2(w, 0u); s0 = _vd0.x; s1 = _vd0.y; } // 0661c
         if (ex) v20 = asuint(fmad(asfloat(s15), asfloat(v17), asfloat(v20))); // 06624
         if (ex) v27 = asuint(fmad(asfloat(s13), asfloat(v17), asfloat(v27))); // 06628
         if (ex) v29 = asuint(fmad(asfloat(s12), asfloat(v17), asfloat(v29))); // 0662c
