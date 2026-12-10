@@ -1,5 +1,5 @@
 //! The profile engine: hardware + user settings -> the environment and the
-//! command line a run of the VictoryX runtime gets.
+//! command line a run of the ReVIve runtime gets.
 //!
 //! The known-stable start is what the reference launcher (`bin\launch.ps1`) does:
 //! every inherited `VICTORYX_*` cleared, then `VICTORYX_CACHE_DIR`, `VICTORYX_DATA_DIR`,
@@ -8,7 +8,7 @@
 //! `run <game> --execute [--console series-s] [--stream-budget N] -- -skipToIIS`
 //! from the package's folder. The defaults here give exactly that, plus
 //! `VICTORYX_WARM_FROM_BLOBS=1` (every pipeline made while input is held: the
-//! driver's shader cache is empty for victory.exe in a new folder).
+//! driver's shader cache is empty for the runtime in a new folder).
 //!
 //! Everything here is pure. [`decide`] makes the choices that depend on the
 //! hardware and on the game menu's start options (console, stream budget);
@@ -230,7 +230,9 @@ pub fn decide(hw: &HardwareInfo, user: &UserSettings, facts: &Facts) -> Decision
 
     // Upscalers: the runtime offers DLSS and FSR in its game menu (F10) when their DLLs are there.
     match &facts.paths.fidelityfx_dir {
-        None => notes.push("FSR: no fidelityfx\\ folder beside victory.exe, so the game menu offers no FSR".into()),
+        None => {
+            notes.push("FSR: no fidelityfx\\ folder beside revive-runtime.exe, so the game menu offers no FSR".into())
+        }
         Some(d) if !facts.fsr_loader => warnings.push(format!(
             "FSR: {} has no {}: FSR does not load.",
             d.display(),
@@ -253,11 +255,12 @@ pub fn decide(hw: &HardwareInfo, user: &UserSettings, facts: &Facts) -> Decision
     }
     if gpu.is_some_and(|g| g.vendor_id == crate::hw::VENDOR_NVIDIA) {
         if !facts.dlss {
-            notes.push("DLSS: no dlss\\ folder with nvngx_dlss.dll beside victory.exe; FSR stays offered".into());
+            notes
+                .push("DLSS: no dlss\\ folder with nvngx_dlss.dll beside revive-runtime.exe; FSR stays offered".into());
         }
         notes.push(
             "NVIDIA: a 0x887A0005 crash (device removed) wants the driver's shader heap raised: run \
-             victory.exe nv-profile --mb 2048 (1024 on a card under 12 GB) as Administrator"
+             revive-runtime.exe nv-profile --mb 2048 (1024 on a card under 12 GB) as Administrator"
                 .into(),
         );
     }
@@ -347,7 +350,7 @@ pub static SWITCHES: &[Switch] = &[
     row!(
         "VICTORYX_CACHE_DIR",
         Paths,
-        "the runtime's shaders and pipelines (VictoryX's own folder)",
+        "the runtime's shaders and pipelines (ReVIve's own folder)",
         |c| path(Some(&c.facts.paths.cache_dir))
     ),
     row!(
@@ -365,13 +368,13 @@ pub static SWITCHES: &[Switch] = &[
     row!(
         "VICTORYX_DLSS_PATH",
         Paths,
-        "NVIDIA DLSS's DLLs (dlss\\ beside victory.exe)",
+        "NVIDIA DLSS's DLLs (dlss\\ beside revive-runtime.exe)",
         |c| path(c.facts.paths.dlss_dir.as_deref())
     ),
     row!(
         "VICTORYX_FSR_PATH",
         Paths,
-        "AMD FidelityFX's DLLs (fidelityfx\\ beside victory.exe)",
+        "AMD FidelityFX's DLLs (fidelityfx\\ beside revive-runtime.exe)",
         |c| path(c.facts.paths.fidelityfx_dir.as_deref())
     ),
     row!("VICTORYX_DS_TRIGGERS", Input, "DualSense adaptive triggers", |c| pick(
@@ -386,8 +389,8 @@ pub static SWITCHES: &[Switch] = &[
         c.user.trainer,
         "1"
     )),
-    // VictoryX: every pipeline made while input is held, blobs included. The driver's shader
-    // cache is per program, so victory.exe in a new folder finds it empty; pipelines the runtime
+    // ReVIve: every pipeline made while input is held, blobs included. The driver's shader
+    // cache is per program, so the runtime in a new folder finds it empty; pipelines the runtime
     // would leave to their first draw were then compiled in the world and the game stalled
     // for seconds a frame until its watchdog stopped it (runtime/crates/vx-gpu/src/pipeline/blobs.rs).
     row!(
@@ -568,8 +571,8 @@ mod tests {
         Facts {
             paths: ResolvedPaths {
                 game_exe: Some(PathBuf::from(r"E:\game\game_scarlett_master.exe")),
-                runtime_exe: Some(PathBuf::from(r"E:\VictoryX\victory.exe")),
-                fidelityfx_dir: fsr.then(|| PathBuf::from(r"E:\VictoryX\fidelityfx")),
+                runtime_exe: Some(PathBuf::from(r"E:\ReVIve\revive-runtime.exe")),
+                fidelityfx_dir: fsr.then(|| PathBuf::from(r"E:\ReVIve\fidelityfx")),
                 dlss_dir: None,
                 cache_dir: PathBuf::from(r"C:\L\VictoryX\game\cache"),
                 data_dir: PathBuf::from(r"C:\L\VictoryX\game\data"),
@@ -621,7 +624,7 @@ mod tests {
             Some(r"C:\L\VictoryX\game\data")
         );
         assert_eq!(env(&p, "VICTORYX_FRAME_RATE").as_deref(), Some("60"));
-        assert_eq!(env(&p, "VICTORYX_FSR_PATH").as_deref(), Some(r"E:\VictoryX\fidelityfx"));
+        assert_eq!(env(&p, "VICTORYX_FSR_PATH").as_deref(), Some(r"E:\ReVIve\fidelityfx"));
         assert_eq!(env(&p, "VICTORYX_DS_TRIGGERS").as_deref(), Some("1"));
         assert_eq!(env(&p, "VICTORYX_PROMPTS").as_deref(), Some("auto"));
         assert_eq!(env(&p, "VICTORYX_TRAINER").as_deref(), Some("1"));
@@ -638,10 +641,10 @@ mod tests {
         assert_eq!(p.decisions.console, Console::SeriesX);
         assert_eq!(
             p.program.as_deref(),
-            Some(std::path::Path::new(r"E:\VictoryX\victory.exe"))
+            Some(std::path::Path::new(r"E:\ReVIve\revive-runtime.exe"))
         );
-        assert_eq!(p.workdir.as_deref(), Some(std::path::Path::new(r"E:\VictoryX")));
-        assert!(p.command().starts_with(r"E:\VictoryX\victory.exe run "));
+        assert_eq!(p.workdir.as_deref(), Some(std::path::Path::new(r"E:\ReVIve")));
+        assert!(p.command().starts_with(r"E:\ReVIve\revive-runtime.exe run "));
     }
 
     /// Runs with these and without the launcher's variables froze the GPU after world load.

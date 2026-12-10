@@ -149,7 +149,7 @@ pub fn write(data_dir: &Path, runtime_dir: Option<&Path>, about: &str) -> std::i
         .collect();
     let dir = crate::state::logs_dir();
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("victoryx-report-{}.zip", crate::state::stamp()));
+    let path = dir.join(format!("revive-report-{}.zip", crate::state::stamp()));
     std::fs::write(&path, zip(&files))?;
     Ok(path)
 }

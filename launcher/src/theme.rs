@@ -1,7 +1,7 @@
-//! The launcher's look, VictoryX's own: black, red and white. A flat near-black ground, a
+//! The launcher's look, Project ReVIve's own: black, red and white. A flat near-black ground, a
 //! black sidebar, solid dark panels; heavy condensed capitals (Impact) for the name, the pages,
 //! headings and buttons over Segoe UI; everything that leans leans the same way, as a slash
-//! (the mark's own angle): the big button, the picked page, the heading tags, the red bands.
+//! (the emblem's own angle): the big button, the picked page, the heading tags, the red bands.
 //! White is what is chosen, red is what acts and what is on. No blue, no purple, no gradients.
 //! State keeps the in-game overlay's colours: green ready, yellow working, orange attention,
 //! red error.
@@ -30,10 +30,10 @@ pub const LINE: Color32 = c([40, 40, 43]);
 /// A control at rest (an unchosen choice).
 pub const CONTROL: Color32 = c([30, 30, 33]);
 
-// The mark.
-pub const BRAND: Color32 = c([226, 18, 36]);
-pub const BRAND_HOT: Color32 = c([246, 44, 60]);
-pub const BRAND_DEEP: Color32 = c([160, 10, 26]);
+// The brand: the emblem's red, #FF1A27.
+pub const BRAND: Color32 = c(crate::mark::RED);
+pub const BRAND_HOT: Color32 = c([255, 72, 84]);
+pub const BRAND_DEEP: Color32 = c([178, 12, 24]);
 
 // Text.
 pub const WHITE: Color32 = c([246, 246, 246]);
@@ -88,7 +88,7 @@ pub fn semi(size: f32) -> FontId {
     FontId::new(size, semibold())
 }
 
-/// One of Windows' own fonts, read at run time (VictoryX ships none of them). None in the
+/// One of Windows' own fonts, read at run time (ReVIve ships none of them). None in the
 /// tests, which check the bundled fonts every PC has (they stay behind as the fallbacks).
 fn system_font(file: &str) -> Option<Vec<u8>> {
     if cfg!(test) {
@@ -332,13 +332,13 @@ pub fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
         })
 }
 
-/// A dialog's title: the mark and the words in the display face over a red line.
+/// A dialog's title: the emblem and the words in the display face over a red line.
 pub fn dialog_title(ui: &mut egui::Ui, text: &str) {
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(36.0, 18.0), Sense::hover());
-        paint_mark(ui.painter(), rect);
-        ui.add_space(2.0);
-        ui.label(RichText::new(text.to_uppercase()).font(cond(24.0)).color(WHITE));
+        let (rect, _) = ui.allocate_exact_size(vec2(34.0, 23.0), Sense::hover());
+        ui.add_space(4.0);
+        let words = ui.label(RichText::new(text.to_uppercase()).font(cond(24.0)).color(WHITE));
+        paint_mark(ui.painter(), beside_caps(rect, &words, 24.0));
     });
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
     ui.painter().rect_filled(rect, 0.0, BRAND);
@@ -530,11 +530,15 @@ pub fn row_line(ui: &mut egui::Ui) {
     ui.painter().rect_filled(rect, 0.0, LINE);
 }
 
-/// The name as a word mark: VICTORY in white, the X in red, in the display face.
+/// The name as a word mark: REVIVE in white with its middle V and I in the red, in the display
+/// face, a little spaced.
 pub fn wordmark(ui: &mut egui::Ui, size: f32) -> Response {
     let mut job = LayoutJob::default();
-    job.append("VICTORY", 0.0, egui::TextFormat::simple(cond(size), WHITE));
-    job.append("X", 0.0, egui::TextFormat::simple(cond(size), BRAND));
+    for (part, color) in [("RE", WHITE), ("VI", BRAND), ("VE", WHITE)] {
+        let mut f = egui::TextFormat::simple(cond(size), color);
+        f.extra_letter_spacing = size * 0.05;
+        job.append(part, 0.0, f);
+    }
     ui.label(job)
 }
 
@@ -670,27 +674,45 @@ pub fn gradient_shape(rect: Rect, left: Color32, right: Color32) -> Shape {
 }
 
 // ---------------------------------------------------------------------------
-// The VictoryX mark (its polygons are in mark.rs, shared with build.rs's icon).
+// The ReVIve emblem (its bitmap is read by mark.rs, shared with build.rs's icon).
 
-use crate::mark::{MARK, MARK_H, MARK_W};
-
-/// The mark's pieces fitted into `rect` (keeping its proportions, centred).
-fn mark_polygons(rect: Rect) -> impl Iterator<Item = (Vec<Pos2>, bool)> {
-    let s = (rect.width() / MARK_W).min(rect.height() / MARK_H);
-    let origin = rect.center() - vec2(MARK_W * s, MARK_H * s) * 0.5;
-    MARK.iter()
-        .map(move |(pts, red)| (pts.iter().map(|[x, y]| origin + vec2(x * s, y * s)).collect(), *red))
+/// `rect` moved up or down so that its middle is on the middle of the capitals of `words`, a label
+/// in the display face at `size` beside it: that face's capitals sit low in their line.
+pub fn beside_caps(rect: Rect, words: &Response, size: f32) -> Rect {
+    rect.translate(vec2(0.0, words.rect.center().y + size * 0.22 - rect.center().y))
 }
 
-/// Paints the mark into `rect`.
+/// Paints the emblem into `rect`: fitted (keeping its proportions), centred, on whole pixels,
+/// from a texture made for exactly the pixels it covers (box-filtered from the master), so that
+/// it is sharp at every size and display scale. The textures are kept, one per size.
 pub fn paint_mark(painter: &egui::Painter, rect: Rect) {
-    for (pts, red) in mark_polygons(rect) {
-        painter.add(Shape::convex_polygon(
-            pts,
-            if red { BRAND } else { WHITE },
-            Stroke::NONE,
-        ));
-    }
+    let ctx = painter.ctx();
+    let ppp = ctx.pixels_per_point();
+    let aspect = crate::mark::LOGO_ASPECT;
+    let (w, h) = if rect.width() / rect.height() > aspect {
+        (rect.height() * aspect, rect.height())
+    } else {
+        (rect.width(), rect.width() / aspect)
+    };
+    let (pw, ph) = ((w * ppp).round().max(1.0) as usize, (h * ppp).round().max(1.0) as usize);
+    let size = vec2(pw as f32, ph as f32) / ppp;
+    let corner = rect.center() - size / 2.0;
+    let corner = pos2((corner.x * ppp).round() / ppp, (corner.y * ppp).round() / ppp);
+    let id = egui::Id::NULL.with(("revive-emblem", pw, ph));
+    let texture = ctx
+        .data_mut(|d| d.get_temp::<egui::TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let image = egui::ColorImage::from_rgba_unmultiplied([pw, ph], &crate::mark::logo().scaled(pw, ph));
+            let t = ctx.load_texture("revive-emblem", image, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, t.clone()));
+            t
+        });
+    painter.image(
+        texture.id(),
+        Rect::from_min_size(corner, size),
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
 }
 
 /// The window icon: the same tile as the executables' icon (mark.rs, drawn by build.rs too).
@@ -770,16 +792,16 @@ mod tests {
             let i = (y * 64 + x) * 4;
             [icon.rgba[i], icon.rgba[i + 1], icon.rgba[i + 2]]
         };
-        // Corner: outside the rounded tile (clear). Above the mark: the tile's dark ground.
-        // Somewhere white (the V) and red (the X's half, and the tile's edge).
+        // Corner: outside the rounded tile (clear). Above the emblem: the tile's dark ground.
+        // Somewhere white (the emblem's middle) and the brand red (its arms, and the tile's edge).
         assert_eq!(icon.rgba[3], 0);
-        assert_eq!(px(32, 6), [14, 12, 14]);
+        assert_eq!(px(32, 6), crate::mark::GROUND);
         let white = (0..64)
             .flat_map(|y| (0..64).map(move |x| (x, y)))
-            .any(|(x, y)| px(x, y) == [246, 246, 246]);
+            .any(|(x, y)| px(x, y).iter().all(|&c| c > 235));
         let red = (0..64)
             .flat_map(|y| (0..64).map(move |x| (x, y)))
-            .any(|(x, y)| px(x, y) == [226, 18, 36]);
+            .any(|(x, y)| px(x, y) == [0xFF, 0x1A, 0x27]);
         assert!(white && red);
     }
 }

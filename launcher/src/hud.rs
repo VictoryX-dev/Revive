@@ -65,7 +65,8 @@ const ANCHORS: &[(&str, &str)] = &[
 ];
 
 const THEMES: &[(&str, &str)] = &[
-    ("victoryx", "VictoryX red"),
+    // The brand theme keeps its key, which every runtime reads.
+    ("victoryx", "ReVIve red"),
     ("graphite", "graphite mono"),
     ("contrast", "high contrast"),
     ("text", "text only (no background)"),
@@ -161,7 +162,7 @@ pub const OPTIONS: [HudOption; 17] = [
     HudOption {
         key: "hud_header",
         label: "Header",
-        help: "The VICTORYX header with the preset's name over the panel.",
+        help: "The REVIVE header with the preset's name over the panel.",
         kind: Kind::Switch,
     },
     HudOption {
@@ -750,7 +751,11 @@ fn preview(ui: &mut egui::Ui, c: &Config, changes: &mut Vec<(&'static str, Strin
             RichText::new(format!(
                 "{} \u{00b7} {} \u{00b7} {}%",
                 c.preset.name(),
-                Theme::name(c.theme),
+                // The name the Colours choice shows (the runtime's own as a fallback).
+                THEMES
+                    .iter()
+                    .find(|(k, _)| *k == Theme::key(c.theme))
+                    .map_or(Theme::name(c.theme), |(_, n)| *n),
                 c.scale
             ))
             .color(GREEN),

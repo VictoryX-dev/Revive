@@ -1,4 +1,4 @@
-//! VictoryX Launcher: `victoryx.exe` opens the GUI; `--print-profile`,
+//! Project ReVIve launcher: `revive.exe` opens the GUI; `--print-profile`,
 //! `--launch` and `--play` run headless.
 
 mod app;
@@ -40,13 +40,13 @@ use settings::UserSettings;
 use state::State;
 
 const USAGE: &str = "\
-victoryx - VictoryX Launcher for the VictoryX runtime (victory.exe)
+revive - Project ReVIve launcher for the ReVIve runtime (revive-runtime.exe)
 
 Usage:
-  victoryx.exe                      open the launcher window
-  victoryx.exe --play               start the game directly without opening the launcher window
-  victoryx.exe --print-profile      print detected hardware, the paths, the environment and the command
-  victoryx.exe --launch             start the game with the plan and stream its output
+  revive.exe                        open the launcher window
+  revive.exe --play                 start the game directly without opening the launcher window
+  revive.exe --print-profile        print detected hardware, the paths, the environment and the command
+  revive.exe --launch               start the game with the plan and stream its output
 Options:
   --console auto|series-x|series-s  with the commands above: this console instead of the saved choice; not saved
   --cache-dir <folder>              with the commands above: this VICTORYX_CACHE_DIR instead of the saved one; not saved
@@ -142,7 +142,7 @@ fn main() -> ExitCode {
     }
     // The runtime's folders under their earlier name: moved once, before anything reads them.
     if let Err(e) = settings::move_old_game_dir() {
-        eprintln!("victoryx: {e}");
+        eprintln!("revive: {e}");
     }
     if has("--play") {
         return play(&overrides);
@@ -208,7 +208,7 @@ fn show_error_dialog(message: &str) {
     unsafe {
         use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
         use windows::core::PCWSTR;
-        let title: Vec<u16> = "VictoryX".encode_utf16().chain([0]).collect();
+        let title: Vec<u16> = "ReVIve".encode_utf16().chain([0]).collect();
         let body: Vec<u16> = message.encode_utf16().chain([0]).collect();
         let _ = MessageBoxW(
             None,
@@ -313,7 +313,7 @@ fn play(o: &Overrides) -> ExitCode {
     if !blockers.is_empty() {
         return fail(
             format!(
-                "VictoryX could not start the game:\n\n{}\n\nOpen VictoryX Launcher to check your settings.",
+                "ReVIve could not start the game:\n\n{}\n\nOpen the ReVIve launcher to check your settings.",
                 blockers.join("\n")
             ),
             ExitCode::from(2),
@@ -321,7 +321,7 @@ fn play(o: &Overrides) -> ExitCode {
     }
     let (log, notes) = match session::start_launch_detached(&d) {
         Ok(r) => r,
-        Err(e) => return fail(format!("VictoryX could not start the game:\n\n{e}"), ExitCode::FAILURE),
+        Err(e) => return fail(format!("ReVIve could not start the game:\n\n{e}"), ExitCode::FAILURE),
     };
     state.launches += 1;
     let _ = state.save();
