@@ -408,14 +408,17 @@ fn step_label(step: &Step) -> String {
 /// players stood in this title's own crash reports there).
 const KEY_LENTO_A: (f32, f32, f32) = (-2316.7, -5518.8, 12.0);
 const KEY_LENTO_B: (f32, f32, f32) = (-3187.5, -6603.5, 12.0);
-/// The flight height over the keys.
+/// A street in Vice City, north of the keys (from this title's own crash report there).
+const VICE_CITY: (f32, f32, f32) = (-2467.0, -3878.3, 8.0);
+/// The flight height over the keys and on to Vice City.
 const FLIGHT_Z: f32 = 120.0;
 
 /// Built-in spike benchmark (`VICTORYX_BENCH=builtin:spikes`): the same
 /// route every run, between fixed points (never relative to where the player
 /// faces, so a camera turn or the save's position cannot change it): idle at
 /// Key Lento, a camera spin, a glide across Key Lento and back at street
-/// height, the same out and back at 120 m, and a closing idle. Made for
+/// height, the same out and back at 120 m, a flight from Key Lento to Vice
+/// City at 120 m, and an idle on a Vice City street. Made for
 /// comparing builds on frame-time spikes and 1 % lows, with
 /// `VICTORYX_BENCH_CSV` recording every frame.
 pub fn builtin_spikes_config() -> BenchConfig {
@@ -434,7 +437,7 @@ pub fn builtin_spikes_config() -> BenchConfig {
         nudge_s: 0.0,
     };
     let high = |p: (f32, f32, f32)| (p.0, p.1, FLIGHT_Z);
-    let (a, b) = (KEY_LENTO_A, KEY_LENTO_B);
+    let (a, b, v) = (KEY_LENTO_A, KEY_LENTO_B, VICE_CITY);
     BenchConfig {
         steps: vec![
             Step::WaitWorld { press_a: true, timeout_s: 180.0, settle_s: 16.0 },
@@ -459,16 +462,17 @@ pub fn builtin_spikes_config() -> BenchConfig {
             glide("keys_back", b, a, 35.0),
             glide("fly_out", high(a), high(b), 60.0),
             glide("fly_back", high(b), high(a), 60.0),
+            glide("to_vice_city", high(a), high(v), 60.0),
             Step::Teleport {
-                name: "end".to_owned(),
-                x: a.0,
-                y: a.1,
-                z: a.2,
-                heading: Some(heading_from_forward(b.0 - a.0, b.1 - a.1)),
+                name: "vice_city".to_owned(),
+                x: v.0,
+                y: v.1,
+                z: v.2,
+                heading: Some(heading_from_forward(v.0 - a.0, v.1 - a.1)),
                 exit_vehicle: false,
                 nudge_s: 0.0,
             },
-            Step::Measure { name: "idle_end".to_owned(), settle_s: 3.0, seconds: 15.0 },
+            Step::Measure { name: "vice_city_idle".to_owned(), settle_s: 3.0, seconds: 15.0 },
             Step::Exit,
         ],
         ..BenchConfig::default()
@@ -2022,7 +2026,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(glides.len(), 4);
+        assert_eq!(glides.len(), 5);
         for (name, start, end) in &glides {
             assert!(start.is_some() && end.is_some(), "{name} has no fixed start and end");
         }
@@ -2030,6 +2034,9 @@ mod tests {
         assert_eq!(glides[0].2, Some(KEY_LENTO_B));
         assert_eq!(glides[1].1, Some(KEY_LENTO_B));
         assert_eq!(glides[1].2, Some(KEY_LENTO_A));
+        // The last leg flies from Key Lento to Vice City.
+        assert_eq!(glides[4].0, "to_vice_city");
+        assert_eq!(glides[4].2.map(|p| (p.0, p.1)), Some((VICE_CITY.0, VICE_CITY.1)));
     }
 
     #[test]
