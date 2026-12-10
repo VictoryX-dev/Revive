@@ -36,7 +36,7 @@ const ROUND_BYTES: usize = 8;
 /// Blocks decoded per L1-resident stack chunk before block reconstruction.
 const CHUNK_BLOCKS: usize = 256;
 
-/// The tables VictoryX ships with (see [`Tables::parse`]).
+/// The tables ReVIve ships with (see [`Tables::parse`]).
 const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 
 /// What decides this decoder's output: its source and its tables. The
@@ -150,7 +150,7 @@ impl Reader<'_> {
 }
 
 impl Tables {
-    /// The tables VictoryX ships with.
+    /// The tables ReVIve ships with.
     pub fn builtin() -> Result<Tables, Error> {
         Tables::parse(BUILTIN)
     }

@@ -2154,7 +2154,7 @@ pub(crate) fn tier_text(tier: i32) -> String {
     format!("{}.{}", tier / 10, tier % 10)
 }
 
-/// Where the GPUs VictoryX supports are listed.
+/// Where the GPUs ReVIve supports are listed.
 const SUPPORTED_GPUS: &str = "https://github.com/VictoryX-dev/VictoryX/blob/main/docs/troubleshooting-and-crashes.md";
 
 /// Under Wine/Proton the tier is vkd3d-proton's answer, which settings can
@@ -2162,11 +2162,11 @@ const SUPPORTED_GPUS: &str = "https://github.com/VictoryX-dev/VictoryX/blob/main
 const WINE_TIER: &str = " Under Wine/Proton the tier comes from vkd3d-proton: check that VKD3D_CONFIG has no \
                          `nodxr` and that the driver is current.";
 
-/// The text a refused run stops with: the tier found, what VictoryX needs, the
+/// The text a refused run stops with: the tier found, what ReVIve needs, the
 /// cards it hits, where the supported GPUs are listed and how to run anyway.
 fn ray_queries_refusal(tier: i32, wine: bool) -> String {
     format!(
-        "host device: unsupported GPU: it reports no DirectX ray tracing (DXR tier {}), and VictoryX needs DXR \
+        "host device: unsupported GPU: it reports no DirectX ray tracing (DXR tier {}), and ReVIve needs DXR \
          (tier 1.1 for full lighting); without it the title stalls or crashes once it reaches its first 3D scene. \
          This is a missing GPU capability, not a lost device. GPUs below DXR 1.1 (GTX 10- and 16-series, \
          RX 5000 / RDNA 1, many integrated GPUs) are not supported: {SUPPORTED_GPUS}. VICTORYX_ALLOW_NO_RT=1 starts \
@@ -2389,7 +2389,7 @@ fn create() -> windows::core::Result<Host> {
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
-        tracing::info!(build = build_name(), "VictoryX (github.com/VictoryX-dev/VictoryX): VictoryX build {}", build_name());
+        tracing::info!(build = build_name(), "Project ReVIve (github.com/VictoryX-dev/VictoryX): ReVIve build {}", build_name());
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
@@ -11104,7 +11104,7 @@ impl Host {
             if progress.is_empty() && fault_va.is_none() {
                 text.push_str(
                     "; no list was in flight and no page fault: the device was removed outside our command \
-                     lists (on NVIDIA check the shader heap: victory.exe nv-profile)",
+                     lists (on NVIDIA check the shader heap: revive-runtime.exe nv-profile)",
                 );
             }
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
@@ -14883,7 +14883,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VictoryX {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
+        let text = format!(" | ReVIve {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -15079,7 +15079,7 @@ mod meter_tests {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 windows::core::w!("STATIC"),
-                windows::core::w!("VictoryX meter test"),
+                windows::core::w!("ReVIve meter test"),
                 WINDOW_STYLE(0),
                 0,
                 0,
@@ -15715,7 +15715,7 @@ impl Host {
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
-        // its own and generates at our present; VictoryX's own stays out.
+        // its own and generates at our present; ReVIve's own stays out.
         let streamline = crate::slfg::live();
         if !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
@@ -17234,7 +17234,7 @@ mod alt_enter_tests {
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    const CLASS: PCWSTR = w!("VictoryX");
+    const CLASS: PCWSTR = w!("ReVIve");
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -17257,7 +17257,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("VictoryX"),
+            w!("ReVIve"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

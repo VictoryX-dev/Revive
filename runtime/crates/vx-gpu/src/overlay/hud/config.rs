@@ -2,7 +2,7 @@
 //! where it sits and how it looks. Kept as `hud_*` keys in the menu's own file
 //! (`menu_style.ini`, written by the F10 menu and the launcher), given to the runtime at its start
 //! in one variable, `VICTORYX_HUD` (`key=value;key=value`, the keys without their `hud_`), by
-//! `VictoryX run`.
+//! `revive-runtime run`.
 //!
 //! Plain data and parsing only, with no dependency but `std`: the launcher compiles this file as
 //! it is (`launcher/src/hud.rs`), so the launcher, the menu and the HUD read the same keys, values,
@@ -404,8 +404,9 @@ impl Orientation {
 /// A colour theme: the ground, the text and the accent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Theme {
-    /// VictoryX's own: near black, white figures, the brand red.
-    VictoryX,
+    /// ReVIve's own: near black, white figures, the brand red (`victoryx` before the rename
+    /// reads as it too).
+    Revive,
     /// Grey, its accent white.
     Graphite,
     /// Black and white, solid, brighter state colours.
@@ -437,12 +438,12 @@ pub struct Palette {
     pub bad: [u8; 3],
 }
 
-/// VictoryX's red (`launcher/src/theme.rs` `BRAND`).
-pub const BRAND: [u8; 3] = [226, 18, 36];
+/// ReVIve's red, #FF1A27 (`launcher/src/theme.rs` `BRAND`).
+pub const BRAND: [u8; 3] = super::super::brand::RED;
 
 impl Theme {
     pub const ALL: [Theme; 6] = [
-        Theme::VictoryX,
+        Theme::Revive,
         Theme::Graphite,
         Theme::Contrast,
         Theme::Text,
@@ -452,7 +453,7 @@ impl Theme {
 
     pub fn key(self) -> &'static str {
         match self {
-            Theme::VictoryX => "victoryx",
+            Theme::Revive => "revive",
             Theme::Graphite => "graphite",
             Theme::Contrast => "contrast",
             Theme::Text => "text",
@@ -463,7 +464,7 @@ impl Theme {
 
     pub fn name(self) -> &'static str {
         match self {
-            Theme::VictoryX => "VictoryX red",
+            Theme::Revive => "ReVIve red",
             Theme::Graphite => "Graphite mono",
             Theme::Contrast => "High contrast",
             Theme::Text => "Text only (no background)",
@@ -478,7 +479,8 @@ impl Theme {
             .into_iter()
             .find(|th| th.key() == t)
             .or(match t.as_str() {
-                "red" | "black" | "default" | "victory" => Some(Theme::VictoryX),
+                // (`victoryx`: the name before the rename, in older menu files and launchers.)
+                "red" | "black" | "default" | "victory" | "victoryx" => Some(Theme::Revive),
                 "mono" | "grey" | "gray" => Some(Theme::Graphite),
                 "high-contrast" | "high_contrast" | "hc" => Some(Theme::Contrast),
                 "transparent" | "text-only" | "none" => Some(Theme::Text),
@@ -486,7 +488,7 @@ impl Theme {
             })
     }
 
-    /// The theme's colours. Every theme is a variation of VictoryX's: a flat ground with a thin
+    /// The theme's colours. Every theme is a variation of ReVIve's: a flat ground with a thin
     /// border, grey labels, white figures and one accent; red marks only what is bad, amber what
     /// is near it.
     pub fn palette(self) -> Palette {
@@ -503,7 +505,7 @@ impl Theme {
             bad: [255, 56, 72],
         };
         match self {
-            Theme::VictoryX => base,
+            Theme::Revive => base,
             Theme::Graphite => Palette {
                 ground: Some(([42, 42, 45], [36, 36, 39])),
                 border: Some([72, 72, 78]),
@@ -614,7 +616,7 @@ pub struct Config {
     pub radius: u8,
     /// A thin bar of the accent along the HUD's top (a panel) or its left (a bar).
     pub accent_bar: bool,
-    /// The VICTORYX header over a panel.
+    /// The REVIVE header (emblem and wordmark) over a panel.
     pub header: bool,
     /// Frame rates (and times) coloured by the target and the warning's rate.
     pub colors: bool,
@@ -635,7 +637,7 @@ impl Default for Config {
             offset: (0, 0),
             scale: 100,
             layout: Orientation::Auto,
-            theme: Theme::VictoryX,
+            theme: Theme::Revive,
             accent: Accent::Theme,
             opacity: 90,
             radius: 2,
@@ -834,7 +836,7 @@ impl Config {
                     "graphite" => Theme::Graphite,
                     "wine" => Theme::Wine,
                     "brown" => Theme::Brown,
-                    _ => Theme::VictoryX,
+                    _ => Theme::Revive,
                 };
                 true
             }
@@ -984,7 +986,7 @@ mod tests {
         assert_eq!(c.offset.0, -12);
         assert!(c.set("anchor", "Bottom Center"));
         assert_eq!(c.anchor, Anchor::Bottom);
-        assert!(c.set("accent", "#E21224"));
+        assert!(c.set("accent", "#FF1A27"));
         assert_eq!(c.accent, Accent::Rgb(BRAND));
         assert_eq!(c.accent.key(), "red");
         let before = c.clone();
@@ -1033,6 +1035,9 @@ mod tests {
         for t in Theme::ALL {
             assert_eq!(Theme::parse(t.key()), Some(t));
         }
+        // The theme's name before the rename still reads.
+        assert_eq!(Theme::parse("victoryx"), Some(Theme::Revive));
+        assert_eq!(Theme::parse("VictoryX"), Some(Theme::Revive));
         for a in Anchor::ALL {
             assert_eq!(Anchor::parse(a.key()), Some(a));
             let (x, y) = a.cell();
@@ -1073,7 +1078,7 @@ mod tests {
             (Anchor::BottomRight, 80, 25, Theme::Wine)
         );
         c.legacy("panel_color", "navy");
-        assert_eq!(c.theme, Theme::VictoryX);
+        assert_eq!(c.theme, Theme::Revive);
         // F9's start value.
         assert_eq!(start("", true), (false, None));
         assert_eq!(start("0", true), (false, None));

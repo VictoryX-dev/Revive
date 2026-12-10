@@ -1,10 +1,10 @@
-//! Full Mouse & Keyboard support for `VictoryX` (`VICTORYX_CONTROLS=auto|mnk|pad`).
+//! Full Mouse & Keyboard support for `revive-runtime` (`VICTORYX_CONTROLS=auto|mnk|pad`).
 //!
 //! - Raw Input (`WM_INPUT`) mouse look mapped smoothly to the right analog stick
 //! - Mouse buttons: LMB = Right Trigger (Shoot/Gas), RMB = Left Trigger (Aim/Brake),
 //!   MMB = Right Stick Click, XButton1 = LB, XButton2 = RB
 //! - Scroll wheel (`WM_MOUSEWHEEL`) for weapon/radio cycling (`VICTORYX_WHEEL_SENS`, `VICTORYX_WHEEL_SCROLL_INVERT`)
-//! - Natural PC action-game keybinds + customizable `controls.ini` beside `VictoryX`
+//! - Natural PC action-game keybinds + customizable `controls.ini` beside `revive-runtime`
 //! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
 //!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
 //! - In gamepad-only mode, hide the OS cursor only over the client area while
@@ -763,10 +763,10 @@ struct LiveStore {
 }
 
 /// The places a `controls.ini` is looked for, in order: `searched` (the
-/// environment's, the VictoryX folder's, the folder of `victory.exe`, the working
+/// environment's, the ReVIve folder's, the folder of `revive-runtime.exe`, the working
 /// folder), then the folder of the title's `settings.ini` (its data folder,
 /// by `VICTORYX_DATA_DIR` or in the user's folder), each place once (the folder
-/// of `victory.exe` is often the working folder).
+/// of `revive-runtime.exe` is often the working folder).
 /// The first of `candidates` that can be read, with its text (an empty
 /// file counts: it is the user's, and says "no custom keys"); and the
 /// places tried, in order, up to and with it.
@@ -791,7 +791,7 @@ fn controls_candidates(mut searched: Vec<PathBuf>, settings: &std::path::Path) -
 }
 
 /// What makes two candidate paths one place on Windows: its paths ignore
-/// case and take either slash, so `C:\Games\VictoryX` and `c:/games/VictoryX` name
+/// case and take either slash, so `C:\Games\ReVIve` and `c:/games/ReVIve` name
 /// the same folder.
 fn place_key(path: &std::path::Path) -> String {
     path.to_string_lossy().replace('/', "\\").to_lowercase()
@@ -889,7 +889,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         vec![default]
     };
 
-    // Supports both VictoryX controls.ini names (sprint, jump, enter_vehicle, ...)
+    // Supports both ReVIve controls.ini names (sprint, jump, enter_vehicle, ...)
     // and Darner bindings.ini names (A, X, Y, B, LB, RB, LS, RS, Menu, View, DpadUp, MoveUp, ...),
     // including comma-separated multi-key binds (e.g. `A = Shift, Enter`).
     let mut buttons: Vec<(u8, u32)> = Vec::new();
@@ -1010,7 +1010,7 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
     }
     if !replaced {
         if out_lines.is_empty() {
-            out_lines.push("# Mouse & Keyboard controls for VictoryX (editable live via F10 -> Controls)".to_owned());
+            out_lines.push("# Mouse & Keyboard controls for ReVIve (editable live via F10 -> Controls)".to_owned());
         }
         out_lines.push(format!("{key} = {value}"));
     }
@@ -1101,7 +1101,7 @@ fn store() -> &'static Mutex<LiveStore> {
         if loaded_path.is_none() {
             tracing::warn!(
                 searched = %tried.join("; "),
-                "no controls.ini found (default keybinds in use). To customise keys, copy controls.example.ini to controls.ini in your VictoryX folder (next to options.ini), or set VICTORYX_CONTROLS_INI to its full path"
+                "no controls.ini found (default keybinds in use). To customise keys, copy controls.example.ini to controls.ini in your ReVIve folder (next to options.ini), or set VICTORYX_CONTROLS_INI to its full path"
             );
         }
 
@@ -1840,7 +1840,7 @@ pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
 
 fn default_controls_ini_text(keyboard_driving: bool) -> String {
     let mut lines = vec![
-        "# Mouse & Keyboard controls for VictoryX (editable live via F10 -> Controls)".to_owned(),
+        "# Mouse & Keyboard controls for ReVIve (editable live via F10 -> Controls)".to_owned(),
         "enabled = 1".to_owned(),
         "sensitivity = 1.00".to_owned(),
         "invert_y = 0".to_owned(),
@@ -3856,10 +3856,10 @@ mod tests {
 
     #[test]
     fn controls_candidates_add_the_data_folder_last_and_each_place_once() {
-        let bin = PathBuf::from("/VictoryX/bin/controls.ini");
+        let bin = PathBuf::from("/ReVIve/bin/controls.ini");
         let got = controls_candidates(
             vec![
-                PathBuf::from("/VictoryX/controls.ini"),
+                PathBuf::from("/ReVIve/controls.ini"),
                 bin.clone(),
                 bin.clone(),
             ],
@@ -3868,7 +3868,7 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                PathBuf::from("/VictoryX/controls.ini"),
+                PathBuf::from("/ReVIve/controls.ini"),
                 bin,
                 PathBuf::from("/data/7952987A/controls.ini"),
             ]
@@ -3879,20 +3879,20 @@ mod tests {
     fn controls_candidates_take_a_folder_once_whatever_its_case_or_slashes() {
         let got = controls_candidates(
             vec![
-                PathBuf::from(r"C:\Games\VictoryX\controls.ini"),
-                PathBuf::from(r"c:\games\VictoryX\CONTROLS.INI"),
-                PathBuf::from("c:/Games/VictoryX/controls.ini"),
+                PathBuf::from(r"C:\Games\ReVIve\controls.ini"),
+                PathBuf::from(r"c:\games\ReVIve\CONTROLS.INI"),
+                PathBuf::from("c:/Games/ReVIve/controls.ini"),
             ],
-            std::path::Path::new(r"C:\GAMES\VICTORYX\settings.ini"),
+            std::path::Path::new(r"C:\GAMES\REVIVE\settings.ini"),
         );
         // The first spelling met is the one kept.
-        assert_eq!(got, vec![PathBuf::from(r"C:\Games\VictoryX\controls.ini")]);
+        assert_eq!(got, vec![PathBuf::from(r"C:\Games\ReVIve\controls.ini")]);
     }
 
     #[test]
     fn first_controls_takes_the_first_readable_file_even_when_empty() {
         let root = std::env::temp_dir().join(format!("vx-controls-first-{}", std::process::id()));
-        let (high, data) = (root.join("VictoryX"), root.join("data").join("7952987A"));
+        let (high, data) = (root.join("ReVIve"), root.join("data").join("7952987A"));
         std::fs::create_dir_all(&high).unwrap();
         std::fs::create_dir_all(&data).unwrap();
         let missing = root.join("bin").join("controls.ini");

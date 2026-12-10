@@ -1,6 +1,6 @@
-//! The HUD painted from a [`Snapshot`] as its [`Config`] asks, in the look of VictoryX's
+//! The HUD painted from a [`Snapshot`] as its [`Config`] asks, in the look of ReVIve's
 //! performance panel (r6's, the settings menu's faces): a near-black flat ground with a thin
-//! border and a red slash at its top left; the VX mark and VICTORYX over a thin red rule, with
+//! border and a red slash at its top left; the ReVIve emblem and REVIVE over a thin red rule, with
 //! the preset's name (or warning badges) at the right; the frame rate large in Impact with a red
 //! "fps" and the frame time at the right; under it a bar for each of the last frames, the ones
 //! past the target's frame time red and the hitches marked; then dense rows, grey labels at the
@@ -10,6 +10,7 @@
 //!
 //! Laid out at a 1080-line reference and scaled; the other themes change its colours only.
 
+use super::super::brand;
 use super::super::painted::canvas::{Align, Canvas, Face};
 use super::config::{Config, Orientation, Palette, Preset, Widget, rate_colour};
 use super::shapes::{Rect, Surface};
@@ -571,6 +572,14 @@ mod px {
     pub const SLASH_H: f32 = 3.0;
 }
 
+/// The emblem's height in the panel's header and in the bar, in the reference's pixels.
+const LOGO_H: f32 = 17.0;
+const BAR_LOGO_H: f32 = 18.0;
+/// How far below the text's middle the emblem's middle goes (Impact's capitals stand a little
+/// below the middle the pen gives them), in the panel's header and in the bar.
+const LOGO_DROP: f32 = 1.0;
+const BAR_LOGO_DROP: f32 = 0.5;
+
 /// Text laid out on one canvas: measured with it, then drawn with its middle at a height.
 struct Pen<'a> {
     c: &'a mut Canvas,
@@ -601,6 +610,26 @@ impl Pen<'_> {
             .text(x, top, size, 400, colour, 1.0, Align::Left, text)
             - 3.0)
             .max(0.0)
+    }
+
+    /// The REVIVE wordmark with its left edge at `x`, its middle at `mid`: its V and I in the
+    /// brand red, the rest in `white`. Its width.
+    fn wordmark(&mut self, x: f32, mid: f32, f: Font, white: [u8; 3]) -> f32 {
+        let mut at = x;
+        for (text, red) in brand::WORDMARK {
+            // (Each piece's width counts a pixel of room after it: the next one starts there.)
+            at += self.draw(at, mid, text, f, if red { brand::RED } else { white }) - 1.0;
+        }
+        at - x + 1.0
+    }
+
+    /// The width [`Pen::wordmark`] takes.
+    fn wordmark_width(&mut self, f: Font) -> f32 {
+        brand::WORDMARK
+            .iter()
+            .map(|(text, _)| self.width(text, f) - 1.0)
+            .sum::<f32>()
+            + 1.0
     }
 
     fn cell_width(&mut self, cell: &[(String, Font, [u8; 3])]) -> f32 {
@@ -820,8 +849,8 @@ fn lay_panel(pen: &mut Pen, items: &[Item], badges: &[Badge], c: &Config) -> Lay
     // The header: mark and name, then as many badges as fit, then the preset's word if it does.
     let mut badges_fit = 0;
     if c.header {
-        let brand = 26.0 * k + pen.width("VICTORYX", impact(19.0));
-        let mut used = brand + 2.0 * px::PAD * k;
+        let head = brand::logo_width(LOGO_H * k) + 7.0 * k + pen.wordmark_width(impact(19.0));
+        let mut used = head + 2.0 * px::PAD * k;
         for b in badges {
             let bw = badge_width(pen, &b.0) + 5.0 * k;
             if used + bw > width {
@@ -859,14 +888,8 @@ fn draw_panel(
     if c.header {
         let top = (if c.accent_bar { 6.0 } else { 4.0 }) * k;
         let mid = top + px::HEADER * k / 2.0 - 1.0 * k;
-        let mark = pen.surface().mark(left, mid, 13.0 * k, p.value, p.accent);
-        pen.draw(
-            left + mark + 7.0 * k,
-            mid,
-            "VICTORYX",
-            impact(19.0),
-            p.value,
-        );
+        let logo = pen.surface().logo(left, mid + LOGO_DROP * k, LOGO_H * k);
+        pen.wordmark(left + logo + 7.0 * k, mid, impact(19.0), p.value);
         if layout.badges > 0 {
             let mut at = right;
             for b in badges.iter().take(layout.badges) {
@@ -1092,8 +1115,8 @@ fn graph(
 fn lay_bar(pen: &mut Pen, items: &[Item], badges: &[Badge], c: &Config) -> Layout {
     let k = pen.k;
     let mut x = (px::PAD - 1.0 + if c.accent_bar { 3.0 } else { 0.0 }) * k;
-    // The mark first.
-    x += 11.0 * 800.0 / 394.0 * k + 9.0 * k;
+    // The emblem first.
+    x += brand::logo_width(BAR_LOGO_H * k) + 9.0 * k;
     let gap = 15.0 * k;
     let mut at = Vec::new();
     for (i, item) in items.iter().enumerate() {
@@ -1146,7 +1169,8 @@ fn draw_bar(
     let k = pen.k;
     let mid = layout.h / 2.0;
     let left = (px::PAD - 1.0 + if c.accent_bar { 3.0 } else { 0.0 }) * k;
-    pen.surface().mark(left, mid, 11.0 * k, p.value, p.accent);
+    pen.surface()
+        .logo(left, mid + BAR_LOGO_DROP * k, BAR_LOGO_H * k);
     let mut end = 0.0f32;
     for (i, (item, &(x, w))) in items.iter().zip(&layout.at).enumerate() {
         if w <= 0.0 {

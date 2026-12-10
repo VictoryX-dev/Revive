@@ -1,6 +1,6 @@
 //! Rule #1, enforced at runtime: game-derived data never lands in the repo.
 //!
-//! Everything VictoryX produces from the user's files (converted assets,
+//! Everything ReVIve produces from the user's files (converted assets,
 //! prepared images, shader caches, crash dumps) is as much "from the game"
 //! as the files themselves. Every tool that writes such output must call
 //! [`ensure_outside_repo`] on the destination first.
@@ -24,7 +24,7 @@ fn compiled_workspace_root() -> Option<PathBuf> {
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
     #[error(
-        "refusing to use {path} for game-derived data: it is inside the VictoryX source tree \
+        "refusing to use {path} for game-derived data: it is inside the ReVIve source tree \
          ({root}). Keep game files, caches and outputs outside the repository"
     )]
     InsideRepo { path: PathBuf, root: PathBuf },
@@ -35,7 +35,7 @@ pub enum PolicyError {
     },
 }
 
-/// Returns `Ok` only if `path` is outside every VictoryX source tree.
+/// Returns `Ok` only if `path` is outside every ReVIve source tree.
 ///
 /// `path` does not have to exist yet. Two checks are made:
 /// 1. it is not below the source tree this binary was built from;

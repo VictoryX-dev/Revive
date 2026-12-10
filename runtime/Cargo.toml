@@ -51,7 +51,7 @@ lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
-# The `VictoryX` binary's global allocator (MIT; Microsoft's mimalloc, built
+# The `revive-runtime` binary's global allocator (MIT; Microsoft's mimalloc, built
 # from C++ source with the host compiler, no malloc override).
 mimalloc = { version = "0.1.52", default-features = false }
 

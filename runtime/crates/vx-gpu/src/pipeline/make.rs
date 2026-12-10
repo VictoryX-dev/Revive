@@ -1797,7 +1797,7 @@ fn progress() {
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
                 let panel = progress_panel(made, of, loading_cache);
-                // In VictoryX's look where the skin paints it (this thread is not the present's).
+                // In ReVIve's look where the skin paints it (this thread is not the present's).
                 match crate::overlay::corner_skin().and_then(|skin| skin(&panel, crate::overlay::corner_scale_now())) {
                     Some(picture) => crate::overlay::show_picture_at_top(std::sync::Arc::new(picture)),
                     None => crate::overlay::show_at_top(panel),
@@ -1822,7 +1822,7 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
     let count = format!("{made} / {of}");
     let count_w = vx_core::i18n::display_width(&count) as u16;
     let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
-    // VictoryX: its name over the bar, the bar in its red.
+    // ReVIve: its wordmark over the bar, the bar in its red.
     let percent = if of == 0 { 100 } else { made * 100 / of };
     let title_upper = title.to_uppercase();
     let title_w = vx_core::i18n::display_width(&title_upper) as u16;
@@ -1831,10 +1831,10 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
         rows: vec![
             Row {
                 band: Band::Title,
-                spans: vec![
-                    Span { column: 0, text: "VICTORYX".into(), tone: Tone::Rgb([226, 18, 36]) },
-                    Span { column: COLUMNS.saturating_sub(title_w), text: title_upper, tone: Tone::Dim },
-                ],
+                spans: crate::overlay::brand::spans(0)
+                    .into_iter()
+                    .chain([Span { column: COLUMNS.saturating_sub(title_w), text: title_upper, tone: Tone::Dim }])
+                    .collect(),
             },
             Row {
                 band: Band::Plain,
@@ -1843,7 +1843,7 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
                     Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Value },
                 ],
             },
-            Row { band: Band::Meter { parts: vec![(filled, [226, 18, 36])], mark: None, thick: 4 }, spans: Vec::new() },
+            Row { band: Band::Meter { parts: vec![(filled, crate::overlay::brand::RED)], mark: None, thick: 4 }, spans: Vec::new() },
         ],
     }
     .fit(COLUMNS)
@@ -3209,7 +3209,7 @@ mod tests {
     #[test]
     fn preload_runs_only_when_asked_for() {
         assert!(!preload_asked(None));
-        // `set VICTORYX_PRELOAD=0 && VictoryX ...` in cmd keeps the space before `&&`.
+        // `set VICTORYX_PRELOAD=0 && revive-runtime ...` in cmd keeps the space before `&&`.
         for off in ["0", "0 ", " 0", "", " ", "off", "OFF", "false", "no"] {
             assert!(!preload_asked(Some(off)), "{off:?}");
         }

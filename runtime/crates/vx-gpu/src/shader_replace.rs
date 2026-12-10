@@ -6,7 +6,7 @@
 //! folder (a distribution's layout), then the build tree's
 //! `target\shader-replace`, where the build compiles the replacements
 //! ([`candidates`] lists them).
-//! `VictoryX run` and `translate` stop at their start, with the folders
+//! `revive-runtime run` and `translate` stop at their start, with the folders
 //! they looked for, when none is found or it cannot be read ([`open`]):
 //! the programs the layer runs are those with their replacements.
 //!
@@ -307,7 +307,7 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     entry(hash, stage).and_then(|f| pick_heap_variant(hash, stage, f))
 }
 
-/// Reads the folder, once. Called at the start of `VictoryX run` and
+/// Reads the folder, once. Called at the start of `revive-runtime run` and
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
@@ -339,7 +339,7 @@ fn switched_off() -> bool {
 
 /// Whether a `VICTORYX_SHADER_REPLACE` value is an off value: `0`, `off` or
 /// `none`, in any case, the spaces around it left out. (`OFF` was taken
-/// for a folder of that name, and `VictoryX run` stopped at the start.)
+/// for a folder of that name, and `revive-runtime run` stopped at the start.)
 fn off_value(value: &str) -> bool {
     let value = value.trim();
     ["0", "off", "none"].iter().any(|off| value.eq_ignore_ascii_case(off))
@@ -348,7 +348,7 @@ fn off_value(value: &str) -> bool {
 /// The folder a `VICTORYX_SHADER_REPLACE` value names, the spaces around it
 /// left out: a cmd line's `set X=<folder> && ...` keeps the one before
 /// `&&`, no Windows name ends in a space, and the folder with it could not
-/// be read, which stopped `VictoryX run` at the start. Spaces alone name none
+/// be read, which stopped `revive-runtime run` at the start. Spaces alone name none
 /// (the default folders are looked for, as when it is unset).
 fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
     match value.to_str() {
@@ -1266,7 +1266,7 @@ mod tests {
         use std::path::Path;
         let repo = Path::new("repo");
         let target = repo.join("target");
-        // `cargo build --release -p VictoryX`: target\release\victory.exe, and build.rs
+        // `cargo build --release -p victory`: target\release\revive-runtime.exe, and build.rs
         // writes target\shader-replace, one level up.
         let plain = target.join("release");
         assert_eq!(
@@ -1277,7 +1277,7 @@ mod tests {
                 repo.join("shader-replace"),
             ]
         );
-        // `--target x86_64-pc-windows-msvc`: target\<target>\release\victory.exe,
+        // `--target x86_64-pc-windows-msvc`: target\<target>\release\revive-runtime.exe,
         // two levels up, as before, and not target\<target>\shader-replace,
         // which the build never writes.
         let explicit = target.join("x86_64-pc-windows-msvc").join("release");
@@ -1362,10 +1362,10 @@ mod env_tests {
 
     #[test]
     fn a_named_folder_is_taken_without_the_spaces_around_it() {
-        // `set VICTORYX_SHADER_REPLACE=D:\x && VictoryX ...` in cmd keeps the space
+        // `set VICTORYX_SHADER_REPLACE=D:\x && revive-runtime ...` in cmd keeps the space
         // before `&&`; Windows names never end in a space.
-        assert_eq!(named_folder(OsStr::new(r"D:\VictoryX\shader-replace ")), Some(PathBuf::from(r"D:\VictoryX\shader-replace")));
-        assert_eq!(named_folder(OsStr::new(r"D:\VictoryX\shader-replace")), Some(PathBuf::from(r"D:\VictoryX\shader-replace")));
+        assert_eq!(named_folder(OsStr::new(r"D:\ReVIve\shader-replace ")), Some(PathBuf::from(r"D:\ReVIve\shader-replace")));
+        assert_eq!(named_folder(OsStr::new(r"D:\ReVIve\shader-replace")), Some(PathBuf::from(r"D:\ReVIve\shader-replace")));
         // Only spaces: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
     }

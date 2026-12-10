@@ -40,7 +40,7 @@ mod tests {
 
     #[test]
     fn hdr_is_asked_for_by_1_with_spaces_around_it() {
-        // `set VICTORYX_HDR=1 && victory.exe ...` in cmd leaves `1 `.
+        // `set VICTORYX_HDR=1 && revive-runtime.exe ...` in cmd leaves `1 `.
         for v in ["1", "1 ", " 1", "\t1\r\n"] {
             assert!(asked_on(v), "{v:?} asks for HDR");
         }

@@ -403,7 +403,7 @@ fn big_blocks() -> String {
 }
 
 /// An allocator with every block counted in [`OWN`] (two atomic additions
-/// per allocation and per release: diagnostics builds only). The `VictoryX`
+/// per allocation and per release: diagnostics builds only). The `revive-runtime`
 /// binary makes it its global allocator around mimalloc; a library never
 /// does, so the binary alone picks what stands behind it.
 pub struct Counting<A>(pub A);

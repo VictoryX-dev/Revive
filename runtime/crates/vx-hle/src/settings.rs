@@ -447,7 +447,7 @@ pub fn menu_value(settings: &Path, key: &str) -> Option<String> {
 }
 
 /// The settings file's keys that are the layer's own and no option of the
-/// menu: `VictoryX run` reads them before the title starts ([`layer_value`]).
+/// menu: `revive-runtime run` reads them before the title starts ([`layer_value`]).
 pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];
 
 /// The value of one of the layer's own keys ([`LAYER_KEYS`]) in the
@@ -485,8 +485,8 @@ mod layer_tests {
 
     #[test]
     fn a_layer_key_is_read_as_written_whatever_its_section() {
-        let text = "[picture]\nresolution = default\n\n[layer]\npipeline_cache_dir = D:\\VictoryX cache\\pipelines ; mine\n";
-        assert_eq!(layer_value_in(text, "pipeline_cache_dir").as_deref(), Some(r"D:\VictoryX cache\pipelines"));
+        let text = "[picture]\nresolution = default\n\n[layer]\npipeline_cache_dir = D:\\ReVIve cache\\pipelines ; mine\n";
+        assert_eq!(layer_value_in(text, "pipeline_cache_dir").as_deref(), Some(r"D:\ReVIve cache\pipelines"));
     }
 
     #[test]
@@ -593,7 +593,7 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 pub fn load(path: PathBuf) {
-    // VictoryX: the performance panel painted in the settings menu's look.
+    // ReVIve: the performance panel painted in the settings menu's look.
     vx_gpu::overlay::set_corner_skin(look::paint_panel);
     let text = match read_text(&path) {
         Ok(text) => text,
@@ -649,7 +649,7 @@ pub fn load(path: PathBuf) {
         );
     }
     for e in file.entries() {
-        // Read by `VictoryX run` before the title starts.
+        // Read by `revive-runtime run` before the title starts.
         if LAYER_KEYS.contains(&e.key) {
             continue;
         }

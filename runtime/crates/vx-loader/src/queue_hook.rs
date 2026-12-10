@@ -4,13 +4,13 @@
 //! on a thread that has the game's task queues. Applied only when the
 //! harness is on (the caller decides); otherwise the title is left alone.
 //!
-//! Ported from VictoryX's `victory_loader::queue_hook` (itself from
-//! ReVIctory's, there on by default for its Cheats tab). VictoryX places no
+//! Ported from ReVIve's `victory_loader::queue_hook` (itself from
+//! ReVIctory's, there on by default for its Cheats tab). ReVIve places no
 //! detour, patch or call-site rewrite of its own on this function or the
-//! bytes compared here; it is applied after all of VictoryX's hooks, so if a
-//! later VictoryX hooked it the comparison would refuse and leave it alone.
+//! bytes compared here; it is applied after all of ReVIve's hooks, so if a
+//! later ReVIve hooked it the comparison would refuse and leave it alone.
 //! The stub lies in a page of ours near the function (`crate::tls::near`,
-//! as VictoryX's detours' pages), made executable once written.
+//! as ReVIve's detours' pages), made executable once written.
 //!
 //! What the title does (its executable 1.0.2.1, image offsets):
 //! `+0x2e5b80(phase, closure)` hands a closure to the calling thread's task

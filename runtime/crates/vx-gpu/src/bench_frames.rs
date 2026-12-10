@@ -6,8 +6,8 @@
 //! frame meter (`host::Meter::frame`) right after `IDXGISwapChain::Present`
 //! returned (or after frame generation took the frame). With frame
 //! generation (FidelityFX, DLSS or Streamline frame generation) the
-//! generated frames are not counted, only the title's own. (VictoryX's copy
-//! counts only presents that returned `S_OK`; VictoryX's meter counts every
+//! generated frames are not counted, only the title's own. (ReVIve's copy
+//! counts only presents that returned `S_OK`; ReVIve's meter counts every
 //! title frame it presents, which is the same unless a present fails.)
 //!
 //! The harness opens a window at `BENCH_SPOT_START` ([`open`]) and closes it

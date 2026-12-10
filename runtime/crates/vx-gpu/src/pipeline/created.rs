@@ -353,7 +353,7 @@ impl Disk {
     /// Whether the list and the shader store still hold the exact bytes a seed
     /// read ([`Disk::seeded`]) and end at their last whole record (no torn
     /// record follows). Replaced or rewritten since (even with equal length
-    /// and unchanged timestamp), appended to by another VictoryX instance sharing
+    /// and unchanged timestamp), appended to by another ReVIve instance sharing
     /// the cache folder, or unreadable: changed. True for an index not seeded,
     /// or checked already.
     fn still_seeded(&self, dir: &Path) -> bool {
@@ -403,7 +403,7 @@ impl Disk {
     /// boundary (`open_at`, `set_len`) and leaves out what the index holds,
     /// so the first save checks the files against what the listed thread
     /// read ([`Disk::still_seeded`]) and reads them again if either changed:
-    /// records another VictoryX instance sharing the cache folder appended since
+    /// records another ReVIve instance sharing the cache folder appended since
     /// the start are kept, and a file replaced since is indexed anew, as
     /// without a seed. Two instances writing one cache folder at once can
     /// still lose each other's appends after that, as they could before
@@ -1679,7 +1679,7 @@ mod seed_tests {
         }
     }
 
-    /// Another VictoryX instance sharing the cache folder appends between this
+    /// Another ReVIve instance sharing the cache folder appends between this
     /// one's start (the seed) and its first save: the save keeps those
     /// records, as one that read the files itself would.
     #[test]

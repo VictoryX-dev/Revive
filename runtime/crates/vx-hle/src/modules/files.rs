@@ -954,16 +954,16 @@ mod tests {
     #[test]
     fn mount_at_translates_wide_and_narrow_and_skips_unmounted() {
         // Use a dedicated drive letter unlikely to collide with host drives.
-        mount_at('Q', Path::new(r"C:\VictoryXTestRoot"));
+        mount_at('Q', Path::new(r"C:\ReVIveTestRoot"));
         assert!(translate(&utf16(r"A:\windows\win.ini")).is_none());
         let wide_out = translate(&utf16(r"q:\data\pack.rpf")).expect("mounted Q:");
-        assert_eq!(from_zutf16(&wide_out), r"C:\VictoryXTestRoot\data\pack.rpf");
+        assert_eq!(from_zutf16(&wide_out), r"C:\ReVIveTestRoot\data\pack.rpf");
 
         let unmounted = std::ffi::CString::new(r"A:\windows\win.ini").unwrap();
         assert!(narrow(unmounted.as_ptr()).is_none());
         let mounted = std::ffi::CString::new(r"Q:\data\pack.rpf").unwrap();
         let narrow_out = narrow(mounted.as_ptr()).expect("narrow Q:");
-        assert_eq!(from_zutf16(&narrow_out), r"C:\VictoryXTestRoot\data\pack.rpf");
+        assert_eq!(from_zutf16(&narrow_out), r"C:\ReVIveTestRoot\data\pack.rpf");
     }
 
     #[test]
@@ -972,7 +972,7 @@ mod tests {
         use std::sync::Mutex;
         use std::time::Instant;
 
-        mount_at('Q', Path::new(r"C:\VictoryXTestRoot"));
+        mount_at('Q', Path::new(r"C:\ReVIveTestRoot"));
         let threads = 8usize;
         let iters = 200_000usize;
         let unmounted_w = utf16(r"A:\Windows\System32\kernel32.dll");
@@ -981,9 +981,9 @@ mod tests {
 
         // Simulate previous Mutex<Vec<(u16, Vec<u16>)>> lookup for baseline comparison.
         let old_drives: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(vec![
-            (u16::from(b'G'), utf16(r"C:\VictoryXGame")),
-            (u16::from(b'T'), utf16(r"C:\VictoryXTemp")),
-            (u16::from(b'Q'), utf16(r"C:\VictoryXTestRoot")),
+            (u16::from(b'G'), utf16(r"C:\ReVIveGame")),
+            (u16::from(b'T'), utf16(r"C:\ReVIveTemp")),
+            (u16::from(b'Q'), utf16(r"C:\ReVIveTestRoot")),
         ]);
         let old_translate = |path: &[u16]| -> Option<Vec<u16>> {
             let &[letter, colon, ..] = path else {

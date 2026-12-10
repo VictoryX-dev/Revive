@@ -3,7 +3,7 @@
 //! places with an offset ([`config::place`]).
 //!
 //! F9 shows and hides it (`super::perf::key`); Shift+F9 goes to the next preset. Its options come
-//! at the start from `VICTORYX_HUD` (`VictoryX run` sets it from the menu's file's `hud_*` keys),
+//! at the start from `VICTORYX_HUD` (`revive-runtime run` sets it from the menu's file's `hud_*` keys),
 //! after r6's `VICTORYX_PANEL_*` variables, and change live from the F10 menu ([`set`]).
 //!
 //! Hidden, it costs a present one atomic load (`super::perf::frame`). Shown, each of the title's

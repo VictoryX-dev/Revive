@@ -186,8 +186,8 @@ class AnalyzeTests(unittest.TestCase):
         self.assertAlmostEqual(report["capture"]["seconds"], 300.0, places=6)
 
     def test_unusable_time_column_falls_back_to_gaps(self):
-        lines = [support.CSV_HEADER, "victory.exe,1234,0x12345678,Hardware,NA,not-a-time"]
-        lines += ["victory.exe,1234,0x12345678,Hardware,500.0,not-a-time"] * 600
+        lines = [support.CSV_HEADER, "revive-runtime.exe,1234,0x12345678,Hardware,NA,not-a-time"]
+        lines += ["revive-runtime.exe,1234,0x12345678,Hardware,500.0,not-a-time"] * 600
         summary = support.make_summary()
         del summary["seconds"]
         code, report, _, _ = self.run_case(summary=summary, csv_text="\n".join(lines) + "\n",
@@ -236,19 +236,19 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(report["capture"]["title_exit_code"], -2005270523)
 
     def test_unhandled_exception_is_crash(self):
-        log = support.GOOD_LOG + "2026-12-06T12:00:30.000000Z ERROR VictoryX: unhandled exception 0xe06d7363\n"
+        log = support.GOOD_LOG + "2026-12-06T12:00:30.000000Z ERROR ReVIve: unhandled exception 0xe06d7363\n"
         code, report, _, _ = self.run_case(log_text=log)
         self.assertEqual(code, 1)
         self.assertIn("crash", report["flags"])
 
     def test_first_chance_exception_alone_is_not_fail(self):
-        log = support.GOOD_LOG + "2026-12-06T12:00:30.000000Z INFO VictoryX: first-chance exception 0xc0000005\n"
+        log = support.GOOD_LOG + "2026-12-06T12:00:30.000000Z INFO ReVIve: first-chance exception 0xc0000005\n"
         code, report, _, _ = self.run_case(log_text=log)
         self.assertEqual(code, 0)
         self.assertNotIn("crash", report["flags"])
 
     def test_panicked_is_crash(self):
-        log = support.GOOD_LOG + "2026-12-06T12:00:30.000000Z ERROR VictoryX: title main thread panicked\n"
+        log = support.GOOD_LOG + "2026-12-06T12:00:30.000000Z ERROR ReVIve: title main thread panicked\n"
         code, report, _, _ = self.run_case(log_text=log)
         self.assertEqual(code, 1)
         self.assertIn("crash", report["flags"])
@@ -315,7 +315,7 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIn("empty", report["flags"])
 
     def test_missing_frame_time_column(self):
-        csv_text = "Application,ProcessID,TimeInMs\nvictoryx.exe,1234,0.0\nvictoryx.exe,1234,16.7\n"
+        csv_text = "Application,ProcessID,TimeInMs\nrevive.exe,1234,0.0\nrevive.exe,1234,16.7\n"
         code, report, _, _ = self.run_case(csv_text=csv_text)
         self.assertEqual(code, 2)
         self.assertIn("missing_msbetweenpresents", report["flags"])
@@ -377,7 +377,7 @@ class AnalyzeTests(unittest.TestCase):
 
     def test_redaction_of_paths_emails_usernames_hosts_ips(self):
         summary = support.make_summary(
-            VictoryX=r"C:\Users\Alice\builds\victory.exe",
+            ReVIve=r"C:\Users\Alice\builds\revive-runtime.exe",
             env={
                 "VICTORYX_DATA_DIR": r"D:\vx-measure\data",
                 "VICTORYX_CONTACT": "alice@example.com",
@@ -401,7 +401,7 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(report["env"]["VICTORYX_CONTACT"], "<EMAIL>")
         self.assertEqual(report["env"]["VICTORYX_SHARE"], "<UNC>")
         self.assertEqual(report["env"]["VICTORYX_UPSCALER"], "dlss")
-        self.assertEqual(report["identity"]["vx_name"], "victory.exe")
+        self.assertEqual(report["identity"]["vx_name"], "revive-runtime.exe")
         self.assertIn("<IP>", report["extra_args"])
         self.assertIn("<HOST>", report["extra_args"])
         self.assertIn("<USER>", report["extra_args"])
@@ -416,15 +416,15 @@ class AnalyzeTests(unittest.TestCase):
 
     def test_posix_paths_are_redacted(self):
         cases = {
-            "/home/alice/VictoryX/data": "<USER>",
-            "/Users/alice/Library/VictoryX": "<USER>",
-            "/mnt/c/Users/alice/VictoryX": "<USER>",
+            "/home/alice/ReVIve/data": "<USER>",
+            "/Users/alice/Library/ReVIve": "<USER>",
+            "/mnt/c/Users/alice/ReVIve": "<USER>",
             "/var/home/alice": "<USER>",
-            "/root/.cache/VictoryX": "<USER>",
-            "/opt/VictoryX/bin/VictoryX": "<PATH>",
+            "/root/.cache/ReVIve": "<USER>",
+            "/opt/ReVIve/bin/ReVIve": "<PATH>",
             "file:///home/alice/run.log": "<PATH>",
             "--cache /home/alice/cache --x": "--cache <USER> --x",
-            "VICTORYX_DATA_DIR=/srv/VictoryX/data": "VICTORYX_DATA_DIR=<PATH>",
+            "VICTORYX_DATA_DIR=/srv/ReVIve/data": "VICTORYX_DATA_DIR=<PATH>",
             "/home/alice/a -b/c --flag": "<USER> --flag",
             "--out=/home/alice/x --log /tmp/y": "--out=<USER> --log <PATH>",
         }
@@ -432,16 +432,16 @@ class AnalyzeTests(unittest.TestCase):
             self.assertEqual(analyze.redact(text), want, text)
 
     def test_profile_folders_with_separators_in_the_name_are_redacted_whole(self):
-        for text in (r"C:\Users\Smith,Jane\builds\victory.exe", r"C:\Users\a;b\x", r"C:\Users\Jane (work)\x",
-                     r"C:\Users\[jane]\x", "C:/Users/Smith,Jane/builds/victory.exe", r"C:\Users\Smith,Jane"):
+        for text in (r"C:\Users\Smith,Jane\builds\revive-runtime.exe", r"C:\Users\a;b\x", r"C:\Users\Jane (work)\x",
+                     r"C:\Users\[jane]\x", "C:/Users/Smith,Jane/builds/revive-runtime.exe", r"C:\Users\Smith,Jane"):
             out = analyze.redact(text)
             self.assertEqual(out, "<USER>", text)
 
     def test_absolute_paths_are_redacted_whole(self):
         cases = {
-            r"C:\Users\alice\Work\VictoryX\capture.csv": "<USER>",
-            r"--out C:\Users\alice\Work\VictoryX\capture.csv --next": "--out <USER> --next",
-            "C:/Users/alice/Work/VictoryX/capture.csv": "<USER>",
+            r"C:\Users\alice\Work\ReVIve\capture.csv": "<USER>",
+            r"--out C:\Users\alice\Work\ReVIve\capture.csv --next": "--out <USER> --next",
+            "C:/Users/alice/Work/ReVIve/capture.csv": "<USER>",
             r"D:\private\project\capture.csv": "<PATH>",
             r"\\fileserver\share\project\capture.csv": "<UNC>",
         }
@@ -456,7 +456,7 @@ class AnalyzeTests(unittest.TestCase):
             env={
                 "VICTORYX_DATA_DIR": r"D:\private\project,secret\capture.csv",
                 "VICTORYX_CACHE_DIR": r"C:\Users\alice\Work;confidential\capture.csv",
-                "VICTORYX_SHADER_REPLACE": "/home/alice/My Documents/VictoryX/cache",
+                "VICTORYX_SHADER_REPLACE": "/home/alice/My Documents/ReVIve/cache",
                 "VICTORYX_DLSS_PATH": r"E:\tools (x86)\dlss [old]\nvngx",
             },
             extra_args=r"--out D:\private\project,secret\capture.csv --log /home/alice/My Documents/run.log",
@@ -473,16 +473,16 @@ class AnalyzeTests(unittest.TestCase):
 
     def test_relative_paths_urls_and_ratios_are_kept(self):
         for text in ("tools/measure/out", "https://github.com/gamingwithhomie/VictoryX/issues/663",
-                     "1/2 rate", "dlss", "./measure-out/main-1", "~/VictoryX"):
+                     "1/2 rate", "dlss", "./measure-out/main-1", "~/ReVIve"):
             self.assertEqual(analyze.redact(text), text)
 
     def test_posix_paths_in_env_and_args_are_redacted_in_the_report(self):
         summary = support.make_summary(
-            VictoryX="/home/alice/VictoryX/target/release/VictoryX",
+            ReVIve="/home/alice/ReVIve/target/release/ReVIve",
             env={
-                "VICTORYX_DATA_DIR": "/home/alice/.local/share/VictoryX",
-                "VICTORYX_CACHE_DIR": "/Users/alice/Library/Caches/VictoryX",
-                "VICTORYX_SHADER_REPLACE": "/mnt/c/Users/alice/VictoryX/shader-replace",
+                "VICTORYX_DATA_DIR": "/home/alice/.local/share/ReVIve",
+                "VICTORYX_CACHE_DIR": "/Users/alice/Library/Caches/ReVIve",
+                "VICTORYX_SHADER_REPLACE": "/mnt/c/Users/alice/ReVIve/shader-replace",
                 "VICTORYX_UPSCALER": "dlss",
             },
             extra_args="--save /home/alice/saves/slot1 --see https://github.com/gamingwithhomie/VictoryX",
@@ -496,7 +496,7 @@ class AnalyzeTests(unittest.TestCase):
 
     def test_forward_slash_paths_are_redacted(self):
         summary = support.make_summary(
-            VictoryX="C:/Users/bob/builds/victory.exe",
+            ReVIve="C:/Users/bob/builds/revive-runtime.exe",
             env={"VICTORYX_DATA_DIR": "C:/Users/bob/data", "VICTORYX_GAME_DIR": "D:/game"},
             extra_args="--cache C:/Users/bob/cache",
         )
@@ -510,13 +510,13 @@ class AnalyzeTests(unittest.TestCase):
 
     def test_identity_hashes(self):
         files = {}
-        for name, data in (("victory.exe", b"VictoryX binary"), ("game.exe", b"game binary"),
+        for name, data in (("revive-runtime.exe", b"ReVIve binary"), ("game.exe", b"game binary"),
                            ("save.bin", b"save data"), ("settings.ini", b"[settings]\n"),
                            ("options.ini", b"[options]\n"), ("PresentMon.exe", b"presentmon binary")):
             path = self.dir / name
             path.write_bytes(data)
             files[name] = path
-        summary = support.make_summary(VictoryX=str(files["victory.exe"]))
+        summary = support.make_summary(ReVIve=str(files["revive-runtime.exe"]))
         paths = support.write_run(self.dir, summary=summary)
         code, report, _ = support.run_analyze(paths, args=[
             "--game", str(files["game.exe"]),
@@ -529,7 +529,7 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(code, 0)
         identity = report["identity"]
         expected = {
-            "vx_sha256": files["victory.exe"], "game_sha256": files["game.exe"],
+            "vx_sha256": files["revive-runtime.exe"], "game_sha256": files["game.exe"],
             "save_sha256": files["save.bin"], "settings_sha256": files["settings.ini"],
             "options_sha256": files["options.ini"], "presentmon_sha256": files["PresentMon.exe"],
         }
@@ -566,7 +566,7 @@ class AnalyzeTests(unittest.TestCase):
     def test_non_finite_metric_with_crash_stays_fail(self):
         summary = support.make_summary()
         summary["card_vram_mb"] = {"min": float("nan"), "median": 4200.0, "max": 4500.0}
-        log = support.GOOD_LOG + "2026-12-06T12:00:30.000000Z ERROR VictoryX: unhandled exception 0xe06d7363\n"
+        log = support.GOOD_LOG + "2026-12-06T12:00:30.000000Z ERROR ReVIve: unhandled exception 0xe06d7363\n"
         paths = support.write_run(self.dir, summary=summary, log_text=log)
         code, report, _ = support.run_analyze(paths)
         self.assertEqual(code, 1)
@@ -587,7 +587,7 @@ class AnalyzeTests(unittest.TestCase):
             self.skipTest("jsonschema is not installed")
         cases = [
             ("pass", {}),
-            ("fail", {"log_text": support.GOOD_LOG + "2026-12-06T12:00:30.000000Z ERROR VictoryX: unhandled exception 0xe06d7363\n"}),
+            ("fail", {"log_text": support.GOOD_LOG + "2026-12-06T12:00:30.000000Z ERROR ReVIve: unhandled exception 0xe06d7363\n"}),
             ("inconclusive", {"omit": ("csv",)}),
         ]
         schema = support.load_schema()

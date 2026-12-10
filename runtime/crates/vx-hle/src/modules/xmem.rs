@@ -1632,7 +1632,7 @@ fn commit_limit_message(
     info: Option<&PERFORMANCE_INFORMATION>,
 ) -> String {
     let mut message = format!(
-        "VictoryX: Windows commit limit reached while committing {len} bytes of physical pages: {error}.\n"
+        "ReVIve: Windows commit limit reached while committing {len} bytes of physical pages: {error}.\n"
     );
     if let Some(info) = info {
         use std::fmt::Write;

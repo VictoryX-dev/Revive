@@ -1,4 +1,4 @@
-//! `VictoryX zip-logs`: bundles the latest logs and settings into a single `.zip`
+//! `revive-runtime zip-logs`: bundles the latest logs and settings into a single `.zip`
 //! with the Windows username stripped out for safe bug reporting.
 
 use std::fs::{self, OpenOptions};
@@ -69,12 +69,12 @@ fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &
 
 /// Chooses a fresh archive name without replacing an earlier diagnostic bundle.
 fn next_zip_path(out_dir: &Path, stamp: u64) -> PathBuf {
-    let first = out_dir.join(format!("vx-logs-{stamp}.zip"));
+    let first = out_dir.join(format!("revive-logs-{stamp}.zip"));
     if !first.exists() {
         return first;
     }
     for suffix in 1u64.. {
-        let candidate = out_dir.join(format!("vx-logs-{stamp}-{suffix}.zip"));
+        let candidate = out_dir.join(format!("revive-logs-{stamp}-{suffix}.zip"));
         if !candidate.exists() {
             return candidate;
         }
@@ -237,7 +237,7 @@ fn write_zip_unique_with(
         }
     }
 }
-/// The controls file VictoryX reads, the first of its places that is a file,
+/// The controls file ReVIve reads, the first of its places that is a file,
 /// in the order `gameinput::mouse` tries them: `VICTORYX_CONTROLS_INI`
 /// (`explicit`, trimmed), `<root>\controls.ini`,
 /// `<root>\data\7952987A\controls.ini`, `<bin>\controls.ini`, then the working folder's (`cwd`).
@@ -260,15 +260,15 @@ fn controls_file(
 }
 
 /// The data folders to take each title's `crashes.log` and `settings.ini`
-/// from, with the folder name they get in the zip: the one VictoryX uses
+/// from, with the folder name they get in the zip: the one ReVIve uses
 /// (`configured`, `vx_core::Config`'s: `VICTORYX_DATA_DIR`, else the user's
 /// folder) as `data`, and without the variable (`env_set`) the folder beside
-/// VictoryX as well, which the launchers point the variable at.
+/// ReVIve as well, which the launchers point the variable at.
 fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'static str, PathBuf)> {
     let beside = root.join("data");
     match configured {
         Some(dir) if env_set || dir == beside => vec![("data", dir)],
-        Some(dir) => vec![("data", dir), ("data-beside-VictoryX", beside)],
+        Some(dir) => vec![("data", dir), ("data-beside-ReVIve", beside)],
         None => vec![("data", beside)],
     }
 }
@@ -292,7 +292,7 @@ fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
 }
 
 pub fn run() -> Result<()> {
-    let exe = std::env::current_exe().context("locating victory.exe")?;
+    let exe = std::env::current_exe().context("locating revive-runtime.exe")?;
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
     let root = bin_dir.parent().unwrap_or(bin_dir);
 
@@ -504,15 +504,15 @@ mod zip_path_tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let first = next_zip_path(&dir, 42);
-        assert_eq!(first.file_name().unwrap(), "vx-logs-42.zip");
+        assert_eq!(first.file_name().unwrap(), "revive-logs-42.zip");
         std::fs::write(&first, b"keep this archive").unwrap();
 
         let second = next_zip_path(&dir, 42);
-        assert_eq!(second.file_name().unwrap(), "vx-logs-42-1.zip");
+        assert_eq!(second.file_name().unwrap(), "revive-logs-42-1.zip");
         std::fs::write(&second, b"keep this archive too").unwrap();
 
         let third = next_zip_path(&dir, 42);
-        assert_eq!(third.file_name().unwrap(), "vx-logs-42-2.zip");
+        assert_eq!(third.file_name().unwrap(), "revive-logs-42-2.zip");
         assert_eq!(std::fs::read(&first).unwrap(), b"keep this archive");
         assert_eq!(std::fs::read(&second).unwrap(), b"keep this archive too");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -523,13 +523,13 @@ mod zip_path_tests {
         let dir = std::env::temp_dir().join(format!("vx-zip-race-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let first = dir.join("vx-logs-42.zip");
-        let second = dir.join("vx-logs-42-1.zip");
+        let first = dir.join("revive-logs-42.zip");
+        let second = dir.join("revive-logs-42-1.zip");
         std::fs::write(&first, b"first").unwrap();
         std::fs::write(&second, b"second").unwrap();
 
         let path = write_zip_unique(&dir, 42, &[]).unwrap();
-        assert_eq!(path.file_name().unwrap(), "vx-logs-42-2.zip");
+        assert_eq!(path.file_name().unwrap(), "revive-logs-42-2.zip");
         assert_eq!(std::fs::read(first).unwrap(), b"first");
         assert_eq!(std::fs::read(second).unwrap(), b"second");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -552,9 +552,9 @@ mod zip_path_tests {
         .unwrap();
 
         assert_eq!(attempts, 2);
-        assert_eq!(path.file_name().unwrap(), "vx-logs-42-1.zip");
+        assert_eq!(path.file_name().unwrap(), "revive-logs-42-1.zip");
         assert_eq!(
-            std::fs::read(dir.join("vx-logs-42.zip")).unwrap(),
+            std::fs::read(dir.join("revive-logs-42.zip")).unwrap(),
             b"created by racing process"
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -619,7 +619,7 @@ mod encoding_tests {
     fn a_utf16_play_log_is_included_and_redacted() {
         let user = std::env::var("USERNAME").expect("USERNAME, which the redaction reads");
         assert!(user.len() >= 2, "a USERNAME the redaction acts on");
-        let text = format!(r"INFO mods: C:\Users\{user}\VictoryX\bin\victory.exe")
+        let text = format!(r"INFO mods: C:\Users\{user}\ReVIve\bin\revive-runtime.exe")
             + "\r\nERROR device removed\r\n";
         let mut bytes = vec![0xFF, 0xFE];
         bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
@@ -634,7 +634,7 @@ mod encoding_tests {
         let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
         assert_eq!(
             got,
-            r"INFO mods: C:\Users\<user>\VictoryX\bin\victory.exe".to_owned()
+            r"INFO mods: C:\Users\<user>\ReVIve\bin\revive-runtime.exe".to_owned()
                 + "\r\nERROR device removed\r\n"
         );
     }
@@ -678,7 +678,7 @@ mod place_tests {
         dir
     }
 
-    /// The controls file VictoryX loads, in VictoryX's order: `VICTORYX_CONTROLS_INI`,
+    /// The controls file ReVIve loads, in ReVIve's order: `VICTORYX_CONTROLS_INI`,
     /// beside the folder of `bin`, the title's data folder there, then `bin`.
     #[test]
     fn the_controls_file_is_the_one_vx_reads() {
@@ -704,26 +704,26 @@ mod place_tests {
         std::fs::write(&elsewhere, "d").unwrap();
         let given = format!(" {} ", elsewhere.display());
         assert_eq!(controls_file(Some(&given), &root, &bin, None), Some(elsewhere.clone()));
-        // A path given that is not there: VictoryX goes on to its own places.
+        // A path given that is not there: ReVIve goes on to its own places.
         let missing = root.join("missing.ini").display().to_string();
         assert_eq!(controls_file(Some(&missing), &root, &bin, None), Some(root.join("controls.ini")));
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Without `VICTORYX_DATA_DIR` VictoryX keeps its data in the user's folder
-    /// (`vx_core::Config`): that one is taken, and the folder beside VictoryX
+    /// Without `VICTORYX_DATA_DIR` ReVIve keeps its data in the user's folder
+    /// (`vx_core::Config`): that one is taken, and the folder beside ReVIve
     /// too, as the launchers use it. With the variable, that folder only.
     #[test]
     fn the_data_folders_are_the_ones_vx_writes() {
-        let root = Path::new("L:/VictoryX");
+        let root = Path::new("L:/ReVIve");
         let user = PathBuf::from("U:/AppData/Local/VictoryX/data");
         assert_eq!(
             data_dirs(Some(user.clone()), false, root),
-            vec![("data", user.clone()), ("data-beside-VictoryX", root.join("data"))]
+            vec![("data", user.clone()), ("data-beside-ReVIve", root.join("data"))]
         );
         let set = PathBuf::from("D:/saves");
         assert_eq!(data_dirs(Some(set.clone()), true, root), vec![("data", set)]);
-        // The launchers point the variable beside VictoryX: one folder, once.
+        // The launchers point the variable beside ReVIve: one folder, once.
         assert_eq!(data_dirs(Some(root.join("data")), false, root), vec![("data", root.join("data"))]);
         assert_eq!(data_dirs(None, false, root), vec![("data", root.join("data"))]);
     }
