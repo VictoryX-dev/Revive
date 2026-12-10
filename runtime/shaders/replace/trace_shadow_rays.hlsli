@@ -118,8 +118,8 @@ struct ShadowRaysHit
 // Helper: decode a packed signed-16x2 UV dword with scale, matching the console's snorm16 decode.
 float2 shadow_rays_snorm16x2(uint packed, float scale)
 {
-    float u = max(float(int((packed & 65535u) << 16u) >> 16) / 32767.0f, -1.0f);
-    float v = max(float(int(packed) >> 16) / 32767.0f, -1.0f);
+    float u = max(float(int((packed & 65535u) << 16u) >> 16) * (1.0f / 32767.0f), -1.0f);
+    float v = max(float(int(packed) >> 16) * (1.0f / 32767.0f), -1.0f);
     return float2(scale * u, scale * v);
 }
 
@@ -226,7 +226,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
     float4 uvXform = asfloat(recBuf.Load4(shifted_by(recShift, min(_10316 + 68u, 2147483584u) & 0xfffffffcu)));
     uint _12165 = recBuf.Load(shifted_by(recShift, min(_10316 + 52u, 2147483584u) & 0xfffffffcu));
 
-    float _12175 = (p.lod_scale * c.t) + (sqrt(dot(p.zero_term, p.zero_term)) * 0.0f);
+    float _12175 = p.lod_scale * c.t;
     float2 sampleUv = uvXform.xy * uvInterp + uvXform.zw;
 
     // The texture's size and levels: bind the lane's own texture handle once for both GetDimensions and SampleLevel.
@@ -373,9 +373,9 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
     {
         return h;
     }
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     RayDesc ray = { origin, t0, direction, tmax };
-    q.TraceRayInline(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xD5u, ray);
+    q.TraceRayInline(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xD5u, ray);
     while (q.Proceed())
     {
         // The stop (above): a capped lane leaves with nothing committed.

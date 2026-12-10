@@ -184,11 +184,10 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _66[512];
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _770;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1237;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1372;
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _3034;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _770;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1237;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1372;
+static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _3034;
 
 uint spvTextureSize(Texture1D<float4> Tex, uint Level, out uint Param)
 {
@@ -571,7 +570,6 @@ void comp_main()
                             else
                             {
                                 uint _762 = uint((uint64_t(_127) | (uint64_t(_132 & 65535u) << 32ull)) >> 8ull);
-                                _66[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                                 float _767 = asfloat(_633);
                                 bool _801 = ((((((0.0f <= _767) && (!(isnan(_503) || isnan(_503)))) && (!(isnan(_498) || isnan(_498)))) && (!(isnan(_519) || isnan(_519)))) && (!(isnan(_644) || isnan(_644)))) && (!(isnan(_639) || isnan(_639)))) && (!(isnan(_510) || isnan(_510)));
                                 if (_801)
@@ -1387,7 +1385,6 @@ void comp_main()
                                     uint _1230 = uint(_1229);
                                     uint _1232 = uint(_1229 >> 32ull);
                                     uint _1234 = (countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u;
-                                    _66[_1234] = 4294967295u;
                                     float _1236 = asfloat(_633);
                                     bool _1257 = !(isnan(_1158) || isnan(_1158));
                                     bool _1262 = !(isnan(_1135) || isnan(_1135));
@@ -1797,7 +1794,6 @@ void comp_main()
                                                 float _1369 = mad(_1354, _1158, _503);
                                                 float _1370 = mad(_1354, _1135, _498);
                                                 float _1371 = mad(_1354, _1181, _519);
-                                                _66[_1234] = 4294967295u;
                                                 bool _1391 = ((((((0.0f <= _1355) && (!(isnan(_1369) || isnan(_1369)))) && (!(isnan(_1370) || isnan(_1370)))) && (!(isnan(_1371) || isnan(_1371)))) && _1257) && _1262) && _1267;
                                                 if (_1391)
                                                 {
@@ -2622,9 +2618,9 @@ void comp_main()
                                         uint _2245 = asuint(asfloat(view_shifts.Load<uint>((_2175 >> 2u) * 4 + 0)));
                                         uint _2246 = _2203 + _2245;
                                         uint _2254 = asuint(asfloat(_hb_2171.Load<uint>((_2246 >> 2u) * 4 + 0)));
-                                        float _2259 = float(int(uint(int((_2254 & 65535u) << 16u) >> int(16u)))) / 32767.0f;
+                                        float _2259 = float(int(uint(int((_2254 & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
                                         float _2261 = max(_2259, -1.0f);
-                                        float _2268 = float(int(uint(int(((_2254 >> 16u) & 65535u) << 16u) >> int(16u)))) / 32767.0f;
+                                        float _2268 = float(int(uint(int(((_2254 >> 16u) & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
                                         float _2269 = max(_2268, -1.0f);
                                         float _2270 = _2261 * _2240;
                                         bool _2272 = _2240 == 0.0f;
@@ -2668,9 +2664,9 @@ void comp_main()
                                         uint _2329 = asuint(asfloat(view_shifts.Load<uint>((_2175 >> 2u) * 4 + 0)));
                                         uint _2330 = _2287 + _2329;
                                         uint _2338 = asuint(asfloat(_hb_2171.Load<uint>((_2330 >> 2u) * 4 + 0)));
-                                        float _2343 = float(int(uint(int((_2338 & 65535u) << 16u) >> int(16u)))) / 32767.0f;
+                                        float _2343 = float(int(uint(int((_2338 & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
                                         float _2344 = max(_2343, -1.0f);
-                                        float _2350 = float(int(uint(int(((_2338 >> 16u) & 65535u) << 16u) >> int(16u)))) / 32767.0f;
+                                        float _2350 = float(int(uint(int(((_2338 >> 16u) & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
                                         float _2351 = max(_2350, -1.0f);
                                         float _2352 = _2344 * _2323;
                                         bool _2354 = _2323 == 0.0f;
@@ -2714,9 +2710,9 @@ void comp_main()
                                         uint _2416 = asuint(asfloat(view_shifts.Load<uint>((_2175 >> 2u) * 4 + 0)));
                                         uint _2417 = _2375 + _2416;
                                         uint _2425 = asuint(asfloat(_hb_2171.Load<uint>((_2417 >> 2u) * 4 + 0)));
-                                        float _2430 = float(int(uint(int((_2425 & 65535u) << 16u) >> int(16u)))) / 32767.0f;
+                                        float _2430 = float(int(uint(int((_2425 & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
                                         float _2431 = max(_2430, -1.0f);
-                                        float _2437 = float(int(uint(int(((_2425 >> 16u) & 65535u) << 16u) >> int(16u)))) / 32767.0f;
+                                        float _2437 = float(int(uint(int(((_2425 >> 16u) & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
                                         float _2438 = max(_2437, -1.0f);
                                         float _2439 = _2431 * _2411;
                                         bool _2441 = _2411 == 0.0f;
@@ -2927,7 +2923,6 @@ void comp_main()
                         }
                         else
                         {
-                            _66[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                             float _3033 = asfloat(_633);
                             bool _3050 = (((0.0f <= _3033) && (!(isnan(_503) || isnan(_503)))) && (!(isnan(_498) || isnan(_498)))) && (!(isnan(_519) || isnan(_519)));
                             if (_3050)

@@ -204,9 +204,9 @@ bool candidate_decision(uint contribution, uint geometry, uint primitive, float 
         {
             float _6630 = asfloat(_hb_6583.Load<uint>(shifted_by(_sh_6583, (min(124u, 2147483584u) >> 2u) * 4 + 0)));
             uint _6637 = asuint(asfloat(_hb_6583.Load<uint>(shifted_by(_sh_6583, (min(_6623, 2147483584u) >> 2u) * 4 + 0))));
-            float _6642 = float(int(uint(int((_6637 & 65535u) << 16u) >> int(16u)))) / 32767.0f;
+            float _6642 = float(int(uint(int((_6637 & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
             float _6644 = max(_6642, -1.0f);
-            float _6650 = float(int(uint(int(((_6637 >> 16u) & 65535u) << 16u) >> int(16u)))) / 32767.0f;
+            float _6650 = float(int(uint(int(((_6637 >> 16u) & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
             float _6651 = max(_6650, -1.0f);
             float _6652 = _6644 * _6630;
             bool _6654 = _6630 == 0.0f;
@@ -242,9 +242,9 @@ bool candidate_decision(uint contribution, uint geometry, uint primitive, float 
         else
         {
             uint _6690 = asuint(asfloat(_hb_6583.Load<uint>(shifted_by(_sh_6583, (min(_6683, 2147483584u) >> 2u) * 4 + 0))));
-            float _6695 = float(int(uint(int((_6690 & 65535u) << 16u) >> int(16u)))) / 32767.0f;
+            float _6695 = float(int(uint(int((_6690 & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
             float _6696 = max(_6695, -1.0f);
-            float _6702 = float(int(uint(int(((_6690 >> 16u) & 65535u) << 16u) >> int(16u)))) / 32767.0f;
+            float _6702 = float(int(uint(int(((_6690 >> 16u) & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
             float _6703 = max(_6702, -1.0f);
             float _6708 = asfloat(_hb_6583.Load<uint>(shifted_by(_sh_6583, (min(124u, 2147483584u) >> 2u) * 4 + 0)));
             float _6710 = _6696 * _6708;
@@ -280,9 +280,9 @@ bool candidate_decision(uint contribution, uint geometry, uint primitive, float 
         {
             float _6747 = asfloat(_hb_6583.Load<uint>(shifted_by(_sh_6583, (min(124u, 2147483584u) >> 2u) * 4 + 0)));
             uint _6753 = asuint(asfloat(_hb_6583.Load<uint>(shifted_by(_sh_6583, (min(_6727, 2147483584u) >> 2u) * 4 + 0))));
-            float _6758 = float(int(uint(int((_6753 & 65535u) << 16u) >> int(16u)))) / 32767.0f;
+            float _6758 = float(int(uint(int((_6753 & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
             float _6759 = max(_6758, -1.0f);
-            float _6765 = float(int(uint(int(((_6753 >> 16u) & 65535u) << 16u) >> int(16u)))) / 32767.0f;
+            float _6765 = float(int(uint(int(((_6753 >> 16u) & 65535u) << 16u) >> int(16u)))) * (1.0f / 32767.0f);
             float _6766 = max(_6765, -1.0f);
             float _6767 = _6759 * _6747;
             bool _6769 = _6747 == 0.0f;
@@ -3381,7 +3381,7 @@ void comp_main()
                                 if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                 {
                                     RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                                    RayQuery<RAY_FLAG_NONE> rq;
+                                    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                     rq.TraceRayInline(scene, RAY_FLAG_NONE, _4196, rq_ray);
                                     while (rq.Proceed())
                                     {

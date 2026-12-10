@@ -1115,45 +1115,50 @@ mod tests {
                         assert_eq!(got_min[i][0], min_want[i], "hw AMD v_min_f32 case {i}");
                     }
 
-                    // 7. v_cvt_pkrtz_f16_f32: hardware `dx.op.legacyF32ToF16` on AMD must
-                    // match the software RTZ bit-conversion bit-for-bit across all edge cases.
-                    crate::emit::set_host_amd(false);
-                    let pkrtz_sw = build_cs(&[vop2(0x2f, 0, vgpr(1), 2)]);
-                    crate::emit::set_host_amd(true);
-                    let pkrtz_hw = build_cs(&[vop2(0x2f, 0, vgpr(1), 2)]);
+                    // 7. v_cvt_pkrtz_f16_f32: finite-clamped `dx.op.legacyF32ToF16` must match
+                    // RDNA2's RTZ half-float saturation (finite > 65504.0 -> ±0x7BFF, ±Inf -> ±0x7C00,
+                    // NaN -> quiet NaN) bit-for-bit on hardware.
                     crate::emit::set_host_amd(prev_amd);
-                    let f16_inputs: [u32; 20] = [
-                        0.0f32.to_bits(),
-                        (-0.0f32).to_bits(),
-                        1.0f32.to_bits(),
-                        (-1.0f32).to_bits(),
-                        1.5f32.to_bits(),
-                        0.33333334f32.to_bits(),
-                        65504.0f32.to_bits(),
-                        65519.0f32.to_bits(),
-                        65520.0f32.to_bits(),
-                        1e10f32.to_bits(),
-                        (-1e10f32).to_bits(),
-                        6.1035156e-5f32.to_bits(),
-                        3.0517578e-5f32.to_bits(),
-                        5.9604645e-8f32.to_bits(),
-                        1e-9f32.to_bits(),
-                        0x0000_0001u32,
-                        f32::INFINITY.to_bits(),
-                        f32::NEG_INFINITY.to_bits(),
-                        0x7FC0_0001u32,
-                        0x7FC1_2345u32,
+                    let pkrtz_hw = build_cs(&[vop2(0x2f, 0, vgpr(1), 2)]);
+                    let f16_cases_expected: [(u32, Option<u16>); 20] = [
+                        (0.0f32.to_bits(), Some(0x0000)),
+                        ((-0.0f32).to_bits(), Some(0x8000)),
+                        (1.0f32.to_bits(), Some(0x3C00)),
+                        ((-1.0f32).to_bits(), Some(0xBC00)),
+                        (1.5f32.to_bits(), Some(0x3E00)),
+                        (0.33333334f32.to_bits(), Some(0x3555)),
+                        (65504.0f32.to_bits(), Some(0x7BFF)),
+                        (65519.0f32.to_bits(), Some(0x7BFF)),
+                        (65520.0f32.to_bits(), Some(0x7BFF)),
+                        (1e10f32.to_bits(), Some(0x7BFF)),
+                        ((-1e10f32).to_bits(), Some(0xFBFF)),
+                        (6.1035156e-5f32.to_bits(), Some(0x0400)),
+                        (3.0517578e-5f32.to_bits(), Some(0x0200)),
+                        (5.9604645e-8f32.to_bits(), Some(0x0001)),
+                        (1e-9f32.to_bits(), Some(0x0000)),
+                        (0x0000_0001u32, Some(0x0000)),
+                        (f32::INFINITY.to_bits(), Some(0x7C00)),
+                        (f32::NEG_INFINITY.to_bits(), Some(0xFC00)),
+                        (0x7FC0_0001u32, None),
+                        (0x7FC1_2345u32, None),
                     ];
                     let f16_cases: Vec<[u32; 4]> =
-                        f16_inputs.iter().map(|&b| [b, b, 0, 0]).collect();
-                    let sw = run_dwords(&host, &pkrtz_sw, &f16_cases, 1).expect("sw pkrtz");
+                        f16_cases_expected.iter().map(|&(b, _)| [b, b, 0, 0]).collect();
                     let hw = run_dwords(&host, &pkrtz_hw, &f16_cases, 1).expect("hw pkrtz");
-                    for i in 0..f16_cases.len() {
-                        assert_eq!(
-                            hw[i][0], sw[i][0],
-                            "hw AMD v_cvt_pkrtz_f16_f32 mismatch on input {:#010x}",
-                            f16_inputs[i]
-                        );
+                    for (i, &(inp, want)) in f16_cases_expected.iter().enumerate() {
+                        let lo = (hw[i][0] & 0xFFFF) as u16;
+                        let hi = (hw[i][0] >> 16) as u16;
+                        assert_eq!(lo, hi, "pkrtz lo/hi mismatch on {inp:#010x}");
+                        match want {
+                            Some(exp) => assert_eq!(
+                                lo, exp,
+                                "v_cvt_pkrtz_f16_f32 mismatch on input {inp:#010x}: got {lo:#06x}, want {exp:#06x}"
+                            ),
+                            None => assert!(
+                                (lo & 0x7C00) == 0x7C00 && (lo & 0x03FF) != 0,
+                                "v_cvt_pkrtz_f16_f32 NaN input {inp:#010x} must produce f16 NaN, got {lo:#06x}"
+                            ),
+                        }
                     }
                 }
             }

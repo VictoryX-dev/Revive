@@ -5430,9 +5430,33 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
-        // Always use the exact bitwise conversion: D3D12 `legacyF32ToF16` maps
-        // finite HDR values > 65504.0 to `+Inf` (0x7C00), whereas RDNA2's
-        // `v_cvt_pkrtz_f16_f32` clamps overflow to finite `0x7BFF` (65504.0).
+        // For RTZ (`v_cvt_pkrtz_f16_f32` and `mode16 == Some(3)`): on Windows
+        // D3D12 hosts, hardware `dx.op.legacyF32ToF16` rounds toward zero in 1
+        // instruction (`v_cvt_f16_f32`), differing from RDNA2 only on finite
+        // overflow (`|f| > 65504.0` becomes `±Inf` instead of saturating to
+        // `±65504.0` = `0x7BFF`/`0xFBFF`). Clamping finite `±Inf` outputs back
+        // by 1 (`0x7C00 -> 0x7BFF`, `0xFC00 -> 0xFBFF`) preserves exact RDNA2
+        // HDR saturation (preventing `+Inf` bloom artifacts) in ~8 ops instead
+        // of ~36 scalar integer bit-twiddling ops.
+        if rtz {
+            let i32t = self.s.t.i32;
+            let h = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+            let x = self.as_int(f);
+            let abs_mask = self.s.m.i32(0x7FFF_FFFF);
+            let a = self.s.m.bin(c, Bin::And, x, abs_mask);
+            let f32_inf = self.s.m.i32(0x7F80_0000);
+            let is_finite = self.s.m.cmp(c, pred::IULT, a, f32_inf);
+            let h_abs_mask = self.s.m.i32(0x7FFF);
+            let h_abs = self.s.m.bin(c, Bin::And, h, h_abs_mask);
+            let f16_inf = self.s.m.i32(0x7C00);
+            let is_h_inf = self.s.m.cmp(c, pred::EQ, h_abs, f16_inf);
+            let finite_over = self.s.m.bin(c, Bin::And, is_finite, is_h_inf);
+            let one = self.s.m.i32(1);
+            let sat = self.s.m.bin(c, Bin::Sub, h, one);
+            return self.s.m.select(c, finite_over, sat, h);
+        }
+        // RNE (`rtz == false`): keep the exact bitwise conversion so rounding
+        // ties-to-even matches RDNA2 bit-for-bit across all hosts.
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
@@ -6730,21 +6754,17 @@ impl<'a> Lower<'a> {
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
-        // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
-        // writes only vertex n and primitive n, so maxima past the lanes are
-        // never reached: they come down to the lane count when the outputs
-        // do not fit.
-        use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
-        let (outputs, prims) = (&self.s.outputs, &self.s.prims);
-        let fits = |m: super::shader::Mesh| {
-            mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
-        };
-        if !fits(mesh) {
-            mesh.max_vertices = mesh.max_vertices.min(threads);
-            mesh.max_primitives = mesh.max_primitives.min(threads);
-            // shortcut: outputs past the cap even at the lane count are
-            // still emitted with the lower maxima (drivers take them);
-            // refuse them here if one hangs.
+        // Lane `n` only ever writes vertex `n` and primitive `n` (`mesh_thread`
+        // is `flattenedThreadIdInGroup`, and `emit_indices` already culls any
+        // vertex index >= `max_vertices.min(threads)`), so output slots past
+        // `threads` are never written. Always clamping both declared maxima to
+        // `threads` cuts mesh output allocation (boosting wave occupancy) and
+        // eliminates emitting unused `(0,0,0)` degenerate triangles per meshlet.
+        let clamped_v = mesh.max_vertices.min(threads);
+        let clamped_p = mesh.max_primitives.min(threads);
+        if clamped_v != mesh.max_vertices || clamped_p != mesh.max_primitives {
+            mesh.max_vertices = clamped_v;
+            mesh.max_primitives = clamped_p;
             self.s.mesh = Some(mesh);
         }
         let e = self.s.entry;
@@ -8763,6 +8783,7 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
+            let c = self.cur;
             let mut k = 0u32;
             while k < count {
                 let n = if shift.is_some() { 1 } else { (count - k).min(4) };
@@ -8803,29 +8824,40 @@ impl<'a> Lower<'a> {
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
-            let mut rows: HashMap<u32, V> = HashMap::default();
-            for k in 0..count {
-                let x = match constant {
-                    Some(base) => {
-                        let byte = base + 4 * k;
-                        let row = match rows.get(&(byte >> 4)) {
-                            Some(&r) => r,
-                            None => {
-                                let r = self.constants_row(h, at, byte >> 4);
-                                rows.insert(byte >> 4, r);
-                                r
-                            }
-                        };
-                        let x = self.s.m.extract(c, row, (byte >> 2) & 3);
-                        self.as_int(x)
-                    }
-                    None => {
+            if let Some(base) = constant {
+                let mut rows: HashMap<u32, V> = HashMap::default();
+                for k in 0..count {
+                    let byte = base + 4 * k;
+                    let row = match rows.get(&(byte >> 4)) {
+                        Some(&r) => r,
+                        None => {
+                            let r = self.constants_row(h, at, byte >> 4);
+                            rows.insert(byte >> 4, r);
+                            r
+                        }
+                    };
+                    let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+            } else {
+                let mut k = 0u32;
+                while k < count {
+                    let n = (count - k).min(4);
+                    let a = if k == 0 {
+                        addr
+                    } else {
                         let off = self.s.m.i32(4 * k);
-                        let a = self.s.m.bin(c, Bin::Add, addr, off);
-                        self.constants_dword(h, at, a)
+                        self.s.m.bin(c, Bin::Add, addr, off)
+                    };
+                    let r = self.constants_dwords(h, at, a, n);
+                    for j in 0..n {
+                        let x = self.s.m.extract(c, r, j);
+                        let x = self.as_int(x);
+                        self.write(inst, Reg::S(code + (k + j) as u8), x, None);
                     }
-                };
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                    k += n;
+                }
             }
             return Ok(());
         }
@@ -9113,10 +9145,12 @@ impl<'a> Lower<'a> {
                 if props.0 & 0xFF == 11
                     && let Some(shift) = self.view_shift(&src)?
                 {
+                    let c = self.cur;
                     let i32t = self.s.t.i32;
                     let most = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift]);
                     n = self.s.m.bin(c, Bin::Sub, most, shift);
                 }
+                let c = self.cur;
                 let stride = used.map_or(0, |u| u.stride);
                 let n = if props.0 & 0xFF == 11 && stride > 1 {
                     let k = self.s.m.i32(stride);
@@ -10033,27 +10067,26 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// The dword at the computed byte `a` (taken down to a dword's start,
-    /// as a constant buffer's rows are read) of the constants at byte `at`
-    /// of raw buffer `h` ([`Self::table_constants`]).
-    fn constants_dword(&mut self, h: V, at: V, a: V) -> V {
+    /// `n` consecutive dwords (`1..=4`) starting at the computed byte `a`
+    /// (rounded down to a dword boundary) of the constants at byte `at` of raw
+    /// buffer `h` ([`Self::table_constants`]).
+    fn constants_dwords(&mut self, h: V, at: V, a: V, n: u32) -> V {
+        debug_assert!((1..=4).contains(&n));
         let c = self.cur;
         let whole = self.s.m.i32(!3);
         let a = self.s.m.bin(c, Bin::And, a, whole);
         let byte = self.s.m.bin(c, Bin::Add, at, a);
         let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(1);
+        let mask = self.s.m.i8((1u8 << n) - 1);
         let align = self.s.m.i32(4);
-        let r = self.s.op(
+        self.s.op(
             c,
             "rawBufferLoad.f32",
             Attr::ReadOnly,
             self.s.t.res_ret,
             139,
             &[h, byte, iu, mask, align],
-        );
-        let x = self.s.m.extract(c, r, 0);
-        self.as_int(x)
+        )
     }
 
     /// A read of the table's constant view `src` names, for
@@ -10273,7 +10306,7 @@ impl<'a> Lower<'a> {
                 }
                 let index = self.heap_index(*load, *first, false)?;
                 let v = self.listed_shift(src, index);
-                self.shifts.insert(key, v);
+                self.shifts.insert((self.cur, *load, *first), v);
                 return Ok(Some(v));
             }
             Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
@@ -10294,8 +10327,13 @@ impl<'a> Lower<'a> {
             return self.shift_at(index);
         }
         let (in_heap, _, offset) = self.in_heap(index);
+        // Skip the `SLOT_SHIFTS` memory load when the table word already holds
+        // a direct fed-heap byte offset (`BYTES_IN_HEAP` set).
+        let one = self.s.m.bool(true);
+        let need_table = self.s.m.bin(self.cur, Bin::Xor, in_heap, one);
+        let at = self.begin_guarded(Some(need_table));
         let shift = self.shift_at(index);
-        self.s.m.select(self.cur, in_heap, offset, shift)
+        self.end_guarded(at, &[(shift, offset)])[0]
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`
@@ -14389,18 +14427,32 @@ impl<'a> Lower<'a> {
             if placed.is_some() {
                 self.note_constants(src, None);
             }
-            let h = match placed {
-                Some((h, _)) => h,
-                None => self.handle(site, src, false, (13, 0x1_0000))?,
-            };
-            for k in 0..count {
-                let four = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = match placed {
-                    Some((_, at)) => self.constants_dword(h, at, a),
-                    None => self.cbuffer_dword(h, a),
-                };
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            if let Some((h, at)) = placed {
+                let mut k = 0u32;
+                while k < count {
+                    let n = (count - k).min(4);
+                    let a = if k == 0 {
+                        byte
+                    } else {
+                        let four = self.s.m.i32(4 * k);
+                        self.s.m.bin(c, Bin::Add, byte, four)
+                    };
+                    let r = self.constants_dwords(h, at, a, n);
+                    for j in 0..n {
+                        let x = self.s.m.extract(c, r, j);
+                        let x = self.as_int(x);
+                        self.write(inst, Reg::V(reg + (k + j) as u8), x, guard);
+                    }
+                    k += n;
+                }
+            } else {
+                let h = self.handle(site, src, false, (13, 0x1_0000))?;
+                for k in 0..count {
+                    let four = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(c, Bin::Add, byte, four);
+                    let x = self.cbuffer_dword(h, a);
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
             }
             return Ok(());
         }
@@ -14427,6 +14479,7 @@ impl<'a> Lower<'a> {
         {
             off = self.shifted(off, shift);
         }
+        let c = self.cur;
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
             // 4 bytes, so the dword that holds the value is read and
@@ -14467,11 +14520,26 @@ impl<'a> Lower<'a> {
                 let low = dword(self, aligned);
                 let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
                 if bits == 16 {
-                    let high = dword(self, next);
-                    let high = self.s.m.bin(c, Bin::Shl, high, k8);
-                    let high = self.s.m.select(c, straddles, high, zero);
-                    x = self.s.m.bin(c, Bin::Or, x, high);
+                    // Only issue the second dword load when the 16-bit read
+                    // actually straddles a 4-byte boundary (`within == 3`);
+                    // 2-byte-aligned reads skip the extra memory load entirely.
+                    let at = self.begin_guarded(Some(straddles));
+                    let b = self.cur;
+                    let r = self.s.op(
+                        b,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[h, next, iu, mask, align],
+                    );
+                    let f = self.s.m.extract(b, r, 0);
+                    let high = self.as_int(f);
+                    let high = self.s.m.bin(b, Bin::Shl, high, k8);
+                    let high = self.end_guarded(at, &[(high, zero)])[0];
+                    x = self.s.m.bin(self.cur, Bin::Or, x, high);
                 }
+                let c = self.cur;
                 x = self.s.m.bin(c, Bin::And, x, ones);
                 if signed {
                     let up = self.s.m.i32(32 - bits);

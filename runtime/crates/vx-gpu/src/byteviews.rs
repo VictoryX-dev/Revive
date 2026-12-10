@@ -69,23 +69,54 @@ unsafe impl Send for ByOffset {}
 // SAFETY: as above.
 unsafe impl Sync for ByOffset {}
 
+/// Cached `D3D12_OPTIONS22::Max1DDispatchSize` queried from the host device
+/// (defaults to the legacy D3D12 65,535 limit when `OPTIONS22` is unsupported).
+static MAX_1D_DISPATCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(65_535);
+
+/// `D3D12_OPTIONS22::Max1DDispatchSize` reported by the host device, or
+/// `65_535` if not yet queried or unsupported.
+pub(crate) fn max_1d_dispatch(device: &ID3D12Device) -> u32 {
+    let _ = by_offset(device);
+    MAX_1D_DISPATCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Whether the host device's `Max1DDispatchSize` is large enough to run all
+/// 1D indirect dispatches natively without injecting a compute clamp pass and
+/// 2-part split (`VICTORYX_INDIRECT_SPLIT=1` forces the legacy split).
+pub(crate) fn skip_indirect_split(device: &ID3D12Device) -> bool {
+    static FORCE_SPLIT: OnceLock<bool> = OnceLock::new();
+    if *FORCE_SPLIT.get_or_init(|| {
+        std::env::var("VICTORYX_INDIRECT_SPLIT").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    }) {
+        return false;
+    }
+    // Every `indirect::OVER` shader dispatches at most ~129,600 1D groups at 4K
+    // (115,200 at 1440p); require at least 262,144 to leave headroom.
+    max_1d_dispatch(device) >= 262_144
+}
+
 /// Asked of the host device once, and said.
 fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
     static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();
     BY_OFFSET
         .get_or_init(|| {
-            if std::env::var("VICTORYX_BYTE_VIEWS").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
-                tracing::info!(
-                    "buffer views by byte offset: off (VICTORYX_BYTE_VIEWS=0), every buffer view is made by element"
-                );
-                return None;
-            }
             // `D3D12_FEATURE_DATA_D3D12_OPTIONS22`: BOOL ShaderExecutionReorderingActuallyReorders,
             // BOOL CreateByteOffsetViewsSupported, UINT Max1DDispatchSize, UINT Max1DDispatchMeshSize.
             let mut options = [0i32; 4];
             // SAFETY: writes `options` of the given size.
             let asked =
                 unsafe { device.CheckFeatureSupport(OPTIONS22, options.as_mut_ptr().cast(), size_of_val(&options) as u32) };
+            let max_1d = if asked.is_ok() { (options[2] as u32).max(65_535) } else { 65_535 };
+            let max_1d_mesh = if asked.is_ok() { (options[3] as u32).max(65_535) } else { 65_535 };
+            MAX_1D_DISPATCH.store(max_1d, std::sync::atomic::Ordering::Release);
+            if std::env::var("VICTORYX_BYTE_VIEWS").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+                tracing::info!(
+                    max_1d_dispatch = max_1d,
+                    max_1d_mesh,
+                    "buffer views by byte offset: off (VICTORYX_BYTE_VIEWS=0), every buffer view is made by element"
+                );
+                return None;
+            }
             let supported = asked.is_ok() && options[1] != 0;
             let mut raw: *mut c_void = std::ptr::null_mut();
             // SAFETY: a live device; `raw` takes a reference of its own.
@@ -99,6 +130,8 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
                 device15 = device15.is_some(),
                 asked = ?asked.as_ref().err(),
                 supported,
+                max_1d_dispatch = max_1d,
+                max_1d_mesh,
                 "buffer views by byte offset (ID3D12Device15, D3D12_OPTIONS22): without them a view ending past a \
                  buffer's first 4 GiB is refused by Microsoft's runtime, which removes the device"
             );
@@ -410,5 +443,21 @@ mod tests {
             D3D12_BUFFER_SRV_FLAG_RAW,
         );
         assert!(byte_offset_desc(&range_overflow, 4).is_none());
+    }
+
+    #[test]
+    fn options22_queries_max_1d_dispatch_on_host_device() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::D3D12CreateDevice;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: probe host default D3D12 adapter if present.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            return;
+        }
+        let Some(device) = device else {
+            return;
+        };
+        let max_1d = max_1d_dispatch(&device);
+        assert!(max_1d >= 65_535);
     }
 }
