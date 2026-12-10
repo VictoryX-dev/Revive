@@ -174,6 +174,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_hud_theme_red_is_the_brand_red() {
+        // `hud/config.rs` keeps its own literal (the launcher compiles that file alone).
+        assert_eq!(super::super::hud::config::BRAND, RED);
+    }
+
+    #[test]
     fn the_bitmaps_are_whole_and_alike() {
         let (small, large) = *bitmaps();
         assert_eq!((small.w, small.h), (141, 96));

@@ -438,8 +438,10 @@ pub struct Palette {
     pub bad: [u8; 3],
 }
 
-/// ReVIve's red, #FF1A27 (`launcher/src/theme.rs` `BRAND`).
-pub const BRAND: [u8; 3] = super::super::brand::RED;
+/// ReVIve's red, #FF1A27 (`launcher/src/theme.rs` `BRAND`, `overlay::brand::RED`). A literal:
+/// the launcher compiles this file on its own, where `overlay::brand` does not exist; a test in
+/// `overlay::brand` keeps the two equal.
+pub const BRAND: [u8; 3] = [0xFF, 0x1A, 0x27];
 
 impl Theme {
     pub const ALL: [Theme; 6] = [
