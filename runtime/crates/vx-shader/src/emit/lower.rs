@@ -14503,43 +14503,29 @@ impl<'a> Lower<'a> {
             let k8 = self.s.m.i32(8);
             let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
             if !store {
-                let mask = self.s.m.i8(1);
+                // Single 2-dword raw load for 16-bit reads (`mask = 3`) fetches
+                // both the aligned dword and the straddle dword in one memory
+                // instruction with no branch/CFG split.
+                let mask = self.s.m.i8(if bits == 16 { 3 } else { 1 });
                 let align = self.s.m.i32(4);
-                let dword = |l: &mut Self, at: V| {
-                    let r = l.s.op(
-                        c,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        l.s.t.res_ret,
-                        139,
-                        &[h, at, iu, mask, align],
-                    );
-                    let f = l.s.m.extract(c, r, 0);
-                    l.as_int(f)
-                };
-                let low = dword(self, aligned);
+                let r = self.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[h, aligned, iu, mask, align],
+                );
+                let f0 = self.s.m.extract(c, r, 0);
+                let low = self.as_int(f0);
                 let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
                 if bits == 16 {
-                    // Only issue the second dword load when the 16-bit read
-                    // actually straddles a 4-byte boundary (`within == 3`);
-                    // 2-byte-aligned reads skip the extra memory load entirely.
-                    let at = self.begin_guarded(Some(straddles));
-                    let b = self.cur;
-                    let r = self.s.op(
-                        b,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        self.s.t.res_ret,
-                        139,
-                        &[h, next, iu, mask, align],
-                    );
-                    let f = self.s.m.extract(b, r, 0);
-                    let high = self.as_int(f);
-                    let high = self.s.m.bin(b, Bin::Shl, high, k8);
-                    let high = self.end_guarded(at, &[(high, zero)])[0];
-                    x = self.s.m.bin(self.cur, Bin::Or, x, high);
+                    let f1 = self.s.m.extract(c, r, 1);
+                    let high = self.as_int(f1);
+                    let high = self.s.m.bin(c, Bin::Shl, high, k8);
+                    let high = self.s.m.select(c, straddles, high, zero);
+                    x = self.s.m.bin(c, Bin::Or, x, high);
                 }
-                let c = self.cur;
                 x = self.s.m.bin(c, Bin::And, x, ones);
                 if signed {
                     let up = self.s.m.i32(32 - bits);
