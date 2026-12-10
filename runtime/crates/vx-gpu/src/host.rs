@@ -1505,6 +1505,36 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
 static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// The counters the per-frame recorder (`crate::framerec`) follows, in its
+/// `COUNTERS` order. Most are set back to 0 once a second or every 5 s by
+/// their log lines; the recorder takes a counter lower than before as set
+/// back. Relaxed loads only.
+pub(crate) fn rec_counters() -> [u64; crate::framerec::COUNTERS] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [blocked, in_play] = crate::pipeline::rec_counters();
+    [
+        SUBMISSION_US[0].load(Relaxed),
+        SUBMISSION_US[1].load(Relaxed),
+        PREPARING[0].load(Relaxed),
+        PREPARING[1].load(Relaxed),
+        COPY_BACK[0].load(Relaxed),
+        COPY_BACK[1].load(Relaxed),
+        LATE_STATS[1].load(Relaxed),
+        LATE_STATS[12].load(Relaxed),
+        CARD_CLOCK_US[0].load(Relaxed),
+        STARTED.load(Relaxed),
+        blocked,
+        in_play,
+        crate::draw::drawn(),
+        crate::draw::dropped_now(),
+    ]
+}
+
+/// Bytes queued for the reaper thread now (`crate::framerec`).
+pub(crate) fn reaper_bytes() -> usize {
+    REAPER_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The card's clock, for the frame line of every run, in microseconds since
 /// the last one: how long the card had nothing of ours queued on either
 /// host queue; how much of that while the thread that holds the submission
@@ -14539,6 +14569,8 @@ impl Meter {
     /// Counts a frame at `now`, also allowing the meter's interval boundaries
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
+        // Before the per-second counters below are set back (`crate::framerec`).
+        crate::framerec::frame(now);
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
         }

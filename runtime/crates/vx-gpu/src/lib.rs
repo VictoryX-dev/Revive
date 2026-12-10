@@ -25,6 +25,7 @@ mod texheap;
 mod barriers;
 /// Per-frame present times for the benchmark harness (`VICTORYX_BENCH`).
 pub mod bench_frames;
+pub mod framerec;
 mod byteviews;
 mod pix;
 mod made;

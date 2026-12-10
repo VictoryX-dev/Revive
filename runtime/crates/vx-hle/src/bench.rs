@@ -389,6 +389,75 @@ pub fn builtin_smoke_config() -> BenchConfig {
     }
 }
 
+/// The step's name in the per-frame recording (`vx_gpu::framerec`).
+fn step_label(step: &Step) -> String {
+    match step {
+        Step::Measure { name, .. } | Step::Glide { name, .. } => name.clone(),
+        Step::Hold { name, .. } => format!("hold:{name}"),
+        Step::Teleport { name, .. } => format!("teleport:{name}"),
+        Step::WaitWorld { .. } => "world".to_owned(),
+        Step::FreePlayer { .. } => "free".to_owned(),
+        Step::Wait { .. } => "wait".to_owned(),
+        Step::Press { .. } => "press".to_owned(),
+        Step::Env { .. } => "env".to_owned(),
+        Step::Exit => "exit".to_owned(),
+    }
+}
+
+/// Built-in spike benchmark (`VICTORYX_BENCH=builtin:spikes`): the same
+/// route every run, from a fixed point near the title's start (so the save's
+/// position does not change it): idle, a camera spin, a long fast glide out
+/// and back at street height, a flight out and back at 120 m, a 90 m/s
+/// streaming sprint and a closing idle, about four minutes in the world.
+/// Made for comparing builds on frame-time spikes and 1 % lows, with
+/// `VICTORYX_BENCH_CSV` recording every frame.
+pub fn builtin_spikes_config() -> BenchConfig {
+    let glide = |name: &str, heading_offset: f32, z_offset: f32, speed: f32, seconds: f64| Step::Glide {
+        name: name.to_owned(),
+        start: None,
+        end: None,
+        heading: None,
+        heading_offset,
+        z_offset,
+        speed,
+        seconds: Some(seconds),
+        settle_s: 0.5,
+        measure: true,
+        exit_vehicle: false,
+        nudge_s: 0.0,
+    };
+    BenchConfig {
+        steps: vec![
+            Step::WaitWorld { press_a: true, timeout_s: 180.0, settle_s: 16.0 },
+            Step::Env { hour: Some(12), minute: 0, weather: Some(0) },
+            Step::FreePlayer { exit_vehicle: true, nudge_s: 1.0 },
+            Step::Teleport {
+                name: "start".to_owned(),
+                x: -2353.66,
+                y: -5527.43,
+                z: 7.0,
+                heading: Some(270.0),
+                exit_vehicle: true,
+                nudge_s: 0.0,
+            },
+            Step::Measure { name: "idle".to_owned(), settle_s: 6.0, seconds: 15.0 },
+            Step::Hold {
+                name: "spin".to_owned(),
+                pad: BenchPad { right_x: 1.0, ..BenchPad::default() },
+                seconds: 8.0,
+            },
+            glide("drive_out", 0.0, 2.0, 35.0, 45.0),
+            glide("drive_back", 180.0, 0.0, 35.0, 45.0),
+            glide("fly_out", 90.0, 120.0, 60.0, 30.0),
+            glide("fly_back", 180.0, 0.0, 60.0, 30.0),
+            glide("sprint", 270.0, 10.0, 90.0, 20.0),
+            Step::Measure { name: "idle_end".to_owned(), settle_s: 3.0, seconds: 15.0 },
+            Step::Exit,
+        ],
+        ..BenchConfig::default()
+    }
+}
+
 /// Built-in streaming/driving benchmark (`VICTORYX_BENCH=builtin:cruise`):
 /// measures idle at spawn, then noclip-glides forward at 30 m/s (~67 mph)
 /// for 15 s and glides back for 15 s to stress world streaming.
@@ -1418,6 +1487,9 @@ mod title {
         if trimmed.eq_ignore_ascii_case("builtin:cruise") || trimmed.eq_ignore_ascii_case("cruise") {
             return Ok(builtin_cruise_config());
         }
+        if trimmed.eq_ignore_ascii_case("builtin:spikes") || trimmed.eq_ignore_ascii_case("spikes") {
+            return Ok(builtin_spikes_config());
+        }
         let path = Path::new(trimmed);
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("reading benchmark config '{}': {e}", path.display()))?;
@@ -1493,7 +1565,21 @@ mod title {
         );
         let run_start = Instant::now();
         let mut freed_once = false;
+        // The per-frame recorder (`VICTORYX_BENCH_CSV`, `vx_gpu::framerec`):
+        // from the step after the first wait for the world, every step a
+        // segment of its own.
+        let first_world = cfg.steps.iter().position(|s| matches!(s, Step::WaitWorld { .. }));
+        let mut recording = false;
         for (idx, step) in cfg.steps.iter().enumerate() {
+            if first_world.is_some_and(|w| idx > w) {
+                let label = step_label(step);
+                if recording {
+                    vx_gpu::framerec::segment(&label);
+                } else {
+                    vx_gpu::framerec::start(&label);
+                    recording = true;
+                }
+            }
             match step {
                 Step::WaitWorld { press_a, timeout_s, settle_s } => {
                     tracing::info!(step = idx + 1, press_a, timeout_s, settle_s, "BENCH_STEP: waiting for player in 3D world");
@@ -1832,6 +1918,7 @@ mod title {
                         "BENCH_COMPLETE: flushing caches and exiting cleanly"
                     );
                     clear_pad_state();
+                    vx_gpu::framerec::finish();
                     // What ReVIve's own end of a run does
                     // (`modules::lifecycle`): the pipeline cache saved, then
                     // the process ended (ReVIve: its frame samples and
@@ -1848,6 +1935,7 @@ mod title {
             }
         }
         clear_pad_state();
+        vx_gpu::framerec::finish();
         tracing::info!(
             total_s = format_args!("{:.1}", run_start.elapsed().as_secs_f64()),
             "BENCH_COMPLETE: all steps finished"
