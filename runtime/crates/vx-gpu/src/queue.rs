@@ -450,11 +450,62 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(mut lists, mut order, mut after) => {
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
                         let _released = crate::heapfeed::Released::part();
+                        // Coalesce immediately following `Held::Run` parts separated only by
+                        // already-met `Held::Value` waits that require no stricter cross-queue
+                        // wait than `after[other_hq]`, eliminating redundant `Host::submit`,
+                        // `card_before`, `copyback`, and `ExecuteCommandLists` boundaries.
+                        if crate::host::late() {
+                            // SAFETY: a live queue, as above.
+                            let kind = unsafe { (*(q as *const Queue)).kind };
+                            let hq = crate::queues::for_kind(kind);
+                            let other_hq = 1 - hq;
+                            loop {
+                                let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
+                                let Some(Held::Run(_, _, next_after)) = held.get(waits) else {
+                                    break;
+                                };
+                                if next_after[other_hq] > after[other_hq] {
+                                    break;
+                                }
+                                let mut extra_after = after;
+                                let mut can_merge = true;
+                                for h in &held[..waits] {
+                                    if let Held::Value(w) = h {
+                                        match value_met(w) {
+                                            Some(met_after) if met_after[other_hq] <= extra_after[other_hq] => {
+                                                extra_after[hq] = extra_after[hq].max(met_after[hq]);
+                                            }
+                                            _ => {
+                                                can_merge = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !can_merge {
+                                    break;
+                                }
+                                #[cfg(feature = "diagnostics")]
+                                if waits > 0 {
+                                    crate::copystat::add(crate::copystat::C::PartsTogether, 1);
+                                }
+                                held.drain(..waits);
+                                if let Held::Run(next_lists, next_order, next_after) = held.remove(0) {
+                                    let base = lists.len();
+                                    lists.extend(next_lists);
+                                    order.extend(next_order.into_iter().map(|i| base + i));
+                                    for (a, b) in extra_after.iter_mut().zip(next_after) {
+                                        *a = (*a).max(b);
+                                    }
+                                    after = extra_after;
+                                }
+                            }
+                        }
                         #[cfg(feature = "diagnostics")]
                         crate::capture::op(q, || {
                             format!(
@@ -462,20 +513,6 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                 order.len()
                             )
                         });
-                        // Diagnostics: the part behind this one stands at
-                        // waits that are met already, so the two could have
-                        // been one host submission (one wait for the card,
-                        // each range shaders write compared once).
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                            if waits > 0
-                                && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
-                            {
-                                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                            }
-                        }
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
