@@ -205,7 +205,7 @@ float fmul(float a, float b) { return a * b; }
 float fneg(float a) { return -a; }
 float fmad(float a, float b, float c) { return mad(a, b, c); }
 // v_mul_legacy_f32: 0 times anything is +0 (preserves 0 * Inf/NaN -> 0).
-float mul_legacy(float a, float b) { return (a == 0.0f || b == 0.0f) ? 0.0f : a * b; }
+float mul_legacy(float a, float b) { precise float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
 // v_max_f32 / v_min_f32: -0 orders below +0.
 float vmax(float a, float b)
 {

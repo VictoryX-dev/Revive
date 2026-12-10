@@ -296,6 +296,21 @@ impl Pending {
         }
     }
 
+    /// Fast-skip a disk-warmed pipeline directly from `listed()` only if it has
+    /// neither been asked for nor queued/started by a concurrent `created()`.
+    /// Checking `queue_state == NOT_QUEUED` under `QUEUE` prevents clobbering a
+    /// `QUEUED`/`MAKING` pipeline (which would leak `WAITING`/`HOLD_WAITING`).
+    pub(super) fn skip_if_unqueued(&self) -> bool {
+        let _queue = QUEUE.lock();
+        if self.asked.load(Ordering::Relaxed) != u64::MAX
+            || self.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+        {
+            return false;
+        }
+        self.warmed.store(true, Ordering::Relaxed);
+        true
+    }
+
     /// Leaves a disk-warmed pipeline available to be queued by its first
     /// draw. An ask racing the warmup observes this change under QUEUE.
     pub(super) fn release_if_unasked(&self, keep_resident: bool) -> bool {
@@ -1679,7 +1694,7 @@ fn listed() {
                 && p.asked.load(Ordering::Relaxed) == u64::MAX
                 && super::manifest::expected_bytes(p.key())
                     .is_some_and(|name| super::blobs::on_disk_bytes(&name))
-                && p.release_if_unasked(false);
+                && p.skip_if_unqueued();
             if is_fast_skipped {
                 super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
                 super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -2240,6 +2255,19 @@ fn worker_count() -> (usize, usize) {
             while_held,
             logical,
             "host pipeline workers: AMD default capped at 8 in play (amdxc64 compiler crashes, issue #208), not while the title is held; VICTORYX_PRELOAD_THREADS wins"
+        );
+    } else if asked.is_none() && nvidia_host() {
+        // NVIDIA's compiler (`nvwgf2umx.dll` / `ptxas`) has a larger per-thread
+        // memory footprint; keep hold-phase workers within the steady RAM cap
+        // (and <= 16) by default to avoid commit exhaustion / driver hangs.
+        let cap = memory_cap(ram_gib).min(16);
+        workers = workers.min(cap);
+        while_held = while_held.min(cap).max(workers);
+        tracing::info!(
+            workers,
+            while_held,
+            logical,
+            "host pipeline workers: NVIDIA default capped within steady RAM limit (<= 16); VICTORYX_PRELOAD_THREADS wins"
         );
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
@@ -2834,6 +2862,11 @@ fn amd_host() -> bool {
     *AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()))
 }
 
+fn nvidia_host() -> bool {
+    static NVIDIA: OnceLock<bool> = OnceLock::new();
+    *NVIDIA.get_or_init(|| crate::host::host().is_some_and(|h| h.is_discrete_nvidia()))
+}
+
 /// What a warm-bad entry depends on besides the title: the translator with
 /// its settings, the crate build, the host vendor and its driver's version.
 /// A translator or driver update retries guarded pipelines automatically;
@@ -3355,6 +3388,34 @@ mod tests {
         assert_eq!(commit.headroom(), 4 << 30);
         let over_limit = SystemCommit { used: 65 << 30, ..commit };
         assert_eq!(over_limit.headroom(), 0);
+    }
+
+    #[test]
+    fn skip_if_unqueued_refuses_queued_and_making_pipelines() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        // Queued by a concurrent `created()`: must NOT clobber queue_state or set warmed.
+        p.queue_state.store(QUEUED, Ordering::Relaxed);
+        assert!(!p.skip_if_unqueued());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), QUEUED);
+        assert!(!p.warmed.load(Ordering::Relaxed));
+
+        // Being compiled by a worker: must NOT reset queue_state.
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!p.skip_if_unqueued());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+        assert!(!p.warmed.load(Ordering::Relaxed));
+
+        // Already asked for: must NOT skip even if NOT_QUEUED.
+        p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        p.asked.store(0, Ordering::Relaxed);
+        assert!(!p.skip_if_unqueued());
+        assert!(!p.warmed.load(Ordering::Relaxed));
+
+        // Unasked AND NOT_QUEUED: fast-skip succeeds cleanly.
+        p.asked.store(u64::MAX, Ordering::Relaxed);
+        assert!(p.skip_if_unqueued());
+        assert!(p.warmed.load(Ordering::Relaxed));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
     }
 
     #[test]

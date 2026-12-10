@@ -282,10 +282,9 @@ pub(crate) fn share_pool() -> bool {
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): 16 GiB covers 8–16 GB cards whose live Windows DXGI
-/// budget can drop to 10–14 GB under desktop/driver load, saving ~1.0–1.6 GB
-/// of VRAM without per-frame GPU cost.
-const SHARE_UNDER: u64 = 16 << 30;
+/// ([`share_pool`]): kept at 10 GiB so 16 GB GPUs (whose live DXGI budget can
+/// sit at 13–15 GiB) avoid Tier-2 RT/DS/buffer aliasing hazards.
+const SHARE_UNDER: u64 = 10 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);

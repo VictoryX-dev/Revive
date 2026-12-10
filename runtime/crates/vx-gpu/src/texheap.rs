@@ -123,7 +123,13 @@ pub(crate) fn probe_tight_buffer_align(device: &ID3D12Device) -> Option<u64> {
     if info.SizeInBytes == u64::MAX || info.Alignment == 0 || info.Alignment > 4096 || info.SizeInBytes > 4096 {
         return None;
     }
-    Some(info.Alignment.max(512))
+    // Never return a placement stride smaller than the driver's reported
+    // allocation size (otherwise back-to-back placed buffers would overlap).
+    let stride = info.Alignment.max(info.SizeInBytes).max(512);
+    if stride > 4096 {
+        return None;
+    }
+    Some(stride)
 }
 
 /// Cached tight-aligned buffer placement alignment for the host device.
@@ -269,7 +275,9 @@ fn query_alloc_info(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option
         }
     }
     let eligible_tight = desc.Alignment == 0
+        && desc.SampleDesc.Count == 1
         && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && (desc.Flags & rt_or_ds).0 == 0
         && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER).0 == 0
         && desc.Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE
         && desc.Layout != D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
