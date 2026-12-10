@@ -1433,3 +1433,10 @@ mod tests {
         );
     }
 }
+
+/// Nanoseconds in the system's commits and decommits, and hand-outs refused
+/// for the budget or for room, since the last pager line (`crate::framerec`).
+pub(crate) fn rec_counters() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [FRAME[SYSTEM_NS].load(Relaxed), FRAME[REFUSED_BUDGET_BYTES].load(Relaxed) + FRAME[REFUSED_ROOM_BYTES].load(Relaxed)]
+}

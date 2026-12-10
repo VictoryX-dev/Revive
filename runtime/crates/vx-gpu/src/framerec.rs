@@ -26,7 +26,7 @@ use std::time::Instant;
 const CAPACITY: usize = 1 << 18;
 
 /// The counters of `host::rec_counters`, in its order.
-pub(crate) const COUNTERS: usize = 14;
+pub(crate) const COUNTERS: usize = 26;
 /// Their CSV columns, and the scale from the counter's unit to the column's:
 /// microseconds to ms, bytes to MB, or counts as they are.
 const COLUMNS: [(&str, f64); COUNTERS] = [
@@ -44,6 +44,22 @@ const COLUMNS: [(&str, f64); COUNTERS] = [
     ("pso_in_play", 1.0),
     ("draws", 1.0),
     ("dropped_draws", 1.0),
+    // Settles' waits for the card by why they settled (`host`'s `WHY_` places).
+    ("settle_sync_ms", 1e-3),
+    ("settle_value_ms", 1e-3),
+    ("settle_stale_ms", 1e-3),
+    ("settle_read_ms", 1e-3),
+    ("settle_run_ms", 1e-3),
+    ("settle_most_ms", 1e-3),
+    ("settle_fence_ms", 1e-3),
+    // Waits to take the queues' releasing lock (at the title's presents too).
+    ("release_wait_ms", 1e-3),
+    // Changes of title memory's mapping, and their waits for reads in place.
+    ("remaps", 1.0),
+    ("remap_wait_ms", 1e-3),
+    // The pager: the system's commits and decommits, hand-outs refused.
+    ("pager_sys_ms", 1e-6),
+    ("pager_refused_mb", 1e-6),
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -116,7 +132,67 @@ pub fn start(first_segment: &str) {
     SEGMENT.store(0, Relaxed);
     OVERFLOWED.store(0, Relaxed);
     ON.store(true, Relaxed);
+    drop(s);
+    start_wait_sampler();
     tracing::info!(first_segment, "BENCH_RECORD_START: recording every frame (VICTORYX_BENCH_CSV)");
+}
+
+/// A wait of one of our threads, as the sampler saw it: when it began (ms
+/// from [`start`]), how long it lasted, the thread, what it waited for
+/// (`crate::stall`'s `Doing`) and its argument (an address or a number).
+#[derive(Clone, Copy)]
+struct Wait {
+    at_ms: f64,
+    ms: f64,
+    thread: u32,
+    what: u32,
+    arg: u64,
+}
+
+/// Waits shorter than this are not kept.
+const WAIT_KEPT_MS: f64 = 8.0;
+static WAITS: Mutex<Vec<Wait>> = Mutex::new(Vec::new());
+static SAMPLER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+/// While recording, every 2 ms: which of our threads wait, and for what
+/// (`crate::stall`'s slots); a wait seen for [`WAIT_KEPT_MS`] or longer is
+/// kept, with its own clock (the slots' time is coarse, 100 ms).
+fn start_wait_sampler() {
+    WAITS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let started = state().started.unwrap_or_else(Instant::now);
+    let spawned = std::thread::Builder::new().name("vx-bench-waits".to_owned()).spawn(move || {
+        let mut now_waiting: Vec<(u32, u32, u64)> = Vec::with_capacity(64);
+        let mut open: std::collections::HashMap<(u32, u32, u64), Instant> = std::collections::HashMap::new();
+        while ON.load(Relaxed) {
+            let now = Instant::now();
+            crate::stall::waits_now(&mut now_waiting);
+            for key in &now_waiting {
+                open.entry(*key).or_insert(now);
+            }
+            let mut ended = Vec::new();
+            open.retain(|key, since| {
+                if now_waiting.contains(key) {
+                    return true;
+                }
+                ended.push((*key, *since));
+                false
+            });
+            for ((thread, what, arg), since) in ended {
+                let ms = now.saturating_duration_since(since).as_secs_f64() * 1e3;
+                if ms >= WAIT_KEPT_MS {
+                    let at_ms = since.saturating_duration_since(started).as_secs_f64() * 1e3;
+                    let mut waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+                    if waits.len() < 1 << 20 {
+                        waits.push(Wait { at_ms, ms, thread, what, arg });
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    });
+    if let Ok(handle) = spawned {
+        *SAMPLER.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
 }
 
 /// The frames from now on belong to the run's step `name`.
@@ -188,6 +264,17 @@ pub fn finish() {
         return;
     }
     let Some(path) = target() else { return };
+    if let Some(sampler) = SAMPLER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = sampler.join();
+    }
+    let waits = std::mem::take(&mut *WAITS.lock().unwrap_or_else(|e| e.into_inner()));
+    let waits_path = path.with_file_name(format!(
+        "{}-waits.csv",
+        path.file_stem().map_or_else(|| "frames".into(), |s| s.to_string_lossy())
+    ));
+    if let Err(e) = write_waits(&waits_path, &waits) {
+        tracing::warn!(path = %waits_path.display(), error = %e, "BENCH_RECORD_FAILED (waits)");
+    }
     let (rows, segments) = {
         let mut s = state();
         (std::mem::take(&mut s.rows), std::mem::take(&mut s.segments))
@@ -201,6 +288,23 @@ pub fn finish() {
         ),
         Err(e) => tracing::warn!(path = %path.display(), error = %e, "BENCH_RECORD_FAILED"),
     }
+}
+
+fn write_waits(path: &std::path::Path, waits: &[Wait]) -> std::io::Result<()> {
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    writeln!(out, "t_ms,wait_ms,thread,what,arg")?;
+    for w in waits {
+        writeln!(
+            out,
+            "{:.1},{:.1},{},{},{:#x}",
+            w.at_ms,
+            w.ms,
+            w.thread,
+            crate::stall::doing_name(w.what),
+            w.arg
+        )?;
+    }
+    out.flush()
 }
 
 fn write_csv(path: &std::path::Path, rows: &[Row], segments: &[String]) -> std::io::Result<()> {

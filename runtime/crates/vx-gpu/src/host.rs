@@ -1506,6 +1506,7 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 pub(crate) fn rec_counters() -> [u64; crate::framerec::COUNTERS] {
     use std::sync::atomic::Ordering::Relaxed;
     let [blocked, in_play] = crate::pipeline::rec_counters();
+    let pager = crate::pager::rec_counters();
     [
         SUBMISSION_US[0].load(Relaxed),
         SUBMISSION_US[1].load(Relaxed),
@@ -1521,6 +1522,18 @@ pub(crate) fn rec_counters() -> [u64; crate::framerec::COUNTERS] {
         in_play,
         crate::draw::drawn(),
         crate::draw::dropped_now(),
+        LATE_WAITED[WHY_SYNC].load(Relaxed),
+        LATE_WAITED[WHY_VALUE].load(Relaxed),
+        LATE_WAITED[WHY_STALE].load(Relaxed),
+        LATE_WAITED[WHY_READ].load(Relaxed),
+        LATE_WAITED[WHY_RUN].load(Relaxed),
+        LATE_WAITED[WHY_MOST].load(Relaxed),
+        LATE_WAITED[WHY_FENCE].load(Relaxed),
+        crate::queue::release_waited_us(),
+        crate::watch::REMAPS[0].load(Relaxed),
+        crate::watch::REMAPS[1].load(Relaxed),
+        pager[0],
+        pager[1],
     ]
 }
 

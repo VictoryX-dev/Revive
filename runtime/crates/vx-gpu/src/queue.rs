@@ -1880,3 +1880,9 @@ mod tests {
         assert!(asked.elapsed() < Duration::from_secs(2));
     }
 }
+
+/// Microseconds waited to take the releasing lock since the last frame-rate
+/// line, all `Releaser`s together (`crate::framerec`).
+pub(crate) fn release_waited_us() -> u64 {
+    RELEASE_WAITED.iter().map(|w| w.load(std::sync::atomic::Ordering::Relaxed)).sum()
+}
