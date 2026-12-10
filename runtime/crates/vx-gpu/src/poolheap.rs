@@ -56,9 +56,11 @@
 //! is reserved by asking: a copy made and let go unused (another thread's
 //! was stored first) leaves nothing behind.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use parking_lot::{Mutex, MutexGuard};
+use rustc_hash::FxHashMap;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -98,7 +100,7 @@ struct Layout {
     /// (`crate::regions::pool_placements`).
     placement: u64,
     heaps: Vec<ID3D12Heap>,
-    places: HashMap<usize, Place>,
+    places: FxHashMap<usize, Place>,
 }
 
 #[derive(Default)]
@@ -115,8 +117,8 @@ unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-fn state() -> std::sync::MutexGuard<'static, Option<State>> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+fn state() -> MutexGuard<'static, Option<State>> {
+    STATE.lock()
 }
 
 // Since the start.
@@ -314,7 +316,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let mut ones: Vec<One> = Vec::new();
-    let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    let mut by_page: FxHashMap<[usize; 2], Vec<usize>> = FxHashMap::default();
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
         let mut any = false;

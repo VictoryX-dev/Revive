@@ -6,7 +6,9 @@
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Term, V, fmf, pred};
@@ -110,8 +112,8 @@ enum Stop {
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = vx_tracy::zone!("shader: lower");
     let fixed = Fixed::new(parts);
-    let mut bad = HashMap::new();
-    let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut bad = HashMap::default();
+    let (mut ask, mut together, mut wavewise) = (HashSet::default(), HashSet::default(), HashSet::default());
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
@@ -237,11 +239,11 @@ pub(super) struct Readers {
 impl Readers {
     fn of(p: &Program, res: &Resources) -> Self {
         let mut r = Readers {
-            phis: HashMap::new(),
-            insts: HashMap::new(),
-            taken: HashMap::new(),
-            loaded_uses: HashMap::new(),
-            sampler_loads: HashSet::new(),
+            phis: HashMap::default(),
+            insts: HashMap::default(),
+            taken: HashMap::default(),
+            loaded_uses: HashMap::default(),
+            sampler_loads: HashSet::default(),
         };
         for (b, block) in p.blocks.iter().enumerate() {
             for phi in &block.phis {
@@ -281,11 +283,11 @@ impl Readers {
     #[cfg(test)]
     pub(super) fn from_program(p: &Program) -> Self {
         let mut r = Readers {
-            phis: HashMap::new(),
-            insts: HashMap::new(),
-            taken: HashMap::new(),
-            loaded_uses: HashMap::new(),
-            sampler_loads: HashSet::new(),
+            phis: HashMap::default(),
+            insts: HashMap::default(),
+            taken: HashMap::default(),
+            loaded_uses: HashMap::default(),
+            sampler_loads: HashSet::default(),
         };
         for (b, block) in p.blocks.iter().enumerate() {
             for phi in &block.phis {
@@ -323,13 +325,15 @@ struct Fixed<'a> {
     every: Option<Vec<bool>>,
     left: Vec<crate::ir::Left>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
-    writes_uavs: bool,
+    /// `s_barrier` sites that can actually synchronize a prior UAV write with a
+    /// subsequent memory read/write/atomic along CFG paths (including loops).
+    uav_barriers: HashSet<Site>,
 }
 
 impl<'a> Fixed<'a> {
     fn new(x: &'a Parts<'a>) -> Self {
         let p = x.p;
-        let mut phi_at = HashMap::new();
+        let mut phi_at = HashMap::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, phi) in block.phis.iter().enumerate() {
                 phi_at.insert(phi.value, (b, i));
@@ -386,10 +390,7 @@ impl<'a> Fixed<'a> {
             whole_blocks,
             left: if crate::ir::gone_on() { left } else { Vec::new() },
             half_outputs: half_outputs(&x.native.io, &x.outputs),
-            writes_uavs: p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                    && (i.name().contains("store") || i.name().contains("atomic"))
-            }),
+            uav_barriers: analyze_uav_barriers(p),
         }
     }
 
@@ -399,16 +400,174 @@ impl<'a> Fixed<'a> {
     }
 }
 
+/// Whether `i` writes to a non-scratch UAV or global memory resource.
+fn is_uav_write(i: &Inst) -> bool {
+    let name = i.name();
+    matches!(
+        i.fields,
+        Fields::Image { .. }
+            | Fields::Buffer { .. }
+            | Fields::Flat { .. }
+            | Fields::Smem { .. }
+    ) && (name.contains("store") || name.contains("atomic"))
+        && !name.contains("scratch")
+}
+
+/// Whether `i` performs a non-scratch memory access (read or write) that could observe a prior
+/// UAV write across threads after an `s_barrier`.
+fn is_mem_after_barrier(i: &Inst) -> bool {
+    let name = i.name();
+    if name.contains("scratch") {
+        return false;
+    }
+    matches!(
+        i.fields,
+        Fields::Image { .. }
+            | Fields::Buffer { .. }
+            | Fields::Flat { .. }
+            | Fields::Smem { .. }
+    ) && (name.contains("load")
+        || name.contains("store")
+        || name.contains("atomic")
+        || name.contains("sample")
+        || name.contains("gather"))
+}
+
+/// Returns the set of `s_barrier` sites in `p` that need a global UAV memory fence
+/// (`UAVFenceGlobal` + `globallycoherent` UAVs): those reachable from a prior UAV write along
+/// some CFG path and from which a subsequent memory access is reachable along some CFG path
+/// (including loop-carried paths). Pure LDS-only barriers (e.g., SRV loads -> LDS -> `s_barrier`
+/// -> LDS -> final UAV store) are omitted so they emit only `SyncThreadGroup | GroupSharedMemoryFence`
+/// and leave UAVs non-coherent for L1/L0 cacheability.
+fn analyze_uav_barriers(p: &Program) -> HashSet<Site> {
+    let n = p.blocks.len();
+    if n == 0 {
+        return HashSet::default();
+    }
+    // Fast pre-scan: most shaders (all graphics stages and many compute shaders)
+    // contain no `s_barrier` at all; checking the `Sopp` encoding tag avoids
+    // mnemonic lookups on every ALU/memory instruction.
+    let mut has_barrier = vec![false; n];
+    let mut any_barrier = false;
+    for (b, block) in p.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if matches!(inst.fields, Fields::Sopp { .. }) && inst.name() == "s_barrier" {
+                has_barrier[b] = true;
+                any_barrier = true;
+                break;
+            }
+        }
+    }
+    if !any_barrier {
+        return HashSet::default();
+    }
+    let mut block_writes = vec![false; n];
+    let mut block_mem = vec![false; n];
+    let mut any_write = false;
+    for (b, block) in p.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if !matches!(
+                inst.fields,
+                Fields::Image { .. }
+                    | Fields::Buffer { .. }
+                    | Fields::Flat { .. }
+                    | Fields::Smem { .. }
+            ) {
+                continue;
+            }
+            if is_uav_write(inst) {
+                block_writes[b] = true;
+                any_write = true;
+            }
+            if is_mem_after_barrier(inst) {
+                block_mem[b] = true;
+            }
+        }
+    }
+    if !any_write {
+        return HashSet::default();
+    }
+
+    // Forward reachability: blocks whose entry is reachable after at least one UAV write.
+    let mut write_reaches_in = vec![false; n];
+    let mut queue = std::collections::VecDeque::new();
+    for b in 0..n {
+        if block_writes[b] {
+            for succ in p.blocks[b].exit.successors() {
+                if !write_reaches_in[succ] {
+                    write_reaches_in[succ] = true;
+                    queue.push_back(succ);
+                }
+            }
+        }
+    }
+    while let Some(b) = queue.pop_front() {
+        for succ in p.blocks[b].exit.successors() {
+            if !write_reaches_in[succ] {
+                write_reaches_in[succ] = true;
+                queue.push_back(succ);
+            }
+        }
+    }
+
+    // Backward reachability: blocks whose exit can reach at least one memory access.
+    let mut mem_after_out = vec![false; n];
+    for b in 0..n {
+        if block_mem[b] {
+            for &pred in &p.blocks[b].preds {
+                if !mem_after_out[pred] {
+                    mem_after_out[pred] = true;
+                    queue.push_back(pred);
+                }
+            }
+        }
+    }
+    while let Some(b) = queue.pop_front() {
+        for &pred in &p.blocks[b].preds {
+            if !mem_after_out[pred] {
+                mem_after_out[pred] = true;
+                queue.push_back(pred);
+            }
+        }
+    }
+
+    let mut needed = HashSet::default();
+    let mut write_before = Vec::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        if !has_barrier[b] {
+            continue;
+        }
+        write_before.clear();
+        write_before.resize(block.insts.len(), false);
+        let mut seen_write = write_reaches_in[b];
+        for (i, inst) in block.insts.iter().enumerate() {
+            if inst.name() == "s_barrier" {
+                write_before[i] = seen_write;
+            }
+            if is_uav_write(inst) {
+                seen_write = true;
+            }
+        }
+        let mut seen_mem = mem_after_out[b];
+        for (i, inst) in block.insts.iter().enumerate().rev() {
+            if inst.name() == "s_barrier" && write_before[i] && seen_mem {
+                needed.insert((b, i));
+            }
+            if is_mem_after_barrier(inst) {
+                seen_mem = true;
+            }
+        }
+    }
+    needed
+}
+
 /// Conditions [`Lower::live_edges`] keeps on its way back from a join (the last ones).
 const MAX_KNOWN: usize = 4;
 
 /// The sets of conditions [`Lower::live_edges`] has walked back from each join with, each
 /// sorted and without repeats (`None` past its end).
 struct Walked<C> {
-    sets: HashSet<
-        (Value, [Option<C>; MAX_KNOWN]),
-        std::hash::BuildHasherDefault<super::bitcode::FxHasher>,
-    >,
+    sets: HashSet<(Value, [Option<C>; MAX_KNOWN])>,
 }
 
 impl<C> Default for Walked<C> {
@@ -560,8 +719,9 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
-    /// The program writes UAVs: barriers fence them too.
-    writes_uavs: bool,
+    /// `s_barrier` sites that require `UAVFenceGlobal` (`bit 1`): precomputed
+    /// by forward/backward CFG reachability in [`analyze_uav_barriers`].
+    uav_barriers: &'a HashSet<Site>,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -1146,7 +1306,7 @@ pub(super) fn scalar_escapes(p: &Program, st: &Structured) -> Option<Vec<(usize,
         Reg::Scc => !st.scc_some.contains_key(&v),
         _ => false,
     };
-    let mut def: HashMap<Value, usize> = HashMap::new();
+    let mut def: HashMap<Value, usize> = HashMap::default();
     for (b, block) in p.blocks.iter().enumerate() {
         for phi in &block.phis {
             if scalar(phi.reg, phi.value) {
@@ -1281,7 +1441,7 @@ fn need(block: usize) {
 /// run (no lane branch can have split the arriving lanes); loop-carried values never do.
 pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let mut same: HashSet<Value> = HashSet::new();
+    let mut same: HashSet<Value> = HashSet::default();
     for b in crate::ir::reverse_postorder(&p.blocks) {
         let block = &p.blocks[b];
         let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
@@ -1393,7 +1553,7 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
     // VGPR or a lane mask gives back to a scalar is a first lane, a lane or a ballot)
     let scalar = |r: Reg| matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1);
     let mut tainted: HashSet<Value> = per_lane.iter().copied().collect();
-    let mut def: HashMap<Value, usize> = HashMap::new();
+    let mut def: HashMap<Value, usize> = HashMap::default();
     for (b, block) in p.blocks.iter().enumerate() {
         def.extend(block.phis.iter().map(|phi| (phi.value, b)));
         def.extend(block.insts.iter().flat_map(|i| i.writes.iter().map(move |w| (w.1, b))));
@@ -1463,7 +1623,7 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
         })
     };
     let sections: Vec<_> = (0..n).map(|b| super::wave::sections(p, b)).collect();
-    let mut sites: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+    let mut sites: HashMap<Value, Vec<(usize, usize)>> = HashMap::default();
     let mut out = Made::default();
     let order = crate::ir::reverse_postorder(&p.blocks);
     let mut changed = true;
@@ -1777,7 +1937,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     let pass = |kind: &mut HashMap<Value, Wave>, firsts: &mut HashSet<Value>, check: bool| -> Result<(), (usize, Why)> {
         // Values a guarded write made plain in its own lanes only, with the block and the
         // guard: the lanes outside the guard keep a wave-dependent old value.
-        let mut own: HashMap<Value, (usize, Bool)> = HashMap::new();
+        let mut own: HashMap<Value, (usize, Bool)> = HashMap::default();
         for &b in &order {
             let block = &p.blocks[b];
             for phi in &block.phis {
@@ -1910,8 +2070,8 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
         }
         Ok(())
     };
-    let mut kind: HashMap<Value, Wave> = HashMap::new();
-    let mut firsts: HashSet<Value> = HashSet::new();
+    let mut kind: HashMap<Value, Wave> = HashMap::default();
+    let mut firsts: HashSet<Value> = HashSet::default();
     // to a fixpoint (values carried around loops), then once more to say what is wrong
     let mut settled = false;
     for _ in 0..16 {
@@ -2006,7 +2166,7 @@ fn lds_meetings(
         }
     }
     let halves = lane.map(|v| half_atoms(p, v));
-    let mut memo: HashMap<(Bool, Atom), bool> = HashMap::new();
+    let mut memo: HashMap<(Bool, Atom), bool> = HashMap::default();
     for r in (0..n).filter(|&r| reads[r] && writes[r]) {
         // the region's one block, between a branch of an all-lane block and that branch's
         // other way
@@ -2172,7 +2332,7 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
             break;
         }
     }
-    let mut left = LdsLeft { reads: HashSet::new(), start: vec![false; n], exit: vec![false; n] };
+    let mut left = LdsLeft { reads: HashSet::default(), start: vec![false; n], exit: vec![false; n] };
     for b in 0..n {
         walk(b, dirty_in[b], Some(&mut left));
     }
@@ -2268,7 +2428,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
     // the lane's own bit of it.
     // shortcut: masks only selects read (`v_cndmask_b32`, carries in) are not followed; such
     // a program still stops with "a constant lane mask" or "an opaque lane mask".
-    let (mut seen, mut joins) = (HashSet::new(), HashSet::new());
+    let (mut seen, mut joins) = (HashSet::default(), HashSet::default());
     while let Some(g) = work.pop() {
         if !seen.insert(g) {
             continue;
@@ -2731,7 +2891,7 @@ fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Opti
     let entries = match io {
         StageIo::Vs { outputs, .. } => outputs,
         StageIo::Ms(ms) => &ms.outputs,
-        _ => return HashMap::new(),
+        _ => return HashMap::default(),
     };
     let per_vertex = || entries.iter().filter(|o| o.param & 0x80 == 0);
     let mut free: Vec<u8> = outputs
@@ -2766,7 +2926,7 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
         inputs: entries, ..
     } = io
     else {
-        return HashMap::new();
+        return HashMap::default();
     };
     let packed = || entries.iter().filter(|i| i.fp16 && i.pack2);
     let mut free: Vec<u8> = inputs
@@ -2780,7 +2940,7 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     free.dedup();
     let mut missing: Vec<_> = packed().filter(|i| i.row2 == i.row).collect();
     missing.sort_by_key(|i| i.row);
-    let mut partners = HashMap::new();
+    let mut partners = HashMap::default();
     for i in missing {
         if let Some(k) = free.iter().position(|&r| r > i.row) {
             partners.insert(i.row, free.remove(k));
@@ -2850,24 +3010,16 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
-        });
-        // A compute program whose threads hand each other data through memory across its group
-        // barriers (writes and reads of views, `s_barrier`): mark its UAVs globally coherent.
+        // A compute program whose threads hand each other data through UAV memory across a
+        // group barrier (`UAV write -> s_barrier -> memory load/store/atomic`, including
+        // loop-carried paths): mark its UAVs globally coherent on AMD hosts.
         // The console runs a group on one CU (shared vector cache); an AMD RDNA host runs it
         // on a WGP (two CUs with separate caches), where a read after the barrier can observe
         // stale bytes rewritten by the other CU (tearing NPC mouths in `0aa7934094794dbf`,
-        // #1119). On for AMD hosts; `VICTORYX_COHERENT_VIEWS=0`/`1` forces it. (Ported from
-        // blueoutpost/CNF-VictoryX-linux-amd.)
+        // #1119). Pure SRV-read + LDS + final-UAV-write shaders have no UAV write reaching
+        // any `s_barrier` and keep full RDNA L0 vector caching.
         if matches!(x.native.stage, HwStage::Cs)
-            && writes_uavs
-            && insts().any(|i| i.name() == "s_barrier")
-            && insts().any(|i| {
-                matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                    && i.name().contains("load")
-            })
+            && !fixed.uav_barriers.is_empty()
             && coherent_views_enabled()
         {
             s.coherent_views = true;
@@ -3060,7 +3212,7 @@ impl<'a> Lower<'a> {
                 s.wave_size = Some(wave);
             }
         }
-        let mut no_barrier = HashSet::new();
+        let mut no_barrier = HashSet::default();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
@@ -3129,21 +3281,21 @@ impl<'a> Lower<'a> {
             s,
             x,
             bad,
-            lane_fail: HashMap::new(),
-            vals: HashMap::new(),
-            floats: HashMap::new(),
+            lane_fail: HashMap::default(),
+            vals: HashMap::default(),
+            floats: HashMap::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
-            bools: HashMap::new(),
+            bools: HashMap::default(),
             reordered: Reordered::new(&x.st.bools),
-            lane_bits: HashMap::new(),
+            lane_bits: HashMap::default(),
             phi_at: &fixed.phi_at,
             readers: &fixed.readers,
-            mask_phis: HashMap::new(),
+            mask_phis: HashMap::default(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
-            read_phis: HashSet::new(),
-            stale: HashSet::new(),
+            read_phis: HashSet::default(),
+            stale: HashSet::default(),
             params: &fixed.params,
             user_data: None,
             user_reads: BTreeMap::new(),
@@ -3157,15 +3309,15 @@ impl<'a> Lower<'a> {
             scalar: &fixed.scalar,
             exports: &fixed.exports,
             interps: &fixed.interps,
-            handles: HashMap::new(),
-            strides: HashMap::new(),
-            shifts: HashMap::new(),
-            constants: HashMap::new(),
-            edges: HashMap::new(),
+            handles: HashMap::default(),
+            strides: HashMap::default(),
+            shifts: HashMap::default(),
+            constants: HashMap::default(),
+            edges: HashMap::default(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
-            writes_uavs: fixed.writes_uavs,
+            uav_barriers: &fixed.uav_barriers,
             src0: None,
             console_lanes,
             split_lds,
@@ -3177,14 +3329,14 @@ impl<'a> Lower<'a> {
             local_any: LOCAL_ANY.get(),
             uniform: match &exchange {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
-                _ => HashSet::new(),
+                _ => HashSet::default(),
             },
             whole_blocks: &fixed.whole_blocks,
-            joined_alike_memo: std::cell::RefCell::new(HashMap::new()),
+            joined_alike_memo: std::cell::RefCell::new(HashMap::default()),
             split_join_needed: std::cell::Cell::new(false),
             alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
-            lane_batch: HashMap::new(),
+            lane_batch: HashMap::default(),
             own_bits,
             exchange,
             clane: None,
@@ -3200,49 +3352,49 @@ impl<'a> Lower<'a> {
                 _ => MaskData::None,
             },
             mask_ok: false,
-            ballots: HashMap::new(),
-            balloting: HashSet::new(),
+            ballots: HashMap::default(),
+            balloting: HashSet::default(),
             def_block: &fixed.def_block,
             cur_ir: 0,
             cur_site: (0, 0),
             made_of,
-            made: HashMap::new(),
+            made: HashMap::default(),
             made_phis: Vec::new(),
             unguarded: false,
             cur_inst: 0,
             scalars,
-            free: HashMap::new(),
+            free: HashMap::default(),
             free_on: false,
             free_phis: Vec::new(),
-            free_bits: HashSet::new(),
-            sections: HashMap::new(),
-            section_out: HashSet::new(),
+            free_bits: HashSet::default(),
+            sections: HashMap::default(),
+            section_out: HashSet::default(),
             code_table: None,
-            counters: HashMap::new(),
-            latch_next: HashMap::new(),
+            counters: HashMap::default(),
+            latch_next: HashMap::default(),
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
             every: &fixed.every,
-            quad_live: HashMap::new(),
-            quad_live_on: HashSet::new(),
+            quad_live: HashMap::default(),
+            quad_live_on: HashSet::default(),
             quad_whole: None,
             quad_pos: None,
             quad_every: None,
             left: &fixed.left,
             inner: vec![None; p.blocks.len()],
             ways: Vec::new(),
-            gone: HashMap::new(),
+            gone: HashMap::default(),
             ask,
             together,
             wavewise,
             gone_slot,
             gone_own: None,
             span: None,
-            live_guards: HashMap::new(),
+            live_guards: HashMap::default(),
             round16: &fixed.round16,
             mode16: Some(0),
-            ray_queries: HashMap::new(),
+            ray_queries: HashMap::default(),
         }
     }
 
@@ -3428,7 +3580,7 @@ impl<'a> Lower<'a> {
     /// Finds the whole-wave sections and the values they leave.
     fn find_sections(&mut self) {
         let p = self.x.p;
-        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
+        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::default();
         for b in 0..p.blocks.len() {
             let found = super::wave::sections(p, b);
             for (&start, sec) in &found {
@@ -7710,15 +7862,10 @@ impl<'a> Lower<'a> {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
-                // Thread-group sync with a shared-memory fence, and a UAV
-                // fence when the program writes UAVs (the waits before an
-                // s_barrier make those writes visible on the console).
-                // Every one waits for the group (bit 0). A wait that some
-                // thread of the group never reaches is undefined on the
-                // host, and NVIDIA's waits for every thread; the console's
-                // barrier is the wave's, and a wave that ended is not
-                // waited for.
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                // Thread-group sync with a shared-memory fence, plus `UAVFenceGlobal`
+                // (`bit 1`) only on barriers reachable from a prior UAV write that can
+                // reach a subsequent memory load/store/atomic (including across loops).
+                let mode = if self.uav_barriers.contains(&(b, i)) { 1 | 2 | 8 } else { 1 | 8 };
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -8647,7 +8794,7 @@ impl<'a> Lower<'a> {
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
-            let mut rows: HashMap<u32, V> = HashMap::new();
+            let mut rows: HashMap<u32, V> = HashMap::default();
             for k in 0..count {
                 let x = match constant {
                     Some(base) => {
@@ -8674,7 +8821,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
-        let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut rows: HashMap<u32, V> = HashMap::default();
         for k in 0..count {
             let x = match constant {
                 Some(base) => {
@@ -9615,7 +9762,7 @@ impl<'a> Lower<'a> {
             return Ok(true);
         }
         let mut preds = Vec::new();
-        let mut visited: HashSet<*const Source> = HashSet::new();
+        let mut visited: HashSet<*const Source> = HashSet::default();
         fn split_preds_dag(
             p: &Program,
             whole: Option<&[bool]>,
@@ -9711,7 +9858,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let none = HashSet::new();
+        let none = HashSet::default();
         let takes = r.taken.get(&site).unwrap_or(&none);
         values.iter().flat_map(|v| r.insts.get(v).into_iter().flatten()).any(|&(b, i)| {
             let at = &p.blocks[b].insts[i];
@@ -13955,7 +14102,7 @@ impl<'a> Lower<'a> {
         }
         let p = self.x.p;
         let r = &self.readers;
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut work = Vec::new();
         for k in 0..count {
             if let Some(v) = inst.write(Reg::V(reg + k))
@@ -15314,7 +15461,7 @@ impl<'a> Lower<'a> {
         let (p, st) = (self.x.p, self.x.st);
         let mut work: Vec<(Value, Vec<(Bool, bool)>)> =
             self.read_phis.iter().map(|&v| (v, Vec::new())).collect();
-        let mut live = HashSet::new();
+        let mut live = HashSet::default();
         let mut walked = Walked::default();
         while let Some((v, known)) = work.pop() {
             let Some(&(b, i)) = self.phi_at.get(&v) else {
@@ -16303,7 +16450,7 @@ mod int_image_load_tests {
 mod walked_tests {
     use super::{MAX_KNOWN, Walked};
     use crate::ir::Value;
-    use std::collections::HashMap;
+    use rustc_hash::FxHashMap as HashMap;
 
     /// A small xorshift generator: the same walks on every run.
     fn next(state: &mut u64) -> u64 {
@@ -16319,7 +16466,7 @@ mod walked_tests {
     fn walked_is_the_subset_test_of_every_list_kept() {
         let mut state = 0x2545_F491_4F6C_DD1D;
         let mut walked = Walked::default();
-        let mut lists: HashMap<Value, Vec<Vec<(u32, bool)>>> = HashMap::new();
+        let mut lists: HashMap<Value, Vec<Vec<(u32, bool)>>> = HashMap::default();
         let (mut new, mut old) = (0, 0);
         for _ in 0..20_000 {
             let v = Value(next(&mut state) as u32 % 64);
@@ -16361,5 +16508,127 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+#[cfg(test)]
+mod uav_barrier_tests {
+    use super::analyze_uav_barriers;
+    use crate::gfx10::{self, Fields};
+    use crate::ir::{Block, Exit, Inst, Program};
+
+    fn decode_one(words: &[u32]) -> Inst {
+        let mut bytes = Vec::with_capacity((words.len() + 1) * 4);
+        for w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0xBF81_0000u32.to_le_bytes()); // s_endpgm
+        let ins = gfx10::decode(&bytes).expect("decode").into_iter().next().expect("inst");
+        let fields = ins.fields(true);
+        Inst { machine: ins, fields, reads: vec![], writes: vec![] }
+    }
+
+    fn barrier() -> Inst {
+        // s_barrier (SOPP opcode 0x0a)
+        let i = decode_one(&[0xBF8A_0000]);
+        assert_eq!(i.name(), "s_barrier");
+        i
+    }
+
+    fn buf_load() -> Inst {
+        // buffer_load_dword v0, off, s[0:3], 0 (MUBUF opcode 0x0c)
+        let i = decode_one(&[0xE030_0000, 0x8000_0000]);
+        assert!(matches!(i.fields, Fields::Buffer { .. }) && i.name().contains("load"), "got {}", i.name());
+        i
+    }
+
+    fn buf_store() -> Inst {
+        // buffer_store_dword v0, off, s[0:3], 0 (MUBUF opcode 0x1c)
+        let i = decode_one(&[0xE070_0000, 0x8000_0000]);
+        assert!(matches!(i.fields, Fields::Buffer { .. }) && i.name().contains("store"), "got {}", i.name());
+        i
+    }
+
+    #[test]
+    fn lds_only_barrier_before_final_uav_store_needs_no_uav_fence() {
+        let p = Program {
+            wave64: true,
+            vgprs: 4,
+            inputs: vec![],
+            blocks: vec![Block {
+                offset: 0,
+                preds: vec![],
+                phis: vec![],
+                insts: vec![buf_load(), barrier(), buf_store()],
+                exit: Exit::End,
+            }],
+        };
+        assert!(analyze_uav_barriers(&p).is_empty());
+    }
+
+    #[test]
+    fn uav_store_barrier_uav_load_needs_uav_fence() {
+        let p = Program {
+            wave64: true,
+            vgprs: 4,
+            inputs: vec![],
+            blocks: vec![Block {
+                offset: 0,
+                preds: vec![],
+                phis: vec![],
+                insts: vec![buf_store(), barrier(), buf_load()],
+                exit: Exit::End,
+            }],
+        };
+        let s = analyze_uav_barriers(&p);
+        assert_eq!(s.len(), 1);
+        assert!(s.contains(&(0, 1)));
+    }
+
+    #[test]
+    fn loop_carried_uav_store_after_barrier_needs_uav_fence() {
+        let p = Program {
+            wave64: true,
+            vgprs: 4,
+            inputs: vec![],
+            blocks: vec![
+                Block {
+                    offset: 0,
+                    preds: vec![0],
+                    phis: vec![],
+                    insts: vec![barrier(), buf_store()],
+                    exit: Exit::Branch { taken: 0, not_taken: 1 },
+                },
+                Block {
+                    offset: 8,
+                    preds: vec![0],
+                    phis: vec![],
+                    insts: vec![],
+                    exit: Exit::End,
+                },
+            ],
+        };
+        let s = analyze_uav_barriers(&p);
+        assert!(s.contains(&(0, 0)));
+    }
+
+    #[test]
+    fn hybrid_two_barriers_only_second_gets_uav_fence() {
+        let p = Program {
+            wave64: true,
+            vgprs: 4,
+            inputs: vec![],
+            blocks: vec![Block {
+                offset: 0,
+                preds: vec![],
+                phis: vec![],
+                insts: vec![buf_load(), barrier(), buf_store(), barrier(), buf_load()],
+                exit: Exit::End,
+            }],
+        };
+        let s = analyze_uav_barriers(&p);
+        assert_eq!(s.len(), 1);
+        assert!(!s.contains(&(0, 1)));
+        assert!(s.contains(&(0, 3)));
     }
 }

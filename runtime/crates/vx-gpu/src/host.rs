@@ -144,7 +144,7 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+static RETIRED: parking_lot::Mutex<Vec<(u64, Retired)>> = parking_lot::Mutex::new(Vec::new());
 /// Cache-line-isolated wrapper to prevent false sharing between adjacent
 /// hot atomics accessed by different threads.
 #[repr(align(64))]
@@ -1215,17 +1215,14 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+    RETIRED.lock().push((started, Retired(Box::new(object))));
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
 /// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
 /// never completion side effects such as `rt::Remake`.
 type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
-static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
+static RETIRED_RELEASE: parking_lot::Mutex<Vec<ReleaseEntry>> = parking_lot::Mutex::new(Vec::new());
 /// Approximate upload bytes currently queued in `vx-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1239,17 +1236,14 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED_RELEASE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((started, bytes, Box::new(object)));
+    RETIRED_RELEASE.lock().push((started, bytes, Box::new(object)));
 }
 
-fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
-    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
+fn reaper_tx() -> Option<&'static crossbeam_channel::Sender<(usize, Vec<ReleaseEntry>)>> {
+    static TX: OnceLock<Option<crossbeam_channel::Sender<(usize, Vec<ReleaseEntry>)>>> =
         OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(64);
+        let (tx, rx) = crossbeam_channel::bounded::<(usize, Vec<ReleaseEntry>)>(64);
         std::thread::Builder::new()
             .name("vx-reaper".into())
             .spawn(move || {
@@ -1277,7 +1271,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
     let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = RETIRED.lock();
         if retired.is_empty() {
             Vec::new()
         } else {
@@ -1290,7 +1284,7 @@ fn bury(finished: u64) {
     };
     drop(done);
     let release_done: Vec<ReleaseEntry> = {
-        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = RETIRED_RELEASE.lock();
         if retired.is_empty() {
             return;
         }
@@ -1313,8 +1307,8 @@ fn bury(finished: u64) {
         let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
         if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
             if let Err(
-                std::sync::mpsc::TrySendError::Full((bytes, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
+                crossbeam_channel::TrySendError::Full((bytes, batch))
+                | crossbeam_channel::TrySendError::Disconnected((bytes, batch)),
             ) = tx.try_send((batch_bytes, release_done))
             {
                 if bytes != 0 {
@@ -1340,8 +1334,8 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
         if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
             let entry: ReleaseEntry = (0, bytes, Box::new(object));
             if let Err(
-                std::sync::mpsc::TrySendError::Full((b, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
+                crossbeam_channel::TrySendError::Full((b, batch))
+                | crossbeam_channel::TrySendError::Disconnected((b, batch)),
             ) = tx.try_send((bytes, vec![entry]))
             {
                 if b != 0 {
@@ -1363,8 +1357,8 @@ static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// For the memory line (`crate::shadow::memory_line`): the objects that
 /// wait for a submission to finish now ([`RETIRED`], [`RETIRED_RELEASE`]).
 pub(crate) fn retired_waiting() -> usize {
-    let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
-    retired + RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len()
+    let retired = RETIRED.lock().len();
+    retired + RETIRED_RELEASE.lock().len()
 }
 
 /// What the layer did to the host's objects lately, newest last (sweeps
@@ -1962,10 +1956,24 @@ pub fn on_frame_thread(start: fn()) {
 /// placement: sets soft CPU Set preference to complementary cores so
 /// background compiles/writes do not evict the title's hot L3 cache).
 static ON_BACKGROUND_THREAD: OnceLock<fn()> = OnceLock::new();
+static ON_CLEAR_BACKGROUND_THREAD: OnceLock<fn()> = OnceLock::new();
+static ON_CLEAR_BACKGROUND_THREAD_HANDLE: OnceLock<fn(*mut std::ffi::c_void)> = OnceLock::new();
 
 /// Sets what each of the layer's background worker threads calls first.
 pub fn on_background_thread(start: fn()) {
     let _ = ON_BACKGROUND_THREAD.set(start);
+}
+
+/// Sets the callback that clears a worker thread's complementary CPU Set
+/// preference (so hold-phase and boosted workers can use all host cores).
+pub fn on_clear_background_thread(clear: fn()) {
+    let _ = ON_CLEAR_BACKGROUND_THREAD.set(clear);
+}
+
+/// Sets the callback that clears a worker thread's complementary CPU Set
+/// preference by Win32 thread handle.
+pub fn on_clear_background_thread_handle(clear: fn(*mut std::ffi::c_void)) {
+    let _ = ON_CLEAR_BACKGROUND_THREAD_HANDLE.set(clear);
 }
 
 /// Called first by each of the layer's frame threads: the relay, its
@@ -1980,11 +1988,95 @@ pub(crate) fn frame_thread() {
 }
 
 /// Called first by each of the layer's background worker threads (pipeline
-/// compilers and blob writer).
+/// compilers and blob writer) once steady-state play begins.
 pub(crate) fn background_thread() {
     if let Some(start) = ON_BACKGROUND_THREAD.get() {
         start();
     }
+}
+
+/// Clears complementary CPU Set preference on the calling worker thread.
+pub(crate) fn clear_background_thread() {
+    if let Some(clear) = ON_CLEAR_BACKGROUND_THREAD.get() {
+        clear();
+    }
+}
+
+/// Clears complementary CPU Set preference on `handle` (used when boosting a
+/// worker that a frame thread is waiting on).
+pub(crate) fn clear_background_thread_handle(handle: *mut std::ffi::c_void) {
+    if let Some(clear) = ON_CLEAR_BACKGROUND_THREAD_HANDLE.get() {
+        clear(handle);
+    }
+}
+
+/// Targeted UAV barrier for a single live `ID3D12Resource` (avoids global
+/// `pResource == NULL` pipeline-wide compute/L2 flushes on RDNA).
+pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed COM pointer; ResourceBarrier does not take ownership.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
+}
+
+/// Emits one batched `ResourceBarrier` containing deduplicated targeted UAV
+/// barriers for the given live resources (no-op if empty).
+///
+/// # Safety
+/// `list` must be open and every yielded resource must remain alive for the call.
+pub(crate) unsafe fn uav_barriers_for<'a>(
+    list: &ID3D12GraphicsCommandList,
+    resources: impl IntoIterator<Item = &'a ID3D12Resource>,
+) {
+    let mut seen: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
+    let mut barriers: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 8]> = smallvec::SmallVec::new();
+    for res in resources {
+        let raw = res.as_raw() as usize;
+        if !seen.contains(&raw) {
+            seen.push(raw);
+            barriers.push(uav_barrier_for(res));
+        }
+    }
+    if !barriers.is_empty() {
+        // SAFETY: caller guarantees `list` is open and all resources are live.
+        unsafe { list.ResourceBarrier(&barriers) };
+    }
+}
+
+/// Disables the D3D12 driver's speculative background shader recompilation
+/// threads once gameplay begins (unless `VICTORYX_BG_PROCESSING=1`), keeping
+/// driver background threads from contending with frame rendering.
+pub(crate) fn disable_background_processing() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var("VICTORYX_BG_PROCESSING").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")) {
+            tracing::info!("host device: D3D12 driver background processing kept enabled (VICTORYX_BG_PROCESSING=1)");
+            return;
+        }
+        let Some(host) = host() else { return };
+        if let Ok(d6) = host.device.cast::<ID3D12Device6>() {
+            // SAFETY: valid live device; disabling background work needs no event or feedback flag.
+            match unsafe {
+                d6.SetBackgroundProcessingMode(
+                    D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                    D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                    None,
+                    None,
+                )
+            } {
+                Ok(()) => tracing::info!(
+                    "host device: D3D12 driver background processing disabled for play (VICTORYX_BG_PROCESSING=1 keeps it)"
+                ),
+                Err(e) => tracing::debug!(error = %e, "host device: SetBackgroundProcessingMode not applied"),
+            }
+        }
+    });
 }
 
 /// Ends the run on a host GPU failure: what failed, the removal reason and
@@ -7526,10 +7618,7 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                uav_barriers_for(&list, owned.iter().map(|s| &s.copy.buffer));
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
@@ -7605,8 +7694,8 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                // What shaders of submissions before wrote to these buffers, first.
+                uav_barriers_for(&list, owned.iter().map(|s| &s.copy.buffer));
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
@@ -8800,16 +8889,8 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    // What the submission's shaders wrote to the compared copies, first.
+                    uav_barriers_for(list, plan.ranges.iter().filter(|r| r.compared).map(|r| &r.shadow.buffer));
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -8829,15 +8910,7 @@ impl Host {
                     // every compare of the list, the pieces they flagged go
                     // to slots in the PC's memory.
                     if flown && let Some(inflight) = &work.inflight {
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                    pResource: std::mem::ManuallyDrop::new(None),
-                                }),
-                            },
-                        }]);
+                        list.ResourceBarrier(&[uav_barrier_for(&work.differs.0)]);
                         list.SetComputeRootSignature(&inflight.root);
                         list.SetPipelineState(&inflight.pso);
                         list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
@@ -11832,10 +11905,7 @@ impl HostList {
                 // common state, taken to the copy state by the copy),
                 // which the list's draws then read.
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                uav_barriers_for(list, fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer));
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);

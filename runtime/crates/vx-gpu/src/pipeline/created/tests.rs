@@ -223,7 +223,7 @@ fn catalog_shares_registered_shader_payloads() {
         (2, CONTAINER_COUNT + 2)
     );
     let shaders = std::fs::read(shaders_path).unwrap();
-    let mut counts = HashMap::new();
+    let mut counts = FxHashMap::default();
     let whole = visit_shaders(&shaders, |hash, _| {
         *counts.entry(hash.to_hex()[..16].to_owned()).or_insert(0) += 1
     });

@@ -278,6 +278,8 @@ pub fn start() {
     if binding().is_some() {
         vx_gpu::on_frame_thread(frame_thread);
         vx_gpu::on_background_thread(background_thread);
+        vx_gpu::on_clear_background_thread(clear_background_thread);
+        vx_gpu::on_clear_background_thread_handle(clear_background_thread_handle);
         #[cfg(feature = "diagnostics")]
         vx_gpu::on_report(report);
     }
@@ -641,6 +643,28 @@ fn frame_thread() {
 /// evicting the title's hot L3 cache while still spilling over when idle.
 pub fn background_thread() {
     bind(current_thread(), Side::Background);
+}
+
+/// Clears any thread-level CPU Set preference on `thread` so Windows schedules
+/// it across all process processors (used during menu pipeline hold and when a
+/// worker is boosted for a waiting draw thread).
+fn clear_cpu_sets(thread: *mut c_void) {
+    if let Some(Binding::CpuSets(_, set_sets)) = binding() {
+        set_sets(thread, std::ptr::null(), 0);
+    }
+}
+
+/// Clears soft CPU Set preference on the calling thread.
+pub fn clear_background_thread() {
+    clear_cpu_sets(current_thread());
+}
+
+/// Clears soft CPU Set preference on `handle` (a thread handle with
+/// `THREAD_SET_LIMITED_INFORMATION`).
+pub fn clear_background_thread_handle(handle: *mut c_void) {
+    if !handle.is_null() {
+        clear_cpu_sets(handle);
+    }
 }
 
 /// The report's line, when threads were bound since the last one.

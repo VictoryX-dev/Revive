@@ -455,10 +455,71 @@ fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
     Ok(out)
 }
 
-/// Inflates a zlib stream incrementally up to `expected` bytes, rejecting
-/// truncated, corrupt, under-filled, or oversized streams without eagerly
-/// allocating the full declared size up front.
+/// Inflates a zlib stream up to `expected` bytes, rejecting truncated,
+/// corrupt, under-filled, or oversized streams without eagerly allocating an
+/// implausibly huge declared buffer for a tiny compressed input.
 fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
+    if expected == 0 {
+        // Confirm the stream is valid and genuinely inflates to 0 bytes.
+        return inflate_zlib_streaming(source, 0);
+    }
+    // Whole-buffer SIMD libdeflate fast path for normal XBCH compression ratios
+    // (real GCN shader binaries compress ~2-4x; 64x + 1 MiB floor guards against
+    // tiny corrupt inputs declaring a huge `unpacked` size).
+    let max_eager = source.len().saturating_mul(64).max(1 << 20);
+    if expected <= max_eager {
+        return inflate_zlib_libdeflate(source, expected);
+    }
+    inflate_zlib_streaming(source, expected)
+}
+
+fn inflate_zlib_libdeflate(source: &[u8], expected: usize) -> Option<Vec<u8>> {
+    use std::cell::RefCell;
+
+    struct Decompressor(*mut libdeflate_sys::libdeflate_decompressor);
+    impl Drop for Decompressor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: pointer allocated by `libdeflate_alloc_decompressor`.
+                unsafe { libdeflate_sys::libdeflate_free_decompressor(self.0) };
+            }
+        }
+    }
+
+    thread_local! {
+        static TLS: RefCell<Option<Decompressor>> = const { RefCell::new(None) };
+    }
+
+    TLS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            // SAFETY: stateless allocator returning null only on OOM.
+            let ptr = unsafe { libdeflate_sys::libdeflate_alloc_decompressor() };
+            if ptr.is_null() {
+                return None;
+            }
+            *slot = Some(Decompressor(ptr));
+        }
+        let decomp = slot.as_ref()?.0;
+        let mut out = vec![0u8; expected];
+        let mut actual_out = 0usize;
+        // SAFETY: `decomp` is live; `source` and `out` are valid slices of their lengths.
+        let status = unsafe {
+            libdeflate_sys::libdeflate_zlib_decompress(
+                decomp,
+                source.as_ptr().cast(),
+                source.len(),
+                out.as_mut_ptr().cast(),
+                out.len(),
+                &mut actual_out,
+            )
+        };
+        (status == libdeflate_sys::libdeflate_result_LIBDEFLATE_SUCCESS && actual_out == expected)
+            .then_some(out)
+    })
+}
+
+fn inflate_zlib_streaming(source: &[u8], expected: usize) -> Option<Vec<u8>> {
     let mut state = zlib_rs::Inflate::new(true, 15);
     let mut out = Vec::new();
     let (mut in_pos, mut out_pos) = (0usize, 0usize);

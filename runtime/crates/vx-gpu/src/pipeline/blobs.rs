@@ -40,12 +40,15 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Sender, unbounded};
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -93,7 +96,7 @@ enum Scope<'a> {
     Wine { pix: bool, vkd3d: Option<&'a str> },
 }
 
-type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
+type Pending = Mutex<FxHashMap<String, Arc<[u8]>>>;
 
 struct Store {
     entries: Option<PathBuf>,
@@ -145,7 +148,7 @@ fn retained_cap_now() -> u64 {
 /// `name` (a refused blob replaced) leaves first, so each name is counted
 /// once. A blob larger than `cap` is not retained (and with `cap` 0 none
 /// is): it is made again when asked for.
-fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &str, blob: Arc<[u8]>, cap: u64) {
+fn retain(map: &mut FxHashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &str, blob: Arc<[u8]>, cap: u64) {
     if map.remove(name).is_some()
         && let Some(at) = retained.order.iter().position(|(n, _)| n == name)
         && let Some((_, len)) = retained.order.remove(at)
@@ -184,10 +187,27 @@ impl Store {
     }
 
     fn on_disk(&self, name: &str) -> bool {
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+        if self.pending.lock().contains_key(name) {
             return true;
         }
         self.pack.as_ref().is_some_and(|pack| pack.on_disk(name))
+    }
+
+    fn on_disk_bytes(&self, key: &[u8; 16]) -> bool {
+        if self.pack.as_ref().is_some_and(|pack| pack.on_disk_bytes(key)) {
+            return true;
+        }
+        if self.pending.lock().is_empty() {
+            return false;
+        }
+        let mut hex = [0u8; 32];
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for (i, &b) in key.iter().enumerate() {
+            hex[i * 2] = HEX[usize::from(b >> 4)];
+            hex[i * 2 + 1] = HEX[usize::from(b & 0x0f)];
+        }
+        let name = std::str::from_utf8(&hex).unwrap_or("");
+        self.pending.lock().contains_key(name)
     }
 }
 
@@ -394,7 +414,6 @@ fn call(what: &'static str, name: &str) -> Call {
     zone.text(format_args!("{label}"));
     CALLS
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .push((thread, what, format!("{name} {label}"), since));
     Call(thread, since, zone)
 }
@@ -403,7 +422,6 @@ impl Drop for Call {
     fn drop(&mut self) {
         CALLS
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .retain(|c| (c.0, c.3) != (self.0, self.1));
     }
 }
@@ -414,7 +432,7 @@ pub(crate) fn removal_note() -> String {
     use std::fmt::Write;
     let now = crate::host::now_us();
     let mut text = String::from("pipelines: ");
-    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    let calls = CALLS.lock();
     if calls.is_empty() {
         text.push_str("no creation running");
     }
@@ -564,6 +582,11 @@ pub(crate) fn on_disk(name: &str) -> bool {
     store().is_some_and(|store| store.on_disk(name))
 }
 
+/// Zero-allocation binary version of [`on_disk`] for manifest lookups.
+pub(crate) fn on_disk_bytes(key: &[u8; 16]) -> bool {
+    store().is_some_and(|store| store.on_disk_bytes(key))
+}
+
 /// `make`'s result and whether it was passed over: with `warming`, a
 /// pipeline [`pipeline`] is asked for on this thread
 /// meanwhile is not created if its entry is on disk or queued for the
@@ -625,7 +648,7 @@ enum Found {
 
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(store: &Store, name: &str) -> Found {
-    if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
+    if let Some(blob) = store.pending.lock().get(name) {
         return Found::Blob(blob.clone());
     }
     let Some(pack) = &store.pack else { return Found::Absent };
@@ -744,7 +767,7 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// the driver at its first draw in the world, and the first minutes of play
 /// stall for seconds a frame (seen: 11.6 s frames, then the title's watchdog).
 /// Created here, the driver compiles or loads them while input is held.
-fn warm_from_blobs() -> bool {
+pub(crate) fn warm_from_blobs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORYX_WARM_FROM_BLOBS").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
 }
@@ -804,7 +827,7 @@ fn pipeline_in<T>(
                 }
                 Err(e) => {
                     let first = {
-                        let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut refused = REFUSED.lock();
                         let first = refused.is_empty();
                         *refused.entry(e.code().0).or_default() += 1;
                         first
@@ -881,31 +904,55 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 /// What the writer is given.
 enum Job {
     /// An entry: written unless one is there already, or over it
-    /// (`replace`: the one there was refused or damaged).
-    Entry { pack: Arc<pack::Pack>, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    /// (`replace`: the one there was refused or damaged). `encoded` holds the
+    /// complete `[VICBLOB1|VICBLOB2 header | payload]` encoded on the calling
+    /// compiler worker thread.
+    Entry {
+        pack: Arc<pack::Pack>,
+        pending: Arc<Pending>,
+        name: String,
+        blob: Arc<[u8]>,
+        encoded: Arc<[u8]>,
+        replace: bool,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
+}
+
+fn encode_full(blob: &[u8]) -> Arc<[u8]> {
+    let (hdr, payload) = encode(blob);
+    let mut out = Vec::with_capacity(HEADER + payload.len());
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(&payload);
+    Arc::from(out)
 }
 
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let Some(pack) = &store.pack else {
-        let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = store.pending.lock();
+        let mut retained = store.retained.lock();
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
         return;
     };
-    pending.insert(name.to_owned(), blob.clone());
+    // Offload LZ4 compression + BLAKE3 hashing onto the calling compiler worker
+    // thread outside `store.pending` lock so the single writer thread stays I/O bound.
+    let encoded = encode_full(&blob);
+    {
+        let mut pending = store.pending.lock();
+        pending.insert(name.to_owned(), blob.clone());
+    }
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
         pack: pack.clone(),
         pending: store.pending.clone(),
         name: name.to_owned(),
         blob,
+        encoded,
         replace,
     }) {
-        pending.remove(name);
+        store.pending.lock().remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
     }
 }
@@ -921,45 +968,60 @@ pub(crate) fn queue_peak() -> u64 {
     COUNTS.queue_peak.load(Relaxed)
 }
 
-/// Removes a completed job's blob if a later job has not replaced it.
-fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
-    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
-        pending.remove(name);
+/// Removes a batch of completed jobs' blobs under a single lock per `Pending` store.
+fn forget_batch(batch: &[(Arc<Pending>, String, Arc<[u8]>, Arc<[u8]>, bool)]) {
+    let mut i = 0;
+    while i < batch.len() {
+        let store = &batch[i].0;
+        let mut pending = store.lock();
+        let mut removed = 0u64;
+        while i < batch.len() && Arc::ptr_eq(&batch[i].0, store) {
+            let (_, ref name, ref blob, _, _) = batch[i];
+            if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
+                pending.remove(name);
+            }
+            removed += 1;
+            i += 1;
+        }
+        drop(pending);
+        COUNTS.queue.fetch_sub(removed, Relaxed);
     }
-    COUNTS.queue.fetch_sub(1, Relaxed);
 }
 
 /// Sends `job` to the writer, started on first use; whether it went.
 fn send(job: Job) -> bool {
     const MAX_BATCH_ENTRIES: usize = 64;
-    const MAX_BATCH_BYTES: usize = 2 << 20;
+    const MAX_BATCH_BYTES: usize = 4 << 20;
 
-    static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
+    static WRITER: OnceLock<Option<Sender<Job>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
-        let (sender, jobs) = channel::<Job>();
+        let (sender, jobs) = unbounded::<Job>();
         let spawned = std::thread::Builder::new().name("vx-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-            crate::host::background_thread();
+            let mut lowered_for_play = false;
             let mut bufs = pack::WriteBuffers::new();
             let mut next_job = jobs.recv().ok();
             while let Some(job) = next_job.take() {
+                if !lowered_for_play && !super::make::holding_input() {
+                    lowered_for_play = true;
+                    // Below the title's threads and pinned to complementary cores once play begins.
+                    // SAFETY: a plain call on our own thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                    crate::host::background_thread();
+                }
                 match job {
-                    Job::Entry { pack, pending, name, blob, replace } => {
-                        let mut batch = vec![(pending, name, blob, replace)];
-                        let mut batch_bytes = batch[0].2.len();
+                    Job::Entry { pack, pending, name, blob, encoded, replace } => {
+                        let mut batch = vec![(pending, name, blob, encoded, replace)];
+                        let mut batch_bytes = batch[0].3.len();
                         while batch.len() < MAX_BATCH_ENTRIES && batch_bytes < MAX_BATCH_BYTES {
                             match jobs.try_recv() {
-                                Ok(Job::Entry { pack: p2, pending, name, blob, replace })
+                                Ok(Job::Entry { pack: p2, pending, name, blob, encoded, replace })
                                     if Arc::ptr_eq(&pack, &p2) =>
                                 {
-                                    batch_bytes += blob.len();
-                                    batch.push((pending, name, blob, replace));
+                                    batch_bytes += encoded.len();
+                                    batch.push((pending, name, blob, encoded, replace));
                                 }
                                 Ok(other) => {
                                     next_job = Some(other);
@@ -969,9 +1031,7 @@ fn send(job: Job) -> bool {
                             }
                         }
                         write_batch(&pack, &batch, &mut bufs);
-                        for (pending, name, blob, _) in &batch {
-                            forget(pending, name, blob);
-                        }
+                        forget_batch(&batch);
                     }
                     Job::Created => {
                         save_created();
@@ -984,31 +1044,30 @@ fn send(job: Job) -> bool {
             }
         });
         match spawned {
-            Ok(_) => Some(Mutex::new(sender)),
+            Ok(_) => Some(sender),
             Err(e) => {
                 tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
                 None
             }
         }
     });
-    writer
-        .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+    writer.as_ref().is_some_and(|sender| sender.send(job).is_ok())
 }
 
 /// Appends a batch of queued entries to `pack` on the writer thread.
 fn write_batch(
     pack: &pack::Pack,
-    batch: &[(Arc<Pending>, String, Arc<[u8]>, bool)],
+    batch: &[(Arc<Pending>, String, Arc<[u8]>, Arc<[u8]>, bool)],
     bufs: &mut pack::WriteBuffers,
 ) {
     let _zone = vx_tracy::zone!("pipeline blob: write");
     let began = Instant::now();
     let entries: Vec<pack::PendingWrite<'_>> = batch
         .iter()
-        .map(|(_, name, blob, replace)| pack::PendingWrite {
+        .map(|(_, name, blob, encoded, replace)| pack::PendingWrite {
             name: name.as_str(),
             blob: blob.as_ref(),
+            pre_encoded: Some(encoded.as_ref()),
             replace: *replace,
         })
         .collect();
@@ -1076,6 +1135,7 @@ pub(crate) fn save_soon() {
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
+    crate::shader_cache::flush();
     let began = Instant::now();
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
@@ -1087,7 +1147,7 @@ pub(crate) fn end() {
 /// diagnostics report.
 fn say(at: &str) {
     let refused = {
-        let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        let refused = REFUSED.lock();
         let n: u64 = refused.values().sum();
         let codes: Vec<String> = refused.iter().map(|(code, n)| format!("{n} with {:#x}", *code as u32)).collect();
         if codes.is_empty() { "0".to_owned() } else { format!("{n} ({})", codes.join(", ")) }

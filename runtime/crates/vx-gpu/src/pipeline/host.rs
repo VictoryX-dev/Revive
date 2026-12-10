@@ -5,9 +5,11 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
-use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, OnceLock};
+
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 
 use vx_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -38,6 +40,7 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
+    described: OnceLock<String>,
 }
 
 // SAFETY: `inputs`'s `SemanticName` pointers reference the `CString` heap buffers owned by
@@ -98,6 +101,7 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
+            described: OnceLock::new(),
         }
     }
 }
@@ -277,6 +281,13 @@ impl GraphicsState {
                 InstanceDataStepRate: f[5],
             })
             .collect();
+    }
+
+    /// Everything the state holds, as text: part of a pipeline's name in
+    /// its blob on disk and of the key a title pipeline has across runs.
+    /// Cached once computed on an immutable `GraphicsState`.
+    pub(crate) fn describe_cached(&self) -> &str {
+        self.described.get_or_init(|| self.describe()).as_str()
     }
 
     /// Everything the state holds, as text: part of a pipeline's name in
@@ -831,7 +842,7 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let (root, root_blob_arc) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
@@ -839,7 +850,16 @@ impl HostPipeline {
             }
         };
         // Only names the cached blobs from here on.
-        root_blob.extend(places);
+        let root_blob_owned;
+        let root_blob: &[u8] = if places.is_empty() {
+            &root_blob_arc
+        } else {
+            let mut v = Vec::with_capacity(root_blob_arc.len() + places.len());
+            v.extend_from_slice(&root_blob_arc);
+            v.extend_from_slice(&places);
+            root_blob_owned = v;
+            &root_blob_owned
+        };
         let code = |i: usize| {
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -921,7 +941,13 @@ impl HostPipeline {
         };
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
-        let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+        let state_owned;
+        let state: &str = if quad {
+            state_owned = format!("{} quad mask", g.describe_cached());
+            &state_owned
+        } else {
+            g.describe_cached()
+        };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
@@ -1352,12 +1378,93 @@ fn code_slice(t: Option<&Translated>) -> &[u8] {
     t.map_or(&[], |t| &t.host.dxil[..])
 }
 
+/// Structural hash of a root-signature description (before `D3D12SerializeVersionedRootSignature`),
+/// allowing repeated pipelines to bypass D3D12 serialization completely.
+fn root_desc_key(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(&[u8::from(compute)]);
+    h.update(&(params.len() as u32).to_le_bytes());
+    for p in params {
+        h.update(&p.ParameterType.0.to_le_bytes());
+        h.update(&p.ShaderVisibility.0.to_le_bytes());
+        // SAFETY: active union variant matches `p.ParameterType`.
+        unsafe {
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                    let c = p.Anonymous.Constants;
+                    h.update(&c.ShaderRegister.to_le_bytes());
+                    h.update(&c.RegisterSpace.to_le_bytes());
+                    h.update(&c.Num32BitValues.to_le_bytes());
+                }
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let t = p.Anonymous.DescriptorTable;
+                    h.update(&t.NumDescriptorRanges.to_le_bytes());
+                    let ranges = std::slice::from_raw_parts(t.pDescriptorRanges, t.NumDescriptorRanges as usize);
+                    for r in ranges {
+                        h.update(&r.RangeType.0.to_le_bytes());
+                        h.update(&r.NumDescriptors.to_le_bytes());
+                        h.update(&r.BaseShaderRegister.to_le_bytes());
+                        h.update(&r.RegisterSpace.to_le_bytes());
+                        h.update(&r.Flags.0.to_le_bytes());
+                        h.update(&r.OffsetInDescriptorsFromTableStart.to_le_bytes());
+                    }
+                }
+                _ => {
+                    let d = p.Anonymous.Descriptor;
+                    h.update(&d.ShaderRegister.to_le_bytes());
+                    h.update(&d.RegisterSpace.to_le_bytes());
+                    h.update(&d.Flags.0.to_le_bytes());
+                }
+            }
+        }
+    }
+    h.update(&(samplers.len() as u32).to_le_bytes());
+    for s in samplers {
+        for w in [
+            s.Filter.0 as u32,
+            s.AddressU.0 as u32,
+            s.AddressV.0 as u32,
+            s.AddressW.0 as u32,
+            s.MipLODBias.to_bits(),
+            s.MaxAnisotropy,
+            s.ComparisonFunc.0 as u32,
+            s.BorderColor.0 as u32,
+            s.MinLOD.to_bits(),
+            s.MaxLOD.to_bits(),
+            s.ShaderRegister,
+            s.RegisterSpace,
+            s.ShaderVisibility.0 as u32,
+        ] {
+            h.update(&w.to_le_bytes());
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
+    use windows::core::Interface;
+    type PreRoots = FxHashMap<usize, FxHashMap<[u8; 32], (SharedRoot, Arc<[u8]>)>>;
+    static PRE_ROOTS: LazyLock<RwLock<PreRoots>> = LazyLock::new(Default::default);
+
+    let raw = device.as_raw() as usize;
+    let desc_key = root_desc_key(params, samplers, compute);
+    if let Some((root, bytes)) = PRE_ROOTS
+        .read()
+        .get(&raw)
+        .and_then(|roots| roots.get(&desc_key))
+    {
+        return Ok((root.0.clone(), Arc::clone(bytes)));
+    }
+
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1379,7 +1486,7 @@ fn root_signature(
     };
     // SAFETY: the description points at live arrays; the blob is read in
     // full before it is released.
-    unsafe {
+    let (root, bytes_arc) = unsafe {
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
@@ -1395,8 +1502,15 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((cached_root(device, bytes)?, bytes.to_vec()))
-    }
+        (cached_root(device, bytes)?, Arc::<[u8]>::from(bytes))
+    };
+    let mut cache = PRE_ROOTS.write();
+    let entry = cache
+        .entry(raw)
+        .or_default()
+        .entry(desc_key)
+        .or_insert_with(|| (SharedRoot(root), bytes_arc));
+    Ok((entry.0.0.clone(), Arc::clone(&entry.1)))
 }
 
 /// A root signature shared by every host pipeline whose serialized root
@@ -1421,16 +1535,16 @@ struct SharedRoot(ID3D12RootSignature);
 /// another device that would then be served the first one's root signatures.
 fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
     use windows::core::Interface;
-    type Roots = HashMap<usize, HashMap<Vec<u8>, SharedRoot>>;
+    type Roots = FxHashMap<usize, FxHashMap<Vec<u8>, SharedRoot>>;
     static ROOTS: LazyLock<RwLock<Roots>> = LazyLock::new(Default::default);
     let raw = device.as_raw() as usize;
-    if let Some(root) = ROOTS.read().unwrap_or_else(|e| e.into_inner()).get(&raw).and_then(|roots| roots.get(bytes)) {
+    if let Some(root) = ROOTS.read().get(&raw).and_then(|roots| roots.get(bytes)) {
         return Ok(root.0.clone());
     }
     // Made outside the lock: the driver may take a while.
     // SAFETY: `bytes` is a whole serialized root signature.
     let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
-    let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
+    let mut roots = ROOTS.write();
     // Another thread may have made the same one meanwhile: every caller
     // takes the one kept first.
     let kept = roots.entry(raw).or_default().entry(bytes.to_vec()).or_insert(SharedRoot(made));
