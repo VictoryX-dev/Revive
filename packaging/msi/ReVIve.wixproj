@@ -3,13 +3,13 @@
     <OutputType>Package</OutputType>
     <InstallerPlatform>x64</InstallerPlatform>
     <OutputName Condition="'$(MsiOutputName)' != ''">$(MsiOutputName)</OutputName>
-    <OutputName Condition="'$(MsiOutputName)' == ''">VictoryX</OutputName>
+    <OutputName Condition="'$(MsiOutputName)' == ''">ReVIve</OutputName>
     <MsiVersion Condition="'$(MsiVersion)' == ''">0.1.0</MsiVersion>
     <DisplayVersion Condition="'$(DisplayVersion)' == ''">$(MsiVersion)</DisplayVersion>
     <DefineConstants>PayloadDir=$(PayloadDir);ProductVersion=$(MsiVersion);DisplayVersion=$(DisplayVersion)</DefineConstants>
     <SuppressValidation>false</SuppressValidation>
     <!--
-      Per-user MSI installing into LocalAppDataFolder (%LOCALAPPDATA%\Programs\VictoryX) with WiX v5 <Files>:
+      Per-user MSI installing into LocalAppDataFolder (%LOCALAPPDATA%\Programs\ReVIve) with WiX v5 <Files>:
       - ICE38/ICE64/ICE91: legacy roaming-profile checks that do not apply to non-roaming LocalAppDataFolder per-user packages.
       - ICE61: AllowDowngrades="yes" is intentional so users can move freely across dev, test, and stable channels.
     -->
