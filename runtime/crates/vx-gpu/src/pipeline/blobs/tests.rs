@@ -149,7 +149,6 @@ fn await_persistence(store: &Store, blob: &[u8]) {
         let queued = store
             .pending
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .contains_key(PSO);
         if !queued {
             let reopened = pack::Pack::open(dir.to_path_buf());
@@ -325,7 +324,7 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
         .as_ref()
         .unwrap()
         .append_batch(
-            &[pack::PendingWrite { name: PSO, blob: incompatible, replace: true }],
+            &[pack::PendingWrite { name: PSO, blob: incompatible, pre_encoded: None, replace: true }],
             &mut bufs,
         )
         .unwrap();
@@ -367,7 +366,7 @@ fn retained_names(retained: &Retained) -> Vec<&str> {
 }
 
 /// The ledger matches the map: the same names, and bytes the sum of both.
-fn assert_ledger(map: &HashMap<String, Arc<[u8]>>, retained: &Retained) {
+fn assert_ledger(map: &FxHashMap<String, Arc<[u8]>>, retained: &Retained) {
     let mut names = retained_names(retained);
     names.sort_unstable();
     let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
@@ -385,7 +384,7 @@ fn blob(len: usize) -> Arc<[u8]> {
 
 #[test]
 fn retained_blobs_evict_oldest_first_within_the_cap() {
-    let (mut map, mut retained) = (HashMap::new(), Retained::default());
+    let (mut map, mut retained) = (FxHashMap::default(), Retained::default());
     retain(&mut map, &mut retained, "a", blob(4), 10);
     retain(&mut map, &mut retained, "b", blob(4), 10);
     assert_eq!(retained_names(&retained), ["a", "b"]);
@@ -407,7 +406,7 @@ fn retained_blobs_evict_oldest_first_within_the_cap() {
 
 #[test]
 fn a_retained_blob_replaced_is_counted_once_and_as_the_newest() {
-    let (mut map, mut retained) = (HashMap::new(), Retained::default());
+    let (mut map, mut retained) = (FxHashMap::default(), Retained::default());
     retain(&mut map, &mut retained, "a", blob(4), 10);
     retain(&mut map, &mut retained, "b", blob(4), 10);
     let replacement = blob(3);
@@ -431,7 +430,7 @@ fn a_retained_blob_replaced_is_counted_once_and_as_the_newest() {
 
 #[test]
 fn a_blob_over_the_cap_is_not_retained_and_drops_the_one_it_replaces() {
-    let (mut map, mut retained) = (HashMap::new(), Retained::default());
+    let (mut map, mut retained) = (FxHashMap::default(), Retained::default());
     retain(&mut map, &mut retained, "a", blob(4), 10);
     retain(&mut map, &mut retained, "big", blob(11), 10);
     assert_eq!(retained_names(&retained), ["a"]);
@@ -445,7 +444,7 @@ fn a_blob_over_the_cap_is_not_retained_and_drops_the_one_it_replaces() {
 
 #[test]
 fn a_cap_of_zero_retains_nothing() {
-    let (mut map, mut retained) = (HashMap::new(), Retained::default());
+    let (mut map, mut retained) = (FxHashMap::default(), Retained::default());
     retain(&mut map, &mut retained, "a", blob(4), 0);
     retain(&mut map, &mut retained, "empty", blob(0), 0);
     assert!(map.is_empty());
@@ -468,7 +467,7 @@ fn a_process_store_keeps_to_the_cap_it_is_given() {
         driver.assert_calls(&[Call::Compiled]);
         assert!(!none.on_disk(PSO));
     }
-    assert!(none.pending.lock().unwrap().is_empty());
+    assert!(none.pending.lock().is_empty());
 
     let room = Store::new(&scratch.0, Scope::NativeWindows(None), BLOB_A.len() as u64);
     assert!(!driver.request(&room, BLOB_A, true));
@@ -722,8 +721,8 @@ fn packed_container_recovers_from_torn_index_and_unindexed_data_tails() {
 
     pack.append_batch(
         &[
-            pack::PendingWrite { name: k1, blob: &b1, replace: false },
-            pack::PendingWrite { name: k2, blob: &b2, replace: false },
+            pack::PendingWrite { name: k1, blob: &b1, pre_encoded: None, replace: false },
+            pack::PendingWrite { name: k2, blob: &b2, pre_encoded: None, replace: false },
         ],
         &mut bufs,
     )
@@ -746,7 +745,7 @@ fn packed_container_recovers_from_torn_index_and_unindexed_data_tails() {
     // Appending a third entry truncates torn tails cleanly and commits k3.
     let b3 = synthetic_pipeline_blob(2048);
     reopened
-        .append_batch(&[pack::PendingWrite { name: k3, blob: &b3, replace: false }], &mut bufs)
+        .append_batch(&[pack::PendingWrite { name: k3, blob: &b3, pre_encoded: None, replace: false }], &mut bufs)
         .unwrap();
     drop(reopened);
 
@@ -771,7 +770,7 @@ fn packed_container_concurrent_readers_and_writer() {
     // Seed half before starting concurrent readers + writer.
     let mut bufs = pack::WriteBuffers::new();
     let first_half: Vec<_> = (0..count / 2)
-        .map(|i| pack::PendingWrite { name: &keys[i], blob: &blobs[i], replace: false })
+        .map(|i| pack::PendingWrite { name: &keys[i], blob: &blobs[i], pre_encoded: None, replace: false })
         .collect();
     pack.append_batch(&first_half, &mut bufs).unwrap();
 
@@ -799,7 +798,7 @@ fn packed_container_concurrent_readers_and_writer() {
             for chunk in (count / 2..count).collect::<Vec<_>>().chunks(8) {
                 let batch: Vec<_> = chunk
                     .iter()
-                    .map(|&i| pack::PendingWrite { name: &keys[i], blob: &blobs[i], replace: false })
+                    .map(|&i| pack::PendingWrite { name: &keys[i], blob: &blobs[i], pre_encoded: None, replace: false })
                     .collect();
                 p.append_batch(&batch, &mut bufs).unwrap();
             }
@@ -842,7 +841,7 @@ fn benchmark_packed_container_vs_loose_files() {
     for chunk in keys.chunks(64) {
         let batch: Vec<_> = chunk
             .iter()
-            .map(|k| pack::PendingWrite { name: k, blob: &base_blob, replace: false })
+            .map(|k| pack::PendingWrite { name: k, blob: &base_blob, pre_encoded: None, replace: false })
             .collect();
         pack.append_batch(&batch, &mut bufs).unwrap();
     }

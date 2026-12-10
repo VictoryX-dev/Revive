@@ -9,7 +9,9 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
+crossbeam-channel.workspace = true
 lz4_flex.workspace = true
+parking_lot.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
 xxhash-rust.workspace = true

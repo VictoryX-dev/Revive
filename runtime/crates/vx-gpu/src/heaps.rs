@@ -49,9 +49,10 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -129,8 +130,8 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
-    POOLS.lock().unwrap_or_else(|e| e.into_inner())
+fn pools() -> parking_lot::MutexGuard<'static, [Pool; 4]> {
+    POOLS.lock()
 }
 
 fn release_heaps(kind: usize, released: Vec<Heap>, defer: bool) {
@@ -208,6 +209,11 @@ fn collect_expired_upload_spares(pool: &mut Pool, now: Instant) -> Vec<Heap> {
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    take_aligned(device, kind, len, STEP)
+}
+
+#[track_caller]
+fn take_aligned(device: &ID3D12Device, kind: Kind, len: u64, align: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let mut expired = Vec::new();
     let hit = {
         let mut pools = pools();
@@ -218,16 +224,24 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             .enumerate()
             .filter_map(|(i, h)| {
                 let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
+                let (&start, &n) = h.free.iter().find(|&(&start, &n)| {
+                    let aligned = start.next_multiple_of(align);
+                    aligned.checked_add(len).is_some_and(|end| end <= start + n)
+                })?;
+                Some((h.free_bytes, i, start, n))
             })
             .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
+        if let Some((_, i, start, n)) = fullest
             && let Some(h) = pool.heaps[i].as_mut()
         {
-            h.free.remove(&at);
-            if n > len {
-                h.free.insert(at + len, n - len);
+            let at = start.next_multiple_of(align);
+            let end = start + n;
+            h.free.remove(&start);
+            if at > start {
+                h.free.insert(start, at - start);
+            }
+            if at + len < end {
+                h.free.insert(at + len, end - (at + len));
             }
             h.free_bytes -= len;
             h.idle_since = None;
@@ -446,11 +460,13 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
-    let len = size.max(1).next_multiple_of(STEP);
+    let tight = crate::texheap::tight_buffer_align(device);
+    let align = tight.unwrap_or(STEP);
+    let len = size.max(1).next_multiple_of(align);
     if len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at) = take_aligned(device, kind, len, align)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -459,7 +475,11 @@ pub(crate) fn buffer(
         MipLevels: 1,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: flags,
+        Flags: if tight.is_some() {
+            flags | crate::texheap::D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT
+        } else {
+            flags
+        },
         ..Default::default()
     };
     let mut made: Option<ID3D12Resource> = None;

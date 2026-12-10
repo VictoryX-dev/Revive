@@ -128,54 +128,54 @@ fn inst_key_hash(insts: &[Inst], types: &[TypeDef], i: u32) -> Option<u64> {
             let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
                 && matches!(types[inst.ty.0 as usize], TypeDef::Int(_));
             let (a, b) = if commutes && b < a { (*b, *a) } else { (*a, *b) };
-            h.add(0);
-            h.add(u64::from(*op as u8));
-            h.add(u64::from(*fmf));
+            h.write_u64(0);
+            h.write_u64(u64::from(*op as u8));
+            h.write_u64(u64::from(*fmf));
             a.hash(&mut h);
             b.hash(&mut h);
         }
         Op::Cast(op, v) => {
-            h.add(1);
-            h.add(u64::from(*op as u8));
-            h.add(u64::from(inst.ty.0));
+            h.write_u64(1);
+            h.write_u64(u64::from(*op as u8));
+            h.write_u64(u64::from(inst.ty.0));
             v.hash(&mut h);
         }
         Op::Cmp(p, a, b) => {
-            h.add(2);
-            h.add(u64::from(*p));
+            h.write_u64(2);
+            h.write_u64(u64::from(*p));
             a.hash(&mut h);
             b.hash(&mut h);
         }
         Op::Select(c, t, f) => {
-            h.add(3);
+            h.write_u64(3);
             c.hash(&mut h);
             t.hash(&mut h);
             f.hash(&mut h);
         }
         Op::Extract(a, n) => {
-            h.add(4);
+            h.write_u64(4);
             a.hash(&mut h);
-            h.add(u64::from(*n));
+            h.write_u64(u64::from(*n));
         }
         Op::Call(f, args) => {
-            h.add(5);
-            h.add(u64::from(*f));
-            h.add(args.len() as u64);
+            h.write_u64(5);
+            h.write_u64(u64::from(*f));
+            h.write_u64(args.len() as u64);
             for a in args {
                 a.hash(&mut h);
             }
         }
         Op::Gep(ty, p, idx) => {
-            h.add(6);
-            h.add(u64::from(ty.0));
+            h.write_u64(6);
+            h.write_u64(u64::from(ty.0));
             p.hash(&mut h);
-            h.add(idx.len() as u64);
+            h.write_u64(idx.len() as u64);
             for x in idx {
                 x.hash(&mut h);
             }
         }
         Op::Load(p) => {
-            h.add(7);
+            h.write_u64(7);
             p.hash(&mut h);
         }
         _ => return None,
@@ -1596,7 +1596,9 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                for_each_operand(&inst.op, |v| {
+                    u.int64 |= wide(self.type_of(v));
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };

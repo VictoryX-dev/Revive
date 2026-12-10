@@ -102,7 +102,7 @@ mod bitcode;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, code_rules_digest, rules_for, static_rules_for};
 pub mod sites;
 mod container;
 mod counted;
@@ -123,7 +123,10 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, host_uses_wave32, set_host_amd, set_host_max_wave};
+pub use lower::{
+    bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd,
+    host_uses_wave32, set_host_amd, set_host_max_wave,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -710,7 +713,7 @@ pub fn live_quad_kills(container: &[u8]) -> usize {
     }
     let Ok(p) = crate::spill::build(&native) else { return 0 };
     let sources = structure::live_quad_sources(&p);
-    let read: std::collections::HashSet<_> = p
+    let read: rustc_hash::FxHashSet<_> = p
         .blocks
         .iter()
         .flat_map(|b| &b.insts)
@@ -1111,7 +1114,7 @@ fn widen_with(
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
         _ => return Err(NOT),
     }
-    let mut wide: std::collections::HashSet<usize> = initial_wide.into_iter().collect();
+    let mut wide: rustc_hash::FxHashSet<usize> = initial_wide.into_iter().collect();
     let per_lane = if per_lane_resources {
         let st = structure::structure(p)?;
         Some(resource::track(p, &native.layout, native.stage, Some(&st))?)
@@ -1208,7 +1211,7 @@ fn corner_index_mask() -> u32 {
 /// threads).
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
-    let wide: std::collections::HashSet<usize> =
+    let wide: rustc_hash::FxHashSet<usize> =
         (0..p.blocks.len()).filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some()).collect();
     let st = structure::structure_wide(p, &wide)?;
     let io = io::raise(p, native)?;
@@ -1346,7 +1349,7 @@ fn emit_program(
 fn psv_interps(
     d: &[u8],
     inputs: bool,
-) -> Option<std::collections::HashMap<(bool, u32, u8, u8), u8>> {
+) -> Option<rustc_hash::FxHashMap<(bool, u32, u8, u8), u8>> {
     use crate::dxbc::u32_at;
     let info_sz = u32_at(d, 0).ok()? as usize;
     if info_sz < 36 || 4 + info_sz > d.len() {
@@ -1366,7 +1369,7 @@ fn psv_interps(
     let idx_cnt = u32_at(d, pos).ok()? as usize;
     pos = pos.checked_add(4)?.checked_add(idx_cnt.checked_mul(4)?)?;
     if pos >= d.len() {
-        return Some(std::collections::HashMap::new());
+        return Some(rustc_hash::FxHashMap::default());
     }
     let el_sz = u32_at(d, pos).ok()? as usize;
     pos += 4;
@@ -1378,7 +1381,7 @@ fn psv_interps(
     if pos.checked_add(end.checked_mul(el_sz)?)? > d.len() {
         return None;
     }
-    let mut out = std::collections::HashMap::with_capacity(count);
+    let mut out = rustc_hash::FxHashMap::with_capacity_and_hasher(count, Default::default());
     for k in start..end {
         let e = &d[pos + k * el_sz..pos + (k + 1) * el_sz];
         let alloc = e[10] >> 6 & 1 != 0;

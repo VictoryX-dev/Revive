@@ -114,9 +114,9 @@ struct List {
     /// Ours, after the console layout: memory handed out by
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
-    uploads: std::sync::Mutex<Vec<Vec<u8>>>,
+    uploads: parking_lot::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    state: parking_lot::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -135,7 +135,7 @@ struct List {
     /// title list, kept when `pix::forward_enabled()` so host list splits
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
     /// list and excess `EndEvent`s consume overflowed `BeginEvent`s first.
-    open_events: std::sync::Mutex<OpenEvents>,
+    open_events: parking_lot::Mutex<OpenEvents>,
 }
 
 #[derive(Default)]
@@ -174,7 +174,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    f(list, &mut state.lock());
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -190,7 +190,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if !waits_in(list) {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            list.state.lock().tables_done();
         }
     }
 }
@@ -253,7 +253,7 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
-    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = list.state.lock();
     Some(f(host, &mut state))
 }
 
@@ -292,7 +292,7 @@ unsafe impl Send for Idle {}
 /// argument buffer (one run: "104 host lists made 21.2 ms" a frame, and the
 /// graphics kernel's time to free them).
 /// Separate idle pools for direct (`0`) and hardware async compute (`1`) host lists.
-static IDLE: std::sync::Mutex<([Vec<Idle>; 2], u64)> = std::sync::Mutex::new(([Vec::new(), Vec::new()], 0));
+static IDLE: parking_lot::Mutex<([Vec<Idle>; 2], u64)> = parking_lot::Mutex::new(([Vec::new(), Vec::new()], 0));
 
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
@@ -310,11 +310,11 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
 /// recording. At most [`IDLE_MOST`]'s count of them.
-static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+static SPARE_STATES: parking_lot::Mutex<Vec<crate::draw::State>> = parking_lot::Mutex::new(Vec::new());
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> crate::draw::State {
-    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
+    SPARE_STATES.lock().pop().unwrap_or_default()
 }
 
 /// Host allocator kind for a title command list of type `kind` (`2` = compute).
@@ -334,7 +334,7 @@ fn idle_bucket(alloc_kind: usize) -> usize {
 
 /// A host list that has run and was given back ([`IDLE`]), if one of `alloc_kind` is kept.
 fn idle_list(alloc_kind: usize) -> Option<crate::host::HostList> {
-    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut idle = IDLE.lock();
     let Idle(list, bytes) = idle.0[idle_bucket(alloc_kind)].pop()?;
     idle.1 -= bytes;
     Some(list)
@@ -370,7 +370,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
         let idle_len = {
-            let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            let idle = IDLE.lock();
             idle.0[0].len() + idle.0[1].len()
         };
         let mut projected = idle_len;
@@ -396,7 +396,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             projected += 1;
         }
         if !states.is_empty() {
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut spare = SPARE_STATES.lock();
             for state in states {
                 if spare.len() < IDLE_MOST.0 {
                     spare.push(state);
@@ -406,7 +406,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
         if !to_idle.is_empty() {
-            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut idle = IDLE.lock();
             for (host, bytes) in to_idle {
                 let total = idle.0[0].len() + idle.0[1].len();
                 if total < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
@@ -426,7 +426,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
             state.clear();
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut spare = SPARE_STATES.lock();
             if spare.len() < IDLE_MOST.0 {
                 spare.push(state);
             }
@@ -438,7 +438,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             continue;
         }
         let idle_len = {
-            let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            let idle = IDLE.lock();
             idle.0[0].len() + idle.0[1].len()
         };
         if idle_len >= IDLE_MOST.0 {
@@ -450,7 +450,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes; and its allocators' leases.
         host.release();
         let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = IDLE.lock();
         let total = idle.0[0].len() + idle.0[1].len();
         if total < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
             let bucket = idle_bucket(host.alloc_kind());
@@ -538,7 +538,6 @@ fn cut_with(
     if let Some(host) = list.host.as_ref() {
         list.state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .replay(host);
         crate::query::take_over(host, open);
         replay_open_pix_if(list, host, forward_pix);
@@ -553,7 +552,7 @@ fn cut_with(
 /// has named yet counts when its flight has run, later than its place,
 /// never earlier.
 static HAS_WAITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static WAITED: std::sync::RwLock<Option<rustc_hash::FxHashSet<u64>>> = std::sync::RwLock::new(None);
+static WAITED: parking_lot::RwLock<Option<rustc_hash::FxHashSet<u64>>> = parking_lot::RwLock::new(None);
 
 /// Notes the memory `wait` reads ([`WAITED`]).
 fn waited_at(wait: &ValueWait) {
@@ -561,7 +560,7 @@ fn waited_at(wait: &ValueWait) {
     if address == 0 {
         return;
     }
-    let mut waited = WAITED.write().unwrap_or_else(|e| e.into_inner());
+    let mut waited = WAITED.write();
     let words = waited.get_or_insert_with(Default::default);
     for word in (address as u64 & !7..address as u64 + bytes as u64).step_by(8) {
         words.insert(word);
@@ -575,7 +574,7 @@ fn waited(address: u64, bytes: usize) -> bool {
     if !HAS_WAITED.load(std::sync::atomic::Ordering::Acquire) {
         return false;
     }
-    let waited = WAITED.read().unwrap_or_else(|e| e.into_inner());
+    let waited = WAITED.read();
     let Some(words) = waited.as_ref() else {
         return false;
     };
@@ -667,7 +666,6 @@ fn end_at_write_with(
     if let Some(host) = list.host.as_ref() {
         list.state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .replay(host);
         crate::query::take_over(host, open);
         replay_open_pix_if(list, host, forward_pix);
@@ -743,9 +741,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let uploads = std::mem::take(&mut *list.uploads.lock());
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(&mut *list.state.lock(), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -837,9 +835,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let uploads = std::mem::take(&mut *list.uploads.lock());
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(&mut *list.state.lock(), spare);
         let mut places = Vec::with_capacity(earlier.len() + 1);
         for part in earlier {
             places.push(taken.len());
@@ -951,14 +949,14 @@ fn new_list(
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
+            parking_lot::Mutex::new(state)
         },
         earlier: Vec::new(),
         gate: Vec::new(),
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
-        open_events: std::sync::Mutex::new(OpenEvents::default()),
+        open_events: parking_lot::Mutex::new(OpenEvents::default()),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -991,7 +989,6 @@ extern "system" fn close(this: This) -> HRESULT {
         // SAFETY: the title passes one of our lists.
         unsafe { &(*this.cast::<List>()).state }
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .flush_counts();
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
@@ -1008,7 +1005,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    uploads.lock().clear();
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     {
@@ -1022,7 +1019,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
         list.open_events
             .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
     with_state(this, |host, state| {
@@ -1941,8 +1937,8 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 /// `DispatchX` calls since the last report line, by the value of their
 /// flags.
 #[cfg(feature = "diagnostics")]
-static DISPATCH_X: std::sync::Mutex<std::collections::BTreeMap<u32, u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static DISPATCH_X: parking_lot::Mutex<std::collections::BTreeMap<u32, u64>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
 /// Of the `DispatchX` calls with [`USE_THREAD_DIMENSIONS`] that reached the
 /// host since the last report line: the threads they asked for and the
@@ -1961,7 +1957,7 @@ pub(crate) fn note_dispatch_x(threads: u64, groups: u64) {
 /// The report's line of `DispatchX` calls by flags.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn dispatch_x_line(frames: f64) {
-    let by = std::mem::take(&mut *DISPATCH_X.lock().unwrap_or_else(|e| e.into_inner()));
+    let by = std::mem::take(&mut *DISPATCH_X.lock());
     let by: Vec<String> = by.iter().map(|(flags, n)| format!("{flags:#x}: {:.1}", *n as f64 / frames)).collect();
     let [threads, groups] =
         [0, 1].map(|k| DISPATCH_X_RUN[k].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
@@ -1986,7 +1982,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _zone = vx_tracy::zone_fine!("list: dispatch");
     #[cfg(feature = "diagnostics")]
     {
-        *DISPATCH_X.lock().unwrap_or_else(|e| e.into_inner()).entry(flags).or_default() += 1;
+        *DISPATCH_X.lock().entry(flags).or_default() += 1;
     }
     state::dispatch_x(this, x, y, z, flags & USE_THREAD_DIMENSIONS != 0);
 }
@@ -2147,7 +2143,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     // Moving the vector keeps its heap block where it is.
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    uploads.lock().push(block);
     with_state(this, |_, s| s.upload_block(at as u64, size));
     at
 }
@@ -2493,8 +2489,8 @@ extern "system" fn execute_indirect(
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    static SEEN: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock();
     if !seen.contains(&(signature as usize)) {
         seen.push(signature as usize);
         tracing::warn!(
@@ -2791,7 +2787,6 @@ fn replay_open_pix_if(list: &List, host: &crate::host::HostList, forward: bool) 
     for name in &list
         .open_events
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .names
     {
         host.pix_begin_event(name);
@@ -2815,7 +2810,7 @@ fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: b
     match marker.kind {
         crate::pix::EventKind::SetMarker => host.pix_set_marker(&marker.name),
         crate::pix::EventKind::BeginEvent => {
-            let mut open = list.open_events.lock().unwrap_or_else(|e| e.into_inner());
+            let mut open = list.open_events.lock();
             if open.names.len() >= crate::pix::MAX_LIST_EVENT_DEPTH {
                 open.overflow = open.overflow.saturating_add(1);
                 return;
@@ -2824,7 +2819,7 @@ fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: b
             open.names.push(marker.name);
         }
         crate::pix::EventKind::EndEvent => {
-            let mut open = list.open_events.lock().unwrap_or_else(|e| e.into_inner());
+            let mut open = list.open_events.lock();
             if open.overflow > 0 {
                 open.overflow -= 1;
                 return;
@@ -3049,7 +3044,7 @@ mod pix_table_tests {
             taken: std::sync::atomic::AtomicBool::new(false),
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
-            open_events: std::sync::Mutex::new(OpenEvents::default()),
+            open_events: parking_lot::Mutex::new(OpenEvents::default()),
         })
     }
 
@@ -3197,7 +3192,7 @@ mod pix_table_tests {
         }
 
         {
-            let open = list.open_events.lock().unwrap();
+            let open = list.open_events.lock();
             assert_eq!(open.names.len(), MAX_LIST_EVENT_DEPTH);
             assert_eq!(open.overflow, 8);
         }
@@ -3212,7 +3207,7 @@ mod pix_table_tests {
             apply_pix_marker_if(this, DecodedMarker::end_event(), true);
         }
         {
-            let open = list.open_events.lock().unwrap();
+            let open = list.open_events.lock();
             assert_eq!(open.names.len(), MAX_LIST_EVENT_DEPTH);
             assert_eq!(open.overflow, 0);
         }
@@ -3225,7 +3220,7 @@ mod pix_table_tests {
         // One more EndEvent now closes exactly one real scope.
         apply_pix_marker_if(this, DecodedMarker::end_event(), true);
         assert_eq!(
-            list.open_events.lock().unwrap().names.len(),
+            list.open_events.lock().names.len(),
             MAX_LIST_EVENT_DEPTH - 1
         );
         assert_eq!(
@@ -3246,7 +3241,7 @@ mod pix_table_tests {
             );
         }
         {
-            let open = list.open_events.lock().unwrap();
+            let open = list.open_events.lock();
             assert_eq!(open.names.len(), MAX_LIST_EVENT_DEPTH);
             assert_eq!(open.overflow, 2);
         }
@@ -3259,7 +3254,7 @@ mod pix_table_tests {
             apply_pix_marker_if(this, DecodedMarker::end_event(), true);
         }
         {
-            let open = list.open_events.lock().unwrap();
+            let open = list.open_events.lock();
             assert_eq!(open.names.len(), MAX_LIST_EVENT_DEPTH);
             assert_eq!(open.overflow, 0);
         }

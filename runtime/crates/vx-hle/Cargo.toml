@@ -16,6 +16,7 @@ vx-formats.workspace = true
 vx-game.workspace = true
 opus-pure.workspace = true
 blake3.workspace = true
+parking_lot.workspace = true
 rustc-hash.workspace = true
 tracing.workspace = true
 vx-tracy.workspace = true

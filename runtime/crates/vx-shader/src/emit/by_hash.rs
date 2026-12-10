@@ -443,26 +443,17 @@ fn rule_of(h: u64) -> Option<Rule> {
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
-/// The rules by hash that apply to the program in `container`, as one digest of their values
-/// (not of their source text, so that a comment or the order of a table's entries changes
-/// nothing): what each lookup above gives for it, the same lookups [`super::translate`]
-/// consults, and the [`super::sites`] entry ([`super::sites::feed`]), each in a canonical
-/// encoding behind a tag of its own; [`NO_RULES`] when none applies. The shader cache keys
-/// each translation on it (`vx-gpu` `shader_cache`), and the tables' data files
-/// (`by_hash/`, `sites/`) are not among the translator's sources ([`crate::sources`]): an
-/// entry edited, added or removed changes the key of the programs it applies to and of no
-/// other. What an entry's fields mean is this file's and the lowering's code, which are.
-pub fn rules_for(container: &[u8]) -> [u8; 32] {
-    let Ok(c) = Container::parse(container) else {
-        return NO_RULES;
-    };
-    let h = hash(&c);
+/// Digest of the [`CODE`] rules matching a program's GFX10 code `(len, fnv)` on this host;
+/// [`NO_RULES`] when none applies. Runs in nanoseconds without decompressing the container,
+/// allowing the shader cache to validate `CODE` rules on hit against cached `(len, fnv)` metadata.
+pub fn code_rules_digest(len: usize, fnv: u64) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
     let mut any = false;
-    // [`CODE`], by the code of the program `translate` builds from
-    // (`NativeProgram::patched_code`), on this host
-    let program = super::translated_program(&c).ok();
-    for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
+    for rule in CODE
+        .iter()
+        .filter(|r| r.every_host || super::host_uses_wave32())
+        .filter(|r| r.len == len && r.fnv == fnv)
+    {
         let Code { len, fnv, from, to, words, every_host } = rule;
         f.u64(1);
         f.usize(*len);
@@ -473,8 +464,30 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.bool(*every_host);
         any = true;
     }
+    if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+/// Digest of all container-keyed rules (tags 2..=7: [`TABLE`], [`WHOLE`], lowering lists,
+/// [`IDLE_LDS_READS`], [`STRIPPED_GONE`], and [`super::sites`]) without decompressing the
+/// container's `DXIL` part; [`NO_RULES`] when none applies. Combined with [`code_rules_digest`],
+/// this gives the same invalidation coverage as [`rules_for`] at zero decompression cost.
+pub fn static_rules_for(container: &[u8]) -> [u8; 32] {
+    let Ok(c) = Container::parse(container) else {
+        return NO_RULES;
+    };
+    let mut f = Feed(blake3::Hasher::new());
+    if feed_static_rules(&c, &mut f) {
+        *f.0.finalize().as_bytes()
+    } else {
+        NO_RULES
+    }
+}
+
+fn feed_static_rules(c: &Container, f: &mut Feed) -> bool {
+    let h = hash(c);
+    let mut any = false;
     // [`TABLE`], by the code's key
-    let r = rules(&c);
+    let r = rules(c);
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
         f.u64(2);
@@ -534,7 +547,40 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // (tag 7)
-    any |= super::sites::feed(h, &mut f);
+    any |= super::sites::feed(h, f);
+    any
+}
+
+/// The rules by hash that apply to the program in `container`, as one digest of their values
+/// (not of their source text, so that a comment or the order of a table's entries changes
+/// nothing): what each lookup above gives for it, the same lookups [`super::translate`]
+/// consults, and the [`super::sites`] entry ([`super::sites::feed`]), each in a canonical
+/// encoding behind a tag of its own; [`NO_RULES`] when none applies. The shader cache keys
+/// each translation on it (`vx-gpu` `shader_cache`), and the tables' data files
+/// (`by_hash/`, `sites/`) are not among the translator's sources ([`crate::sources`]): an
+/// entry edited, added or removed changes the key of the programs it applies to and of no
+/// other. What an entry's fields mean is this file's and the lowering's code, which are.
+pub fn rules_for(container: &[u8]) -> [u8; 32] {
+    let Ok(c) = Container::parse(container) else {
+        return NO_RULES;
+    };
+    let mut f = Feed(blake3::Hasher::new());
+    let mut any = false;
+    // [`CODE`], by the code of the program `translate` builds from
+    // (`NativeProgram::patched_code`), on this host
+    let program = super::translated_program(&c).ok();
+    for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
+        let Code { len, fnv, from, to, words, every_host } = rule;
+        f.u64(1);
+        f.usize(*len);
+        f.u64(*fnv);
+        f.usize(*from);
+        f.usize(*to);
+        f.list(words, |f, &w| f.u32(w));
+        f.bool(*every_host);
+        any = true;
+    }
+    any |= feed_static_rules(&c, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
