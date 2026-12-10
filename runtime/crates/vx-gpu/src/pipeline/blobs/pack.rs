@@ -23,8 +23,9 @@ use std::io;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::OnceLock;
 
+use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GetLastError, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -113,6 +114,7 @@ pub(super) struct Pack {
     index: RwLock<FxHashMap<Key, Loc>>,
     reader: OnceLock<File>,
     writer: Mutex<Option<WriterFiles>>,
+    initial_ends: Mutex<Option<(u64, u64)>>,
     /// Whether legacy 2-hex-digit subdirectories existed when this container
     /// opened (enables dual-read fallback for pre-container loose files).
     has_legacy: bool,
@@ -121,6 +123,9 @@ pub(super) struct Pack {
 pub(super) struct PendingWrite<'a> {
     pub(super) name: &'a str,
     pub(super) blob: &'a [u8],
+    /// Optional pre-encoded `[VICBLOB1|VICBLOB2 header | payload]` built on the
+    /// calling compiler worker thread so the writer thread only does sequential I/O.
+    pub(super) pre_encoded: Option<&'a [u8]>,
     pub(super) replace: bool,
 }
 
@@ -143,7 +148,9 @@ impl Pack {
         let data_path = dir.join(DATA_FILE);
         let index_path = dir.join(INDEX_FILE);
         let has_legacy = detect_legacy_dirs(&dir);
-        let index = load_index_readonly(&data_path, &index_path).unwrap_or_default();
+        let (index, ends) = load_index_readonly(&data_path, &index_path)
+            .map(|(m, d, i)| (m, Some((d, i))))
+            .unwrap_or_else(|| (FxHashMap::default(), None));
         Self {
             dir,
             data_path,
@@ -151,6 +158,7 @@ impl Pack {
             index: RwLock::new(index),
             reader: OnceLock::new(),
             writer: Mutex::new(None),
+            initial_ends: Mutex::new(ends),
             has_legacy,
         }
     }
@@ -161,7 +169,7 @@ impl Pack {
 
     pub(super) fn on_disk(&self, name: &str) -> bool {
         let key = Key::from_name(name);
-        if self.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
+        if self.index.read().contains_key(&key) {
             return true;
         }
         self.has_legacy
@@ -169,13 +177,32 @@ impl Pack {
                 .is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
     }
 
+    pub(super) fn on_disk_bytes(&self, raw_key: &[u8; 16]) -> bool {
+        let key = Key(*raw_key);
+        if self.index.read().contains_key(&key) {
+            return true;
+        }
+        if !self.has_legacy {
+            return false;
+        }
+        let mut hex = [0u8; 32];
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for (i, &b) in raw_key.iter().enumerate() {
+            hex[i * 2] = HEX[usize::from(b >> 4)];
+            hex[i * 2 + 1] = HEX[usize::from(b & 0x0f)];
+        }
+        let name = std::str::from_utf8(&hex).unwrap_or("");
+        std::fs::metadata(path_of(&self.dir, name))
+            .is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+    }
+
     pub(super) fn read(&self, name: &str) -> Found {
         let key = Key::from_name(name);
-        let loc = self.index.read().unwrap_or_else(|e| e.into_inner()).get(&key).copied();
+        let loc = self.index.read().get(&key).copied();
         if let Some(loc) = loc {
             let found = self.read_packed(loc);
             if matches!(found, Found::Damaged) {
-                let mut map = self.index.write().unwrap_or_else(|e| e.into_inner());
+                let mut map = self.index.write();
                 if map.get(&key) == Some(&loc) {
                     map.remove(&key);
                 }
@@ -244,7 +271,7 @@ impl Pack {
         // Filter duplicates without touching disk when every item is already present.
         let mut to_write: Vec<(Key, usize)> = Vec::with_capacity(entries.len());
         {
-            let map = self.index.read().unwrap_or_else(|e| e.into_inner());
+            let map = self.index.read();
             for (i, entry) in entries.iter().enumerate() {
                 let key = Key::from_name(entry.name);
                 if !entry.replace && map.contains_key(&key) {
@@ -264,7 +291,7 @@ impl Pack {
             return Ok((0, 0));
         }
 
-        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.writer.lock();
         let files = match guard.as_mut() {
             Some(files) => files,
             None => {
@@ -284,18 +311,26 @@ impl Pack {
 
         for (key, idx) in to_write {
             let entry = &entries[idx];
-            let (hdr, payload) = encode(entry.blob);
-            let record_len = HEADER + payload.len();
-            let Ok(len_u32) = u32::try_from(record_len) else {
-                continue;
+            let record_len = if let Some(pre) = entry.pre_encoded {
+                let Ok(len_u32) = u32::try_from(pre.len()) else {
+                    continue;
+                };
+                bufs.data.extend_from_slice(pre);
+                len_u32
+            } else {
+                let (hdr, payload) = encode(entry.blob);
+                let Ok(len_u32) = u32::try_from(HEADER + payload.len()) else {
+                    continue;
+                };
+                bufs.data.reserve(len_u32 as usize);
+                bufs.data.extend_from_slice(&hdr);
+                bufs.data.extend_from_slice(&payload);
+                len_u32
             };
-            bufs.data.reserve(record_len);
-            bufs.data.extend_from_slice(&hdr);
-            bufs.data.extend_from_slice(&payload);
 
-            let loc = Loc { offset: next_offset, len: len_u32 };
+            let loc = Loc { offset: next_offset, len: record_len };
             bufs.index.extend_from_slice(&encode_index_record(key, loc));
-            next_offset += u64::from(len_u32);
+            next_offset += u64::from(record_len);
             added.push((key, loc));
         }
 
@@ -321,7 +356,7 @@ impl Pack {
         }
 
         {
-            let mut map = self.index.write().unwrap_or_else(|e| e.into_inner());
+            let mut map = self.index.write();
             for (key, loc) in added {
                 map.insert(key, loc);
             }
@@ -356,7 +391,8 @@ impl Pack {
             index.set_len(0)?;
             write_all_at(&data, DATA_MAGIC, 0)?;
             write_all_at(&index, INDEX_MAGIC, 0)?;
-            self.index.write().unwrap_or_else(|e| e.into_inner()).clear();
+            self.index.write().clear();
+            *self.initial_ends.lock() = None;
             return Ok(WriterFiles {
                 data,
                 index,
@@ -367,6 +403,19 @@ impl Pack {
 
         let data_len = data.metadata()?.len();
         let index_len = index.metadata()?.len();
+        if let Some((data_end, index_end)) = self.initial_ends.lock().take()
+            && data_len >= data_end
+            && index_len >= index_end
+        {
+            if index_len > index_end {
+                index.set_len(index_end)?;
+            }
+            if data_len > data_end {
+                data.set_len(data_end)?;
+            }
+            return Ok(WriterFiles { data, index, data_end, index_end });
+        }
+
         let (map, data_end, index_end) = scan_index(&index, index_len, data_len)?;
         if index_len > index_end {
             index.set_len(index_end)?;
@@ -374,7 +423,7 @@ impl Pack {
         if data_len > data_end {
             data.set_len(data_end)?;
         }
-        *self.index.write().unwrap_or_else(|e| e.into_inner()) = map;
+        *self.index.write() = map;
         Ok(WriterFiles { data, index, data_end, index_end })
     }
 }
@@ -398,7 +447,7 @@ fn detect_legacy_dirs(dir: &Path) -> bool {
     false
 }
 
-fn load_index_readonly(data_path: &Path, index_path: &Path) -> Option<FxHashMap<Key, Loc>> {
+fn load_index_readonly(data_path: &Path, index_path: &Path) -> Option<(FxHashMap<Key, Loc>, u64, u64)> {
     let open_ro = |path: &Path| {
         OpenOptions::new().read(true).share_mode(SHARE_ALL).open(path).ok()
     };
@@ -417,8 +466,7 @@ fn load_index_readonly(data_path: &Path, index_path: &Path) -> Option<FxHashMap<
 
     let data_len = data.metadata().ok()?.len();
     let index_len = index.metadata().ok()?.len();
-    let (map, _, _) = scan_index(&index, index_len, data_len).ok()?;
-    Some(map)
+    scan_index(&index, index_len, data_len).ok()
 }
 
 fn scan_index(

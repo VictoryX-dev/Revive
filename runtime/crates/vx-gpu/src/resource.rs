@@ -1131,7 +1131,7 @@ pub(crate) struct HostTexture {
     /// `HostList::layouts_submitted`, under the submission lock). What the
     /// layer records of its own on the texture at a submission brackets
     /// from it (`crate::barriers::bracket`).
-    layouts: std::sync::Mutex<Layouts>,
+    layouts: parking_lot::Mutex<Layouts>,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
     /// Cached `(MipLevels.max(1), DepthOrArraySize.max(1))` from the host
@@ -1198,7 +1198,7 @@ struct Hosted {
     /// hot path). Taken out again only when the title releases the resource.
     made: std::sync::OnceLock<Made>,
     /// Serializes first-time creation into `made` (never acquired once set).
-    making: std::sync::Mutex<()>,
+    making: parking_lot::Mutex<()>,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
     /// state, the layout of that state) and clear value the title created
     /// the texture with.
@@ -1314,7 +1314,6 @@ fn evented_from_creation(this: This, kind: Creation) {
     let size = footprint(&r.desc).map_or(0, |f| f.size);
     let placed: Vec<usize> = PLACED_TEXTURES
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .range((address, [0; 14])..=(address, [u32::MAX; 14]))
         .map(|(_, &p)| p)
         .collect();
@@ -1342,19 +1341,15 @@ pub(crate) static COPIES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// Every title texture alive (not buffers), by address: for the statements
 /// that find a texture by address after the fact ([`host_copy_stated`]) and
 /// the memory line. A texture leaves the table before it is freed.
-static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-
-fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
-    TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
-}
+static TEXTURES: std::sync::LazyLock<parking_lot::RwLock<rustc_hash::FxHashSet<usize>>> =
+    std::sync::LazyLock::new(|| parking_lot::RwLock::new(rustc_hash::FxHashSet::default()));
 
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static TARGETS_AT: std::sync::LazyLock<parking_lot::RwLock<rustc_hash::FxHashMap<u64, usize>>> =
+    std::sync::LazyLock::new(|| parking_lot::RwLock::new(rustc_hash::FxHashMap::default()));
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1387,7 +1382,7 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
         return None;
     }
     // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let targets = TARGETS_AT.read();
     let other = *targets.get(&(r.data() as u64))? as This;
     same_shape(&resource(other).desc, &r.desc).then_some(other)
 }
@@ -1445,7 +1440,7 @@ pub(crate) fn cast_at(
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let written = {
         // Under the table's lock: a texture leaves it before it is freed.
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let targets = TARGETS_AT.read();
         let written = *targets.get(&address)? as This;
         let w = &resource(written).desc;
         if !crate::formatviews::pair(w.format, format) {
@@ -1553,7 +1548,7 @@ fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
     if !make || r.host.refused.load(Relaxed) {
         return None;
     }
-    let _guard = r.host.making.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = r.host.making.lock();
     if let Some(made) = r.host.made.get() {
         return Some(made);
     }
@@ -1643,7 +1638,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 /// gone by now (whoever found it holds nothing of it): it is looked up
 /// under the table's lock, which a texture leaves before it is freed.
 pub(crate) fn host_copy_stated(resource: This) -> bool {
-    let all = textures();
+    let all = TEXTURES.read();
     all.contains(&(resource as usize))
         && crate::descriptor::waits(resource as usize)
         && host_waits(resource)
@@ -1741,7 +1736,7 @@ pub(crate) fn census() -> Census {
     // held with it.
     let pool = crate::regions::pool_ranges();
     let mut sizes: Vec<(u64, usize)> = Vec::new();
-    let all = textures();
+    let all = TEXTURES.read();
     for &at in all.iter() {
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
@@ -1898,7 +1893,7 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
-            layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            layouts: parking_lot::Mutex::new(Layouts { all: layout, each: Vec::new() }),
             shape: shape_of(&texture, &desc),
             view_bounds: (u32::from(desc.MipLevels).max(1), u32::from(desc.DepthOrArraySize).max(1)),
             texture,
@@ -1944,7 +1939,7 @@ impl HostTexture {
     /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
     /// texture, or each subresource by its index.
     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
-        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        let layouts = self.layouts.lock();
         if layouts.each.is_empty() {
             vec![(crate::barriers::WHOLE, layouts.all)]
         } else {
@@ -1956,7 +1951,7 @@ impl HostTexture {
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
         let [mips, slices, planes] = self.shape;
-        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut layouts = self.layouts.lock();
         if sub[1] == 0 && sub[0] == u32::MAX {
             layouts.all = layout;
             layouts.each.clear();
@@ -2091,7 +2086,7 @@ fn shape_of(
 /// How many textures placed in title memory have a resource of ours
 /// (never released), for the memory lines.
 pub(crate) fn placed_textures() -> u64 {
-    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+    PLACED_TEXTURES.lock().len() as u64
 }
 
 /// The host GPU's copy of a title resource, if it has one: made now if
@@ -2457,12 +2452,9 @@ fn hand_out_resource(
     // The host copy waits for the texture's first use ([`Hosted`]).
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        textures().insert(at);
+        TEXTURES.write().insert(at);
         if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+            TARGETS_AT.write().insert(resource.data() as u64, at);
             object_changed(resource.data() as u64);
         }
     }
@@ -2493,7 +2485,7 @@ fn new_resource(
         backing,
         host: Hosted {
             made: std::sync::OnceLock::new(),
-            making: std::sync::Mutex::new(()),
+            making: parking_lot::Mutex::new(()),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -2513,10 +2505,10 @@ impl Drop for Resource {
         // Out of the table of textures first: whoever looks at the ones in
         // it does so under its lock.
         if self.desc.dimension != BUFFER {
-            textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
+            TEXTURES.write().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
             if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let mut targets = TARGETS_AT.write();
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
@@ -2529,7 +2521,7 @@ impl Drop for Resource {
                 && self.desc.dimension != BUFFER
                 && !self.host.placed.load(std::sync::atomic::Ordering::Relaxed)
             {
-                let mut addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+                let mut addressed = ADDRESSED.write();
                 if let Some(objects) = addressed.get_mut(&(at as u64)) {
                     let this = std::ptr::from_ref::<Resource>(self) as usize;
                     objects.retain(|&o| o != this);
@@ -2790,7 +2782,7 @@ pub(crate) extern "system" fn create_at_address(
     if made == S_OK && !this.is_null() && desc.dimension != BUFFER {
         // SAFETY: on success the title's out pointer holds the resource.
         let object = unsafe { out.read() } as usize;
-        ADDRESSED.lock().unwrap_or_else(|e| e.into_inner()).entry(address).or_default().push(object);
+        ADDRESSED.write().entry(address).or_default().push(object);
         object_changed(address);
         evented_from_creation(object as This, Creation::Address);
     }
@@ -2847,8 +2839,8 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
 /// Texture objects the title created at an address of its own
 /// ([`create_at_address`]), by address while they live. A texture leaves
 /// the table before it is freed.
-static ADDRESSED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static ADDRESSED: std::sync::LazyLock<parking_lot::RwLock<rustc_hash::FxHashMap<u64, Vec<usize>>>> =
+    std::sync::LazyLock::new(|| parking_lot::RwLock::new(rustc_hash::FxHashMap::default()));
 
 /// A title texture whose memory starts at an address ([`textures_at`]).
 pub(crate) struct AtAddress {
@@ -2877,13 +2869,12 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
     // Kept for the run ([`PLACED_TEXTURES`]).
     let placed: Vec<usize> = PLACED_TEXTURES
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .range((address, [0; 14])..=(address, [u32::MAX; 14]))
         .map(|(_, &r)| r)
         .collect();
     let mut found: Vec<AtAddress> = placed.into_iter().map(|r| at(r as This, true)).collect();
     // Under the table's lock: a texture leaves it before it is freed.
-    let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+    let addressed = ADDRESSED.read();
     found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
     drop(addressed);
     found.retain(|t| fills(&t.desc));
@@ -2896,12 +2887,11 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
 /// of such memory shows that object's contents, whose events are the
 /// object's (`crate::texevents`).
 pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
-    if TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&address) {
+    if TARGETS_AT.read().contains_key(&address) {
         return Some(ObjectAt::HostWritten);
     }
     ADDRESSED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .read()
         .contains_key(&address)
         .then_some(ObjectAt::Created)
 }
@@ -2955,20 +2945,19 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
     // (a texture leaves them before it is freed); the textures for placed
     // views are kept for the run.
     if let Some(v) = viewed {
-        let all = textures();
+        let all = TEXTURES.read();
         if all.contains(&(v as usize)) {
             let _ = write!(out, "; the slot's view names {}", one(v));
         }
     }
     {
-        let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+        let addressed = ADDRESSED.read();
         for &o in addressed.get(&address).into_iter().flatten().filter(|&&o| Some(o as This) != viewed) {
             let _ = write!(out, "; object {}", one(o as This));
         }
     }
     let placed: Vec<usize> = PLACED_TEXTURES
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .range((address, [0; 14])..=(address, [u32::MAX; 14]))
         .map(|(_, &p)| p)
         .collect();
@@ -3076,8 +3065,8 @@ pub(crate) fn placed_host_texture(
 /// address, made the first time a draw reads one.
 /// The resource is kept for the run (views and lists name its address),
 /// and so is its host texture once made.
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static PLACED_TEXTURES: parking_lot::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
@@ -3085,8 +3074,8 @@ static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 
 /// entry for every value it ever saw there and none ever leaves it, and
 /// only the memory line reads the count.
 #[cfg(feature = "diagnostics")]
-static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+static PLACED_RAW: parking_lot::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
+    parking_lot::Mutex::new(std::collections::BTreeSet::new());
 
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the
@@ -3236,7 +3225,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // the log: `placed_filler_twins`).
     #[cfg(feature = "diagnostics")]
     if raw != key {
-        let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = PLACED_RAW.lock();
         if seen.insert((address, raw)) {
             let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
                 let mut blank = *r;
@@ -3266,7 +3255,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// [`texture_at`] from the shared `PLACED_TEXTURES` table (expects
 /// canonicalized `desc` from [`placed_desc_key`]).
 fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = PLACED_TEXTURES.lock();
     if let Some(&r) = map.get(&(address, *desc)) {
         return Some(r as This);
     }
@@ -3298,8 +3287,7 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
     // that object's events put there: so does this texture's host copy.
     if fills(&d) {
         let covered = ADDRESSED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .read()
             .get(&address)
             .into_iter()
             .flatten()

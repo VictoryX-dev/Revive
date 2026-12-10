@@ -13,7 +13,7 @@
 use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -153,8 +153,8 @@ struct State {
     pcm_scratch: Vec<f32>,
 }
 
-fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
-    c.state.lock().unwrap_or_else(|e| e.into_inner())
+fn lock(c: &Connection) -> MutexGuard<'_, State> {
+    c.state.lock()
 }
 
 pub extern "system" fn XApuConnect(
@@ -635,7 +635,7 @@ fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {
     let Some(ms) = super::audio::voice_log_ms() else {
         return;
     };
-    let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let mut log = LOG.lock();
     let key = (connection as usize, stream);
     let Some(frames) = frames else {
         log.1.remove(&key);

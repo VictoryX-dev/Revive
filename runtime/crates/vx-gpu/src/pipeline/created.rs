@@ -38,11 +38,13 @@
 //! reading ends at the first record that does not read (one a kill cut
 //! short), and the next append writes over it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+
+use rustc_hash::FxHashMap;
 use std::sync::{Arc, Mutex, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -732,13 +734,13 @@ fn hex_u64(v: u64) -> [u8; 16] {
 
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
-pub(crate) struct ListedShaders<'a>(HashMap<u64, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
+pub(crate) struct ListedShaders<'a>(FxHashMap<u64, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
 
 impl<'a> ListedShaders<'a> {
     /// The index, and the file's length up to its last whole record: the
     /// same keys and boundary as `shader_index` reads.
     pub(crate) fn new(bytes: &'a [u8]) -> (Self, u64) {
-        let mut entries = HashMap::new();
+        let mut entries = FxHashMap::default();
         let whole = visit_shaders(bytes, |full, container| {
             entries.insert(short_hash(full), (full, container, None));
         });
@@ -770,7 +772,7 @@ impl<'a> ListedShaders<'a> {
 /// and the temporary description strings are freed as soon as catalog loading
 /// finishes (so cold-start unshared `GraphicsState`s never retain ~4 KiB each).
 #[derive(Default)]
-pub(crate) struct GraphicsStates<'a>(HashMap<&'a [u8], (Arc<GraphicsState>, String)>);
+pub(crate) struct GraphicsStates<'a>(FxHashMap<&'a [u8], (Arc<GraphicsState>, String)>);
 
 impl<'a> GraphicsStates<'a> {
     pub(crate) fn get(&mut self, raw: &'a [u8]) -> (Arc<GraphicsState>, &str) {
@@ -1834,5 +1836,138 @@ mod seed_tests {
         drop(held);
         assert!(empty.lock().unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "offline timing: VICTORYX_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn bench_perf_suite() {
+        use std::time::Instant;
+        let Some(dir) = std::env::var_os("VICTORYX_LIST_BENCH_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        vx_shader::emit::set_host_max_wave(64);
+        vx_shader::emit::set_host_amd(true);
+
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let (stored, _) = ListedShaders::new(&bytes);
+
+        // Deterministically sort containers by hash and pick 200 compute + 200 graphics.
+        let mut all: Vec<(u64, &[u8])> = stored.0.iter().map(|(&k, (_, b, _))| (k, *b)).collect();
+        all.sort_unstable_by_key(|&(k, _)| k);
+
+        let inflate_start = Instant::now();
+        let mut compute_containers: Vec<&[u8]> = Vec::new();
+        let mut other_containers: Vec<&[u8]> = Vec::new();
+        let mut inflated_count = 0usize;
+        for &(_, container) in all.iter().take(2000) {
+            if let Ok(c) = vx_shader::Container::parse(container)
+                && let Some(part) = c.part(vx_shader::FourCC::DXIL)
+                && let Ok(progs) = vx_shader::native_programs(part.data)
+            {
+                inflated_count += 1;
+                let is_cs = progs.iter().any(|p| matches!(p.stage, vx_shader::HwStage::Cs));
+                if is_cs && compute_containers.len() < 250 {
+                    compute_containers.push(container);
+                } else if !is_cs && other_containers.len() < 250 {
+                    other_containers.push(container);
+                }
+            }
+        }
+        let inflate_ms = inflate_start.elapsed().as_secs_f64() * 1000.0;
+        let sample: Vec<&[u8]> = compute_containers.iter().chain(other_containers.iter()).copied().collect();
+
+        // Single-threaded translation benchmark on deterministic real sample.
+        let t_start = Instant::now();
+        let mut ok_n = 0usize;
+        let mut total_dxil_bytes = 0usize;
+        let mut translated_sample: Vec<&[u8]> = Vec::new();
+        for &container in &sample {
+            if let Ok(hs) = vx_shader::emit::translate(container) {
+                ok_n += 1;
+                total_dxil_bytes += hs.dxil.len();
+                translated_sample.push(container);
+            }
+        }
+        let translate_1t_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+
+        // Shader cache cold write + flushed on-disk warm hit benchmark in a throwaway temp dir.
+        let tmp = temp_dir("shader-cache-bench");
+        let cache = crate::shader_cache::PackedCache::open(tmp.clone()).unwrap();
+        let cache_sample: Vec<(&[u8], [u8; 32])> = translated_sample[..translated_sample.len().min(200)]
+            .iter()
+            .map(|&c| (c, *blake3::hash(c).as_bytes()))
+            .collect();
+        let build_id = crate::shader_cache::build();
+        let w_start = Instant::now();
+        for &(container, ref full_hash) in &cache_sample {
+            let _ = cache.get_or_translate(
+                false,
+                build_id,
+                vx_shader::emit::host_uses_wave32(),
+                vx_shader::emit::differs_by_diagnostics(container),
+                &vx_shader::emit::static_rules_for(container),
+                full_hash,
+                || {
+                    let c = vx_shader::Container::parse(container).map_err(|e| e.to_string())?;
+                    let programs = match c.part(vx_shader::FourCC::DXIL) {
+                        Some(part) => vx_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+                        None => Vec::new(),
+                    };
+                    let host = vx_shader::emit::translate(container).map_err(|e| e.to_string())?;
+                    Ok((host, super::super::build_native_meta(programs)))
+                },
+            );
+        }
+        cache.flush();
+        let cache_cold_ms = w_start.elapsed().as_secs_f64() * 1000.0;
+
+        // Reopen from disk to force genuine on-disk overlapped reads (no RAM pending hits).
+        let reopened = crate::shader_cache::PackedCache::open(tmp.clone()).unwrap();
+        let r_start = Instant::now();
+        for &(container, ref full_hash) in &cache_sample {
+            let _ = reopened.get_or_translate(
+                false,
+                build_id,
+                vx_shader::emit::host_uses_wave32(),
+                vx_shader::emit::differs_by_diagnostics(container),
+                &vx_shader::emit::static_rules_for(container),
+                full_hash,
+                || panic!("warm disk cache missed"),
+            );
+        }
+        let cache_warm_ms = r_start.elapsed().as_secs_f64() * 1000.0;
+        drop(reopened);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Parallel translation across machine-derived worker count (matching pretranslate_unique_shaders).
+        let mt_threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get().saturating_sub(1).max(1));
+        let mt_start = Instant::now();
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..mt_threads {
+                s.spawn(|| {
+                    loop {
+                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= sample.len() {
+                            break;
+                        }
+                        let _ = vx_shader::emit::translate(sample[i]);
+                    }
+                });
+            }
+        });
+        let translate_mt_ms = mt_start.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "PERF_SUITE inflated={inflated_count} inflate_ms={inflate_ms:.1} sample={} (cs={} other={}) \
+             translated={ok_n} translate_1t_ms={translate_1t_ms:.1} translate_mt_ms={translate_mt_ms:.1} (threads={mt_threads}) \
+             dxil_bytes={total_dxil_bytes} cache_n={} cache_cold_ms={cache_cold_ms:.1} cache_warm_ms={cache_warm_ms:.1}",
+            sample.len(),
+            compute_containers.len(),
+            other_containers.len(),
+            cache_sample.len(),
+        );
     }
 }

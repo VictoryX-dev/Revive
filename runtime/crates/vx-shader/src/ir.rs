@@ -238,12 +238,11 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
                     reads.push(*w);
                 }
             }
-            let unset = |regs: Vec<Reg>| regs.into_iter().map(|r| (r, NONE)).collect();
             blocks[b].insts.push(Inst {
                 machine,
                 fields,
-                reads: unset(reads),
-                writes: unset(writes),
+                reads: reads.into_iter().map(|r| (r, NONE)).collect(),
+                writes: writes.into_iter().map(|r| (r, NONE)).collect(),
             });
         }
     }
@@ -624,12 +623,11 @@ pub(crate) fn inst_of(machine: Instruction, wave64: bool, vgprs: u16) -> Result<
             reads.push(*w);
         }
     }
-    let unset = |regs: Vec<Reg>| regs.into_iter().map(|r| (r, NONE)).collect();
     Ok(Some(Inst {
         machine,
         fields,
-        reads: unset(reads),
-        writes: unset(writes),
+        reads: reads.into_iter().map(|r| (r, NONE)).collect(),
+        writes: writes.into_iter().map(|r| (r, NONE)).collect(),
     }))
 }
 
@@ -1016,12 +1014,12 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     };
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
-    let mut copy: std::collections::HashMap<Value, Value> = Default::default();
+    let mut copy: rustc_hash::FxHashMap<Value, Value> = Default::default();
     // Values something reads, directly or through joins. A scalar operation none of whose
     // results is read reads nothing either (the compiler restores EXEC from a saved mask
     // and overwrites it at once where two branches end together).
-    let mut live: std::collections::HashSet<Value> = Default::default();
-    let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
+    let mut live: rustc_hash::FxHashSet<Value> = Default::default();
+    let idle = |inst: &Inst, live: &rustc_hash::FxHashSet<Value>| {
         let name = inst.name();
         matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
             && !(name.starts_with("s_setpc")

@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 thiserror.workspace = true
 zlib-rs.workspace = true
+libdeflate-sys.workspace = true
+rustc-hash.workspace = true
 # Keys of the rules for single programs (`emit::by_hash`).
 blake3.workspace = true
 vx-tracy.workspace = true

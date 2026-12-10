@@ -13,14 +13,16 @@
 //! loaded from is named for the host ([`super::super::HostShader::half_views`]),
 //! which shows a 16-bit float or signed view there as its unsigned twin.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
+
+use rustc_hash::FxHashSet as HashSet;
 
 use super::{Fields, Inst, Lower, Operand, Readers, Reg, Role, RootType, Source};
 use crate::ir::{Program, Value};
 
 pub(super) fn read_only_as_halves_with(p: &Program, readers: &Readers, value: Value) -> bool {
     let mut used = false;
-    let mut seen = HashSet::from([value]);
+    let mut seen: HashSet<_> = [value].into_iter().collect();
     let mut todo = vec![value];
     while let Some(value) = todo.pop() {
         if let Some(phis) = readers.phis.get(&value) {
@@ -137,7 +139,7 @@ impl<'a> Lower<'a> {
     pub(super) fn places_read_as_halves(&self) -> BTreeSet<(u8, u32)> {
         let mut halves = BTreeSet::new();
         let mut other = BTreeSet::new();
-        let mut picked = HashSet::new();
+        let mut picked = HashSet::default();
         for d in &self.x.res.descriptors {
             if d.role == Role::Sampler {
                 continue;
@@ -190,7 +192,7 @@ mod tests {
     use super::super::computed_with_readers;
 
     fn old_read_only_as_halves(p: &Program, value: Value) -> bool {
-        let (mut used, mut seen, mut todo) = (false, HashSet::from([value]), vec![value]);
+        let (mut used, mut seen, mut todo) = (false, [value].into_iter().collect::<HashSet<_>>(), vec![value]);
         while let Some(value) = todo.pop() {
             for b in &p.blocks {
                 for phi in b.phis.iter().filter(|phi| phi.args.contains(&value)) {

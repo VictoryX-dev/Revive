@@ -16,9 +16,11 @@
 //! our null command-list limits keep from running.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::HashMap;
 use std::mem::offset_of;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -60,6 +62,8 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// Full 32-byte BLAKE3 digest of `container` (cached for zero-rehash lookups).
+    pub(crate) full_hash: [u8; 32],
     container: Arc<[u8]>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
@@ -73,7 +77,7 @@ impl std::fmt::Debug for Shader {
 }
 
 /// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+static SHADERS: Mutex<Option<FxHashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -99,16 +103,18 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 
 /// `full` was computed from these bytes, not from a pipeline's short recorded name.
 fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut shaders = SHADERS.lock();
+    let full_bytes = *full.as_bytes();
     shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
+        .get_or_insert_with(FxHashMap::default)
+        .entry(full_bytes)
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                full_hash: full_bytes,
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
@@ -133,6 +139,8 @@ pub(crate) struct Translated {
     /// A compute program's thread-group size on the console (`numthreads`;
     /// a host group runs one console group, whatever its own size).
     pub(crate) threads: Option<[u32; 3]>,
+    /// Whether the console depth-tests the pixel program before it runs.
+    pub(crate) depth_first: bool,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
 }
@@ -145,7 +153,7 @@ impl Shader {
             &self.translated,
             || {
                 let zone = vx_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = translate(&self.container, &self.full_hash, false);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -277,11 +285,11 @@ impl Shader {
                     return None;
                 }
                 let zone = vx_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&self.container, &self.full_hash, true);
                 drop(zone);
                 match done {
                     Ok(t) => {
-                        let first = depth_first(&self.container);
+                        let first = t.depth_first;
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
@@ -332,26 +340,6 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     t.as_ref()
 }
 
-/// Whether the console depth-tests the pixel program of `container` before it
-/// runs (its depth control's test-before-the-program bit, 12, with no depth,
-/// stencil or coverage export, bits 0 to 2 and 8). For the diagnostics'
-/// counts: the translation declares such a program early depth and stencil
-/// to the host unless its outputs' kinds forbid it (`vx_shader`
-/// `lower::early_depth`), and its quad mask variant does not.
-fn depth_first(container: &[u8]) -> bool {
-    use vx_shader::{Container, FourCC, HwStage, native::StageIo};
-    let Some(programs) = Container::parse(container)
-        .ok()
-        .and_then(|c| vx_shader::native_programs(c.part(FourCC::DXIL)?.data).ok())
-    else {
-        return false;
-    };
-    programs.iter().any(|p| {
-        matches!((p.stage, &p.io), (HwStage::Ps, StageIo::Ps { db_shader_control, .. })
-            if db_shader_control & 1 << 12 != 0 && db_shader_control & (0b111 | 1 << 8) == 0)
-    })
-}
-
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
 /// its first stage `first` (`vx_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
@@ -371,12 +359,14 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_by_address: false,
         stores_images: false,
         threads: None,
+        depth_first: false,
         replaced: false,
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
+        full_hash: [0; 32],
         container: Arc::from([]),
         translated,
         quad: OnceLock::new(),
@@ -393,49 +383,148 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     use vx_shader::HwStage;
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
-    Some(native_half(host, programs))
+    let meta = build_native_meta(programs);
+    Some(translated_from_meta(host, meta))
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`vx_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+/// (`vx_shader::emit::translate_quad_masked`). On packed shader cache hits,
+/// skips container decompression and GFX10 ISA decoding completely.
+fn translate(container: &[u8], full_hash: &[u8; 32], quad_masked: bool) -> Result<Translated, String> {
     use vx_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL) {
-        Some(part) => vx_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
-    };
-    Ok(native_half(host, programs))
+    let (host, meta) = crate::shader_cache::host_shader_with_meta(
+        container,
+        full_hash,
+        quad_masked,
+        || {
+            let c = Container::parse(container).map_err(|e| e.to_string())?;
+            let programs = match c.part(FourCC::DXIL) {
+                Some(part) => vx_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+                None => Vec::new(),
+            };
+            let host = if quad_masked {
+                vx_shader::emit::translate_quad_masked(container).map_err(|e| e.to_string())?
+            } else {
+                vx_shader::emit::translate(container).map_err(|e| e.to_string())?
+            };
+            let meta = build_native_meta(programs);
+            Ok((host, meta))
+        },
+    )?;
+    Ok(translated_from_meta(host, meta))
 }
 
-/// [`Translated`] of `host` and the console programs of its container.
-fn native_half(host: vx_shader::emit::HostShader, programs: Vec<vx_shader::NativeProgram>) -> Translated {
-    use vx_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+fn translated_from_meta(host: vx_shader::emit::HostShader, meta: crate::shader_cache::NativeMeta) -> Translated {
+    Translated {
+        host,
+        used: meta.used,
+        stores: meta.stores,
+        stores_by_address: meta.stores_by_address,
+        stores_images: meta.stores_images,
+        threads: meta.threads,
+        depth_first: meta.depth_first,
+        replaced: false,
+    }
+}
+
+/// Single-pass decode of a console program's ISA to classify buffer stores,
+/// raw-address stores, and image stores together (1 decode instead of 3).
+fn scan_stores(program: &vx_shader::NativeProgram) -> (bool, bool, bool) {
+    use vx_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return (true, true, true);
+    };
+    let (mut buf_store, mut addr_store, mut img_store) = (false, false, false);
+    for i in &code {
+        let name = i.name();
+        match i.encoding {
+            Encoding::Mubuf | Encoding::Mtbuf => {
+                if !buf_store
+                    && name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+                {
+                    buf_store = true;
+                }
+            }
+            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                if (!buf_store || !addr_store)
+                    && name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+                {
+                    buf_store = true;
+                    addr_store = true;
+                }
+            }
+            Encoding::Mimg => {
+                if !img_store && name.is_none_or(|n| n.contains("store") || n.contains("atomic")) {
+                    img_store = true;
+                }
+            }
+            Encoding::Sop1 => {
+                if (!buf_store || !addr_store)
+                    && name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"))
+                {
+                    buf_store = true;
+                    addr_store = true;
+                }
+            }
+            _ => {}
+        }
+        if buf_store && addr_store && img_store {
+            break;
+        }
+    }
+    (buf_store, addr_store, img_store)
+}
+
+fn build_native_meta(programs: Vec<vx_shader::NativeProgram>) -> crate::shader_cache::NativeMeta {
+    use vx_shader::{HwStage, native::StageIo};
+    let (stores, stores_by_address, stores_images) = if programs.is_empty() {
+        (true, true, true)
+    } else {
+        let mut s = (false, false, false);
+        for p in &programs {
+            let (b, a, im) = scan_stores(p);
+            s.0 |= b;
+            s.1 |= a;
+            s.2 |= im;
+            if s.0 && s.1 && s.2 {
+                break;
+            }
+        }
+        s
+    };
+    let depth_first = programs.iter().any(|p| {
+        matches!((p.stage, &p.io), (HwStage::Ps, StageIo::Ps { db_shader_control, .. })
+            if db_shader_control & 1 << 12 != 0 && db_shader_control & (0b111 | 1 << 8) == 0)
+    });
     let threads = programs.iter().find_map(|p| match p.io {
-        vx_shader::native::StageIo::Cs(cs) => Some(cs.threads),
+        StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
     });
-    let used = programs
+    let primary = programs
         .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs));
+    let (used, code_len, code_fnv, code_rules_digest) = match primary {
+        Some(p) => {
+            let len = p.code.len();
+            let fnv = vx_shader::emit::code_key(&p.code);
+            let digest = vx_shader::emit::code_rules_digest(len, fnv);
+            (p.used, len as u32, fnv, digest)
+        }
+        None => (Vec::new(), 0, 0, [0; 32]),
+    };
+    crate::shader_cache::NativeMeta {
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        depth_first,
+        code_len,
+        code_fnv,
+        code_rules_digest,
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -461,69 +550,6 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 /// Whether the title's pipeline `this` is one of the structure builder's.
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
-}
-
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &vx_shader::NativeProgram) -> bool {
-    use vx_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
-
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &vx_shader::NativeProgram) -> bool {
-    use vx_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
-}
-
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &vx_shader::NativeProgram) -> bool {
-    use vx_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-            }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
 }
 
 #[repr(C)]
@@ -611,7 +637,7 @@ pub(crate) fn host_counts() -> [u64; 4] {
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(feature = "diagnostics")]
-static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+static DROPS: Mutex<Option<FxHashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
 fn parse_skip_hashes(value: &str) -> Vec<String> {
@@ -699,14 +725,14 @@ pub(crate) fn note_why_of(this: This, why: String) {
         }
         line
     });
-    let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
-    *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
+    let mut drops = DROPS.lock();
+    *drops.get_or_insert_with(FxHashMap::default).entry(why).or_default() += 1;
 }
 
 /// The drops counted since the last call, most first (diagnostics).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn take_drops() -> Vec<(String, u64)> {
-    let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let drops = DROPS.lock().take();
     let mut drops: Vec<(String, u64)> = drops.into_iter().flatten().collect();
     // Frame reports only show the first 40 reasons. Keep ties ordered so
     // a HashMap iteration order change cannot change which reasons appear.

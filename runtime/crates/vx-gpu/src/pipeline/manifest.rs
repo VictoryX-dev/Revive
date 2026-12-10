@@ -29,13 +29,15 @@
 //! warns of an entry whose name differs. Any other value warns and is on. Off
 //! with the blobs off (`VICTORYX_PIPELINE_BLOBS=0`) or kept in process.
 
-use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+
+use parking_lot::{Mutex, RwLock};
+use rustc_hash::FxHashMap;
 
 const FILE: &str = "warm-manifest-v1.bin";
 const MAGIC: &[u8; 8] = b"VICMAN01";
@@ -48,7 +50,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 13] = [
+const RUNTIME_ONLY: [&str; 17] = [
     "VICTORYX_PRELOAD",
     "VICTORYX_KEEP_GRAPHICS_PIPELINES",
     "VICTORYX_KEEP_DRAWN_PIPELINES",
@@ -62,6 +64,10 @@ const RUNTIME_ONLY: [&str; 13] = [
     "VICTORYX_LOG",
     "VICTORYX_CARD_TIMES",
     "VICTORYX_WARM_MANIFEST",
+    "VICTORYX_WARM_FROM_BLOBS",
+    "VICTORYX_DEFER_CACHED_COMPUTE",
+    "VICTORYX_HOLD_ALL_PIPELINES",
+    "VICTORYX_BG_PROCESSING",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["VICTORYX_PRELOAD_", "VICTORYX_LOG_"];
@@ -116,13 +122,13 @@ pub(crate) fn warm_decision(mode: Mode, warming: bool, listed: bool, on_disk: bo
 pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
 
-type Entries = HashMap<[u8; 16], [u8; 16]>;
+type Entries = FxHashMap<[u8; 16], [u8; 16]>;
 
 struct Loaded {
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
-    state: Mutex<State>,
+    state: RwLock<State>,
 }
 
 struct State {
@@ -135,8 +141,12 @@ static MANIFEST: OnceLock<Loaded> = OnceLock::new();
 /// One save at a time, in the order their contents were taken.
 static FLUSHING: Mutex<()> = Mutex::new(());
 
-fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
-    loaded.state.lock().unwrap_or_else(|e| e.into_inner())
+fn state_read(loaded: &Loaded) -> parking_lot::RwLockReadGuard<'_, State> {
+    loaded.state.read()
+}
+
+fn state_write(loaded: &Loaded) -> parking_lot::RwLockWriteGuard<'_, State> {
+    loaded.state.write()
 }
 
 /// Reads the manifest of this build, if it is on (`make::listed`, before
@@ -161,16 +171,16 @@ pub(crate) fn load() {
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
+            None => (Entries::default(), "another build's, replaced at the next save"),
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::default(), "none"),
         Err(e) => {
             tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
-            (Entries::new(), "unreadable")
+            (Entries::default(), "unreadable")
         }
     };
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let loaded = Loaded { mode, path, identity, state: RwLock::new(State { entries, dirty: false }) };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
@@ -191,8 +201,16 @@ pub(crate) fn mode() -> Mode {
 pub(crate) fn expected(key: &str) -> Option<String> {
     let loaded = MANIFEST.get()?;
     let key = hex16(key)?;
-    let name = *state(loaded).entries.get(&key)?;
+    let name = *state_read(loaded).entries.get(&key)?;
     Some(to_hex(&name))
+}
+
+/// Zero-allocation binary check: returns the 16-byte blob name if `key` is in
+/// the loaded manifest.
+pub(crate) fn expected_bytes(key: &str) -> Option<[u8; 16]> {
+    let loaded = MANIFEST.get()?;
+    let key = hex16(key)?;
+    state_read(loaded).entries.get(&key).copied()
 }
 
 /// The title pipeline with `key` was made, loaded or passed over under the
@@ -203,7 +221,7 @@ pub(crate) fn expected(key: &str) -> Option<String> {
 /// and would pass the pipeline over for an older one of another name.
 pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
     let Some(loaded) = MANIFEST.get() else { return };
-    let mut state = state(loaded);
+    let mut state = state_write(loaded);
     if described_into(&mut state.entries, key, name.as_deref(), run_own) {
         state.dirty = true;
     }
@@ -226,7 +244,7 @@ fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
 /// Drops the entry of the title pipeline with `key`.
 pub(crate) fn forget(key: &str) {
     let (Some(loaded), Some(key)) = (MANIFEST.get(), hex16(key)) else { return };
-    let mut state = state(loaded);
+    let mut state = state_write(loaded);
     if state.entries.remove(&key).is_some() {
         state.dirty = true;
     }
@@ -255,9 +273,9 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
 /// is tried again at the next save.
 pub(crate) fn flush() -> Option<io::Result<usize>> {
     let loaded = MANIFEST.get()?;
-    let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = FLUSHING.lock();
     let entries: Vec<([u8; 16], [u8; 16])> = {
-        let mut state = state(loaded);
+        let mut state = state_write(loaded);
         if !state.dirty {
             return None;
         }
@@ -277,7 +295,7 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
             Some(Ok(count))
         }
         Err(e) => {
-            state(loaded).dirty = true;
+            state_write(loaded).dirty = true;
             Some(Err(e))
         }
     }
@@ -288,7 +306,8 @@ fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
     if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
         return None;
     }
-    let mut entries = Entries::new();
+    let count = (bytes.len() - HEADER) / RECORD;
+    let mut entries = Entries::with_capacity_and_hasher(count, Default::default());
     // `chunks_exact` leaves a torn last record out.
     for record in bytes[HEADER..].chunks_exact(RECORD) {
         let (key, name) = record.split_at(16);
@@ -479,11 +498,26 @@ fn translation_settings() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+/// Source-based digest of the translator and pipeline-description code that
+/// determines a blob's name, replacing a 25 MB `current_exe()` hash so
+/// unrelated runtime changes keep the warm manifest valid across rebuilds.
 fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
-    let mut hash = blake3::Hasher::new();
-    hash.update_reader(file)?;
-    Ok(*hash.finalize().as_bytes())
+    static HASH: OnceLock<[u8; 32]> = OnceLock::new();
+    Ok(*HASH.get_or_init(|| {
+        let mut hash = blake3::Hasher::new();
+        for source in vx_shader::sources().iter().copied().chain([
+            include_str!("../pipeline.rs"),
+            include_str!("host.rs"),
+            include_str!("blobs.rs"),
+            include_str!("samplers.rs"),
+            include_str!("../shader_replace.rs"),
+        ]) {
+            hash.update(&(source.len() as u64).to_le_bytes());
+            hash.update(source.as_bytes());
+        }
+        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+        *hash.finalize().as_bytes()
+    }))
 }
 
 /// The loaded module `name`: its path, size and modification time, or that
@@ -646,7 +680,7 @@ mod tests {
         magic[0] ^= 1;
         assert_eq!(decode(&magic, &identity), None);
         assert_eq!(decode(&bytes[..HEADER - 1], &identity), None);
-        assert_eq!(decode(&bytes[..HEADER], &identity), Some(Entries::new()));
+        assert_eq!(decode(&bytes[..HEADER], &identity), Some(Entries::default()));
 
         // Of two records of one key, the later wins.
         let mut twice = bytes.clone();
@@ -671,7 +705,7 @@ mod tests {
         let key = "0123456789abcdef0123456789abcdef";
         let name = "fedcba9876543210fedcba9876543210";
         assert_eq!(hex16(key).map(|b| to_hex(&b)).as_deref(), Some(key));
-        let mut entries = Entries::new();
+        let mut entries = Entries::default();
         assert!(note_into(&mut entries, key, name));
         assert!(!note_into(&mut entries, key, name), "the same entry is no change");
         for bad in [
@@ -699,7 +733,7 @@ mod tests {
         let key = "0123456789abcdef0123456789abcdef";
         let name = "fedcba9876543210fedcba9876543210";
         let later = "00112233445566778899aabbccddeeff";
-        let mut entries = Entries::new();
+        let mut entries = Entries::default();
         assert!(!described_into(&mut entries, key, Some(name), true), "nothing to drop");
         assert!(entries.is_empty());
         assert!(described_into(&mut entries, key, Some(name), false));
