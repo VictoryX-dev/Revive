@@ -589,11 +589,13 @@ mod tests {
         assert!(!desktop.join(format!("{OLD_FALLBACK_STEM}.lnk")).exists());
         for stem in ["Moon Harbor", FALLBACK_STEM] {
             let s = read_lnk(&desktop.join(format!("{stem}.lnk"))).unwrap();
-            assert!(
-                s.target.as_os_str().eq_ignore_ascii_case(exe.as_os_str()),
-                "{}",
-                s.target.display()
-            );
+            // The same file: a temp folder can be given in its short 8.3 form
+            // (`RUNNER~1` on CI) while the shortcut gives back the long one.
+            let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+                (Ok(a), Ok(b)) => a.as_os_str().eq_ignore_ascii_case(b.as_os_str()),
+                _ => a.as_os_str().eq_ignore_ascii_case(b.as_os_str()),
+            };
+            assert!(same(&s.target, &exe), "{} is not {}", s.target.display(), exe.display());
             assert_eq!(s.args, "--play");
             assert_eq!(s.description, "Launch the game directly with ReVIve");
         }
