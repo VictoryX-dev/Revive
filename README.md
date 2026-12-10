@@ -14,8 +14,8 @@
 ![Status](https://img.shields.io/badge/Status-Experimental-F59E0B?style=for-the-badge)
 ![Contributions](https://img.shields.io/badge/Contributions-Welcome-22A06B?style=for-the-badge)
 
-[![GitHub stars](https://img.shields.io/github/stars/VictoryX-dev/VictoryX?style=for-the-badge&logo=github&color=FF1A27)](https://github.com/VictoryX-dev/VictoryX/stargazers)
-[![Releases](https://img.shields.io/github/v/release/VictoryX-dev/VictoryX?include_prereleases&style=for-the-badge&logo=github&color=FF1A27)](https://github.com/VictoryX-dev/VictoryX/releases)
+[![GitHub stars](https://img.shields.io/github/stars/VictoryX-dev/Revive?style=for-the-badge&logo=github&color=FF1A27)](https://github.com/VictoryX-dev/Revive/stargazers)
+[![Releases](https://img.shields.io/github/v/release/VictoryX-dev/Revive?include_prereleases&style=for-the-badge&logo=github&color=FF1A27)](https://github.com/VictoryX-dev/Revive/releases)
 [![Telegram](https://img.shields.io/badge/Telegram-Join%20the%20ReVIve%20channel-FF1A27?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/victoryx_updates)
 
 ### Follow development and get new builds first: **[t.me/victoryx_updates](https://t.me/victoryx_updates)**
@@ -44,7 +44,7 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 
 > **Smooth frame generation:** The swap chain now presents on its own dedicated high-priority queue (`VICTORYX_PRESENT_QUEUE`, on by default), pacing generated and native frames evenly (~10 ms apart at 2× instead of alternating ~20 ms and 6–9 ms) without blocking the game thread. On the reference RX 9070 XT (FSR FG 2×, 7-scene benchmark), 1% lows jumped from **~20 FPS to 28–43 FPS**.
 
-> **Standard Windows Installer (`.msi`) & automatic builds:** Releases now ship as a native Windows Installer (**`ReVIve-AMD-….msi`**) alongside a portable ZIP. Every merge to `main` publishes a `dev-…` pre-release automatically on [Releases](https://github.com/VictoryX-dev/VictoryX/releases), and the launcher's **Update** button downloads and installs newer `.msi` builds in place.
+> **Standard Windows Installer (`.msi`) & automatic builds:** Releases now ship as a native Windows Installer (**`ReVIve-AMD-….msi`**) alongside a portable ZIP. Every merge to `main` publishes a `dev-…` pre-release automatically on [Releases](https://github.com/VictoryX-dev/Revive/releases), and the launcher's **Update** button downloads and installs newer `.msi` builds in place.
 
 > **Under-the-hood runtime upgrades:**
 > - **Packed LZ4 pipeline blob cache:** Cached PSO blobs are LZ4-compressed (`VICBLOB2`) and stored in an append-only data/index pack container (`pack.rs`), cutting cache size and warm-up I/O.
@@ -76,7 +76,7 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 
 ### Install steps
 
-1. **Download** the newest **`ReVIve-AMD-….msi`** from [Releases](https://github.com/VictoryX-dev/VictoryX/releases) (the portable `.zip` beside it contains the exact same build if you prefer extracting by hand).
+1. **Download** the newest **`ReVIve-AMD-….msi`** from [Releases](https://github.com/VictoryX-dev/Revive/releases) (the portable `.zip` beside it contains the exact same build if you prefer extracting by hand).
 2. **Run the `.msi` installer.** ReVIve installs per-user into `%LOCALAPPDATA%\Programs\ReVIve` (you can choose any folder) with **no administrator rights required**, creates **Desktop and Start Menu shortcuts**, and registers cleanly in Windows Apps & Features. Because installers are not code-signed, if Windows SmartScreen warns, choose *More info* → *Run anyway*.
    - For scripted/unattended installs, standard Windows Installer flags work out of the box (e.g. `msiexec /i ReVIve-AMD-….msi /qn INSTALLFOLDER="D:\Games\ReVIve"`).
 3. **Launch ReVIve** from the Desktop or Start Menu shortcut. On the first start, the walkthrough asks for your dump's main executable, then press **PLAY GAME**. The first start compiles every pipeline up front (about 6–15 minutes with an on-screen progress counter; ~6.5 min on a 16-thread CPU) so gameplay has zero shader-compile stutters. Subsequent starts take seconds.
@@ -281,7 +281,7 @@ Run local CI checks before opening a pull request:
 
 ## Releases and distribution
 
-- **Development builds (`dev-…`)** are built and published automatically on [Releases](https://github.com/VictoryX-dev/VictoryX/releases) for every merge to `main` after CI passes, carrying the `.msi` installer, portable `.zip`, diagnostic `.zip`, and SHA-256 checksums.
+- **Development builds (`dev-…`)** are built and published automatically on [Releases](https://github.com/VictoryX-dev/Revive/releases) for every merge to `main` after CI passes, carrying the `.msi` installer, portable `.zip`, diagnostic `.zip`, and SHA-256 checksums.
 - **Stable releases (`vX.Y.Z`)** remain under manual maintainer approval after verification.
 - Each release ships a **`ReVIve-AMD-….msi`** (standard per-user Windows Installer with Desktop/Start Menu shortcuts, Windows Apps integration, and in-launcher self-updates) and a portable **`.zip`**.
 - Release packages include AMD FidelityFX SDK 2.4.0 DLLs, Microsoft D3D12 Agility SDK 1.620.2, SDL3 3.4.22, the Visual C++ runtime, and the compiled replacement shaders (built with pinned DXC 1.8.2502), together with their licences, notices ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)), and exact source archive (`source-<commit>.zip`). Third-party binaries are never committed to Git.

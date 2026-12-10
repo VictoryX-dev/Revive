@@ -1,5 +1,5 @@
-//! Updates from GitHub: the newest release of VictoryX-dev/VictoryX (the project's repository,
-//! under its earlier name) that carries a Windows Installer (`ReVIve-AMD-...-<commit>.msi`, or
+//! Updates from GitHub: the newest release of VictoryX-dev/Revive (the project's repository;
+//! GitHub redirects its earlier name) that carries a Windows Installer (`ReVIve-AMD-...-<commit>.msi`, or
 //! `VictoryX-AMD-...-<commit>.msi` from before the rename), compared by commit with this build's
 //! (`VICTORYX_COMMIT`, set by package.ps1). The MSI is downloaded into the temp folder and
 //! handed to a detached helper that waits for this launcher to close, runs `msiexec /i <msi>
@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::process::Wake;
 
-const RELEASES: &str = "https://api.github.com/repos/VictoryX-dev/VictoryX/releases?per_page=10";
+const RELEASES: &str = "https://api.github.com/repos/VictoryX-dev/Revive/releases?per_page=10";
 
 /// A release with an installer.
 #[derive(Clone, Debug, PartialEq)]

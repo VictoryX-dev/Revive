@@ -18,7 +18,7 @@
 //! name ([`places`]): blobs written before this are not read.
 //!
 //! The same idea as Darner's static sampler order (TrustNo1/Darner,
-//! GPL-3.0-or-later) and its Wine version in VictoryX-dev/VictoryX #1008.
+//! GPL-3.0-or-later) and its Wine version in VictoryX-dev/Revive #1008.
 
 use std::sync::{Mutex, OnceLock};
 

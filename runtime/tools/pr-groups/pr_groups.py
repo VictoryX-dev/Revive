@@ -6,7 +6,7 @@ import subprocess
 import sys
 from collections import Counter, defaultdict
 
-REPO = "VictoryX-dev/VictoryX"
+REPO = "VictoryX-dev/Revive"
 MARKER = "<!-- vx-related-prs -->"
 HUB_LIMIT = 8
 BIG_PR_FILES = 40
