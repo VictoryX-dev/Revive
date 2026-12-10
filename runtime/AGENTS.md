@@ -15,7 +15,7 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 ## 2. Issues & Bug Reports (NEVER Create Duplicates)
 - **Mandatory search before filing:** Before running `gh issue create` (or opening a new issue), **always search** open and recently closed issues (`gh issue list -R VictoryX-dev/VictoryX --state all --search "<keywords>"`).
 - **Append to existing issues instead of opening a new one:** If a matching open issue already exists (same crash code, same GPU/driver symptom, or same feature), **post your hardware, build commit, and logs as a comment (`gh issue comment`) on that existing issue** — do NOT open a duplicate.
-- **Required fields for bug reports:** Exact VICTORYX version/commit, GPU + driver, OS/Proton, profile (`series-s` / `series-x`), env vars/mods, and `bin\victory.exe zip-logs` (plus `VICTORYX_D3D12_DRED=1` for `0x887A0005` / `0x887A0006` GPU hangs).
+- **Required fields for bug reports:** Exact ReVIve version/commit, GPU + driver, OS/Proton, profile (`series-s` / `series-x`), env vars/mods, and `bin\revive-runtime.exe zip-logs` (plus `VICTORYX_D3D12_DRED=1` for `0x887A0005` / `0x887A0006` GPU hangs).
 - **Stay strictly on-topic:** No speculative threads, off-topic chat, or logless one-liners.
 
 ## 3. Opening Pull Requests ("Should This Land?" Gate)
@@ -35,7 +35,7 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
   - **Unmeasured micro-optimizations:** Perf PRs that add locks, `unsafe`, or code complexity without real before/after benchmarks or frame-time p99 numbers will be parked/declined.
   - **Mega-PR bundles & speculative refactors:** One focused change per PR so `git bisect` stays clean.
 - **State net cost:** In the PR body, state approximate lines added/removed, any new `VICTORYX_*` flags, and any new hot-path work.
-- **Before / After evidence required for `perf`, `shader`, and `gpu` PRs:** Include measured numbers (`VictoryX translate --jobs 8 <path>` wall time — note `translate` requires an explicit `<path>`, with no `VICTORYX_GAME_DIR` fallback — DXIL byte delta, FPS / frame-time p99, or VRAM/RAM delta). For `vx-shader/`, confirm both **wave32 (NVIDIA)** and **wave64 (AMD)** impact. For `vx-gpu/` / RT, check D3D12/Vulkan spec validity (Debug Layer / validation / DRED).
+- **Before / After evidence required for `perf`, `shader`, and `gpu` PRs:** Include measured numbers (`revive-runtime translate --jobs 8 <path>` wall time — note `translate` requires an explicit `<path>`, with no `VICTORYX_GAME_DIR` fallback — DXIL byte delta, FPS / frame-time p99, or VRAM/RAM delta). For `vx-shader/`, confirm both **wave32 (NVIDIA)** and **wave64 (AMD)** impact. For `vx-gpu/` / RT, check D3D12/Vulkan spec validity (Debug Layer / validation / DRED).
 - **Regression test required (code/bugfix PRs):** Add a unit test covering the fixed edge case or invariant (not required for pure `docs/`, `locales/*.json`, or `linux/*.sh` PRs).
 - **Honest verification:** Only check build/test/hardware boxes you actually ran.
 
