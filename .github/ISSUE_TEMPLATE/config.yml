@@ -1,11 +1,11 @@
 blank_issues_enabled: false
 contact_links:
   - name: 💬 Questions and help
-    url: https://github.com/VictoryX-dev/VictoryX/discussions/categories/q-a
+    url: https://github.com/VictoryX-dev/Revive/discussions/categories/q-a
     about: Setup, usage and "how do I" questions go to Discussions, not issues.
   - name: 💡 Ideas
-    url: https://github.com/VictoryX-dev/VictoryX/discussions/categories/ideas
+    url: https://github.com/VictoryX-dev/Revive/discussions/categories/ideas
     about: Open-ended ideas before they become a concrete proposal.
   - name: 🔒 Security
-    url: https://github.com/VictoryX-dev/VictoryX/security/policy
+    url: https://github.com/VictoryX-dev/Revive/security/policy
     about: Report vulnerabilities privately, as SECURITY.md describes.

@@ -2290,7 +2290,7 @@ pub(crate) fn tier_text(tier: i32) -> String {
 }
 
 /// Where the GPUs ReVIve supports are listed.
-const SUPPORTED_GPUS: &str = "https://github.com/VictoryX-dev/VictoryX/blob/main/docs/troubleshooting-and-crashes.md";
+const SUPPORTED_GPUS: &str = "https://github.com/VictoryX-dev/Revive/blob/main/docs/troubleshooting-and-crashes.md";
 
 /// Under Wine/Proton the tier is vkd3d-proton's answer, which settings can
 /// lower on a capable card.
@@ -2524,7 +2524,7 @@ fn create() -> windows::core::Result<Host> {
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
-        tracing::info!(build = build_name(), "Project ReVIve (github.com/VictoryX-dev/VictoryX): ReVIve build {}", build_name());
+        tracing::info!(build = build_name(), "Project ReVIve (github.com/VictoryX-dev/Revive): ReVIve build {}", build_name());
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native

@@ -47,7 +47,7 @@ Built with Rust 2024 edition, `eframe`/`egui` 0.37 (glow renderer), `windows` 0.
 
 ## Self-updates (`src/update.rs`)
 
-On startup, the launcher queries the GitHub Releases API for `VictoryX-dev/VictoryX` (the repository keeps its earlier name) over Windows WinHTTP (honouring system proxy and certificates). It finds the newest published release containing a non-diagnostic **`ReVIve-AMD-…-<commit>.msi`** asset (or, from releases before the rename, **`VictoryX-AMD-…-<commit>.msi`**; ReVIve's is preferred when a release has both) and compares `<commit>` against its embedded `VICTORYX_COMMIT`:
+On startup, the launcher queries the GitHub Releases API for `VictoryX-dev/Revive` over Windows WinHTTP (honouring system proxy and certificates). It finds the newest published release containing a non-diagnostic **`ReVIve-AMD-…-<commit>.msi`** asset (or, from releases before the rename, **`VictoryX-AMD-…-<commit>.msi`**; ReVIve's is preferred when a release has both) and compares `<commit>` against its embedded `VICTORYX_COMMIT`:
 
 1. When a newer build exists, **UPDATE TO …** appears at the bottom of the sidebar.
 2. Clicking it downloads the `.msi` into `%TEMP%\ReVIve-update\`, verifies the downloaded size, spawns a hidden detached helper (`Wait-Process` → `msiexec.exe /i "<msi>" /qb INSTALLFOLDER="<launcher_dir>"` → relaunch `revive.exe`, or `victoryx.exe` after an older Setup), and closes the launcher cleanly.
