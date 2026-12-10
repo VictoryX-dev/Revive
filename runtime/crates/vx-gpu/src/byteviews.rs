@@ -239,9 +239,15 @@ pub(crate) fn srv(
                 size = format_args!("{:#x}", by_bytes.size),
                 stride = by_bytes.stride,
                 flags = by_bytes.flags.0,
-                "buffer view by byte offset: refused, its slot is left as it was"
+                "buffer view by byte offset: refused, replaced with a null buffer view"
             );
         });
+        // Overwrite the slot with a null buffer SRV so a refused view can never
+        // leave a prior live texture descriptor (`T#`) behind for a buffer load.
+        let null_desc = null_buffer_srv_desc(desc);
+        // SAFETY: a null view of the same kind into a slot of a heap of ours.
+        unsafe { device.CreateShaderResourceView(None, Some(&null_desc), at) };
+        crate::shows::wrote(at, None, "as a null buffer view (byte-offset refused)");
     }
 }
 
