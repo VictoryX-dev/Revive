@@ -14,6 +14,7 @@
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+pub mod brand;
 mod font;
 pub mod hud;
 pub mod perf;
@@ -176,7 +177,7 @@ enum Content {
     Picture(std::sync::Arc<(u32, u32, Vec<[u8; 4]>)>),
 }
 
-/// Paints a corner panel in another look (VictoryX: the settings menu's,
+/// Paints a corner panel in another look (ReVIve: the settings menu's,
 /// `vx_hle::settings`), at the corner's scale: its size and RGBA pixels,
 /// or none (the plain panel is drawn then).
 pub type Skin = fn(&Panel, f32) -> Option<(u32, u32, Vec<[u8; 4]>)>;
@@ -318,10 +319,10 @@ impl Look {
     }
 }
 
-// VictoryX's look (launcher/src/theme.rs): near-black surfaces, the brand red for the frame and
+// ReVIve's look (launcher/src/theme.rs): near-black surfaces, the brand red for the frame and
 // the row picked, white for values.
 const BACKGROUND: [u8; 3] = [11, 11, 12];
-const BORDER: [u8; 3] = [226, 18, 36];
+const BORDER: [u8; 3] = brand::RED;
 const TITLE_BAND: [u8; 3] = [20, 20, 22];
 const SELECTED_BAND: [u8; 3] = [74, 8, 15];
 const RULE: [u8; 3] = [40, 40, 43];

@@ -1,9 +1,9 @@
 //! The new look's rows for what the layer reads at its start from
 //! elsewhere than the settings file: the start options kept in the menu's
-//! own file (read by `VictoryX run` before the title starts, the environment
+//! own file (read by `revive-runtime run` before the title starts, the environment
 //! and the command line going first), the mouse and camera lines of
 //! `controls.ini` (read by `crate::modules::gameinput`), and NVIDIA's
-//! shader heap (read at the start, set by `VictoryX nv-profile` as
+//! shader heap (read at the start, set by `revive-runtime nv-profile` as
 //! Administrator).
 
 use std::path::PathBuf;
@@ -203,7 +203,8 @@ pub(super) const STARTS: &[Start] = &[
         key: "hud_theme",
         store: Store::Menu,
         values: &[
-            ("victoryx", "hud.theme.victoryx"),
+            // (The locale key keeps the theme's name before the rename.)
+            ("revive", "hud.theme.victoryx"),
             ("graphite", "hud.theme.graphite"),
             ("contrast", "hud.theme.contrast"),
             ("text", "hud.theme.text"),
@@ -318,7 +319,7 @@ pub(super) fn name(text: &'static str) -> &'static str {
 }
 
 /// The `controls.ini` the layer reads: the first of its places that is
-/// there (as `crate::modules::gameinput` looks), else one beside victory.exe.
+/// there (as `crate::modules::gameinput` looks), else one beside revive-runtime.exe.
 fn controls_path() -> PathBuf {
     let mut places = Vec::new();
     if let Ok(p) = std::env::var("VICTORYX_CONTROLS_INI")
@@ -412,7 +413,19 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
     };
-    kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
+    kept.and_then(|k| value_index(o, &k)).unwrap_or_else(|| default_of(o))
+}
+
+/// The index of `value` among `o`'s values: the same letters, or a value's name before
+/// Project ReVIve's rename (older menu files and exports).
+pub(super) fn value_index(o: &Start, value: &str) -> Option<usize> {
+    const RENAMED: [(&str, &str, &str); 1] = [("hud_theme", "victoryx", "revive")];
+    let value = value.trim();
+    let value = RENAMED
+        .iter()
+        .find(|(key, old, _)| *key == o.key && old.eq_ignore_ascii_case(value))
+        .map_or(value, |(_, _, new)| new);
+    o.values.iter().position(|(v, _)| v.eq_ignore_ascii_case(value))
 }
 
 /// The value an option has when the file has none: the first, but for the HUD's options, whose
@@ -453,7 +466,7 @@ pub(super) fn fixed(i: usize) -> bool {
     }
 }
 
-/// The variables `VictoryX run` set from the menu's file (not fixed by the user).
+/// The variables `revive-runtime run` set from the menu's file (not fixed by the user).
 static SET_BY_MENU: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 /// Notes that `var` was set from the menu's file at the start.
@@ -637,8 +650,8 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 
 // ---------------------------------------------------------------- restart
 
-/// Starts VictoryX again with the same command line and ends this run. The
-/// variables `VictoryX run` set from the menu's file are left out, so the new
+/// Starts ReVIve again with the same command line and ends this run. The
+/// variables `revive-runtime run` set from the menu's file are left out, so the new
 /// run reads that file again. False if the new run could not be started.
 pub(super) fn restart() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
@@ -662,12 +675,12 @@ pub(super) fn restart() -> bool {
 
 // ------------------------------------------------------------ shader heap
 
-/// NVIDIA's shader heap for victory.exe as read at the start: none if it
+/// NVIDIA's shader heap for revive-runtime.exe as read at the start: none if it
 /// could not be read (no NVIDIA driver), else the profile's size in MiB
 /// (none: the driver's default, 512).
 static HEAP: Mutex<Option<Option<u32>>> = Mutex::new(None);
 
-/// The shader heap as `VictoryX run` read it at the start.
+/// The shader heap as `revive-runtime run` read it at the start.
 pub fn shader_heap_is(read: Option<Option<u32>>) {
     *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = read;
 }
@@ -676,10 +689,10 @@ pub(super) fn heap() -> Option<Option<u32>> {
     *HEAP.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The sizes `VictoryX nv-profile` sets.
+/// The sizes `revive-runtime nv-profile` sets.
 pub(super) const HEAPS: [u32; 2] = [1024, 2048];
 
-/// The heap's size asked of `VictoryX nv-profile` in this run, if any.
+/// The heap's size asked of `revive-runtime nv-profile` in this run, if any.
 static ASKED: Mutex<Option<u32>> = Mutex::new(None);
 
 pub(super) fn asked() -> Option<u32> {
@@ -698,12 +711,12 @@ unsafe extern "system" {
     ) -> isize;
 }
 
-/// Runs `VictoryX nv-profile --mb <mb>` as Administrator (Windows asks first)
-/// for victory.exe and the title's executable. True if it was started.
+/// Runs `revive-runtime nv-profile --mb <mb>` as Administrator (Windows asks first)
+/// for revive-runtime.exe and the title's executable. True if it was started.
 pub(super) fn set_heap(mb: u32) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut params = format!("nv-profile --mb {mb}");
-    // `VictoryX run <title exe> ...`: the title's executable by its name.
+    // `revive-runtime run <title exe> ...`: the title's executable by its name.
     if let Some(title) = std::env::args().nth(2).as_deref().and_then(|a| std::path::Path::new(a).file_name().map(|n| n.to_string_lossy().into_owned()))
         && title.to_ascii_lowercase().ends_with(".exe")
     {
@@ -880,6 +893,16 @@ mod tests {
         let scale = &STARTS[start("hud_scale").unwrap()];
         assert_eq!(scale.values[nearest(scale, "130").unwrap()].0, "125");
         assert_eq!(nearest(scale, "nonsense"), None);
+    }
+
+    #[test]
+    fn the_theme_named_before_the_rename_reads_as_revive() {
+        let theme = &STARTS[start("hud_theme").unwrap()];
+        let revive = value_index(theme, "revive").unwrap();
+        assert_eq!(value_index(theme, "victoryx"), Some(revive));
+        assert_eq!(value_index(theme, " VictoryX "), Some(revive));
+        assert_eq!(value_index(theme, "graphite"), theme.values.iter().position(|v| v.0 == "graphite"));
+        assert_eq!(value_index(theme, "neon"), None);
     }
 
     #[test]

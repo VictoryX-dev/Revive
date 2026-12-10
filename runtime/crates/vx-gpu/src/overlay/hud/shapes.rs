@@ -152,7 +152,7 @@ impl Surface<'_> {
     }
 
     /// A convex polygon filled, its edges smoothed: the distance to it is the largest of the
-    /// distances to its edges' lines (as the settings menu draws its mark).
+    /// distances to its edges' lines (as the settings menu draws its shapes).
     pub fn polygon(&mut self, pts: &[(f32, f32)], rgb: [u8; 3], alpha: f32) {
         if pts.len() < 3 {
             return;
@@ -192,56 +192,37 @@ impl Surface<'_> {
         }
     }
 
-    /// The VictoryX mark (`launcher/src/theme.rs` `MARK`, its 800 x 394 space, as the settings
-    /// menu draws it) with its left edge at `x`, its middle at `y`, `h` high: the V and the X in
-    /// `white`, the X's two red strokes in `red`. Its width.
-    pub fn mark(&mut self, x: f32, y: f32, h: f32, white: [u8; 3], red: [u8; 3]) -> f32 {
-        const MARK: [(&[(f32, f32)], bool); 6] = [
-            (
-                &[(0.0, 0.0), (120.0, 0.0), (283.0, 394.0), (213.0, 394.0)],
-                false,
-            ),
-            (
-                &[(378.0, 0.0), (476.0, 0.0), (283.0, 394.0), (213.0, 394.0)],
-                false,
-            ),
-            (
-                &[(358.0, 0.0), (476.0, 0.0), (634.0, 197.0), (516.0, 197.0)],
-                false,
-            ),
-            (
-                &[
-                    (516.0, 197.0),
-                    (634.0, 197.0),
-                    (793.0, 394.0),
-                    (675.0, 394.0),
-                ],
-                true,
-            ),
-            (
-                &[(678.0, 0.0), (798.0, 0.0), (637.0, 197.0), (517.0, 197.0)],
-                true,
-            ),
-            (
-                &[
-                    (517.0, 197.0),
-                    (637.0, 197.0),
-                    (473.0, 394.0),
-                    (353.0, 394.0),
-                ],
-                false,
-            ),
+    /// Project ReVIve's emblem (`super::super::brand`) with its left edge at `x`, its middle at
+    /// `y`, `h` high, in its own red and white, over the dark halo the texts have (so that its
+    /// white reads over a bright picture where there is no ground). Its width.
+    pub fn logo(&mut self, x: f32, y: f32, h: f32) -> f32 {
+        let mut drawn = Vec::new();
+        let width = super::super::brand::paint_logo(x, y, h, |px, py, rgb, alpha| {
+            drawn.push((px, py, rgb, alpha));
+        });
+        // (As `Canvas::text`'s halo: below and to the right, lighter on the other sides.)
+        let off = (h / 14.0).round().max(1.0) as i32;
+        let halo = [
+            (off, off, 0.80),
+            (off, 0, 0.55),
+            (0, off, 0.55),
+            (-off, 0, 0.30),
+            (0, -off, 0.30),
         ];
-        let s = h / 394.0;
-        let top = y - h / 2.0;
-        for (pts, is_red) in MARK {
-            let pts: Vec<(f32, f32)> = pts
-                .iter()
-                .map(|&(px, py)| (x + px * s, top + py * s))
-                .collect();
-            self.polygon(&pts, if is_red { red } else { white }, 1.0);
+        for (dx, dy, dark) in halo {
+            for &(px, py, _, alpha) in &drawn {
+                let (px, py) = (px + dx, py + dy);
+                if px >= 0 && py >= 0 {
+                    self.put(px as u32, py as u32, [0, 0, 0], dark * alpha);
+                }
+            }
         }
-        800.0 * s
+        for (px, py, rgb, alpha) in drawn {
+            if px >= 0 && py >= 0 {
+                self.put(px as u32, py as u32, rgb, alpha);
+            }
+        }
+        width
     }
 
     /// Premultiplied pixels as straight-alpha ones (what the overlay blends).

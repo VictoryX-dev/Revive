@@ -123,7 +123,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
 /// The export's text.
 pub(super) fn render(entries: &[Entry]) -> String {
     let mut out = String::from(
-        "; VictoryX settings export (F10 menu). Share this file and import it with\n\
+        "; ReVIve settings export (F10 menu). Share this file and import it with\n\
          ; F10 > Import settings (Picture tab; Display tab in the new look).\n\
          ; Never in it: folders (pipeline cache), paths, DLLs, device names,\n\
          ; memory budgets. Unknown keys are ignored and invalid values skipped.\n\n",
@@ -280,7 +280,7 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
                 key => match STARTS.iter().position(|st| st.key == key && st.store == Store::Menu && !not_kept(key)) {
                     None => plan.ignored.push(name),
-                    Some(i) => match STARTS[i].values.iter().position(|v| v.0.eq_ignore_ascii_case(&l.value)) {
+                    Some(i) => match extra::value_index(&STARTS[i], &l.value) {
                         Some(v) => plan.starts.push((i, v)),
                         None => bad(&mut plan),
                     },
@@ -959,7 +959,7 @@ mod tests {
 
     #[test]
     fn paths_are_made_absolute_and_clean() {
-        assert_eq!(strip_verbatim(r"\\?\C:\Games\VictoryX\settings.ini"), r"C:\Games\VictoryX\settings.ini");
+        assert_eq!(strip_verbatim(r"\\?\C:\Games\ReVIve\settings.ini"), r"C:\Games\ReVIve\settings.ini");
         assert_eq!(strip_verbatim(r"\\?\UNC\host\share\x.ini"), r"\\host\share\x.ini");
         assert_eq!(strip_verbatim(r"D:\plain.ini"), r"D:\plain.ini");
         // `settings.ini` has no folder: its parent is empty, which is the working folder.
@@ -973,8 +973,8 @@ mod tests {
         assert!(!rel.to_string_lossy().starts_with(r"\\?\"));
         #[cfg(windows)]
         {
-            let slashes = absolute_clean(Path::new("C:/Games/VictoryX/settings.ini"));
-            assert_eq!(slashes, Path::new(r"C:\Games\VictoryX\settings.ini"));
+            let slashes = absolute_clean(Path::new("C:/Games/ReVIve/settings.ini"));
+            assert_eq!(slashes, Path::new(r"C:\Games\ReVIve\settings.ini"));
         }
     }
 
