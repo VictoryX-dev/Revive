@@ -408,17 +408,17 @@ fn step_label(step: &Step) -> String {
 /// players stood in this title's own crash reports there).
 const KEY_LENTO_A: (f32, f32, f32) = (-2316.7, -5518.8, 12.0);
 const KEY_LENTO_B: (f32, f32, f32) = (-3187.5, -6603.5, 12.0);
-/// A street in Vice City, north of the keys (from this title's own crash report there).
+/// A city street north of the keys (from this title's own crash report there).
 const VICE_CITY: (f32, f32, f32) = (-2467.0, -3878.3, 8.0);
-/// The flight height over the keys and on to Vice City.
+/// The flight height over the keys and on to the city.
 const FLIGHT_Z: f32 = 120.0;
 
 /// Built-in spike benchmark (`VICTORYX_BENCH=builtin:spikes`): the same
 /// route every run, between fixed points (never relative to where the player
 /// faces, so a camera turn or the save's position cannot change it): idle at
 /// Key Lento, a camera spin, a glide across Key Lento and back at street
-/// height, the same out and back at 120 m, a flight from Key Lento to Vice
-/// City at 120 m, and an idle on a Vice City street. Made for
+/// height, the same out and back at 120 m, a flight from Key Lento to the
+/// city at 120 m, and an idle on a city street. Made for
 /// comparing builds on frame-time spikes and 1 % lows, with
 /// `VICTORYX_BENCH_CSV` recording every frame.
 pub fn builtin_spikes_config() -> BenchConfig {
@@ -2034,7 +2034,7 @@ mod tests {
         assert_eq!(glides[0].2, Some(KEY_LENTO_B));
         assert_eq!(glides[1].1, Some(KEY_LENTO_B));
         assert_eq!(glides[1].2, Some(KEY_LENTO_A));
-        // The last leg flies from Key Lento to Vice City.
+        // The last leg flies from Key Lento to the city.
         assert_eq!(glides[4].0, "to_vice_city");
         assert_eq!(glides[4].2.map(|p| (p.0, p.1)), Some((VICE_CITY.0, VICE_CITY.1)));
     }
