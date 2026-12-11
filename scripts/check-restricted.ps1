@@ -179,6 +179,21 @@ $tg.Family = 'telegram-link'; $tg.Kind = 'binary'; $tg.Level = 'fail'
 $tg.Pattern = [regex]::new('(?:\bt|\btelegram)\.(?:me|dog)/(?:s/|joinchat/|\+)?' + $allowed + '[A-Za-z0-9_+-]+', 'Compiled, IgnoreCase')
 $rules += $tg
 
+# Fluxer: every fluxer.gg invite link fails except the one official community
+# URL in scripts\restricted\fluxer-official.txt (one non-comment line).
+$fluxerFile = Join-Path $root 'scripts\restricted\fluxer-official.txt'
+if (-not (Test-Path -LiteralPath $fluxerFile)) { Stop-Check "no $fluxerFile" }
+$officialFluxer = @(Get-Content -LiteralPath $fluxerFile -Encoding UTF8 | Where-Object { $_ -notmatch '^\s*(#|$)' } | ForEach-Object { $_.Trim() })
+if ($officialFluxer.Count -ne 1) { Stop-Check "$fluxerFile must hold exactly one non-comment line" }
+$fluxerInvite = [regex]::Match($officialFluxer[0], '^https://fluxer\.gg/([A-Za-z0-9_-]{3,})/?$')
+$allowedFluxer = if ($fluxerInvite.Success) { '(?!' + [regex]::Escape($fluxerInvite.Groups[1].Value) + '(?![A-Za-z0-9_-]))' }
+                 elseif ($officialFluxer[0] -eq 'FILL-IN-AT-MERGE') { '' }
+                 else { Stop-Check "$fluxerFile`: '$($officialFluxer[0])' is not https://fluxer.gg/<invite> (or FILL-IN-AT-MERGE)" }
+$fx = New-Object RestrictedRule
+$fx.Family = 'fluxer-link'; $fx.Kind = 'binary'; $fx.Level = 'fail'
+$fx.Pattern = [regex]::new('\bfluxer\.gg/' + $allowedFluxer + '[A-Za-z0-9_-]+', 'Compiled, IgnoreCase')
+$rules += $fx
+
 $private = 0
 if ($PrivatePatternsFile) {
     if (-not (Test-Path -LiteralPath $PrivatePatternsFile)) { Stop-Check "no private pattern file $PrivatePatternsFile" }

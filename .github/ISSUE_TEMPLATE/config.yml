@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: 💬 Fluxer community & support
+    url: https://fluxer.gg/yTRJDFQ7
+    about: Real-time troubleshooting, hardware validation, and engineering chat on the official Fluxer server.
   - name: 💬 Questions and help
     url: https://github.com/VictoryX-dev/Revive/discussions/categories/q-a
     about: Setup, usage and "how do I" questions go to Discussions, not issues.

@@ -1074,7 +1074,13 @@ const APPLIED_FOR: f32 = 2.2;
 /// A preset button (Recommended, Best): pressed, it sinks a little and turns red; for a moment
 /// after a click (`flash`: how far through that moment, and how many settings changed) it
 /// lights up green and says what it did, fading back.
-fn preset_button(ui: &mut egui::Ui, text: &str, width: f32, enabled: bool, flash: Option<(f32, usize)>) -> egui::Response {
+fn preset_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    width: f32,
+    enabled: bool,
+    flash: Option<(f32, usize)>,
+) -> egui::Response {
     let (outer, resp) = ui.allocate_exact_size(
         egui::vec2(width, 46.0),
         if enabled { Sense::click() } else { Sense::hover() },
@@ -1099,7 +1105,12 @@ fn preset_button(ui: &mut egui::Ui, text: &str, width: f32, enabled: bool, flash
         let k = (1.0 - t).clamp(0.0, 1.0);
         let green = Color32::from_rgb(46, 160, 84);
         p.rect_filled(rect, 8.0, green.gamma_multiply(0.55 * k));
-        p.rect_stroke(rect, 8.0, Stroke::new(2.0, GREEN.gamma_multiply(k.max(0.3))), egui::StrokeKind::Inside);
+        p.rect_stroke(
+            rect,
+            8.0,
+            Stroke::new(2.0, GREEN.gamma_multiply(k.max(0.3))),
+            egui::StrokeKind::Inside,
+        );
         label = if n == 0 {
             "✔  Already set".to_owned()
         } else {
@@ -1110,7 +1121,13 @@ fn preset_button(ui: &mut egui::Ui, text: &str, width: f32, enabled: bool, flash
     } else {
         p.rect_stroke(rect, 8.0, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
     }
-    p.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(16.0), ink);
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(16.0),
+        ink,
+    );
     if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
@@ -1266,26 +1283,55 @@ impl LauncherApp {
         match self.updater.state() {
             U::Idle => {}
             U::Checking => {
-                quiet(ui, "Checking for updates…", FAINT, "Asking GitHub for the newest release.");
+                quiet(
+                    ui,
+                    "Checking for updates…",
+                    FAINT,
+                    "Asking GitHub for the newest release.",
+                );
             }
             U::UpToDate => {
-                check = quiet(ui, "✔  Up to date", FAINT, "This is the newest release on GitHub. Click to check again.");
+                check = quiet(
+                    ui,
+                    "✔  Up to date",
+                    FAINT,
+                    "This is the newest release on GitHub. Click to check again.",
+                );
             }
             U::DeveloperBuild => {
-                quiet(ui, "Developer build", FAINT, "Built outside the release packaging: it is not compared with the releases.");
+                quiet(
+                    ui,
+                    "Developer build",
+                    FAINT,
+                    "Built outside the release packaging: it is not compared with the releases.",
+                );
             }
             U::Failed(why) => {
-                check = quiet(ui, "⚠  Update check failed", ORANGE, &format!("{why}\nClick to try again."));
+                check = quiet(
+                    ui,
+                    "⚠  Update check failed",
+                    ORANGE,
+                    &format!("{why}\nClick to try again."),
+                );
             }
             U::Available(release) => {
                 ui.add_space(10.0);
-                let short = release.tag.rsplit('-').next().filter(|t| t.starts_with('r')).unwrap_or(&release.tag).to_owned();
+                let short = release
+                    .tag
+                    .rsplit('-')
+                    .next()
+                    .filter(|t| t.starts_with('r'))
+                    .unwrap_or(&release.tag)
+                    .to_owned();
                 let running = self.game.is_some();
                 ui.horizontal(|ui| {
                     ui.add_space(22.0);
                     let w = (ui.available_width() - 30.0).max(120.0);
                     let b = ui
-                        .add_enabled(!running, theme::primary(&format!("Update to {short}"), 20.0).min_size(egui::vec2(w, 0.0)))
+                        .add_enabled(
+                            !running,
+                            theme::primary(&format!("Update to {short}"), 20.0).min_size(egui::vec2(w, 0.0)),
+                        )
                         .on_hover_text(format!(
                             "ReVIve {} is out ({}). It downloads, ReVIve closes, updates itself in its folder and \
                              opens again. Your settings, saves and cache stay.",
@@ -1298,11 +1344,19 @@ impl LauncherApp {
                 });
                 ui.horizontal(|ui| {
                     ui.add_space(28.0);
-                    ui.label(RichText::new("NEW VERSION ON GITHUB").font(theme::semi(11.0)).color(theme::BRAND_HOT));
+                    ui.label(
+                        RichText::new("NEW VERSION ON GITHUB")
+                            .font(theme::semi(11.0))
+                            .color(theme::BRAND_HOT),
+                    );
                 });
             }
             U::Downloading { release, done } => {
-                let fraction = if release.size == 0 { 0.0 } else { done as f32 / release.size as f32 };
+                let fraction = if release.size == 0 {
+                    0.0
+                } else {
+                    done as f32 / release.size as f32
+                };
                 ui.horizontal(|ui| {
                     ui.add_space(28.0);
                     ui.add(
@@ -1321,7 +1375,12 @@ impl LauncherApp {
                 );
             }
             U::Started => {
-                quiet(ui, "Updating: ReVIve opens again", GREEN, "The installer updates this folder.");
+                quiet(
+                    ui,
+                    "Updating: ReVIve opens again",
+                    GREEN,
+                    "The installer updates this folder.",
+                );
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
@@ -1564,7 +1623,12 @@ impl LauncherApp {
             let rgba = img.to_rgba8();
             // A small picture made twice as large with a sharp filter (better than the card's blur).
             let rgba = if rgba.width() < 1400 {
-                image::imageops::resize(&rgba, rgba.width() * 2, rgba.height() * 2, image::imageops::FilterType::Lanczos3)
+                image::imageops::resize(
+                    &rgba,
+                    rgba.width() * 2,
+                    rgba.height() * 2,
+                    image::imageops::FilterType::Lanczos3,
+                )
             } else {
                 rgba
             };
@@ -1614,9 +1678,19 @@ impl LauncherApp {
             p.add(egui::Shape::mesh(mesh));
             // Darker at the left and the foot, for the words, the chips and the button.
             let side = egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + w * 0.6, rect.bottom()));
-            theme::gradient_h(&p, side, Color32::from_rgba_premultiplied(14, 9, 11, 190), Color32::TRANSPARENT);
+            theme::gradient_h(
+                &p,
+                side,
+                Color32::from_rgba_premultiplied(14, 9, 11, 190),
+                Color32::TRANSPARENT,
+            );
             let foot = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - h * 0.5), rect.max);
-            theme::gradient_v(&p, foot, Color32::TRANSPARENT, Color32::from_rgba_premultiplied(14, 9, 11, 215));
+            theme::gradient_v(
+                &p,
+                foot,
+                Color32::TRANSPARENT,
+                Color32::from_rgba_premultiplied(14, 9, 11, 215),
+            );
         }
         p.rect_stroke(rect, 18.0, Stroke::new(1.0, theme::CARD_LINE), egui::StrokeKind::Inside);
 
@@ -1699,10 +1773,22 @@ impl LauncherApp {
                 egui::pos2(btn.center().x - size / 2.0, btn.top() - 26.0 - size),
                 egui::vec2(size, size),
             );
-            let shadow = egui::epaint::Shadow { offset: [0, 8], blur: 40, spread: 0, color: Color32::from_rgba_unmultiplied(255, 26, 39, 60) };
+            let shadow = egui::epaint::Shadow {
+                offset: [0, 8],
+                blur: 40,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(255, 26, 39, 60),
+            };
             ui.painter().add(shadow.as_shape(at, egui::CornerRadius::same(16)));
-            egui::Image::new((logo.id(), at.size())).corner_radius(16).paint_at(ui, at);
-            ui.painter().rect_stroke(at, 16.0, Stroke::new(1.0, Color32::from_white_alpha(40)), egui::StrokeKind::Inside);
+            egui::Image::new((logo.id(), at.size()))
+                .corner_radius(16)
+                .paint_at(ui, at);
+            ui.painter().rect_stroke(
+                at,
+                16.0,
+                Stroke::new(1.0, Color32::from_white_alpha(40)),
+                egui::StrokeKind::Inside,
+            );
         }
         let resp = ui.interact(
             btn,
@@ -1757,7 +1843,11 @@ impl LauncherApp {
         let res = self.launch_size();
         let mut job = egui::text::LayoutJob::default();
         job.append(
-            &if running { "ENDS THE RUNNING GAME".to_owned() } else { format!("LAUNCH IN {res}") },
+            &if running {
+                "ENDS THE RUNNING GAME".to_owned()
+            } else {
+                format!("LAUNCH IN {res}")
+            },
             0.0,
             egui::TextFormat {
                 font_id: egui::FontId::proportional(13.0),
@@ -3210,13 +3300,19 @@ impl LauncherApp {
             .show(ui, |ui| {
                 theme::card(ui, |ui| {
                     theme::heading(ui, "Contact");
-                    ui.label(RichText::new("Updates, new builds and help are on Telegram.").color(MUTED));
+                    ui.label(
+                        RichText::new("Community chat, updates, new builds and help are on Fluxer and Telegram.")
+                            .color(MUTED),
+                    );
                     ui.add_space(6.0);
                     egui::Grid::new("contact-links")
                         .num_columns(3)
                         .spacing([12.0, 8.0])
                         .show(ui, |ui| {
-                            for (what, url) in [("Updates channel", settings::TELEGRAM_CHANNEL)] {
+                            for (what, url) in [
+                                ("Community server (Fluxer)", settings::FLUXER_COMMUNITY),
+                                ("Updates channel (Telegram)", settings::TELEGRAM_CHANNEL),
+                            ] {
                                 ui.label(RichText::new(what).color(LABEL));
                                 ui.label(RichText::new(url).monospace().color(WHITE));
                                 ui.horizontal(|ui| {
@@ -3333,9 +3429,11 @@ impl LauncherApp {
                 }
                 if runtime_dir.is_none() {
                     ui.label(
-                        RichText::new("No runtime found yet: controls.ini is left out (it goes beside revive-runtime.exe).")
-                            .small()
-                            .color(YELLOW),
+                        RichText::new(
+                            "No runtime found yet: controls.ini is left out (it goes beside revive-runtime.exe).",
+                        )
+                        .small()
+                        .color(YELLOW),
                     );
                 }
                 self.copy_progress(ui);
@@ -3819,7 +3917,9 @@ fn choice_button(ui: &mut egui::Ui, label: &str, sel: bool) -> egui::Response {
 
 /// The Play cards' height: the tallest card's content last frame, so that all three end level.
 fn card_min(ui: &egui::Ui) -> f32 {
-    ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::NULL.with(CARD_H))).unwrap_or(0.0)
+    ui.ctx()
+        .data(|d| d.get_temp::<f32>(egui::Id::NULL.with(CARD_H)))
+        .unwrap_or(0.0)
 }
 
 /// Notes a card's own content height for the next frame's [`card_min`].
@@ -3859,5 +3959,8 @@ const LAYOUT_WIDTH: f32 = 1600.0;
 /// `hero.png`, `hero.jpg` or `hero.jpeg` in %LOCALAPPDATA%\VictoryX.
 fn own_banner() -> Option<PathBuf> {
     let dir = settings::app_dir();
-    ["hero.png", "hero.jpg", "hero.jpeg"].iter().map(|n| dir.join(n)).find(|p| p.is_file())
+    ["hero.png", "hero.jpg", "hero.jpeg"]
+        .iter()
+        .map(|n| dir.join(n))
+        .find(|p| p.is_file())
 }

@@ -1,0 +1,6 @@
+# The ONE Fluxer invite link the project may carry: the official Project ReVIve community server.
+# scripts/check-restricted.ps1 fails on every other fluxer.gg/<invite> link,
+# in text and in the strings of built binaries (the launcher), packages included.
+# One non-comment line: the full URL (https://fluxer.gg/<code>). If it reads
+# FILL-IN-AT-MERGE instead, every fluxer.gg invite link fails.
+https://fluxer.gg/yTRJDFQ7

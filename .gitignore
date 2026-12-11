@@ -11,3 +11,4 @@ dist/
 /out/
 packaging/msi/bin/
 packaging/msi/obj/
+**/node_modules/

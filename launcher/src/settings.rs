@@ -327,6 +327,9 @@ pub fn build_text() -> String {
     }
 }
 
+/// The official Fluxer community server invite link for Project ReVIve.
+pub const FLUXER_COMMUNITY: &str = "https://fluxer.gg/yTRJDFQ7";
+
 /// The Telegram channel of the project's updates (its address keeps the earlier name).
 pub const TELEGRAM_CHANNEL: &str = "https://t.me/victoryx_updates";
 
@@ -655,6 +658,7 @@ mod tests {
 
     #[test]
     fn contact_links_are_telegram() {
+        assert!(FLUXER_COMMUNITY.starts_with("https://fluxer.gg/"));
         assert!(TELEGRAM_CHANNEL.starts_with("https://t.me/"));
         assert!(!build_text().is_empty());
     }
