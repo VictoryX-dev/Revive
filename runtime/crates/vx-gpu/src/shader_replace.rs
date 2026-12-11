@@ -966,6 +966,32 @@ fn nvidia_shadow_policy(
     NvidiaShadowPolicy::UseO3
 }
 
+/// The program whose replacement [`apply`] picks by the host's GPU and driver
+/// ([`nvidia_shadow_policy`]), asking for the host device to read them.
+const SHADOW: (&str, &str) = ("191ecaed66eea3b1", "compute");
+
+/// Set by [`without_host`].
+static NO_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Has [`apply`] pick [`SHADOW`]'s variant as for a host it knows nothing of
+/// (the `-O3` one, or what `VICTORYX_NVIDIA_SHADOW_REPLACE` asks for) instead of
+/// making the host device to read its GPU and driver: for `translate`, before
+/// its first program. Making the device tells the translator the host's vendor
+/// and widest wave (`vx_shader::emit::set_host_amd`, `set_host_max_wave`), so a
+/// batch that made it there translated the programs its workers took before
+/// that one for no host and the rest for this one, a split that moved with
+/// their timing (`--jobs 8` emitted other bytes from run to run). The layer has
+/// its device before any translation and never calls this.
+pub fn without_host() {
+    NO_HOST.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host whose GPU and driver [`SHADOW`]'s policy reads: `make`'s, unless
+/// [`without_host`] said there is none to make.
+fn policy_host<T>(no_host: bool, make: impl FnOnce() -> Option<T>) -> Option<T> {
+    if no_host { None } else { make() }
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -974,8 +1000,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     let o3_variant = pick_heap_variant(hash, stage, base);
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
     let env = std::env::var("VICTORYX_NVIDIA_SHADOW_REPLACE").ok();
-    let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
-        let host_info = crate::host::host();
+    let file = if (hash, stage) == SHADOW {
+        let host_info = policy_host(NO_HOST.load(std::sync::atomic::Ordering::Relaxed), crate::host::host);
         let ver = host_info.and_then(|h| h.nvidia_driver_version());
         let blackwell = host_info.is_some_and(|h| h.is_nvidia_blackwell());
         match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
@@ -1314,6 +1340,25 @@ mod tests {
         assert_eq!(super::ReplacementHash::parse(&parsed), Some(hash));
         assert_eq!(stage, "compute");
         assert!(super::key("191ECAED66EEA3B1.compute.dxil", ".dxil").is_none());
+    }
+
+    /// `translate` (`without_host`) never makes the host device for the shadow policy: making
+    /// it mid-batch changed the translator's vendor and wave for the programs after it. The
+    /// policy is then the one for a host it knows nothing of; the layer's is unchanged.
+    #[test]
+    fn without_a_host_the_shadow_policy_makes_no_device_and_keeps_o3() {
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some((61664u32, true))
+        };
+        assert_eq!(super::policy_host(true, make), None);
+        assert_eq!(made.get(), 0, "no device is made without a host");
+        assert_eq!(super::policy_host(false, make), Some((61664, true)));
+        assert_eq!(made.get(), 1, "the layer's device is made as before");
+        let (hash, stage) = super::SHADOW;
+        assert_eq!(nvidia_shadow_policy(hash, stage, None, None, false, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(hash, stage, None, Some(61664), true, true), NvidiaShadowPolicy::UseOd);
     }
 
     #[test]

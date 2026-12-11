@@ -177,6 +177,9 @@ pub fn run(
     let paths = crate::default_paths(paths)?;
     // As the layer does, with our replacements (`shader_replace`).
     shader_replace::open().map_err(anyhow::Error::msg)?;
+    // No host device: making one mid-batch (for a replacement's policy) would change the
+    // translator's vendor and wave for the programs after it (`shader_replace::without_host`).
+    shader_replace::without_host();
     // `VICTORYX_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
     if let Some(n) = host_max_wave_from_env(std::env::var("VICTORYX_HOST_MAX_WAVE").ok().as_deref()) {
