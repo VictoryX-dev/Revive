@@ -1174,6 +1174,47 @@ impl AudioMixUnlock {
     }
 }
 
+/// The title's parallel render-phase job ring (`apps/victory` `hooks.rs`
+/// `phase_queue_room`, `VICTORYX_PHASE_QUEUE_WAIT`, `VICTORYX_LIGHTING_FIRST`).
+/// Ported from `Edynu/larp-amd-rdna` (`03205382`, `790d789b`, `a16e4b3b`).
+#[derive(Debug, Clone, Copy)]
+pub struct PhaseJobs {
+    /// Lock and unlock helpers for the job ring (`lock(&lock)`, `unlock(&lock)`).
+    pub lock_fn: usize,
+    pub unlock_fn: usize,
+    /// The 128-entry ring buffer, its last taken index, last pushed index, and queued count.
+    pub ring: usize,
+    pub taken: usize,
+    pub pushed: usize,
+    pub queued: usize,
+    /// The offset in a job slot of its phase number (32 bits).
+    pub id: usize,
+    /// Where the title pushes onto the ring after taking its lock (`mov eax, [queued];
+    /// cmp eax, 80h; jz <full>`, 17 bytes).
+    pub full_checks: &'static [QueueFullCheck],
+}
+
+/// One of [`PhaseJobs::full_checks`].
+#[derive(Debug, Clone, Copy)]
+pub struct QueueFullCheck {
+    /// Offset in the image.
+    pub rva: usize,
+    /// Exact 17 bytes replaced by the stub call.
+    pub old: &'static [u8],
+    /// Whether `rdi` holds the ring lock address (else `rbx`).
+    pub lock_in_rdi: bool,
+    /// Whether `r14` holds the pushed job slot (phase id at `+8`); else null.
+    pub slot_in_r14: bool,
+}
+
+/// Command-buffer chunk token counter for parallel recording contexts
+/// (`VICTORYX_LIGHTING_FIRST` spare-token guard).
+#[derive(Debug, Clone, Copy)]
+pub struct CommandChunks {
+    /// Offset in the image of the spare command-buffer chunk token count (`i32`).
+    pub spare: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1188,6 +1229,8 @@ pub struct Hooks {
     /// create the title's second batch of pipelines, and it ends by
     /// waiting for all its pipeline jobs (`shd_pso_jobs_wait_all`).
     pub render_phases_create: Option<Function>,
+    pub phase_jobs: Option<PhaseJobs>,
+    pub command_chunks: Option<CommandChunks>,
     /// `frame_game_state_ingame_tick_q(state)`: one frame of the game in
     /// play, on the title's update thread, called by its state machine
     /// with the state object alone. It runs the tick's job graph (the pads
@@ -1444,6 +1487,39 @@ const HOOKS: &[Hooks] = &[Hooks {
     // `push r15`, `push r14`, `push rsi`, `push rdi`; `push rbx` and
     // `sub rsp, 40h` follow.
     render_phases_create: Some(Function { rva: 0x1D8_7EF0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57], rip_relative: &[] }),
+    phase_jobs: Some(PhaseJobs {
+        lock_fn: 0x4E9_B640,
+        unlock_fn: 0x4E9_B630,
+        ring: 0x9C3_BA30,
+        taken: 0x9C3_BE4C,
+        pushed: 0x9C3_BE48,
+        queued: 0x9C3_BE50,
+        id: 8,
+        full_checks: &[
+            // `frame_run_render_phases`, a barrier's nulls (one per thread).
+            QueueFullCheck {
+                rva: 0x43C_3B46,
+                old: &[0x8B, 0x05, 0x04, 0x83, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xAE, 0x00, 0x00, 0x00],
+                lock_in_rdi: false,
+                slot_in_r14: false,
+            },
+            // `frame_run_render_phases`, a parallel phase's job.
+            QueueFullCheck {
+                rva: 0x43C_3C7C,
+                old: &[0x8B, 0x05, 0xCE, 0x81, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xA5, 0x03, 0x00, 0x00],
+                lock_in_rdi: false,
+                slot_in_r14: true,
+            },
+            // Recording threads' shutdown (rva 0x43C_30F0), a null per thread.
+            QueueFullCheck {
+                rva: 0x43C_3155,
+                old: &[0x8B, 0x05, 0xF5, 0x8C, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xE3, 0x00, 0x00, 0x00],
+                lock_in_rdi: true,
+                slot_in_r14: false,
+            },
+        ],
+    }),
+    command_chunks: Some(CommandChunks { spare: 0x9C3_D7EC }),
     // `push rsi`, `sub rsp, 30h`; `mov rsi, rcx` and a call follow.
     ingame_tick: Some(Function { rva: 0x81_2620, entry: &[0x56, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] }),
     // `sub rsp, 58h`, `mov rax, cs:g_frame_index`.

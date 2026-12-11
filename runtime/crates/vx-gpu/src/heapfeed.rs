@@ -215,6 +215,78 @@ struct Heap {
 /// submission takes this lock ([`send`]). Where a range needs upload memory
 /// not yet made, the announcement lets the lock go, has it made, takes the
 /// lock again and goes on from that range ([`written`], [`fill`]).
+/// Maximum single announcement size buffered in `PendingBatch` when unlocked
+/// direct copying (`VICTORYX_FEED_COPY`) is enabled: small writes (`<= 4 KiB`)
+/// still coalesce in cached RAM, while larger writes copy straight from title
+/// memory into write-combined upload memory with the `FEED` lock released.
+const UNLOCKED_DIRECT_THRESHOLD: usize = 4096;
+
+/// Since the last frame line: announcements that found the feed's lock taken,
+/// the microseconds they waited for it, and the longest wait.
+static LOCK_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Since the last frame line: sends that waited for announcements still taking
+/// their bytes with the lock released (`copy_unlocked`), and the microseconds.
+static SEND_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Announcements that have queued direct copies whose bytes they are still
+/// copying with the `FEED` lock released: raised under `FEED`, lowered unlocked.
+static TAKING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+thread_local! {
+    /// While [`written`] holds `FEED`: the direct copies [`Feed::queue`] deferred
+    /// to execute after `FEED` is released `(src_addr, dst_ptr, len)`.
+    static DEFERRED: std::cell::RefCell<Option<Vec<(usize, usize, usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `VICTORYX_FEED_COPY`: large fed-heap announcements (`> 4 KiB`) reserve upload
+/// memory and their queue position under `FEED`, then copy from title memory with
+/// `FEED` released (default on; `0` or `locked` copies under the lock).
+/// Ported from `Edynu/larp-amd-rdna` (`3b2f716a`).
+fn copy_unlocked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("VICTORYX_FEED_COPY").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "locked" | "off" | "false")
+        });
+        tracing::info!(
+            on,
+            "the fed graphics heap: large announcements copy their bytes with the feed's lock let go (VICTORYX_FEED_COPY=locked disables)"
+        );
+        on
+    })
+}
+
+/// Acquires `FEED` for an announcement, recording lock contention stats when blocked.
+fn feed_counted() -> std::sync::MutexGuard<'static, Feed> {
+    match FEED.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let began = std::time::Instant::now();
+            let g = feed();
+            let us = began.elapsed().as_micros() as u64;
+            LOCK_WAITS[0].fetch_add(1, Ordering::Relaxed);
+            LOCK_WAITS[1].fetch_add(us, Ordering::Relaxed);
+            LOCK_WAITS[2].fetch_max(us, Ordering::Relaxed);
+            g
+        }
+    }
+}
+
+/// Waits until all in-flight unlocked copies finish writing their upload pieces
+/// (called under `FEED` in [`drain_for_send`] so no new unlocked copy can start).
+fn wait_taking() {
+    if TAKING.load(Ordering::Acquire) != 0 {
+        let began = std::time::Instant::now();
+        while TAKING.load(Ordering::Acquire) != 0 {
+            std::thread::yield_now();
+        }
+        SEND_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        SEND_WAITS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
 /// Maximum single announcement size buffered in the CPU coalescing batch
 /// before flushing directly to upload staging.
 const PENDING_MAX_SPAN: usize = 512 << 10;
@@ -615,7 +687,13 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len_usize = to - from;
         let at = (from - start) as u64;
-        if self.pending.can_fit(len_usize) {
+        let defer_large = DEFERRED.with(|d| d.borrow().is_some());
+        let buffer_small = if defer_large {
+            len_usize <= UNLOCKED_DIRECT_THRESHOLD && self.pending.can_fit(len_usize)
+        } else {
+            self.pending.can_fit(len_usize)
+        };
+        if buffer_small {
             let was_empty = self.queued.is_empty() && self.flushing.is_empty() && self.pending.is_empty();
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
@@ -655,7 +733,16 @@ impl Feed {
             self.push_queued(buffer, offset, arena, at, len);
             return Ok(());
         }
-        take(from, data, len_usize);
+        let deferred = DEFERRED.with(|d| match d.borrow_mut().as_mut() {
+            Some(list) => {
+                list.push((from, data as usize, len_usize));
+                true
+            }
+            None => false,
+        });
+        if !deferred {
+            take(from, data, len_usize);
+        }
         self.push_queued(buffer, offset, arena, at, len);
         Ok(())
     }
@@ -902,10 +989,19 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    let unlocked = copy_unlocked();
     loop {
-        let mut feed = feed();
+        let mut feed = feed_counted();
         let held = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let checked = feed.model.is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let checked = false;
+        if unlocked && !checked {
+            DEFERRED.with(|d| *d.borrow_mut() = Some(Vec::new()));
+        }
         let Some(heap) = &feed.heap else {
+            DEFERRED.with(|d| *d.borrow_mut() = None);
             drop(feed);
             drop(made);
             count(DROPPED, 1);
@@ -946,8 +1042,18 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        let deferred = DEFERRED.with(|d| d.borrow_mut().take()).filter(|list| !list.is_empty());
+        if deferred.is_some() {
+            TAKING.fetch_add(1, Ordering::AcqRel);
+        }
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(list) = deferred {
+            for (src, dst, copy_len) in list {
+                take(src, dst as *mut u8, copy_len);
+            }
+            TAKING.fetch_sub(1, Ordering::AcqRel);
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -1898,6 +2004,26 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
+    let waits: [u64; 3] = std::array::from_fn(|i| LOCK_WAITS[i].swap(0, Ordering::Relaxed));
+    let sends: [u64; 2] = std::array::from_fn(|i| SEND_WAITS[i].swap(0, Ordering::Relaxed));
+    if crate::cardzones::times() {
+        let copies: f64 = (0..EVENTS).map(|k| n(c[2 * k])).sum();
+        let bytes: f64 = (0..EVENTS).map(|k| mb(c[2 * k + 1])).sum();
+        tracing::info!(
+            "the fed graphics heap per frame (VICTORYX_CARD_TIMES): copies queued {copies:.0} ({bytes:.2} MB), at cache \
+             write-backs {:.0} ({:.2} MB); the feed's lock held by announcements {:.0} us, waited for by announcements \
+             {:.0} us in {:.1} waits (the longest {} us since the last line); sends that waited for copies still \
+             taken with the lock let go {:.2}, {:.0} us",
+            w.0,
+            w.1,
+            n(c[HELD_US]),
+            n(waits[1]),
+            n(waits[0]),
+            waits[2],
+            n(sends[0]),
+            n(sends[1]),
+        );
+    }
     tracing::debug!(
         "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
@@ -2045,6 +2171,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                 None => {
                     no_upload_memory();
                     let mut guard = self::feed();
+                    wait_taking();
                     guard.flushing.clear();
                     guard.pending.clear();
                     QUEUED.store(false, Ordering::Release);
@@ -2058,6 +2185,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                 }
             }
         }
+        wait_taking();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
             drop(feed);
