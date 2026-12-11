@@ -239,19 +239,20 @@ thread_local! {
     static DEFERRED: std::cell::RefCell<Option<Vec<(usize, usize, usize)>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// `VICTORYX_FEED_COPY`: large fed-heap announcements (`> 4 KiB`) reserve upload
-/// memory and their queue position under `FEED`, then copy from title memory with
-/// `FEED` released (default on; `0` or `locked` copies under the lock).
+/// `VICTORYX_FEED_COPY=unlocked`: large fed-heap announcements (`> 4 KiB`)
+/// reserve upload memory and their queue position under `FEED`, then copy from
+/// title memory with `FEED` released (opt-in, off by default so `PendingBatch`
+/// keeps full 512 KiB coalescing without extra lock flushes).
 /// Ported from `Edynu/larp-amd-rdna` (`3b2f716a`).
 fn copy_unlocked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("VICTORYX_FEED_COPY").ok().is_some_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "locked" | "off" | "false")
-        });
+        let on = std::env::var("VICTORYX_FEED_COPY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "unlocked" | "1" | "on" | "true"));
         tracing::info!(
             on,
-            "the fed graphics heap: large announcements copy their bytes with the feed's lock let go (VICTORYX_FEED_COPY=locked disables)"
+            "the fed graphics heap: large announcements copy their bytes with the feed's lock let go (VICTORYX_FEED_COPY=unlocked)"
         );
         on
     })
@@ -336,6 +337,13 @@ impl PendingBatch {
         len <= PENDING_MAX_SPAN
             && self.bytes.len().saturating_add(len) <= PENDING_MAX_BYTES
             && self.spans.len() < PENDING_MAX_SPANS
+    }
+
+    /// Returns whether any buffered span intersects `[at, at + len)`.
+    #[inline]
+    fn overlaps(&self, at: u64, len: u64) -> bool {
+        let end = at.saturating_add(len);
+        self.spans.iter().any(|s| s.at < end && s.at + u64::from(s.len) > at)
     }
 
     /// Reserves `len` bytes for destination offset `at` and returns the
@@ -714,12 +722,17 @@ impl Feed {
             }
             return Ok(());
         }
-        // Large announcement or pending batch cap reached: flush earlier small
-        // announcements first so strict chronological ordering is preserved.
-        if !self.flushing.is_empty() || !self.pending.is_empty() {
+        // Large announcement or pending batch cap reached: only flush earlier
+        // small announcements when `flushing` is non-empty, the batch is full,
+        // or the direct write actually overlaps a buffered span (avoiding
+        // needless `flush_pending` lock storms under `VICTORYX_FEED_COPY=unlocked`).
+        let len = len_usize as u64;
+        if !self.flushing.is_empty()
+            || (!self.pending.is_empty()
+                && (!defer_large || !self.pending.can_fit(1) || self.pending.overlaps(at, len)))
+        {
             self.flush_pending(made)?;
         }
-        let len = len_usize as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
