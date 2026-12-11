@@ -42,7 +42,7 @@ jobs:
       launcher: ${{ steps.detect.outputs.launcher }}
       package: ${{ steps.detect.outputs.package }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         if: github.event_name == 'pull_request'
         with:
           persist-credentials: false
@@ -108,11 +108,11 @@ jobs:
         if: needs.changes.outputs.format != 'true'
         shell: powershell
         run: Write-Host "No Rust or formatting configuration files changed in this PR."
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         if: needs.changes.outputs.format == 'true'
         with:
           persist-credentials: false
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         if: needs.changes.outputs.format == 'true'
         with:
           path: |
@@ -129,7 +129,7 @@ jobs:
         run: ./scripts/ci.ps1 -Step fmt
       - name: Upload logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: logs-format
           path: logs/
@@ -146,11 +146,11 @@ jobs:
         if: needs.changes.outputs.runtime != 'true'
         shell: powershell
         run: Write-Host "No runtime/ files changed in this PR."
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         if: needs.changes.outputs.runtime == 'true'
         with:
           persist-credentials: false
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         if: needs.changes.outputs.runtime == 'true'
         with:
           path: |
@@ -171,7 +171,7 @@ jobs:
       - name: Cache compiled replacement shaders
         id: shaders-cache
         if: needs.changes.outputs.runtime == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: runtime/target/shader-replace
           key: shader-replace-sdk-v1-${{ runner.os }}-${{ hashFiles('runtime/shaders/**') }}
@@ -187,7 +187,7 @@ jobs:
         run: ./scripts/ci.ps1 -Step clippy
       - name: Upload logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: logs-clippy
           path: logs/
@@ -204,11 +204,11 @@ jobs:
         if: needs.changes.outputs.runtime != 'true'
         shell: powershell
         run: Write-Host "No runtime/ files changed in this PR."
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         if: needs.changes.outputs.runtime == 'true'
         with:
           persist-credentials: false
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         if: needs.changes.outputs.runtime == 'true'
         with:
           path: |
@@ -229,7 +229,7 @@ jobs:
       - name: Cache compiled replacement shaders
         id: shaders-cache
         if: needs.changes.outputs.runtime == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: runtime/target/shader-replace
           key: shader-replace-sdk-v1-${{ runner.os }}-${{ hashFiles('runtime/shaders/**') }}
@@ -247,7 +247,7 @@ jobs:
         run: ./scripts/ci.ps1 -Step test
       - name: Upload logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: logs-test
           path: logs/
@@ -264,11 +264,11 @@ jobs:
         if: needs.changes.outputs.runtime != 'true'
         shell: powershell
         run: Write-Host "No runtime/ files changed in this PR."
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         if: needs.changes.outputs.runtime == 'true'
         with:
           persist-credentials: false
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         if: needs.changes.outputs.runtime == 'true'
         with:
           path: |
@@ -289,7 +289,7 @@ jobs:
       - name: Cache compiled replacement shaders
         id: shaders-cache
         if: needs.changes.outputs.runtime == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: runtime/target/shader-replace
           key: shader-replace-sdk-v1-${{ runner.os }}-${{ hashFiles('runtime/shaders/**') }}
@@ -305,7 +305,7 @@ jobs:
         run: ./scripts/ci.ps1 -Step test-diagnostics
       - name: Upload logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: logs-test-diagnostics
           path: logs/
@@ -322,11 +322,11 @@ jobs:
         if: needs.changes.outputs.launcher != 'true'
         shell: powershell
         run: Write-Host "No launcher/ files changed in this PR."
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         if: needs.changes.outputs.launcher == 'true'
         with:
           persist-credentials: false
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         if: needs.changes.outputs.launcher == 'true'
         with:
           path: |
@@ -350,7 +350,7 @@ jobs:
         run: ./scripts/ci.ps1 -Step launcher
       - name: Upload logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: logs-launcher
           path: logs/
@@ -362,7 +362,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -401,11 +401,11 @@ jobs:
         if: needs.changes.outputs.package != 'true'
         shell: powershell
         run: Write-Host "No package inputs changed in this PR."
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         if: needs.changes.outputs.package == 'true'
         with:
           persist-credentials: false
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         if: needs.changes.outputs.package == 'true'
         with:
           path: |
@@ -427,14 +427,14 @@ jobs:
           save-if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
       - name: Cache NuGet packages (WiX MSI SDK)
         if: needs.changes.outputs.package == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.nuget/packages
           key: nuget-msi-v1-${{ runner.os }}-${{ hashFiles('packaging/msi/VictoryX.wixproj') }}
       - name: Cache compiled replacement shaders
         id: shaders-cache
         if: needs.changes.outputs.package == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: runtime/target/shader-replace
           key: shader-replace-sdk-v1-${{ runner.os }}-${{ hashFiles('runtime/shaders/**') }}
@@ -452,7 +452,7 @@ jobs:
         run: ./scripts/build-release.ps1 -Configuration Release -RunNumber ${{ github.run_number }} -OutDir out/dry
       - name: Upload logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: logs-package
           path: |
