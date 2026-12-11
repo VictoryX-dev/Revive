@@ -451,13 +451,16 @@ fn l3_cache_domains() -> Vec<(u16, u64, u64)> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CpuSetPlan {
     /// Preferred CPU Set IDs for title and frame threads (V-Cache CCD / P-cores / CCD0).
+    /// Empty on 6-9 core homogeneous CPUs so title/recording threads keep all cores
+    /// while background workers are still steered onto [`Self::background_ids`].
     primary_ids: Vec<u32>,
     /// Complementary CPU Set IDs for background workers (`dstorage`, `pipeline`),
     /// keeping background L3 churn off the title's primary cores while still
     /// allowing OS spillover when idle.
     background_ids: Vec<u32>,
-    /// Compatibility mask returned by intercepted `SetThreadAffinityMask`.
-    compat_mask: usize,
+    /// Compatibility mask returned by intercepted `SetThreadAffinityMask`
+    /// (`None` when title threads are unbound).
+    compat_mask: Option<usize>,
 }
 
 /// Computes a [`CpuSetPlan`] from CPU Set entries and L3 cache domains.
@@ -532,10 +535,14 @@ fn select_cpu_sets(
     if primary_ids.is_empty() {
         return None;
     }
-    if primary_ids.len() == allowed.len() {
-        // Homogeneous single-CCD (or symmetric <14-thread CCD) CPU: adaptively reserve
-        // tail physical cores for background workers using soft CPU Sets when >= 6
-        // physical cores are available (<= 4 cores stays unbound).
+    let background_ids: Vec<u32> = if primary_ids.len() == allowed.len() {
+        // Homogeneous single-CCD (or symmetric <14-thread CCD) CPU:
+        // - < 6 physical cores: stay unbound.
+        // - 6..=9 physical cores (e.g. 6c 9600X, 8c 7800X3D): leave title & recording
+        //   threads unbound across all cores (avoid starving 8 recording threads), and
+        //   only steer background workers onto the last 1-2 cores.
+        // - >= 10 physical cores (e.g. 12c 5900X): split primary (first N - N/3 cores)
+        //   and background (last N/3 cores) since the title still gets >= 8 cores.
         let mut phys_cores: Vec<((u16, u8), u8)> = Vec::new();
         for e in &allowed {
             let key = (e.group, e.core_index);
@@ -558,27 +565,41 @@ fn select_cpu_sets(
             n_cores / 3
         };
         let bg_keys: Vec<(u16, u8)> = phys_cores[n_cores - bg_cores..].iter().map(|c| c.0).collect();
-        primary_ids = allowed
+        let bg: Vec<u32> = allowed
             .iter()
-            .filter(|e| !bg_keys.contains(&(e.group, e.core_index)))
+            .filter(|e| bg_keys.contains(&(e.group, e.core_index)))
             .map(|e| e.id)
             .collect();
-        if primary_ids.is_empty() || primary_ids.len() == allowed.len() {
+        if bg.is_empty() || bg.len() == allowed.len() {
             return None;
         }
-    }
+        if n_cores < 10 {
+            primary_ids.clear();
+        } else {
+            primary_ids = allowed
+                .iter()
+                .filter(|e| !bg_keys.contains(&(e.group, e.core_index)))
+                .map(|e| e.id)
+                .collect();
+        }
+        bg
+    } else {
+        allowed
+            .iter()
+            .filter(|e| !primary_ids.contains(&e.id))
+            .map(|e| e.id)
+            .collect()
+    };
 
-    let background_ids: Vec<u32> = allowed
-        .iter()
-        .filter(|e| !primary_ids.contains(&e.id))
-        .map(|e| e.id)
-        .collect();
-
-    let group0_mask = allowed
-        .iter()
-        .filter(|e| primary_ids.contains(&e.id) && e.group == 0 && e.logical_processor < 64)
-        .fold(0u64, |m, e| m | (1u64 << e.logical_processor));
-    let compat_mask = if group0_mask != 0 { group0_mask as usize } else { 1 };
+    let compat_mask = if primary_ids.is_empty() {
+        None
+    } else {
+        let group0_mask = allowed
+            .iter()
+            .filter(|e| primary_ids.contains(&e.id) && e.group == 0 && e.logical_processor < 64)
+            .fold(0u64, |m, e| m | (1u64 << e.logical_processor));
+        Some(if group0_mask != 0 { group0_mask as usize } else { 1 })
+    };
 
     Some(CpuSetPlan { primary_ids, background_ids, compat_mask })
 }
@@ -591,10 +612,10 @@ enum Binding {
 }
 
 impl Binding {
-    fn compat_mask(&self) -> usize {
+    fn compat_mask(&self) -> Option<usize> {
         match self {
             Binding::CpuSets(plan, _) => plan.compat_mask,
-            Binding::AffinityMask(mask) => *mask,
+            Binding::AffinityMask(mask) => Some(*mask),
         }
     }
 }
@@ -731,12 +752,20 @@ fn binding() -> Option<&'static Binding> {
             {
                 let l3 = l3_cache_domains();
                 if let Some(plan) = select_cpu_sets(&entries, &l3, allowed_g0, m) {
-                    tracing::info!(
-                        primary_cpus = plan.primary_ids.len(),
-                        background_cpus = plan.background_ids.len(),
-                        "thread placement: using Windows CPU Sets (soft CCD/class affinity): title and frame threads \
-                         prefer the primary CPU set; background workers prefer the complementary set"
-                    );
+                    if plan.primary_ids.is_empty() {
+                        tracing::info!(
+                            background_cpus = plan.background_ids.len(),
+                            "thread placement: using Windows CPU Sets (background-only): title and frame threads \
+                             use all cores; background workers prefer the tail CPU set"
+                        );
+                    } else {
+                        tracing::info!(
+                            primary_cpus = plan.primary_ids.len(),
+                            background_cpus = plan.background_ids.len(),
+                            "thread placement: using Windows CPU Sets (soft CCD/class affinity): title and frame threads \
+                             prefer the primary CPU set; background workers prefer the complementary set"
+                        );
+                    }
                     return Some(Binding::CpuSets(plan, set_sets));
                 }
                 tracing::info!(
@@ -750,7 +779,7 @@ fn binding() -> Option<&'static Binding> {
 }
 
 fn bound_to() -> Option<usize> {
-    binding().map(Binding::compat_mask)
+    binding().and_then(Binding::compat_mask)
 }
 
 fn chosen() -> Option<usize> {
@@ -800,6 +829,9 @@ fn bind(thread: *mut c_void, side: Side) {
     let Some(binding) = binding() else { return };
     let ok = match (binding, side) {
         (Binding::CpuSets(plan, set_sets), Side::Title | Side::Layer) => {
+            if plan.primary_ids.is_empty() {
+                return;
+            }
             set_sets(thread, plan.primary_ids.as_ptr(), plan.primary_ids.len() as u32) != 0
         }
         (Binding::CpuSets(plan, set_sets), Side::Background) => {
@@ -1253,7 +1285,7 @@ mod tests {
             let expected_bg: Vec<u32> = (272..288).collect();
             assert_eq!(plan.primary_ids, expected_primary);
             assert_eq!(plan.background_ids, expected_bg);
-            assert_eq!(plan.compat_mask, FIRST as usize);
+            assert_eq!(plan.compat_mask, Some(FIRST as usize));
         }
     }
 
@@ -1273,7 +1305,7 @@ mod tests {
             .expect("hybrid CPU must split P-cores and E-cores");
         assert_eq!(plan.primary_ids, (256..272).collect::<Vec<u32>>());
         assert_eq!(plan.background_ids, (272..280).collect::<Vec<u32>>());
-        assert_eq!(plan.compat_mask, 0xffff);
+        assert_eq!(plan.compat_mask, Some(0xffff));
     }
 
     #[test]
@@ -1316,7 +1348,7 @@ mod tests {
         assert_eq!(plan.primary_ids.len(), 16);
         assert_eq!(plan.background_ids.len(), 80);
         assert_eq!(plan.primary_ids[0], 256 + 64);
-        assert_ne!(plan.compat_mask, 0);
+        assert!(plan.compat_mask.is_some());
     }
 
     #[test]
@@ -1325,21 +1357,23 @@ mod tests {
         let quad: Vec<_> = (0..8u8).map(|lp| make_entry(256 + u32::from(lp), 0, lp, 0, 0)).collect();
         assert!(super::select_cpu_sets(&quad, &[(0, 0xff, 16 << 20)], Some(0xff), Mode::Fast).is_none());
 
-        // 6-core (12 threads, e.g. 9600X): 5 + 1 soft CPU Set split.
+        // 6-core (12 threads, e.g. 9600X): title unbound (all 6 cores), bg workers prefer last 1 core.
         let hex: Vec<_> = (0..12u8).map(|lp| make_entry(256 + u32::from(lp), 0, lp, 0, 0)).collect();
         let p6 = super::select_cpu_sets(&hex, &[(0, 0xfff, 32 << 20)], Some(0xfff), Mode::Fast)
-            .expect("6-core must adaptively split 5+1");
-        assert_eq!(p6.primary_ids, (256..266).collect::<Vec<u32>>());
+            .expect("6-core must isolate background workers on last 1 core");
+        assert!(p6.primary_ids.is_empty());
         assert_eq!(p6.background_ids, (266..268).collect::<Vec<u32>>());
+        assert_eq!(p6.compat_mask, None);
 
-        // 8-core (16 threads, e.g. 7800X3D): 6 + 2 soft CPU Set split.
+        // 8-core (16 threads, e.g. 7800X3D): title unbound (all 8 cores), bg workers prefer last 2 cores.
         let oct: Vec<_> = (0..16u8).map(|lp| make_entry(256 + u32::from(lp), 0, lp, 0, 0)).collect();
         let p8 = super::select_cpu_sets(&oct, &[(0, FIRST, 96 << 20)], Some(FIRST), Mode::Fast)
-            .expect("8-core must adaptively split 6+2");
-        assert_eq!(p8.primary_ids, (256..268).collect::<Vec<u32>>());
+            .expect("8-core must isolate background workers on last 2 cores");
+        assert!(p8.primary_ids.is_empty());
         assert_eq!(p8.background_ids, (268..272).collect::<Vec<u32>>());
+        assert_eq!(p8.compat_mask, None);
 
-        // 12-core symmetric (24 threads, e.g. 5900X): 8 + 4 soft CPU Set split.
+        // 12-core symmetric (24 threads, e.g. 5900X): full 8 + 4 soft CPU Set split.
         let dec2: Vec<_> = (0..24u8)
             .map(|lp| make_entry(256 + u32::from(lp), 0, lp, lp / 12, 0))
             .collect();
@@ -1353,6 +1387,7 @@ mod tests {
         .expect("12-core must adaptively split 8+4");
         assert_eq!(p12.primary_ids, (256..272).collect::<Vec<u32>>());
         assert_eq!(p12.background_ids, (272..280).collect::<Vec<u32>>());
+        assert_eq!(p12.compat_mask, Some(0xffff));
     }
 
     #[test]
