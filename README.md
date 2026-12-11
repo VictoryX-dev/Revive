@@ -16,9 +16,10 @@
 
 [![GitHub stars](https://img.shields.io/github/stars/VictoryX-dev/Revive?style=for-the-badge&logo=github&color=FF1A27)](https://github.com/VictoryX-dev/Revive/stargazers)
 [![Releases](https://img.shields.io/github/v/release/VictoryX-dev/Revive?include_prereleases&style=for-the-badge&logo=github&color=FF1A27)](https://github.com/VictoryX-dev/Revive/releases)
+[![Fluxer](https://img.shields.io/badge/Fluxer-Join%20the%20ReVIve%20community-FF1A27?style=for-the-badge)](https://fluxer.gg/yTRJDFQ7)
 [![Telegram](https://img.shields.io/badge/Telegram-Join%20the%20ReVIve%20channel-FF1A27?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/victoryx_updates)
 
-### Follow development and get new builds first: **[t.me/victoryx_updates](https://t.me/victoryx_updates)**
+### Join the community & get new builds first: **[Fluxer (`fluxer.gg/yTRJDFQ7`)](https://fluxer.gg/yTRJDFQ7)** · **[Telegram (`t.me/victoryx_updates`)](https://t.me/victoryx_updates)**
 
 [About](#about-revive) · [Install](#install-and-update) · [What's New](#whats-new) · [Progress](#development-progress) · [Performance](#performance) · [Architecture](#architecture) · [Roadmap](#roadmap) · [Documentation](#documentation) · [Contribute](#we-need-your-help) · [Licence](#licence)
 
@@ -218,6 +219,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for full details.
 | [SECURITY.md](SECURITY.md) | Private vulnerability reporting policy |
 | [CREDITS.md](CREDITS.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) · [docs/PERMISSIONS.md](docs/PERMISSIONS.md) | Upstream credits, third-party licences/notices, and recorded permissions |
 | [docs/GOVERNANCE.md](docs/GOVERNANCE.md) | Branch protection, Actions policy, and release environments |
+| [docs/FLUXER.md](docs/FLUXER.md) | Official Fluxer community server blueprint, release webhook automation, and bot |
 
 ## We need your help
 

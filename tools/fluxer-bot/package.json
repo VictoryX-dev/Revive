@@ -1,0 +1,17 @@
+{
+  "name": "revive-fluxer-bot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Community helper, role opt-in, and anti-piracy attachment guardrail bot for the Project ReVIve Fluxer server.",
+  "type": "module",
+  "license": "GPL-3.0-or-later",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node bot.mjs"
+  },
+  "dependencies": {
+    "@fluxerjs/core": "^1.0.0"
+  }
+}

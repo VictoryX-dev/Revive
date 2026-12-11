@@ -254,6 +254,16 @@ jobs:
           TAG: ${{ needs.build.outputs.version }}
           SHA: ${{ needs.build.outputs.sha }}
         run: ./scripts/publish-release.ps1 -Tag $env:TAG -Sha $env:SHA -Channel dev -PackageDir out/release
+      - name: Notify Fluxer (#releases)
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.version }}
+          SHA: ${{ needs.build.outputs.sha }}
+          FLUXER_RELEASE_WEBHOOK_URL: ${{ secrets.FLUXER_RELEASE_WEBHOOK_URL }}
+          PING_ROLE: ${{ vars.FLUXER_DEV_PING_ROLE_ID }}
+        run: ./scripts/notify-fluxer-release.ps1 -Tag $env:TAG -Sha $env:SHA -Channel dev -PackageDir out/release -PingRoleId $env:PING_ROLE
 
   publish-stable:
     name: Publish stable release
@@ -292,3 +302,13 @@ jobs:
           TAG: ${{ needs.build.outputs.version }}
           SHA: ${{ needs.build.outputs.sha }}
         run: ./scripts/publish-release.ps1 -Tag $env:TAG -Sha $env:SHA -Channel stable -PackageDir out/release
+      - name: Notify Fluxer (#releases)
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.version }}
+          SHA: ${{ needs.build.outputs.sha }}
+          FLUXER_RELEASE_WEBHOOK_URL: ${{ secrets.FLUXER_RELEASE_WEBHOOK_URL }}
+          PING_ROLE: ${{ vars.FLUXER_RELEASE_PING_ROLE_ID }}
+        run: ./scripts/notify-fluxer-release.ps1 -Tag $env:TAG -Sha $env:SHA -Channel stable -PackageDir out/release -PingRoleId $env:PING_ROLE
