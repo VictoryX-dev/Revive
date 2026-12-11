@@ -168,6 +168,27 @@ fn word(bytes: &[u8], at: usize, n: usize) -> u64 {
     bytes[at..at + n].iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b))
 }
 
+/// Returns the host's physical core count in group 0 (or via CPU Sets on
+/// multi-group CPUs), for adaptive feature gating.
+pub fn physical_core_count() -> Option<usize> {
+    if let Ok(cores) = classed_cores()
+        && !cores.is_empty()
+    {
+        return Some(cores.len());
+    }
+    if let Some((get_sets, _)) = cpu_set_apis()
+        && let Some(entries) = query_cpu_sets(get_sets)
+    {
+        let mut keys: Vec<(u16, u8)> = entries.iter().map(|e| (e.group, e.core_index)).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        if !keys.is_empty() {
+            return Some(keys.len());
+        }
+    }
+    None
+}
+
 /// The host's cores: of each, its efficiency class and its processors.
 fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
     /// A `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` of a core with one group:
@@ -357,6 +378,7 @@ struct CpuSetEntry {
     id: u32,
     group: u16,
     logical_processor: u8,
+    core_index: u8,
     last_level_cache: u8,
     efficiency_class: u8,
 }
@@ -369,6 +391,7 @@ fn parse_cpu_set_buffer(bytes: &[u8]) -> Vec<CpuSetEntry> {
     //   8..12 Id (u32)
     //  12..14 Group (u16)
     //  14     LogicalProcessorIndex (u8)
+    //  15     CoreIndex (u8)
     //  16     LastLevelCacheIndex (u8)
     //  18     EfficiencyClass (u8)
     const MIN_ENTRY: usize = 32;
@@ -385,6 +408,7 @@ fn parse_cpu_set_buffer(bytes: &[u8]) -> Vec<CpuSetEntry> {
                 id: word(bytes, at + 8, 4) as u32,
                 group: word(bytes, at + 12, 2) as u16,
                 logical_processor: bytes[at + 14],
+                core_index: bytes[at + 15],
                 last_level_cache: bytes[at + 16],
                 efficiency_class: bytes[at + 18],
             });
@@ -495,16 +519,53 @@ fn select_cpu_sets(
     let mut best_domains: Vec<&((u16, u8), u64, Vec<CpuSetEntry>)> =
         domains.iter().filter(|d| d.1 == max_l3).collect();
 
-    if mode == Mode::Ccd
+    if matches!(mode, Mode::Ccd | Mode::Fast)
         && best_domains.len() > 1
         && let Some(&one) = best_domains.iter().find(|d| d.2.len() >= CONSOLE_PROCESSORS)
     {
+        // Soft CPU Sets never hard-starve spillover, so preferring one console-sized
+        // CCD keeps title L3 locality while steering background workers to the other CCD.
         best_domains = vec![one];
     }
 
-    let primary_ids: Vec<u32> = best_domains.iter().flat_map(|d| d.2.iter().map(|e| e.id)).collect();
-    if primary_ids.is_empty() || primary_ids.len() == allowed.len() {
+    let mut primary_ids: Vec<u32> = best_domains.iter().flat_map(|d| d.2.iter().map(|e| e.id)).collect();
+    if primary_ids.is_empty() {
         return None;
+    }
+    if primary_ids.len() == allowed.len() {
+        // Homogeneous single-CCD (or symmetric <14-thread CCD) CPU: adaptively reserve
+        // tail physical cores for background workers using soft CPU Sets when >= 6
+        // physical cores are available (<= 4 cores stays unbound).
+        let mut phys_cores: Vec<((u16, u8), u8)> = Vec::new();
+        for e in &allowed {
+            let key = (e.group, e.core_index);
+            if let Some(c) = phys_cores.iter_mut().find(|c| c.0 == key) {
+                c.1 = c.1.min(e.logical_processor);
+            } else {
+                phys_cores.push((key, e.logical_processor));
+            }
+        }
+        phys_cores.sort_by_key(|c| (c.0.0, c.1));
+        let n_cores = phys_cores.len();
+        if n_cores < 6 {
+            return None;
+        }
+        let bg_cores = if n_cores <= 6 {
+            1
+        } else if n_cores <= 9 {
+            2
+        } else {
+            n_cores / 3
+        };
+        let bg_keys: Vec<(u16, u8)> = phys_cores[n_cores - bg_cores..].iter().map(|c| c.0).collect();
+        primary_ids = allowed
+            .iter()
+            .filter(|e| !bg_keys.contains(&(e.group, e.core_index)))
+            .map(|e| e.id)
+            .collect();
+        if primary_ids.is_empty() || primary_ids.len() == allowed.len() {
+            return None;
+        }
     }
 
     let background_ids: Vec<u32> = allowed
@@ -513,10 +574,9 @@ fn select_cpu_sets(
         .map(|e| e.id)
         .collect();
 
-    let group0_mask = best_domains
+    let group0_mask = allowed
         .iter()
-        .flat_map(|d| d.2.iter())
-        .filter(|e| e.group == 0 && e.logical_processor < 64)
+        .filter(|e| primary_ids.contains(&e.id) && e.group == 0 && e.logical_processor < 64)
         .fold(0u64, |m, e| m | (1u64 << e.logical_processor));
     let compat_mask = if group0_mask != 0 { group0_mask as usize } else { 1 };
 
@@ -1173,6 +1233,7 @@ mod tests {
             id,
             group,
             logical_processor: lp,
+            core_index: lp / 2,
             last_level_cache: llc,
             efficiency_class: eff,
         }
@@ -1216,19 +1277,17 @@ mod tests {
     }
 
     #[test]
-    fn cpu_sets_symmetric_dual_ccd_respects_fast_vs_ccd_mode() {
+    fn cpu_sets_symmetric_dual_ccd_splits_ccd0_and_ccd1() {
         let entries: Vec<_> = (0..32u8)
             .map(|lp| make_entry(256 + u32::from(lp), 0, lp, lp / 16, 0))
             .collect();
         let l3 = [(0, FIRST, 32 << 20), (0, SECOND, 32 << 20)];
-        assert!(
-            super::select_cpu_sets(&entries, &l3, Some(FIRST | SECOND), Mode::Fast).is_none(),
-            "symmetric dual-CCD stays unbound in Fast mode (#1802)"
-        );
-        let plan = super::select_cpu_sets(&entries, &l3, Some(FIRST | SECOND), Mode::Ccd)
-            .expect("Ccd mode must pick CCD0 primary and CCD1 background");
-        assert_eq!(plan.primary_ids, (256..272).collect::<Vec<u32>>());
-        assert_eq!(plan.background_ids, (272..288).collect::<Vec<u32>>());
+        for m in [Mode::Fast, Mode::Ccd] {
+            let plan = super::select_cpu_sets(&entries, &l3, Some(FIRST | SECOND), m)
+                .expect("16-core dual-CCD must split CCD0 primary and CCD1 background via soft CPU Sets");
+            assert_eq!(plan.primary_ids, (256..272).collect::<Vec<u32>>());
+            assert_eq!(plan.background_ids, (272..288).collect::<Vec<u32>>());
+        }
     }
 
     #[test]
@@ -1261,28 +1320,58 @@ mod tests {
     }
 
     #[test]
-    fn cpu_sets_homogeneous_single_ccd_returns_none() {
-        let entries: Vec<_> = (0..16u8).map(|lp| make_entry(256 + u32::from(lp), 0, lp, 0, 0)).collect();
-        let l3 = [(0, FIRST, 96 << 20)];
-        assert!(super::select_cpu_sets(&entries, &l3, Some(FIRST), Mode::Fast).is_none());
-        assert!(super::select_cpu_sets(&entries, &l3, Some(FIRST), Mode::Ccd).is_none());
+    fn cpu_sets_homogeneous_single_ccd_adapts_by_core_count() {
+        // 4-core (8 threads): too few cores to split -> stays unbound.
+        let quad: Vec<_> = (0..8u8).map(|lp| make_entry(256 + u32::from(lp), 0, lp, 0, 0)).collect();
+        assert!(super::select_cpu_sets(&quad, &[(0, 0xff, 16 << 20)], Some(0xff), Mode::Fast).is_none());
+
+        // 6-core (12 threads, e.g. 9600X): 5 + 1 soft CPU Set split.
+        let hex: Vec<_> = (0..12u8).map(|lp| make_entry(256 + u32::from(lp), 0, lp, 0, 0)).collect();
+        let p6 = super::select_cpu_sets(&hex, &[(0, 0xfff, 32 << 20)], Some(0xfff), Mode::Fast)
+            .expect("6-core must adaptively split 5+1");
+        assert_eq!(p6.primary_ids, (256..266).collect::<Vec<u32>>());
+        assert_eq!(p6.background_ids, (266..268).collect::<Vec<u32>>());
+
+        // 8-core (16 threads, e.g. 7800X3D): 6 + 2 soft CPU Set split.
+        let oct: Vec<_> = (0..16u8).map(|lp| make_entry(256 + u32::from(lp), 0, lp, 0, 0)).collect();
+        let p8 = super::select_cpu_sets(&oct, &[(0, FIRST, 96 << 20)], Some(FIRST), Mode::Fast)
+            .expect("8-core must adaptively split 6+2");
+        assert_eq!(p8.primary_ids, (256..268).collect::<Vec<u32>>());
+        assert_eq!(p8.background_ids, (268..272).collect::<Vec<u32>>());
+
+        // 12-core symmetric (24 threads, e.g. 5900X): 8 + 4 soft CPU Set split.
+        let dec2: Vec<_> = (0..24u8)
+            .map(|lp| make_entry(256 + u32::from(lp), 0, lp, lp / 12, 0))
+            .collect();
+        let all24 = (1u64 << 24) - 1;
+        let p12 = super::select_cpu_sets(
+            &dec2,
+            &[(0, 0xfff, 32 << 20), (0, 0xfff_000, 32 << 20)],
+            Some(all24),
+            Mode::Fast,
+        )
+        .expect("12-core must adaptively split 8+4");
+        assert_eq!(p12.primary_ids, (256..272).collect::<Vec<u32>>());
+        assert_eq!(p12.background_ids, (272..280).collect::<Vec<u32>>());
     }
 
     #[test]
     fn parse_cpu_set_buffer_roundtrips_win32_layout_and_live_host_query_works() {
         let mut raw = vec![0u8; 64];
-        // Entry 0: Size=32, Type=0, Id=0x100, Group=0, LP=2, LLC=1, Eff=1
+        // Entry 0: Size=32, Type=0, Id=0x100, Group=0, LP=2, Core=1, LLC=1, Eff=1
         raw[0..4].copy_from_slice(&32u32.to_le_bytes());
         raw[8..12].copy_from_slice(&0x100u32.to_le_bytes());
         raw[12..14].copy_from_slice(&0u16.to_le_bytes());
         raw[14] = 2;
+        raw[15] = 1;
         raw[16] = 1;
         raw[18] = 1;
-        // Entry 1: Size=32, Type=0, Id=0x101, Group=1, LP=7, LLC=2, Eff=0
+        // Entry 1: Size=32, Type=0, Id=0x101, Group=1, LP=7, Core=3, LLC=2, Eff=0
         raw[32..36].copy_from_slice(&32u32.to_le_bytes());
         raw[40..44].copy_from_slice(&0x101u32.to_le_bytes());
         raw[44..46].copy_from_slice(&1u16.to_le_bytes());
         raw[46] = 7;
+        raw[47] = 3;
         raw[48] = 2;
         raw[50] = 0;
 
