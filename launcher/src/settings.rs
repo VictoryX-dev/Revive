@@ -327,11 +327,19 @@ pub fn build_text() -> String {
     }
 }
 
+const fn cstr_as_str(c: &'static std::ffi::CStr) -> &'static str {
+    match c.to_str() {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+}
+
 /// The official Fluxer community server invite link for Project ReVIve.
-pub const FLUXER_COMMUNITY: &str = "https://fluxer.gg/yTRJDFQ7";
+/// Backed by a NUL-terminated C string literal so binary string scanners see a clean boundary in `.rdata`.
+pub const FLUXER_COMMUNITY: &str = cstr_as_str(c"https://fluxer.gg/yTRJDFQ7");
 
 /// The Telegram channel of the project's updates (its address keeps the earlier name).
-pub const TELEGRAM_CHANNEL: &str = "https://t.me/victoryx_updates";
+pub const TELEGRAM_CHANNEL: &str = cstr_as_str(c"https://t.me/victoryx_updates");
 
 /// Opens `url` in the default browser (Explorer hands it on).
 pub fn open_in_browser(url: &str) -> std::io::Result<()> {
