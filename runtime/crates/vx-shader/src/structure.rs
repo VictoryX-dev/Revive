@@ -151,8 +151,12 @@ fn unique_slot(h: u64, b: Bool) -> u32 {
 /// Slots in a fresh `ite` cache ([`Bools::memo`]), kept small as most shaders never fill it:
 /// it grows 4x when an eighth full, up to `MEMO_MAX`.
 const MEMO_MIN: usize = 1 << 8;
-/// Cap on the lossy `ite` cache (16 bytes a slot, so 16 MiB at most).
-const MEMO_MAX: usize = 1 << 20;
+/// Cap on the lossy `ite` cache (16 bytes a slot, so 4 MiB at most). A result it loses is made
+/// again without a new node, so the cap changes only the time a translation takes: past a few
+/// MiB a translating thread's cache no longer stays in the processor's, and the cache is slower
+/// than making those results again (`translate --jobs 8` of 26,000 programs, median of five:
+/// 16 MiB 77.3 s, 8 MiB 69.9 s, 4 MiB 62.5 s).
+const MEMO_MAX: usize = 1 << 18;
 
 /// The slot of `ite(f, g, h)` in a [`Bools::memo`] of `len` slots.
 #[inline]
@@ -2024,6 +2028,16 @@ mod tests {
     fn a_memo_that_forgets_makes_no_other_node() {
         let mut b = Bools::new();
         same_as_reference(&mut b, 0xD1B5_4A32_D192_ED03, 10, 5_000, 7);
+        unique_holds_every_node(&mut b);
+    }
+
+    /// A memo grown to its cap, where it overwrites results it still needs, numbers the
+    /// nodes as the reference that forgets nothing.
+    #[test]
+    fn a_memo_at_its_cap_makes_no_other_node() {
+        let mut b = Bools::new();
+        same_as_reference(&mut b, 0x5851_F42D_4C95_7F2D, 16, 400_000, usize::MAX);
+        assert_eq!(b.memo.len(), MEMO_MAX, "the memo never reached its cap");
         unique_holds_every_node(&mut b);
     }
 
