@@ -1018,6 +1018,225 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The title's ring of parallel render-phase jobs, for [`queue_room`] and [`lighting_first`].
+/// Ported from `Edynu/larp-amd-rdna` (`03205382`, `790d789b`, `a16e4b3b`).
+struct QueueRoom {
+    queued: usize,
+    lock_fn: extern "system" fn(usize),
+    unlock_fn: extern "system" fn(usize),
+    ring: usize,
+    taken: usize,
+    pushed: usize,
+    /// Spare command-buffer chunk tokens (0: unknown for this build).
+    spare: usize,
+    /// `VICTORYX_LIGHTING_FIRST` (on unless `0`).
+    lighting_first: bool,
+}
+
+/// Phase number of the frame's lighting job (`slot + 8`).
+const LIGHTING_PHASE: u32 = 1;
+/// Minimum spare command-buffer chunk tokens required before promoting lighting
+/// to the ring head (avoids chunk starvation with 8 recording threads).
+const LIGHTING_FIRST_SPARE: i32 = 16;
+static LIGHTING_SLOT: AtomicUsize = AtomicUsize::new(0);
+static LIGHTING_AT: AtomicUsize = AtomicUsize::new(0);
+/// Counters: [moved, few_tokens, already_taken, at_head].
+static LIGHTING_MOVES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+static QUEUE_ROOM: std::sync::OnceLock<QueueRoom> = std::sync::OnceLock::new();
+static QUEUE_PEAK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static QUEUE_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static QUEUE_FULL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Ring capacity (`cmp eax, 80h`).
+const QUEUE_SLOTS: i32 = 128;
+
+/// Unless `VICTORYX_LIGHTING_FIRST=0`, at each push onto the render-phase ring
+/// (under the ring's lock, before pushing): swaps a previously pushed lighting
+/// job (phase 1) with the ring's head entry if no recording thread has taken it
+/// yet and at least [`LIGHTING_FIRST_SPARE`] chunk tokens remain, then records
+/// the newly pushed slot if it is lighting.
+fn lighting_first(r: &QueueRoom, slot: usize) {
+    let pending = LIGHTING_SLOT.swap(0, Ordering::Relaxed);
+    if pending != 0 {
+        let at = LIGHTING_AT.load(Ordering::Relaxed);
+        // SAFETY: title's ring, take index, and spare token count, accessed under the ring lock.
+        unsafe {
+            let ring = r.ring as *mut usize;
+            let head = ((r.taken as *const i32).read_volatile() + 1) as usize & 127;
+            let spare = if r.spare != 0 { (r.spare as *const i32).read_volatile() } else { i32::MAX };
+            let outcome = if ring.add(at).read_volatile() != pending {
+                2
+            } else if at == head || ring.add(head).read_volatile() == 0 {
+                3
+            } else if spare < LIGHTING_FIRST_SPARE {
+                1
+            } else {
+                let first = ring.add(head).read_volatile();
+                ring.add(head).write_volatile(pending);
+                ring.add(at).write_volatile(first);
+                0
+            };
+            let n = LIGHTING_MOVES[outcome].fetch_add(1, Ordering::Relaxed) + 1;
+            if outcome == 0 && (n == 1 || (n.is_power_of_two() && n >= 1024)) {
+                tracing::info!(
+                    moved = n,
+                    few_tokens = LIGHTING_MOVES[1].load(Ordering::Relaxed),
+                    taken = LIGHTING_MOVES[2].load(Ordering::Relaxed),
+                    at_head = LIGHTING_MOVES[3].load(Ordering::Relaxed),
+                    "render phases: lighting taken first (VICTORYX_LIGHTING_FIRST)"
+                );
+            }
+        }
+    }
+    // SAFETY: job slot set up for this push (phase id at +8) and push index under the ring lock.
+    if slot != 0 && unsafe { ((slot + 8) as *const u32).read_unaligned() } == LIGHTING_PHASE {
+        let at = (unsafe { (r.pushed as *const i32).read_volatile() } + 1) as usize & 127;
+        LIGHTING_AT.store(at, Ordering::Relaxed);
+        LIGHTING_SLOT.store(slot, Ordering::Relaxed);
+    }
+}
+
+/// Called via [`queue_room_stub`] where the title has taken the ring lock and
+/// checks whether the 128-entry parallel render-phase ring is full: waits for
+/// room instead of silently dropping the job (which hung the render thread
+/// until the 30s watchdog) and optionally promotes lighting to the ring head.
+extern "system" fn queue_room(lock: usize, slot: usize) {
+    if slot != 0 {
+        let zone = vx_tracy::zone!("render job pushed");
+        if zone.on() {
+            // SAFETY: slot set up for this push (phase id at +8), alive for the frame.
+            zone.value(u64::from(unsafe { ((slot + 8) as *const u32).read_unaligned() }));
+        }
+    }
+    let Some(r) = QUEUE_ROOM.get() else { return };
+    if r.lighting_first {
+        lighting_first(r, slot);
+    }
+    // SAFETY: title's queued-entry counter, read under the ring lock held by the caller.
+    let queued = || unsafe { (r.queued as *const i32).read_volatile() };
+    let now = queued();
+    let was = QUEUE_PEAK.fetch_max(now, Ordering::Relaxed);
+    if now > was {
+        for mark in [96, 112, 120] {
+            if was < mark && now >= mark {
+                tracing::warn!(
+                    queued = now,
+                    "render phases: the title's job queue held {now} of its {QUEUE_SLOTS} entries at a push \
+                     (a full one drops the entry; waiting for room instead)"
+                );
+            }
+        }
+    }
+    if now < QUEUE_SLOTS {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let mut turns = 0u32;
+    while queued() >= QUEUE_SLOTS {
+        (r.unlock_fn)(lock);
+        if turns < 64 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        (r.lock_fn)(lock);
+        turns += 1;
+    }
+    let us = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    let n = QUEUE_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+    let total = QUEUE_FULL_US.fetch_add(us, Ordering::Relaxed) + us;
+    if n <= 4 || n.is_power_of_two() {
+        tracing::warn!(
+            times = n,
+            waited_us = us,
+            all_ms = total / 1000,
+            "render phases: the title's job queue was full ({QUEUE_SLOTS}); the push waited for room instead of \
+             dropping the entry"
+        );
+    }
+}
+
+fn queue_room_stub(lock_in_rdi: bool, slot_in_r14: bool) -> Vec<u8> {
+    let mut s = Vec::with_capacity(32);
+    // sub rsp, 28h (call left rsp 8 off 16).
+    s.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+    // mov rcx, rdi | mov rcx, rbx
+    s.extend_from_slice(if lock_in_rdi { &[0x48, 0x89, 0xF9] } else { &[0x48, 0x89, 0xD9] });
+    // mov rdx, r14 | xor edx, edx
+    s.extend_from_slice(if slot_in_r14 { &[0x4C, 0x89, 0xF2] } else { &[0x31, 0xD2] });
+    // mov rax, queue_room; call rax
+    s.extend_from_slice(&[0x48, 0xB8]);
+    s.extend_from_slice(&(queue_room as *const () as u64).to_le_bytes());
+    s.extend_from_slice(&[0xFF, 0xD0]);
+    // add rsp, 28h; ret
+    s.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    s
+}
+
+/// Hooks the title's parallel render-phase ring full checks so a full ring
+/// waits for room (`VICTORYX_PHASE_QUEUE_WAIT=0` disables) and promotes
+/// lighting to the ring head (`VICTORYX_LIGHTING_FIRST=0` disables).
+/// Call before the title runs.
+pub fn phase_queue_room(blake3_hex: &str, base: usize) {
+    if std::env::var("VICTORYX_PHASE_QUEUE_WAIT").is_ok_and(|v| v.trim() == "0") {
+        tracing::info!(
+            "render phases: a full job queue drops the entry, as the title does (VICTORYX_PHASE_QUEUE_WAIT=0)"
+        );
+        return;
+    }
+    let Some(j) = vx_game::hooks::hooks(blake3_hex).and_then(|h| h.phase_jobs) else {
+        return;
+    };
+    // SAFETY: title's lock/unlock helpers at those offsets of this exact image hash.
+    let (lock_fn, unlock_fn) = unsafe {
+        (
+            std::mem::transmute::<usize, extern "system" fn(usize)>(base + j.lock_fn),
+            std::mem::transmute::<usize, extern "system" fn(usize)>(base + j.unlock_fn),
+        )
+    };
+    let spare = vx_game::hooks::hooks(blake3_hex)
+        .and_then(|h| h.command_chunks)
+        .map_or(0, |c| base + c.spare);
+    let lighting_first = !std::env::var("VICTORYX_LIGHTING_FIRST").is_ok_and(|v| v.trim() == "0");
+    tracing::info!(
+        on = lighting_first,
+        "render phases: the frame's lighting job is taken first (VICTORYX_LIGHTING_FIRST=0: the title's order)"
+    );
+    let _ = QUEUE_ROOM.set(QueueRoom {
+        queued: base + j.queued,
+        lock_fn,
+        unlock_fn,
+        ring: base + j.ring,
+        taken: base + j.taken,
+        pushed: base + j.pushed,
+        spare,
+        lighting_first,
+    });
+    let mut placed = 0;
+    for site in j.full_checks {
+        // SAFETY: table matches exact image hash, bytes compared before patching, no title threads running.
+        match unsafe {
+            vx_loader::call_stub(
+                base + site.rva,
+                site.old,
+                &queue_room_stub(site.lock_in_rdi, site.slot_in_r14),
+            )
+        } {
+            Ok(()) => placed += 1,
+            Err(e) => tracing::warn!(
+                "hook: the render job queue's full check at title+{:#x} not placed: {e}",
+                site.rva
+            ),
+        }
+    }
+    tracing::info!(
+        placed,
+        of = j.full_checks.len(),
+        "render phases: a push onto the title's full job queue ({QUEUE_SLOTS} entries) waits for room instead of \
+         dropping the entry (VICTORYX_PHASE_QUEUE_WAIT=0: as the title does)"
+    );
+}
+
 /// `frame_render_phases_create` as it was.
 static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 
