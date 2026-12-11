@@ -124,8 +124,9 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd,
-    host_uses_wave32, set_host_amd, set_host_max_wave,
+    bvh_fences_enabled, coherent_views_enabled, f16_carry_free, heap_first_lane_enabled,
+    host_is_amd, host_native_amd, host_uses_wave32, limit_exit, limit_exit_pixel, set_host_amd,
+    set_host_max_wave,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -250,7 +251,12 @@ pub fn join_edges() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it.
+///   over the blocks above it, 128 a block with nothing in it but a jump
+///   left out, in compute programs, 256 that in programs of every stage
+///   too (not part of the default), 512 a join inside a loop that a
+///   branch's region is entered by from the side copied into each block
+///   that branches to it (`255`: the default without it; `127`: without it
+///   and 128).
 ///
 /// Part of the translation: the shader cache keys on it (`vx-gpu`'s
 /// does).
@@ -283,7 +289,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::KNOWN)
 }
 
 /// `VICTORYX_SHADER_LOOP_LIMIT`'s value; the default when it is unset,

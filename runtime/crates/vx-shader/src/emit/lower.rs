@@ -845,8 +845,6 @@ struct Lower<'a> {
     /// counted header) whose one predecessor counted the iteration and folded the limit into
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
     latch_next: HashMap<usize, V>,
-    /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
-    abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
     /// IR blocks in which the lowering put a group barrier.
@@ -2465,6 +2463,64 @@ pub fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the host is an AMD GPU running natively on Windows (not under Wine/vkd3d-proton),
+/// enabling AMD Windows-driver-specific bitcode simplifications (skipping multi-latch
+/// unification and folding `isHelperLane` to `false` in pixel shaders with no quad ops).
+/// Off on NVIDIA and under Wine; `VICTORYX_NATIVE_AMD=0|1` overrides.
+/// Ported from `Edynu/larp-amd-rdna` (`171fe5e0`).
+pub fn host_native_amd() -> bool {
+    match std::env::var("VICTORYX_NATIVE_AMD").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => host_is_amd() && !super::on_wine(),
+    }
+}
+
+/// Whether RNE (`rtz == false`) f32-to-f16 narrowing uses the exact carry-free f32 rounding
+/// form ([`Lower::f16_bits_carry_free_rne`], ~10 instructions) instead of the ~45-instruction
+/// bitwise conversion. On by default on AMD GPUs, off on NVIDIA; `VICTORYX_F16_CARRY_FREE=0|1`
+/// overrides. Ported from `Edynu/larp-amd-rdna` (`1846f162`).
+pub fn f16_carry_free() -> bool {
+    match std::env::var("VICTORYX_F16_CARRY_FREE").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => host_is_amd(),
+    }
+}
+
+/// `VICTORYX_LIMIT_EXIT`: `0` none, `2` pixel loops too, else (unset, `1`) compute loops.
+fn limit_exit_level() -> u8 {
+    match std::env::var("VICTORYX_LIMIT_EXIT").ok().as_deref().map(str::trim) {
+        Some("0") => 0,
+        Some("2") => 2,
+        _ => 1,
+    }
+}
+
+/// Whether a compute loop that still branches to the iteration-limit abort block leaves through
+/// one of its own exits instead of ending the lane ([`super::bitcode::Module::limit_exits`]):
+/// on unless `VICTORYX_LIMIT_EXIT=0`, and never with the loop report ([`super::loop_report`]).
+/// Complements [`super::loop_exit`] by handling multi-exit, join-latch, and nested loops with
+/// a per-lane stopped flag so inner limits do not multiply across outer loops.
+/// Ported from `Edynu/larp-amd-rdna` (`5ab0e8cb`, `3651f5de`, `fc2c608e`, `2f22949a`).
+pub fn limit_exit() -> bool {
+    !super::loop_report() && limit_exit_level() >= 1
+}
+
+/// Whether pixel loops also leave through their own exits at the iteration limit
+/// (`VICTORYX_LIMIT_EXIT=2`).
+pub fn limit_exit_pixel() -> bool {
+    !super::loop_report() && limit_exit_level() >= 2
+}
+
+/// `1 / (2^w - 1)` split into `2^-w` (exact) and the remainder `2^-w / (2^w - 1)` rounded
+/// ([`Lower::norm_quotient`]). Ported from `Edynu/larp-amd-rdna` (`bd1c401b`, after PR #833/#731).
+pub(super) fn norm_scales(w: u32) -> (f32, f32) {
+    let n = 1u32 << w;
+    let high = 1.0 / f64::from(n);
+    (high as f32, (high / f64::from(n - 1)) as f32)
+}
+
 /// `VICTORYX_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD
 /// host only (a WGP's two CUs have separate vector caches; NVIDIA's SM does
 /// not, and pays for globally coherent UAVs for nothing). The variable is
@@ -3372,7 +3428,6 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::default(),
             latch_next: HashMap::default(),
-            abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
             every: &fixed.every,
@@ -5455,8 +5510,13 @@ impl<'a> Lower<'a> {
             let sat = self.s.m.bin(c, Bin::Sub, h, one);
             return self.s.m.select(c, finite_over, sat, h);
         }
-        // RNE (`rtz == false`): keep the exact bitwise conversion so rounding
-        // ties-to-even matches RDNA2 bit-for-bit across all hosts.
+        // RNE (`rtz == false`): on AMD GPUs, round |f| to exact f16 precision in
+        // f32 and hand the already-exact half/inf/NaN to `legacyF32ToF16` (~10
+        // instructions instead of ~45, carry-free to avoid AMD SDWA carry-chain
+        // fusion bugs). Off by default on NVIDIA (keeps the bitwise path below).
+        if f16_carry_free() {
+            return self.f16_bits_carry_free_rne(f);
+        }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
@@ -5525,6 +5585,46 @@ impl<'a> Lower<'a> {
         let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
         let r = self.s.m.select(c, is_nan, nan, r);
         self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// Exact RNE (`rtz == false`) f32-to-f16 narrowing via f32 round-to-step +
+    /// `dx.op.legacyF32ToF16` (~10 instructions, carry-free).
+    ///
+    /// `|f|` is rounded to an f16's precision in f32 by adding and subtracting
+    /// `c = 2^(clamp(exp, -14, 15) + 13)` under f32 hardware RNE; values with
+    /// `|f| >= 65520.0` (`0x477F_F000`) map to `umax(|f|, +Inf)` (so finite
+    /// overflow becomes `Inf` while NaN payloads stay intact); the sign is
+    /// restored and the already-exact half/inf/NaN is passed to `legacyF32ToF16`.
+    /// Ported from `Edynu/larp-amd-rdna` (`1846f162`).
+    fn f16_bits_carry_free_rne(&mut self, f: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let bits = self.as_int(f);
+        let sign_mask = k(self, 0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_mask);
+        let abs_mask = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, bits, abs_mask);
+        let exp_mask = k(self, 0x7F80_0000);
+        let e = self.s.m.bin(c, Bin::And, bits, exp_mask);
+        let (lo, hi) = (k(self, 113 << 23), k(self, 142 << 23));
+        let e = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[e, lo]);
+        let e = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[e, hi]);
+        let step = k(self, 13 << 23);
+        let cb = self.s.m.bin(c, Bin::Add, e, step);
+        let cf = self.as_float(cb);
+        let af = self.as_float(a);
+        let sum = self.s.m.bin(c, Bin::Add, af, cf);
+        let r = self.s.m.bin(c, Bin::Sub, sum, cf);
+        let r = self.as_int(r);
+        let big = k(self, 0x477F_F000);
+        let over = self.s.m.cmp(c, pred::IUGE, a, big);
+        let inf = k(self, 0x7F80_0000);
+        let at_least_inf = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[a, inf]);
+        let x = self.s.m.select(c, over, at_least_inf, r);
+        let x = self.s.m.bin(c, Bin::Or, x, sign);
+        let x = self.as_float(x);
+        self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
     }
 
     /// Native DXIL bitfield extract (`dx.op.Ibfe` = 51 / `dx.op.Ubfe` = 52):
@@ -9420,140 +9520,27 @@ impl<'a> Lower<'a> {
 
     /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
     /// `0 <= a < d` and `w <= 16`: what the console's buffer unit gives for
-    /// a normalized code. The host's division is not exact (the RX 6700 XT
-    /// returns 8-bit codes one ulp high and some 16-bit codes one ulp low),
-    /// and titles truncate `x * d` back to the code (a material index in a
-    /// vertex colour's alpha), which a quotient one ulp low turns into the
-    /// code below. (VIctory da82e444, by cool_fox 9a6c829d6.)
+    /// a normalized code. The host's division is not exact (some drivers
+    /// return codes one ulp off), and titles truncate `x * d` back to the
+    /// code (a material index in a vertex colour's alpha), which a quotient
+    /// one ulp low turns into the code below. (VIctory da82e444, cool_fox
+    /// 9a6c829d6.)
     ///
-    /// `Q = floor(a * 2^32 / d) = a * K + floor(a * r / d)` with `K =
-    /// floor(2^32 / d)` and `r = 2^32 mod d` (no division when `r` is 1:
-    /// widths dividing 32). `a / d` is never exact for `0 < a < d` (`d`
-    /// odd, `r` coprime to it), so `Q` rounds to 24 bits up exactly when
-    /// its highest dropped bit is set, and the result is that integer (at
-    /// most 2^24, so its conversion is exact on any host) scaled by a power
-    /// of two; `Q` itself when it fits, the quotient's further bits then
-    /// lying below half an ulp. That holds for every code of every width but
-    /// 11 and 12 (checked for all codes of widths 2 to 16, `buffer_tests`),
-    /// which take [`Self::exact_norm`]. The host's conversion of a larger
-    /// integer is not relied on: WARP rounds those above 2^31 otherwise.
+    /// `a / d` as `a * 2^-w + a * lo` ([`norm_scales`]): two float multiplies
+    /// and an add in place of integer division and manual rounding (~20–45
+    /// ops). `a` converts exactly (< 25 bits) and so does `a * 2^-w`; the sum
+    /// is the nearest float for every code of every width `1..=16`, with or
+    /// without FMA fusion (`buffer_tests`). Ported from `Edynu/larp-amd-rdna`
+    /// (`bd1c401b`, after PR #833 / #731).
     fn norm_quotient(&mut self, a: V, w: u32) -> V {
-        if matches!(w, 11 | 12) {
-            return self.exact_norm(a, w);
-        }
         let c = self.cur;
-        let d = (1u64 << w) - 1;
-        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
-        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
-        let (one, kv) = (k(self, 1), k(self, kk));
-        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
-        if r != 1 {
-            let (rv, dv) = (k(self, r), k(self, d));
-            let t = self.s.m.bin(c, Bin::Mul, a, rv);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            q = self.s.m.bin(c, Bin::Add, q, more);
-        }
-        // The bits to drop (1 to 8) from the exponent of `q >> 8`, which
-        // converts exactly (fewer than 25 bits); none when `q` fits.
-        let k8 = k(self, 8);
-        let top = self.s.m.bin(c, Bin::LShr, q, k8);
-        let top = self.s.m.cast(c, Cast::UiToFp, top, self.s.t.f32);
-        let top = self.as_int(top);
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, top, k23);
-        let bias = k(self, 127 + 15);
-        let shift = self.s.m.bin(c, Bin::Sub, e, bias);
-        let (zero, b24) = (k(self, 0), k(self, 1 << 24));
-        let fits = self.s.m.cmp(c, pred::IULT, q, b24);
-        let shift = self.s.m.select(c, fits, zero, shift);
-        // Rounded up when the highest dropped bit is set: `a / d` is never
-        // exact, so a dropped half is more than half, never a tie.
-        let up = self.s.m.bin(c, Bin::Shl, q, one);
-        let up = self.s.m.bin(c, Bin::LShr, up, shift);
-        let up = self.s.m.bin(c, Bin::And, up, one);
-        let m = self.s.m.bin(c, Bin::LShr, q, shift);
-        let m = self.s.m.bin(c, Bin::Add, m, up);
-        // At most 2^24: exact as a float, and so its scale by 2^(shift - 32).
-        let f = self.s.m.cast(c, Cast::UiToFp, m, self.s.t.f32);
-        let b95 = k(self, 127 - 32);
-        let scale = self.s.m.bin(c, Bin::Add, shift, b95);
-        let scale = self.s.m.bin(c, Bin::Shl, scale, k23);
-        let scale = self.as_float(scale);
-        let f = self.s.m.bin(c, Bin::Mul, f, scale);
-        self.as_int(f)
-    }
-
-    /// [`Self::norm_quotient`] in integers only, for any width up to 16: `Q`
-    /// as there, 8 more bits when that leaves fewer than 25 (codes of wide
-    /// formats near 0), then rounded to 24 bits to nearest even with the
-    /// remainder as sticky bit, and assembled as float bits.
-    fn exact_norm(&mut self, a: V, w: u32) -> V {
-        let c = self.cur;
-        let d = (1u64 << w) - 1;
-        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
-        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
-        let (one, zero, dv, k8) = (k(self, 1), k(self, 0), k(self, d), k(self, 8));
-        let kv = k(self, kk);
-        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
-        let mut rem = a;
-        if r != 1 {
-            let rv = k(self, r);
-            let t = self.s.m.bin(c, Bin::Mul, a, rv);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            q = self.s.m.bin(c, Bin::Add, q, more);
-            rem = self.s.m.bin(c, Bin::URem, t, dv);
-        }
-        // The exponent's bias less the 32 (or 40) fraction bits of `q`; the
-        // shift below is added.
-        let mut bias = k(self, 127 + 23 - 32);
-        if kk < 1 << 24 {
-            // Fewer than 25 bits for the smallest codes: 8 more.
-            let t = self.s.m.bin(c, Bin::Shl, rem, k8);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            let rest = self.s.m.bin(c, Bin::URem, t, dv);
-            let wide = self.s.m.bin(c, Bin::Shl, q, k8);
-            let wide = self.s.m.bin(c, Bin::Or, wide, more);
-            let limit = k(self, 1 << 24);
-            let small = self.s.m.cmp(c, pred::IULT, q, limit);
-            q = self.s.m.select(c, small, wide, q);
-            rem = self.s.m.select(c, small, rest, rem);
-            let b40 = k(self, 127 + 23 - 40);
-            bias = self.s.m.select(c, small, b40, bias);
-        }
-        // Bits to drop: the bit length less 24, 1 to 8.
-        let mut shift = one;
-        for bit in 25..32 {
-            let at = k(self, 1 << bit);
-            let ge = self.s.m.cmp(c, pred::IUGE, q, at);
-            let add = self.s.m.select(c, ge, one, zero);
-            shift = self.s.m.bin(c, Bin::Add, shift, add);
-        }
-        let mant = self.s.m.bin(c, Bin::LShr, q, shift);
-        let below = self.s.m.bin(c, Bin::Sub, shift, one);
-        let half = self.s.m.bin(c, Bin::LShr, q, below);
-        let half = self.s.m.bin(c, Bin::And, half, one);
-        let low = self.s.m.bin(c, Bin::Shl, one, below);
-        let low = self.s.m.bin(c, Bin::Sub, low, one);
-        let low = self.s.m.bin(c, Bin::And, q, low);
-        let rest = self.s.m.bin(c, Bin::Or, low, rem);
-        let sticky = self.s.m.cmp(c, pred::NE, rest, zero);
-        let odd = self.s.m.bin(c, Bin::And, mant, one);
-        let tie = self.s.m.select(c, sticky, one, odd);
-        let up = self.s.m.bin(c, Bin::And, half, tie);
-        let mant = self.s.m.bin(c, Bin::Add, mant, up);
-        // Rounding up to 2^24 moves to the next exponent.
-        let k24 = k(self, 24);
-        let carry = self.s.m.bin(c, Bin::LShr, mant, k24);
-        let mant = self.s.m.bin(c, Bin::LShr, mant, carry);
-        let e = self.s.m.bin(c, Bin::Add, bias, shift);
-        let e = self.s.m.bin(c, Bin::Add, e, carry);
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::Shl, e, k23);
-        let fraction = k(self, 0x7F_FFFF);
-        let m = self.s.m.bin(c, Bin::And, mant, fraction);
-        let bits = self.s.m.bin(c, Bin::Or, e, m);
-        let is_zero = self.s.m.cmp(c, pred::EQ, a, zero);
-        self.s.m.select(c, is_zero, zero, bits)
+        let (high, low) = norm_scales(w);
+        let x = self.s.m.cast(c, Cast::UiToFp, a, self.s.t.f32);
+        let (hi, lo) = (self.s.m.f32(high.to_bits()), self.s.m.f32(low.to_bits()));
+        let whole = self.s.m.bin(c, Bin::Mul, x, hi);
+        let tail = self.s.m.bin(c, Bin::Mul, x, lo);
+        let q = self.s.m.bin(c, Bin::Add, whole, tail);
+        self.as_int(q)
     }
 
     /// The byte offset a buffer descriptor built around a root descriptor adds
@@ -15398,6 +15385,15 @@ impl<'a> Lower<'a> {
     /// made AMD's compiler keep the values of the whole program live through its loops
     /// (CS_Gather_Classified_19 256 VGPRs and spills -> 144). Ported from cool_fox 6becc5fc2.
     fn folded_latch(&self, from: usize, latch: usize, other: usize) -> Option<usize> {
+        // When `Module::limit_exits` will run on this stage, leave the abort edge intact so
+        // `limit_exits` handles both top-level and nested loops uniformly with per-lane
+        // `stopped` flag propagation (avoiding 4096x4096 nested-loop stalls).
+        let compute = self.s.threads.is_some() && self.s.mesh.is_none() && self.s.geometry.is_none();
+        if !super::loop_report()
+            && ((compute && super::limit_exit()) || (self.s.pixel && super::limit_exit_pixel()))
+        {
+            return None;
+        }
         // (Not where the other side is itself a back edge, "continue" of an outer loop: that
         // edge must keep its own count, `count_iteration`, which the fold would skip.)
         if !super::loop_exit() || latch == from || self.rpo[other] <= self.rpo[from] {
@@ -15477,7 +15473,7 @@ impl<'a> Lower<'a> {
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
     fn abort_block(&mut self) -> usize {
-        if let Some(a) = self.abort {
+        if let Some(a) = self.s.abort {
             return a;
         }
         let a = self.s.m.new_block();
@@ -15487,7 +15483,7 @@ impl<'a> Lower<'a> {
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
         self.s.m.terminate(a, Term::Ret);
-        self.abort = Some(a);
+        self.s.abort = Some(a);
         a
     }
 

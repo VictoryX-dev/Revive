@@ -36,6 +36,13 @@
 //!   stays there. Not by the view's kind alone: a program can hold a
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
+//! - [`JUMPS`]: a block with nothing in it but a jump is left out; the blocks
+//!   that branch to it branch to where it jumps (compute programs only, unless
+//!   [`JUMPS_ALL`]). Ported from `Edynu/larp-amd-rdna` (`dd7b2c7d`, `171fe5e0`).
+//! - [`TAILS`]: a join inside a loop that a branch's region is entered by from
+//!   the side (the console compiler's tail merging) is copied into each block
+//!   that branches to it, so every path runs its own copy. Ported from
+//!   `Edynu/larp-amd-rdna` (`8043e27b`, `8e709ff4`, `fe091163`, `ef5c6921`).
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORYX_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -66,10 +73,23 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// A block that only jumps on is left out ([`Module::forward`]), in compute
+/// programs. On by default ([`ALL`]); `VICTORYX_SHADER_OPT=639` leaves it out
+/// (`127` leaves out both it and [`TAILS`]).
+pub const JUMPS: u32 = 128;
+/// Not a pass: run [`JUMPS`] in programs of every stage, not only compute.
+pub const JUMPS_ALL: u32 = 256;
+/// A join entered from the side inside a loop is copied into each block that
+/// branches to it ([`Module::tails`]), in programs of every stage, after
+/// [`DEAD`] and [`JUMPS`]. On by default ([`ALL`]); `VICTORYX_SHADER_OPT=255`
+/// leaves it out.
+pub const TAILS: u32 = 512;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
-/// Every pass.
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | JUMPS | TAILS;
+/// The passes that run when `VICTORYX_SHADER_OPT` names none.
 pub const ALL: u32 = MODULE | FIRST;
+/// Every pass bit `VICTORYX_SHADER_OPT` accepts.
+pub const KNOWN: u32 = ALL | JUMPS_ALL;
 
 /// [`Module::heap_index_kinds`]: the index of a heap handle that is not marked non-uniform.
 const UNIFORM_INDEX: u8 = 1;
@@ -481,9 +501,74 @@ impl Module {
                 }
             }
         }
+        if passes & JUMPS != 0 {
+            self.forward();
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
+            if passes & JUMPS != 0 {
+                self.forward();
+            }
         }
+        // Last: on the blocks as they are written (a join's size, which blocks are empty).
+        if passes & TAILS != 0 {
+            self.tails();
+        }
+    }
+
+    /// [`JUMPS`]: a block with no joins and no instructions that only jumps
+    /// on is left out. The blocks that branch to it branch to its target
+    /// instead, and the target's joins take what they took from it from each
+    /// of them. Ported from `Edynu/larp-amd-rdna` (`dd7b2c7d`).
+    pub(super) fn forward(&mut self) -> bool {
+        let n = self.blocks.len();
+        let reached = self.reached();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in (0..n).filter(|&b| reached[b]) {
+            for &s in successors(self.blocks[b].term).iter() {
+                preds[s].push(b);
+            }
+        }
+        let mut changed = false;
+        for e in 1..n {
+            let Some(Term::Br(t)) = self.blocks[e].term else {
+                continue;
+            };
+            let empty = self.blocks[e].phis.is_empty() && self.blocks[e].body.is_empty();
+            if !reached[e] || !empty || t == e || preds[e].is_empty() {
+                continue;
+            }
+            let from = preds[e].clone();
+            let twice = from.iter().enumerate().any(|(k, p)| from[..k].contains(p));
+            if twice || from.iter().any(|p| preds[t].contains(p)) {
+                continue;
+            }
+            for &p in &from {
+                self.blocks[p].term = match self.blocks[p].term {
+                    Some(Term::Br(_)) => Some(Term::Br(t)),
+                    Some(Term::CondBr(c, a, b)) => Some(Term::CondBr(
+                        c,
+                        if a == e { t } else { a },
+                        if b == e { t } else { b },
+                    )),
+                    other => other,
+                };
+            }
+            for k in 0..self.blocks[t].phis.len() {
+                let p = self.blocks[t].phis[k];
+                if let Op::Phi(incoming) = &mut self.insts[p as usize].op
+                    && let Some(at) = incoming.iter().position(|&(_, b)| b == e)
+                {
+                    let (v, _) = incoming.remove(at);
+                    incoming.extend(from.iter().map(|&q| (v, q)));
+                }
+            }
+            preds[t].retain(|&q| q != e);
+            preds[t].extend(&from);
+            preds[e].clear();
+            changed = true;
+        }
+        changed
     }
 
     /// Per function: what a call of it does.
@@ -1972,6 +2057,817 @@ impl Module {
     }
 }
 
+/// A join [`Module::tails`] may copy into its predecessors.
+#[derive(Debug)]
+struct Tail {
+    block: usize,
+    /// Its joins, instructions and branch.
+    lines: usize,
+    /// The blocks that branch to it, each once, in reverse postorder.
+    preds: Vec<usize>,
+    /// Whether a block below it reads one of its values.
+    read_below: bool,
+}
+
+/// How much bigger [`Module::tails`] may make a program: an eighth of its
+/// joins, instructions and branches.
+const TAILS_GROWTH: usize = 8;
+
+/// At most this many joins are copied in one program.
+const TAILS_ROUNDS: usize = 1024;
+
+/// Whether `k`, the opcode of a `dx.op` call, may not be copied apart (wave,
+/// quad, derivatives, implicit-LOD samples, barriers, mesh output counts).
+fn shared_opcode(k: i64) -> bool {
+    matches!(
+        k,
+        60 | 61 | 64 | 80 | 81 | 83..=86 | 110..=123 | 165..=168 | 173..=175 | 222 | 244..=246 | 255
+    )
+}
+
+impl Module {
+    /// Whether instruction `i` must run once for the lanes of every path that
+    /// reaches it.
+    fn shared(&self, i: u32) -> bool {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        let func = &self.funcs[*f as usize];
+        let Some(name) = func.name.strip_prefix("dx.op.") else {
+            return true;
+        };
+        func.attr == Some(Attr::NoDuplicate)
+            || ["wave", "quad", "deriv", "barrier", "calculateLOD"]
+                .iter()
+                .any(|p| name.starts_with(p))
+            || args.first().and_then(|&a| self.int_value(a)).is_none_or(shared_opcode)
+    }
+
+    /// [`TAILS`]: copies side-entered join tails inside loops into each of
+    /// their predecessors, smallest first, rolling back all copies if finishing
+    /// would exceed the 1/8 growth budget ([`TAILS_GROWTH`]) or round cap
+    /// ([`TAILS_ROUNDS`]). Exact: preserves loop structure, reducibility, and
+    /// cross-lane semantics. Ported from `Edynu/larp-amd-rdna`
+    /// (`8043e27b`, `8e709ff4`, `fe091163`, `ef5c6921`).
+    pub(super) fn tails(&mut self) -> usize {
+        let mut budget = None;
+        let mut before: Option<(Vec<super::Inst>, Vec<super::Block>, usize)> = None;
+        let mut copied = 0;
+        loop {
+            let (lines, candidates) = self.tail_candidates();
+            if candidates.is_empty() {
+                return copied;
+            }
+            let budget = *budget.get_or_insert(lines + lines / TAILS_GROWTH);
+            let next = candidates
+                .into_iter()
+                .find(|c| lines + c.lines * (c.preds.len() - 1) <= budget)
+                .filter(|_| copied < TAILS_ROUNDS);
+            let Some(s) = next else {
+                if let Some((insts, blocks, consts)) = before {
+                    self.insts = insts;
+                    self.blocks = blocks;
+                    for c in self.consts.drain(consts..) {
+                        self.const_ids.remove(&c);
+                    }
+                }
+                return 0;
+            };
+            if before.is_none() {
+                before = Some((self.insts.clone(), self.blocks.clone(), self.consts.len()));
+            }
+            self.copy_into_predecessors(&s);
+            copied += 1;
+        }
+    }
+
+    /// The program's size (joins, instructions and branches of the blocks
+    /// reached), and the blocks [`Module::tails`] may copy, smallest first.
+    fn tail_candidates(&self) -> (usize, Vec<Tail>) {
+        const NONE: usize = usize::MAX;
+        let n = self.blocks.len();
+        if n == 0 {
+            return (0, Vec::new());
+        }
+        let (rpo, preds, idom) = self.analyze();
+        let succs = |b: usize| successors(self.blocks[b].term);
+        let size = |b: usize| self.blocks[b].phis.len() + self.blocks[b].body.len() + 1;
+        let lines = rpo.iter().map(|&b| size(b)).sum();
+        let mut num = vec![NONE; n];
+        for (k, &b) in rpo.iter().enumerate() {
+            num[b] = k;
+        }
+        let mut kids = vec![Vec::new(); n];
+        for &b in &rpo[1..] {
+            kids[idom[b]].push(b);
+        }
+        let (mut enter, mut leave) = (vec![0usize; n], vec![0usize; n]);
+        let mut clock = 1;
+        let mut stack = vec![(0usize, 0usize)];
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            if let Some(&c) = kids[b].get(k) {
+                top.1 += 1;
+                enter[c] = clock;
+                clock += 1;
+                stack.push((c, 0));
+            } else {
+                leave[b] = clock;
+                clock += 1;
+                stack.pop();
+            }
+        }
+        let dominates = |a: usize, b: usize| enter[a] <= enter[b] && leave[b] <= leave[a];
+        let mut header = vec![false; n];
+        let mut latch = vec![false; n];
+        let mut latches = vec![Vec::new(); n];
+        for &b in &rpo {
+            for &s in succs(b).iter() {
+                if dominates(s, b) {
+                    header[s] = true;
+                    latch[b] = true;
+                    latches[s].push(b);
+                } else if num[s] <= num[b] {
+                    return (lines, Vec::new());
+                }
+            }
+        }
+        if !header.contains(&true) {
+            return (lines, Vec::new());
+        }
+        let mut inner = vec![NONE; n];
+        let mut outer = vec![NONE; n];
+        let mut seen = vec![NONE; n];
+        for &h in rpo.iter().filter(|&&h| header[h]) {
+            outer[h] = inner[h];
+            seen[h] = h;
+            inner[h] = h;
+            let mut stack = latches[h].clone();
+            while let Some(x) = stack.pop() {
+                if seen[x] != h {
+                    seen[x] = h;
+                    inner[x] = h;
+                    stack.extend(&preds[x]);
+                }
+            }
+        }
+        let within = |x: usize, l: usize| {
+            let mut c = inner[x];
+            while c != NONE {
+                if c == l {
+                    return true;
+                }
+                c = outer[c];
+            }
+            false
+        };
+        // Immediate post-dominators from a synthetic exit node `n`.
+        let exit = n;
+        let ends: Vec<usize> = rpo.iter().copied().filter(|&b| succs(b).is_empty()).collect();
+        let mut back = Vec::new();
+        let mut reached = vec![false; n + 1];
+        reached[exit] = true;
+        let mut stack = vec![(exit, 0usize)];
+        while let Some(top) = stack.last_mut() {
+            let (x, k) = *top;
+            top.1 += 1;
+            let next = if x == exit { ends.get(k) } else { preds[x].get(k) };
+            match next {
+                Some(&p) if !reached[p] => {
+                    reached[p] = true;
+                    stack.push((p, 0));
+                }
+                Some(_) => {}
+                None => {
+                    back.push(x);
+                    stack.pop();
+                }
+            }
+        }
+        back.reverse();
+        let mut rnum = vec![NONE; n + 1];
+        for (k, &x) in back.iter().enumerate() {
+            rnum[x] = k;
+        }
+        let mut ipdom = vec![NONE; n + 1];
+        ipdom[exit] = exit;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &back[1..] {
+                let s = succs(b);
+                let to_exit = [exit];
+                let outs: &[usize] = if s.is_empty() { &to_exit } else { &s };
+                let mut new = NONE;
+                for &p in outs {
+                    if ipdom[p] == NONE {
+                        continue;
+                    }
+                    new = if new == NONE {
+                        p
+                    } else {
+                        let (mut x, mut y) = (p, new);
+                        while x != y {
+                            while rnum[x] > rnum[y] {
+                                x = ipdom[x];
+                            }
+                            while rnum[y] > rnum[x] {
+                                y = ipdom[y];
+                            }
+                        }
+                        x
+                    };
+                }
+                if new != ipdom[b] {
+                    ipdom[b] = new;
+                    changed = true;
+                }
+            }
+        }
+        let folded_latch = |s: usize, e: usize| {
+            let k = &self.blocks[e];
+            latch[e] && k.phis.is_empty() && k.body.is_empty() && preds[e] == [s]
+        };
+        let placed = |s: usize| {
+            let l = inner[s];
+            s != 0
+                && l != NONE
+                && !header[s]
+                && !latch[s]
+                && succs(s).iter().all(|&t| within(t, l) && !folded_latch(s, t))
+                && preds[s].iter().all(|&p| inner[p] == l)
+        };
+        let mut region = vec![NONE; n];
+        let mut checked = vec![false; n];
+        let mut found = Vec::new();
+        let mut members = Vec::new();
+        let mut stack = Vec::new();
+        for &b in &rpo {
+            let Some(Term::CondBr(_, t, f)) = self.blocks[b].term else {
+                continue;
+            };
+            let pd = ipdom[b];
+            if t == f || inner[b] == NONE || pd == NONE || pd == exit || inner[pd] != inner[b] {
+                continue;
+            }
+            members.clear();
+            stack.clear();
+            stack.extend([t, f].into_iter().filter(|&s| !dominates(s, b)));
+            while let Some(x) = stack.pop() {
+                if x == pd || x == b || region[x] == b {
+                    continue;
+                }
+                region[x] = b;
+                members.push(x);
+                stack.extend(succs(x).iter().copied().filter(|&s| !dominates(s, x)));
+            }
+            for &x in &members {
+                if !checked[x] && preds[x].iter().any(|&p| p != b && region[p] != b) {
+                    checked[x] = true;
+                    if placed(x) {
+                        found.push(x);
+                    }
+                }
+            }
+        }
+        if found.is_empty() {
+            return (lines, Vec::new());
+        }
+        let mut def = vec![NONE; self.insts.len()];
+        for &b in &rpo {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                def[i as usize] = b;
+            }
+        }
+        let defined = |v: V| match v {
+            V::Inst(i) => Some(def[i as usize]).filter(|&d| d != NONE),
+            _ => None,
+        };
+        let number = |v: V| self.joinable(self.type_of(v));
+        let mut escapes = vec![false; n];
+        let mut read_below = vec![false; n];
+        for &u in &rpo {
+            let blk = &self.blocks[u];
+            for &p in &blk.phis {
+                if let Op::Phi(incoming) = &self.insts[p as usize].op {
+                    for &(v, from) in incoming {
+                        if let Some(d) = defined(v)
+                            && (from != d || d == u)
+                        {
+                            read_below[d] = true;
+                            escapes[d] |= d == u || !number(v);
+                        }
+                    }
+                }
+            }
+            for &i in &blk.body {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let Some(d) = defined(v)
+                        && d != u
+                    {
+                        read_below[d] = true;
+                        escapes[d] |= !number(v);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(c, ..)) = blk.term
+                && let Some(d) = defined(c)
+                && d != u
+            {
+                read_below[d] = true;
+                escapes[d] |= !number(c);
+            }
+        }
+        for md in &self.mds {
+            if let MdDef::Value(_, v) = md
+                && let Some(d) = defined(*v)
+            {
+                escapes[d] = true;
+            }
+        }
+        found.retain(|&s| {
+            let blk = &self.blocks[s];
+            !escapes[s]
+                && blk.phis.iter().all(|&p| {
+                    matches!(
+                        &self.insts[p as usize].op,
+                        Op::Phi(incoming) if preds[s].iter().all(|q| incoming.iter().any(|x| x.1 == *q))
+                    )
+                })
+                && !blk.body.iter().any(|&i| self.shared(i))
+        });
+        let mut out: Vec<Tail> = found
+            .into_iter()
+            .map(|s| {
+                let mut from = Vec::new();
+                for &p in &preds[s] {
+                    if !from.contains(&p) {
+                        from.push(p);
+                    }
+                }
+                Tail {
+                    block: s,
+                    lines: size(s),
+                    preds: from,
+                    read_below: read_below[s],
+                }
+            })
+            .collect();
+        out.sort_by_key(|c| (c.lines, num[c.block]));
+        (lines, out)
+    }
+
+    /// Copies block `s.block` into each of its predecessors ([`Module::tails`]);
+    /// the block is left empty and nothing reaches it.
+    fn copy_into_predecessors(&mut self, s: &Tail) {
+        let b = s.block;
+        let phis = std::mem::take(&mut self.blocks[b].phis);
+        let body = std::mem::take(&mut self.blocks[b].body);
+        let term = self.blocks[b].term;
+        let mut copies: Vec<(usize, FxHashMap<u32, V>)> = Vec::with_capacity(s.preds.len());
+        for &q in &s.preds {
+            let mut map: FxHashMap<u32, V> = FxHashMap::default();
+            for &p in &phis {
+                if let Op::Phi(incoming) = &self.insts[p as usize].op
+                    && let Some(&(v, _)) = incoming.iter().find(|x| x.1 == q)
+                {
+                    map.insert(p, v);
+                }
+            }
+            let target = match self.blocks[q].term {
+                Some(Term::Br(t)) if t == b => q,
+                Some(Term::CondBr(c, t, f)) => {
+                    let nb = self.new_block();
+                    let to = |x: usize| if x == b { nb } else { x };
+                    self.blocks[q].term = Some(Term::CondBr(c, to(t), to(f)));
+                    nb
+                }
+                _ => unreachable!("a predecessor that does not branch to its successor"),
+            };
+            let mapped = |map: &FxHashMap<u32, V>, v: V| match v {
+                V::Inst(i) => map.get(&i).copied().unwrap_or(v),
+                _ => v,
+            };
+            for &i in &body {
+                let mut op = self.insts[i as usize].op.clone();
+                map_operands(&mut op, |v| mapped(&map, v));
+                let ty = self.insts[i as usize].ty;
+                let new = self.insts.len() as u32;
+                self.insts.push(super::Inst { ty, op });
+                self.blocks[target].body.push(new);
+                map.insert(i, V::Inst(new));
+            }
+            self.blocks[target].term = match term {
+                Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(mapped(&map, c), t, f)),
+                other => other,
+            };
+            copies.push((target, map));
+        }
+        let mut targets: Vec<usize> = successors(term).to_vec();
+        targets.dedup();
+        for t in targets {
+            for k in 0..self.blocks[t].phis.len() {
+                let p = self.blocks[t].phis[k] as usize;
+                let Op::Phi(incoming) = &self.insts[p].op else {
+                    continue;
+                };
+                let mut joined = Vec::with_capacity(incoming.len() + copies.len());
+                for &(v, from) in incoming {
+                    if from != b {
+                        joined.push((v, from));
+                        continue;
+                    }
+                    for (target, map) in &copies {
+                        let v = match v {
+                            V::Inst(i) => map.get(&i).copied().unwrap_or(v),
+                            _ => v,
+                        };
+                        joined.push((v, *target));
+                    }
+                }
+                self.insts[p].op = Op::Phi(joined);
+            }
+        }
+        if s.read_below {
+            let olds: Vec<u32> = phis.iter().chain(&body).copied().collect();
+            self.join_copies(&olds, &copies);
+        }
+    }
+
+    /// Whether a join of values of type `ty` is valid DXIL: a number, not a
+    /// handle, a structure, or a pointer.
+    fn joinable(&self, ty: Ty) -> bool {
+        matches!(self.types[ty.0 as usize], TypeDef::Int(_) | TypeDef::Float | TypeDef::Double)
+    }
+
+    /// Reconstructs SSA for values of a copied tail block read below it
+    /// (Braun et al. style phi insertion + trivial phi elimination).
+    fn join_copies(&mut self, olds: &[u32], copies: &[(usize, FxHashMap<u32, V>)]) {
+        enum At {
+            Join(u32, usize),
+            Body(u32),
+            Branch,
+        }
+        let index: FxHashMap<u32, usize> = olds.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+        let old = |v: V| match v {
+            V::Inst(i) => index.get(&i).copied(),
+            _ => None,
+        };
+        let (rpo, preds, _) = self.analyze();
+        let mut reads: Vec<Vec<(usize, At)>> = (0..olds.len()).map(|_| Vec::new()).collect();
+        for &u in &rpo {
+            let blk = &self.blocks[u];
+            for &p in &blk.phis {
+                if let Op::Phi(incoming) = &self.insts[p as usize].op {
+                    for (k, &(v, _)) in incoming.iter().enumerate() {
+                        if let Some(o) = old(v) {
+                            reads[o].push((u, At::Join(p, k)));
+                        }
+                    }
+                }
+            }
+            for &i in &blk.body {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let Some(o) = old(v) {
+                        reads[o].push((u, At::Body(i)));
+                    }
+                });
+            }
+            if let Some(Term::CondBr(c, ..)) = blk.term
+                && let Some(o) = old(c)
+            {
+                reads[o].push((u, At::Branch));
+            }
+        }
+        let copy_at: FxHashMap<usize, usize> = copies.iter().enumerate().map(|(k, c)| (c.0, k)).collect();
+        let n = self.blocks.len();
+        for (o, uses) in reads.into_iter().enumerate() {
+            if uses.is_empty() {
+                continue;
+            }
+            let v = olds[o];
+            let ty = self.insts[v as usize].ty;
+            let undef = self.undef(ty);
+            let mut join: Vec<Option<u32>> = vec![None; n];
+            let mut asked = vec![false; n];
+            let mut work = Vec::new();
+            for (u, at) in &uses {
+                let from = match at {
+                    At::Join(p, k) => match &self.insts[*p as usize].op {
+                        Op::Phi(incoming) => incoming[*k].1,
+                        _ => continue,
+                    },
+                    _ => {
+                        work.push(*u);
+                        continue;
+                    }
+                };
+                if !copy_at.contains_key(&from) {
+                    work.push(from);
+                }
+            }
+            let mut joins = Vec::new();
+            while let Some(x) = work.pop() {
+                if std::mem::replace(&mut asked[x], true) {
+                    continue;
+                }
+                let mut from = preds[x].clone();
+                from.sort_unstable();
+                from.dedup();
+                if from.len() > 1 {
+                    let V::Inst(j) = self.phi(x, ty) else { unreachable!() };
+                    join[x] = Some(j);
+                    joins.push(x);
+                }
+                work.extend(from.into_iter().filter(|p| !copy_at.contains_key(p)));
+            }
+            let copied = |k: usize| copies[k].1.get(&v).copied().unwrap_or(undef);
+            let start = |mut x: usize| loop {
+                if let Some(j) = join[x] {
+                    return V::Inst(j);
+                }
+                let Some(&p) = preds[x].first() else { return undef };
+                if let Some(&k) = copy_at.get(&p) {
+                    return copied(k);
+                }
+                x = p;
+            };
+            let end = |p: usize| match copy_at.get(&p) {
+                Some(&k) => copied(k),
+                None => start(p),
+            };
+            for &x in &joins {
+                let incoming = preds[x].iter().map(|&p| (end(p), p)).collect();
+                self.insts[join[x].unwrap() as usize].op = Op::Phi(incoming);
+            }
+            let mut same: FxHashMap<u32, V> = FxHashMap::default();
+            let through = |same: &FxHashMap<u32, V>, mut w: V| {
+                while let V::Inst(i) = w
+                    && let Some(&r) = same.get(&i)
+                {
+                    w = r;
+                }
+                w
+            };
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &x in &joins {
+                    let j = join[x].unwrap();
+                    let Op::Phi(incoming) = &self.insts[j as usize].op else { continue };
+                    if same.contains_key(&j) {
+                        continue;
+                    }
+                    let (mut one, mut many) = (None, false);
+                    for &(w, _) in incoming {
+                        let w = through(&same, w);
+                        if w == V::Inst(j) || one == Some(w) {
+                            continue;
+                        }
+                        if one.is_some() {
+                            many = true;
+                            break;
+                        }
+                        one = Some(w);
+                    }
+                    if !many {
+                        same.insert(j, one.unwrap_or(undef));
+                        changed = true;
+                    }
+                }
+            }
+            for &x in &joins {
+                let j = join[x].unwrap();
+                if same.contains_key(&j) {
+                    self.blocks[x].phis.retain(|&p| p != j);
+                } else if let Op::Phi(incoming) = &mut self.insts[j as usize].op {
+                    incoming.iter_mut().for_each(|e| e.0 = through(&same, e.0));
+                }
+            }
+            for (u, at) in uses {
+                match at {
+                    At::Join(p, k) => {
+                        let from = match &self.insts[p as usize].op {
+                            Op::Phi(incoming) => incoming[k].1,
+                            _ => continue,
+                        };
+                        let w = through(&same, end(from));
+                        if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                            incoming[k].0 = w;
+                        }
+                    }
+                    At::Body(i) => {
+                        let w = through(&same, start(u));
+                        map_operands(&mut self.insts[i as usize].op, |x| if x == V::Inst(v) { w } else { x });
+                    }
+                    At::Branch => {
+                        if let Some(Term::CondBr(c, t, f)) = self.blocks[u].term
+                            && c == V::Inst(v)
+                        {
+                            let w = through(&same, start(u));
+                            self.blocks[u].term = Some(Term::CondBr(w, t, f));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod forward_tests {
+    use super::*;
+
+    fn module(n: usize) -> (Module, Vec<usize>) {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        let _ = m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let blocks = (0..n).map(|_| m.new_block()).collect();
+        (m, blocks)
+    }
+
+    fn incoming(m: &Module, phi: V) -> Vec<(V, usize)> {
+        let V::Inst(i) = phi else { panic!("not an instruction") };
+        match &m.insts[i as usize].op {
+            Op::Phi(inc) => inc.clone(),
+            _ => panic!("not a phi"),
+        }
+    }
+
+    #[test]
+    fn an_empty_block_is_left_out_and_the_join_takes_its_value_from_its_predecessor() {
+        let (mut m, b) = module(4);
+        let (entry, a, e, t) = (b[0], b[1], b[2], b[3]);
+        let i32t = m.int(32);
+        let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+        let c = m.cmp(entry, pred::EQ, zero, one);
+        m.terminate(entry, Term::CondBr(c, a, e));
+        let x = m.bin(a, Bin::Add, one, two);
+        m.terminate(a, Term::Br(t));
+        m.terminate(e, Term::Br(t));
+        let phi = m.phi(t, i32t);
+        m.set_phi(phi, vec![(x, a), (two, e)]);
+        m.terminate(t, Term::Ret);
+        assert!(m.forward());
+        assert!(matches!(m.term(entry), Some(Term::CondBr(_, x, y)) if x == a && y == t));
+        assert_eq!(incoming(&m, phi), vec![(x, a), (two, entry)]);
+        assert!(!m.reached()[e]);
+    }
+
+    #[test]
+    fn an_empty_block_stays_where_its_predecessor_also_reaches_the_target_directly() {
+        let (mut m, b) = module(3);
+        let (entry, e, t) = (b[0], b[1], b[2]);
+        let i32t = m.int(32);
+        let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+        let c = m.cmp(entry, pred::EQ, zero, one);
+        m.terminate(entry, Term::CondBr(c, t, e));
+        m.terminate(e, Term::Br(t));
+        let phi = m.phi(t, i32t);
+        m.set_phi(phi, vec![(one, entry), (two, e)]);
+        m.terminate(t, Term::Ret);
+        assert!(!m.forward());
+        assert!(matches!(m.term(entry), Some(Term::CondBr(_, x, y)) if x == t && y == e));
+        assert_eq!(incoming(&m, phi), vec![(one, entry), (two, e)]);
+    }
+
+    #[test]
+    fn a_chain_of_empty_blocks_is_left_out_whole() {
+        let (mut m, b) = module(4);
+        let (entry, e1, e2, t) = (b[0], b[1], b[2], b[3]);
+        m.terminate(entry, Term::Br(e1));
+        m.terminate(e1, Term::Br(e2));
+        m.terminate(e2, Term::Br(t));
+        m.terminate(t, Term::Ret);
+        assert!(m.forward());
+        assert!(matches!(m.term(entry), Some(Term::Br(x)) if x == t));
+    }
+}
+
+#[cfg(test)]
+mod tails_tests {
+    use super::*;
+
+    fn module(n: usize) -> (Module, Vec<usize>) {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        let _ = m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let blocks = (0..n).map(|_| m.new_block()).collect();
+        (m, blocks)
+    }
+
+    fn check(m: &Module) {
+        let (rpo, preds, idom) = m.analyze();
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            if b == 0 || idom[b] == usize::MAX {
+                return false;
+            }
+            b = idom[b];
+        };
+        let mut num = vec![usize::MAX; m.blocks.len()];
+        for (k, &b) in rpo.iter().enumerate() {
+            num[b] = k;
+        }
+        let mut def = vec![usize::MAX; m.insts.len()];
+        for &b in &rpo {
+            for &i in m.blocks[b].phis.iter().chain(&m.blocks[b].body) {
+                def[i as usize] = b;
+            }
+        }
+        for &b in &rpo {
+            for &s in successors(m.blocks[b].term).iter() {
+                if num[s] <= num[b] {
+                    assert!(dominates(s, b), "irreducible back edge {b} -> {s}");
+                }
+            }
+            for &p in &m.blocks[b].phis {
+                let Op::Phi(inc) = &m.insts[p as usize].op else { panic!("not a phi") };
+                assert_eq!(inc.len(), preds[b].len(), "block {b} phi incoming mismatch");
+                for &(v, from) in inc {
+                    assert!(preds[b].contains(&from));
+                    if let V::Inst(i) = v {
+                        assert!(dominates(def[i as usize], from), "phi value {i} does not dominate {from}");
+                    }
+                }
+            }
+            for &i in &m.blocks[b].body {
+                for_each_operand(&m.insts[i as usize].op, |v| {
+                    if let V::Inst(d) = v {
+                        assert!(dominates(def[d as usize], b), "value {d} does not dominate {b}");
+                    }
+                });
+            }
+        }
+        assert!(!m.write().is_empty());
+    }
+
+    #[test]
+    fn side_entered_tail_in_loop_is_copied_and_checked() {
+        // entry -> h; h: c1 ? a : b; a -> s; b: c2 ? s : t; s -> t -> h / exit
+        let (mut m, b) = module(8);
+        let (entry, h, a, bb, s, t, latch, exit) = (b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+        let i32t = m.int(32);
+        let (z, one, two, three) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3));
+        // Pad entry so 1/8 budget has plenty of room.
+        let mut pad = one;
+        for _ in 0..32 {
+            pad = m.bin(entry, Bin::Add, pad, one);
+        }
+        m.terminate(entry, Term::Br(h));
+        let iv = m.phi(h, i32t);
+        let c1 = m.cmp(h, pred::EQ, iv, z);
+        m.terminate(h, Term::CondBr(c1, a, bb));
+        let va = m.bin(a, Bin::Add, iv, one);
+        m.terminate(a, Term::Br(s));
+        let c2 = m.cmp(bb, pred::EQ, iv, two);
+        m.terminate(bb, Term::CondBr(c2, s, t));
+        let ps = m.phi(s, i32t);
+        m.set_phi(ps, vec![(va, a), (three, bb)]);
+        let sv = m.bin(s, Bin::Add, ps, pad);
+        m.terminate(s, Term::Br(t));
+        let pt = m.phi(t, i32t);
+        m.set_phi(pt, vec![(sv, s), (two, bb)]);
+        let next = m.bin(t, Bin::Add, pt, one);
+        let done = m.cmp(t, pred::EQ, next, three);
+        m.terminate(t, Term::CondBr(done, exit, latch));
+        m.terminate(latch, Term::Br(h));
+        m.set_phi(iv, vec![(z, entry), (next, latch)]);
+        m.terminate(exit, Term::Ret);
+
+        assert!(m.tails() >= 1);
+        assert!(!m.reached()[s]);
+        check(&m);
+    }
+
+    #[test]
+    fn side_entered_tail_outside_loop_stays() {
+        let (mut m, b) = module(6);
+        let (entry, a, bb, s, t, exit) = (b[0], b[1], b[2], b[3], b[4], b[5]);
+        let i32t = m.int(32);
+        let (z, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+        let c1 = m.cmp(entry, pred::EQ, z, one);
+        m.terminate(entry, Term::CondBr(c1, a, bb));
+        m.terminate(a, Term::Br(s));
+        let c2 = m.cmp(bb, pred::EQ, z, two);
+        m.terminate(bb, Term::CondBr(c2, s, t));
+        let ps = m.phi(s, i32t);
+        m.set_phi(ps, vec![(one, a), (two, bb)]);
+        let _ = m.bin(s, Bin::Add, ps, one);
+        m.terminate(s, Term::Br(t));
+        m.terminate(t, Term::Br(exit));
+        m.terminate(exit, Term::Ret);
+        assert_eq!(m.tails(), 0);
+        assert!(m.reached()[s]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -2295,8 +3191,8 @@ mod tests {
             m1.optimise(ALL);
             m2.optimise(ALL);
             assert_eq!(m1.usage(), m2.usage());
-            m1.single_latches();
-            m2.single_latches();
+            m1.single_latches(true);
+            m2.single_latches(true);
             let b1 = m1.write();
             let b2 = m2.write();
             assert_eq!(b1, b2, "non-deterministic output on seed {seed}");
@@ -2319,7 +3215,7 @@ mod tests {
             let mut m = build_random_module(seed);
             m.optimise(ALL);
             let u = m.usage();
-            m.single_latches();
+            m.single_latches(true);
             let bytes = m.write();
             digest.update(&[
                 u8::from(u.wave_ops),
@@ -2341,7 +3237,7 @@ mod tests {
             let mut m = build_random_module(seed);
             m.optimise(ALL);
             let _ = black_box(m.usage());
-            m.single_latches();
+            m.single_latches(true);
             total_bytes += black_box(m.write()).len();
         }
         let elapsed_mod = t0.elapsed();
