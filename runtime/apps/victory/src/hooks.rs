@@ -1029,7 +1029,7 @@ struct QueueRoom {
     pushed: usize,
     /// Spare command-buffer chunk tokens (0: unknown for this build).
     spare: usize,
-    /// `VICTORYX_LIGHTING_FIRST` (on unless `0`).
+    /// `VICTORYX_LIGHTING_FIRST` (off by default; `1` enables).
     lighting_first: bool,
 }
 
@@ -1050,11 +1050,12 @@ static QUEUE_FULL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// Ring capacity (`cmp eax, 80h`).
 const QUEUE_SLOTS: i32 = 128;
 
-/// Unless `VICTORYX_LIGHTING_FIRST=0`, at each push onto the render-phase ring
+/// When `VICTORYX_LIGHTING_FIRST=1`, at each push onto the render-phase ring
 /// (under the ring's lock, before pushing): swaps a previously pushed lighting
 /// job (phase 1) with the ring's head entry if no recording thread has taken it
-/// yet and at least [`LIGHTING_FIRST_SPARE`] chunk tokens remain, then records
-/// the newly pushed slot if it is lighting.
+/// yet, no barrier null (`0`) lies between `head` and `at`, and at least
+/// [`LIGHTING_FIRST_SPARE`] chunk tokens remain, then records the newly pushed
+/// slot if it is lighting.
 fn lighting_first(r: &QueueRoom, slot: usize) {
     let pending = LIGHTING_SLOT.swap(0, Ordering::Relaxed);
     if pending != 0 {
@@ -1064,9 +1065,20 @@ fn lighting_first(r: &QueueRoom, slot: usize) {
             let ring = r.ring as *mut usize;
             let head = ((r.taken as *const i32).read_volatile() + 1) as usize & 127;
             let spare = if r.spare != 0 { (r.spare as *const i32).read_volatile() } else { i32::MAX };
+            // A `0` entry in the ring is a render-phase barrier between rounds;
+            // never swap lighting across a barrier.
+            let mut crosses_barrier = false;
+            let mut idx = head;
+            while idx != at {
+                if ring.add(idx).read_volatile() == 0 {
+                    crosses_barrier = true;
+                    break;
+                }
+                idx = (idx + 1) & 127;
+            }
             let outcome = if ring.add(at).read_volatile() != pending {
                 2
-            } else if at == head || ring.add(head).read_volatile() == 0 {
+            } else if at == head || crosses_barrier {
                 3
             } else if spare < LIGHTING_FIRST_SPARE {
                 1
@@ -1174,8 +1186,8 @@ fn queue_room_stub(lock_in_rdi: bool, slot_in_r14: bool) -> Vec<u8> {
 }
 
 /// Hooks the title's parallel render-phase ring full checks so a full ring
-/// waits for room (`VICTORYX_PHASE_QUEUE_WAIT=0` disables) and promotes
-/// lighting to the ring head (`VICTORYX_LIGHTING_FIRST=0` disables).
+/// waits for room (`VICTORYX_PHASE_QUEUE_WAIT=0` disables) and optionally
+/// promotes lighting to the ring head (`VICTORYX_LIGHTING_FIRST=1` enables).
 /// Call before the title runs.
 pub fn phase_queue_room(blake3_hex: &str, base: usize) {
     if std::env::var("VICTORYX_PHASE_QUEUE_WAIT").is_ok_and(|v| v.trim() == "0") {
@@ -1197,10 +1209,10 @@ pub fn phase_queue_room(blake3_hex: &str, base: usize) {
     let spare = vx_game::hooks::hooks(blake3_hex)
         .and_then(|h| h.command_chunks)
         .map_or(0, |c| base + c.spare);
-    let lighting_first = !std::env::var("VICTORYX_LIGHTING_FIRST").is_ok_and(|v| v.trim() == "0");
+    let lighting_first = std::env::var("VICTORYX_LIGHTING_FIRST").is_ok_and(|v| v.trim() == "1");
     tracing::info!(
         on = lighting_first,
-        "render phases: the frame's lighting job is taken first (VICTORYX_LIGHTING_FIRST=0: the title's order)"
+        "render phases: the frame's lighting job is taken first (VICTORYX_LIGHTING_FIRST=1 enables)"
     );
     let _ = QUEUE_ROOM.set(QueueRoom {
         queued: base + j.queued,
