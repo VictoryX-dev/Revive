@@ -340,6 +340,8 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// The block a loop stopped by `LOOP_LIMIT` leaves through (`Module::limit_exits`).
+    pub abort: Option<usize>,
 }
 
 impl Shader {
@@ -427,6 +429,7 @@ impl Shader {
             lds: None,
             main,
             entry,
+            abort: None,
         }
     }
 
@@ -848,9 +851,33 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
-        if passes != 0 {
-            self.m.optimise(passes);
+        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        // Jump-only blocks are left out of compute programs only, unless every stage is
+        // requested (`opt::JUMPS_ALL`): pixel programs lost slightly more than they gained.
+        let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
+        if !compute && super::shader_opt() & super::bitcode::opt::JUMPS_ALL == 0 {
+            passes &= !super::bitcode::opt::JUMPS;
+        }
+        // Compute (or pixel when VICTORYX_LIMIT_EXIT=2) loops that still branch to the
+        // iteration-limit abort block leave by their own exit instead (ported from
+        // Edynu/larp-amd-rdna `5ab0e8cb`/`3651f5de`/`fc2c608e`/`2f22949a`).
+        let abort = self.abort.filter(|_| {
+            ((compute && super::limit_exit()) || (self.pixel && super::limit_exit_pixel()))
+                && !super::loop_report()
+        });
+        // On native Windows AMD D3D12, pixel shaders with no whole-quad ops never run
+        // helper lanes (`Module::helpers_never_run`, Edynu/larp-amd-rdna `171fe5e0`).
+        let helpers = self.pixel && super::host_native_amd() && self.m.helpers_never_run() > 0;
+        if passes != 0 || abort.is_some() || helpers {
+            match abort {
+                Some(a) => {
+                    use super::bitcode::opt::{DEAD, JUMPS, TAILS};
+                    self.m.optimise(passes & !(DEAD | TAILS));
+                    self.m.limit_exits(a);
+                    self.m.optimise(passes & (DEAD | JUMPS | TAILS));
+                }
+                None => self.m.optimise(passes),
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
@@ -1185,7 +1212,7 @@ impl Shader {
         if kind == 0 && super::defer_pixel_discards() {
             self.m.unify_pixel_discards();
         }
-        self.m.single_latches();
+        self.m.single_latches(!super::host_native_amd());
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());

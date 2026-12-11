@@ -730,24 +730,359 @@ impl Module {
         }
     }
 
-    /// Gives every loop one latch ([`Self::split_shared_latches`],
-    /// [`Self::unify_latches`]) and changes nothing else: no value is
-    /// rerouted or left undefined. dxil-spirv's structurizer (vkd3d-proton
-    /// v3.1-83 and later) converts programs with several returns and loops
-    /// of several exits as they are, but never finishes on a header with two
-    /// back edges. Its legacy structurizer, in older vkd3d-proton builds, got
-    /// loops leaving both to a return and to the code after them wrong, and
-    /// the NVIDIA Linux driver crashed compiling what it made of them; the
-    /// module is not reshaped for those builds.
-    pub fn single_latches(&mut self) {
+    /// Gives every loop one latch ([`Self::split_shared_latches`], and
+    /// [`Self::unify_latches`] when `unify` is set) and changes nothing else:
+    /// no value is rerouted or left undefined. dxil-spirv's structurizer
+    /// (vkd3d-proton v3.1-83 and later) converts programs with several returns
+    /// and loops of several exits as they are, but never finishes on a header
+    /// with two back edges. When `unify` is false (native Windows AMD D3D12,
+    /// `Edynu/larp-amd-rdna` `171fe5e0`), AMD's compiler handles multiple
+    /// latches directly without the extra empty latch block that costs VGPRs.
+    pub fn single_latches(&mut self, unify: bool) {
         let analysis = self.analyze();
         let split = self.split_shared_latches(&analysis.0, &analysis.2);
-        if split {
-            let analysis = self.analyze();
-            self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
-        } else {
-            self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
+        if unify {
+            if split {
+                let analysis = self.analyze();
+                self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
+            } else {
+                self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
+            }
         }
+    }
+
+    /// A pixel program in which nothing makes the lanes run in whole quads
+    /// (no sample with implicit derivatives, no derivative or level of
+    /// detail, no quad operation) runs no helper lane on AMD's D3D12
+    /// compiler: without whole-quad mode EXEC is the covered lanes, so
+    /// `isHelperLane` is false in every lane that runs. Each such call
+    /// becomes `false` (`and false, false`, which FOLD folds and DEAD cleans
+    /// up): helper-lane waterfall reads go, and vector loads behind them
+    /// become scalar again. Returns how many calls were folded.
+    ///
+    /// Only for AMD under Windows' own D3D12 (`lower::host_native_amd`):
+    /// ported from `Edynu/larp-amd-rdna` (`171fe5e0`).
+    pub fn helpers_never_run(&mut self) -> usize {
+        // Sample, SampleBias, SampleCmp, CalculateLOD, derivatives, quad ops,
+        // WriteSamplerFeedback(Bias), QuadVote, SampleCmpBias.
+        const QUADS: [i64; 14] = [60, 61, 64, 81, 83, 84, 85, 86, 122, 123, 174, 175, 222, 255];
+        const IS_HELPER_LANE: i64 = 221;
+        let mut calls = Vec::new();
+        for (i, inst) in self.insts.iter().enumerate() {
+            let Op::Call(f, args) = &inst.op else { continue };
+            if !self.funcs[*f as usize].name.starts_with("dx.op.") {
+                continue;
+            }
+            match args.first().and_then(|&a| self.int_value(a)) {
+                Some(IS_HELPER_LANE) => calls.push(i),
+                Some(k) if QUADS.contains(&k) => return 0,
+                _ => {}
+            }
+        }
+        let no = self.bool(false);
+        for &i in &calls {
+            self.insts[i].op = Op::Bin(Bin::And, no, no, 0);
+        }
+        calls.len()
+    }
+
+    /// `VICTORYX_LIMIT_EXIT` (`lower::limit_exit`): a loop whose one back edge
+    /// leaves for `abort` at the iteration limit (`br (count + 1 < limit),
+    /// header, abort`, `count` a join of the header) tests the count at its
+    /// first exit every pass goes through (a branch in the loop, above the
+    /// latch, with one way out of the loop): that branch also leaves once the
+    /// count is `limit - 1`, and the latch jumps back. An exit out of the
+    /// program is taken for it only where the loop has no other. A loop with
+    /// no such exit keeps the abort.
+    ///
+    /// Inside another loop, a lane that reached a limit also sets a per-lane
+    /// `stopped` flag (an i1 phi through the outermost enclosing loop, false on
+    /// entry): every enclosing exit (and every back edge of any other kind of
+    /// enclosing loop) leaves once it is set so inner limits never multiply
+    /// across outer loops.
+    ///
+    /// Ported from `Edynu/larp-amd-rdna` (`5ab0e8cb`, `3651f5de`, `fc2c608e`).
+    /// Returns how many loops were changed.
+    pub fn limit_exits(&mut self, abort: usize) -> usize {
+        let (rpo, preds, idom) = self.analyze();
+        let n = self.blocks.len();
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            if b == 0 || idom[b] == usize::MAX {
+                return false;
+            }
+            b = idom[b];
+        };
+        let ends = |b: usize| {
+            let k = &self.blocks[b];
+            k.phis.is_empty() && k.body.is_empty() && matches!(k.term, Some(Term::Ret))
+        };
+        // (latch, header, branch, count, limit, whether the branch leaves when its condition holds)
+        let mut plan = Vec::new();
+        for &t in &rpo {
+            let Some(Term::CondBr(ok, h, a)) = self.blocks[t].term else { continue };
+            if a != abort || h == abort {
+                continue;
+            }
+            let Some((count, limit)) = self.counted(ok, h) else { continue };
+            let mut back: Vec<usize> = preds[h].iter().copied().filter(|&u| dominates(h, u)).collect();
+            back.sort_unstable();
+            back.dedup();
+            if back != [t] {
+                continue;
+            }
+            let mut body = vec![false; n];
+            body[h] = true;
+            let mut stack = vec![t];
+            while let Some(x) = stack.pop() {
+                if !body[x] {
+                    body[x] = true;
+                    stack.extend(preds[x].iter().copied());
+                }
+            }
+            let out = |u: usize| match self.blocks[u].term {
+                Some(Term::CondBr(_, x, y)) if x != y && x != abort && y != abort && body[x] != body[y] => {
+                    Some(if body[x] { y } else { x })
+                }
+                _ => None,
+            };
+            let first = |to_end: bool| {
+                rpo.iter().copied().find(|&u| {
+                    body[u] && u != t && dominates(h, u) && dominates(u, t) && out(u).is_some_and(|o| ends(o) == to_end)
+                })
+            };
+            if let Some(u) = first(false).or_else(|| first(true)) {
+                let Some(Term::CondBr(_, x, _)) = self.blocks[u].term else { continue };
+                plan.push((t, h, u, count, limit, !body[x]));
+            }
+        }
+        // The natural loops (header, body), and per planned loop the outermost
+        // loop around its header (its own if none).
+        let mut loops: Vec<(usize, Vec<bool>)> = Vec::new();
+        for &h in &rpo {
+            let back: Vec<usize> = preds[h].iter().copied().filter(|&q| dominates(h, q)).collect();
+            if back.is_empty() {
+                continue;
+            }
+            let mut body = vec![false; n];
+            body[h] = true;
+            let mut stack = back;
+            while let Some(x) = stack.pop() {
+                if !body[x] {
+                    body[x] = true;
+                    stack.extend(preds[x].iter().copied());
+                }
+            }
+            loops.push((h, body));
+        }
+        let outermost = |h: usize| {
+            loops
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, body))| body[h])
+                .max_by_key(|(_, (_, body))| body.iter().filter(|&&b| b).count())
+                .map(|(k, _)| k)
+        };
+        // Loops with a planned loop inside another: propagate the stopped flag through them.
+        let mut flagged: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut plain = Vec::new();
+        for (e, &(_, h, ..)) in plan.iter().enumerate() {
+            match outermost(h) {
+                Some(k) => match flagged.iter_mut().find(|(l, _)| *l == k) {
+                    Some((_, members)) => members.push(e),
+                    None => flagged.push((k, vec![e])),
+                },
+                None => plain.push(e),
+            }
+        }
+        let mut kept = vec![true; plan.len()];
+        flagged.retain(|(k, members)| {
+            let (hn, body) = &loops[*k];
+            if members.iter().all(|&e| plan[e].1 == *hn) {
+                plain.extend(members);
+                return false;
+            }
+            // One entry (the header): otherwise no flag and leave untouched.
+            let reducible = (0..n).filter(|&b| body[b] && b != *hn).all(|b| preds[b].iter().all(|&q| body[q]));
+            if !reducible {
+                for &e in members {
+                    kept[e] = false;
+                }
+            }
+            reducible
+        });
+        for &e in &plain {
+            let (_, _, u, count, limit, taken_leaves) = plan[e];
+            let Some(Term::CondBr(c, x, y)) = self.blocks[u].term else { continue };
+            let last = self.i32(limit - 1);
+            // (No `xor`: a loop exit testing one hung the AMD driver.)
+            let c = if taken_leaves {
+                let over = self.cmp(u, pred::IUGE, count, last);
+                self.bin(u, Bin::Or, c, over)
+            } else {
+                let under = self.cmp(u, pred::IULT, count, last);
+                self.bin(u, Bin::And, c, under)
+            };
+            self.blocks[u].term = Some(Term::CondBr(c, x, y));
+        }
+        if !flagged.is_empty() {
+            let mut frontier = vec![Vec::new(); n];
+            for &b in &rpo {
+                let mut from = preds[b].clone();
+                from.sort_unstable();
+                from.dedup();
+                if from.len() < 2 {
+                    continue;
+                }
+                for &q in &from {
+                    let mut r = q;
+                    while r != idom[b] {
+                        if !frontier[r].contains(&b) {
+                            frontier[r].push(b);
+                        }
+                        if r == idom[r] {
+                            break;
+                        }
+                        r = idom[r];
+                    }
+                }
+            }
+            let mut children = vec![Vec::new(); n];
+            for &b in &rpo[1..] {
+                children[idom[b]].push(b);
+            }
+            let i1 = self.int(1);
+            let no = self.bool(false);
+            for (k, members) in &flagged {
+                let (hn, body) = (loops[*k].0, &loops[*k].1);
+                let mut sets: Vec<Vec<usize>> = vec![Vec::new(); n];
+                for &e in members {
+                    sets[plan[e].2].push(e);
+                }
+                let body_of = |e: usize| loops.iter().find(|(h, _)| *h == plan[e].1).map(|(_, b)| b);
+                let inside = |e: usize, f: usize| e != f && body_of(f).is_some_and(|b| b[plan[e].1]);
+                let size = |b: &Vec<bool>| b.iter().filter(|&&x| x).count();
+                let tests: Vec<bool> = (0..plan.len())
+                    .map(|e| {
+                        let around = members.iter().any(|&f| inside(f, e));
+                        let parent = loops
+                            .iter()
+                            .filter(|(h, b)| *h != plan[e].1 && b[plan[e].1])
+                            .min_by_key(|(_, b)| size(b))
+                            .map(|(h, _)| *h);
+                        let within = parent.is_some_and(|p| members.iter().any(|&f| plan[f].1 == p));
+                        around || !within
+                    })
+                    .collect();
+                let mut join = vec![false; n];
+                join[hn] = true;
+                let mut work: Vec<usize> = (0..n).filter(|&b| !sets[b].is_empty()).collect();
+                work.push(hn);
+                while let Some(x) = work.pop() {
+                    for &y in &frontier[x] {
+                        if body[y] && !join[y] {
+                            join[y] = true;
+                            work.push(y);
+                        }
+                    }
+                }
+                let mut phis: Vec<Option<(V, Vec<(V, usize)>)>> = vec![None; n];
+                for b in (0..n).filter(|&b| join[b]) {
+                    phis[b] = Some((self.phi(b, i1), Vec::new()));
+                }
+                for &q in preds[hn].iter().filter(|&&q| !body[q]) {
+                    if let Some((_, inc)) = &mut phis[hn] {
+                        inc.push((no, q));
+                    }
+                }
+                // Back edges of other loops in the nest (not planned: own back-edge test or kept abort):
+                // once the stopped flag is set they also stop looping.
+                let mut other: Vec<Option<usize>> = vec![None; n];
+                for (h2, _) in loops
+                    .iter()
+                    .filter(|(h2, _)| body[*h2] && !members.iter().any(|&e| plan[e].1 == *h2))
+                {
+                    for &q in preds[*h2].iter().filter(|&&q| body[q] && dominates(*h2, q)) {
+                        other[q] = match other[q] {
+                            None => Some(*h2),
+                            Some(h) if h == *h2 => Some(h),
+                            Some(_) => Some(usize::MAX),
+                        };
+                    }
+                }
+                let mut walk = vec![(hn, no)];
+                while let Some((b, before)) = walk.pop() {
+                    let mut flag = phis[b].as_ref().map_or(before, |(p, _)| *p);
+                    for &e in &sets[b] {
+                        let (_, _, u, count, limit, taken_leaves) = plan[e];
+                        let Some(Term::CondBr(c, x, y)) = self.blocks[u].term else { continue };
+                        let last = self.i32(limit - 1);
+                        let over = self.cmp(u, pred::IUGE, count, last);
+                        let stopped = self.bin(u, Bin::Or, flag, over);
+                        // (No `xor`: a loop exit testing one hung the AMD driver.)
+                        let c = match (taken_leaves, tests[e]) {
+                            (true, true) => self.bin(u, Bin::Or, c, stopped),
+                            (true, false) => self.bin(u, Bin::Or, c, over),
+                            (false, test) => {
+                                let under = self.cmp(u, pred::IULT, count, last);
+                                let stay = if test { self.select(u, flag, no, under) } else { under };
+                                self.bin(u, Bin::And, c, stay)
+                            }
+                        };
+                        self.blocks[u].term = Some(Term::CondBr(c, x, y));
+                        flag = stopped;
+                    }
+                    if let Some(h2) = other[b].filter(|&h2| h2 != usize::MAX)
+                        && let Some(Term::CondBr(c, x, y)) = self.blocks[b].term
+                    {
+                        let c = if x == h2 && y != h2 {
+                            Some(self.select(b, flag, no, c))
+                        } else if y == h2 && x != h2 {
+                            Some(self.bin(b, Bin::Or, c, flag))
+                        } else {
+                            None
+                        };
+                        if let Some(c) = c {
+                            self.blocks[b].term = Some(Term::CondBr(c, x, y));
+                        }
+                    }
+                    for &s in successors(self.blocks[b].term).iter() {
+                        if body[s]
+                            && let Some((_, inc)) = &mut phis[s]
+                        {
+                            inc.push((flag, b));
+                        }
+                    }
+                    walk.extend(children[b].iter().filter(|&&c| body[c]).map(|&c| (c, flag)));
+                }
+                for (p, inc) in phis.into_iter().flatten() {
+                    self.set_phi(p, inc);
+                }
+            }
+        }
+        let mut changed = 0;
+        for (e, &(t, h, ..)) in plan.iter().enumerate() {
+            if kept[e] {
+                self.blocks[t].term = Some(Term::Br(h));
+                changed += 1;
+            }
+        }
+        changed
+    }
+
+    /// For a latch's condition `ok`: `(count, limit)` if it is
+    /// `count + 1 < limit`, `count` a join of `header` and `limit` a
+    /// constant of at least 1.
+    fn counted(&self, ok: V, header: usize) -> Option<(V, u32)> {
+        let V::Inst(i) = ok else { return None };
+        let Op::Cmp(pred::IULT, next, limit) = self.insts[i as usize].op else { return None };
+        let limit = u32::try_from(self.int_value(limit)?).ok().filter(|&l| l >= 1)?;
+        let V::Inst(j) = next else { return None };
+        let Op::Bin(Bin::Add, count, one, _) = self.insts[j as usize].op else { return None };
+        let V::Inst(k) = count else { return None };
+        (self.int_value(one) == Some(1) && self.blocks[header].phis.contains(&k)).then_some((count, limit))
     }
 
     /// Moves active pixel-shader discard calls from eligible return blocks
@@ -1693,7 +2028,7 @@ mod tests {
         m.set_phi(p_outer, vec![(zero, entry), (next, latch)]);
         m.set_phi(p_inner, vec![(p_outer, outer), (next, latch)]);
 
-        m.single_latches();
+        m.single_latches(true);
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
     }
@@ -1935,5 +2270,242 @@ mod pixel_discard_tests {
         assert!(matches!(module.blocks[normal].term, Some(Term::Br(_))));
         assert_eq!(reachable_returns(&module).len(), 3);
         assert!(!module.write().is_empty());
+    }
+
+    /// A counted loop: `entry -> h`, `h` joins the count, the latch `t` counts
+    /// and goes back below 4096 or to the abort block.
+    fn counted_loop(m: &mut Module) -> (usize, usize, usize, usize, V) {
+        let entry = m.new_block();
+        let h = m.new_block();
+        let t = m.new_block();
+        let abort = m.new_block();
+        let i32t = m.int(32);
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let limit = m.i32(4096);
+        m.terminate(entry, Term::Br(h));
+        let count = m.phi(h, i32t);
+        let next = m.bin(t, Bin::Add, count, one);
+        let ok = m.cmp(t, pred::IULT, next, limit);
+        m.set_phi(count, vec![(zero, entry), (next, t)]);
+        m.terminate(t, Term::CondBr(ok, h, abort));
+        m.terminate(abort, Term::Ret);
+        (entry, h, t, abort, count)
+    }
+
+    fn widened(m: &Module, b: usize) -> (Bin, V, u8, V, i64) {
+        let Some(Term::CondBr(V::Inst(c), _, _)) = m.blocks[b].term else { panic!("no branch") };
+        let Op::Bin(op, old, V::Inst(k), _) = m.insts[c as usize].op else { panic!("not widened") };
+        let Op::Cmp(p, count, last) = m.insts[k as usize].op else { panic!("no compare") };
+        (op, old, p, count, m.int_value(last).unwrap())
+    }
+
+    #[test]
+    fn limit_exits_moves_the_limit_to_the_loop_exit() {
+        let (mut m, _) = module_with_discard();
+        let work = declare_void_fn(&mut m, "dx.op.rawBufferStore.i32");
+        let (_, h, t, abort, count) = counted_loop(&mut m);
+        let out = m.new_block();
+        let x = m.i32(7);
+        let c = m.cmp(h, pred::EQ, count, x);
+        m.terminate(h, Term::CondBr(c, out, t));
+        m.call(out, work, vec![]);
+        m.terminate(out, Term::Ret);
+
+        assert_eq!(m.limit_exits(abort), 1);
+        assert!(matches!(m.blocks[t].term, Some(Term::Br(b)) if b == h));
+        assert!(matches!(m.blocks[h].term, Some(Term::CondBr(_, a, b)) if a == out && b == t));
+        assert_eq!(widened(&m, h), (Bin::Or, c, pred::IUGE, count, 4095));
+        assert!(!m.write().is_empty());
+    }
+
+    #[test]
+    fn limit_exits_prefers_an_exit_that_goes_on() {
+        let (mut m, _) = module_with_discard();
+        let work = declare_void_fn(&mut m, "dx.op.rawBufferStore.i32");
+        let (_, h, t, abort, count) = counted_loop(&mut m);
+        let end = m.new_block();
+        let b = m.new_block();
+        let out = m.new_block();
+        let x = m.i32(7);
+        let c1 = m.cmp(h, pred::EQ, count, x);
+        m.terminate(h, Term::CondBr(c1, end, b));
+        m.terminate(end, Term::Ret);
+        let c2 = m.cmp(b, pred::NE, count, x);
+        m.terminate(b, Term::CondBr(c2, t, out));
+        m.call(out, work, vec![]);
+        m.terminate(out, Term::Ret);
+
+        assert_eq!(m.limit_exits(abort), 1);
+        assert!(matches!(m.blocks[h].term, Some(Term::CondBr(c, ..)) if c == c1));
+        assert_eq!(widened(&m, b), (Bin::And, c2, pred::IULT, count, 4095));
+        assert!(matches!(m.blocks[t].term, Some(Term::Br(x)) if x == h));
+    }
+
+    #[test]
+    fn limit_exits_keeps_the_abort_of_a_loop_without_an_exit() {
+        let (mut m, _) = module_with_discard();
+        let (_, h, t, abort, _) = counted_loop(&mut m);
+        m.terminate(h, Term::Br(t));
+        assert_eq!(m.limit_exits(abort), 0);
+        assert!(matches!(m.blocks[t].term, Some(Term::CondBr(_, x, a)) if x == h && a == abort));
+    }
+
+    #[test]
+    fn limit_exits_leaves_other_branches_to_the_abort_alone() {
+        let (mut m, _) = module_with_discard();
+        let (_, h, t, abort, count) = counted_loop(&mut m);
+        let out = m.new_block();
+        let x = m.i32(7);
+        let c = m.cmp(h, pred::EQ, count, x);
+        m.terminate(h, Term::CondBr(c, out, t));
+        m.terminate(out, Term::Ret);
+        let other = m.cmp(t, pred::NE, count, x);
+        m.terminate(t, Term::CondBr(other, h, abort));
+        assert_eq!(m.limit_exits(abort), 0);
+        assert!(matches!(m.blocks[h].term, Some(Term::CondBr(k, ..)) if k == c));
+    }
+
+    #[test]
+    fn limit_exits_stops_the_loops_around_one_at_its_limit() {
+        let (mut m, _) = module_with_discard();
+        let work = declare_void_fn(&mut m, "dx.op.rawBufferStore.i32");
+        let entry = m.new_block();
+        let ho = m.new_block();
+        let hi = m.new_block();
+        let ti = m.new_block();
+        let to = m.new_block();
+        let out = m.new_block();
+        let abort = m.new_block();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let (zero, one, limit, x) = (m.i32(0), m.i32(1), m.i32(4096), m.i32(7));
+        m.terminate(entry, Term::Br(ho));
+        let co = m.phi(ho, i32t);
+        let c1 = m.cmp(ho, pred::EQ, co, x);
+        m.terminate(ho, Term::CondBr(c1, out, hi));
+        let ci = m.phi(hi, i32t);
+        let c2 = m.cmp(hi, pred::EQ, ci, x);
+        m.terminate(hi, Term::CondBr(c2, to, ti));
+        let ni = m.bin(ti, Bin::Add, ci, one);
+        let oki = m.cmp(ti, pred::IULT, ni, limit);
+        m.terminate(ti, Term::CondBr(oki, hi, abort));
+        m.set_phi(ci, vec![(zero, ho), (ni, ti)]);
+        let no = m.bin(to, Bin::Add, co, one);
+        let oko = m.cmp(to, pred::IULT, no, limit);
+        m.terminate(to, Term::CondBr(oko, ho, abort));
+        m.set_phi(co, vec![(zero, entry), (no, to)]);
+        m.call(out, work, vec![]);
+        m.terminate(out, Term::Ret);
+        m.terminate(abort, Term::Ret);
+
+        assert_eq!(m.limit_exits(abort), 2);
+        assert!(matches!(m.blocks[ti].term, Some(Term::Br(b)) if b == hi));
+        assert!(matches!(m.blocks[to].term, Some(Term::Br(b)) if b == ho));
+        let flag = |m: &Module, b: usize| {
+            m.blocks[b].phis.iter().copied().find(|&p| m.insts[p as usize].ty == i1t).expect("a flag join")
+        };
+        let (fo, fi) = (flag(&m, ho), flag(&m, hi));
+        let Op::Phi(inc) = &m.insts[fo as usize].op else { panic!("not a join") };
+        let from_entry = inc.iter().find(|&&(_, b)| b == entry).expect("from the entry").0;
+        assert_eq!(m.int_value(from_entry), Some(0));
+        assert!(inc.iter().any(|&(_, b)| b == to));
+        let Op::Phi(inc) = &m.insts[fi as usize].op else { panic!("not a join") };
+        assert!(inc.iter().any(|&(v, b)| b == ho && v != V::Inst(fi)));
+        assert!(inc.iter().any(|&(_, b)| b == ti));
+        let Some(Term::CondBr(V::Inst(k), ..)) = m.blocks[ho].term else { panic!("no branch") };
+        let Op::Bin(Bin::Or, old, V::Inst(s), _) = m.insts[k as usize].op else { panic!("not widened") };
+        assert_eq!(old, c1);
+        let Op::Bin(Bin::Or, joined, V::Inst(_), _) = m.insts[s as usize].op else { panic!("no flag") };
+        assert_eq!(joined, V::Inst(fo));
+        let Some(Term::CondBr(V::Inst(k), ..)) = m.blocks[hi].term else { panic!("no branch") };
+        let Op::Bin(Bin::Or, old, V::Inst(o), _) = m.insts[k as usize].op else { panic!("not widened") };
+        assert_eq!(old, c2);
+        assert!(matches!(m.insts[o as usize].op, Op::Cmp(pred::IUGE, x, _) if x == ci));
+        let sets = m.blocks[hi].body.iter().any(|&i| {
+            matches!(m.insts[i as usize].op, Op::Bin(Bin::Or, f, v, _) if f == V::Inst(fi) && v == V::Inst(o))
+        });
+        assert!(sets, "the inner exit sets the flag");
+        assert!(!m.write().is_empty());
+    }
+
+    #[test]
+    fn limit_exits_stops_a_loop_of_another_kind_around_one_at_its_limit() {
+        let (mut m, _) = module_with_discard();
+        let entry = m.new_block();
+        let ho = m.new_block();
+        let hi = m.new_block();
+        let ti = m.new_block();
+        let to = m.new_block();
+        let out = m.new_block();
+        let abort = m.new_block();
+        let i32t = m.int(32);
+        let (zero, one, limit, x) = (m.i32(0), m.i32(1), m.i32(4096), m.i32(7));
+        m.terminate(entry, Term::Br(ho));
+        m.terminate(ho, Term::Br(hi));
+        let ci = m.phi(hi, i32t);
+        let c2 = m.cmp(hi, pred::EQ, ci, x);
+        m.terminate(hi, Term::CondBr(c2, to, ti));
+        let ni = m.bin(ti, Bin::Add, ci, one);
+        let oki = m.cmp(ti, pred::IULT, ni, limit);
+        m.terminate(ti, Term::CondBr(oki, hi, abort));
+        m.set_phi(ci, vec![(zero, ho), (ni, ti)]);
+        let co = m.cmp(to, pred::NE, ci, x);
+        m.terminate(to, Term::CondBr(co, ho, out));
+        m.terminate(out, Term::Ret);
+        m.terminate(abort, Term::Ret);
+
+        assert_eq!(m.limit_exits(abort), 1);
+        let Some(Term::CondBr(V::Inst(k), a, b)) = m.blocks[to].term else { panic!("no branch") };
+        assert_eq!((a, b), (ho, out));
+        let no = m.bool(false);
+        assert!(matches!(m.insts[k as usize].op, Op::Select(_, f, t) if f == no && t == co));
+        assert!(!m.write().is_empty());
+    }
+
+    fn helper_select(extra: Option<(&str, u32)>) -> (Module, u32) {
+        let (mut m, _) = module_with_discard();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let helper_ty = m.func_ty(i1t, vec![i32t]);
+        let _ = m.ptr(helper_ty);
+        let helper = m.function("dx.op.isHelperLane.i1", helper_ty, Some(Attr::ReadOnly), false);
+        let entry = m.new_block();
+        if let Some((name, opcode)) = extra {
+            let f = declare_void_fn(&mut m, name);
+            let k = m.i32(opcode);
+            m.call(entry, f, vec![k]);
+        }
+        let k = m.i32(221);
+        let h = m.call(entry, helper, vec![k]);
+        let (own, first) = (m.i32(1), m.i32(2));
+        let _ = m.select(entry, h, own, first);
+        m.terminate(entry, Term::Ret);
+        let V::Inst(i) = h else { panic!("not an instruction") };
+        (m, i)
+    }
+
+    #[test]
+    fn helpers_never_run_where_nothing_runs_whole_quads() {
+        let (mut m, h) = helper_select(None);
+        assert_eq!(m.helpers_never_run(), 1);
+        let no = m.bool(false);
+        assert!(matches!(m.insts[h as usize].op, Op::Bin(Bin::And, a, b, _) if a == no && b == no));
+        let (mut m, _) = helper_select(Some(("dx.op.sampleLevel.f32", 62)));
+        assert_eq!(m.helpers_never_run(), 1);
+        assert!(!m.write().is_empty());
+    }
+
+    #[test]
+    fn helpers_run_where_a_sample_takes_derivatives() {
+        for (name, opcode) in [
+            ("dx.op.sample.f32", 60),
+            ("dx.op.derivCoarseX.f32", 83),
+            ("dx.op.quadReadLaneAt.i32", 122),
+        ] {
+            let (mut m, h) = helper_select(Some((name, opcode)));
+            assert_eq!(m.helpers_never_run(), 0, "{name}");
+            assert!(matches!(m.insts[h as usize].op, Op::Call(..)), "{name}");
+        }
     }
 }
