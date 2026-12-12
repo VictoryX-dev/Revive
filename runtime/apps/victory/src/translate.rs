@@ -82,7 +82,7 @@ struct Tally {
     /// accesses (`emit::HostShader::lds_meetings`), and their meetings made and left out.
     lds_split: usize,
     lds_meetings: [usize; 2],
-    /// Reason → programs stopped by it, and the first one.
+    /// Reason → programs stopped by it, and the least of them ([`add_failed`]).
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
     list: bool,
@@ -91,16 +91,11 @@ struct Tally {
 
 impl Tally {
     fn fail(&mut self, reason: String, example: impl FnOnce() -> String) {
+        let e = example();
         if self.list {
-            let e = example();
             self.lines.push(format!("{e}  {reason}"));
-            self.failed.entry(reason).or_insert((0, e)).0 += 1;
-            return;
         }
-        self.failed
-            .entry(reason)
-            .or_insert_with(|| (0, example()))
-            .0 += 1;
+        add_failed(&mut self.failed, reason, 1, e);
     }
 
     fn merge(&mut self, other: Tally) {
@@ -156,8 +151,23 @@ impl Tally {
         }
         self.lines.extend(other.lines);
         for (reason, (n, example)) in other.failed {
-            self.failed.entry(reason).or_insert((0, example)).0 += n;
+            add_failed(&mut self.failed, reason, n, example);
         }
+    }
+}
+
+/// Counts `n` more programs stopped by `reason`, `example` the least of them. The least of all
+/// is shown, not the first met: which worker meets which program first changes between runs.
+fn add_failed(
+    failed: &mut BTreeMap<String, (usize, String)>,
+    reason: String,
+    n: usize,
+    example: String,
+) {
+    let f = failed.entry(reason).or_insert_with(|| (0, example.clone()));
+    f.0 += n;
+    if example < f.1 {
+        f.1 = example;
     }
 }
 
@@ -177,6 +187,9 @@ pub fn run(
     let paths = crate::default_paths(paths)?;
     // As the layer does, with our replacements (`shader_replace`).
     shader_replace::open().map_err(anyhow::Error::msg)?;
+    // No host device: making one mid-batch (for a replacement's policy) would change the
+    // translator's vendor and wave for the programs after it (`shader_replace::without_host`).
+    shader_replace::without_host();
     // `VICTORYX_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
     if let Some(n) = host_max_wave_from_env(std::env::var("VICTORYX_HOST_MAX_WAVE").ok().as_deref()) {
@@ -842,6 +855,43 @@ mod host_max_wave_tests {
     fn host_max_wave_ignores_missing_or_invalid_values() {
         for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
             assert_eq!(host_max_wave_from_env(value), None, "{value:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tally_tests {
+    use super::Tally;
+
+    fn worker(fails: &[(&str, &str)], list: bool) -> Tally {
+        let mut t = Tally {
+            list,
+            ..Tally::default()
+        };
+        for (reason, example) in fails {
+            t.fail((*reason).into(), || (*example).into());
+        }
+        t
+    }
+
+    /// The failure summary does not depend on which worker met which program first, nor on
+    /// the order the workers' tallies merge in (`translate --jobs 8` gave other examples per run).
+    #[test]
+    fn failure_examples_do_not_depend_on_the_order_programs_were_met() {
+        let a = [("r", "prog c"), ("s", "prog b"), ("r", "prog a")];
+        let b = [("r", "prog b"), ("s", "prog a")];
+        for list in [false, true] {
+            let mut ab = worker(&a, list);
+            ab.merge(worker(&b, list));
+            let mut ba = worker(&b, list);
+            ba.merge(worker(&a, list));
+            let mut reversed: Vec<_> = a.iter().chain(&b).copied().collect();
+            reversed.reverse();
+            let one = worker(&reversed, list);
+            for t in [&ab, &ba, &one] {
+                assert_eq!(t.failed["r"], (3, "prog a".to_owned()), "list {list}");
+                assert_eq!(t.failed["s"], (2, "prog a".to_owned()), "list {list}");
+            }
         }
     }
 }
