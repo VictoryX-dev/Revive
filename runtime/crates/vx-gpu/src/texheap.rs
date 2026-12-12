@@ -9,7 +9,7 @@
 //! is there already asks the kernel for nothing.
 //!
 //! The heaps and their pieces are D3D12 Memory Allocator's (`d3d12ma/`,
-//! built by `build.rs`), behind the functions here: heaps of [`BLOCK`]
+//! built by `build.rs`), behind the functions here: heaps of [`block`]
 //! bytes in two pools of the layer's, by what they may hold
 //! (`d3d12ma/shim.cpp` has why the pools are the layer's and their heaps of
 //! one size), and a piece taken back when the host destroys the texture
@@ -303,10 +303,33 @@ fn query_alloc_info(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option
     })
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
+/// The size of a heap of the pools' on most cards: textures of up to this are cut from
 /// such heaps (32 MiB standard blocks, 16 MiB small-texture blocks so
 /// transient streamed mips empty and return heaps to WDDM faster).
-pub(crate) const BLOCK: u64 = 32 << 20;
+const BLOCK_STANDARD: u64 = 32 << 20;
+/// The heap size where the card has room ([`select_block`]): fewer heaps made in a burst of
+/// streaming (an area change), each a driver call that can take a frame's time. As
+/// skuza-oss/vodka 88d765f.
+const BLOCK_STREAMING: u64 = 128 << 20;
+static BLOCK_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(BLOCK_STANDARD);
+
+/// The size of a heap of the pools' for this run (chosen when the allocator is made).
+pub(crate) fn block() -> u64 {
+    BLOCK_SIZE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The pools' heap size: `VICTORYX_TEX_BLOCK_MB` (8 to 256) if set; [`BLOCK_STREAMING`] on a
+/// card with a budget of 12 GiB or more and 4 GiB or more below its target free; else
+/// [`BLOCK_STANDARD`].
+fn select_block(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
+    if let Some(mb) = override_mb.and_then(|v| v.trim().parse::<u64>().ok()).filter(|mb| (8..=256).contains(mb)) {
+        return mb << 20;
+    }
+    match figures {
+        Some(f) if f.budget >= 12 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => BLOCK_STREAMING,
+        _ => BLOCK_STANDARD,
+    }
+}
 
 /// The allocator, its pools (the shim's `Heaps`), and its descriptor-keyed
 /// allocation-info cache, kept for the run.
@@ -323,6 +346,11 @@ unsafe impl Sync for Allocator {}
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+    // The budget is asked before `get_or_init`: `cardmem::look` asks this module back.
+    if ALLOCATOR.get().is_none() {
+        let override_mb = std::env::var("VICTORYX_TEX_BLOCK_MB").ok();
+        BLOCK_SIZE.store(select_block(override_mb.as_deref(), crate::cardmem::figures()), std::sync::atomic::Ordering::Relaxed);
+    }
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -332,7 +360,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut heaps = std::ptr::null_mut();
-                    vx_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut heaps).ok()?;
+                    vx_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block(), &mut heaps).ok()?;
                     Ok(Allocator { heaps, alloc_cache: AllocCache::default() })
                 })()
             };
@@ -341,7 +369,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        block() >> 20
                     );
                     Some(allocator)
                 }
@@ -372,7 +400,7 @@ pub(crate) fn texture(
     };
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -450,6 +478,17 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn larger_heaps_only_with_a_large_budget_and_room() {
+        let card = |budget: u64, used: u64| Some(crate::cardmem::Figures { budget, system: budget, used });
+        assert_eq!(select_block(None, None), BLOCK_STANDARD, "no figures");
+        assert_eq!(select_block(None, card(16 << 30, 6 << 30)), BLOCK_STREAMING, "16 GB, room");
+        assert_eq!(select_block(None, card(16 << 30, 12 << 30)), BLOCK_STANDARD, "16 GB, little room");
+        assert_eq!(select_block(None, card(8 << 30, 0)), BLOCK_STANDARD, "8 GB");
+        assert_eq!(select_block(Some(" 64 "), card(8 << 30, 0)), 64 << 20, "override");
+        assert_eq!(select_block(Some("7"), card(16 << 30, 0)), BLOCK_STREAMING, "override out of range");
+    }
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::{
         D3D12CreateDevice, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
