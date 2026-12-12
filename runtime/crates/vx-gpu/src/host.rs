@@ -6510,7 +6510,10 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
-    let Some(host) = host() else {
+    // Without a published host there are no flights to settle. A CPU fence
+    // wait must neither start nor wait for the creation of the D3D12 device
+    // (LarpCity #6123).
+    let Some(host) = host_if_initialized() else {
         return;
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
@@ -8228,7 +8231,7 @@ impl Host {
         // sources cannot race with in-flight compute lists; setting `sends_made`
         // still orders every future compute submission behind this list.
         let needs_compute_wait = ops.iter().any(|op| match op {
-            Op::Upload { into, .. } => into.is_published(),
+            Op::Upload { into, .. } | Op::GpuUpload { into, .. } => into.is_published(),
             Op::Copy { from, into, .. } => {
                 into.is_published()
                     || (from.is_published() && (from.rest().0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) == 0)
@@ -8249,6 +8252,8 @@ impl Host {
         let mut shows = Vec::new();
         let mut seen_buffers = FastSet::default();
         let mut buffers = Vec::new();
+        let mut seen_gpu_outputs = FastSet::default();
+        let mut gpu_holds = Vec::new();
         let mut retired_bytes: usize = 0;
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
@@ -8282,6 +8287,42 @@ impl Host {
                                 };
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
+                        }
+                        Op::GpuUpload { into, subresource, prepared } => {
+                            if seen_buffers.insert(prepared.raw.as_raw() as usize) {
+                                retired_bytes = retired_bytes.saturating_add(prepared.raw.GetDesc().Width as usize);
+                                buffers.push(prepared.raw.clone());
+                            }
+                            if seen_gpu_outputs.insert(prepared.output.as_raw() as usize) {
+                                gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
+                            }
+                            let Some(i) = find(&mut seen, &mut seen_idx, into) else { continue };
+                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                            if !barriers.is_empty() {
+                                list.ResourceBarrier(&barriers);
+                                barriers.clear();
+                            }
+                            // SAFETY: the list is open and `buffers`/`gpu_holds` retain
+                            // `prepared`'s resources through submission completion.
+                            crate::detile_gpu::record(&list, prepared);
+                            let to = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&seen[i].texture),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
+                            };
+                            let from = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&prepared.output),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                            };
+                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            // The arena can hold another mip in this list or a
+                            // later submission; each segment starts in COMMON.
+                            list.ResourceBarrier(&[transition(
+                                &prepared.output,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_COMMON,
+                            )]);
                         }
                         Op::Copy { from, into, subresources } => {
                             let (Some(f), Some(i)) = (find(&mut seen, &mut seen_idx, from), find(&mut seen, &mut seen_idx, into)) else {
@@ -8352,6 +8393,11 @@ impl Host {
         // Until this submission has finished (it is counted started).
         if !buffers.is_empty() {
             retire_release(retired_bytes, buffers);
+        }
+        // Release GPU detile scratch-arena holds synchronously on completion so
+        // the bounded 2-arena pool can immediately reuse retired space.
+        if !gpu_holds.is_empty() {
+            retire(gpu_holds);
         }
         drop(seen);
         drop(ops);
@@ -15086,6 +15132,47 @@ mod headline_tests {
     }
 }
 
+/// One test run alone in a process of its own: the test binary started again
+/// for that test, for tests that read or change process-wide state other tests
+/// of the binary also touch.
+#[cfg(test)]
+mod alone_in_process {
+    /// Set, to the test's name, in the process [`start`] starts.
+    const MARKER: &str = "TEST_ALONE_OF";
+
+    /// Where the process is the one [`start`] made for the test `name` of
+    /// `module` (a `module_path!()`), runs `body`; where there is no marker,
+    /// starts that process with `envs` set; a process with the marker set for
+    /// another test (or by the caller) fails, so that isolation is never
+    /// skipped.
+    pub(super) fn alone(module: &str, name: &str, envs: &[(&str, &str)], body: impl FnOnce()) {
+        match std::env::var(MARKER) {
+            Ok(of) if of == name => body(),
+            Ok(of) => panic!("{MARKER} is {of:?} in the process of test {name:?}"),
+            Err(_) => start(module, name, envs),
+        }
+    }
+
+    /// Starts the test binary for the test `name` of `module` alone, with
+    /// `envs` set, and checks it passed.
+    pub(super) fn start(module: &str, name: &str, envs: &[(&str, &str)]) {
+        let path = module.split_once("::").map_or(module, |(_, rest)| rest);
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1"])
+            .env(MARKER, name)
+            .envs(envs.iter().copied())
+            .output()
+            .expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // One test run: a name that matches none passes with 0.
+        assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+    }
+}
+
 #[cfg(test)]
 mod meter_tests {
     use std::sync::Arc;
@@ -15235,40 +15322,17 @@ mod meter_tests {
         meter.frame_at(hwnd, now);
     }
 
-    /// Set, to the test's name, in the process [`alone`] starts.
-    const ALONE: &str = "VICTORYX_METER_TEST_ALONE";
-
-    /// Runs `body` as the only test of a process of its own: the test
-    /// binary started again for the test `name` of this module, so that no
-    /// other test, on a device machine ones that make host objects, send
-    /// lists and take the card's clock, bumps the process-wide counters a
-    /// Meter reads while it runs. Where the process is that one, runs `body`;
-    /// a process with the variable set for another test (or by the caller)
-    /// fails, so that isolation is never skipped.
+    /// Runs `body` as the only test of a process of its own (see
+    /// [`super::alone_in_process`]), so that no other test, on a device
+    /// machine ones that make host objects, send lists and take the card's
+    /// clock, bumps the process-wide counters a Meter reads while it runs.
     fn alone(name: &str, body: impl FnOnce()) {
-        match std::env::var(ALONE) {
-            Ok(of) if of == name => return body(),
-            Ok(of) => panic!("{ALONE} is {of:?} in the process of test {name:?}"),
-            Err(_) => start_alone(name),
-        }
+        super::alone_in_process::alone(module_path!(), name, &[], body);
     }
 
     /// Starts the test binary for the test `name` alone and checks it passed.
     fn start_alone(name: &str) {
-        let path = module_path!();
-        let path = path.split_once("::").map_or(path, |(_, rest)| rest);
-        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1"])
-            .env(ALONE, name)
-            .output()
-            .expect("the test binary started again");
-        let said = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        // One test run: a name that matches none passes with 0.
-        assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+        super::alone_in_process::start(module_path!(), name, &[]);
     }
 
     /// A thread that bumps counters a Meter reads, as device tests of other
@@ -17700,8 +17764,25 @@ const fn should_elide_untouched(own: bool, late: bool, untouched: bool) -> bool 
 
 #[cfg(test)]
 mod initialized_host_tests {
-    use super::initialized;
+    use super::{HOST, initialized, late, settle_for_fence};
     use std::sync::OnceLock;
+
+    #[test]
+    fn early_fence_wait_does_not_create_a_host() {
+        // `VICTORYX_GPU_TIMING=0` makes `late()` true in the process of its own, so
+        // `settle_now` reaches its `host_if_initialized()` branch.
+        super::alone_in_process::alone(
+            module_path!(),
+            "early_fence_wait_does_not_create_a_host",
+            &[("VICTORYX_GPU_TIMING", "0")],
+            || {
+                assert!(late());
+                assert!(HOST.get().is_none());
+                settle_for_fence();
+                assert!(HOST.get().is_none(), "a CPU fence wait initialized D3D12");
+            },
+        );
+    }
 
     #[test]
     fn optional_lookup_does_not_initialize_the_cell() {
