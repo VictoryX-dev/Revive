@@ -2139,7 +2139,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             // A copy/upload/view thread can discover the removal before a
             // submitting thread does. Collect DRED here too, or that first
             // failure loses the fault address and command-list breadcrumbs.
-            if dred_on() && !has_dred_report(&text) {
+            if dred_hw_on() && !has_dred_report(&text) {
                 text.push_str(&host.removal_data(&[]));
             }
             log_removal_context();
@@ -2510,7 +2510,7 @@ fn create() -> windows::core::Result<Host> {
         }
         // Device-removed data (the command that faulted, the faulting
         // address), read when the device is removed.
-        if dred_on() {
+        if dred_hw_on() {
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
             if D3D12GetDebugInterface(&mut dred).is_ok()
                 && let Some(dred) = dred
@@ -3430,7 +3430,24 @@ fn record_twin_copy(
 /// the card stood in.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| vx_core::switch::on("VICTORYX_D3D12_DRED"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORYX_D3D12_DRED")
+            .is_some_and(|v| !v.to_string_lossy().trim().eq_ignore_ascii_case("hw"))
+            && vx_core::switch::on("VICTORYX_D3D12_DRED")
+    })
+}
+
+/// Hardware DRED (auto-breadcrumbs + page-fault allocation data + resource
+/// names) without disabling `fold_barriers`/`can_park` or emitting per-draw
+/// markers: enabled by `VICTORYX_D3D12_DRED=hw` or `VICTORYX_D3D12_DRED=1`
+/// (ported from VODKA Wave 8.1).
+pub(crate) fn dred_hw_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORYX_D3D12_DRED")
+            .is_some_and(|v| v.to_string_lossy().trim().eq_ignore_ascii_case("hw"))
+            || vx_core::switch::on("VICTORYX_D3D12_DRED")
+    })
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -3515,7 +3532,7 @@ fn aftermath_wanted() -> bool {
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        dred_on() || aftermath_wanted() || vx_core::switch::on("VICTORYX_NAME_OBJECTS")
+        dred_hw_on() || aftermath_wanted() || vx_core::switch::on("VICTORYX_NAME_OBJECTS")
     })
 }
 
@@ -11202,7 +11219,7 @@ impl Host {
     fn removal_data(&self, runs: &[&HostList]) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
-            return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
+            return if dred_hw_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
         };
         let mut text = String::new();
         let mut fault_va = None;
@@ -11245,9 +11262,9 @@ impl Host {
                 Ok(crumbs) => crumbs,
                 // Without the settings the runtime answers DXGI_ERROR_UNSUPPORTED
                 // (0x887A0004), which reads like the removal's reason: it is not.
-                Err(_) if !dred_on() => {
+                Err(_) if !dred_hw_on() => {
                     text.push_str(
-                        "; no breadcrumbs: device-removed data is off (VICTORYX_D3D12_DRED=1 records the command \
+                        "; no breadcrumbs: device-removed data is off (VICTORYX_D3D12_DRED=hw or =1 records the command \
                          each list stopped at and the faulting address)",
                     );
                     return text;

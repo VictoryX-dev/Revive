@@ -82,9 +82,9 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Across crates: every title call enters `vx-hle` and crosses into
-# `vx-gpu`, and without this nothing is inlined over that line.
-lto = "thin"
+# Whole-program Fat LTO across crates: every title call enters `vx-hle` and
+# crosses into `vx-gpu`, so cross-crate inlining directly cuts CPU frame prep.
+lto = "fat"
 codegen-units = 1
 
 # The quick build for trying a change (`scripts/dev-build.ps1`): release
