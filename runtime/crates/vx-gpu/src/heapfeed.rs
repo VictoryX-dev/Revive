@@ -277,11 +277,21 @@ fn feed_counted() -> std::sync::MutexGuard<'static, Feed> {
 
 /// Waits until all in-flight unlocked copies finish writing their upload pieces
 /// (called under `FEED` in [`drain_for_send`] so no new unlocked copy can start).
+/// Escalates spin -> yield -> 1 ms sleep backoff to avoid Windows priority-inversion
+/// starvation (ported from recompdev / VODKA Wave 7).
 fn wait_taking() {
     if TAKING.load(Ordering::Acquire) != 0 {
         let began = std::time::Instant::now();
+        let mut spins = 0u32;
         while TAKING.load(Ordering::Acquire) != 0 {
-            std::thread::yield_now();
+            spins += 1;
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else if spins < 320 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
         SEND_WAITS[0].fetch_add(1, Ordering::Relaxed);
         SEND_WAITS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
