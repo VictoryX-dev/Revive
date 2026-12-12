@@ -2779,6 +2779,15 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+/// Places of a list's `used_lately` ([`HostList::uses`]).
+const USED_LATELY: usize = 8;
+
+/// The place of host copy `copy` in a list's `used_lately`.
+#[inline(always)]
+fn used_lately_slot(copy: usize) -> usize {
+    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 61) as usize
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -2795,6 +2804,12 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// The last use of a texture [`HostList::uses`] noted, by the texture's place: its host copy
+    /// (0 while written) and the state wanted. The same use again changes nothing a
+    /// [`Named`] holds and answers false, so it is answered here with no lock and no
+    /// lookup (skuza-oss/vodka 6ccc959). Emptied with `named` ([`HostList::clear`]).
+    used_lately_copy: [std::sync::atomic::AtomicUsize; USED_LATELY],
+    used_lately_wanted: [std::sync::atomic::AtomicU32; USED_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -7431,6 +7446,8 @@ impl Host {
                 alloc_kind: kind,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
+                used_lately_copy: Default::default(),
+                used_lately_wanted: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -11798,6 +11815,9 @@ impl HostList {
         crate::query::reset(self);
         self.zones.reset();
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        for copy in &self.used_lately_copy {
+            copy.store(0, Ordering::Release);
+        }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
@@ -11842,6 +11862,36 @@ impl HostList {
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let legal = legal_for(copy.flags(), wanted);
+        // The same use as the list's last one of this texture: nothing to note, not another
+        // use ([`HostList::used_lately_copy`]). Not for the layer's own textures, writes the
+        // copy back follows, or diagnostics builds (they look at every use).
+        let copy_at = std::sync::Arc::as_ptr(copy) as usize;
+        let cacheable = !cfg!(feature = "diagnostics") && copy.rest().is_none() && !crate::copyback::writes(legal);
+        let place = used_lately_slot(copy_at);
+        if cacheable && self.used_lately(place, copy_at, wanted) {
+            return false;
+        }
+        let changed = self.uses_noted(resource, copy, wanted, legal);
+        if cacheable {
+            // The copy is cleared first, so a reader never pairs it with another's state.
+            self.used_lately_copy[place].store(0, Ordering::Release);
+            self.used_lately_wanted[place].store(wanted, Ordering::Release);
+            self.used_lately_copy[place].store(copy_at, Ordering::Release);
+        }
+        changed
+    }
+
+    /// Whether `used_lately`'s place `place` holds host copy `copy_at` with state `wanted`.
+    #[inline]
+    fn used_lately(&self, place: usize, copy_at: usize, wanted: u32) -> bool {
+        self.used_lately_copy[place].load(Ordering::Acquire) == copy_at
+            && self.used_lately_wanted[place].load(Ordering::Acquire) == wanted
+            && self.used_lately_copy[place].load(Ordering::Acquire) == copy_at
+    }
+
+    /// [`HostList::uses`], noted: `legal` is the use's legal state for the copy.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
+    fn uses_noted(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32, legal: u32) -> bool {
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
         }
@@ -18213,6 +18263,8 @@ pub(crate) mod pix_test_support {
             alloc_kind: crate::allocators::DIRECT,
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            used_lately_copy: Default::default(),
+            used_lately_wanted: Default::default(),
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
