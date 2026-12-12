@@ -480,6 +480,25 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     cpu_cap.min(memory_cap(ram_gib))
 }
 
+/// Whether the decompression workers run behind the title as background work: below normal
+/// and on the background CPU set (`VICTORYX_DSTORAGE_BEHIND=1`, as before). By default they
+/// run at normal priority on every core: at an area change the title waits for these reads
+/// (its frames stopped with the card idle for 300 to 500 ms on the fixed route, with the
+/// workers held to 4 logical processors below the title's threads on an 8-core CPU), and
+/// the reads are what it waits for, not work beside its frame.
+fn streaming_behind() -> bool {
+    static BEHIND: OnceLock<bool> = OnceLock::new();
+    *BEHIND.get_or_init(|| {
+        let behind = std::env::var("VICTORYX_DSTORAGE_BEHIND").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        tracing::info!(
+            behind,
+            "dstorage: decompression workers {} (VICTORYX_DSTORAGE_BEHIND)",
+            if behind { "below normal on the background CPU set" } else { "at normal priority on every core" }
+        );
+        behind
+    })
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -626,15 +645,22 @@ impl Deref for SourceBytes {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    let behind = streaming_behind();
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
+    // SAFETY: pseudo-handle is valid for the current thread.
     unsafe {
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            if behind {
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
+            } else {
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
+            },
         );
     }
-    crate::modules::placement::background_thread();
+    if behind {
+        crate::modules::placement::background_thread();
+    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
