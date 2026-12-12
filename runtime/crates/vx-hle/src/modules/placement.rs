@@ -1101,6 +1101,68 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// `THREAD_PRIORITY_TIME_CRITICAL`: the title's audio thread asks for it.
+const TIME_CRITICAL: i32 = 15;
+/// `THREAD_PRIORITY_HIGHEST`, the highest of the relative levels -2..=2.
+const HIGHEST: i32 = 2;
+
+/// `VICTORYX_TITLE_PRIORITY_MAX=n` (-1 to 2; default 0, `off` applies the title's asks as they
+/// are): every title thread held at `n` at most, but for "time critical" (the title's audio
+/// thread), which is kept. About ten of the title's job threads ask for "highest" and spin
+/// while they wait; at that level their waits do not give the processor to the layer's
+/// recording and submitting threads below them (with the launcher's high priority class both
+/// "highest" and "time critical" become 15, two levels above those threads). Ported from
+/// JustNowaa/JustCity (`DARNER_TITLE_PRIORITY_MAX`, its play default 0): on a fixed bench on a
+/// 6-core Ryzen 5 7500X3D the frame went from 52.6 to 48.1 ms.
+fn priority_max() -> Option<i32> {
+    static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = parse_priority_max(std::env::var("VICTORYX_TITLE_PRIORITY_MAX").ok().as_deref());
+        match max {
+            Some(n) => tracing::info!(
+                n,
+                "thread placement: the title's thread priorities are capped (VICTORYX_TITLE_PRIORITY_MAX), time critical kept"
+            ),
+            None => tracing::info!("thread placement: the title's thread priorities applied as asked (VICTORYX_TITLE_PRIORITY_MAX=off)"),
+        }
+        max
+    })
+}
+
+/// The cap a `VICTORYX_TITLE_PRIORITY_MAX` value names: unset or unreadable 0, `off` none, a
+/// number held to -1..=2.
+fn parse_priority_max(value: Option<&str>) -> Option<i32> {
+    match value.map(str::trim) {
+        None => Some(0),
+        Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("none") => None,
+        Some(v) => Some(v.parse::<i32>().map_or(0, |n| n.clamp(-1, HIGHEST))),
+    }
+}
+
+/// `given` held at `max` at most: only the relative levels up to "highest" are lowered;
+/// "time critical", idle and the background-mode values pass as they are.
+fn held_at(given: i32, max: Option<i32>) -> i32 {
+    match max {
+        Some(max) if given != TIME_CRITICAL && (-2..=HIGHEST).contains(&given) => given.min(max),
+        _ => given,
+    }
+}
+
+/// A title image's `SetThreadPriority`: the priority held at [`priority_max`]. Each value the
+/// title asks for is logged once.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    static ASKED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+    let given = held_at(priority, priority_max());
+    {
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        if !asked.contains(&priority) {
+            asked.push(priority);
+            tracing::info!(asked = priority, given, "thread placement: a title thread asks for this priority (logged once per value)");
+        }
+    }
+    host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, given)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -1110,14 +1172,45 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetThreadPriority),
+        ],
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
+    use super::{CONSOLE_PROCESSORS, Mode, held_at, largest_cache_mask, parse_mode, parse_priority_max};
     use std::ffi::OsStr;
+
+    #[test]
+    fn title_priorities_are_capped_but_time_critical_idle_and_background_pass() {
+        let cap = Some(0);
+        assert_eq!(held_at(2, cap), 0, "highest");
+        assert_eq!(held_at(1, cap), 0, "above normal");
+        assert_eq!(held_at(0, cap), 0, "normal");
+        assert_eq!(held_at(-1, cap), -1, "below normal");
+        assert_eq!(held_at(-2, cap), -2, "lowest");
+        assert_eq!(held_at(15, cap), 15, "time critical");
+        assert_eq!(held_at(-15, cap), -15, "idle");
+        assert_eq!(held_at(0x10000, cap), 0x10000, "background mode begin");
+        assert_eq!(held_at(0x20000, cap), 0x20000, "background mode end");
+        assert_eq!(held_at(2, None), 2, "off");
+    }
+
+    #[test]
+    fn priority_cap_reads_off_numbers_and_defaults_to_normal() {
+        assert_eq!(parse_priority_max(None), Some(0));
+        assert_eq!(parse_priority_max(Some("off")), None);
+        assert_eq!(parse_priority_max(Some(" OFF ")), None);
+        assert_eq!(parse_priority_max(Some("1")), Some(1));
+        assert_eq!(parse_priority_max(Some("9")), Some(2));
+        assert_eq!(parse_priority_max(Some("-7")), Some(-1));
+        assert_eq!(parse_priority_max(Some("junk")), Some(0));
+    }
 
     #[test]
     fn cores_mode_reads_each_word_whatever_its_case() {
