@@ -134,6 +134,12 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Of such a copy, once a close sent it up whole: per 4 KiB page from its start, the
+    /// fingerprint of the bytes last sent up ([`fingerprint`]), so that a later close sends only
+    /// the pages that changed ([`owned_upload`]). An object written once before its first use
+    /// (most) keeps none. Held by a close from its read to its queue, so closes of one object
+    /// queue in turn.
+    sent: Mutex<Option<Vec<[u64; 4]>>>,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -2230,6 +2236,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            sent: Mutex::new(None),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -4079,12 +4086,13 @@ pub(crate) enum Upload {
 
 /// An upload of title memory to a copy in the card's memory, waiting for
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
-/// from `offset` in `upload` to the start of `copy` ahead of the
-/// submission's lists.
+/// from `offset` in `upload` to `at` in `copy` ahead of the submission's lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
+    /// Where in `copy` the bytes go (0 but for a close's changed pages, [`owned_upload`]).
+    pub(crate) at: u64,
     pub(crate) len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
@@ -4187,13 +4195,72 @@ fn first_sends(
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
+///
+/// A buffer object's close after the one that sent it whole sends only the pages whose bytes
+/// differ from those last sent ([`Shadow::sent`]; port-gellhorn 0.8.4: some 70 closes a frame
+/// sent 20 MB of objects of which 0.5 MB had changed, and the copy queue held the card). The
+/// object is written by the CPU only, so its copy on the card is what was last sent. Whole in
+/// diagnostics builds (the check hashes whole objects) and with `VICTORYX_OBJECT_PAGES=0`. The
+/// object's own lock is taken first and held to the queue, so its closes queue in turn; its
+/// pages are read and compared under it alone, and [`OWNED_SENDS`] is taken only to cut and
+/// queue (the two nest in this order only).
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     let mut made: Option<crate::staging::Made> = None;
+    let by_pages = matches!(why, Upload::Written) && shadow.uploaded.is_some() && object_pages();
+    let mut sent = by_pages.then(|| shadow.sent.lock());
     loop {
+        if let Some(prints) = sent.as_mut().and_then(|s| s.as_mut()) {
+            let (runs, bytes, now) = changed_pages(shadow, prints);
+            if bytes.is_empty() {
+                if let Some(object) = &shadow.uploaded {
+                    crate::bufobj::sent(object, crate::bufobj::Sent::Close, &[]);
+                }
+                return;
+            }
+            let mut sends = OWNED_SENDS.lock();
+            match sends.staging.cut_from(bytes.len() as u64, &mut made) {
+                Ok(piece) => {
+                    let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+                    // SAFETY: the upload memory's mapping, `bytes.len()` at least.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+                    for (page, print) in now {
+                        prints[page] = print;
+                    }
+                    let mut from = 0;
+                    for (i, (at, len)) in runs.into_iter().enumerate() {
+                        // Each further send of the piece is waited for in its arena too.
+                        if i > 0 {
+                            sends.staging.shared(arena);
+                        }
+                        sends.sends.push(OwnedSend { copy: shadow.clone(), upload: upload.clone(), offset: offset + from, at, len, arena });
+                        from += len;
+                    }
+                    if let Some(object) = &shadow.uploaded {
+                        crate::bufobj::sent(object, crate::bufobj::Sent::Close, &bytes);
+                    }
+                    OWNED_WAITING.store(true, Ordering::Release);
+                    drop(sends);
+                    drop(made);
+                    return;
+                }
+                Err(want) => {
+                    drop(sends);
+                    drop(made.take());
+                    match want.make() {
+                        Some(m) => made = Some(m),
+                        None => {
+                            no_upload(shadow);
+                            return;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
         let mut sends = OWNED_SENDS.lock();
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
-                owned_upload_held(sends, piece, shadow, why);
+                owned_upload_held(sends, piece, shadow, why, sent.as_deref_mut());
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
@@ -4227,14 +4294,85 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
+/// Whether a buffer object's later closes send only their changed pages ([`owned_upload`]):
+/// not in diagnostics builds, nor with `VICTORYX_OBJECT_PAGES=0`.
+fn object_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !cfg!(feature = "diagnostics")
+        && *ON.get_or_init(|| {
+            let on = !std::env::var("VICTORYX_OBJECT_PAGES").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+            tracing::info!(on, "buffer objects: a close sends only the pages that changed since the last (VICTORYX_OBJECT_PAGES)");
+            on
+        })
+}
+
+/// The page of a buffer object's [`Shadow::sent`].
+const SENT_PAGE: usize = 4096;
+
+/// A 256-bit fingerprint of a page's bytes: four lanes of a multiply-rotate mix over its
+/// 8-byte words, each step one-to-one in the lane and in the word, so any one word changed
+/// always changes it. Not a cryptographic hash: words changed so that their lane comes out
+/// equal go unseen (some 2^-64 a page); a cryptographic one would cost the closing threads
+/// many times more. As port-gellhorn's.
+fn fingerprint(bytes: &[u8]) -> [u64; 4] {
+    const K: [u64; 4] = [0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9, 0xff51_afd7_ed55_8ccd];
+    let mut h = K;
+    let mut mix = |c: &[u8]| {
+        for (lane, w) in c.chunks_exact(8).enumerate() {
+            let w = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+            h[lane] = (h[lane] ^ w).wrapping_mul(K[lane]).rotate_left(29);
+        }
+    };
+    let mut words = bytes.chunks_exact(32);
+    words.by_ref().for_each(&mut mix);
+    if !words.remainder().is_empty() {
+        let mut tail = [0u8; 32];
+        tail[..words.remainder().len()].copy_from_slice(words.remainder());
+        mix(&tail);
+    }
+    h
+}
+
+/// The pages of `shadow`'s title memory (from its start) whose fingerprint differs from
+/// `prints`, those last sent up: joined runs (offset, length), their bytes now in order, and
+/// their fingerprints now. Nothing is changed.
+#[allow(clippy::type_complexity)]
+fn changed_pages(shadow: &Shadow, prints: &[[u64; 4]]) -> (Vec<(u64, u64)>, Vec<u8>, Vec<(usize, [u64; 4])>) {
+    let (mut runs, mut bytes, mut now): (Vec<(u64, u64)>, Vec<u8>, Vec<_>) = (Vec::new(), Vec::new(), Vec::new());
+    let mut page = [0u8; SENT_PAGE];
+    for (i, last) in prints.iter().enumerate() {
+        let at = i * SENT_PAGE;
+        let read = &mut page[..(shadow.len as usize).saturating_sub(at).min(SENT_PAGE)];
+        if read.is_empty() {
+            break;
+        }
+        if !crate::host::read_title((shadow.start as usize + at) as *const u8, read) {
+            read.fill(0);
+        }
+        let print = fingerprint(read);
+        if print != *last {
+            match runs.last_mut() {
+                Some(run) if run.0 + run.1 == at as u64 => run.1 += read.len() as u64,
+                _ => runs.push((at as u64, read.len() as u64)),
+            }
+            bytes.extend_from_slice(read);
+            now.push((i, print));
+        }
+    }
+    (runs, bytes, now)
+}
+
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
-/// `shadow.len` bytes at least).
+/// `shadow.len` bytes at least); `sent`, the copy's [`Shadow::sent`] held by
+/// a close that may send pages later (a first use's upload keeps no
+/// fingerprints).
 fn owned_upload_held(
     mut sends: MutexGuard<'static, Sends>,
     piece: crate::staging::Piece,
     shadow: &Arc<Shadow>,
     why: Upload,
+    sent: Option<&mut Option<Vec<[u64; 4]>>>,
 ) {
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
@@ -4250,6 +4388,7 @@ fn owned_upload_held(
             // not from the upload memory (write-combined).
             #[cfg(feature = "diagnostics")]
             {
+                let _ = &sent;
                 let mut beside = vec![0u8; len as usize];
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
                     beside.fill(0);
@@ -4259,10 +4398,22 @@ fn owned_upload_held(
             }
             #[cfg(not(feature = "diagnostics"))]
             {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
-                    into.fill(0);
+                // A close that may send pages later keeps what it sent, read beside (the
+                // upload memory is write-combined), as the next close's fingerprints.
+                if let Some(sent) = sent {
+                    let mut last = vec![0u8; len as usize];
+                    if !crate::host::read_title(shadow.start as *const u8, &mut last) {
+                        last.fill(0);
+                    }
+                    into.copy_from_slice(&last);
+                    crate::bufobj::sent(object, why, &last);
+                    *sent = Some(last.chunks(SENT_PAGE).map(fingerprint).collect());
+                } else {
+                    if !crate::host::read_title(shadow.start as *const u8, into) {
+                        into.fill(0);
+                    }
+                    crate::bufobj::sent(object, why, into);
                 }
-                crate::bufobj::sent(object, why, into);
             }
         }
         None => {
@@ -4286,7 +4437,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at: 0, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4914,7 +5065,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First, None),
                 None if first => no_upload(&copy),
                 None => {}
             }
@@ -5258,6 +5409,24 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Any one 8-byte word changed changes a page's fingerprint; the same bytes give the same.
+    #[test]
+    fn a_page_fingerprint_sees_every_word() {
+        let page: Vec<u8> = (0..SENT_PAGE).map(|i| (i * 7 % 251) as u8).collect();
+        let print = fingerprint(&page);
+        assert_eq!(print, fingerprint(&page.clone()));
+        for word in (0..SENT_PAGE).step_by(8) {
+            let mut changed = page.clone();
+            changed[word] ^= 1;
+            assert_ne!(fingerprint(&changed), print, "word at {word}");
+        }
+        // A short last page: its tail counts.
+        let short = &page[..1000];
+        let mut changed = short.to_vec();
+        changed[999] ^= 0x80;
+        assert_ne!(fingerprint(short), fingerprint(&changed));
+    }
 
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
