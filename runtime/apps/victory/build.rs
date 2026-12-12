@@ -152,7 +152,6 @@ fn compile(
         "main",
         "-HV",
         "2021",
-        "-enable-16bit-types",
         opt_flag,
         "-Gis",
         "-Qstrip_reflect",
