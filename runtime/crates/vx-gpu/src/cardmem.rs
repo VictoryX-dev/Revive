@@ -286,6 +286,59 @@ pub(crate) fn share_pool() -> bool {
 /// sit at 13–15 GiB) avoid Tier-2 RT/DS/buffer aliasing hazards.
 const SHARE_UNDER: u64 = 10 << 30;
 
+/// The budget under which small host copies pack into shared 256 KiB heaps on
+/// AMD cards (`crate::copyheaps`, [`pack_copies`]): covers 8–16 GB AMD GPUs
+/// (whose DXGI budget sits under 17 GiB) to eliminate AMD's 256 KiB minimum
+/// committed allocation bloat.
+const COPY_PACK_UNDER: u64 = 17 << 30;
+
+/// Explicit `VICTORYX_PACK_COPIES=1|0` override, read once.
+pub(crate) fn pack_copies_forced() -> Option<bool> {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("VICTORYX_PACK_COPIES").ok().as_deref().map(str::trim) {
+            Some("1" | "on" | "true") => Some(true),
+            Some("0" | "off" | "false") => Some(false),
+            _ => None,
+        });
+    *ASKED
+}
+
+/// Whether small (`<= 192 KiB`) shadow copies pack into shared 256 KiB heaps
+/// (`crate::copyheaps`): on AMD GPUs with budget under [`COPY_PACK_UNDER`],
+/// or overridden via `VICTORYX_PACK_COPIES=1|0`.
+/// Ported from MrEikka/jaxe (GPL-3.0-or-later).
+pub(crate) fn pack_copies() -> bool {
+    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    pack_copies_forced().unwrap_or_else(|| match BY_CARD.get() {
+        Some(&pack) => pack,
+        None => {
+            let amd = crate::host::host_if_initialized().is_some_and(|h| h.is_amd());
+            figures().is_some_and(|f| *BY_CARD.get_or_init(|| packs_on(amd, f.budget)))
+        }
+    })
+}
+
+/// Whether 256 KiB `copyheaps` packing should take priority over 16 MiB
+/// `ownedslab` slabs: true when forced (`VICTORYX_PACK_COPIES=1`), on
+/// constrained AMD cards (`< 10 GiB` budget, where 16 MiB slabs fragment
+/// scarce VRAM), or when D3D12 Tight Alignment is unavailable.
+pub(crate) fn prefer_copyheaps_first() -> bool {
+    if pack_copies_forced() == Some(true) {
+        return true;
+    }
+    if !pack_copies() {
+        return false;
+    }
+    let tight_budget = figures().is_some_and(|f| f.budget < SHARE_UNDER);
+    let no_tight_align = crate::host::host_if_initialized()
+        .is_none_or(|h| crate::texheap::tight_buffer_align(&h.device).is_none());
+    tight_budget || no_tight_align
+}
+
+fn packs_on(amd: bool, budget: u64) -> bool {
+    amd && budget < COPY_PACK_UNDER
+}
+
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
@@ -362,4 +415,19 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{COPY_PACK_UNDER, packs_on};
+
+    #[test]
+    fn copy_packing_gates_on_amd_and_budget() {
+        assert!(packs_on(true, 7 << 30));
+        assert!(packs_on(true, 15 << 30));
+        assert!(!packs_on(true, COPY_PACK_UNDER));
+        assert!(!packs_on(true, 24 << 30));
+        assert!(!packs_on(false, 7 << 30));
+        assert!(!packs_on(false, 15 << 30));
+    }
 }

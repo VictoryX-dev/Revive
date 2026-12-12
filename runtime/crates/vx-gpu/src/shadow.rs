@@ -2285,10 +2285,17 @@ impl Shadow {
             }
             buffer
         });
-        // Else placed with other copies (`crate::ownedslab`, using D3D12 Tight
-        // Alignment when supported), zeroed as a committed buffer is.
+        // Else placed with other copies (`crate::copyheaps` 256 KiB heaps on
+        // constrained/non-tight AMD GPUs or as overflow fallback before
+        // committed allocations; `crate::ownedslab` 16 MiB tight-aligned slabs
+        // elsewhere), zeroed as a committed buffer is.
         let mut slab = None;
-        let pooled = pooled.or_else(|| {
+        let place_copyheap = || {
+            crate::copyheaps::buffer(size_64k, |heap, offset| {
+                host()?.owned_title_buffer(size_64k, Some((heap, offset)), false)
+            })
+        };
+        let mut place_slab = || {
             let (heap, offset, placed, width, tight) = crate::ownedslab::place(len)?;
             let buffer = host()?
                 .owned_title_buffer(width, Some((&heap, offset)), tight)
@@ -2296,7 +2303,12 @@ impl Shadow {
             actual_size = width;
             slab = Some(placed);
             Some(buffer)
-        });
+        };
+        let pooled = if crate::cardmem::prefer_copyheaps_first() {
+            pooled.or_else(place_copyheap).or_else(&mut place_slab)
+        } else {
+            pooled.or_else(&mut place_slab).or_else(place_copyheap)
+        };
         let buffer = match pooled {
             Some(buffer) => buffer,
             None => host()?.owned_title_buffer(size_64k, None, false)?,
@@ -2468,7 +2480,12 @@ impl Shadow {
         let size_64k = len.next_multiple_of(1 << 16);
         let mut actual_size = size_64k;
         let mut slab = None;
-        let placed = (|| {
+        let place_copyheap = || {
+            crate::copyheaps::buffer(size_64k, |heap, offset| {
+                host()?.owned_title_buffer(size_64k, Some((heap, offset)), false)
+            })
+        };
+        let mut place_slab = || {
             let (heap, offset, placed, width, tight) = crate::ownedslab::place(len)?;
             let buffer = host()?
                 .owned_title_buffer(width, Some((&heap, offset)), tight)
@@ -2476,7 +2493,12 @@ impl Shadow {
             actual_size = width;
             slab = Some(placed);
             Some(buffer)
-        })();
+        };
+        let placed = if crate::cardmem::prefer_copyheaps_first() {
+            place_copyheap().or_else(&mut place_slab)
+        } else {
+            place_slab().or_else(place_copyheap)
+        };
         let buffer = match placed {
             Some(buffer) => buffer,
             None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size_64k)?,

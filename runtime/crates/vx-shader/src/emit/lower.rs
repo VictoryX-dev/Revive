@@ -702,6 +702,7 @@ struct Lower<'a> {
     descriptors: &'a HashMap<(Site, bool), &'a Source>,
     scalar: &'a HashMap<Site, Address>,
     exports: &'a HashMap<Site, &'a Export>,
+    color_outputs: [Option<usize>; 8],
     interps: &'a HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
@@ -2460,9 +2461,31 @@ pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: the host's vendor for [`repeated_tests_enabled`] on this thread (`None`: as set).
+    pub(crate) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether [`set_host_amd`] said the host GPU is AMD.
 pub fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the AMD repeated-test fold (`bitcode::opt` `Module::thread`, an
+/// RDNA 3/3.5 driver miscompile workaround) is enabled: on by default on AMD
+/// GPUs, off on NVIDIA; `VICTORYX_REPEATED_TESTS=0|1` overrides.
+/// Ported from MrEikka/jaxe (`735b23a2`, GPL-3.0-or-later).
+pub fn repeated_tests_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.get() {
+        return amd;
+    }
+    match std::env::var("VICTORYX_REPEATED_TESTS").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => host_is_amd(),
+    }
 }
 
 /// Whether the host is an AMD GPU running natively on Windows (not under Wine/vkd3d-proton),
@@ -3033,6 +3056,45 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
 }
 
+/// DXIL signature element for each hardware color export. The full-width
+/// patches can number EXPs densely across the nonzero `CB_SHADER_MASK` nibbles.
+/// Decide for the whole program: a compact slot can itself be a valid row.
+///
+/// The compact mapping is taken only when the exports cover exactly
+/// `mrt0..mrtN-1` for the N enabled rows. A program that exports a strict
+/// subset of its enabled rows (e.g. the mask enables rows 0 and 2 but only
+/// `mrt0` is written) deliberately keeps the direct mapping: such slots fit
+/// either numbering, and the direct one is what every program used before,
+/// so an ambiguous program translates as it always did.
+/// Ported from MrEikka/jaxe (`735b23a2`, GPL-3.0-or-later).
+fn color_outputs(stage: &StageIo, outputs: &[SigElement], exports: &[Export]) -> [Option<usize>; 8] {
+    let mut direct = [None; 8];
+    let StageIo::Ps { cb_shader_mask, .. } = stage else {
+        return direct;
+    };
+    for (id, output) in outputs.iter().enumerate() {
+        if output.kind == 16 && let Some(row @ 0..=7) = output.row {
+            direct[row as usize].get_or_insert(id);
+        }
+    }
+    let mut compact = [None; 8];
+    let mut count = 0;
+    for (row, id) in direct.iter().enumerate() {
+        if (cb_shader_mask >> (4 * row)) & 0xf != 0 {
+            let Some(id) = *id else { return direct };
+            compact[count] = Some(id);
+            count += 1;
+        }
+    }
+    let mut slots = 0u16;
+    for export in exports {
+        if let Target::Color(n @ 0..=7) = export.target {
+            slots |= 1 << n;
+        }
+    }
+    if slots == (1 << count) - 1 { compact } else { direct }
+}
+
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
@@ -3366,6 +3428,7 @@ impl<'a> Lower<'a> {
             descriptors: &fixed.descriptors,
             scalar: &fixed.scalar,
             exports: &fixed.exports,
+            color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
             interps: &fixed.interps,
             handles: HashMap::default(),
             strides: HashMap::default(),
@@ -8997,6 +9060,17 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+            // The console's range check gives zero for bytes past the title's
+            // view; the whole-heap form (`BYTES_IN_HEAP`) keeps the start but
+            // not the end. For programs named in `by_hash::BOUNDED_SCALAR_READS`
+            // (e.g. #3259 decoration blur), a read at a computed offset takes
+            // its entry as a slot alone so D3D12 applies the title's bounds.
+            // Ported from MrEikka/jaxe (`735b23a2`, GPL-3.0-or-later).
+            if super::by_hash::current_lowering().bounded_scalar_reads
+                && !matches!(addr, V::Const(_))
+            {
+                self.note_slot(src);
+            }
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
@@ -15055,10 +15129,10 @@ impl<'a> Lower<'a> {
                 break;
             }
             let found = match e.target {
-                Target::Color(n) => outputs
-                    .iter()
-                    .position(|o| o.kind == 16 && o.row == Some(u32::from(n)))
-                    .map(|id| (id, ch)),
+                Target::Color(n) => self
+                    .color_outputs
+                    .get(usize::from(n))
+                    .and_then(|&id| id.map(|id| (id, ch))),
                 Target::Position(0) => by_kind(3).map(|id| (id, ch)),
                 Target::Depth => match ch {
                     0 => by_kind(17)
@@ -16419,6 +16493,7 @@ mod int_image_load_tests {
                 inputs: Vec::new(),
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: Vec::new(),
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -16807,5 +16882,47 @@ mod uav_barrier_tests {
         assert_eq!(s.len(), 1);
         assert!(!s.contains(&(0, 1)));
         assert!(s.contains(&(0, 3)));
+    }
+
+    #[test]
+    fn color_outputs_maps_compacted_mrt_exports_and_preserves_partial_direct() {
+        let sig = |row: u32| super::SigElement {
+            name: "SV_Target".into(),
+            index: row,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(row),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let exp = |slot: u8| super::Export {
+            site: (0, usize::from(slot)),
+            target: super::Target::Color(slot),
+            values: [None; 4],
+            compressed: false,
+            done: false,
+        };
+        // CB_SHADER_MASK enables logical rows 0 and 2 (nibbles 0 and 2 nonzero).
+        let stage = super::StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            cb_shader_mask: 0x0000_0F0F,
+            patches: vec![],
+        };
+        let outputs = [sig(0), sig(2)];
+        // Dense mrt0..mrt1 exports -> compact mapping: mrt0 -> sig 0 (row 0), mrt1 -> sig 1 (row 2).
+        let compact = super::color_outputs(&stage, &outputs, &[exp(0), exp(1)]);
+        assert_eq!(compact[0], Some(0));
+        assert_eq!(compact[1], Some(1));
+        assert_eq!(compact[2], None);
+        // Partial export (only mrt0) -> stays direct: mrt0 -> sig 0 (row 0), mrt2 -> sig 1 (row 2).
+        let partial = super::color_outputs(&stage, &outputs, &[exp(0)]);
+        assert_eq!(partial[0], Some(0));
+        assert_eq!(partial[1], None);
+        assert_eq!(partial[2], Some(1));
     }
 }

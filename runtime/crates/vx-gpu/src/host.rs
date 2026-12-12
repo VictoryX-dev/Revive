@@ -7858,6 +7858,13 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        // Behind the host queues' writes (D3D12 debug error 1047): every class
+        // except batches that only contain the fed heap, which no host queue
+        // writes ([`Host::copies_behind_queues`]). Ported from MrEikka/jaxe
+        // (251ce4f5, GPL-3.0-or-later).
+        if copies.iter().any(|c| !matches!(c.class, CopyClass::Heap)) {
+            self.copies_behind_queues();
+        }
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
             let c = &copies[i];
@@ -10168,6 +10175,98 @@ impl Host {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
         crate::pieces::copies_waited();
+    }
+
+    /// The copy queue runs uploads sent from here on behind everything sent to
+    /// the host queues so far, signalled or not: a fence of its own per host
+    /// queue (one for both could be reached early by the other queue),
+    /// signalled now on it, and a wait on the copy queue for it. Without it the
+    /// copy queue writes a large buffer of the pieces while lists of the
+    /// graphics queue that write it may still run (D3D12 debug layer error
+    /// 1047, a suspect of post-load device removals on RDNA 4). No cycle: a
+    /// host queue waits only for copy signals sent before this. Under the
+    /// submission lock, as the sends are.
+    /// `VICTORYX_PIECES_COPY_UNORDERED=1`: not done.
+    /// Ported from MrEikka/jaxe (`251ce4f5`, GPL-3.0-or-later).
+    fn copies_behind_queues(&self) {
+        static STATE: Mutex<Option<([ID3D12Fence; 2], [u64; 2])>> = Mutex::new(None);
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let off = *OFF.get_or_init(|| {
+            let off = std::env::var("VICTORYX_PIECES_COPY_UNORDERED")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+            if off {
+                tracing::info!(
+                    "VICTORYX_PIECES_COPY_UNORDERED: the pieces' uploads are not put behind the host queues' work"
+                );
+            }
+            off
+        });
+        if off {
+            return;
+        }
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.is_none() {
+            // SAFETY: our device.
+            let make = || unsafe { self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) };
+            match make().and_then(|a| make().map(|b| [a, b])) {
+                Ok(f) => *state = Some((f, [0; 2])),
+                Err(e) => {
+                    tracing::warn!(
+                        "the pieces' uploads: no fence to order them behind the host queues ({e})"
+                    );
+                    return;
+                }
+            }
+        }
+        let Some((fences, values)) = state.as_mut() else {
+            return;
+        };
+        for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            values[queue] += 1;
+            let (fence, value) = (&fences[queue], values[queue]);
+            // SAFETY: our queues and a fence of ours; the wait is for a
+            // value signalled just before on a host queue.
+            unsafe {
+                if let Err(e) = self.queues[queue].Signal(fence, value) {
+                    fail(format_args!(
+                        "a host queue could not signal the pieces' fence ({e})"
+                    ));
+                }
+                if let Err(e) = self.copy_queue.Wait(fence, value) {
+                    fail(format_args!(
+                        "the copy queue could not be told to wait for a host queue ({e})"
+                    ));
+                }
+            }
+            // Test (`VICTORYX_PIECES_COPY_CPU_WAIT=1`): the CPU waits for the
+            // value too, so nothing of the host queue is in flight when the
+            // copies are sent. Stalls the submission; tells whether the debug
+            // layer's 1047 counts the queue's wait.
+            if cpu_wait() {
+                // SAFETY: our fence; a null event waits on this thread.
+                unsafe {
+                    if fence.GetCompletedValue() < value {
+                        let _ = fence.SetEventOnCompletion(
+                            value,
+                            windows::Win32::Foundation::HANDLE::default(),
+                        );
+                    }
+                }
+            }
+        }
+        fn cpu_wait() -> bool {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| {
+                let on = std::env::var("VICTORYX_PIECES_COPY_CPU_WAIT")
+                    .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+                if on {
+                    tracing::info!(
+                        "VICTORYX_PIECES_COPY_CPU_WAIT: the CPU waits for the host queues before each upload (test)"
+                    );
+                }
+                on
+            })
+        }
     }
 
     /// The title's waits put a submission to host queue `queue` behind the
@@ -16950,6 +17049,38 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// A zeroed buffer-only heap of `size` bytes in the card's memory, counted
+    /// in `pool` (`crate::hostmem`), for `crate::copyheaps`.
+    /// Ported from MrEikka/jaxe (GPL-3.0-or-later).
+    #[track_caller]
+    pub(crate) fn buffer_heap(&self, pool: Pool, size: u64) -> Option<ID3D12Heap> {
+        crate::made::at("card buffer heap", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size.max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation on a live device; default flags zero the heap.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = match made.ok().and(heap) {
+            Some(heap) => heap,
+            None => {
+                tracing::warn!(size, "host buffers: no shared heap in the card's memory for small copies");
+                return None;
+            }
+        };
+        crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        Some(heap)
     }
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of
