@@ -1538,54 +1538,9 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
-    premake(&hosted);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
-}
-
-/// Hands a handle's new texture not made yet to the making thread, which makes it at once
-/// ([`Hosted::texture`]) so the drain that sends its ops (`Host::mips_send`, on the
-/// submitting thread) finds it made: a change with no upload of its own (its levels copied
-/// from the old texture, or none) left its texture to that drain, which made 78 to 135 of
-/// them in one submission (9 to 19 ms) at street-level area loads. A texture the thread has
-/// not reached is made by the drain as before; one it is making, the drain waits for
-/// (`OnceLock`). `VICTORYX_TEXTURE_PREMAKE=0`: left to the drain.
-fn premake(hosted: &Arc<Hosted>) {
-    struct Job(Arc<Hosted>);
-    // SAFETY: D3D12 resources are free-threaded; `Hosted` is shared across threads as the
-    // texture thread's reads share it.
-    unsafe impl Send for Job {}
-    static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
-    if hosted.made().is_some() || hosted.unmade() {
-        return;
-    }
-    let thread = THREAD.get_or_init(|| {
-        let on = !std::env::var("VICTORYX_TEXTURE_PREMAKE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
-        tracing::info!(on, "mips: a handle's new texture made on a thread of its own as its change completes (VICTORYX_TEXTURE_PREMAKE)");
-        if !on {
-            return None;
-        }
-        let (send, receive) = std::sync::mpsc::channel::<Job>();
-        let work = move || {
-            crate::host::frame_thread();
-            for Job(hosted) in receive {
-                if hosted.made().is_none() && !hosted.unmade() {
-                    let _ = hosted.texture(crate::texevents::Maker::Thread);
-                }
-            }
-        };
-        match std::thread::Builder::new().name("vx-texmake".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("mips: no texture making thread, the drains make the handles' textures: {e}");
-                None
-            }
-        }
-    });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(Job(hosted.clone()));
-    }
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
