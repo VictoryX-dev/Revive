@@ -480,23 +480,67 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     cpu_cap.min(memory_cap(ram_gib))
 }
 
-/// Whether the decompression workers run behind the title as background work: below normal
-/// and on the background CPU set (`VICTORYX_DSTORAGE_BEHIND=1`, as before). By default they
-/// run at normal priority on every core: at an area change the title waits for these reads
-/// (its frames stopped with the card idle for 300 to 500 ms on the fixed route, with the
-/// workers held to 4 logical processors below the title's threads on an 8-core CPU), and
-/// the reads are what it waits for, not work beside its frame.
+/// Whether the decompression workers always run behind the title as background work: below
+/// normal and on the background CPU set (`VICTORYX_DSTORAGE_BEHIND=1`, as before). By default
+/// a worker runs so only while few reads wait, and at normal priority on every core while
+/// they back up ([`worker_urgent`]): at an area change the title waits for these reads (its
+/// frames stopped with the card idle for 300 to 500 ms on the fixed route with the workers
+/// held to 4 logical processors below its threads on an 8-core CPU; at normal priority on
+/// every core all the time, the street-level 1 % low went from 5.9 to 14.8 fps but standing
+/// still cost 9 % of the frame rate).
 fn streaming_behind() -> bool {
     static BEHIND: OnceLock<bool> = OnceLock::new();
     *BEHIND.get_or_init(|| {
         let behind = std::env::var("VICTORYX_DSTORAGE_BEHIND").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
         tracing::info!(
             behind,
-            "dstorage: decompression workers {} (VICTORYX_DSTORAGE_BEHIND)",
-            if behind { "below normal on the background CPU set" } else { "at normal priority on every core" }
+            boost_at = boost_at(),
+            "dstorage: decompression workers {} (VICTORYX_DSTORAGE_BEHIND, VICTORYX_DSTORAGE_BOOST_AT)",
+            if behind {
+                "below normal on the background CPU set"
+            } else {
+                "in the background, at normal priority on every core while reads back up"
+            }
         );
         behind
     })
+}
+
+/// Reads waiting at which a worker leaves the background: `VICTORYX_DSTORAGE_BOOST_AT`
+/// (1 to 1024; 1 is always urgent), default 4.
+fn boost_at() -> usize {
+    static AT: OnceLock<usize> = OnceLock::new();
+    *AT.get_or_init(|| {
+        std::env::var("VICTORYX_DSTORAGE_BOOST_AT").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(4, |n| n.clamp(1, 1024))
+    })
+}
+
+/// Whether a worker that just took a read, with `backlog` reads still waiting behind it,
+/// runs as urgent work: the title is loading and waits for them.
+fn worker_urgent(backlog: usize) -> bool {
+    backlog + 1 >= boost_at()
+}
+
+/// The calling worker urgent (normal priority, every core) or background (below normal,
+/// the background CPU set).
+fn set_worker_urgent(urgent: bool) {
+    #[cfg(windows)]
+    // SAFETY: pseudo-handle is valid for the current thread.
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            if urgent {
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
+            } else {
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
+            },
+        );
+    }
+    if urgent {
+        crate::modules::placement::clear_background_thread();
+    } else {
+        crate::modules::placement::background_thread();
+    }
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -646,28 +690,23 @@ impl Deref for SourceBytes {
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     let behind = streaming_behind();
-    #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            if behind {
-                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
-            } else {
-                windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
-            },
-        );
-    }
-    if behind {
-        crate::modules::placement::background_thread();
-    }
+    // Background (below normal, on the background CPU set) to begin with; with the
+    // adaptive default a worker leaves it while reads back up ([`worker_urgent`]).
+    let mut urgent = false;
+    set_worker_urgent(false);
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        let backlog: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
         drop(lanes);
+        let now_urgent = !behind && worker_urgent(backlog);
+        if now_urgent != urgent {
+            urgent = now_urgent;
+            set_worker_urgent(urgent);
+        }
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
