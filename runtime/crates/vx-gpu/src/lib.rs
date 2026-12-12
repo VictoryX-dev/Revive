@@ -78,6 +78,7 @@ mod copystat;
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
 pub mod descriptor;
+mod detile_gpu;
 pub mod device;
 mod draw;
 mod perf_flags;
