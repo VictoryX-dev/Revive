@@ -411,9 +411,20 @@ mod gpu {
     /// read zeros (the table's descriptor is the raw view at heap slot 0),
     /// but the table of strides, which holds `typed`'s.
     fn run(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>) -> Result<Vec<u32>, String> {
+        run_words(host, shader, cases, typed, 1)
+    }
+
+    fn run_words(
+        host: &Host,
+        shader: &HostShader,
+        cases: &[[u32; 4]],
+        typed: Option<Typed>,
+        words: usize,
+    ) -> Result<Vec<u32>, String> {
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
         let n = cases.len() as u64;
+        let words_u64 = words as u64;
         // SAFETY: D3D12 calls on live objects with valid descriptions; the
         // list's resources outlive its execution (waited for below).
         unsafe {
@@ -430,7 +441,7 @@ mod gpu {
                 .map_err(|e| e.to_string())?;
             let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
-            let back = buffer(device, 4 * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let back = buffer(device, 4 * words_u64 * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -521,6 +532,16 @@ mod gpu {
                     1 if slot == super::super::SLOT_STRIDES => {
                         list.SetComputeRootShaderResourceView(param, strides.GetGPUVirtualAddress())
                     }
+                    1 if slot == super::super::SLOT_MEMORY => {
+                        // Map guest page zero to the target UAV in slot 1, byte zero.
+                        let pages = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        let mut data = std::ptr::null_mut();
+                        pages.Map(0, None, Some(&mut data)).map_err(|e| e.to_string())?;
+                        data.cast::<[u32; 2]>().write([1, 0]);
+                        pages.Unmap(0, None);
+                        list.SetComputeRootShaderResourceView(param, pages.GetGPUVirtualAddress());
+                        scratch.push(pages);
+                    }
                     1 => list.SetComputeRootShaderResourceView(param, zero_va),
                     _ => {
                         let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -536,6 +557,7 @@ mod gpu {
                     ud[u.index as usize] = match (u.root, u.slot) {
                         (RootType::Constants, 0) => case[u.dword as usize],
                         (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
+                        (RootType::Other(crate::emit::USER_MEMORY_BASE), 0) => 0,
                         other => return Err(format!("unexpected user data {other:?}")),
                     };
                 }
@@ -546,7 +568,7 @@ mod gpu {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                list.CopyBufferRegion(&back, 4 * i as u64, &target, 0, 4);
+                list.CopyBufferRegion(&back, 4 * words_u64 * i as u64, &target, 0, 4 * words_u64);
                 list.ResourceBarrier(&[transition(
                     &target,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -569,7 +591,7 @@ mod gpu {
             }
             let mut p = std::ptr::null_mut();
             back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
-            let out = std::slice::from_raw_parts(p.cast::<u32>(), cases.len()).to_vec();
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), cases.len() * words).to_vec();
             back.Unmap(0, None);
             Ok(out)
         }
@@ -1681,5 +1703,60 @@ mod gpu {
         assert_eq!(results[0], 0, "live Texture2D T# slot (stride == 0) must return 0 without faulting");
         assert_eq!(results[1], 0xCAFE_BABE, "CBV slot (VIEW_CONSTANT) must return CBV payload");
         assert_eq!(results[2], 0xDEAD_BEEF, "Raw buffer SRV slot (stride == 16) must return buffer payload");
+    }
+
+    #[test]
+    fn global_float_atomic_batch_preserves_bits_and_shrinks_cfg() {
+        // v[1:2] = page zero, v3 = initial bits, v4 = operand. Alternate
+        // min/max with one repeated address to exercise source ordering (LarpCity #6235).
+        let build = |separate: bool, wave64: bool| {
+            let mut body = Vec::new();
+            for off in [4, 8, 12, 16] {
+                body.extend(buffer_store_dword(3, 8, off));
+            }
+            body.push((0x17Fu32 << 23) | (10 << 16)); // s_barrier
+            for (op, off, src) in [(63, 4, 4), (64, 8, 4), (63, 12, 4), (64, 16, 4), (64, 12, 3)] {
+                if separate {
+                    body.push(vop1(0x001, 4, sgpr(3))); // reload v4 between operations
+                }
+                body.extend([(0x37 << 26) | (op << 18) | (2 << 14) | off, (125 << 16) | (src << 8) | 1]);
+            }
+            let mut counts = (0, 0);
+            let (shader, ops) = super::super::shader::recording(|| {
+                build_cs_full(&body, false, [1, 1, 1], wave64, false, None, |l| counts = l.blocks_and_phis)
+            });
+            let sites = ops.iter().filter(|op| *op == "atomicCompareExchange.i32").count();
+            assert_eq!(sites, if separate { 5 } else { 1 });
+            (shader, counts)
+        };
+        let values = [
+            0, 0x80000000, 0x40400000, 0xc0000000, 0x7f800000,
+            0xff800000, 1, 0x80000001, 0x7fc01234, 0xff801234,
+        ];
+        let cases: Vec<_> = values
+            .into_iter()
+            .flat_map(|a| values.into_iter().map(move |b| [0, 0, a, b]))
+            .collect();
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for wave64 in [false, true] {
+            let (single, before) = build(true, wave64);
+            let (batch, after) = build(false, wave64);
+            assert!(after.0 < before.0 && after.1 < before.1, "{before:?} -> {after:?}");
+
+            let mut ran = 0;
+            for (label, warp) in [("hardware", false), ("warp", true)] {
+                let Ok(host) = device(warp) else { continue };
+                let expected = run_words(&host, &single, &cases, None, 5).expect(label);
+                let actual = run_words(&host, &batch, &cases, None, 5).expect(label);
+                for ((case, a), b) in cases.iter().zip(expected.chunks_exact(5)).zip(actual.chunks_exact(5)) {
+                    assert_eq!(&a[1..], &b[1..], "{label} wave64={wave64} {case:x?}");
+                    if case[2..] == [0x40400000, 0xc0000000] {
+                        assert_eq!(&b[1..], &[case[3], case[2], case[2], case[2]]);
+                    }
+                }
+                ran += 1;
+            }
+            assert!(ran > 0, "neither hardware D3D12 nor WARP ran");
+        }
     }
 }

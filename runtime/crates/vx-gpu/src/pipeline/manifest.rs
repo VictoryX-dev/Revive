@@ -50,7 +50,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 17] = [
+const RUNTIME_ONLY: [&str; 19] = [
     "VICTORYX_PRELOAD",
     "VICTORYX_KEEP_GRAPHICS_PIPELINES",
     "VICTORYX_KEEP_DRAWN_PIPELINES",
@@ -68,6 +68,8 @@ const RUNTIME_ONLY: [&str; 17] = [
     "VICTORYX_DEFER_CACHED_COMPUTE",
     "VICTORYX_HOLD_ALL_PIPELINES",
     "VICTORYX_BG_PROCESSING",
+    "VICTORYX_GPU_DETILE",
+    "VICTORYX_TEX_BLOCK_MB",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["VICTORYX_PRELOAD_", "VICTORYX_LOG_"];

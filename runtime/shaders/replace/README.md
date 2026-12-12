@@ -13,6 +13,18 @@ names another. The mechanism, the folder's lookup and what it checks: `crates/vx
   `main`).
 - Nothing derived from the title's files goes in this folder beyond what the HLSL itself states.
 
+## Wave size of the shadow queries
+
+The compute replacements `1250dc0656b3c091`, `fb515ca95d694c18` and `ffd9788ba9fec033`
+request **32 lanes** with `[WaveSize(32)]` on `main`. This is a property of the compiled shader.
+The host maximum controls translation (`emit::set_host_max_wave`). Both offline translation
+and runtime binding call `shader_replace::apply`, which looks up the hash and stage and
+selects a heap variant. Neither lookup nor the binding and native 16-bit checks filter on
+wave width. The separate NVIDIA driver policy applies only to `191ecaed66eea3b1`.
+
+A host supporting both 32 and 64 lanes (such as AMD RDNA 2/3/4) can therefore use these same
+32-lane kernels even with a maximum of 64.
+
 ## Descriptor heap layouts
 
 Include `view_heap_layout.hlsli` for the null slot, title view limit and shared heap view slot. The build
