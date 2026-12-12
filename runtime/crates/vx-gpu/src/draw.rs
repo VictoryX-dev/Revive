@@ -1102,6 +1102,22 @@ const OWN_SHIFT: u32 = 30;
 const OWED: u32 = 1 << 29;
 /// In an entry of [`Built::entries`]: where its [`Lasts`] is (two bits).
 const LASTS_SHIFT: u32 = 27;
+/// In an entry of [`Built::entries`], with [`OWED`]: not found yet, as the stage of its build does
+/// not read it; its word is found where a stage first reads it, and the list put again
+/// ([`unbuilt_on`]). About 40 % of the entries a build finds anew are read by no stage of it
+/// (port-gellhorn 0.8.2: 0.93 ms a frame there).
+const UNBUILT: u32 = 1 << 24;
+
+/// Whether a build leaves the entries its stage does not read unbuilt ([`UNBUILT`];
+/// `VICTORYX_UNBUILT=0`: every entry is found at its build, as before).
+fn unbuilt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("VICTORYX_UNBUILT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+        tracing::info!(on, "view tables: entries no stage of a build reads are found at their first read (VICTORYX_UNBUILT)");
+        on
+    })
+}
 
 /// How long the work of making an entry's memory readable stands in its
 /// list ([`Built`], [`Seen`]): until the list's bits of the view's kind are
@@ -5658,7 +5674,8 @@ impl State {
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
-                let before = (from_before && record.is_some() && built.records[i] == record).then(|| built.before[i]);
+                let before = (from_before && record.is_some() && built.records[i] == record && built.before[i] & UNBUILT == 0)
+                    .then(|| built.before[i]);
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
@@ -5692,7 +5709,16 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                let found_bytes = title(k).and_then(|_| bytes_word(list, host, handle(k)));
+                // Not read by this stage: found at its first read ([`UNBUILT`]); its word stays as it
+                // was, read by no draw before that read puts the list again.
+                if found_bytes.is_none() && kept.is_none() && !reads.has(k) && unbuilt_on() {
+                    built.at[k as usize] = i as u16 + 1;
+                    built.records[i] = record;
+                    built.entries[i] = e & !(3 << OWN_SHIFT | 3 << LASTS_SHIFT) | OWED | UNBUILT;
+                    continue;
+                }
+                let entry = match found_bytes {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
@@ -5798,29 +5824,60 @@ impl State {
         // The work owed by the entries this stage reads: those it names,
         // then those the bind selects beside them.
         let mut worked = 0;
-        let mut work = |state: &mut Self, built: &mut Built, k: u32| {
+        // Whether an entry found at its first read ([`UNBUILT`]) changed a word.
+        let mut rebuilt = false;
+        let mut work = |state: &mut Self, built: &mut Built, k: u32| -> Option<()> {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
             worked += 1;
-            if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
+            if e & UNBUILT != 0 {
+                let entry =
+                    state.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), true, None)?;
+                rebuilt |= entry.word != built.words[k as usize];
+                built.words[k as usize] = entry.word;
+                let new_e = walked(e, &entry);
+                built.entries[i] = new_e;
+                if new_e & OWED == 0 {
+                    built.owed -= 1;
+                    built.owing[k as usize / 64] &= !(1 << (k % 64));
+                }
+            } else if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.owed -= 1;
                 built.owing[k as usize / 64] &= !(1 << (k % 64));
             }
+            Some(())
         };
         for at in 0..built.owing.len().min(reads.bits.len()) {
             let mut both = built.owing[at] & reads.bits[at] & !built.found.get(at).copied().unwrap_or(0);
             while both != 0 {
-                work(self, built, at as u32 * 64 + both.trailing_zeros());
+                if work(self, built, at as u32 * 64 + both.trailing_zeros()).is_none() {
+                    built.made = false;
+                    return None;
+                }
                 both &= both - 1;
             }
         }
         for &k in reads.picks {
-            if !reads.names(k) && built.owes(k) && !built.found.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0) {
-                work(self, built, k);
+            if !reads.names(k)
+                && built.owes(k)
+                && !built.found.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
+                && work(self, built, k).is_none()
+            {
+                built.made = false;
+                return None;
             }
         }
         built.found.clear();
+        if rebuilt {
+            // The draws recorded before read the list where it lies, and none of them read
+            // these entries.
+            let Some(place) = self.put(list, heap_key, host, &built.words) else {
+                built.made = false;
+                return None;
+            };
+            (built.chunk, built.offset) = place;
+        }
         if !stands {
             // (A list just built: not a bind of a standing list.)
         } else if worked == 0 {
@@ -7259,7 +7316,7 @@ fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle:
 /// word is ([`Own`]), whether its work is owed again ([`OWED`]) and how long
 /// the work done stands ([`Lasts`]).
 fn walked(entry: u32, found: &Entry) -> u32 {
-    entry & !(3 << OWN_SHIFT | OWED | 3 << LASTS_SHIFT)
+    entry & !(3 << OWN_SHIFT | OWED | 3 << LASTS_SHIFT | UNBUILT)
         | (found.own as u32) << OWN_SHIFT
         | if found.owed { OWED } else { 0 }
         | (found.lasts as u32) << LASTS_SHIFT
