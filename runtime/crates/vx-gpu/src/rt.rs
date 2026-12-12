@@ -2292,6 +2292,21 @@ fn post_asks(d: u64) -> Vec<u64> {
     asks
 }
 
+/// A rehydrated bottom-level structure's flags with `PREFER_FAST_TRACE` (0x04) in place of
+/// `ALLOW_UPDATE` (0x01) and `PREFER_FAST_BUILD` (0x08): such a structure is a static mesh,
+/// built once and never updated (above), and traced every frame, so its build spends what the
+/// rays save (niansi12580/kestrel-next 54d611b). Top levels are left as they are.
+/// `VICTORYX_RT_FAST_TRACE_STATIC=0` keeps the title's flags.
+fn fast_trace_static(flags: u32, top: bool) -> u32 {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = !std::env::var("VICTORYX_RT_FAST_TRACE_STATIC").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+        tracing::info!(on, "host ray tracing: rehydrated bottom-level structures built for fast tracing (VICTORYX_RT_FAST_TRACE_STATIC)");
+        on
+    });
+    if on && !top { flags & !(0x01 | 0x08) | 0x04 } else { flags }
+}
+
 /// In place of the DLL's `RehydrateRaytracingAccelerationStructureBatched2X(list, count, descs,
 /// cpu)`: full builds from the descriptions' inputs. Diagnostics builds also count the opaque
 /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
@@ -2320,6 +2335,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             // and never compacted by the title; strip both flags to avoid wasted post-build
             // compacted-size passes and PCIe writes.
             job.flags &= !(0x20 | ALLOW_COMPACTION);
+            job.flags = fast_trace_static(job.flags, job.top);
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -6052,6 +6068,20 @@ void main(uint3 id : SV_DispatchThreadID) {
                     b_us[PAIRS / 2] / a_us[PAIRS / 2]
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod fast_trace_tests {
+    use super::fast_trace_static;
+
+    #[test]
+    fn rehydrated_bottom_levels_are_built_for_fast_tracing_top_levels_as_they_are() {
+        if std::env::var_os("VICTORYX_RT_FAST_TRACE_STATIC").is_none() {
+            assert_eq!(fast_trace_static(0x01 | 0x08 | 0x10, false), 0x04 | 0x10);
+            assert_eq!(fast_trace_static(0x00, false), 0x04);
+            assert_eq!(fast_trace_static(0x09, true), 0x09);
         }
     }
 }
