@@ -1397,8 +1397,9 @@ mod tests {
         assert_eq!(super::policy_host(false, make), Some((61664, true)));
         assert_eq!(made.get(), 1, "the layer's device is made as before");
         let (hash, stage) = super::SHADOW;
-        assert_eq!(nvidia_shadow_policy(hash, stage, None, None, false, true), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(hash, stage, None, Some(61664), true, true), NvidiaShadowPolicy::UseOd);
+        const LEGACY_O3: usize = 173_496;
+        assert_eq!(nvidia_shadow_policy(hash, stage, None, None, false, true, LEGACY_O3), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(hash, stage, None, Some(61664), true, true, LEGACY_O3), NvidiaShadowPolicy::UseOd);
     }
 
     #[test]
