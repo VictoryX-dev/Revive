@@ -8064,13 +8064,29 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64) {
         let _zone = vx_tracy::zone!("texture_send");
+        #[cfg(feature = "diagnostics")]
+        let t0 = std::time::Instant::now();
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number);
+        #[cfg(feature = "diagnostics")]
+        let t1 = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let mut drain_counts = (0usize, 0usize, 0usize);
         if let Some(drained) = crate::texevents::take() {
+            #[cfg(feature = "diagnostics")]
+            {
+                drain_counts = (drained.uploads.len(), drained.mirrors.len(), drained.unbind.len());
+            }
             self.texture_drain(number, drained);
         }
+        #[cfg(feature = "diagnostics")]
+        let t2 = std::time::Instant::now();
         let due = crate::texevents::due();
+        #[cfg(feature = "diagnostics")]
+        let due_n = due.len();
+        #[cfg(feature = "diagnostics")]
+        let _report = TextureSendReport { t0, t1, t2, t3: std::cell::Cell::new(None), drain_counts, due_n };
         if !due.is_empty() {
             let began = std::time::Instant::now();
             for handle in due {
@@ -8079,6 +8095,8 @@ impl Host {
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
+        #[cfg(feature = "diagnostics")]
+        _report.t3.set(Some(std::time::Instant::now()));
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
         for (handle, hosted) in crate::texevents::lingered(finished()) {
@@ -8099,6 +8117,10 @@ impl Host {
 
     /// [`Host::texture_send`]'s drain of what the events queued.
     fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
+        #[cfg(feature = "diagnostics")]
+        let m0 = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let mut make_ns = 0u64;
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
         for (handle, hosted) in drained.unbind {
@@ -8116,6 +8138,8 @@ impl Host {
             // Each texture moves once to the copy state and once out of it,
             // however many uploads of it the drain has.
             let mut seen = std::collections::BTreeSet::new();
+            #[cfg(feature = "diagnostics")]
+            let made_at = std::time::Instant::now();
             // (Each with its texture, made here if neither the texture
             // thread nor a slot needed it yet; one the host had no memory
             // for has no copy and no state.)
@@ -8126,6 +8150,10 @@ impl Host {
                 .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
                 .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
                 .collect();
+            #[cfg(feature = "diagnostics")]
+            {
+                make_ns = made_at.elapsed().as_nanos() as u64;
+            }
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
                 .iter()
                 .filter(|(h, _)| h.ready())
@@ -8179,6 +8207,8 @@ impl Host {
             keep_small(number, (lease, list), Vec::new());
             self.card_sent(crate::queues::GRAPHICS);
         }
+        #[cfg(feature = "diagnostics")]
+        let m1 = std::time::Instant::now();
         // Until this submission has finished (it is counted started).
         let mut seen_buffers = FastSet::default();
         let mut retired_buffers = Vec::new();
@@ -8195,8 +8225,18 @@ impl Host {
         if !retired_buffers.is_empty() {
             retire_release(retired_bytes, retired_buffers);
         }
+        #[cfg(feature = "diagnostics")]
+        let m2 = std::time::Instant::now();
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let m3 = std::time::Instant::now();
+            let send_ns = ((m1 - m0).as_nanos() as u64).saturating_sub(make_ns);
+            DRAIN_NS.with(|d| {
+                d.set([make_ns, send_ns, (m2 - m1).as_nanos() as u64, (m3 - m2).as_nanos() as u64]);
+            });
         }
     }
 
@@ -8239,7 +8279,19 @@ impl Host {
             if let Some(&i) = seen_idx.get(&key) {
                 return Some(i);
             }
+            #[cfg(feature = "diagnostics")]
+            let made_at = (hosted.made().is_none()).then(std::time::Instant::now);
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+            #[cfg(feature = "diagnostics")]
+            if let Some(at) = made_at {
+                let ns = at.elapsed().as_nanos() as u64;
+                MIPS_NS.with(|m| {
+                    let mut v = m.get();
+                    v[0] += ns;
+                    v[1] += 1;
+                    m.set(v);
+                });
+            }
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             let i = seen.len();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
@@ -8266,6 +8318,8 @@ impl Host {
             }
             Op::Shows { .. } => false,
         });
+        #[cfg(feature = "diagnostics")]
+        let wait_at = std::time::Instant::now();
         if needs_compute_wait {
             self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
         } else {
@@ -8274,6 +8328,13 @@ impl Host {
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
+        #[cfg(feature = "diagnostics")]
+        MIPS_NS.with(|m| {
+            let mut v = m.get();
+            v[2] += wait_at.elapsed().as_nanos() as u64;
+            v[3] += ops.len() as u64;
+            m.set(v);
+        });
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
@@ -18473,5 +18534,65 @@ mod elision_tests {
         // Late title lists (`!own && late`) elide only when untouched.
         assert!(should_elide_untouched(false, true, true));
         assert!(!should_elide_untouched(false, true, false));
+    }
+}
+
+/// Diagnostics builds: [`Host::texture_send`]'s parts timed, logged when they took 8 ms or
+/// more (`slow texture_send`), with [`Host::texture_drain`]'s own parts (`DRAIN_NS`).
+#[cfg(feature = "diagnostics")]
+struct TextureSendReport {
+    t0: std::time::Instant,
+    t1: std::time::Instant,
+    t2: std::time::Instant,
+    t3: std::cell::Cell<Option<std::time::Instant>>,
+    /// The drain's uploads, mirrors and unbinds.
+    drain_counts: (usize, usize, usize),
+    due_n: usize,
+}
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// [`Host::texture_drain`]'s last parts: making the textures, recording and sending
+    /// the uploads, retiring the buffers, the mirrors (nanoseconds).
+    static DRAIN_NS: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+    /// [`Host::mips_send`]: textures made there (ns, count), the wait for the graphics queue and
+    /// the list (ns), the ops.
+    static MIPS_NS: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for TextureSendReport {
+    fn drop(&mut self) {
+        let end = std::time::Instant::now();
+        let total = end - self.t0;
+        let drain = DRAIN_NS.with(|d| d.replace([0; 4]));
+        let mips = MIPS_NS.with(|m| m.replace([0; 4]));
+        if total.as_micros() < 8000 {
+            return;
+        }
+        let t3 = self.t3.get().unwrap_or(end);
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+        let ns = |n: u64| n as f64 / 1e6;
+        tracing::info!(
+            "slow texture_send: {:.1} ms; mips {:.1} (made {} in {:.1}, wait+list {:.1}, ops {}), drain {:.1} (make {:.1}, record+send {:.1}, retire {:.1}, mirrors {:.1}; \
+             uploads {}, mirrors {}, unbinds {}), due flips {:.1} ({}), lingered {:.1}",
+            ms(total),
+            ms(self.t1 - self.t0),
+            mips[1],
+            ns(mips[0]),
+            ns(mips[2]),
+            mips[3],
+            ms(self.t2 - self.t1),
+            ns(drain[0]),
+            ns(drain[1]),
+            ns(drain[2]),
+            ns(drain[3]),
+            self.drain_counts.0,
+            self.drain_counts.1,
+            self.drain_counts.2,
+            ms(t3 - self.t2),
+            self.due_n,
+            ms(end - t3),
+        );
     }
 }
