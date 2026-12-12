@@ -1275,11 +1275,8 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             Vec::new()
         } else {
-            let (done, keep) = std::mem::take(&mut *retired)
-                .into_iter()
-                .partition(|(at, _)| *at <= finished);
-            *retired = keep;
-            done
+            // In place: the kept entries keep their order and the vector its capacity.
+            retired.extract_if(.., |(at, _)| *at <= finished).collect()
         }
     };
     drop(done);
@@ -1288,11 +1285,7 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, ..)| *at <= finished);
-        *retired = keep;
-        done
+        retired.extract_if(.., |(at, ..)| *at <= finished).collect()
     };
     if release_done.is_empty() {
         return;
