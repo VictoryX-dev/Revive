@@ -1494,4 +1494,125 @@ mod env_tests {
         // Only spaces: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
     }
+
+    /// Real-GPU regression test verifying that the compiled shadow replacement
+    /// DXIL shaders create D3D12 compute pipelines cleanly on the host driver
+    /// (catches `amdxc64` compiler errors such as `[noinline]` pointer-passing
+    /// crashes on AMD RDNA drivers).
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn shadow_replacements_create_compute_pipelines_on_host_device() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let dir = std::env::var_os("VICTORYX_TEST_SHADER_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace"));
+
+        // SAFETY: standard D3D12 device, root signature, and compute PSO creation.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12 device");
+            let device = device.expect("D3D12 device");
+
+            let make_root = |dwords: u32, srvs: &[u32], uavs: &[u32], samplers: u32| -> ID3D12RootSignature {
+                let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Constants: D3D12_ROOT_CONSTANTS {
+                            ShaderRegister: 0,
+                            RegisterSpace: 0,
+                            Num32BitValues: dwords,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+                for &r in srvs {
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                ShaderRegister: r,
+                                RegisterSpace: 1,
+                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                            },
+                        },
+                        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                    });
+                }
+                for &r in uavs {
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                ShaderRegister: r,
+                                RegisterSpace: 1,
+                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                            },
+                        },
+                        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                    });
+                }
+                let static_samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = (0..samplers)
+                    .map(|s| D3D12_STATIC_SAMPLER_DESC {
+                        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+                        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                        ShaderRegister: s,
+                        RegisterSpace: 0,
+                        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                        ..Default::default()
+                    })
+                    .collect();
+                let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                    Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+                    Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                        Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                            NumParameters: params.len() as u32,
+                            pParameters: params.as_ptr(),
+                            NumStaticSamplers: static_samplers.len() as u32,
+                            pStaticSamplers: static_samplers.as_ptr(),
+                            Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                                | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                        },
+                    },
+                };
+                let mut blob = None;
+                let mut err = None;
+                D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut err))
+                    .expect("serialize root signature");
+                let blob = blob.expect("root signature blob");
+                let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+                device.CreateRootSignature(0, bytes).expect("CreateRootSignature")
+            };
+
+            let cases: &[(&str, u32, &[u32], &[u32], u32)] = &[
+                ("191ecaed66eea3b1.compute.dxil", 8, &[252, 253], &[], 5),
+                ("1250dc0656b3c091.compute.dxil", 16, &[248, 249, 252, 253, 254, 255], &[253], 4),
+                ("fb515ca95d694c18.compute.dxil", 16, &[248, 249, 252, 253, 254, 255], &[253], 4),
+                ("ffd9788ba9fec033.compute.dxil", 16, &[248, 249, 252, 253, 254, 255], &[253], 4),
+            ];
+            for &(file, dwords, srvs, uavs, samplers) in cases {
+                let path = dir.join(file);
+                let dxil = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+                let root = make_root(dwords, srvs, uavs, samplers);
+                let pso: ID3D12PipelineState = device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: dxil.as_ptr().cast(),
+                            BytecodeLength: dxil.len(),
+                        },
+                        ..Default::default()
+                    })
+                    .unwrap_or_else(|e| panic!("CreateComputePipelineState failed for {file}: {e}"));
+                drop(pso);
+                device
+                    .GetDeviceRemovedReason()
+                    .unwrap_or_else(|e| panic!("device removed after compiling {file}: {e}"));
+            }
+        }
+    }
 }
