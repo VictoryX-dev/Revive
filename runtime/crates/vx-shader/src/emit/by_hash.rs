@@ -635,6 +635,14 @@ impl Feed {
 mod tests {
     use super::*;
 
+    /// The water-culling and plane-shot programs keep their idle lanes' LDS reads guarded
+    /// (LarpCity #3531): both are in [`IDLE_LDS_READS`].
+    #[test]
+    fn water_culling_and_plane_shot_programs_keep_idle_lds_reads_guarded() {
+        assert!(idle_lds_reads_of(0xcbf9_b65f_2249_ba96));
+        assert!(idle_lds_reads_of(0xbad0_1f53_f532_48e5));
+    }
+
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy
     /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
