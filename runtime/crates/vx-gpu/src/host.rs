@@ -2023,6 +2023,22 @@ pub(crate) fn frame_thread() {
     }
 }
 
+/// Raises the calling thread (the relay, the lander) to above normal, so that the title's
+/// threads at normal and its translators and streaming workers below do not keep it from the
+/// processor: it lands flights and hands lists back, and frames wait for it. Not the
+/// multimedia class (its real-time priority starved 6-core CPUs elsewhere). As skuza-oss/vodka
+/// f66e98a. `VICTORYX_RELAY_PRIORITY=normal` leaves it as it is.
+fn above_normal(name: &str) {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    if std::env::var("VICTORYX_RELAY_PRIORITY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("normal")) {
+        return;
+    }
+    // SAFETY: the pseudo handle of the calling thread.
+    if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } {
+        tracing::debug!(thread = name, error = %e, "host: above normal priority refused");
+    }
+}
+
 /// Called first by each of the layer's background worker threads (pipeline
 /// compilers and blob writer) once steady-state play begins.
 pub(crate) fn background_thread() {
@@ -6556,6 +6572,7 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// process ends it.
 fn lander() {
     frame_thread();
+    above_normal("vx-land");
     loop {
         let landed = {
             let mut line = line();
@@ -6666,6 +6683,7 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     frame_thread();
+    above_normal("vx-relay");
     let Some(host) = host() else {
         return;
     };
