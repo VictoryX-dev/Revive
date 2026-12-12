@@ -371,6 +371,9 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         return;
     }
     tracing::info!("title: constraining then suspending ({why})");
+    // A frame recording still running (`VICTORYX_BENCH_CSV`, a benchmark that had not
+    // reached its end, e.g. free play left early) is written now, not lost with the process.
+    vx_gpu::framerec::finish();
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
