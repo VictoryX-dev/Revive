@@ -1014,8 +1014,9 @@ impl Read {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
+        let [before_sync, after_sync] = texture_sync(before.2, after.2, depth_unordered, title_sync_none());
         self.textures.push(Texture {
-            sync: [before.2, after.2],
+            sync: [before_sync, after_sync],
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: copy.texture.as_raw(),
@@ -2350,4 +2351,53 @@ mod tests {
             bar_raw_ms / bar_dedup_ms.max(1e-6),
         );
     }
+
+    #[test]
+    fn texture_sync_upgrades_none_except_depth_unordered_before() {
+        assert_eq!(texture_sync(SYNC_NONE, SYNC_NONE, false, false), [SYNC_ALL, SYNC_ALL]);
+        assert_eq!(texture_sync(SYNC_NONE, SYNC_NONE, true, false), [SYNC_NONE, SYNC_ALL]);
+        assert_eq!(texture_sync(SYNC_NONE, SYNC_NONE, false, true), [SYNC_NONE, SYNC_NONE]);
+        assert_eq!(
+            texture_sync(SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING, false, false),
+            [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING]
+        );
+    }
+}
+
+/// The host `SyncBefore` / `SyncAfter` for a title texture barrier.
+///
+/// The title's `SyncAfter NONE` ("not accessed after this barrier in the same
+/// ExecuteCommandLists scope", true of the console's list) is not true where
+/// the host sends several lists in one call and a later one uses the texture
+/// again (D3D12 debug layer error 1417). `SyncBefore NONE` has the same issue
+/// when an earlier list in the same call accessed the texture, except on a
+/// depth texture with unordered access (a twin mapped by `side`), where the
+/// debug layer would otherwise lose the layout change (error 1334).
+/// Ported from MrEikka/jaxe (`251ce4f5`, GPL-3.0-or-later).
+#[inline]
+fn texture_sync(before: u32, after: u32, depth_unordered: bool, keep_none: bool) -> [u32; 2] {
+    let before_sync = if before == SYNC_NONE && !keep_none && !depth_unordered {
+        SYNC_ALL
+    } else {
+        before
+    };
+    let after_sync = if after == SYNC_NONE && !keep_none { SYNC_ALL } else { after };
+    [before_sync, after_sync]
+}
+
+/// `VICTORYX_BARRIERS_TITLE_SYNC_NONE=1`: a title texture barrier's
+/// `SyncBefore` / `SyncAfter NONE` is passed as the title gives it, not
+/// upgraded to `SYNC_ALL` (error 1417, `Read::texture`).
+fn title_sync_none() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORYX_BARRIERS_TITLE_SYNC_NONE")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        if on {
+            tracing::info!(
+                "VICTORYX_BARRIERS_TITLE_SYNC_NONE: the title's texture barriers keep their SyncBefore / SyncAfter NONE"
+            );
+        }
+        on
+    })
 }
