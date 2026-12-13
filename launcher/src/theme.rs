@@ -1585,6 +1585,68 @@ pub fn beside_caps(rect: Rect, words: &Response, size: f32) -> Rect {
     rect.translate(vec2(0.0, words.rect.center().y + size * 0.22 - rect.center().y))
 }
 
+/// The brand banner (the emblem, a thin divider, REVIVE with a red VI), shipped inside the
+/// launcher: a transparent 1001x200 PNG.
+const BANNER_PNG: &[u8] = include_bytes!("../../assets/revive-banner.png");
+
+/// Where the banner's lettering starts, as a share of its width (the tagline lines up there).
+pub const BANNER_TEXT_AT: f32 = 0.305;
+
+/// The banner's width to height.
+pub const BANNER_ASPECT: f32 = 1001.0 / 200.0;
+
+/// The banner decoded once (none: it did not decode).
+fn banner_master(ctx: &egui::Context) -> Option<Arc<image::RgbaImage>> {
+    let id = egui::Id::NULL.with("revive-banner-master");
+    if let Some(m) = ctx.data(|d| d.get_temp::<Option<Arc<image::RgbaImage>>>(id)) {
+        return m;
+    }
+    let m = image::load_from_memory_with_format(BANNER_PNG, image::ImageFormat::Png)
+        .ok()
+        .map(|i| Arc::new(i.to_rgba8()));
+    ctx.data_mut(|d| d.insert_temp(id, m.clone()));
+    m
+}
+
+/// Paints the banner into `rect` (fitted, its proportions kept, on whole pixels) from a texture
+/// made for exactly the pixels it covers (Lanczos from the master), so that it is crisp at every
+/// size and display scale. False when it could not be decoded (the caller draws the text mark).
+pub fn paint_banner(painter: &egui::Painter, rect: Rect) -> bool {
+    let ctx = painter.ctx();
+    let Some(master) = banner_master(ctx) else {
+        return false;
+    };
+    let ppp = ctx.pixels_per_point();
+    let (w, h) = if rect.width() / rect.height() > BANNER_ASPECT {
+        (rect.height() * BANNER_ASPECT, rect.height())
+    } else {
+        (rect.width(), rect.width() / BANNER_ASPECT)
+    };
+    let (pw, ph) = ((w * ppp).round().max(1.0) as u32, (h * ppp).round().max(1.0) as u32);
+    let size = vec2(pw as f32, ph as f32) / ppp;
+    let corner = pos2(
+        (rect.left() * ppp).round() / ppp,
+        ((rect.center().y - size.y / 2.0) * ppp).round() / ppp,
+    );
+    let id = egui::Id::NULL.with(("revive-banner", pw, ph));
+    let texture = ctx
+        .data_mut(|d| d.get_temp::<egui::TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let scaled = image::imageops::resize(master.as_ref(), pw, ph, image::imageops::FilterType::Lanczos3);
+            let image = egui::ColorImage::from_rgba_unmultiplied([pw as usize, ph as usize], scaled.as_raw());
+            let t = ctx.load_texture("revive-banner", image, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, t.clone()));
+            t
+        });
+    painter.image(
+        texture.id(),
+        Rect::from_min_size(corner, size),
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    true
+}
+
 /// Paints the emblem into `rect`: fitted (keeping its proportions), centred, on whole pixels,
 /// from a texture made for exactly the pixels it covers (box-filtered from the master), so that
 /// it is sharp at every size and display scale. The textures are kept, one per size.

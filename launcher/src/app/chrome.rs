@@ -36,17 +36,32 @@ impl LauncherApp {
             );
             ui.painter().add(theme::frosted(ui.ctx(), area, 104));
         }
-        ui.horizontal(|ui| {
-            ui.add_space(20.0);
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(46.0, 31.0), Sense::hover());
-            ui.add_space(4.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let word = theme::wordmark(ui, 30.0);
-                theme::paint_mark(ui.painter(), theme::beside_caps(rect, &word, 30.0));
-                theme::tagline(ui, "COMPATIBILITY RUNTIME", 9.0);
+        // The brand banner across the sidebar, the tagline under its lettering; the emblem and
+        // the text word mark only if the banner did not decode.
+        let w = (ui.available_width() - 30.0).max(120.0);
+        let h = w / theme::BANNER_ASPECT;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
+        let banner = egui::Rect::from_min_size(egui::pos2(rect.left() + 16.0, rect.top()), egui::vec2(w, h));
+        if theme::paint_banner(ui.painter(), banner) {
+            // The picture has clear space under its letters: the tagline goes up into it.
+            ui.add_space(-(h * 0.14).round());
+            ui.horizontal(|ui| {
+                ui.add_space(16.0 + w * theme::BANNER_TEXT_AT);
+                theme::tagline(ui, "COMPATIBILITY RUNTIME", 8.5);
             });
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(46.0, 31.0), Sense::hover());
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let word = theme::wordmark(ui, 30.0);
+                    theme::paint_mark(ui.painter(), theme::beside_caps(rect, &word, 30.0));
+                    theme::tagline(ui, "COMPATIBILITY RUNTIME", 9.0);
+                });
+            });
+        }
         ui.add_space(22.0);
         let first = !self.cache_filled();
         let unsaved = self.game_page.unsaved();
