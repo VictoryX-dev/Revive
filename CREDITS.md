@@ -66,20 +66,25 @@ which licence. Nothing listed here is presented as ReVIve's own.
   commit 3b383a4.
 - **Licence:** GPL-3.0-or-later.
 - **What was taken** (each ported function says so in its doc comment):
-  - On AMD APUs only, switched off with `VICTORYX_UMA=0`: the unified-memory figures of
-    the card's memory in `vx-gpu` (the budget cap from the carveout and the shared memory,
-    the budget as the card's own with half the shared one and the use as both), a fixed
-    128 MiB reserve, the target as the limit for placing copies in the card's memory, the
-    alias pool's sharing only under a 10 GiB effective budget, host-copy packing on any UMA
+  - On AMD APUs only, switched off with `VICTORYX_UMA=0`: the unified-memory figures of the
+    card's memory in `vx-gpu` (the budget cap from the carveout and the shared memory, the
+    budget as the card's own with half the shared one and the use as both), a fixed 128 MiB
+    reserve, the target as the limit for placing copies in the card's memory, the alias
+    pool's sharing only under a 10 GiB effective budget, host-copy packing on any UMA
     budget, the unified-memory sizes of texture heap blocks, upload buffers and arenas,
     host-copy heaps and their slack, warm upload spare heaps and spare scratch chunks,
-    write-back L0 heaps counted as card memory, and a 512 MiB ceiling on the kept mip
-    levels (the target-based limit is already at most 512 MiB, so it is an explicit safety
-    cap).
-  - On every machine, behaviour unchanged: the scoped refresh of a host copy's final
-    ranges in `vx-gpu` (`finals::refresh`): only the entries inside the asked range are
-    checked for ranges no longer final, the one-range case allocates nothing, missing
-    parts are found without allocating, and the copied parts are marked under one lock.
+    write-back L0 heaps counted as card memory, and a 512 MiB ceiling on the kept mip levels
+    (the target-based limit is already at most 512 MiB, so it is an explicit safety cap);
+    the SIMD copy that writes only the changed bytes (`diff_copy_wb`), the direct uploads of
+    buffer objects' and taken rings' copies in write-back L0 or `GPU_UPLOAD` memory, the
+    packing of those copies in copy heaps, and the write watch's skip of pages not written
+    since a direct copy's last update; and the give-back of the pages only a taken buffer
+    created without initial data holds, at its creation, committed again before anything
+    writes there.
+  - On every machine, behaviour unchanged: the scoped refresh of a host copy's final ranges
+    in `vx-gpu` (`finals::refresh`): only the entries inside the asked range are checked for
+    ranges no longer final, the one-range case allocates nothing, missing parts are found
+    without allocating, and the copied parts are marked under one lock.
 
 ## Projects larp builds on (as larp credits them)
 

@@ -147,6 +147,34 @@ pub(crate) struct Shadow {
     /// Actual allocated host buffer width in bytes (`>= len`; exact for
     /// tight-aligned placed buffers as well as 64 KiB committed/pooled buffers).
     room_width: u64,
+    /// Of a buffer object's or a taken buffer's copy on a UMA host
+    /// (`crate::host::wb_uploads`, read once, when it was made): `buffer` is
+    /// CPU-mapped for good at `data` and title memory's bytes are written
+    /// into it directly, not uploaded through the copy queue. Kept with the
+    /// copy, so it is written as what it was made.
+    direct: Direct,
+    /// Serializes direct writes to the copy ([`direct_object_upload`],
+    /// [`direct_taken_upload`]) from threads closing locks at once.
+    direct_lock: Mutex<()>,
+    /// Of a direct buffer object's copy: the write-watch asking after which
+    /// all of it was last brought up to date with no write lock open (0:
+    /// never), so the next update diff-copies only pages written since
+    /// ([`direct_object_upload`]).
+    direct_watch_since: AtomicU64,
+}
+
+/// How a copy's CPU mapping is written directly ([`Shadow::direct`]).
+/// Ported from neon-agi/tequila `3b383a4`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direct {
+    /// Not: it goes up through the copy queue (`owned_upload`), as off UMA.
+    No,
+    /// `CUSTOM` write-back `L0` memory: the CPU reads it at full speed, so
+    /// only changed bytes are written ([`diff_copy_wb`]).
+    WbL0,
+    /// `GPU_UPLOAD` memory, write-combined: the CPU must not read it, so it
+    /// is overwritten whole, never diff-copied.
+    GpuUpload,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -1653,6 +1681,236 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     changed_runs_scalar(now, was)
 }
 
+// Diff copy: write only the bytes of `src` that differ from `dst`.
+// Ported from neon-agi/tequila 3b383a4 (GPL-3.0-or-later), crates/larp-gpu/src/shadow.rs;
+// adapted to a raw destination pointer so the callee can sit on mapped GPU memory.
+
+/// Scalar reference of [`diff_copy_wb`].
+///
+/// # Safety
+/// `dst` must be valid for reads and writes of `src.len()` bytes and must not
+/// overlap `src`.
+unsafe fn diff_copy_scalar(dst: *mut u8, src: &[u8]) -> usize {
+    let n = src.len();
+    let s = src.as_ptr();
+    let mut written = 0usize;
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`; the caller guarantees `dst` covers `n` bytes.
+        let (a, b) = unsafe {
+            (
+                (s.add(i) as *const u64).read_unaligned(),
+                (dst.add(i) as *const u64).read_unaligned(),
+            )
+        };
+        if a != b {
+            for k in 0..8 {
+                // SAFETY: `i + k < n`.
+                unsafe {
+                    let v = *s.add(i + k);
+                    if v != *dst.add(i + k) {
+                        *dst.add(i + k) = v;
+                        written += 1;
+                    }
+                }
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            let v = *s.add(i);
+            if v != *dst.add(i) {
+                *dst.add(i) = v;
+                written += 1;
+            }
+        }
+        i += 1;
+    }
+    written
+}
+
+/// Writes the changed bytes of one 32-byte block from the already-loaded
+/// source register (the source is never re-read). `mask` is the
+/// `movemask(cmpeq)` of the block: -1 means unchanged, 0 means all changed.
+///
+/// # Safety
+/// `d_ptr` must be valid for writes of 32 bytes; AVX2 must be available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn store_diff_32(d_ptr: *mut u8, sv: std::arch::x86_64::__m256i, mask: i32) -> usize {
+    use std::arch::x86_64::_mm256_storeu_si256;
+    if mask == -1 {
+        return 0;
+    }
+    if mask == 0 {
+        // All 32 bytes changed: one unaligned 256-bit store.
+        unsafe { _mm256_storeu_si256(d_ptr.cast(), sv) };
+        return 32;
+    }
+    let mut tmp = [0u8; 32];
+    unsafe { _mm256_storeu_si256(tmp.as_mut_ptr().cast(), sv) };
+    let mut diff = !(mask as u32);
+    let mut written = 0usize;
+    while diff != 0 {
+        let bit = diff.trailing_zeros() as usize;
+        // SAFETY: `bit < 32`.
+        unsafe { *d_ptr.add(bit) = *tmp.get_unchecked(bit) };
+        written += 1;
+        diff &= diff - 1;
+    }
+    written
+}
+
+/// AVX2 variant of [`diff_copy_wb`].
+///
+/// # Safety
+/// As [`diff_copy_scalar`], and AVX2 must be available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn diff_copy_avx2(dst: *mut u8, src: &[u8]) -> usize {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+    };
+    let n = src.len();
+    let s_ptr = src.as_ptr();
+    let mut written = 0usize;
+    let mut i = 0usize;
+    while i + 64 <= n {
+        // SAFETY: `i + 64 <= n`.
+        let (sv0, dv0, sv1, dv1) = unsafe {
+            (
+                _mm256_loadu_si256(s_ptr.add(i).cast::<__m256i>()),
+                _mm256_loadu_si256(dst.add(i).cast::<__m256i>()),
+                _mm256_loadu_si256(s_ptr.add(i + 32).cast::<__m256i>()),
+                _mm256_loadu_si256(dst.add(i + 32).cast::<__m256i>()),
+            )
+        };
+        let eq0 = _mm256_cmpeq_epi8(sv0, dv0);
+        let eq1 = _mm256_cmpeq_epi8(sv1, dv1);
+        if _mm256_movemask_epi8(_mm256_and_si256(eq0, eq1)) != -1 {
+            let m0 = _mm256_movemask_epi8(eq0);
+            let m1 = _mm256_movemask_epi8(eq1);
+            written += unsafe { store_diff_32(dst.add(i), sv0, m0) };
+            written += unsafe { store_diff_32(dst.add(i + 32), sv1, m1) };
+        }
+        i += 64;
+    }
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n`.
+        let (sv, dv) = unsafe {
+            (
+                _mm256_loadu_si256(s_ptr.add(i).cast::<__m256i>()),
+                _mm256_loadu_si256(dst.add(i).cast::<__m256i>()),
+            )
+        };
+        let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(sv, dv));
+        if mask != -1 {
+            written += unsafe { store_diff_32(dst.add(i), sv, mask) };
+        }
+        i += 32;
+    }
+    if i < n {
+        written += unsafe { diff_copy_scalar(dst.add(i), &src[i..]) };
+    }
+    written
+}
+
+/// AVX-512BW variant of [`diff_copy_wb`]. Byte-masked stores (`vmovdqu8 {k}`)
+/// write only the changed bytes and never touch a byte outside the mask.
+///
+/// # Safety
+/// As [`diff_copy_scalar`], and AVX-512F and AVX-512BW must be available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn diff_copy_avx512(dst: *mut u8, src: &[u8]) -> usize {
+    use std::arch::x86_64::{_mm512_cmpneq_epi8_mask, _mm512_loadu_si512, _mm512_mask_storeu_epi8};
+    let n = src.len();
+    let s_ptr = src.as_ptr();
+    let mut written = 0usize;
+    let mut i = 0usize;
+    while i + 128 <= n {
+        // SAFETY: `i + 128 <= n`.
+        let (sv0, dv0, sv1, dv1) = unsafe {
+            (
+                _mm512_loadu_si512(s_ptr.add(i).cast()),
+                _mm512_loadu_si512(dst.add(i).cast_const().cast()),
+                _mm512_loadu_si512(s_ptr.add(i + 64).cast()),
+                _mm512_loadu_si512(dst.add(i + 64).cast_const().cast()),
+            )
+        };
+        let neq0 = _mm512_cmpneq_epi8_mask(sv0, dv0);
+        let neq1 = _mm512_cmpneq_epi8_mask(sv1, dv1);
+        if (neq0 | neq1) != 0 {
+            if neq0 != 0 {
+                unsafe { _mm512_mask_storeu_epi8(dst.add(i).cast(), neq0, sv0) };
+                written += neq0.count_ones() as usize;
+            }
+            if neq1 != 0 {
+                unsafe { _mm512_mask_storeu_epi8(dst.add(i + 64).cast(), neq1, sv1) };
+                written += neq1.count_ones() as usize;
+            }
+        }
+        i += 128;
+    }
+    while i + 64 <= n {
+        // SAFETY: `i + 64 <= n`.
+        let (sv, dv) = unsafe {
+            (
+                _mm512_loadu_si512(s_ptr.add(i).cast()),
+                _mm512_loadu_si512(dst.add(i).cast_const().cast()),
+            )
+        };
+        let neq = _mm512_cmpneq_epi8_mask(sv, dv);
+        if neq != 0 {
+            unsafe { _mm512_mask_storeu_epi8(dst.add(i).cast(), neq, sv) };
+            written += neq.count_ones() as usize;
+        }
+        i += 64;
+    }
+    if i < n {
+        // SAFETY: AVX-512 implies AVX2; the tail is inside `[0, n)`.
+        written += unsafe { diff_copy_avx2(dst.add(i), &src[i..]) };
+    }
+    written
+}
+
+/// Copies into `dst` only the bytes of `src` that differ from what `dst`
+/// already holds, and returns how many bytes it wrote. Picks AVX-512BW, AVX2
+/// or scalar at run time. Ported from neon-agi/tequila `3b383a4`.
+///
+/// `dst` is read in full. Use it only on WRITE_BACK (CPU-cached) memory, never
+/// on WRITE_COMBINE or uncached mappings, where those reads are extremely slow.
+/// On WRITE_BACK/UMA memory the point is that unchanged bytes are never
+/// written: a GPU reader of the unchanged part of an in-flight buffer cannot
+/// see them torn, and no store is spent on them. Changed bytes inside a
+/// partial 32-byte block are written byte by byte (`store_diff_32`), so a
+/// concurrent GPU reader of a changed multi-byte value can still see it torn;
+/// only unchanged bytes are guaranteed untouched.
+///
+/// # Safety
+/// `dst` must be valid for reads and writes of `src.len()` bytes, must not
+/// overlap `src`, and nothing else may write it during the call. No byte
+/// outside `[dst, dst + src.len())` is read or written.
+pub(crate) unsafe fn diff_copy_wb(dst: *mut u8, src: &[u8]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let n = src.len();
+        if n >= 64 && has_avx512bw() {
+            // SAFETY: runtime AVX-512F/BW check succeeded above; caller contract.
+            return unsafe { diff_copy_avx512(dst, src) };
+        }
+        if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime AVX2 check succeeded above; caller contract.
+            return unsafe { diff_copy_avx2(dst, src) };
+        }
+    }
+    // SAFETY: caller contract.
+    unsafe { diff_copy_scalar(dst, src) }
+}
+
 /// Host copies alive (also those only a list, a descriptor pass or a
 /// snapshot still holds) and the bytes of title memory they copy.
 pub(crate) static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -2234,6 +2492,9 @@ impl Shadow {
             held: Default::default(),
             slab: None,
             room_width: len,
+            direct: Direct::No,
+            direct_lock: Mutex::new(()),
+            direct_watch_since: AtomicU64::new(0),
         }
     }
 
@@ -2304,6 +2565,32 @@ impl Shadow {
             slab = Some(placed);
             Some(buffer)
         };
+        // A taken buffer with no readback object, not placed in the alias
+        // pool's heap, of up to 512 KiB ([`direct_size_ok`]), on a UMA host
+        // (`crate::host::wb_uploads`): a buffer
+        // the CPU maps for good, write-back `L0` memory else `GPU_UPLOAD`,
+        // that its title memory is written into directly
+        // ([`direct_taken_upload`]). Where neither is made, placed as
+        // elsewhere. Ported from neon-agi/tequila `3b383a4`.
+        let mut direct = Direct::No;
+        let mut data = std::ptr::null_mut();
+        let pooled = match pooled {
+            None if !window
+                && direct_size_ok(len)
+                && crate::host::wb_uploads()
+                && crate::regions::in_taken(start as usize, len as usize)
+                && crate::copyback::readbacks::of(start as usize, len as usize).is_none() =>
+            {
+                direct_buffer(size_64k, Direct::WbL0)
+                    .or_else(|| direct_buffer(size_64k, Direct::GpuUpload))
+                    .map(|(buffer, at, kind)| {
+                        data = at;
+                        direct = kind;
+                        buffer
+                    })
+            }
+            pooled => pooled,
+        };
         let pooled = if crate::cardmem::prefer_copyheaps_first() {
             pooled.or_else(place_copyheap).or_else(&mut place_slab)
         } else {
@@ -2313,14 +2600,23 @@ impl Shadow {
             Some(buffer) => buffer,
             None => host()?.owned_title_buffer(size_64k, None, false)?,
         };
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
+        if direct == Direct::No {
+            crate::host::name(&buffer, || {
+                format!("title memory {start:#x}+{len:#x}, the GPU's")
+            });
+        } else {
+            crate::host::name(&buffer, || {
+                format!("title memory {start:#x}+{len:#x}, taken (UMA {direct:?})")
+            });
+        }
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.direct = direct;
         shadow.room_width = actual_size;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -2517,41 +2813,68 @@ impl Shadow {
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
     /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
     /// apart from the copies of memory the GPU owns.
+    ///
+    /// On a UMA host (`crate::host::wb_uploads`), for an object of up to
+    /// 512 KiB ([`direct_size_ok`]), the buffer is in write-back `L0`
+    /// memory the CPU maps for good, and title memory's bytes are
+    /// written into it directly, only the changed ones at a lock's close
+    /// ([`direct_object_upload`]); placed as elsewhere where it cannot be
+    /// made. Ported from neon-agi/tequila `3b383a4`.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size_64k = len.next_multiple_of(1 << 16);
         let mut actual_size = size_64k;
         let mut slab = None;
-        let place_copyheap = || {
-            crate::copyheaps::buffer(size_64k, |heap, offset| {
-                host()?.owned_title_buffer(size_64k, Some((heap, offset)), false)
-            })
-        };
-        let mut place_slab = || {
-            let (heap, offset, placed, width, tight) = crate::ownedslab::place(len)?;
-            let buffer = host()?
-                .owned_title_buffer(width, Some((&heap, offset)), tight)
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
-            actual_size = width;
-            slab = Some(placed);
-            Some(buffer)
-        };
-        let placed = if crate::cardmem::prefer_copyheaps_first() {
-            place_copyheap().or_else(&mut place_slab)
+        let direct = if direct_size_ok(len) && crate::host::wb_uploads() {
+            direct_buffer(size_64k, Direct::WbL0)
         } else {
-            place_slab().or_else(place_copyheap)
+            None
         };
-        let buffer = match placed {
-            Some(buffer) => buffer,
-            None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size_64k)?,
+        let (buffer, data, direct) = match direct {
+            Some(made) => made,
+            None => {
+                let place_copyheap = || {
+                    crate::copyheaps::buffer(size_64k, |heap, offset| {
+                        host()?.owned_title_buffer(size_64k, Some((heap, offset)), false)
+                    })
+                };
+                let mut place_slab = || {
+                    let (heap, offset, placed, width, tight) = crate::ownedslab::place(len)?;
+                    let buffer = host()?
+                        .owned_title_buffer(width, Some((&heap, offset)), tight)
+                        .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                    actual_size = width;
+                    slab = Some(placed);
+                    Some(buffer)
+                };
+                let placed = if crate::cardmem::prefer_copyheaps_first() {
+                    place_copyheap().or_else(&mut place_slab)
+                } else {
+                    place_slab().or_else(place_copyheap)
+                };
+                let buffer = match placed {
+                    Some(buffer) => buffer,
+                    None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size_64k)?,
+                };
+                (buffer, std::ptr::null_mut(), Direct::No)
+            }
         };
-        crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+        if direct == Direct::No {
+            crate::host::name(&buffer, || {
+                format!("buffer object {start:#x}+{len:#x}, uploaded")
+            });
+        } else {
+            crate::host::name(&buffer, || {
+                format!("buffer object {start:#x}+{len:#x}, uploaded (UMA {direct:?})")
+            });
+        }
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.direct = direct;
         shadow.room_width = actual_size;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -4027,10 +4350,235 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
     }
 }
 
+/// A buffer of `size` bytes for a direct copy in memory of `kind` (not
+/// [`Direct::No`]), with its CPU mapping: packed with other copies in a heap
+/// of that memory (`crate::copyheaps`) where copies are packed, else
+/// committed. Ported from neon-agi/tequila `3b383a4`.
+fn direct_buffer(size: u64, kind: Direct) -> Option<(ID3D12Resource, *mut u8, Direct)> {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Heap;
+    fn made(
+        h: &crate::host::Host,
+        kind: Direct,
+        size: u64,
+        placement: Option<(&ID3D12Heap, u64)>,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        match kind {
+            Direct::WbL0 => h.owned_title_wb_l0_buffer(size, placement),
+            Direct::GpuUpload => h.owned_title_gpu_upload_buffer(size, placement),
+            Direct::No => None,
+        }
+    }
+    let h = host()?;
+    let mut data = std::ptr::null_mut();
+    let place = |heap: &ID3D12Heap, offset: u64| {
+        let (buffer, at) = made(h, kind, size, Some((heap, offset)))?;
+        data = at;
+        Some(buffer)
+    };
+    let packed = match kind {
+        Direct::WbL0 => crate::copyheaps::buffer_wb_l0(size, place),
+        Direct::GpuUpload => crate::copyheaps::buffer_gpu_upload(size, place),
+        Direct::No => return None,
+    };
+    match packed {
+        Some(buffer) => Some((buffer, data, kind)),
+        None => made(h, kind, size, None).map(|(buffer, at)| (buffer, at, kind)),
+    }
+}
+
+/// Flushes the CPU's write-combining buffers after direct writes to
+/// `GPU_UPLOAD` memory, so the GPU sees every store before a later
+/// submission on any thread. Ported from neon-agi/tequila `3b383a4`.
+#[inline]
+fn wc_flush() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 `sfence` is on every x86-64 CPU.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    std::sync::atomic::fence(Ordering::Release);
+}
+
+/// The ranges of `[base, base + len)` to bring up to date, given the
+/// numbers of the pages of `page` bytes written since the last update
+/// (`dirty`, in any order): `(offset from base, length)` each, ascending,
+/// adjacent and repeated pages merged, the first and last cut to the range;
+/// pages outside it give nothing. Ported from neon-agi/tequila `3b383a4`.
+fn watch_pages_to_copy(
+    dirty: &[usize],
+    base: usize,
+    len: usize,
+    page: usize,
+) -> Vec<(usize, usize)> {
+    let end = base + len;
+    let mut pages = dirty.to_vec();
+    pages.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for p in pages {
+        let (from, to) = ((p * page).max(base), ((p + 1) * page).min(end));
+        if from >= to {
+            continue;
+        }
+        let (from, to) = (from - base, to - base);
+        match out.last_mut() {
+            Some((at, n)) if from <= *at + *n => *n = (*n).max(to - *at),
+            _ => out.push((from, to - from)),
+        }
+    }
+    out
+}
+
+/// How an update of a direct buffer object's copy of 256 KiB or more uses
+/// the write watch, given its watermark `since` (0: none) and whether the
+/// watch answered from an asking made now (`fresh`), not from the one made
+/// ahead for the submission being prepared (`crate::watch::ask_once`),
+/// which misses what was written after it: `(pages_only, may_mark)`, only
+/// the pages written after `since` are diffed, and the watermark may move
+/// to the answer's asking. A stale answer diffs the whole copy and leaves
+/// the watermark where it is, so no write after that asking is skipped
+/// later. Ported from neon-agi/tequila `3b383a4` (the stale case added).
+fn watch_plan(since: u64, fresh: bool) -> (bool, bool) {
+    (fresh && since != 0, fresh)
+}
+
+/// Whether a copy of `len` bytes may be direct ([`Shadow::direct`]): only
+/// one whose first upload is written directly too ([`DIRECT_FIRST_MOST`]).
+/// A bigger one's first upload would be staged for the next submission,
+/// and a lock close before it, written directly, would be overwritten by
+/// those older bytes when the submission's copy lands.
+fn direct_size_ok(len: u64) -> bool {
+    len <= DIRECT_FIRST_MOST
+}
+
+/// Writes into a direct buffer object's copy ([`Direct::WbL0`]) only the
+/// bytes of title memory that differ from it ([`diff_copy_wb`]): unchanged
+/// bytes are never touched, so shaders reading an earlier slice of an
+/// open-lock ring are not disturbed. With the object inside a heap kept
+/// committed (`crate::regions::in_committed_heap`), read in place, and for
+/// 256 KiB and more only the pages the write watch says were written since
+/// the last update with no lock open ([`watch_plan`]); else read through a
+/// 16 KiB buffer on the stack. Ported from neon-agi/tequila `3b383a4`.
+fn direct_object_upload(shadow: &Shadow, object: &crate::bufobj::Object) {
+    const CHUNK: usize = 16 << 10;
+    const WATCH_MIN_BYTES: usize = 256 << 10;
+    debug_assert_eq!(shadow.direct, Direct::WbL0);
+    let _guard = shadow.direct_lock.lock();
+    let n = shadow.len as usize;
+    let start = shadow.start as usize;
+    let dst = shadow.data;
+    if crate::regions::in_committed_heap(start, n) {
+        // SAFETY: `in_committed_heap` says `[start, start + n)` is committed
+        // read-write title memory for the rest of the run.
+        let src = unsafe { std::slice::from_raw_parts(start as *const u8, n) };
+        if n >= WATCH_MIN_BYTES
+            && let Some((now, dirty, fresh)) = crate::watch::writes_fresh(start, start + n)
+        {
+            let since = shadow.direct_watch_since.load(Ordering::Relaxed);
+            let (pages_only, may_mark) = watch_plan(since, fresh);
+            if !pages_only {
+                // SAFETY: `dst` is the copy's write-back mapping of at least
+                // `n` bytes, written only under `direct_lock`.
+                unsafe { diff_copy_wb(dst, src) };
+            } else {
+                let pages: Vec<usize> = dirty
+                    .iter()
+                    .filter(|&&(_, w)| w > since)
+                    .map(|&(p, _)| p)
+                    .collect();
+                for (at, len) in watch_pages_to_copy(&pages, start, n, PAGE) {
+                    // SAFETY: as above; `at + len <= n`.
+                    unsafe { diff_copy_wb(dst.add(at), &src[at..at + len]) };
+                }
+            }
+            // Only with no write lock open: a write under an open lock is
+            // looked at again when it closes.
+            if may_mark && !object.lock_open() {
+                shadow.direct_watch_since.store(now, Ordering::Relaxed);
+            }
+        } else {
+            // SAFETY: as above.
+            unsafe { diff_copy_wb(dst, src) };
+        }
+    } else {
+        let mut buf = [0u8; CHUNK];
+        let mut at = 0usize;
+        while at < n {
+            let step = (n - at).min(CHUNK);
+            let slice = &mut buf[..step];
+            if !crate::host::read_title((start + at) as *const u8, slice) {
+                slice.fill(0);
+            }
+            // SAFETY: as above; `at + step <= n`.
+            unsafe { diff_copy_wb(dst.add(at), slice) };
+            at += step;
+        }
+    }
+    std::sync::atomic::fence(Ordering::Release);
+    // SAFETY: the mapping of `n` bytes, written above under `direct_lock`.
+    let bytes = unsafe { std::slice::from_raw_parts(dst, n) };
+    crate::bufobj::sent(object, crate::bufobj::Sent::Close, bytes);
+}
+
+/// Writes a direct taken buffer's copy from title memory: in write-back
+/// `L0` memory only the changed bytes ([`diff_copy_wb`]); in `GPU_UPLOAD`
+/// memory (write-combined, never read) all of it, then the write-combining
+/// buffers flushed. Ported from neon-agi/tequila `3b383a4`.
+fn direct_taken_upload(shadow: &Shadow, why: Upload) {
+    const CHUNK: usize = 16 << 10;
+    let _guard = shadow.direct_lock.lock();
+    let n = shadow.len as usize;
+    let start = shadow.start as usize;
+    let dst = shadow.data;
+    match shadow.direct {
+        Direct::WbL0 => {
+            if crate::regions::in_committed_heap(start, n) {
+                // SAFETY: `in_committed_heap` says `[start, start + n)` is
+                // committed read-write title memory; `dst` is the copy's
+                // write-back mapping of at least `n` bytes, written only
+                // under `direct_lock`.
+                let src = unsafe { std::slice::from_raw_parts(start as *const u8, n) };
+                unsafe { diff_copy_wb(dst, src) };
+            } else {
+                let mut buf = [0u8; CHUNK];
+                let mut at = 0usize;
+                while at < n {
+                    let step = (n - at).min(CHUNK);
+                    let slice = &mut buf[..step];
+                    if !crate::host::read_title((start + at) as *const u8, slice) {
+                        slice.fill(0);
+                    }
+                    // SAFETY: as above; `at + step <= n`.
+                    unsafe { diff_copy_wb(dst.add(at), slice) };
+                    at += step;
+                }
+            }
+        }
+        Direct::GpuUpload => {
+            // SAFETY: `dst` is the copy's `GPU_UPLOAD` mapping of at least `n`
+            // bytes, written only under `direct_lock`; overwritten whole,
+            // never read.
+            let into = unsafe { std::slice::from_raw_parts_mut(dst, n) };
+            if !crate::host::read_title(start as *const u8, into) {
+                into.fill(0);
+            }
+            wc_flush();
+        }
+        Direct::No => return,
+    }
+    std::sync::atomic::fence(Ordering::Release);
+    if !matches!(why, Upload::Readback) {
+        let i = why as usize * 2;
+        OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+        OWNED_UPLOADS[i + 1].fetch_add(shadow.len, Ordering::Relaxed);
+    }
+}
+
 /// A write lock on the buffer object `object` (`crate::bufobj`) closed:
 /// the whole object goes up from title memory to its copy, ordered before
 /// the next submission ([`owned_sends`]); before its first use nothing
-/// does (that use reads title memory).
+/// does (that use reads title memory). A direct copy ([`Direct::WbL0`]) is
+/// written now instead ([`direct_object_upload`]).
+/// Ported from neon-agi/tequila `3b383a4` (the direct copy).
 pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufobj::Closed {
     let start = object.start as u64;
     let shadow = {
@@ -4042,7 +4590,11 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
-            owned_upload(&shadow, Upload::Written);
+            if shadow.direct == Direct::WbL0 && !shadow.data.is_null() {
+                direct_object_upload(&shadow, object);
+            } else {
+                owned_upload(&shadow, Upload::Written);
+            }
             crate::bufobj::Closed::Sent
         }
         None => crate::bufobj::Closed::BeforeUse,
@@ -4053,7 +4605,9 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
 /// whole buffer goes up from title memory to its copy, ordered before the
 /// next submission ([`owned_sends`]), or when the copy is made if it is not
 /// yet. Some(true) if it went up now, Some(false) if it waits for the copy,
-/// None if no taken buffer is registered there.
+/// None if no taken buffer is registered there. A direct copy is written
+/// now instead ([`direct_taken_upload`]).
+/// Ported from neon-agi/tequila `3b383a4` (the direct copy).
 pub(crate) fn taken_written(start: u64) -> Option<bool> {
     // Its copy made, as at most closes: found with the table left as it is.
     let made = buffers()
@@ -4062,7 +4616,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
         .find(|e| e.taken)
         .and_then(|e| e.shadow.clone().filter(|s| s.taken));
     if let Some(shadow) = made {
-        owned_upload(&shadow, Upload::Written);
+        taken_upload(&shadow);
         return Some(true);
     }
     let shadow = {
@@ -4076,8 +4630,19 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
             }
         }
     };
-    owned_upload(&shadow, Upload::Written);
+    taken_upload(&shadow);
     Some(true)
+}
+
+/// A taken buffer's copy brought up to date at a lock's close: written now
+/// if it is direct, else uploaded ahead of the next submission.
+/// Ported from neon-agi/tequila `3b383a4`.
+fn taken_upload(shadow: &Arc<Shadow>) {
+    if shadow.direct != Direct::No && !shadow.data.is_null() {
+        direct_taken_upload(shadow, Upload::Written);
+    } else {
+        owned_upload(shadow, Upload::Written);
+    }
 }
 
 /// The readback object at `start` (`crate::copyback`) holds a CPU write
@@ -4140,6 +4705,11 @@ pub(crate) enum Upload {
     /// (`crate::copyback`, which counts it).
     Readback,
 }
+
+/// The most bytes of a direct copy's first upload written under the
+/// table's write lock ([`lookup`]); a bigger one goes up as elsewhere
+/// ([`first_sends`]). Ported from neon-agi/tequila `3b383a4`.
+const DIRECT_FIRST_MOST: u64 = 512 << 10;
 
 /// An upload of title memory to a copy in the card's memory, waiting for
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
@@ -4222,8 +4792,8 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 /// first upload is not queued and [`OWNED_SENDS`] is free. What of `made`
 /// is not used stays in it, for the caller to drop with no lock held.
 ///
-/// The one place the two locks nest, in this order. Nothing done under
-/// [`OWNED_SENDS`] takes the table's lock, waits for a thread that holds
+/// One of two places locks nest under the table's write lock, in this
+/// order. Nothing done under [`OWNED_SENDS`] takes the table's lock, waits for a thread that holds
 /// it, or makes memory on the host: the cut from upload memory made
 /// already, the store of the copy with what goes with it (the buffer
 /// object's first use, the readback's note of its copy, the staged views'
@@ -4234,6 +4804,20 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 /// find waits for, is held while this waits for an upload under way on
 /// another thread (a cut and a read of title memory), at a copy's first use
 /// only; this copy's own bytes are read with the table let go.
+///
+/// The other: a direct copy's first upload of up to [`DIRECT_FIRST_MOST`]
+/// bytes ([`lookup`]) is written under the table's write lock, and a direct
+/// taken buffer's takes its `Shadow::direct_lock` there
+/// ([`direct_taken_upload`]), so the table's lock nests over `direct_lock`
+/// too, in that order. Deliberate, as tequila does it (neon-agi/tequila
+/// `3b383a4`), so a close on another thread comes after the first bytes;
+/// and only on an AMD APU, the one host whose copies are direct
+/// (`crate::host::wb_uploads`). The copy is new and not yet in the table, so
+/// no other thread holds its `direct_lock`; nothing done under
+/// `direct_lock` takes the table's lock or [`OWNED_SENDS`] (it reads title
+/// memory, asks the write watch, writes the mapping and counts). Its cost:
+/// the table's write lock is held while up to 512 KiB of title memory is
+/// read and compared, at a direct copy's first use only.
 fn first_sends(
     len: u64,
     made: &mut Option<crate::staging::Made>,
@@ -4953,8 +5537,16 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // (read here: a close may have said so since the plan) and a
             // buffer object: their bytes go up once, ahead of the next
             // submission, queued before another thread can find the copy
-            // ([`first_sends`]).
-            let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
+            // ([`first_sends`]). A direct copy ([`Shadow::direct`]) of up to
+            // [`DIRECT_FIRST_MOST`] bytes is written now instead, under the
+            // table's lock, so a close on another thread comes after it.
+            // Ported from neon-agi/tequila `3b383a4`.
+            let direct_first = ((copy.uploaded.is_some() && copy.direct == Direct::WbL0)
+                || (entry.taken && entry.upload && copy.taken && copy.direct != Direct::No))
+                && !copy.data.is_null()
+                && copy.len <= DIRECT_FIRST_MOST;
+            let first = !direct_first
+                && (copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken));
             let sends = if first && !no_memory {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
@@ -4972,6 +5564,25 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             } else {
                 None
             };
+            if direct_first {
+                match &copy.uploaded {
+                    Some(object) => {
+                        let n = copy.len as usize;
+                        // SAFETY: the copy's write-back mapping of at least
+                        // `n` bytes; no other thread can find the copy yet.
+                        let into = unsafe { std::slice::from_raw_parts_mut(copy.data, n) };
+                        if !crate::host::read_title(copy.start as *const u8, into) {
+                            into.fill(0);
+                        }
+                        std::sync::atomic::fence(Ordering::Release);
+                        crate::bufobj::sent(object, crate::bufobj::Sent::First, into);
+                    }
+                    None => {
+                        direct_taken_upload(&copy, Upload::First);
+                        entry.upload = false;
+                    }
+                }
+            }
             if let Some(object) = &copy.uploaded {
                 object.first_use();
             }
@@ -5336,6 +5947,85 @@ pub(crate) fn near(va: u64) -> String {
 mod tests {
     use super::*;
 
+    const P: usize = 64 << 10;
+
+    #[test]
+    fn watch_plan_skips_pages_only_on_a_fresh_answer_past_a_watermark() {
+        // (pages_only, may_mark)
+        assert_eq!(
+            watch_plan(0, true),
+            (false, true),
+            "no watermark: all, then mark"
+        );
+        assert_eq!(
+            watch_plan(7, true),
+            (true, true),
+            "fresh with a watermark: pages"
+        );
+        assert_eq!(
+            watch_plan(7, false),
+            (false, false),
+            "ask-ahead answer: all, no mark"
+        );
+        assert_eq!(watch_plan(0, false), (false, false));
+    }
+
+    #[test]
+    fn direct_copies_are_only_those_whose_first_upload_is_direct() {
+        assert!(direct_size_ok(0));
+        assert!(direct_size_ok(64 << 10));
+        assert!(direct_size_ok(DIRECT_FIRST_MOST));
+        assert!(!direct_size_ok(DIRECT_FIRST_MOST + 1));
+        assert!(!direct_size_ok(1 << 20));
+    }
+
+    #[test]
+    fn watch_pages_to_copy_with_no_dirty_page_copies_nothing() {
+        assert!(watch_pages_to_copy(&[], 10 * P, 4 * P, P).is_empty());
+    }
+
+    #[test]
+    fn watch_pages_to_copy_one_page_inside_the_range() {
+        // Range of 4 pages from page 10; page 11 written.
+        assert_eq!(watch_pages_to_copy(&[11], 10 * P, 4 * P, P), vec![(P, P)]);
+    }
+
+    #[test]
+    fn watch_pages_to_copy_merges_adjacent_pages() {
+        assert_eq!(
+            watch_pages_to_copy(&[10, 11, 13], 10 * P, 4 * P, P),
+            vec![(0, 2 * P), (3 * P, P)]
+        );
+        // Duplicates and adjacency merge into one run.
+        assert_eq!(
+            watch_pages_to_copy(&[10, 10, 11, 12], 10 * P, 4 * P, P),
+            vec![(0, 3 * P)]
+        );
+        // Out of order: sorted first.
+        assert_eq!(
+            watch_pages_to_copy(&[13, 10, 11], 10 * P, 4 * P, P),
+            vec![(0, 2 * P), (3 * P, P)]
+        );
+    }
+
+    #[test]
+    fn watch_pages_to_copy_clips_at_both_ends() {
+        // The range starts 100 bytes into page 10 and ends 200 bytes into
+        // page 13: the first and last page are cut to it.
+        let (base, len) = (10 * P + 100, 3 * P + 100);
+        assert_eq!(watch_pages_to_copy(&[10], base, len, P), vec![(0, P - 100)]);
+        assert_eq!(
+            watch_pages_to_copy(&[13], base, len, P),
+            vec![(3 * P - 100, 200)]
+        );
+        assert_eq!(
+            watch_pages_to_copy(&[10, 11, 12, 13], base, len, P),
+            vec![(0, len)]
+        );
+        // Pages outside the range give nothing.
+        assert!(watch_pages_to_copy(&[9, 14, 20], base, len, P).is_empty());
+    }
+
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
         let _drain = std::mem::take(&mut *POOL.lock());
@@ -5562,6 +6252,216 @@ mod tests {
                 gb / (t5 * 1e-6),
                 t2 / t5
             );
+        }
+    }
+
+    /// Every diff-copy variant this CPU can run, by name.
+    fn diff_copy_variants() -> Vec<(&'static str, unsafe fn(*mut u8, &[u8]) -> usize)> {
+        let mut v: Vec<(&'static str, unsafe fn(*mut u8, &[u8]) -> usize)> =
+            vec![("scalar", diff_copy_scalar), ("wb", diff_copy_wb)];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                v.push(("avx2", diff_copy_avx2));
+            }
+            if has_avx512bw() {
+                v.push(("avx512", diff_copy_avx512));
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn diff_copy_matches_scalar_over_offsets_and_lengths_with_guards() {
+        const GUARD: u8 = 0xEE;
+        const PAD: usize = 64;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (name, f) in diff_copy_variants() {
+            for off in 0..64usize {
+                for len in 0..300usize {
+                    // Guards before and after the destination region.
+                    let mut buf = vec![GUARD; PAD + off + len + PAD];
+                    let base: Vec<u8> = (0..len).map(|_| rnd() as u8).collect();
+                    buf[PAD + off..PAD + off + len].copy_from_slice(&base);
+                    let mut src = base.clone();
+                    // Random diffs: a mix of sparse bytes and short runs.
+                    let flips = if len == 0 {
+                        0
+                    } else {
+                        (rnd() as usize % len.min(40)) + 1
+                    };
+                    for _ in 0..flips {
+                        let p = rnd() as usize % len.max(1);
+                        let run = 1 + rnd() as usize % 9;
+                        for b in src.iter_mut().skip(p).take(run) {
+                            *b = b.wrapping_add(1 + (rnd() as u8 | 1) % 255);
+                        }
+                    }
+                    let expected = src.iter().zip(&base).filter(|(a, b)| a != b).count();
+                    // SAFETY: the region lies inside `buf` and does not overlap `src`.
+                    let written = unsafe { f(buf.as_mut_ptr().add(PAD + off), &src) };
+                    assert!(
+                        written <= len,
+                        "{name} off={off} len={len}: wrote {written} > len"
+                    );
+                    assert_eq!(written, expected, "{name} off={off} len={len}: count");
+                    assert_eq!(
+                        &buf[PAD + off..PAD + off + len],
+                        &src[..],
+                        "{name} off={off} len={len}: dst != src"
+                    );
+                    assert!(
+                        buf[..PAD + off].iter().all(|&b| b == GUARD),
+                        "{name} off={off} len={len}: guard before clobbered"
+                    );
+                    assert!(
+                        buf[PAD + off + len..].iter().all(|&b| b == GUARD),
+                        "{name} off={off} len={len}: guard after clobbered"
+                    );
+                    // A second pass has nothing to write.
+                    let again = unsafe { f(buf.as_mut_ptr().add(PAD + off), &src) };
+                    assert_eq!(again, 0, "{name} off={off} len={len}: second pass wrote");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn diff_copy_single_changed_byte_in_every_slot() {
+        for (name, f) in diff_copy_variants() {
+            for pos in 0..320usize {
+                let base = vec![0x3Cu8; 320];
+                let mut src = base.clone();
+                src[pos] = 0xC3;
+                let mut dst = base.clone();
+                let w = unsafe { f(dst.as_mut_ptr(), &src) };
+                assert_eq!((w, &dst), (1, &src), "{name} pos={pos}");
+            }
+        }
+    }
+
+    /// Fraction-of-lines bench input: `a` and `b` differ on `pct` percent of
+    /// 64-byte lines (spread evenly), byte-wise on the whole line.
+    #[cfg(target_arch = "x86_64")]
+    fn diff_copy_inputs(size: usize, pct: usize) -> (Vec<u8>, Vec<u8>) {
+        let a: Vec<u8> = (0..size)
+            .map(|i| (i.wrapping_mul(131) >> 3) as u8)
+            .collect();
+        let mut b = a.clone();
+        let lines = size / 64;
+        let want = lines * pct / 100;
+        for k in 0..want {
+            let line = k * lines / want.max(1);
+            for x in &mut b[line * 64..line * 64 + 64] {
+                *x = !*x;
+            }
+        }
+        (a, b)
+    }
+
+    /// Plain full-width temporal-store copy (no streaming stores, no compare).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn copy_storeu_avx2(dst: *mut u8, src: &[u8]) -> usize {
+        use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+        let n = src.len();
+        let mut i = 0;
+        while i + 32 <= n {
+            unsafe {
+                let v = _mm256_loadu_si256(src.as_ptr().add(i).cast::<__m256i>());
+                _mm256_storeu_si256(dst.add(i).cast::<__m256i>(), v);
+            }
+            i += 32;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr().add(i), dst.add(i), n - i) };
+        n
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw")]
+    unsafe fn copy_storeu_avx512(dst: *mut u8, src: &[u8]) -> usize {
+        use std::arch::x86_64::{_mm512_loadu_si512, _mm512_storeu_si512};
+        let n = src.len();
+        let mut i = 0;
+        while i + 64 <= n {
+            unsafe {
+                let v = _mm512_loadu_si512(src.as_ptr().add(i).cast());
+                _mm512_storeu_si512(dst.add(i).cast(), v);
+            }
+            i += 64;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr().add(i), dst.add(i), n - i) };
+        n
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "benchmark"]
+    fn diff_copy_vs_copy_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        // Diff-copy reads all of `dst`, so by design it is used only on WRITE_BACK
+        // (CPU-cached) memory; WC/GPU_UPLOAD paths blind-overwrite instead. This
+        // bench therefore measures ordinary memory only, never write-combined.
+        // `copy` is the CRT memcpy (may switch to non-temporal stores for large
+        // sizes); `copy_storeu` is a plain temporal-store SIMD loop as a fair baseline.
+        // Each timed unit alternates `a` and `b` into one destination so every
+        // call sees `pct` percent changed lines; one call's time is half a pair.
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        let avx512 = has_avx512bw();
+        eprintln!("bench cpu: avx2={avx2} avx512bw={avx512}");
+        for &size in &[64usize << 10, 1 << 20, 8 << 20] {
+            let size_label = match size {
+                s if s == 64 << 10 => "64KiB",
+                s if s == 1 << 20 => "1MiB",
+                _ => "8MiB",
+            };
+            for &pct in &[0usize, 5, 50, 100] {
+                let (a, b) = diff_copy_inputs(size, pct);
+                let pairs = ((32usize << 20) / size).max(1);
+                let mut variants: Vec<(&str, unsafe fn(*mut u8, &[u8]) -> usize)> = Vec::new();
+                variants.push(("copy", |d, s| {
+                    unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), d, s.len()) };
+                    s.len()
+                }));
+                if avx512 {
+                    variants.push(("copy_storeu", copy_storeu_avx512));
+                } else if avx2 {
+                    variants.push(("copy_storeu", copy_storeu_avx2));
+                }
+                if avx2 {
+                    variants.push(("avx2", diff_copy_avx2));
+                }
+                if avx512 {
+                    variants.push(("avx512", diff_copy_avx512));
+                }
+                for (name, f) in variants {
+                    let mut dst = a.clone();
+                    let mut best = f64::MAX;
+                    // Run 0 is a warm-up; best of the 20 that follow.
+                    for run in 0..21 {
+                        let t = Instant::now();
+                        for _ in 0..pairs {
+                            // SAFETY: `dst` is `size` bytes and disjoint from `a`/`b`.
+                            black_box(unsafe { f(black_box(dst.as_mut_ptr()), black_box(&b)) });
+                            black_box(unsafe { f(black_box(dst.as_mut_ptr()), black_box(&a)) });
+                        }
+                        let per_call = t.elapsed().as_secs_f64() / (2 * pairs) as f64;
+                        if run > 0 {
+                            best = best.min(per_call);
+                        }
+                    }
+                    assert_eq!(dst, a);
+                    let gbps = size as f64 / 1e9 / best;
+                    println!("BENCH diff_copy/{name}/{size_label}/{pct} {gbps:.2} GB/s");
+                }
+            }
         }
     }
 }
