@@ -147,6 +147,34 @@ pub(crate) struct Shadow {
     /// Actual allocated host buffer width in bytes (`>= len`; exact for
     /// tight-aligned placed buffers as well as 64 KiB committed/pooled buffers).
     room_width: u64,
+    /// Of a buffer object's or a taken buffer's copy on a UMA host
+    /// (`crate::host::wb_uploads`, read once, when it was made): `buffer` is
+    /// CPU-mapped for good at `data` and title memory's bytes are written
+    /// into it directly, not uploaded through the copy queue. Kept with the
+    /// copy, so it is written as what it was made.
+    direct: Direct,
+    /// Serializes direct writes to the copy ([`direct_object_upload`],
+    /// [`direct_taken_upload`]) from threads closing locks at once.
+    direct_lock: Mutex<()>,
+    /// Of a direct buffer object's copy: the write-watch asking after which
+    /// all of it was last brought up to date with no write lock open (0:
+    /// never), so the next update diff-copies only pages written since
+    /// ([`direct_object_upload`]).
+    direct_watch_since: AtomicU64,
+}
+
+/// How a copy's CPU mapping is written directly ([`Shadow::direct`]).
+/// Ported from neon-agi/tequila `3b383a4`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direct {
+    /// Not: it goes up through the copy queue (`owned_upload`), as off UMA.
+    No,
+    /// `CUSTOM` write-back `L0` memory: the CPU reads it at full speed, so
+    /// only changed bytes are written ([`diff_copy_wb`]).
+    WbL0,
+    /// `GPU_UPLOAD` memory, write-combined: the CPU must not read it, so it
+    /// is overwritten whole, never diff-copied.
+    GpuUpload,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -1662,7 +1690,6 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
 /// # Safety
 /// `dst` must be valid for reads and writes of `src.len()` bytes and must not
 /// overlap `src`.
-#[cfg_attr(not(test), allow(dead_code))]
 unsafe fn diff_copy_scalar(dst: *mut u8, src: &[u8]) -> usize {
     let n = src.len();
     let s = src.as_ptr();
@@ -1867,7 +1894,6 @@ unsafe fn diff_copy_avx512(dst: *mut u8, src: &[u8]) -> usize {
 /// `dst` must be valid for reads and writes of `src.len()` bytes, must not
 /// overlap `src`, and nothing else may write it during the call. No byte
 /// outside `[dst, dst + src.len())` is read or written.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) unsafe fn diff_copy_wb(dst: *mut u8, src: &[u8]) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
@@ -2466,6 +2492,9 @@ impl Shadow {
             held: Default::default(),
             slab: None,
             room_width: len,
+            direct: Direct::No,
+            direct_lock: Mutex::new(()),
+            direct_watch_since: AtomicU64::new(0),
         }
     }
 
@@ -2536,6 +2565,30 @@ impl Shadow {
             slab = Some(placed);
             Some(buffer)
         };
+        // A taken buffer with no readback object, not placed in the alias
+        // pool's heap, on a UMA host (`crate::host::wb_uploads`): a buffer
+        // the CPU maps for good, write-back `L0` memory else `GPU_UPLOAD`,
+        // that its title memory is written into directly
+        // ([`direct_taken_upload`]). Where neither is made, placed as
+        // elsewhere. Ported from neon-agi/tequila `3b383a4`.
+        let mut direct = Direct::No;
+        let mut data = std::ptr::null_mut();
+        let pooled = match pooled {
+            None if !window
+                && crate::host::wb_uploads()
+                && crate::regions::in_taken(start as usize, len as usize)
+                && crate::copyback::readbacks::of(start as usize, len as usize).is_none() =>
+            {
+                direct_buffer(size_64k, Direct::WbL0)
+                    .or_else(|| direct_buffer(size_64k, Direct::GpuUpload))
+                    .map(|(buffer, at, kind)| {
+                        data = at;
+                        direct = kind;
+                        buffer
+                    })
+            }
+            pooled => pooled,
+        };
         let pooled = if crate::cardmem::prefer_copyheaps_first() {
             pooled.or_else(place_copyheap).or_else(&mut place_slab)
         } else {
@@ -2545,14 +2598,23 @@ impl Shadow {
             Some(buffer) => buffer,
             None => host()?.owned_title_buffer(size_64k, None, false)?,
         };
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
+        if direct == Direct::No {
+            crate::host::name(&buffer, || {
+                format!("title memory {start:#x}+{len:#x}, the GPU's")
+            });
+        } else {
+            crate::host::name(&buffer, || {
+                format!("title memory {start:#x}+{len:#x}, taken (UMA {direct:?})")
+            });
+        }
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.direct = direct;
         shadow.room_width = actual_size;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -2749,41 +2811,67 @@ impl Shadow {
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
     /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
     /// apart from the copies of memory the GPU owns.
+    ///
+    /// On a UMA host (`crate::host::wb_uploads`) the buffer is in write-back
+    /// `L0` memory the CPU maps for good, and title memory's bytes are
+    /// written into it directly, only the changed ones at a lock's close
+    /// ([`direct_object_upload`]); placed as elsewhere where it cannot be
+    /// made. Ported from neon-agi/tequila `3b383a4`.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size_64k = len.next_multiple_of(1 << 16);
         let mut actual_size = size_64k;
         let mut slab = None;
-        let place_copyheap = || {
-            crate::copyheaps::buffer(size_64k, |heap, offset| {
-                host()?.owned_title_buffer(size_64k, Some((heap, offset)), false)
-            })
-        };
-        let mut place_slab = || {
-            let (heap, offset, placed, width, tight) = crate::ownedslab::place(len)?;
-            let buffer = host()?
-                .owned_title_buffer(width, Some((&heap, offset)), tight)
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
-            actual_size = width;
-            slab = Some(placed);
-            Some(buffer)
-        };
-        let placed = if crate::cardmem::prefer_copyheaps_first() {
-            place_copyheap().or_else(&mut place_slab)
+        let direct = if crate::host::wb_uploads() {
+            direct_buffer(size_64k, Direct::WbL0)
         } else {
-            place_slab().or_else(place_copyheap)
+            None
         };
-        let buffer = match placed {
-            Some(buffer) => buffer,
-            None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size_64k)?,
+        let (buffer, data, direct) = match direct {
+            Some(made) => made,
+            None => {
+                let place_copyheap = || {
+                    crate::copyheaps::buffer(size_64k, |heap, offset| {
+                        host()?.owned_title_buffer(size_64k, Some((heap, offset)), false)
+                    })
+                };
+                let mut place_slab = || {
+                    let (heap, offset, placed, width, tight) = crate::ownedslab::place(len)?;
+                    let buffer = host()?
+                        .owned_title_buffer(width, Some((&heap, offset)), tight)
+                        .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                    actual_size = width;
+                    slab = Some(placed);
+                    Some(buffer)
+                };
+                let placed = if crate::cardmem::prefer_copyheaps_first() {
+                    place_copyheap().or_else(&mut place_slab)
+                } else {
+                    place_slab().or_else(place_copyheap)
+                };
+                let buffer = match placed {
+                    Some(buffer) => buffer,
+                    None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size_64k)?,
+                };
+                (buffer, std::ptr::null_mut(), Direct::No)
+            }
         };
-        crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+        if direct == Direct::No {
+            crate::host::name(&buffer, || {
+                format!("buffer object {start:#x}+{len:#x}, uploaded")
+            });
+        } else {
+            crate::host::name(&buffer, || {
+                format!("buffer object {start:#x}+{len:#x}, uploaded (UMA {direct:?})")
+            });
+        }
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.direct = direct;
         shadow.room_width = actual_size;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -4259,10 +4347,211 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
     }
 }
 
+/// A buffer of `size` bytes for a direct copy in memory of `kind` (not
+/// [`Direct::No`]), with its CPU mapping: packed with other copies in a heap
+/// of that memory (`crate::copyheaps`) where copies are packed, else
+/// committed. Ported from neon-agi/tequila `3b383a4`.
+fn direct_buffer(size: u64, kind: Direct) -> Option<(ID3D12Resource, *mut u8, Direct)> {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Heap;
+    fn made(
+        h: &crate::host::Host,
+        kind: Direct,
+        size: u64,
+        placement: Option<(&ID3D12Heap, u64)>,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        match kind {
+            Direct::WbL0 => h.owned_title_wb_l0_buffer(size, placement),
+            Direct::GpuUpload => h.owned_title_gpu_upload_buffer(size, placement),
+            Direct::No => None,
+        }
+    }
+    let h = host()?;
+    let mut data = std::ptr::null_mut();
+    let place = |heap: &ID3D12Heap, offset: u64| {
+        let (buffer, at) = made(h, kind, size, Some((heap, offset)))?;
+        data = at;
+        Some(buffer)
+    };
+    let packed = match kind {
+        Direct::WbL0 => crate::copyheaps::buffer_wb_l0(size, place),
+        Direct::GpuUpload => crate::copyheaps::buffer_gpu_upload(size, place),
+        Direct::No => return None,
+    };
+    match packed {
+        Some(buffer) => Some((buffer, data, kind)),
+        None => made(h, kind, size, None).map(|(buffer, at)| (buffer, at, kind)),
+    }
+}
+
+/// Flushes the CPU's write-combining buffers after direct writes to
+/// `GPU_UPLOAD` memory, so the GPU sees every store before a later
+/// submission on any thread. Ported from neon-agi/tequila `3b383a4`.
+#[inline]
+fn wc_flush() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 `sfence` is on every x86-64 CPU.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    std::sync::atomic::fence(Ordering::Release);
+}
+
+/// The ranges of `[base, base + len)` to bring up to date, given the
+/// numbers of the pages of `page` bytes written since the last update
+/// (`dirty`, in any order): `(offset from base, length)` each, ascending,
+/// adjacent and repeated pages merged, the first and last cut to the range;
+/// pages outside it give nothing. Ported from neon-agi/tequila `3b383a4`.
+fn watch_pages_to_copy(
+    dirty: &[usize],
+    base: usize,
+    len: usize,
+    page: usize,
+) -> Vec<(usize, usize)> {
+    let end = base + len;
+    let mut pages = dirty.to_vec();
+    pages.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for p in pages {
+        let (from, to) = ((p * page).max(base), ((p + 1) * page).min(end));
+        if from >= to {
+            continue;
+        }
+        let (from, to) = (from - base, to - base);
+        match out.last_mut() {
+            Some((at, n)) if from <= *at + *n => *n = (*n).max(to - *at),
+            _ => out.push((from, to - from)),
+        }
+    }
+    out
+}
+
+/// Writes into a direct buffer object's copy ([`Direct::WbL0`]) only the
+/// bytes of title memory that differ from it ([`diff_copy_wb`]): unchanged
+/// bytes are never touched, so shaders reading an earlier slice of an
+/// open-lock ring are not disturbed. With the object inside a heap kept
+/// committed (`crate::regions::in_committed_heap`), read in place, and for
+/// 256 KiB and more only the pages the write watch says were written since
+/// the last full update with no lock open; else read through a 16 KiB
+/// buffer on the stack. Ported from neon-agi/tequila `3b383a4`.
+fn direct_object_upload(shadow: &Shadow, object: &crate::bufobj::Object) {
+    const CHUNK: usize = 16 << 10;
+    const WATCH_MIN_BYTES: usize = 256 << 10;
+    debug_assert_eq!(shadow.direct, Direct::WbL0);
+    let _guard = shadow.direct_lock.lock();
+    let n = shadow.len as usize;
+    let start = shadow.start as usize;
+    let dst = shadow.data;
+    if crate::regions::in_committed_heap(start, n) {
+        // SAFETY: `in_committed_heap` says `[start, start + n)` is committed
+        // read-write title memory for the rest of the run.
+        let src = unsafe { std::slice::from_raw_parts(start as *const u8, n) };
+        if n >= WATCH_MIN_BYTES
+            && let Some((now, dirty)) = crate::watch::writes(start, start + n)
+        {
+            let since = shadow.direct_watch_since.load(Ordering::Relaxed);
+            if since == 0 {
+                // SAFETY: `dst` is the copy's write-back mapping of at least
+                // `n` bytes, written only under `direct_lock`.
+                unsafe { diff_copy_wb(dst, src) };
+            } else {
+                let pages: Vec<usize> = dirty
+                    .iter()
+                    .filter(|&&(_, w)| w > since)
+                    .map(|&(p, _)| p)
+                    .collect();
+                for (at, len) in watch_pages_to_copy(&pages, start, n, PAGE) {
+                    // SAFETY: as above; `at + len <= n`.
+                    unsafe { diff_copy_wb(dst.add(at), &src[at..at + len]) };
+                }
+            }
+            // Only with no write lock open: a write under an open lock is
+            // looked at again when it closes.
+            if !object.lock_open() {
+                shadow.direct_watch_since.store(now, Ordering::Relaxed);
+            }
+        } else {
+            // SAFETY: as above.
+            unsafe { diff_copy_wb(dst, src) };
+        }
+    } else {
+        let mut buf = [0u8; CHUNK];
+        let mut at = 0usize;
+        while at < n {
+            let step = (n - at).min(CHUNK);
+            let slice = &mut buf[..step];
+            if !crate::host::read_title((start + at) as *const u8, slice) {
+                slice.fill(0);
+            }
+            // SAFETY: as above; `at + step <= n`.
+            unsafe { diff_copy_wb(dst.add(at), slice) };
+            at += step;
+        }
+    }
+    std::sync::atomic::fence(Ordering::Release);
+    // SAFETY: the mapping of `n` bytes, written above under `direct_lock`.
+    let bytes = unsafe { std::slice::from_raw_parts(dst, n) };
+    crate::bufobj::sent(object, crate::bufobj::Sent::Close, bytes);
+}
+
+/// Writes a direct taken buffer's copy from title memory: in write-back
+/// `L0` memory only the changed bytes ([`diff_copy_wb`]); in `GPU_UPLOAD`
+/// memory (write-combined, never read) all of it, then the write-combining
+/// buffers flushed. Ported from neon-agi/tequila `3b383a4`.
+fn direct_taken_upload(shadow: &Shadow, why: Upload) {
+    const CHUNK: usize = 16 << 10;
+    let _guard = shadow.direct_lock.lock();
+    let n = shadow.len as usize;
+    let start = shadow.start as usize;
+    let dst = shadow.data;
+    match shadow.direct {
+        Direct::WbL0 => {
+            if crate::regions::in_committed_heap(start, n) {
+                // SAFETY: `in_committed_heap` says `[start, start + n)` is
+                // committed read-write title memory; `dst` is the copy's
+                // write-back mapping of at least `n` bytes, written only
+                // under `direct_lock`.
+                let src = unsafe { std::slice::from_raw_parts(start as *const u8, n) };
+                unsafe { diff_copy_wb(dst, src) };
+            } else {
+                let mut buf = [0u8; CHUNK];
+                let mut at = 0usize;
+                while at < n {
+                    let step = (n - at).min(CHUNK);
+                    let slice = &mut buf[..step];
+                    if !crate::host::read_title((start + at) as *const u8, slice) {
+                        slice.fill(0);
+                    }
+                    // SAFETY: as above; `at + step <= n`.
+                    unsafe { diff_copy_wb(dst.add(at), slice) };
+                    at += step;
+                }
+            }
+        }
+        Direct::GpuUpload => {
+            // SAFETY: `dst` is the copy's `GPU_UPLOAD` mapping of at least `n`
+            // bytes, written only under `direct_lock`; overwritten whole,
+            // never read.
+            let into = unsafe { std::slice::from_raw_parts_mut(dst, n) };
+            if !crate::host::read_title(start as *const u8, into) {
+                into.fill(0);
+            }
+            wc_flush();
+        }
+        Direct::No => return,
+    }
+    std::sync::atomic::fence(Ordering::Release);
+    if !matches!(why, Upload::Readback) {
+        let i = why as usize * 2;
+        OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+        OWNED_UPLOADS[i + 1].fetch_add(shadow.len, Ordering::Relaxed);
+    }
+}
+
 /// A write lock on the buffer object `object` (`crate::bufobj`) closed:
 /// the whole object goes up from title memory to its copy, ordered before
 /// the next submission ([`owned_sends`]); before its first use nothing
-/// does (that use reads title memory).
+/// does (that use reads title memory). A direct copy ([`Direct::WbL0`]) is
+/// written now instead ([`direct_object_upload`]).
 pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufobj::Closed {
     let start = object.start as u64;
     let shadow = {
@@ -4274,7 +4563,11 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
-            owned_upload(&shadow, Upload::Written);
+            if shadow.direct == Direct::WbL0 && !shadow.data.is_null() {
+                direct_object_upload(&shadow, object);
+            } else {
+                owned_upload(&shadow, Upload::Written);
+            }
             crate::bufobj::Closed::Sent
         }
         None => crate::bufobj::Closed::BeforeUse,
@@ -4285,7 +4578,8 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
 /// whole buffer goes up from title memory to its copy, ordered before the
 /// next submission ([`owned_sends`]), or when the copy is made if it is not
 /// yet. Some(true) if it went up now, Some(false) if it waits for the copy,
-/// None if no taken buffer is registered there.
+/// None if no taken buffer is registered there. A direct copy is written
+/// now instead ([`direct_taken_upload`]).
 pub(crate) fn taken_written(start: u64) -> Option<bool> {
     // Its copy made, as at most closes: found with the table left as it is.
     let made = buffers()
@@ -4294,7 +4588,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
         .find(|e| e.taken)
         .and_then(|e| e.shadow.clone().filter(|s| s.taken));
     if let Some(shadow) = made {
-        owned_upload(&shadow, Upload::Written);
+        taken_upload(&shadow);
         return Some(true);
     }
     let shadow = {
@@ -4308,8 +4602,18 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
             }
         }
     };
-    owned_upload(&shadow, Upload::Written);
+    taken_upload(&shadow);
     Some(true)
+}
+
+/// A taken buffer's copy brought up to date at a lock's close: written now
+/// if it is direct, else uploaded ahead of the next submission.
+fn taken_upload(shadow: &Arc<Shadow>) {
+    if shadow.direct != Direct::No && !shadow.data.is_null() {
+        direct_taken_upload(shadow, Upload::Written);
+    } else {
+        owned_upload(shadow, Upload::Written);
+    }
 }
 
 /// The readback object at `start` (`crate::copyback`) holds a CPU write
@@ -4372,6 +4676,11 @@ pub(crate) enum Upload {
     /// (`crate::copyback`, which counts it).
     Readback,
 }
+
+/// The most bytes of a direct copy's first upload written under the
+/// table's write lock ([`lookup`]); a bigger one goes up as elsewhere
+/// ([`first_sends`]). Ported from neon-agi/tequila `3b383a4`.
+const DIRECT_FIRST_MOST: u64 = 512 << 10;
 
 /// An upload of title memory to a copy in the card's memory, waiting for
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
@@ -5185,8 +5494,15 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // (read here: a close may have said so since the plan) and a
             // buffer object: their bytes go up once, ahead of the next
             // submission, queued before another thread can find the copy
-            // ([`first_sends`]).
-            let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
+            // ([`first_sends`]). A direct copy ([`Shadow::direct`]) of up to
+            // [`DIRECT_FIRST_MOST`] bytes is written now instead, under the
+            // table's lock, so a close on another thread comes after it.
+            let direct_first = ((copy.uploaded.is_some() && copy.direct == Direct::WbL0)
+                || (entry.taken && entry.upload && copy.taken && copy.direct != Direct::No))
+                && !copy.data.is_null()
+                && copy.len <= DIRECT_FIRST_MOST;
+            let first = !direct_first
+                && (copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken));
             let sends = if first && !no_memory {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
@@ -5204,6 +5520,25 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             } else {
                 None
             };
+            if direct_first {
+                match &copy.uploaded {
+                    Some(object) => {
+                        let n = copy.len as usize;
+                        // SAFETY: the copy's write-back mapping of at least
+                        // `n` bytes; no other thread can find the copy yet.
+                        let into = unsafe { std::slice::from_raw_parts_mut(copy.data, n) };
+                        if !crate::host::read_title(copy.start as *const u8, into) {
+                            into.fill(0);
+                        }
+                        std::sync::atomic::fence(Ordering::Release);
+                        crate::bufobj::sent(object, crate::bufobj::Sent::First, into);
+                    }
+                    None => {
+                        direct_taken_upload(&copy, Upload::First);
+                        entry.upload = false;
+                    }
+                }
+            }
             if let Some(object) = &copy.uploaded {
                 object.first_use();
             }
@@ -5567,6 +5902,55 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const P: usize = 64 << 10;
+
+    #[test]
+    fn watch_pages_to_copy_with_no_dirty_page_copies_nothing() {
+        assert!(watch_pages_to_copy(&[], 10 * P, 4 * P, P).is_empty());
+    }
+
+    #[test]
+    fn watch_pages_to_copy_one_page_inside_the_range() {
+        // Range of 4 pages from page 10; page 11 written.
+        assert_eq!(watch_pages_to_copy(&[11], 10 * P, 4 * P, P), vec![(P, P)]);
+    }
+
+    #[test]
+    fn watch_pages_to_copy_merges_adjacent_pages() {
+        assert_eq!(
+            watch_pages_to_copy(&[10, 11, 13], 10 * P, 4 * P, P),
+            vec![(0, 2 * P), (3 * P, P)]
+        );
+        // Duplicates and adjacency merge into one run.
+        assert_eq!(
+            watch_pages_to_copy(&[10, 10, 11, 12], 10 * P, 4 * P, P),
+            vec![(0, 3 * P)]
+        );
+        // Out of order: sorted first.
+        assert_eq!(
+            watch_pages_to_copy(&[13, 10, 11], 10 * P, 4 * P, P),
+            vec![(0, 2 * P), (3 * P, P)]
+        );
+    }
+
+    #[test]
+    fn watch_pages_to_copy_clips_at_both_ends() {
+        // The range starts 100 bytes into page 10 and ends 200 bytes into
+        // page 13: the first and last page are cut to it.
+        let (base, len) = (10 * P + 100, 3 * P + 100);
+        assert_eq!(watch_pages_to_copy(&[10], base, len, P), vec![(0, P - 100)]);
+        assert_eq!(
+            watch_pages_to_copy(&[13], base, len, P),
+            vec![(3 * P - 100, 200)]
+        );
+        assert_eq!(
+            watch_pages_to_copy(&[10, 11, 12, 13], base, len, P),
+            vec![(0, len)]
+        );
+        // Pages outside the range give nothing.
+        assert!(watch_pages_to_copy(&[9, 14, 20], base, len, P).is_empty());
+    }
 
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
