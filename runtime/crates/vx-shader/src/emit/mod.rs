@@ -260,8 +260,10 @@ pub fn join_edges() -> bool {
 ///   left out, in compute programs, 256 that in programs of every stage
 ///   too (not part of the default), 512 a join inside a loop that a
 ///   branch's region is entered by from the side copied into each block
-///   that branches to it (`255`: the default without it; `127`: without it
-///   and 128).
+///   that branches to it (`1279`: the default without it; `1151`: without
+///   it and 128), 1024 loop-invariant work moved to the loop's preheader
+///   (until this bit it ran with 64; `767`: the default without it).
+///   The default is `1791`.
 ///
 /// Part of the translation: the shader cache keys on it (`vx-gpu`'s
 /// does).
