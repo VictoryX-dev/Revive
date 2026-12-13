@@ -18,6 +18,8 @@ pub fn run(
     use vx_hle::{HleResolver, HostPolicy};
     use vx_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // Opt out of Windows 11 EcoQoS throttling (`VICTORYX_ECOQOS=1` keeps default).
+    vx_hle::modules::placement::opt_out_ecoqos();
     // A title that relaunched itself: the old process must be gone first.
     vx_hle::modules::lifecycle::wait_for_previous();
     let cfg = vx_core::Config::load()?;

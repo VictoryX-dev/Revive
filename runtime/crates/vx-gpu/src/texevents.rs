@@ -1014,28 +1014,69 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+fn texevent_threads_for(logical: usize, raw: Option<&str>) -> usize {
+    if let Some(n) = raw.and_then(|v| v.trim().parse::<usize>().ok()) {
+        return n.clamp(1, 8);
+    }
+    if logical >= 8 {
+        4
+    } else if logical >= 4 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Hands `late` to a small pool of texture worker threads (started on first
+/// use) so streamed textures detile across cores ahead of submissions.
+/// Ported from MrEikka/jaxe (`crates/jaxe-gpu/src/texevents.rs`, GPL-3.0-or-later).
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("vx-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+    struct Pool {
+        queue: Mutex<std::collections::VecDeque<Arc<Late>>>,
+        more: std::sync::Condvar,
+    }
+    static POOL: OnceLock<Option<Arc<Pool>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let raw = std::env::var("VICTORYX_TEXEVENT_THREADS").ok();
+        let count = texevent_threads_for(logical, raw.as_deref());
+        let pool = Arc::new(Pool {
+            queue: Mutex::new(std::collections::VecDeque::new()),
+            more: std::sync::Condvar::new(),
+        });
+        let mut started = 0usize;
+        for i in 0..count {
+            let p = pool.clone();
+            let work = move || {
+                crate::host::frame_thread();
+                loop {
+                    let next = {
+                        let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(item) = q.pop_front() {
+                                break item;
+                            }
+                            q = p.more.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    read_late(&next, false);
+                }
+            };
+            match std::thread::Builder::new().name(format!("vx-textures-{i}")).spawn(work) {
+                Ok(_) => started += 1,
+                Err(e) if started == 0 => {
+                    tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
+                    return None;
+                }
+                Err(_) => break,
             }
         }
+        tracing::info!(workers = started, "texture events: texture worker pool started (VICTORYX_TEXEVENT_THREADS)");
+        Some(pool)
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if let Some(pool) = pool {
+        pool.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(late.clone());
+        pool.more.notify_one();
     }
 }
 

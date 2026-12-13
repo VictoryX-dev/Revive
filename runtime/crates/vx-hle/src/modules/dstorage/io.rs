@@ -29,8 +29,26 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE};
 
 /// Flags passed to `CreateFileW` / `OpenOptionsExt::custom_flags` for
-/// concurrent DirectStorage archive and cache reads.
+/// concurrent DirectStorage cache reads.
 pub(super) const ASYNC_FILE_FLAGS: u32 = FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
+
+/// Flags passed to `CreateFileW` for DirectStorage archive handles: omits
+/// `FILE_FLAG_RANDOM_ACCESS` by default so Windows OS sequential read-ahead
+/// prefetches adjacent pages during area loads (set
+/// `VICTORYX_DSTORAGE_RANDOM_ACCESS=1` to restore `FILE_FLAG_RANDOM_ACCESS`).
+pub(super) fn archive_file_flags() -> u32 {
+    static FLAGS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        let random = std::env::var("VICTORYX_DSTORAGE_RANDOM_ACCESS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if random {
+            tracing::info!("dstorage: archive handles use FILE_FLAG_RANDOM_ACCESS (VICTORYX_DSTORAGE_RANDOM_ACCESS=1)");
+            FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS
+        } else {
+            FILE_FLAG_OVERLAPPED
+        }
+    })
+}
 
 type HIORING = *mut c_void;
 type HRESULT = i32;

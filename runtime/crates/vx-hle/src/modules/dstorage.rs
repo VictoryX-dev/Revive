@@ -133,15 +133,16 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         return E_INVALIDARG;
     }
     // Goes through `files`, so paths on our virtual drives work too.
-    // Open with `FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS` so concurrent
-    // worker reads on the same archive never serialize on NT's `FileObject->Lock`.
+    // Open with `FILE_FLAG_OVERLAPPED` (omitting `FILE_FLAG_RANDOM_ACCESS` by
+    // default so Windows OS read-ahead works during area loads; concurrent
+    // worker reads still never serialize on NT's `FileObject->Lock`).
     let handle = super::files::CreateFileW(
         path,
         GENERIC_READ,
         FILE_SHARE_READ,
         std::ptr::null(),
         OPEN_EXISTING,
-        io::ASYNC_FILE_FLAGS,
+        io::archive_file_flags(),
         std::ptr::null_mut(),
     );
     // SAFETY: the title passes a NUL-terminated path.
@@ -241,9 +242,21 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+/// Machine-adaptive staging floor (bytes) so area-load decode bursts are not
+/// throttled to the console's 32 MiB limit on PCs with sufficient RAM.
+fn staging_floor(ram_gib: Option<u64>) -> u64 {
+    match ram_gib {
+        Some(gb) if gb >= 20 => 128 << 20,
+        Some(gb) if gb >= 14 => 64 << 20,
+        Some(_) => STAGING,
+        None => 64 << 20,
+    }
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
+    let floor = staging_floor(total_ram_gib());
+    let effective = staging_override().unwrap_or_else(|| u64::from(size).max(floor));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -465,18 +478,22 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
         Some(gb) if gb <= 24 => 6,
-        Some(gb) if gb <= 32 => 12,
-        Some(gb) if gb <= 64 => 16,
-        Some(_) => 24,
+        Some(_) => 8,
         None => 8,
     }
 }
 
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
-    // Keep default decompression workers around physical-core count (half of
-    // logical threads on >= 8-thread CPUs) so bursts don't oversubscribe the
-    // title's recording threads, while still respecting `memory_cap(ram_gib)`.
-    let cpu_cap = if parallelism >= 8 { (parallelism / 2).max(4) } else { parallelism.max(1) };
+    // 8 workers on 12+ logical threads (matching jaxe and in-world benchmarks
+    // where 12/16/24 workers increased contention), scaled down on smaller CPUs
+    // and capped by installed RAM (`memory_cap`).
+    let cpu_cap = if parallelism >= 12 {
+        8
+    } else if parallelism >= 8 {
+        (parallelism / 2).max(4)
+    } else {
+        parallelism.max(1)
+    };
     cpu_cap.min(memory_cap(ram_gib))
 }
 
@@ -494,7 +511,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: staging_override().unwrap_or(STAGING),
+                    staging: staging_override().unwrap_or_else(|| staging_floor(total_ram_gib())),
                     starved: false,
                     blocked: None,
                     clock: [0; 3],
@@ -624,10 +641,50 @@ impl Deref for SourceBytes {
     }
 }
 
+/// Whether DirectStorage workers boost to `THREAD_PRIORITY_NORMAL` across all
+/// cores while queued reads back up (`VICTORYX_DSTORAGE_BOOST=0` disables).
+fn burst_boost_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORYX_DSTORAGE_BOOST")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Queue depth threshold that triggers worker priority/core boost during area loads.
+const BURST_BOOST_PENDING: usize = 4;
+
+fn set_worker_boost(boosted: &mut bool, want: bool) {
+    if *boosted == want {
+        return;
+    }
+    *boosted = want;
+    #[cfg(windows)]
+    // SAFETY: pseudo-handle is valid for the current thread.
+    unsafe {
+        let prio = if want {
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
+        } else {
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
+        };
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            prio,
+        );
+    }
+    if want {
+        crate::modules::placement::clear_background_thread();
+    } else {
+        crate::modules::placement::background_thread();
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
+    // SAFETY: pseudo-handle is valid for the current thread; keep steady-state
+    // decompression below title threads, boosting to NORMAL on all cores when
+    // area-load bursts back up.
     unsafe {
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
@@ -635,12 +692,25 @@ fn work(scheduler: &'static Scheduler) {
         );
     }
     crate::modules::placement::background_thread();
+    let boost_on = burst_boost_enabled();
+    let mut boosted = false;
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
+            if boost_on && boosted {
+                set_worker_boost(&mut boosted, false);
+            }
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        if boost_on {
+            let pending: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
+            if pending >= BURST_BOOST_PENDING {
+                set_worker_boost(&mut boosted, true);
+            } else if pending == 0 && boosted {
+                set_worker_boost(&mut boosted, false);
+            }
+        }
         drop(lanes);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
@@ -869,11 +939,27 @@ impl Lane {
 /// Staging bytes a request holds while it runs: what it buffers between
 /// the file and the destination. Plain file reads have a bounce buffer too;
 /// zlib before BCPack also holds the inflated source alongside the input.
-fn staging_bytes(request: &Request) -> u64 {
+fn charge_plain_reads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORYX_DSTORAGE_CHARGE_PLAIN")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
+fn staging_bytes_with(request: &Request, charge_plain: bool) -> u64 {
+    let compressed = request.options & (ZLIB | BCPACK) != 0;
+    if !compressed && !charge_plain {
+        return 0;
+    }
     let file = request.options & MEMORY_SOURCE == 0;
     let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
     u64::from(file) * u64::from(request.source_size)
         + u64::from(two_stages) * u64::from(request.intermediate_size)
+}
+
+fn staging_bytes(request: &Request) -> u64 {
+    staging_bytes_with(request, charge_plain_reads())
 }
 
 /// Notifies `vx_gpu::mips` that an unrun read's transient mip buffer failed
@@ -1522,18 +1608,23 @@ mod queue_tests {
     }
 
     #[test]
-    fn the_staging_gate_charges_plain_files_and_the_overlapping_decode_buffers() {
+    fn the_staging_gate_charges_compressed_files_and_skips_plain_by_default() {
         let base = Request {
             options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 64 << 20,
             source: std::ptr::null(), offset: 0, source_size: 8 << 20, intermediate_size: 24 << 20,
             tag: 0, name: std::ptr::null(),
         };
-        let size = |options| staging_bytes(&Request { options, ..base });
-        assert_eq!(size(0) * 4, STAGING);
+        let size = |options| staging_bytes_with(&Request { options, ..base }, false);
+        assert_eq!(size(0), 0, "plain uncompressed reads reuse per-worker scratch");
+        assert_eq!(staging_bytes_with(&base, true) * 4, STAGING);
         assert_eq!(size(MEMORY_SOURCE), 0);
         assert_eq!(size(ZLIB), 8 << 20);
         assert_eq!(size(ZLIB | 2), STAGING);
         assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+
+        assert_eq!(staging_floor(Some(8)), 32 << 20);
+        assert_eq!(staging_floor(Some(15)), 64 << 20);
+        assert_eq!(staging_floor(Some(31)), 128 << 20);
     }
 
     fn queue_for_test() -> *mut Instance<Queue> {
@@ -1586,16 +1677,13 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(23), 16), 6);
         assert_eq!(dstorage_workers_for(Some(24), 16), 6);
         assert_eq!(dstorage_workers_for(Some(25), 16), 8);
-        assert_eq!(dstorage_workers_for(Some(31), 24), 12);
+        assert_eq!(dstorage_workers_for(Some(31), 24), 8);
         assert_eq!(dstorage_workers_for(Some(32), 16), 8);
-        assert_eq!(dstorage_workers_for(Some(33), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(63), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(64), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(65), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(65), 48), 24);
-        assert_eq!(dstorage_workers_for(Some(128), 48), 24);
+        assert_eq!(dstorage_workers_for(Some(63), 32), 8);
+        assert_eq!(dstorage_workers_for(Some(128), 48), 8);
         assert_eq!(dstorage_workers_for(None, 16), 8);
-        assert_eq!(dstorage_workers_for(None, 12), 6);
+        assert_eq!(dstorage_workers_for(None, 12), 8);
+        assert_eq!(dstorage_workers_for(Some(32), 8), 4);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
     }
@@ -1731,7 +1819,7 @@ mod queue_tests {
             .get_mut(&id)
             .unwrap()
             .unsubmitted
-            .push(Command::Read(QueuedRequest::new(test_req(source_size, 0)), None));
+            .push(Command::Read(QueuedRequest::new(test_req(source_size, ZLIB)), None));
         lanes.submit(id);
     }
 
