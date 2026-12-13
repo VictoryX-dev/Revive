@@ -903,6 +903,51 @@ pub fn clear_background_thread() {
     clear_cpu_sets(current_thread());
 }
 
+/// Opts the process out of Windows 11 EcoQoS / Efficiency Mode power
+/// throttling (`ProcessPowerThrottling`) so background scheduling heuristics do
+/// not park title or streaming threads onto low-power states.
+/// Set `VICTORYX_ECOQOS=1` to keep the Windows default.
+pub fn opt_out_ecoqos() {
+    if std::env::var("VICTORYX_ECOQOS")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    {
+        tracing::info!("power throttling: EcoQoS opt-out disabled (VICTORYX_ECOQOS=1)");
+        return;
+    }
+    const PROCESS_POWER_THROTTLING: i32 = 4;
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+    #[repr(C)]
+    struct PowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    type SetProcessInformationFn = extern "system" fn(*mut c_void, i32, *const c_void, u32) -> i32;
+    let Some(proc_fn) = try_host_proc(b"kernel32.dll\0", b"SetProcessInformation\0") else {
+        return;
+    };
+    let state = PowerThrottlingState {
+        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        state_mask: 0,
+    };
+    // SAFETY: standard Win32 `SetProcessInformation(ProcessPowerThrottling)`
+    // call with the pseudo-handle for the current process (-1).
+    let ok = unsafe {
+        let set_info = std::mem::transmute::<*const c_void, SetProcessInformationFn>(proc_fn);
+        set_info(
+            (-1isize) as *mut c_void,
+            PROCESS_POWER_THROTTLING,
+            (&raw const state).cast(),
+            size_of::<PowerThrottlingState>() as u32,
+        )
+    };
+    if ok != 0 {
+        tracing::info!("power throttling: EcoQoS disabled for process (VICTORYX_ECOQOS=1 keeps Windows default)");
+    }
+}
+
 /// Clears soft CPU Set preference on `handle` (a thread handle with
 /// `THREAD_SET_LIMITED_INFORMATION`).
 pub fn clear_background_thread_handle(handle: *mut c_void) {

@@ -6578,8 +6578,30 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// back twice. No one waits for the list to drain: the count of lists in
 /// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
 /// process ends it.
+/// Raises the calling relay/lander thread to `THREAD_PRIORITY_ABOVE_NORMAL` so
+/// title worker bursts do not preempt flight landing and command-list recycling
+/// (`VICTORYX_RELAY_PRIORITY=0` disables).
+fn raise_relay_priority() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        !std::env::var("VICTORYX_RELAY_PRIORITY")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    });
+    if !on {
+        return;
+    }
+    // SAFETY: pseudo-handle is valid for the current thread.
+    unsafe {
+        let _ = windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
+        );
+    }
+}
+
 fn lander() {
     frame_thread();
+    raise_relay_priority();
     loop {
         let landed = {
             let mut line = line();
@@ -6690,6 +6712,7 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     frame_thread();
+    raise_relay_priority();
     let Some(host) = host() else {
         return;
     };
@@ -14219,12 +14242,23 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
 
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+/// The swap chain's back buffers: [`BUFFERS`] (3 by default for smoother
+/// triple-buffered pacing; `VICTORYX_SWAPCHAIN_BUFFERS=2|3` overrides), or more
+/// where Streamline's frame generation owns it (`crate::slfg::buffers`).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() {
+        return crate::slfg::buffers();
+    }
+    static COUNT: OnceLock<u32> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::env::var("VICTORYX_SWAPCHAIN_BUFFERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&n| (2..=4).contains(&n))
+            .unwrap_or(BUFFERS)
+    })
 }
 
 /// Whether the swap chain was made to present without waiting for the
