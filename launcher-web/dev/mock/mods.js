@@ -1,6 +1,6 @@
 // Mock data for the mods page's commands (src/commands/mods.rs), the same JSON shape.
 // `?empty` in the URL starts with no mods; `?amd` on a non-NVIDIA card (preview.html?empty#mods).
-const USER = 'C:\\Users\\Player\\AppData\\Local\\VictoryX\\mods';
+const USER = 'C:\\Users\\u\\AppData\\Local\\VictoryX\\mods';
 const PKG = 'C:\\Games\\ReVIve\\mods';
 const st = {
   builtin: { style_new: true, style_pending: false, trainer: true, mfg: false, mfg_pending: false, nvidia: !location.search.includes('amd') },

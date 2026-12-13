@@ -17,10 +17,10 @@ const st = {
   log_level: null,
   paths: { game_exe: null, runtime_exe: null, fidelityfx_dir: null, dlss_dir: null, game_data_dir: null, game_cache_dir: 'D:\\ReVIve\\cache' },
   backups: [
-    { path: 'C:\\Users\\you\\AppData\\Local\\VictoryX\\backups\\saves-20261213T101500Z-launch', ago: '25 min ago', why: 'Before a start', size: '3.1 MB', files: 12 },
-    { path: 'C:\\Users\\you\\AppData\\Local\\VictoryX\\backups\\saves-20261212T201000Z-launch', ago: 'yesterday', why: 'Before a start', size: '3.1 MB', files: 12 },
-    { path: 'C:\\Users\\you\\AppData\\Local\\VictoryX\\backups\\saves-20261211T190000Z-manual', ago: '2 days ago', why: 'Backed up by you', size: '3.0 MB', files: 12 },
-    { path: 'C:\\Users\\you\\AppData\\Local\\VictoryX\\backups\\saves-20261210T190000Z-restore', ago: '3 days ago', why: 'Before a restore', size: '2.9 MB', files: 11 },
+    { path: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\backups\\saves-20261213T101500Z-launch', ago: '25 min ago', why: 'Before a start', size: '3.1 MB', files: 12 },
+    { path: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\backups\\saves-20261212T201000Z-launch', ago: 'yesterday', why: 'Before a start', size: '3.1 MB', files: 12 },
+    { path: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\backups\\saves-20261211T190000Z-manual', ago: '2 days ago', why: 'Backed up by you', size: '3.0 MB', files: 12 },
+    { path: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\backups\\saves-20261210T190000Z-restore', ago: '3 days ago', why: 'Before a restore', size: '2.9 MB', files: 11 },
   ],
 };
 
@@ -30,7 +30,7 @@ const RUNS = [
   { file: 'run-20261211T190000Z.log', ago: '2 days ago', end: 'stopped', end_label: 'Stopped', duration: '14 min' },
   { file: 'run-20261209T180000Z.log', ago: '4 days ago', end: 'unknown', end_label: 'End not recorded', duration: '' },
   { file: 'run-20261208T180000Z.log', ago: '5 days ago', end: 'clean', end_label: 'Clean exit', duration: '3 h 40 min' },
-].map((r) => ({ ...r, path: `C:\\Users\\you\\AppData\\Local\\VictoryX\\logs\\${r.file}` }));
+].map((r) => ({ ...r, path: `C:\\Users\\u\\AppData\\Local\\VictoryX\\logs\\${r.file}` }));
 
 function makeLog(n, crash) {
   const out = ['> revive-runtime.exe run "D:\\Games\\Forza\\game_scarlett_master.exe" --execute --console series-x -- -skipToIIS', 'VICTORYX_CACHE_DIR=D:\\ReVIve\\cache', 'VICTORYX_WARM_FROM_BLOBS=1'];
@@ -73,13 +73,13 @@ function advanced() {
     { id: 'runtime_exe', label: 'Runtime revive-runtime.exe', value: p.runtime_exe, auto: 'C:\\ReVIve\\revive-runtime.exe', folder: false, check: { kind: 'ok', text: 'revive-runtime 0.1.0 (2026.12.09-r9)' }, found: ['C:\\ReVIve\\revive-runtime.exe', 'D:\\old\\ReVIve\\revive-runtime.exe'], hash: 'blake3 4f1c09ab72de55c1' },
     { id: 'fidelityfx_dir', label: 'FidelityFX folder (VICTORYX_FSR_PATH)', value: p.fidelityfx_dir, auto: 'C:\\ReVIve\\fidelityfx', folder: true, check: { kind: 'warn', text: 'FSR 3.1 found; FSR 4 needs an RDNA 4 card' } },
     { id: 'dlss_dir', label: 'DLSS folder (VICTORYX_DLSS_PATH)', value: p.dlss_dir, auto: null, folder: true, check: { kind: 'bad', text: 'no nvngx_dlss.dll found' }, note: 'NVIDIA\'s nvngx_dlss.dll (and nvngx_dlssg.dll for its frame generation) in a dlss folder beside revive-runtime.exe. ReVIve ships nothing of NVIDIA\'s.' },
-    { id: 'game_data_dir', label: 'Data folder: saves and settings (VICTORYX_DATA_DIR)', value: p.game_data_dir, auto: 'C:\\Users\\you\\AppData\\Local\\VictoryX\\game\\data', folder: true, check: { kind: 'ok', text: 'folder exists' } },
-    { id: 'game_cache_dir', label: 'Cache folder (VICTORYX_CACHE_DIR)', value: p.game_cache_dir, auto: 'C:\\Users\\you\\AppData\\Local\\VictoryX\\game\\cache', folder: true, check: { kind: 'ok', text: 'folder exists' } },
+    { id: 'game_data_dir', label: 'Data folder: saves and settings (VICTORYX_DATA_DIR)', value: p.game_data_dir, auto: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\data', folder: true, check: { kind: 'ok', text: 'folder exists' } },
+    { id: 'game_cache_dir', label: 'Cache folder (VICTORYX_CACHE_DIR)', value: p.game_cache_dir, auto: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\cache', folder: true, check: { kind: 'ok', text: 'folder exists' } },
   ];
   const ex = extraView();
   const rows = [
-    ['paths', 'VICTORYX_CACHE_DIR', p.game_cache_dir || 'C:\\Users\\you\\AppData\\Local\\VictoryX\\game\\cache', 'your cache folder'],
-    ['paths', 'VICTORYX_DATA_DIR', 'C:\\Users\\you\\AppData\\Local\\VictoryX\\game\\data', 'the default data folder'],
+    ['paths', 'VICTORYX_CACHE_DIR', p.game_cache_dir || 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\cache', 'your cache folder'],
+    ['paths', 'VICTORYX_DATA_DIR', 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\data', 'the default data folder'],
     ['paths', 'VICTORYX_FSR_PATH', 'C:\\ReVIve\\fidelityfx', 'found beside the runtime'],
     ['launch', 'VICTORYX_WARM_FROM_BLOBS', '1', 'always: warms all pipelines at the menu'],
     ['launch', 'VICTORYX_FRAME_RATE', '60', 'the frame-rate cap'],
@@ -123,7 +123,7 @@ function view(tab) {
   }
   if (all || tab === 'saves') {
     v.saves = {
-      dir: 'C:\\Users\\you\\AppData\\Local\\VictoryX\\game\\data\\saves',
+      dir: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\data\\saves',
       entries: [
         { name: 'profile0', ago: '25 min ago', size: '2.8 MB' },
         { name: 'storage.bin', ago: '25 min ago', size: '220 KB' },
@@ -171,7 +171,7 @@ export default {
   },
   tools_fixes_off: (_, m) => { st.fixes = {}; m.toast('Every fix is off again.'); return null; },
   tools_crash_fix_on: (_, m) => { st.fixes.fg_hudless = '1'; m.toast('Fix on: Crashes with frame generation on. It applies at the next start.'); return null; },
-  tools_zip_report: (_, m) => { m.toast('Report zip written: C:\\Users\\you\\AppData\\Local\\VictoryX\\reports\\revive-report-20261213T104000Z.zip'); return null; },
+  tools_zip_report: (_, m) => { m.toast('Report zip written: C:\\Users\\u\\AppData\\Local\\VictoryX\\reports\\revive-report-20261213T104000Z.zip'); return null; },
   tools_log: ({ path }) => {
     const r = RUNS.find((x) => x.path === path);
     if (!r) throw new Error('That run\'s log is gone.');
@@ -181,20 +181,20 @@ export default {
   },
   tools_open_folder: ({ which }, m) => { m.toast(`(preview) Explorer opens the ${which} folder.`, 'info'); return null; },
   tools_backup_now: (_, m) => {
-    st.backups.unshift({ path: `C:\\Users\\you\\AppData\\Local\\VictoryX\\backups\\saves-${Date.now()}-manual`, ago: 'just now', why: 'Backed up by you', size: '3.1 MB', files: 12 });
+    st.backups.unshift({ path: `C:\\Users\\u\\AppData\\Local\\VictoryX\\backups\\saves-${Date.now()}-manual`, ago: 'just now', why: 'Backed up by you', size: '3.1 MB', files: 12 });
     st.backups = st.backups.slice(0, 10);
     m.toast('Backup taken.');
     return null;
   },
   tools_restore: (_, m) => {
-    st.backups.unshift({ path: `C:\\Users\\you\\AppData\\Local\\VictoryX\\backups\\saves-${Date.now()}-restore`, ago: 'just now', why: 'Before a restore', size: '3.1 MB', files: 12 });
+    st.backups.unshift({ path: `C:\\Users\\u\\AppData\\Local\\VictoryX\\backups\\saves-${Date.now()}-restore`, ago: 'just now', why: 'Before a restore', size: '3.1 MB', files: 12 });
     m.toast('Backup restored. The saves it replaced were backed up first.');
     return null;
   },
   tools_import_saves: () => { shellState.import_offer = true; return null; },
   tools_detect_again: (_, m) => { m.toast('Hardware read again.'); return null; },
   tools_memory_settings: (_, m) => { m.toast('(preview) Windows\' Performance Options open.', 'info'); return null; },
-  tools_shortcut: (_, m) => { m.toast('Desktop shortcut created: C:\\Users\\you\\Desktop\\ReVIve Game.lnk'); return null; },
+  tools_shortcut: (_, m) => { m.toast('Desktop shortcut created: C:\\Users\\u\\Desktop\\ReVIve Game.lnk'); return null; },
   tools_set_path: ({ id, value }) => { st.paths[id] = value || null; return null; },
   tools_pick_path: () => false,
   tools_set_extra: ({ text }) => { st.extra = text; return advanced(); },

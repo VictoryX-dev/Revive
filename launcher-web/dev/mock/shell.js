@@ -27,7 +27,7 @@ export default {
   guide_use_defaults: () => null,
   import_view: () => importState(),
   import_set_folder: ({ folder }) => { importFolder = folder; return importState(); },
-  import_pick_folder: () => { importFolder = 'C:\\Users\\you\\Downloads\\VictoryX-r6'; return importState(); },
+  import_pick_folder: () => { importFolder = 'C:\\Users\\u\\Downloads\\VictoryX-r6'; return importState(); },
   import_start: (_, m) => { m.toast('saves and settings imported: 14 files, 0.3 GB.'); shellState.import_offer = false; return { ...importState(), open: false }; },
   import_close: () => { shellState.import_offer = false; return null; },
 };

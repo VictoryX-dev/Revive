@@ -34,6 +34,6 @@ export default {
     };
   },
   help_open_link: ({ which }, m) => { m.toast(`(preview) The browser opens the ${which} link.`, 'info'); return null; },
-  help_zip_report: (_, m) => { m.toast('Report zip written: C:\\Users\\you\\AppData\\Local\\VictoryX\\reports\\revive-report-20261213T104000Z.zip'); return null; },
+  help_zip_report: (_, m) => { m.toast('Report zip written: C:\\Users\\u\\AppData\\Local\\VictoryX\\reports\\revive-report-20261213T104000Z.zip'); return null; },
   help_show_guide: () => { shellState.guide = true; return null; },
 };

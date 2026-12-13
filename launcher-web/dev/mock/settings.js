@@ -47,7 +47,7 @@ const cats = [
 cats.forEach((c) => { c.changes = [...c.main, ...c.more].filter((x) => x.marks.changed).length; });
 
 const hud = {
-  path: 'C:\\Users\\you\\AppData\\Local\\VictoryX\\game\\data\\7952987A\\menu_style.ini',
+  path: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\data\\7952987A\\menu_style.ini',
   custom: false,
   preview: { x: 15, y: 15, w: 272, h: 230, accent: '#ff1a27', opacity: 0.9, bar: false, anchor: 'top-left', header: true, accent_bar: true, widgets: ['FPS', 'Frame time', '1% low', 'Graph', 'VRAM'] },
   rows: [
@@ -87,6 +87,6 @@ export default {
   apply_profile: ({ name }, m) => { m.toast(`Recommended for this PC: 3 game settings changed (see Game settings); saved at the next Play. (${name})`); shellState.unsaved = 3; return view(); },
   revert_settings: () => { shellState.unsaved = 0; return view(); },
   reset_all_settings: (_, m) => { m.toast('Every setting is back to its default. Press Save to write the game settings.'); return view(); },
-  export_settings: (_, m) => { m.toast('Settings exported to C:\\Users\\you\\revive-settings.toml.'); return view(); },
+  export_settings: (_, m) => { m.toast('Settings exported to C:\\Users\\u\\revive-settings.toml.'); return view(); },
   import_settings: () => view(),
 };

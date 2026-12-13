@@ -1,7 +1,7 @@
 // Mock data for the warm-up page's commands (src/commands/warmup.rs), the same JSON shape.
 // `?first` in the URL: an empty cache (first start ahead); `?building`: the game builds now
 // (preview.html?building#warmup).
-const CACHE = 'C:\\Users\\Player\\AppData\\Local\\VictoryX\\cache';
+const CACHE = 'C:\\Users\\u\\AppData\\Local\\VictoryX\\cache';
 const q = location.search;
 const st = {
   filled: !q.includes('first') && !q.includes('building'),
@@ -46,7 +46,7 @@ export default {
     m.toast("Pipelines deleted: the next start compiles them all again (5-15 min, the counter at the top of the game's window).", 'ok');
     return view();
   },
-  warmup_pick_install: () => { st.install = 'C:\\Users\\Player\\Downloads\\larp-2026.11'; return view(); },
+  warmup_pick_install: () => { st.install = 'C:\\Users\\u\\Downloads\\larp-2026.11'; return view(); },
   warmup_set_install: ({ path }) => { st.install = path.trim(); return view(); },
   warmup_import: (_, m) => {
     st.copy = { what: 'the cache', counting: false, fraction: 0, text: '', current: '', done: false };
