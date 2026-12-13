@@ -156,8 +156,11 @@ fn unshared_interior_pages(
 /// reports the page missing and writes nothing), so each of the layer's
 /// kernel writers into title memory commits the pages first
 /// ([`ensure_committed`]): the title copies the layer carries out
-/// (`crate::host::copy_mapped` with a title destination) and the copies of
-/// what shaders wrote back into title memory (`crate::host::write_mapped`).
+/// (`crate::host::copy_mapped` with a title destination), the copies of
+/// what shaders wrote back into title memory (`crate::host::write_mapped`),
+/// and the runtime's file and storage reads into title memory
+/// (`crate::watch::kernel_write_begins`, from `vx-hle`'s file reads and
+/// DirectStorage requests).
 ///
 /// TEQUILA also gives back a buffer with initial data after its first
 /// upload; that is not done here: a later write lock that rewrites only
@@ -206,7 +209,8 @@ pub(crate) fn decommit_owned(start: usize) {
 
 /// A write lock over `[start, start + len)` is about to give the title its
 /// pointer, or the layer is about to write there through the kernel
-/// (`crate::host::copy_mapped`, `crate::host::write_mapped`), whose writes
+/// (`crate::host::copy_mapped`, `crate::host::write_mapped`,
+/// `crate::watch::kernel_write_begins`), whose writes
 /// do not fault into the heap's handler: every live allocation it meets
 /// whose pages were given back early ([`decommit_owned`]) is committed
 /// again, whole (the pages come back zero-filled, which is what they
@@ -599,6 +603,45 @@ mod tests {
             // SAFETY: as above.
             let now = unsafe { std::slice::from_raw_parts(b as *const u8, len) };
             assert_eq!(&now[0x4000..0x5000], &bytes[..]);
+            freeing(allocator, b);
+        });
+    }
+
+    /// The runtime's file reads into title memory (`vx-hle`'s `ReadFile`,
+    /// told by `crate::watch::kernel_write_begins`) write through the
+    /// kernel too: they land in an allocation given back early.
+    #[test]
+    fn file_reads_into_pages_given_back_early_land() {
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        with_heap(1 << 20, |base, allocator| {
+            let b = base + 0x10_000;
+            let len = 0x8000;
+            let bytes: Vec<u8> = (0..0x1000u32).map(|i| (i % 251) as u8 + 1).collect();
+            allocated(allocator, b, len);
+            decommit_owned(b);
+            assert!(!committed(b + 0x2000));
+            crate::watch::kernel_write_begins(b + 0x2000, bytes.len());
+            assert!(committed(b + 0x2000), "committed again before the kernel writes");
+            // The kernel's write, as a file read's: it does not fault.
+            let mut done = 0;
+            // SAFETY: our own process; `bytes` is readable and the
+            // destination committed read-write memory of `len` bytes.
+            let ok = unsafe {
+                ReadProcessMemory(
+                    GetCurrentProcess(),
+                    bytes.as_ptr().cast(),
+                    (b + 0x2000) as *mut _,
+                    bytes.len(),
+                    &mut done,
+                )
+            };
+            assert!(ok != 0 && done == bytes.len(), "the kernel's write lands");
+            crate::watch::kernel_wrote(b + 0x2000, bytes.len());
+            // SAFETY: B's pages, committed again above.
+            let now = unsafe { std::slice::from_raw_parts(b as *const u8, len) };
+            assert_eq!(&now[0x2000..0x3000], &bytes[..]);
+            assert!(now[..0x2000].iter().chain(&now[0x3000..]).all(|&x| x == 0));
             freeing(allocator, b);
         });
     }
