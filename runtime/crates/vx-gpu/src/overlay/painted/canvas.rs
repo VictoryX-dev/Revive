@@ -18,6 +18,9 @@ pub(crate) struct Canvas {
     pub face: Face,
     /// The layout's scale (pixels a reference unit): figures up to 21 units are drawn larger.
     pub k: f32,
+    /// Texts get a dark halo (only where there is no ground behind them: the text-only theme;
+    /// on a ground they are drawn flat).
+    pub halo: bool,
 }
 
 /// A text's face: Segoe UI, or Windows' own Bahnschrift, semibold and a little narrow (Segoe UI
@@ -31,6 +34,9 @@ pub(crate) enum Face {
     Impact,
     /// Segoe UI: the performance HUD's labels and values (the settings menu's body face).
     Segoe,
+    /// Segoe UI Semibold: the HUD's figures, values and small headings, as the launcher's (Segoe
+    /// UI where Windows has not got it).
+    SegoeSemibold,
 }
 
 impl Face {
@@ -41,6 +47,7 @@ impl Face {
             Face::Names => "Bahnschrift SemiBold Condensed",
             Face::Impact => "Impact",
             Face::Segoe => "Segoe UI",
+            Face::SegoeSemibold => "Segoe UI Semibold",
         }
     }
 }
@@ -59,6 +66,7 @@ impl Canvas {
             px: vec![0; (w * h * 4) as usize],
             face: Face::Plain,
             k: 1.0,
+            halo: false,
         }
     }
 
@@ -146,17 +154,21 @@ impl Canvas {
             0.0
         };
         let y0 = (y + lower).round() as i32;
-        // A dark halo first (below and to the right, and a lighter one on the other sides), so that
-        // small text reads over a bright picture and over a grey one (no backdrop).
+        // With no ground behind it, a dark halo first (below and to the right, and a lighter one on
+        // the other sides), so that small text reads over a bright picture and over a grey one.
         let off = (size / 14.0).round().max(1.0) as i32;
+        let shade = if self.halo { 1.0 } else { 0.0 };
         for (dx, dy, c, a) in [
-            (off, off, [0u8, 0, 0], 0.80 * alpha),
-            (off, 0, [0u8, 0, 0], 0.55 * alpha),
-            (0, off, [0u8, 0, 0], 0.55 * alpha),
-            (-off, 0, [0u8, 0, 0], 0.30 * alpha),
-            (0, -off, [0u8, 0, 0], 0.30 * alpha),
+            (off, off, [0u8, 0, 0], 0.80 * alpha * shade),
+            (off, 0, [0u8, 0, 0], 0.55 * alpha * shade),
+            (0, off, [0u8, 0, 0], 0.55 * alpha * shade),
+            (-off, 0, [0u8, 0, 0], 0.30 * alpha * shade),
+            (0, -off, [0u8, 0, 0], 0.30 * alpha * shade),
             (0, 0, color, alpha),
         ] {
+            if a <= 0.0 {
+                continue;
+            }
             for yy in 0..h {
                 for xx in 0..w {
                     let m = mask[(yy * w + xx) as usize];
@@ -195,7 +207,7 @@ fn tabular_in(face: Face, weight: i32) -> bool {
     match face {
         Face::Plain => weight == 600,
         Face::Names => false,
-        Face::Impact | Face::Segoe => true,
+        Face::Impact | Face::Segoe | Face::SegoeSemibold => true,
     }
 }
 
@@ -289,7 +301,15 @@ impl Gdi {
                 .insert(face, got.trim_end_matches('\0') == face.name());
         }
         let here = self.found.get(&face) == Some(&true);
-        self.face = if here { face } else { Face::Plain };
+        self.face = if here {
+            face
+        } else if face == Face::SegoeSemibold && self.found.get(&Face::Segoe) != Some(&false) {
+            // (Its regular weight, asked as the plain face is.)
+            self.choose(Face::Segoe);
+            return;
+        } else {
+            Face::Plain
+        };
     }
 
     fn font(&mut self, size: f32, weight: i32) {
