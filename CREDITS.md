@@ -77,7 +77,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   safety cap); the SIMD copy that writes only the changed bytes (`diff_copy_wb`), the direct
   uploads of buffer objects' and taken rings' copies in write-back L0 or `GPU_UPLOAD`
   memory, the packing of those copies in copy heaps, and the write watch's skip of pages not
-  written since a direct copy's last update. Each ported function says so in its doc comment.
+  written since a direct copy's last update; and the give-back of the pages only a taken
+  buffer created without initial data holds, at its creation, committed again before
+  anything writes there. Each ported function says so in its doc comment.
 
 ## Projects larp builds on (as larp credits them)
 

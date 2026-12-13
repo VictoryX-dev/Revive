@@ -1399,7 +1399,13 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
 /// it, a storage read and its decode into the destination): the guarded
 /// blocks are opened and nothing is told yet. [`kernel_wrote`] follows when
 /// the bytes are in.
+///
+/// The kernel's write does not fault into the write-combined heap's
+/// handler: pages given back early there (`crate::wcdemand::decommit_owned`)
+/// are committed again first, or the read would fail on them and the title
+/// would ask again for good. One atomic load while none was ever given back.
 pub fn kernel_write_begins(at: usize, len: usize) {
+    crate::wcdemand::ensure_committed(at, len);
     write_begins(at, len);
 }
 
