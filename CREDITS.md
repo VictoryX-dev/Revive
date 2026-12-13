@@ -78,7 +78,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
     the SIMD copy that writes only the changed bytes (`diff_copy_wb`), the direct uploads of
     buffer objects' and taken rings' copies in write-back L0 or `GPU_UPLOAD` memory, the
     packing of those copies in copy heaps, and the write watch's skip of pages not written
-    since a direct copy's last update.
+    since a direct copy's last update; and the give-back of the pages only a taken buffer
+    created without initial data holds, at its creation, committed again before anything
+    writes there.
   - In the launcher, AMD APUs on native Windows only: the budget formula of unified memory
     (`uma_budget_cap`, as the runtime's), from which the console profile and the stream
     budget are sized on such a PC instead of from the BIOS carveout, and Strix Halo's device
