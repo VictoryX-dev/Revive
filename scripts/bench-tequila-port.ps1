@@ -15,8 +15,11 @@
                     binary containers: it counts declarations, not calls).
                     -Disasm <dxc.exe> disassembles (`dxc -dumpbin`) a sample of -DisasmSample
                     dumped files per wave, the same file names in base and head (the names both
-                    trees dumped, sorted, every k-th), and counts the lines that call
-                    `@dx.op.rawBufferLoad` and the dwords those calls load (their masks' bits).
+                    trees dumped, sorted, spread evenly), and counts the lines that call
+                    `@dx.op.rawBufferLoad` and the components those calls load (their masks'
+                    bits: a component is 32 bits for the i32/f32 loads the translator emits).
+                    It throws when no file name is common to both trees, or when dxc fails on
+                    more than half of a tree's sample.
 
   Numbers from this script are NOT gameplay numbers. Evidence classes:
   "synthetic micro-benchmark" (micro) and "offline translate" (translate).
@@ -42,7 +45,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if ($Runs -lt 1) { throw '-Runs must be at least 1.' }
-if ($Disasm -ne '' -and -not (Test-Path -LiteralPath $Disasm)) { throw "-Disasm '$Disasm' does not exist." }
+if ($Disasm -ne '') {
+    if (-not (Test-Path -LiteralPath $Disasm -PathType Leaf)) { throw "-Disasm '$Disasm' is not a file." }
+    # (The full path: a relative one would be looked up on PATH by the call operator.)
+    $Disasm = (Resolve-Path -LiteralPath $Disasm).ProviderPath
+}
 if ($DisasmSample -lt 1) { throw '-DisasmSample must be at least 1.' }
 
 $repo = (& git -C $PSScriptRoot rev-parse --show-toplevel).Trim()
@@ -179,47 +186,60 @@ function Invoke-Quiet([string]$exe, [string[]]$exeArgs) {
     finally { $ErrorActionPreference = $prev }
 }
 
-# The file names both dump directories hold, sorted (ordinal), every k-th: at most $count.
+# The file names both dump directories hold, sorted (ordinal), at most $count of them spread
+# evenly (index floor(k * n / count)); and how many names only one of the two holds.
 function Get-DisasmSample([string]$baseDump, [string]$headDump, [int]$count) {
     $headNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
     foreach ($f in @(Get-ChildItem -LiteralPath $headDump -File -Filter '*.dxil')) { [void]$headNames.Add($f.Name) }
     $both = New-Object 'System.Collections.Generic.List[string]'
+    $onlyBase = 0
     foreach ($f in @(Get-ChildItem -LiteralPath $baseDump -File -Filter '*.dxil')) {
-        if ($headNames.Contains($f.Name)) { $both.Add($f.Name) }
+        if ($headNames.Contains($f.Name)) { $both.Add($f.Name) } else { $onlyBase++ }
     }
     $names = $both.ToArray()
     [Array]::Sort($names, [StringComparer]::Ordinal)
-    $step = [math]::Max(1, [math]::Floor($names.Count / $count))
+    $n = $names.Count
+    $take = [math]::Min($count, $n)
     $out = New-Object 'System.Collections.Generic.List[string]'
-    for ($i = 0; $i -lt $names.Count -and $out.Count -lt $count; $i += $step) { $out.Add($names[$i]) }
-    return , $out.ToArray()
+    for ($k = 0; $k -lt $take; $k++) { $out.Add($names[[int][math]::Floor([double]$k * $n / $take)]) }
+    return @{ names = $out.ToArray(); onlyBase = $onlyBase; onlyHead = $headNames.Count - $n }
 }
 
-# `dxc -dumpbin` of each sampled file: the lines that call `@dx.op.rawBufferLoad`, the dwords
-# they load (the bits of each call's mask, its `i8` argument) and the files dxc could not read.
-function Measure-RawLoads([string]$dump, [string[]]$names) {
-    $calls = 0; $dwords = 0; $failed = 0
+# `dxc -dumpbin` of each sampled file: the lines that call `@dx.op.rawBufferLoad`, the
+# components they load (the bits of each call's mask, its `i8` argument) and the files dxc
+# could not read. Throws when dxc fails on more than half of the sample (all of it included).
+function Measure-RawLoads([string]$dump, [string[]]$names, [int]$wave) {
+    $calls = 0; $components = 0; $failed = 0; $lastCode = $null
     foreach ($name in $names) {
         $prev = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
+        # (A call that does not start leaves $LASTEXITCODE as it was: $null is a failure.)
+        $global:LASTEXITCODE = $null
+        $lines = @()
         try {
             $lines = & $Disasm -dumpbin (Join-Path $dump $name) 2>$null
             $code = $LASTEXITCODE
         }
+        catch { $code = $null }
         finally { $ErrorActionPreference = $prev }
-        if ($code -ne 0) { $failed++; continue }
+        $lastCode = $code
+        if ($null -eq $code -or $code -ne 0) { $failed++; continue }
         foreach ($l in $lines) {
             $t = "$l"
             if ($t.Contains('call ') -and $t.Contains('@dx.op.rawBufferLoad')) {
                 $calls++
                 if ($t -match ',\s*i8\s+(-?\d+),\s*i32\s+-?\d+\)') {
                     $mask = [int]$Matches[1] -band 0xF
-                    for ($b = 0; $b -lt 4; $b++) { if (($mask -shr $b) -band 1) { $dwords++ } }
+                    for ($b = 0; $b -lt 4; $b++) { if (($mask -shr $b) -band 1) { $components++ } }
                 }
             }
         }
     }
-    return @{ calls = $calls; dwords = $dwords; failed = $failed; files = $names.Count }
+    if ($names.Count -gt 0 -and $failed * 2 -gt $names.Count) {
+        $shown = if ($null -eq $lastCode) { 'none (dxc did not start)' } else { "$lastCode" }
+        throw "dxc -dumpbin failed on $failed of $($names.Count) sampled file(s) in $dump (wave $wave); last exit code: $shown; dxc: $Disasm"
+    }
+    return @{ calls = $calls; components = $components; failed = $failed; files = $names.Count }
 }
 
 function Measure-Translate([string]$exe, [int]$wave, [string]$game, [string]$tree) {
@@ -307,10 +327,13 @@ function Invoke-Translate {
             try {
                 $h = Measure-Translate $headExe $wave $GamePath "head"
                 if ($Disasm -ne '') {
-                    $names = Get-DisasmSample $b.dump $h.dump $DisasmSample
+                    $sample = Get-DisasmSample $b.dump $h.dump $DisasmSample
+                    $names = $sample.names
+                    Write-Host "[translate] wave ${wave}: $($sample.onlyBase) dumped file name(s) only in base, $($sample.onlyHead) only in head"
+                    if ($names.Count -eq 0) { throw "no dumped file name is common to base and head at wave $wave" }
                     Write-Host "[translate] disassembling $($names.Count) file(s) per tree, wave $wave"
-                    $rb = Measure-RawLoads $b.dump $names
-                    $rh = Measure-RawLoads $h.dump $names
+                    $rb = Measure-RawLoads $b.dump $names $wave
+                    $rh = Measure-RawLoads $h.dump $names $wave
                 }
             }
             finally {
@@ -325,10 +348,10 @@ function Invoke-Translate {
                 [void]$sb.AppendLine("| $wave | count of '$op' | $($b.ops[$op]) | $($h.ops[$op]) | $(Format-Delta $b.ops[$op] $h.ops[$op]) |")
             }
             if ($Disasm -ne '') {
-                $sample = "sample of $($rb.files) file(s)"
-                [void]$sb.AppendLine("| $wave | rawBufferLoad calls ($sample) | $($rb.calls) | $($rh.calls) | $(Format-Delta $rb.calls $rh.calls) |")
-                [void]$sb.AppendLine("| $wave | rawBufferLoad dwords ($sample) | $($rb.dwords) | $($rh.dwords) | $(Format-Delta $rb.dwords $rh.dwords) |")
-                [void]$sb.AppendLine("| $wave | files dxc could not read ($sample) | $($rb.failed) | $($rh.failed) | |")
+                $sampleNote = "sample of $($rb.files) file(s)"
+                [void]$sb.AppendLine("| $wave | rawBufferLoad calls ($sampleNote) | $($rb.calls) | $($rh.calls) | $(Format-Delta $rb.calls $rh.calls) |")
+                [void]$sb.AppendLine("| $wave | rawBufferLoad components ($sampleNote) | $($rb.components) | $($rh.components) | $(Format-Delta $rb.components $rh.components) |")
+                [void]$sb.AppendLine("| $wave | files dxc could not read ($sampleNote) | $($rb.failed) | $($rh.failed) | |")
             }
         }
     }
