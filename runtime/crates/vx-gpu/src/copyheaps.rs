@@ -27,8 +27,13 @@
 //! `ownedslab` or committed allocation as before. A copy that cannot be
 //! placed falls back to committed allocation too.
 //!
-//! Lock order: [`FILLING`] is taken with no lock of `crate::shadow`'s held,
-//! and under it only the host device is called, to make a heap.
+//! On a UMA host (`crate::host::wb_uploads`) copies the CPU maps for good
+//! are packed the same way into heaps of their own memory, one being filled
+//! per kind ([`buffer_wb_l0`], [`buffer_gpu_upload`]).
+//!
+//! Lock order: [`FILLING`] (and each kind's) is taken with no lock of
+//! `crate::shadow`'s held, and under it only the host device is called, to
+//! make a heap.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -84,6 +89,11 @@ struct Filling {
 }
 
 static FILLING: Mutex<Option<Filling>> = Mutex::new(None);
+/// The heap being filled of `CUSTOM` write-back `L0` memory the CPU maps
+/// ([`buffer_wb_l0`]).
+static FILLING_WB_L0: Mutex<Option<Filling>> = Mutex::new(None);
+/// The heap being filled of `GPU_UPLOAD` memory ([`buffer_gpu_upload`]).
+static FILLING_GPU_UPLOAD: Mutex<Option<Filling>> = Mutex::new(None);
 
 /// Copies placed in heaps here, heaps made, and copies made committed for a
 /// place refused.
@@ -132,6 +142,88 @@ pub(crate) fn buffer(size: u64, make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID
         None => REFUSED.fetch_add(1, Relaxed),
     };
     placed
+}
+
+/// [`buffer`], in a heap shared with other copies of `CUSTOM` write-back
+/// `L0` memory (`crate::host::Host::buffer_wb_l0_heap`), for a UMA host's
+/// copies the CPU maps for good and diff-copies into (`crate::shadow`):
+/// four 64 KiB copies to a 256 KiB heap rather than an allocation each.
+/// Ported from neon-agi/tequila `3b383a4`.
+pub(crate) fn buffer_wb_l0(
+    size: u64,
+    make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>,
+) -> Option<ID3D12Resource> {
+    buffer_in(
+        &FILLING_WB_L0,
+        size,
+        make,
+        |h, pool, bytes| h.buffer_wb_l0_heap(pool, bytes),
+        "small WB L0 host copies, a heap of them",
+    )
+}
+
+/// [`buffer`], in a heap shared with other copies of `GPU_UPLOAD` memory
+/// (`crate::host::Host::buffer_gpu_upload_heap`), for a UMA host's copies
+/// the CPU maps for good and only writes (`crate::shadow`).
+/// Ported from neon-agi/tequila `3b383a4`.
+pub(crate) fn buffer_gpu_upload(
+    size: u64,
+    make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>,
+) -> Option<ID3D12Resource> {
+    buffer_in(
+        &FILLING_GPU_UPLOAD,
+        size,
+        make,
+        |h, pool, bytes| h.buffer_gpu_upload_heap(pool, bytes),
+        "small GPU_UPLOAD host copies, a heap of them",
+    )
+}
+
+/// [`buffer`] with the heap being filled `filling`, whose new heaps
+/// `heap` makes and are named `name`.
+fn buffer_in(
+    filling: &Mutex<Option<Filling>>,
+    size: u64,
+    make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>,
+    heap: impl FnOnce(&crate::host::Host, Pool, u64) -> Option<ID3D12Heap>,
+    name: &'static str,
+) -> Option<ID3D12Resource> {
+    if !packed(size) || !crate::cardmem::pack_copies() {
+        return None;
+    }
+    let placed = place_in(filling, size, heap, name)
+        .and_then(|(heap, offset)| make(&heap, offset).filter(|buffer| hold(buffer, &heap)));
+    match placed {
+        Some(_) => PLACED.fetch_add(1, Relaxed),
+        None => REFUSED.fetch_add(1, Relaxed),
+    };
+    placed
+}
+
+/// [`place`] in the heap being filled `filling`, a new heap made by `heap`
+/// where it has no room.
+fn place_in(
+    filling: &Mutex<Option<Filling>>,
+    size: u64,
+    heap: impl FnOnce(&crate::host::Host, Pool, u64) -> Option<ID3D12Heap>,
+    name: &'static str,
+) -> Option<(ID3D12Heap, u64)> {
+    let mut filling = filling.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = filling.as_mut()
+        && let Some(offset) = f.cutter.cut(size)
+    {
+        return Some((f.heap.clone(), offset));
+    }
+    let heap = heap(crate::host::host()?, Pool::Copies, SLAB)?;
+    crate::host::name(&heap, || name.to_owned());
+    HEAPS.fetch_add(1, Relaxed);
+    let mut cutter = Cutter::default();
+    let offset = cutter.cut(size)?;
+    *filling = Some(Filling {
+        heap: heap.clone(),
+        cutter,
+    });
+    Some((heap, offset))
 }
 
 /// Copies placed, heaps made and places refused, since the start (for the

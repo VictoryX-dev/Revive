@@ -451,6 +451,47 @@ fn overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec
     v
 }
 
+/// Inline storage for a single overlapping final range (the common steady-state
+/// case in [`refresh`]) so 1-hit refreshes avoid allocating a `Vec`.
+///
+/// Ported from neon-agi/tequila `3b383a4`.
+enum SmallFinals {
+    One(Arc<Final>),
+    Many(Vec<Arc<Final>>),
+}
+
+impl SmallFinals {
+    #[inline]
+    fn as_slice(&self) -> &[Arc<Final>] {
+        match self {
+            SmallFinals::One(f) => std::slice::from_ref(f),
+            SmallFinals::Many(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Like [`overlapping`] (same ranges, same order), but without a heap
+/// allocation when 0 or 1 range overlaps; `None` if none does or `from >= to`.
+///
+/// Ported from neon-agi/tequila `3b383a4`.
+fn overlapping_small(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Option<SmallFinals> {
+    if from >= to {
+        return None;
+    }
+    // Ranges do not overlap, so their ends rise with their starts.
+    let mut iter = map.range(..to).rev().take_while(|(_, f)| f.end > from);
+    let first = iter.next()?.1.clone();
+    let Some((_, second)) = iter.next() else {
+        return Some(SmallFinals::One(first));
+    };
+    let mut v = Vec::with_capacity(4);
+    v.push(first);
+    v.push(second.clone());
+    v.extend(iter.map(|(_, f)| f.clone()));
+    v.reverse();
+    Some(SmallFinals::Many(v))
+}
+
 /// Whether the byte at `at` lies in a final range of `class`.
 #[inline]
 pub(crate) fn in_class(class: Class, at: usize) -> bool {
@@ -621,16 +662,22 @@ impl Held {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `[a, b)` of `f` is in the copy now, at `f`'s generation.
-    fn mark(&self, f: &Final, a: usize, b: usize) {
+    /// Every `(a, b, f)` slice of `uploaded` is in the copy now, at `f`'s
+    /// generation: one lock for the lot, intervals merged in place. Marking
+    /// them one at a time gives the same map.
+    ///
+    /// Ported from neon-agi/tequila `3b383a4`.
+    fn mark_batch(&self, uploaded: &[(usize, usize, &Arc<Final>)]) {
         let mut held = self.lock();
-        let entry = held.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
-        if entry.0 != f.generation {
-            // Another generation took the entry meanwhile: what was copied
-            // here is not its bytes.
-            return;
+        for &(a, b, f) in uploaded {
+            let entry = held.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
+            if entry.0 != f.generation {
+                // Another generation took the entry meanwhile: what was copied
+                // here is not its bytes.
+                continue;
+            }
+            merge_interval(&mut entry.1, a, b);
         }
-        merge_interval(&mut entry.1, a, b);
     }
 
     /// Diagnostics: how many bytes of `[a, b)` of `f` the copy holds at
@@ -640,7 +687,9 @@ impl Held {
         let held = self.lock();
         match held.get(&f.start) {
             Some((generation, parts)) if *generation == f.generation => {
-                (b - a) - missing(parts, a, b).iter().map(|r| r.1 - r.0).sum::<usize>()
+                let mut absent = 0usize;
+                for_each_missing(parts, a, b, |x, y| absent += y - x);
+                (b - a) - absent
             }
             _ => 0,
         }
@@ -680,9 +729,22 @@ fn merge_interval(parts: &mut Vec<(usize, usize)>, a: usize, b: usize) {
     parts.truncate(write + 1);
 }
 
-/// `[a, b)` without `parts` (in order, apart).
-fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+/// Calls `emit(x, y)` for each part of `[a, b)` not covered by `parts` (in
+/// order, apart), in order, without allocating.
+///
+/// Ported from neon-agi/tequila `3b383a4`.
+#[inline]
+fn for_each_missing(parts: &[(usize, usize)], a: usize, b: usize, mut emit: impl FnMut(usize, usize)) {
+    if a >= b {
+        return;
+    }
+    // Common steady-state hit: a single held part covers `[a, b)`.
+    if let [(x, y)] = parts
+        && *x <= a
+        && b <= *y
+    {
+        return;
+    }
     let mut at = a;
     for &(x, y) in parts {
         if y <= at {
@@ -692,17 +754,16 @@ fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> 
             break;
         }
         if x > at {
-            out.push((at, x));
+            emit(at, x);
         }
         at = at.max(y);
         if at >= b {
-            break;
+            return;
         }
     }
     if at < b {
-        out.push((at, b));
+        emit(at, b);
     }
-    out
 }
 
 /// Which reader brings a host copy up to date ([`refresh`]).
@@ -724,6 +785,13 @@ pub(crate) enum Path {
 /// in order, for the caller to bring up to date as before, and what `copy`
 /// returned in all. `None` if no final range meets `[from, to)`: nothing
 /// was done.
+///
+/// Only the entries of `held` inside `[from, to)` are looked at (those of
+/// ranges no longer final go), not the whole map; the one-range case
+/// allocates nothing for the ranges found. The copied parts are marked in
+/// `held` after all the copies, under one lock, so a concurrent refresh of
+/// the same copy may copy a part again meanwhile: harmless, a final range's
+/// bytes are final. Ported from neon-agi/tequila `3b383a4`.
 pub(crate) fn refresh(
     held: &Held,
     from: usize,
@@ -734,10 +802,8 @@ pub(crate) fn refresh(
     if !touches(from, to) {
         return None;
     }
-    let finals = overlapping(&finals().map, from, to);
-    if finals.is_empty() {
-        return None;
-    }
+    let found = overlapping_small(&finals().map, from, to)?;
+    let finals = found.as_slice();
     let mut plain = Vec::new();
     let mut upload: Vec<(usize, usize, &Arc<Final>)> = Vec::new();
     #[cfg(feature = "diagnostics")]
@@ -747,30 +813,54 @@ pub(crate) fn refresh(
     {
         let mut h = held.lock();
         // Entries of ranges no longer final, inside what is asked: gone.
-        h.retain(|&start, (generation, _)| {
-            !(from <= start && start < to)
-                || finals.iter().any(|f| f.start == start && f.generation == *generation)
-        });
+        // Only `from..to` of the map is walked, and `finals` (in address
+        // order) is searched by start, instead of scanning the whole map for
+        // each.
+        let mut stale_first: Option<usize> = None;
+        let mut stale_rest: Vec<usize> = Vec::new();
+        for (&start, &(generation, _)) in h.range(from..to) {
+            let live = finals
+                .binary_search_by_key(&start, |f| f.start)
+                .is_ok_and(|idx| finals[idx].generation == generation);
+            if !live {
+                if stale_first.is_none() {
+                    stale_first = Some(start);
+                } else {
+                    stale_rest.push(start);
+                }
+            }
+        }
+        if let Some(first) = stale_first {
+            h.remove(&first);
+            for start in stale_rest {
+                h.remove(&start);
+            }
+        }
         let mut at = from;
-        for f in &finals {
+        for f in finals {
             let (a, b) = (f.start.max(from), f.end.min(to));
             if at < a {
                 plain.push((at, a));
             }
             let entry = h.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
             if entry.0 != f.generation {
-                *entry = (f.generation, Vec::new());
+                entry.0 = f.generation;
+                entry.1.clear();
             }
-            let wanted = missing(&entry.1, a, b);
             #[cfg(feature = "diagnostics")]
-            {
-                let taking: usize = wanted.iter().map(|r| r.1 - r.0).sum();
-                if taking < b - a {
-                    skipped[f.class as usize] += b - a - taking;
-                    passed.push(f);
+            let mut taking = 0usize;
+            for_each_missing(&entry.1, a, b, |x, y| {
+                #[cfg(feature = "diagnostics")]
+                {
+                    taking += y - x;
                 }
+                upload.push((x, y, f));
+            });
+            #[cfg(feature = "diagnostics")]
+            if taking < b - a {
+                skipped[f.class as usize] += b - a - taking;
+                passed.push(f);
             }
-            upload.extend(wanted.into_iter().map(|(x, y)| (x, y, f)));
             at = b;
         }
         if at < to {
@@ -778,20 +868,24 @@ pub(crate) fn refresh(
         }
     }
     let mut copied = 0;
-    for &(a, b, f) in &upload {
-        copied += copy(a, b);
-        held.mark(f, a, b);
-        #[cfg(feature = "diagnostics")]
-        {
-            counts::uploaded(f.class, path, b - a);
-            check::taken(f);
+    if !upload.is_empty() {
+        for &(a, b, f) in &upload {
+            copied += copy(a, b);
+            #[cfg(feature = "diagnostics")]
+            {
+                counts::uploaded(f.class, path, b - a);
+                check::taken(f);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = f;
         }
+        held.mark_batch(&upload);
     }
     #[cfg(feature = "diagnostics")]
     {
         let nothing_else = upload.is_empty() && plain.is_empty();
         let mut met = [false; CLASSES];
-        for f in &finals {
+        for f in finals {
             met[f.class as usize] = true;
         }
         for class in [Class::Streamed, Class::WcHeap] {
@@ -1623,5 +1717,558 @@ mod tests {
             new_dt.as_secs_f64() * 1e3,
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
+        let probes_total = (threads * iters) as f64;
+        println!("BENCH finals_probe/old/monolithic_span {:.2} ns", old_dt.as_secs_f64() * 1e9 / probes_total);
+        println!("BENCH finals_probe/new/per_class_seqlock {:.2} ns", new_dt.as_secs_f64() * 1e9 / probes_total);
+    }
+
+    /// Serialises the tests that make and end ranges in the global finals map.
+    /// They own the address bases 0x5_0000_0000, 0x6_0000_0000, 0x7_0000_0000,
+    /// 0x7_8000_0000 and 0x7_c000_0000 (each with its span): no other test may
+    /// call `make`/`end` (or reach them through `written`) over those ranges.
+    static REFRESH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    type HeldMap = BTreeMap<usize, (u64, Vec<(usize, usize)>)>;
+
+    /// The implementation `refresh` replaced (whole-map `retain`, allocating
+    /// `missing`, one `mark` per copied part), kept verbatim as the oracle for
+    /// the equivalence tests and the A/B benchmark.
+    fn old_mark(held: &Held, f: &Final, a: usize, b: usize) {
+        let mut held = held.lock();
+        let entry = held.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
+        if entry.0 != f.generation {
+            return;
+        }
+        merge_interval(&mut entry.1, a, b);
+    }
+
+    fn old_missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut at = a;
+        for &(x, y) in parts {
+            if y <= at {
+                continue;
+            }
+            if x >= b {
+                break;
+            }
+            if x > at {
+                out.push((at, x));
+            }
+            at = at.max(y);
+            if at >= b {
+                break;
+            }
+        }
+        if at < b {
+            out.push((at, b));
+        }
+        out
+    }
+
+    fn old_refresh(
+        held: &Held,
+        from: usize,
+        to: usize,
+        mut copy: impl FnMut(usize, usize) -> usize,
+    ) -> Option<(Vec<(usize, usize)>, usize)> {
+        if !touches(from, to) {
+            return None;
+        }
+        let finals = overlapping(&finals().map, from, to);
+        if finals.is_empty() {
+            return None;
+        }
+        let mut plain = Vec::new();
+        let mut upload: Vec<(usize, usize, &Arc<Final>)> = Vec::new();
+        {
+            let mut h = held.lock();
+            h.retain(|&start, (generation, _)| {
+                !(from <= start && start < to)
+                    || finals.iter().any(|f| f.start == start && f.generation == *generation)
+            });
+            let mut at = from;
+            for f in &finals {
+                let (a, b) = (f.start.max(from), f.end.min(to));
+                if at < a {
+                    plain.push((at, a));
+                }
+                let entry = h.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
+                if entry.0 != f.generation {
+                    *entry = (f.generation, Vec::new());
+                }
+                let wanted = old_missing(&entry.1, a, b);
+                upload.extend(wanted.into_iter().map(|(x, y)| (x, y, f)));
+                at = b;
+            }
+            if at < to {
+                plain.push((at, to));
+            }
+        }
+        let mut copied = 0;
+        for &(a, b, f) in &upload {
+            copied += copy(a, b);
+            old_mark(held, f, a, b);
+        }
+        Some((plain, copied))
+    }
+
+    fn snapshot(held: &Held) -> HeldMap {
+        held.lock().clone()
+    }
+
+    struct Xorshift(u64);
+
+    impl Xorshift {
+        fn next(&mut self) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as usize
+        }
+    }
+
+    #[test]
+    fn for_each_missing_matches_allocating_reference() {
+        fn collect(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> {
+            let mut out = Vec::new();
+            for_each_missing(parts, a, b, |x, y| out.push((x, y)));
+            out
+        }
+
+        assert_eq!(collect(&[], 10, 10), vec![]);
+        assert_eq!(collect(&[], 20, 10), vec![]);
+        assert_eq!(collect(&[], 10, 50), vec![(10, 50)]);
+        assert_eq!(collect(&[(10, 50)], 10, 50), vec![]);
+        assert_eq!(collect(&[(0, 100)], 10, 50), vec![]);
+        assert_eq!(collect(&[(0, 20)], 10, 50), vec![(20, 50)]);
+        assert_eq!(collect(&[(30, 60)], 10, 50), vec![(10, 30)]);
+        assert_eq!(collect(&[(20, 40)], 10, 50), vec![(10, 20), (40, 50)]);
+        assert_eq!(
+            collect(&[(0, 5), (15, 25), (35, 45), (60, 70)], 10, 50),
+            vec![(10, 15), (25, 35), (45, 50)]
+        );
+        assert_eq!(collect(&[(10, 30), (30, 50)], 10, 50), vec![]);
+
+        // Randomised against the allocating reference, over sorted, apart parts.
+        let mut rng = Xorshift(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..2_000 {
+            let mut parts: Vec<(usize, usize)> = Vec::new();
+            for _ in 0..rng.next() % 6 {
+                let a = (rng.next() % 40) * 4;
+                let b = a + (1 + rng.next() % 6) * 4;
+                merge_interval(&mut parts, a, b);
+            }
+            let a = (rng.next() % 50) * 4;
+            let b = (rng.next() % 50) * 4;
+            let mut got = Vec::new();
+            for_each_missing(&parts, a, b, |x, y| got.push((x, y)));
+            let want = if a < b { old_missing(&parts, a, b) } else { Vec::new() };
+            assert_eq!(got, want, "parts {parts:?} asked [{a}, {b})");
+        }
+    }
+
+    #[test]
+    fn mark_batch_matches_sequential_marks_and_skips_other_generations() {
+        let f1 = make_final(Class::WcHeap, 0x1000, 0x5000, 0x1000, 7);
+        let f2 = make_final(Class::WcHeap, 0x8000, 0x9000, 0x8000, 8);
+        let f1_other = make_final(Class::WcHeap, 0x1000, 0x5000, 0x1000, 9);
+
+        // A single-element batch is the single `mark`.
+        let one = Held::default();
+        let seq = Held::default();
+        one.mark_batch(&[(0x1000, 0x2000, &f1)]);
+        old_mark(&seq, &f1, 0x1000, 0x2000);
+        assert_eq!(snapshot(&one), snapshot(&seq));
+
+        // Overlapping, adjacent, nested, disjoint and out-of-order parts of two
+        // ranges, then a part of another generation of the first (skipped).
+        let batch = [
+            (0x3000, 0x4000, &f1),
+            (0x1800, 0x3000, &f1),
+            (0x8000, 0x8400, &f2),
+            (0x1200, 0x1400, &f1),
+            (0x8400, 0x8800, &f2),
+            (0x4800, 0x5000, &f1),
+            (0x2000, 0x2800, &f1_other),
+        ];
+        for &(a, b, f) in &batch {
+            old_mark(&seq, f, a, b);
+        }
+        one.mark_batch(&batch);
+        assert_eq!(snapshot(&one), snapshot(&seq));
+        let held = one.lock();
+        assert_eq!(held[&0x1000], (7, vec![(0x1000, 0x4000), (0x4800, 0x5000)]));
+        assert_eq!(held[&0x8000], (8, vec![(0x8000, 0x8800)]));
+        drop(held);
+
+        let empty = Held::default();
+        empty.mark_batch(&[]);
+        assert!(snapshot(&empty).is_empty());
+    }
+
+    /// Property test: random sequences of final-range changes (new ranges that
+    /// replace what they overlap, ended ranges, re-made ranges with fresh
+    /// generations) interleaved with refreshes of random windows. The new
+    /// `refresh` and the old one run over the same final ranges with their own
+    /// `Held`; every returned value, every `copy` call and the whole `Held` map
+    /// must agree after each step.
+    #[test]
+    fn refresh_matches_old_implementation_on_random_sequences() {
+        let _serial = REFRESH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = 0x7_0000_0000usize;
+        const UNIT: usize = 0x100;
+        const SLOTS: usize = 48;
+        let span_end = base + (SLOTS + 8) * UNIT;
+        let mut rng = Xorshift(0x2545_f491_4f6c_dd1d);
+        let mut refreshes = 0usize;
+        let mut hits = 0usize;
+        // Branch coverage of what the new code does differently: a refresh
+        // that copies several parts (so `mark_batch` marks several), and one
+        // that drops several stale entries (`stale_first` and `stale_rest`).
+        let (mut max_copies, mut multi_copy) = (0usize, 0usize);
+        let (mut max_stale, mut multi_stale) = (0usize, 0usize);
+
+        for case in 0..300 {
+            end(base, span_end, Ended::Released);
+            let (new_held, old_held) = (Held::default(), Held::default());
+            let class_of = |r: usize| if r.is_multiple_of(5) { Class::Streamed } else { Class::WcHeap };
+            // Some cases start from empty finals and an empty `Held`.
+            let mut steps = 12 + rng.next() % 40;
+            if case % 10 == 0 {
+                steps = 3;
+            }
+            for _ in 0..steps {
+                match rng.next() % 8 {
+                    0..=2 => {
+                        // Overlapping / nested / adjacent via random slot grid.
+                        let a = base + (rng.next() % SLOTS) * UNIT;
+                        let b = a + (1 + rng.next() % 6) * UNIT;
+                        let c = class_of(rng.next());
+                        make(c, a, b, a, "prop");
+                    }
+                    3 => {
+                        let a = base + (rng.next() % SLOTS) * UNIT;
+                        let b = a + (1 + rng.next() % 8) * UNIT;
+                        end(a, b, Ended::Released);
+                    }
+                    _ => {
+                        // Window ends fall mid-range as well as on boundaries.
+                        let from = base + (rng.next() % (SLOTS + 4)) * UNIT + (rng.next() % 3) * (UNIT / 4);
+                        let len = (rng.next() % 10) * UNIT + (rng.next() % 3) * (UNIT / 4);
+                        let to = from + len;
+                        let (mut calls_new, mut calls_old) = (Vec::new(), Vec::new());
+                        // `copy` counts fewer bytes than asked now and then.
+                        let skew = rng.next() % 3;
+                        let before = snapshot(&new_held);
+                        let got = refresh(&new_held, from, to, Path::Refresh, |a, b| {
+                            calls_new.push((a, b));
+                            (b - a).saturating_sub(skew)
+                        });
+                        let want = old_refresh(&old_held, from, to, |a, b| {
+                            calls_old.push((a, b));
+                            (b - a).saturating_sub(skew)
+                        });
+                        assert_eq!(got, want, "case {case}: refresh [{from:#x}, {to:#x})");
+                        assert_eq!(calls_new, calls_old, "case {case}: copies [{from:#x}, {to:#x})");
+                        assert_eq!(snapshot(&new_held), snapshot(&old_held), "case {case}: held [{from:#x}, {to:#x})");
+                        refreshes += 1;
+                        hits += usize::from(got.is_some());
+                        max_copies = max_copies.max(calls_new.len());
+                        multi_copy += usize::from(calls_new.len() > 1);
+                        let after = snapshot(&new_held);
+                        let dropped = before.keys().filter(|k| !after.contains_key(k)).count();
+                        max_stale = max_stale.max(dropped);
+                        multi_stale += usize::from(dropped > 1);
+                    }
+                }
+            }
+            // A final sweep over everything, and an empty and a reversed window.
+            for (from, to) in [(base, span_end), (base + UNIT, base + UNIT), (base + 4 * UNIT, base + UNIT)] {
+                let got = refresh(&new_held, from, to, Path::BySize, |a, b| b - a);
+                let want = old_refresh(&old_held, from, to, |a, b| b - a);
+                assert_eq!(got, want, "case {case}: sweep [{from:#x}, {to:#x})");
+                assert_eq!(snapshot(&new_held), snapshot(&old_held), "case {case}: held after sweep");
+            }
+        }
+        end(base, span_end, Ended::Released);
+        assert!(refreshes > 1_000 && hits > 300, "the generator must exercise refreshes ({refreshes}, {hits} hits)");
+        assert!(
+            max_copies > 1 && multi_copy >= 5,
+            "mark_batch with several parts not exercised (max {max_copies}, {multi_copy} refreshes)"
+        );
+        assert!(
+            max_stale > 1 && multi_stale >= 5,
+            "stale_rest eviction not exercised (max {max_stale}, {multi_stale} refreshes)"
+        );
+        eprintln!("coverage: copies max {max_copies} ({multi_copy}x >1), stale max {max_stale} ({multi_stale}x >1)");
+    }
+
+    #[test]
+    fn refresh_matches_old_on_fixed_layouts() {
+        let _serial = REFRESH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = 0x7_8000_0000usize;
+        let layouts: [&[(usize, usize)]; 5] = [
+            &[],
+            &[(0x1000, 0x3000)],
+            // Adjacent, nested windows below.
+            &[(0x1000, 0x2000), (0x2000, 0x3000), (0x3000, 0x4000)],
+            // Disjoint with gaps.
+            &[(0x1000, 0x2000), (0x4000, 0x5000), (0x7000, 0x8000)],
+            // Many small ranges.
+            &[(0x0, 0x400), (0x400, 0x800), (0xa00, 0xc00), (0xc00, 0x1000), (0x2000, 0x2100)],
+        ];
+        let windows = [
+            (0x0usize, 0x9000usize),
+            (0x1000, 0x3000),
+            (0x1800, 0x2800),
+            (0x2000, 0x2000),
+            (0x500, 0x700),
+            (0x3fff, 0x4001),
+            (0x0, 0x1),
+            (0x7800, 0x9000),
+            (0x1000, 0x1001),
+        ];
+        for (i, layout) in layouts.iter().enumerate() {
+            end(base, base + 0x10000, Ended::Released);
+            for &(a, b) in *layout {
+                make(Class::WcHeap, base + a, base + b, base + a, "fixed");
+            }
+            let (new_held, old_held) = (Held::default(), Held::default());
+            // Twice over every window (cold, then warm), then every window as a
+            // second pass against the state the first left.
+            for pass in 0..2 {
+                for &(from, to) in &windows {
+                    let (mut cn, mut co) = (Vec::new(), Vec::new());
+                    let got = refresh(&new_held, base + from, base + to, Path::Refresh, |a, b| {
+                        cn.push((a, b));
+                        b - a
+                    });
+                    let want = old_refresh(&old_held, base + from, base + to, |a, b| {
+                        co.push((a, b));
+                        b - a
+                    });
+                    assert_eq!(got, want, "layout {i} pass {pass} [{from:#x}, {to:#x})");
+                    assert_eq!(cn, co);
+                    assert_eq!(snapshot(&new_held), snapshot(&old_held));
+                }
+            }
+        }
+        end(base, base + 0x10000, Ended::Released);
+    }
+
+    #[test]
+    fn refresh_scoped_eviction_and_batch_mark_preserve_outside_entries() {
+        let _serial = REFRESH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = 0x5_0000_0000usize;
+        end(base, base + 0x2_0000, Ended::Released);
+
+        let g1 = make(Class::WcHeap, base + 0x1000, base + 0x3000, base, "t1");
+        let _g2 = make(Class::WcHeap, base + 0x5000, base + 0x7000, base, "t2");
+        let _g_out = make(Class::WcHeap, base + 0x1_0000, base + 0x1_2000, base + 0x1_0000, "out");
+
+        let held = Held::default();
+        // Warm the outside range first: eviction must never drop entries outside [from, to).
+        let (plain_out, copied_out) =
+            refresh(&held, base + 0x1_0000, base + 0x1_2000, Path::Refresh, |a, b| b - a).unwrap();
+        assert!(plain_out.is_empty());
+        assert_eq!(copied_out, 0x2000);
+
+        // First refresh spanning plain gaps and two final ranges copies both.
+        let mut copied_ranges = Vec::new();
+        let (plain, copied) = refresh(&held, base, base + 0x8000, Path::Refresh, |a, b| {
+            copied_ranges.push((a, b));
+            b - a
+        })
+        .unwrap();
+        assert_eq!(plain, vec![(base, base + 0x1000), (base + 0x3000, base + 0x5000), (base + 0x7000, base + 0x8000)]);
+        assert_eq!(copied_ranges, vec![(base + 0x1000, base + 0x3000), (base + 0x5000, base + 0x7000)]);
+        assert_eq!(copied, 0x4000);
+
+        // Second refresh is a steady-state hit: nothing copied.
+        let (plain2, copied2) = refresh(&held, base, base + 0x8000, Path::Refresh, |_, _| {
+            panic!("already held ranges must not be re-copied")
+        })
+        .unwrap();
+        assert_eq!(plain2, plain);
+        assert_eq!(copied2, 0);
+
+        // End the first range and replace the second with a new generation: the
+        // stale entry for the first goes, the second restarts at its new
+        // generation, and the outside entry stays.
+        end(base + 0x1000, base + 0x3000, Ended::Released);
+        let g2_new = make(Class::WcHeap, base + 0x5000, base + 0x7000, base, "t2-new");
+        assert_ne!(g1, g2_new);
+
+        let mut copied3 = Vec::new();
+        let (plain3, bytes3) = refresh(&held, base, base + 0x8000, Path::Refresh, |a, b| {
+            copied3.push((a, b));
+            b - a
+        })
+        .unwrap();
+        assert_eq!(plain3, vec![(base, base + 0x5000), (base + 0x7000, base + 0x8000)]);
+        assert_eq!(copied3, vec![(base + 0x5000, base + 0x7000)]);
+        assert_eq!(bytes3, 0x2000);
+
+        {
+            let h = held.lock();
+            assert!(!h.contains_key(&(base + 0x1000)), "ended entry inside [from, to) must be evicted");
+            assert_eq!(h.get(&(base + 0x5000)).map(|e| e.0), Some(g2_new));
+            assert!(h.contains_key(&(base + 0x1_0000)), "entry outside [from, to) must be preserved");
+        }
+
+        let (_, c_out2) = refresh(&held, base + 0x1_0000, base + 0x1_2000, Path::Refresh, |_, _| {
+            panic!("outside entry should remain cached")
+        })
+        .unwrap();
+        assert_eq!(c_out2, 0);
+
+        end(base, base + 0x2_0000, Ended::Released);
+    }
+
+    /// A refresh whose window excludes a stale entry's start leaves it alone
+    /// (the old whole-map `retain` did too: only starts in `[from, to)` go).
+    #[test]
+    fn refresh_keeps_stale_entries_outside_the_window() {
+        let _serial = REFRESH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = 0x7_c000_0000usize;
+        end(base, base + 0x10000, Ended::Released);
+        make(Class::WcHeap, base, base + 0x1000, base, "a");
+        make(Class::WcHeap, base + 0x4000, base + 0x5000, base + 0x4000, "b");
+        let (new_held, old_held) = (Held::default(), Held::default());
+        for h in [&new_held, &old_held] {
+            h.lock().insert(base + 0x2000, (1, vec![(base + 0x2000, base + 0x2100)]));
+        }
+        let got = refresh(&new_held, base, base + 0x1000, Path::Refresh, |a, b| b - a);
+        let want = old_refresh(&old_held, base, base + 0x1000, |a, b| b - a);
+        assert_eq!(got, want);
+        assert_eq!(snapshot(&new_held), snapshot(&old_held));
+        assert!(new_held.lock().contains_key(&(base + 0x2000)));
+        // A window that takes in the stale start drops it, in both.
+        let got = refresh(&new_held, base, base + 0x5000, Path::Refresh, |a, b| b - a);
+        let want = old_refresh(&old_held, base, base + 0x5000, |a, b| b - a);
+        assert_eq!(got, want);
+        assert_eq!(snapshot(&new_held), snapshot(&old_held));
+        assert!(!new_held.lock().contains_key(&(base + 0x2000)));
+        end(base, base + 0x10000, Ended::Released);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_finals_refresh_scoped_vs_retain() {
+        use std::time::Instant;
+
+        let _serial = REFRESH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = 0x6_0000_0000usize;
+        let count = 2_000usize;
+        end(base, base + count * 0x2000, Ended::Released);
+        for i in 0..count {
+            let a = base + i * 0x2000;
+            make(Class::WcHeap, a, a + 0x1000, a, "bench");
+        }
+
+        let iters = 20_000usize;
+        let report = |case: &str, old: std::time::Duration, new: std::time::Duration| {
+            eprintln!(
+                "finals_refresh {case}: old={:.2} ms new={:.2} ms speedup={:.2}x",
+                old.as_secs_f64() * 1e3,
+                new.as_secs_f64() * 1e3,
+                old.as_secs_f64() / new.as_secs_f64()
+            );
+            println!("BENCH finals_refresh/old/{case} {:.1} ns", old.as_secs_f64() * 1e9 / iters as f64);
+            println!("BENCH finals_refresh/new/{case} {:.1} ns", new.as_secs_f64() * 1e9 / iters as f64);
+        };
+        let mut sink = 0usize;
+
+        // Steady-state hit: one final range, held in a 2000-entry map.
+        let (held_new, held_old) = (Held::default(), Held::default());
+        for i in 0..count {
+            let a = base + i * 0x2000;
+            let _ = refresh(&held_new, a, a + 0x1000, Path::Refresh, |x, y| y - x);
+            let _ = old_refresh(&held_old, a, a + 0x1000, |x, y| y - x);
+        }
+        let t = Instant::now();
+        for i in 0..iters {
+            let a = base + (i % count) * 0x2000;
+            if let Some((p, c)) = old_refresh(&held_old, a, a + 0x1000, |x, y| y - x) {
+                sink = sink.wrapping_add(p.len() + c);
+            }
+        }
+        let old = t.elapsed();
+        let t = Instant::now();
+        for i in 0..iters {
+            let a = base + (i % count) * 0x2000;
+            if let Some((p, c)) = refresh(&held_new, a, a + 0x1000, Path::Refresh, |x, y| y - x) {
+                sink = sink.wrapping_add(p.len() + c);
+            }
+        }
+        report("hit_1_final_2000_held", old, t.elapsed());
+
+        // Steady-state hit over 8 final ranges (and the plain gaps between).
+        let t = Instant::now();
+        for i in 0..iters {
+            let a = base + (i % (count - 8)) * 0x2000;
+            if let Some((p, c)) = old_refresh(&held_old, a, a + 8 * 0x2000, |x, y| y - x) {
+                sink = sink.wrapping_add(p.len() + c);
+            }
+        }
+        let old = t.elapsed();
+        let t = Instant::now();
+        for i in 0..iters {
+            let a = base + (i % (count - 8)) * 0x2000;
+            if let Some((p, c)) = refresh(&held_new, a, a + 8 * 0x2000, Path::Refresh, |x, y| y - x) {
+                sink = sink.wrapping_add(p.len() + c);
+            }
+        }
+        report("hit_8_finals_2000_held", old, t.elapsed());
+
+        // Cold: every call copies its range (a fresh `Held` per sweep of the map).
+        let t = Instant::now();
+        let mut done = 0;
+        while done < iters {
+            let held = Held::default();
+            for i in 0..count.min(iters - done) {
+                let a = base + i * 0x2000;
+                if let Some((p, c)) = old_refresh(&held, a, a + 0x1000, |x, y| y - x) {
+                    sink = sink.wrapping_add(p.len() + c);
+                }
+                done += 1;
+            }
+        }
+        let old = t.elapsed();
+        let t = Instant::now();
+        let mut done = 0;
+        while done < iters {
+            let held = Held::default();
+            for i in 0..count.min(iters - done) {
+                let a = base + i * 0x2000;
+                if let Some((p, c)) = refresh(&held, a, a + 0x1000, Path::Refresh, |x, y| y - x) {
+                    sink = sink.wrapping_add(p.len() + c);
+                }
+                done += 1;
+            }
+        }
+        report("cold_copy_1_final", old, t.elapsed());
+
+        // Miss: a window with no final range in it.
+        let t = Instant::now();
+        for i in 0..iters {
+            let a = base + (i % count) * 0x2000 + 0x1000;
+            if let Some((p, c)) = old_refresh(&held_old, a, a + 0x800, |x, y| y - x) {
+                sink = sink.wrapping_add(p.len() + c);
+            }
+        }
+        let old = t.elapsed();
+        let t = Instant::now();
+        for i in 0..iters {
+            let a = base + (i % count) * 0x2000 + 0x1000;
+            if let Some((p, c)) = refresh(&held_new, a, a + 0x800, Path::Refresh, |x, y| y - x) {
+                sink = sink.wrapping_add(p.len() + c);
+            }
+        }
+        report("miss_no_final", old, t.elapsed());
+
+        std::hint::black_box(sink);
+        end(base, base + count * 0x2000, Ended::Released);
     }
 }
