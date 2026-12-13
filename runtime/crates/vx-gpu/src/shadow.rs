@@ -4792,8 +4792,8 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 /// first upload is not queued and [`OWNED_SENDS`] is free. What of `made`
 /// is not used stays in it, for the caller to drop with no lock held.
 ///
-/// The one place the two locks nest, in this order. Nothing done under
-/// [`OWNED_SENDS`] takes the table's lock, waits for a thread that holds
+/// One of two places locks nest under the table's write lock, in this
+/// order. Nothing done under [`OWNED_SENDS`] takes the table's lock, waits for a thread that holds
 /// it, or makes memory on the host: the cut from upload memory made
 /// already, the store of the copy with what goes with it (the buffer
 /// object's first use, the readback's note of its copy, the staged views'
@@ -4804,6 +4804,20 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 /// find waits for, is held while this waits for an upload under way on
 /// another thread (a cut and a read of title memory), at a copy's first use
 /// only; this copy's own bytes are read with the table let go.
+///
+/// The other: a direct copy's first upload of up to [`DIRECT_FIRST_MOST`]
+/// bytes ([`lookup`]) is written under the table's write lock, and a direct
+/// taken buffer's takes its `Shadow::direct_lock` there
+/// ([`direct_taken_upload`]), so the table's lock nests over `direct_lock`
+/// too, in that order. Deliberate, as tequila does it (neon-agi/tequila
+/// `3b383a4`), so a close on another thread comes after the first bytes;
+/// and only on an AMD APU, the one host whose copies are direct
+/// (`crate::host::wb_uploads`). The copy is new and not yet in the table, so
+/// no other thread holds its `direct_lock`; nothing done under
+/// `direct_lock` takes the table's lock or [`OWNED_SENDS`] (it reads title
+/// memory, asks the write watch, writes the mapping and counts). Its cost:
+/// the table's write lock is held while up to 512 KiB of title memory is
+/// read and compared, at a direct copy's first use only.
 fn first_sends(
     len: u64,
     made: &mut Option<crate::staging::Made>,
