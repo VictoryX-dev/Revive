@@ -597,9 +597,19 @@ impl AtomicPageBits {
 // PageU64 (single-writer 64 KiB page -> u64 map for `watch::Journal::written`)
 // ---------------------------------------------------------------------------
 
+const CHUNK_PAGES: usize = 32;
+const CHUNK_SHIFT: usize = 5;
+const L2_CHUNKS: usize = L2_LEN / CHUNK_PAGES;
+const _: () = assert!(L2_CHUNKS == 64);
+
 struct U64Leaf {
     present: [u64; L2_WORDS],
     values: [u64; L2_LEN],
+    /// Bit `c` is set when any page in 2 MiB chunk `c` (`[c*32 .. (c+1)*32)`)
+    /// has been noted in `values`; `chunk_marks[c]` holds the monotonic note
+    /// counter of the latest write in that chunk (`cold_skip`).
+    chunk_present: u64,
+    chunk_marks: [u64; L2_CHUNKS],
 }
 
 type U64L1 = [Option<Box<U64Leaf>>; L1_LEN];
@@ -608,6 +618,8 @@ type U64L0 = [Option<Box<U64L1>>; L0_LEN];
 pub(crate) struct PageU64 {
     root: Option<Box<U64L0>>,
     overflow: BTreeMap<usize, u64>,
+    overflow_marks: BTreeMap<usize, u64>,
+    notes: u64,
 }
 
 impl PageU64 {
@@ -615,13 +627,18 @@ impl PageU64 {
         Self {
             root: None,
             overflow: BTreeMap::new(),
+            overflow_marks: BTreeMap::new(),
+            notes: 0,
         }
     }
 
     #[inline]
     pub(crate) fn insert(&mut self, page: usize, value: u64) {
+        self.notes += 1;
+        let mark = self.notes;
         if page >= MAX_PAGE {
             self.overflow.insert(page, value);
+            self.overflow_marks.insert(page >> CHUNK_SHIFT, mark);
             return;
         }
         let (i0, i1, w, b) = split(page);
@@ -631,10 +648,62 @@ impl PageU64 {
             Box::new(U64Leaf {
                 present: [0u64; L2_WORDS],
                 values: [0u64; L2_LEN],
+                chunk_present: 0,
+                chunk_marks: [0u64; L2_CHUNKS],
             })
         });
+        let idx = page & (L2_LEN - 1);
         leaf.present[w] |= 1u64 << b;
-        leaf.values[page & (L2_LEN - 1)] = value;
+        leaf.values[idx] = value;
+        let c = idx >> CHUNK_SHIFT;
+        leaf.chunk_present |= 1u64 << c;
+        leaf.chunk_marks[c] = mark;
+    }
+
+    /// Appends `(chunk, mark)` pairs in ascending chunk order for every 2 MiB
+    /// chunk overlapping page range `[first, last)` that has ever been noted.
+    pub(crate) fn collect_chunk_marks(&self, first: usize, last: usize, out: &mut Vec<(usize, u64)>) {
+        if first >= last {
+            return;
+        }
+        let first_chunk = first >> CHUNK_SHIFT;
+        let last_chunk = last.div_ceil(CHUNK_PAGES);
+        let max_fast_chunk = MAX_PAGE >> CHUNK_SHIFT;
+        let fast_end = last_chunk.min(max_fast_chunk);
+        let mut c = first_chunk;
+        if let Some(root) = self.root.as_deref() {
+            while c < fast_end {
+                let p = c << CHUNK_SHIFT;
+                let i0 = p >> L0_SHIFT;
+                let Some(l1) = root[i0].as_deref() else {
+                    c = (((i0 + 1) << L0_SHIFT) >> CHUNK_SHIFT).min(fast_end);
+                    continue;
+                };
+                let i1 = (p >> L1_SHIFT) & (L1_LEN - 1);
+                let Some(leaf) = l1[i1].as_deref() else {
+                    c = ((((p >> L1_SHIFT) + 1) << L1_SHIFT) >> CHUNK_SHIFT).min(fast_end);
+                    continue;
+                };
+                let leaf_chunk_base = ((p >> L1_SHIFT) << L1_SHIFT) >> CHUNK_SHIFT;
+                let leaf_chunk_end = (leaf_chunk_base + L2_CHUNKS).min(fast_end);
+                let lo = c - leaf_chunk_base;
+                let hi = leaf_chunk_end - leaf_chunk_base;
+                let mut bits = leaf.chunk_present & word_mask(lo, hi);
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    out.push((leaf_chunk_base + bit, leaf.chunk_marks[bit]));
+                    bits &= bits - 1;
+                }
+                c = leaf_chunk_end;
+            }
+        } else {
+            c = fast_end;
+        }
+        if c < last_chunk && !self.overflow_marks.is_empty() {
+            for (&chunk, &mark) in self.overflow_marks.range(c..last_chunk) {
+                out.push((chunk, mark));
+            }
+        }
     }
 
     /// Collects all `(page, value)` pairs in `[first, last)` in ascending page order.
