@@ -162,7 +162,7 @@ struct Memory {
 /// processor's times at the last, the smoothed figures and the last minute's memory.
 #[derive(Default)]
 pub(super) struct Taker {
-    presents: Option<(Instant, u64)>,
+    presents: Option<(Instant, super::super::perf::PresentCount)>,
     cpu: Option<[u64; 3]>,
     /// fps, frame time, shown fps, GPU busy, GPU ms, CPU load, CPU ms.
     smooth: [Option<f32>; 7],
@@ -210,9 +210,9 @@ impl Taker {
         s.generation = (if each > 1 { each } else { 0 }, name);
         let shown = match (each > 1, streamline, self.presents) {
             (true, true, _) => s.rates.fps.map(|f| f * each as f32),
-            (true, false, Some((at, count))) if now > at && presents >= count => {
-                Some((presents - count) as f32 / now.duration_since(at).as_secs_f32())
-            }
+            (true, false, Some((at, count))) if now > at => presents
+                .since(count)
+                .map(|delta| delta as f32 / now.duration_since(at).as_secs_f32()),
             _ => None,
         };
         self.presents = Some((now, presents));
