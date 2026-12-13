@@ -1,2 +1,4 @@
 /target
 /icons
+# Written by tauri-build at every build (schemas for the capability files): not source.
+/gen
