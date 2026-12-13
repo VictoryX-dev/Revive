@@ -39,6 +39,14 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 
 ## What's new
 
+> **Liquid-glass launcher, two front ends:** the desktop launcher has been redesigned around a sidebar (Play, Warm-up, Mods, Settings, Tools, Help & about), a search over every setting (**Ctrl+K**), a launch bar with **PLAY / CLOSE GAME** that says in plain words why the game can't start and how to fix it, and translucent glass panels over a background picture.
+> - **`launcher/`** (egui, `revive.exe`): the same design drawn natively, with the brand banner, frosted sidebar, run history, mods folder management, automatic save backups before every launch and settings export/import.
+> - **`launcher-web/`** (🟡 experimental, Tauri 2 + WebView2): the same pages and the same Rust logic behind an HTML/CSS front end, with real backdrop blur, a looping video background, a command palette and animated controls. Every animation and the video pause while the game runs, while the window is minimised or unfocused, and after 30 s idle, so it costs nothing in game. It writes exactly the same `launcher.toml`, start options and files as the egui launcher.
+
+> **Modern performance HUD and F10 menu:** the F9 HUD has a new look: a large frame-rate figure, a thin frame-time line graph that marks hitches, paired figures in two columns (1% / 0.1% lows, CPU / GPU), slim VRAM and RAM bars, a single warning line only when something needs attention, and darker glass panels with flat text that stay readable over bright scenes. 🔵 The HUD panel is also painted about three times faster than before (standard preset at 1080p: 2.8 ms → 1.0 ms per redraw), because its glass ground and the scaled banner are worked out once and reused. The F10 menu uses the same glass panels, the brand banner and a description pane for the selected option. Every preset, position, scale and theme option is unchanged; the game's own image is not touched.
+
+> **Fewer streaming hitches:** 🟢 texture and buffer uploads on the copy queue no longer wait behind the host queues' work by default (`VICTORYX_PIECES_COPY_UNORDERED=0` restores the ordering). In A/B runs on the reference system this gave 8–12% higher average frame rates and cut the total hitch time of the benchmark route from about 3.6 s to 0.6 s.
+
 > **VictoryX is now Project ReVIve:** new name, logo and look across the launcher (`revive.exe`), the runtime (`revive-runtime.exe`), the installer (`ReVIve-AMD-….msi`) and the in-game menus. Your saves, settings and shader cache stay where they were (`%LOCALAPPDATA%\VictoryX`), every `VICTORYX_*` switch keeps working, and installing the ReVIve `.msi` upgrades an installed VictoryX in place.
 
 > **New performance HUD (F9):** the in-game panel rebuilt in the same black-and-red look, with presets (minimal, compact, standard, detailed, benchmark, custom; Shift+F9 cycles them), nine screen positions with offset and scale, themes, a frame-time bar graph that marks hitches, hitches per minute, frame-pacing quality, memory changes over the last minute and warning badges (VRAM near budget, pipelines compiling). Every option is in F10 and in the launcher's Game settings.
@@ -181,6 +189,7 @@ No game files are ever stored in this repository. The runtime refuses to write g
 The codebase is split into two independent Cargo workspaces plus the WiX MSI project:
 - **`runtime/`**: ten `vx-*` library crates and the `victory` front end (`revive-runtime.exe`), plus `shaders/replace/`, `locales/`, and `runtime/docs/`.
 - **`launcher/`**: the Windows desktop launcher (`revive.exe`, `eframe`/`egui`).
+- **`launcher-web/`**: the experimental web-UI launcher (Tauri 2, WebView2) that shares `launcher/`'s logic modules; see [launcher-web/CONTRACT.md](launcher-web/CONTRACT.md).
 - **`packaging/msi/`**: the WiX Toolset v5 project (`ReVIve.wixproj`) that builds the standard Windows Installer (`.msi`).
 
 *See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full crate map and subsystem breakdown.*
@@ -197,7 +206,9 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for full details.
 - [x] Redesigned black/red/white launcher: game poster, Best preset, Recommended for my PC, Fix Problems, report zip
 - [x] Native Windows Installer (`.msi`) and automatic in-launcher GitHub updates
 - [x] Automated development pre-releases on every merge to `main`
-- [ ] Fewer traversal streaming hitches
+- [x] Liquid-glass launcher redesign (egui) and an experimental web-UI launcher (Tauri 2)
+- [x] Modern F9 performance HUD and F10 menu look
+- [ ] Fewer traversal streaming hitches (copy-queue ordering off by default is a first step)
 - [ ] Validation on NVIDIA GPUs and Intel CPUs
 - [ ] Automated GPU hardware regression fixtures
 
@@ -213,6 +224,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for full details.
 | [docs/BUILDING.md](docs/BUILDING.md) | Prerequisites, Cargo profiles, replacement shaders, `.msi`/`.zip` packaging |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Contributor workflow, CI checks and caching, restricted-content scanning |
 | [launcher/README.md](launcher/README.md) | Desktop launcher architecture, pages, CLI flags, and self-update flow |
+| [launcher-web/CONTRACT.md](launcher-web/CONTRACT.md) | Web-UI launcher layout, page modules, Tauri commands, browser preview on mock data |
 | [runtime/docs/](runtime/docs/) | Full `VICTORYX_*` reference, controls and input, benchmark harness details |
 | [CHANGELOG.md](CHANGELOG.md) | Release and milestone history |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to propose changes, run checks, and submit pull requests |
@@ -267,7 +279,13 @@ cargo build --release --locked -p victory
 # Desktop launcher (revive.exe)
 cd ..\launcher
 cargo build --release --locked
+
+# Experimental web-UI launcher (also revive.exe; needs the WebView2 runtime, built into Windows 11)
+cd ..\launcher-web
+cargo build --release --locked
 ```
+
+The web launcher's pages can also be opened in a normal browser on mock data (`launcher-web/dev/preview.html`, see [launcher-web/CONTRACT.md](launcher-web/CONTRACT.md)).
 
 Run local CI checks before opening a pull request:
 

@@ -7,6 +7,12 @@ binary             ^runtime/crates/vx-formats/src/bcpack-tables\.bin$
 # Project ReVIve's emblem and banner, and the emblem's raw RGBA bitmaps the launcher draws its
 # logo and builds its executable icon from (launcher/src/mark.rs, launcher/build.rs).
 binary             ^assets/revive-(?:logo\.png|banner\.jpg)$|^assets/raw/revive-logo-(?:96|256)\.rgba$
+# The redesigned launchers' and overlay's own artwork: the banner (PNG, and the raw RGBA bitmap
+# the HUD and menu draw, runtime/crates/vx-gpu/src/overlay/brand.rs), the launcher window's
+# background picture (launcher/src/theme.rs), and launcher-web's copies of them plus its
+# looping background video (launcher-web/frontend/assets).
+binary             ^assets/(?:revive-banner\.png|launcher-background\.jpg)$|^assets/raw/revive-banner-96\.rgba$
+binary             ^launcher-web/frontend/assets/(?:revive-banner\.png|background\.jpg|background-loop\.webm)$
 
 # Inside a package: our own executables and the source archive are binaries by nature
 # (still scanned for embedded paths); AMD's and Microsoft's signed files are shipped unchanged.

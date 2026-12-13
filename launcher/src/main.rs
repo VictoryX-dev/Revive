@@ -2,6 +2,7 @@
 //! `--launch` and `--play` run headless.
 
 mod app;
+mod bundle;
 mod extra;
 /// The runtime's settings table, compiled from its own source (it has no
 /// dependencies): the Game settings tab is always the runtime's list.
@@ -20,11 +21,14 @@ mod hud;
 mod hud_config;
 mod hw;
 mod mark;
+mod mods;
 mod problems;
 mod process;
 mod profile;
 mod recommend;
 mod report;
+mod runs;
+mod saves;
 mod session;
 mod settings;
 mod shortcut;
