@@ -27,13 +27,14 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::ops::{Deref, DerefMut};
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use vx_formats::bcpack::{self, Tables};
 use vx_gpu::mips::Destination;
 
 mod destinations;
+mod inflate_cache;
 mod io;
 mod stats;
 mod store;
@@ -159,7 +160,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    static NEXT_FILE_GENERATION: AtomicU64 = AtomicU64::new(1);
+    let generation = NEXT_FILE_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id, generation });
     put(out, file)
 }
 
@@ -300,6 +303,9 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// Monotonic per-open generation so closed/reopened files at the same
+    /// address cannot alias in [`inflate_cache`].
+    generation: u64,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -1348,6 +1354,16 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
+    if let Some(result) = inflate_cache::serve(request) {
+        let data = result?;
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                out[..data.len()].copy_from_slice(&data);
+                Ok(data.len())
+            })
+        })?;
+        return Ok(Served::Decoded);
+    }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
@@ -1502,6 +1518,28 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     stats::timed(Phase::Read, || read_from(request, out))
 }
 
+/// The waits between reads that Windows refused for want of a resource, in ms.
+/// Adapted from `iceboerg00/larp-amd` (GPL-3.0-or-later).
+const RETRY_WAITS: [u64; 8] = [2, 5, 10, 20, 50, 100, 300, 1000];
+
+/// `ERROR_NO_SYSTEM_RESOURCES` (1450), `ERROR_NONPAGED_SYSTEM_RESOURCES` (1451),
+/// `ERROR_PAGED_SYSTEM_RESOURCES` (1452), `ERROR_WORKING_SET_QUOTA` (1453),
+/// `ERROR_COMMITMENT_LIMIT` (1455), `ERROR_NOT_ENOUGH_MEMORY` (8),
+/// `ERROR_OUTOFMEMORY` (14): a read that may succeed a moment later.
+fn transient_read_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(8 | 14 | 1450 | 1451 | 1452 | 1453 | 1455))
+}
+
+fn note_retried_read(error: &std::io::Error) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            %error,
+            "dstorage: Windows refused a read for want of a resource; retrying after a short wait (said once)"
+        );
+    }
+}
+
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
@@ -1513,7 +1551,20 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .file;
-    io::read_exact_at(file, out, request.offset).map_err(|error| from_win32(&error))
+    let mut waited = 0;
+    loop {
+        match io::read_exact_at(file, out, request.offset) {
+            Ok(()) => return Ok(()),
+            // Windows transiently out of a kernel resource (seen on PCs short of
+            // memory as ERROR_NO_SYSTEM_RESOURCES = 1450): wait and retry.
+            Err(error) if transient_read_error(&error) && waited < RETRY_WAITS.len() => {
+                note_retried_read(&error);
+                std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
+                waited += 1;
+            }
+            Err(error) => return Err(from_win32(&error)),
+        }
+    }
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -2204,5 +2255,14 @@ mod queue_tests {
         READ_SCRATCH.with(|c| {
             assert!(c.borrow().capacity() <= SCRATCH_RETAIN_MAX);
         });
+    }
+
+    #[test]
+    fn transient_win32_resource_errors_are_retried() {
+        for code in [8, 14, 1450, 1451, 1452, 1453, 1455] {
+            assert!(transient_read_error(&std::io::Error::from_raw_os_error(code)));
+        }
+        assert!(!transient_read_error(&std::io::Error::from_raw_os_error(2)));
+        assert!(!transient_read_error(&std::io::Error::from_raw_os_error(5)));
     }
 }
