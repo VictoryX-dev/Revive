@@ -4,7 +4,7 @@
 #   scripts\ci.ps1 -Step clippy             # cargo clippy -D warnings on the gated packages
 #   scripts\ci.ps1 -Step test               # cargo test --workspace (CPU and WARP tests)
 #   scripts\ci.ps1 -Step test-diagnostics   # the same with --all-features, one thread
-#   scripts\ci.ps1 -Step launcher           # the launcher: build and tests
+#   scripts\ci.ps1 -Step launcher           # both launchers (launcher/, launcher-web/): build and tests
 #
 # What is gated and which tests are skipped come from .github/ci-exceptions.psd1
 # (the one exception file); each run prints them. GPU hardware fixtures are
@@ -122,8 +122,14 @@ switch ($Step) {
         $code = Invoke-Cargo 'runtime' "cargo test --workspace --all-features --locked --no-fail-fast -- --test-threads=1 $skip"
     }
     'launcher' {
-        $code = Invoke-Cargo 'launcher' 'cargo build --locked'
-        if ($code -eq 0) { $code = Invoke-Cargo 'launcher' 'cargo test --locked --no-fail-fast' }
+        # launcher-web compiles launcher/'s modules through #[path], so a launcher change can
+        # break it; both are built and tested here.
+        $code = 0
+        foreach ($dir in 'launcher', 'launcher-web') {
+            $c = Invoke-Cargo $dir 'cargo build --locked'
+            if ($c -eq 0) { $c = Invoke-Cargo $dir 'cargo test --locked --no-fail-fast' }
+            if ($c -ne 0 -and $code -eq 0) { $code = $c }
+        }
     }
 }
 Write-Host "scripts\ci.ps1 -Step ${Step}: exit $code (log: $log)"
