@@ -60,6 +60,18 @@ which licence. Nothing listed here is presented as ReVIve's own.
 - **Authors of the commits taken** (git authors and co-authors): larp-amd-fix,
   laranjeirajulianoo, oloStar1337, Yoshi-233 and the contributors named in each commit.
 
+## Optimisations from tequila
+
+- **Project:** tequila, a larp fork, https://github.com/neon-agi/tequila, by **neon-agi**;
+  commit 3b383a4.
+- **Licence:** GPL-3.0-or-later.
+- **What was taken** (ported, output bit-identical for every input): the f32 value-range
+  analyses of the bitcode optimiser in `vx-shader` (whether a value is finite, non-negative
+  or never zero, and a bound on its size) and the folds they allow: `fcmp oeq x, 0` where
+  `x` is never zero, and the zero tests of `legacy_mul` where they cannot change its value.
+  Only the cases exact under every denormal mode were taken; tequila's `host_fast` cases
+  were left out. Each ported function says so in its doc comment.
+
 
 ## Projects larp builds on (as larp credits them)
 
