@@ -158,13 +158,27 @@ function Build-Victory([string]$tree) {
     return $exe
 }
 
-function Measure-Translate([string]$exe, [int]$wave, [string]$game) {
+# Runs a native command with stderr discarded; Stop would turn any stderr line into a
+# terminating error in Windows PowerShell 5.1. Returns the exit code.
+function Invoke-Quiet([string]$exe, [string[]]$exeArgs) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $exe @exeArgs 2>&1 | Out-Null
+        return $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $prev }
+}
+
+function Measure-Translate([string]$exe, [int]$wave, [string]$game, [string]$tree) {
     $env:VICTORYX_HOST_MAX_WAVE = "$wave"
     $env:VICTORYX_EMIT_DUMP = $null
     Remove-Item Env:VICTORYX_EMIT_DUMP -ErrorAction SilentlyContinue
     $times = New-Object System.Collections.Generic.List[double]
     for ($i = 1; $i -le $Runs; $i++) {
-        $t = Measure-Command { & $exe translate --jobs 8 $game 2>&1 | Out-Null }
+        $code = 0
+        $t = Measure-Command { $code = Invoke-Quiet $exe @('translate', '--jobs', '8', $game) }
+        if ($code -ne 0) { throw "translate failed (exit $code) for $tree tree, wave $wave, timed run $i." }
         $times.Add($t.TotalSeconds)
     }
     # One more run with the dump on, to count the emitted DXIL.
@@ -172,7 +186,8 @@ function Measure-Translate([string]$exe, [int]$wave, [string]$game) {
     New-Item -ItemType Directory -Path $dump | Out-Null
     try {
         $env:VICTORYX_EMIT_DUMP = $dump
-        & $exe translate --jobs 8 --list $game 2>&1 | Out-Null
+        $code = Invoke-Quiet $exe @('translate', '--jobs', '8', '--list', $game)
+        if ($code -ne 0) { throw "translate --list failed (exit $code) for $tree tree, wave $wave, dump run." }
         $files = @(Get-ChildItem -Path $dump -File -Filter '*.dxil')
         $bytes = ($files | Measure-Object -Property Length -Sum).Sum
         if ($null -eq $bytes) { $bytes = 0 }
@@ -231,8 +246,8 @@ function Invoke-Translate {
     $saved = $env:VICTORYX_HOST_MAX_WAVE
     try {
         foreach ($wave in 32, 64) {
-            $b = Measure-Translate $baseExe $wave $GamePath
-            $h = Measure-Translate $headExe $wave $GamePath
+            $b = Measure-Translate $baseExe $wave $GamePath "base"
+            $h = Measure-Translate $headExe $wave $GamePath "head"
             [void]$sb.AppendLine("| $wave | wall time median (s) | $(Format-Num $b.median) | $(Format-Num $h.median) | $(Format-Delta $b.median $h.median) |")
             [void]$sb.AppendLine("| $wave | DXIL bytes | $($b.bytes) | $($h.bytes) | $(Format-Delta $b.bytes $h.bytes) |")
             [void]$sb.AppendLine("| $wave | DXIL files | $($b.files) | $($h.files) | $(Format-Delta $b.files $h.files) |")
