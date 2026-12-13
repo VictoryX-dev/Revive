@@ -45,6 +45,12 @@
 //!   the side (the console compiler's tail merging) is copied into each block
 //!   that branches to it, so every path runs its own copy. Ported from
 //!   `Edynu/larp-amd-rdna` (`8043e27b`, `8e709ff4`, `fe091163`, `ef5c6921`).
+//! - [`LICM`]: invariant host-table, constant-buffer, handle, read-only buffer
+//!   and integer address work inside a loop is moved to the loop's preheader
+//!   ([`Module::hoist_loop_invariants`]). Its own bit, apart from [`FIXED`],
+//!   so it can be measured alone: what it moves is live across the whole
+//!   loop, and the driver's compiler often keeps uniform values in vector
+//!   registers. `VICTORYX_SHADER_OPT=767` is the default without it.
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORYX_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -76,18 +82,26 @@ pub const FIXED: u32 = 64;
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// A block that only jumps on is left out ([`Module::forward`]), in compute
-/// programs. On by default ([`ALL`]); `VICTORYX_SHADER_OPT=639` leaves it out
-/// (`127` leaves out both it and [`TAILS`]).
+/// programs. On by default ([`ALL`]); `VICTORYX_SHADER_OPT=1663` leaves it out
+/// (`1151` leaves out both it and [`TAILS`]).
 pub const JUMPS: u32 = 128;
 /// Not a pass: run [`JUMPS`] in programs of every stage, not only compute.
 pub const JUMPS_ALL: u32 = 256;
 /// A join entered from the side inside a loop is copied into each block that
 /// branches to it ([`Module::tails`]), in programs of every stage, after
-/// [`DEAD`] and [`JUMPS`]. On by default ([`ALL`]); `VICTORYX_SHADER_OPT=255`
+/// [`DEAD`] and [`JUMPS`]. On by default ([`ALL`]); `VICTORYX_SHADER_OPT=1279`
 /// leaves it out.
 pub const TAILS: u32 = 512;
+/// Loop-invariant work moved to the loop's preheader
+/// ([`Module::hoist_loop_invariants`]), at most [`MAX_HOIST_PER_LOOP`] values a
+/// loop. Before this bit it ran with [`FIXED`]. On by default ([`ALL`]);
+/// `VICTORYX_SHADER_OPT=767` (the default before this bit) leaves it out.
+pub const LICM: u32 = 1024;
+/// The most values [`LICM`] moves out of one loop, over every round of
+/// [`Module::optimise`] together.
+const MAX_HOIST_PER_LOOP: usize = 96;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | JUMPS | TAILS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | JUMPS | TAILS | LICM;
 /// The passes that run when `VICTORYX_SHADER_OPT` names none.
 pub const ALL: u32 = MODULE | FIRST;
 /// Every pass bit `VICTORYX_SHADER_OPT` accepts.
@@ -491,7 +505,11 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | LICM) != 0 {
+            // How many values [`LICM`] has moved out of each loop (by its
+            // header), over all rounds: the rounds keep the blocks' numbers
+            // (only [`Self::tails`], after them, adds blocks).
+            let mut hoisted: FxHashMap<usize, usize> = FxHashMap::default();
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -505,8 +523,8 @@ impl Module {
                     changed |= self.prune();
                     changed |= self.fold_uniform_wave_reads();
                 }
-                if passes & FIXED != 0 {
-                    changed |= self.hoist_loop_invariants();
+                if passes & LICM != 0 {
+                    changed |= self.hoist_loop_invariants(&mut hoisted);
                 }
                 if !changed {
                     break;
@@ -1515,7 +1533,7 @@ impl Module {
         }
     }
 
-    /// [`FIXED`]: Budgeted Loop-Invariant Code Motion (LICM) for descriptor-table loads
+    /// [`LICM`]: Budgeted Loop-Invariant Code Motion for descriptor-table loads
     /// (`t252`/`t253`/`t255`), resource handles, constant-buffer loads, read-only fixed
     /// buffer loads, and their invariant integer address/extract expressions.
     ///
@@ -1526,8 +1544,11 @@ impl Module {
     /// - From blocks dominating all loop latches (unconditional per-iteration body of a
     ///   `while` loop): allows hoisting only guaranteed non-faulting ops (`t252`/`t253`/`t255`
     ///   host-table loads, `cbufferLoadLegacy`, handles, and pure integer/extract ops).
-    /// Capped per loop to avoid inflating live register pressure into VGPR/SGPR spills.
-    fn hoist_loop_invariants(&mut self) -> bool {
+    ///
+    /// Capped at [`MAX_HOIST_PER_LOOP`] per loop to avoid inflating live register pressure
+    /// into VGPR/SGPR spills. `hoisted` holds what each loop (by header) has had moved out in
+    /// earlier rounds, so the cap holds over every round of [`Self::optimise`], not each call.
+    fn hoist_loop_invariants(&mut self, hoisted: &mut FxHashMap<usize, usize>) -> bool {
         if self.blocks.len() < 2 {
             return false;
         }
@@ -1633,10 +1654,13 @@ impl Module {
                     || name.starts_with("unary.i32"));
         }
 
-        const MAX_HOIST_PER_LOOP: usize = 96;
         let mut changed = false;
 
         for (h, pre, latches, body_rpo, in_loop) in loops {
+            let mut hoisted_count = hoisted.get(&h).copied().unwrap_or(0);
+            if hoisted_count >= MAX_HOIST_PER_LOOP {
+                continue;
+            }
             let mut guaranteed = vec![false; n];
             let mut cur = h;
             loop {
@@ -1653,7 +1677,6 @@ impl Module {
                 }
             }
 
-            let mut hoisted_count = 0usize;
             let mut loop_changed = true;
             while loop_changed && hoisted_count < MAX_HOIST_PER_LOOP {
                 loop_changed = false;
@@ -1719,6 +1742,7 @@ impl Module {
                     self.blocks[b].body = keep;
                 }
             }
+            hoisted.insert(h, hoisted_count);
         }
         changed
     }
@@ -4332,6 +4356,87 @@ mod tests {
         assert!(m.blocks[pre].body.contains(&inv2_id), "inv2 should be hoisted to preheader");
         assert!(!m.blocks[head].body.contains(&inv1_id));
         assert!(!m.blocks[head].body.contains(&inv2_id));
+    }
+
+    /// A loop `pre -> head (self-loop) -> exit` whose header computes `n` invariant
+    /// values `x + k` (`x` made in `pre`), all summed into a value the exit uses.
+    /// Returns the module, `pre`, `head`, and the invariant instructions.
+    fn loop_with_invariants(n: u32) -> (Module, usize, usize, Vec<u32>) {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_ty);
+        let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+
+        let pre = m.new_block();
+        let head = m.new_block();
+        let exit = m.new_block();
+        let (k93, k0, k1, k16) = (m.i32(93), m.i32(0), m.i32(1), m.i32(16));
+        let x = m.call(pre, tid, vec![k93, k0]);
+        m.terminate(pre, Term::Br(head));
+
+        let iv = m.phi(head, i32t);
+        let acc = m.phi(head, i32t);
+        let mut invariants = Vec::new();
+        let mut sum = acc;
+        for k in 0..n {
+            let kk = m.i32(1000 + k);
+            let inv = m.bin(head, Bin::Add, x, kk);
+            let V::Inst(id) = inv else { panic!() };
+            invariants.push(id);
+            sum = m.bin(head, Bin::Add, sum, inv);
+        }
+        let next_iv = m.bin(head, Bin::Add, iv, k1);
+        let cont = m.cmp(head, pred::IULT, next_iv, k16);
+        m.set_phi(iv, vec![(k0, pre), (next_iv, head)]);
+        m.set_phi(acc, vec![(k0, pre), (sum, head)]);
+        m.terminate(head, Term::CondBr(cont, head, exit));
+        m.call(exit, sink, vec![sum]);
+        m.terminate(exit, Term::Ret);
+        (m, pre, head, invariants)
+    }
+
+    /// [`LICM`] is its own bit: without it nothing leaves the loop, even with
+    /// [`FIXED`]; with it alone (no [`FIXED`]) the invariants do.
+    #[test]
+    fn licm_runs_on_its_own_bit() {
+        let (mut m, pre, head, inv) = loop_with_invariants(2);
+        m.optimise(ALL & !LICM);
+        assert!(inv.iter().all(|i| m.blocks[head].body.contains(i)), "moved without LICM");
+        assert!(inv.iter().all(|i| !m.blocks[pre].body.contains(i)));
+
+        let (mut m, pre, _, inv) = loop_with_invariants(2);
+        m.optimise(LICM);
+        assert!(inv.iter().all(|i| m.blocks[pre].body.contains(i)), "LICM alone moved nothing");
+        assert_eq!(ALL & !LICM, 767, "the default without LICM is the default before its bit");
+    }
+
+    /// [`MAX_HOIST_PER_LOOP`] holds over calls that share the count (the rounds of
+    /// [`Module::optimise`]), not per call: a second call with the same count moves
+    /// nothing more, a call with a fresh count moves the rest.
+    #[test]
+    fn licm_cap_holds_over_rounds() {
+        let n = MAX_HOIST_PER_LOOP as u32 + 10;
+        let (mut m, pre, head, inv) = loop_with_invariants(n);
+        let moved = |m: &Module| inv.iter().filter(|i| m.blocks[pre].body.contains(i)).count();
+
+        let mut hoisted = FxHashMap::default();
+        assert!(m.hoist_loop_invariants(&mut hoisted));
+        assert_eq!(moved(&m), MAX_HOIST_PER_LOOP);
+        assert_eq!(hoisted.get(&head), Some(&MAX_HOIST_PER_LOOP));
+
+        assert!(!m.hoist_loop_invariants(&mut hoisted), "the next round moved more");
+        assert_eq!(moved(&m), MAX_HOIST_PER_LOOP);
+
+        assert!(m.hoist_loop_invariants(&mut FxHashMap::default()));
+        assert_eq!(moved(&m), n as usize);
     }
 }
 
