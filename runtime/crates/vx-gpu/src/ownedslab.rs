@@ -47,7 +47,8 @@ const LARGEST: u64 = 1 << 20;
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
-/// [`SLACK`] on a UMA host.
+/// [`SLACK`] on a UMA host. Ported from neon-agi/tequila `3b383a4`
+/// (GPL-3.0-or-later).
 const SLACK_UMA: u64 = 16 << 20;
 
 /// The bytes of a heap on a UMA host or not.

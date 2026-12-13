@@ -1868,7 +1868,8 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 /// The kept-mips cap for `value` (`VICTORYX_KEPT_MIPS_MB`): its megabytes as
 /// the explicit cap; none for `none` / `off` / `unlimited`; else on UMA the
-/// default ceiling.
+/// default ceiling. Ported from neon-agi/tequila `3b383a4`
+/// (GPL-3.0-or-later).
 fn effective_kept_cap(value: Option<&str>, uma: bool) -> KeptCap {
     let none = KeptCap { explicit: None, ceiling: None };
     if let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1882,7 +1883,9 @@ fn effective_kept_cap(value: Option<&str>, uma: bool) -> KeptCap {
     if uma { KeptCap { explicit: None, ceiling: Some(DEFAULT_UMA_KEPT_MIPS_MB << 20) } } else { none }
 }
 
-/// The kept-mips ceiling on a UMA host, in MiB.
+/// The kept-mips ceiling on a UMA host, in MiB. [`kept_limit`]'s
+/// target-based limit is already at most 512 MiB, so today this changes
+/// nothing; it is an explicit safety cap should that limit grow.
 const DEFAULT_UMA_KEPT_MIPS_MB: u64 = 512;
 
 #[cfg(test)]

@@ -140,7 +140,8 @@ fn reserve_for(budget: u64, uma: bool) -> u64 {
 }
 
 /// The budget cap on an AMD APU, from its dedicated (carved-out) memory and
-/// the shared memory the system reports, 0 when it reports neither. Windows
+/// the shared memory the system reports, 0 (no cap) when it reports no shared
+/// memory. Windows
 /// reports the combined segment budget as the card's own (~19.3 GB on a
 /// 32 GB Strix Halo), so the budget is bounded: at carveouts up to 8 GB, to
 /// 12 GiB or `dedicated + shared / 2` where that is less; at larger ones, to
@@ -158,10 +159,12 @@ pub(crate) fn uma_budget_cap(dedicated: u64, shared: u64) -> u64 {
 
 /// The system's budget and the card's use, from the four figures of
 /// `video_memory`. Not `uma`: the card's own, as ever. `uma` (an AMD APU):
-/// the own budget with half the shared one, bounded by `cap` where there is
-/// one; the use counts the shared memory too. With no shared figures and no
-/// cap this is the own budget, never zero for want of them. Ported from
-/// neon-agi/tequila 3b383a4 (GPL-3.0-or-later).
+/// the own budget with half the shared one, bounded by `cap`; the use counts
+/// the shared memory too. With no cap (the adapter reports no shared memory,
+/// [`uma_budget_cap`]) the own figures alone: Windows' own budget then
+/// already holds what the shared one would add, so adding half of it would
+/// count it twice; and it is never zero for want of shared figures. Ported
+/// from neon-agi/tequila 3b383a4 (GPL-3.0-or-later).
 fn uma_figures(
     uma: bool,
     own_budget: u64,
@@ -170,12 +173,11 @@ fn uma_figures(
     shared_used: u64,
     cap: u64,
 ) -> (u64, u64) {
-    if !uma {
+    if !uma || cap == 0 {
         return (own_budget, own_used);
     }
     let combined = own_budget.saturating_add(shared_budget / 2);
-    let budget = if cap > 0 { combined.min(cap) } else { combined };
-    (budget, own_used.saturating_add(shared_used))
+    (combined.min(cap), own_used.saturating_add(shared_used))
 }
 
 /// The least margin between the budget and the target.
@@ -640,7 +642,10 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{COPY_PACK_UNDER, packs_on, reserve_for, share_decision, shares_by_need, uma_budget_cap, uma_figures};
+    use super::{
+        COPY_PACK_UNDER, Figures, packs_on, place_limit, reserve_for, share_decision, shares_by_need, uma_budget_cap,
+        uma_figures,
+    };
 
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;
@@ -681,6 +686,31 @@ mod tests {
         assert_eq!(uma_figures(true, 8 * GB, GB, 0, 0, 0), (8 * GB, GB));
         assert_eq!(reserve_for(16 * GB, true), 128 * MB);
         assert_eq!(reserve_for(16 * GB, false), GB);
+    }
+
+    #[test]
+    fn uma_figures_with_no_shared_memory_reported_count_the_own_budget_once() {
+        // The adapter reports no shared memory (cap 0) but the segments do:
+        // the own budget already holds them, so neither half the shared budget
+        // nor the shared use is added on top.
+        let cap = uma_budget_cap(512 * MB, 0);
+        assert_eq!(cap, 0);
+        assert_eq!(uma_figures(true, 19 * GB, 2 * GB, 8 * GB, GB, cap), (19 * GB, 2 * GB));
+        // With a cap the combined figures, as before.
+        assert_eq!(uma_figures(true, 8 * GB, 2 * GB, 8 * GB, GB, 12 * GB), (12 * GB, 3 * GB));
+        // Not UMA: the cap is never consulted.
+        assert_eq!(uma_figures(false, 19 * GB, 2 * GB, 8 * GB, GB, 12 * GB), (19 * GB, 2 * GB));
+    }
+
+    #[test]
+    fn the_placement_limit_is_the_target_on_an_apu_and_four_fifths_elsewhere() {
+        let f = Figures { budget: 16 * GB, system: 16 * GB, used: 0 };
+        assert_eq!(place_limit(&f, true), 15 * GB);
+        // not UMA: today's limit, four fifths of the budget in whole tenths
+        assert_eq!(place_limit(&f, false), 16 * GB / 10 * 8);
+        let small = Figures { budget: 3 * GB + 7, system: 4 * GB, used: GB };
+        assert_eq!(place_limit(&small, true), small.target());
+        assert_eq!(place_limit(&small, false), (3 * GB + 7) / 10 * 8);
     }
 
     #[test]
