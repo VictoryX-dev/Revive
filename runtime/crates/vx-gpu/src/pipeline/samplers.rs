@@ -191,21 +191,7 @@ fn words(s: &StaticSampler) -> Words {
 
 /// A root signature with the one static sampler `w`.
 fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {
-    let sampler = D3D12_STATIC_SAMPLER_DESC {
-        Filter: D3D12_FILTER(w[0] as i32),
-        AddressU: D3D12_TEXTURE_ADDRESS_MODE(w[1] as i32),
-        AddressV: D3D12_TEXTURE_ADDRESS_MODE(w[2] as i32),
-        AddressW: D3D12_TEXTURE_ADDRESS_MODE(w[3] as i32),
-        MipLODBias: f32::from_bits(w[4]),
-        MaxAnisotropy: w[5],
-        ComparisonFunc: D3D12_COMPARISON_FUNC(w[6] as i32),
-        BorderColor: D3D12_STATIC_BORDER_COLOR(w[7] as i32),
-        MinLOD: f32::from_bits(w[8]),
-        MaxLOD: f32::from_bits(w[9]),
-        ShaderRegister: 0,
-        RegisterSpace: 0,
-        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-    };
+    let sampler = static_sampler_desc(w, 0, 0, D3D12_SHADER_VISIBILITY_ALL);
     let desc = D3D12_ROOT_SIGNATURE_DESC { NumStaticSamplers: 1, pStaticSamplers: &sampler, ..Default::default() };
     // SAFETY: the description points at `sampler`, which lives through the
     // call; the blob is read before it is released.
@@ -218,9 +204,95 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
     }
 }
 
+/// Bumped to compile every pipeline with static samplers once more past NVIDIA's
+/// `DXCache` and cached blobs on upgrade (ported from `larpcity/larp` #2206 /
+/// `Androtim/MiniXS` #480, GPL-3.0-or-later).
+const GENERATION: u32 = 1;
+
+/// Register space range reserved for [`sentinel`]: outside spaces 0 and 1 bound
+/// by translated shaders and below D3D12's reserved `0xFFFFFFF0..=0xFFFFFFFF`.
+const SENTINEL_SPACE_BASE: u32 = 0x4000_0000;
+const SENTINEL_SPACE_MASK: u32 = 0x0FFF_FFFF;
+
+/// An unused static sampler appended to serialized root signatures on native
+/// Windows NVIDIA when `places` is non-empty, encoding both `places` and
+/// [`GENERATION`] so NVIDIA's `DXCache` cannot serve stale pre-upgrade entries.
+/// Returns `None` when `places` is empty (AMD, Intel, Wine, or pipelines without
+/// static samplers), leaving non-NVIDIA root signatures byte-identical.
+pub(crate) fn sentinel(places: &[u8]) -> Option<D3D12_STATIC_SAMPLER_DESC> {
+    if places.is_empty() {
+        return None;
+    }
+    let hash = blake3::hash(places);
+    let tag = u32::from_le_bytes(hash.as_bytes()[..4].try_into().unwrap()) & SENTINEL_SPACE_MASK;
+    Some(static_sampler_desc(
+        &TITLE[0],
+        GENERATION,
+        SENTINEL_SPACE_BASE | tag,
+        D3D12_SHADER_VISIBILITY_ALL,
+    ))
+}
+
+/// The static sampler with the state `w` at `register` in `space`.
+fn static_sampler_desc(
+    w: &Words,
+    register: u32,
+    space: u32,
+    visibility: D3D12_SHADER_VISIBILITY,
+) -> D3D12_STATIC_SAMPLER_DESC {
+    D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER(w[0] as i32),
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE(w[1] as i32),
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE(w[2] as i32),
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE(w[3] as i32),
+        MipLODBias: f32::from_bits(w[4]),
+        MaxAnisotropy: w[5],
+        ComparisonFunc: D3D12_COMPARISON_FUNC(w[6] as i32),
+        BorderColor: D3D12_STATIC_BORDER_COLOR(w[7] as i32),
+        MinLOD: f32::from_bits(w[8]),
+        MaxLOD: f32::from_bits(w[9]),
+        ShaderRegister: register,
+        RegisterSpace: space,
+        ShaderVisibility: visibility,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn state(d: &D3D12_STATIC_SAMPLER_DESC) -> Words {
+        [
+            d.Filter.0 as u32,
+            d.AddressU.0 as u32,
+            d.AddressV.0 as u32,
+            d.AddressW.0 as u32,
+            d.MipLODBias.to_bits(),
+            d.MaxAnisotropy,
+            d.ComparisonFunc.0 as u32,
+            d.BorderColor.0 as u32,
+            d.MinLOD.to_bits(),
+            d.MaxLOD.to_bits(),
+        ]
+    }
+
+    #[test]
+    fn sentinel_follows_the_places_and_is_none_for_non_nvidia() {
+        assert!(sentinel(&[]).is_none());
+        let title = [b"sampler places".as_slice(), &0u32.to_le_bytes()].concat();
+        let a = sentinel(&title).expect("a sentinel");
+        let again = sentinel(&title).expect("a sentinel");
+        assert_eq!((a.RegisterSpace, a.ShaderRegister), (again.RegisterSpace, again.ShaderRegister));
+        let other = [title.as_slice(), &1234u128.to_le_bytes()].concat();
+        let b = sentinel(&other).expect("a sentinel");
+        assert_ne!(a.RegisterSpace, b.RegisterSpace);
+        for d in [&a, &b] {
+            assert!((0x4000_0000..=0x4FFF_FFFF).contains(&d.RegisterSpace));
+            assert_eq!(d.ShaderRegister, GENERATION);
+            assert_eq!(d.ShaderVisibility, D3D12_SHADER_VISIBILITY_ALL);
+            assert_eq!(state(d), TITLE[0]);
+        }
+    }
 
     fn sampler(w: &Words) -> StaticSampler {
         StaticSampler {

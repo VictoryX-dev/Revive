@@ -782,6 +782,7 @@ pub(crate) fn build() -> &'static [u8; 32] {
         hash.update(&vx_shader::emit::view_title_limit().to_le_bytes());
         hash.update(&[
             u8::from(vx_shader::emit::host_uses_wave32()),
+            u8::from(vx_shader::emit::host_nvidia()),
             u8::from(vx_shader::emit::host_is_amd()),
             u8::from(vx_shader::emit::host_native_amd()),
             u8::from(vx_shader::emit::on_wine()),
