@@ -416,6 +416,29 @@ fn signed(bits: u32, x: u64) -> i64 {
     }
 }
 
+/// Whether the float predicate `p` (0-15) holds between the f32s `x` and `y`, given as bits;
+/// with `flush`, as a compare that reads denormals as zeros (of either sign: ±0 compare the
+/// same) answers.
+fn float_cmp_holds(p: u8, x: u32, y: u32, flush: bool) -> bool {
+    let read = |b: u32| {
+        let f = f32::from_bits(b);
+        if flush && f.is_subnormal() { 0.0 } else { f }
+    };
+    let (x, y) = (read(x), read(y));
+    // Bits 0-2 of a predicate: equal, greater, less; bit 3: or unordered.
+    if x.is_nan() || y.is_nan() {
+        p & 8 != 0
+    } else {
+        (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
+    }
+}
+
+/// Whether the f32 bits `b` are a signalling NaN (either sign, any payload): a host or driver
+/// may quiet one written as a float constant, so the bits are kept as an integer bitcast.
+fn is_snan_f32(b: u32) -> bool {
+    b & 0x7fc0_0000 == 0x7f80_0000 && b & 0x003f_ffff != 0
+}
+
 /// What `v` stands for after the replacements so far.
 fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
@@ -1171,15 +1194,14 @@ impl Module {
                 else {
                     return None;
                 };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
-                let unordered = x.is_nan() || y.is_nan();
-                // Bits 0-2 of a predicate: equal, greater, less; bit 3:
-                // or unordered.
-                let holds = if unordered {
-                    p & 8 != 0
-                } else {
-                    (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
-                };
+                // The module declares no f32 denormal mode, so the host may
+                // read a denormal as kept or as zero: folded only where both
+                // give one answer (`denormal == 0` does not).
+                let (x, y) = (*x, *y);
+                let holds = float_cmp_holds(p, x, y, false);
+                if holds != float_cmp_holds(p, x, y, true) {
+                    return None;
+                }
                 Some(self.bool(holds))
             }
             Op::Cmp(p, a, b) => {
@@ -1293,7 +1315,11 @@ impl Module {
                         let to_half = matches!(to_ty, TypeDef::Half);
                         match self.consts[c as usize].1 {
                             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
-                                Some(self.f32(bits as u32))
+                                let b32 = bits as u32;
+                                if is_snan_f32(b32) {
+                                    return None;
+                                }
+                                Some(self.f32(b32))
                             }
                             Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
                                 let b16 = bits as u16;
@@ -4888,5 +4914,170 @@ mod wave_and_f16_tests {
             })
             .expect("store present");
         assert_eq!(m.int_k(store_args[6]), Some((32, 0x3C00)));
+    }
+}
+
+#[cfg(test)]
+mod exact_const_fold_tests {
+    use super::*;
+
+    const POS_ZERO: u32 = 0x0000_0000;
+    const NEG_ZERO: u32 = 0x8000_0000;
+    const MIN_DENORM: u32 = 0x0000_0001;
+    const NEG_MIN_DENORM: u32 = 0x8000_0001;
+    const MAX_DENORM: u32 = 0x007f_ffff;
+    const ONE: u32 = 0x3f80_0000;
+    const TWO: u32 = 0x4000_0000;
+    const INF: u32 = 0x7f80_0000;
+    const QNAN: u32 = 0x7fc0_0000;
+
+    fn kit() -> (Module, usize) {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        (m, b)
+    }
+
+    /// What the constant compare `p x, y` simplifies to: `Some(answer)` when folded.
+    fn fold_cmp(p: u8, x: u32, y: u32) -> Option<bool> {
+        let (mut m, b) = kit();
+        let (x, y) = (m.f32(x), m.f32(y));
+        let V::Inst(i) = m.cmp(b, p, x, y) else {
+            unreachable!()
+        };
+        let mut changed = false;
+        let v = m.simplify(i, &mut changed)?;
+        Some(m.int_k(v).expect("a constant").1 != 0)
+    }
+
+    #[test]
+    fn a_denormal_against_zero_answers_differently_under_flush() {
+        for (x, z) in [
+            (MIN_DENORM, POS_ZERO),
+            (MIN_DENORM, NEG_ZERO),
+            (NEG_MIN_DENORM, POS_ZERO),
+            (MAX_DENORM, NEG_ZERO),
+        ] {
+            assert!(
+                !float_cmp_holds(pred::OEQ, x, z, false),
+                "{x:#x} == {z:#x} kept"
+            );
+            assert!(
+                float_cmp_holds(pred::OEQ, x, z, true),
+                "{x:#x} == {z:#x} flushed"
+            );
+            assert!(float_cmp_holds(pred::UNE, x, z, false));
+            assert!(!float_cmp_holds(pred::UNE, x, z, true));
+            assert!(float_cmp_holds(pred::OEQ, z, z, false));
+        }
+        assert!(float_cmp_holds(pred::OGT, MIN_DENORM, POS_ZERO, false));
+        assert!(!float_cmp_holds(pred::OGT, MIN_DENORM, POS_ZERO, true));
+        assert!(float_cmp_holds(pred::OLT, NEG_MIN_DENORM, NEG_ZERO, false));
+        assert!(!float_cmp_holds(pred::OLT, NEG_MIN_DENORM, NEG_ZERO, true));
+    }
+
+    #[test]
+    fn a_compare_whose_answer_depends_on_the_denormal_mode_is_not_folded() {
+        for (x, z) in [
+            (MIN_DENORM, POS_ZERO),
+            (MIN_DENORM, NEG_ZERO),
+            (NEG_MIN_DENORM, POS_ZERO),
+            (MAX_DENORM, NEG_ZERO),
+        ] {
+            for p in [
+                pred::OEQ,
+                pred::UEQ,
+                pred::UNE,
+                pred::OGT,
+                pred::OGE,
+                pred::OLE,
+                pred::OLT,
+                pred::UGT,
+                pred::ULT,
+            ] {
+                for (a, b) in [(x, z), (z, x)] {
+                    let (kept, flushed) = (
+                        float_cmp_holds(p, a, b, false),
+                        float_cmp_holds(p, a, b, true),
+                    );
+                    let want = (kept == flushed).then_some(kept);
+                    assert_eq!(fold_cmp(p, a, b), want, "pred {p}: {a:#x} vs {b:#x}");
+                }
+            }
+        }
+        // Two denormals that order apart but flush to the same zero.
+        assert_eq!(fold_cmp(pred::OGT, MAX_DENORM, MIN_DENORM), None);
+        assert_eq!(fold_cmp(pred::OEQ, MAX_DENORM, MIN_DENORM), None);
+    }
+
+    #[test]
+    fn a_compare_with_the_same_answer_either_way_still_folds() {
+        // Denormals against numbers outside their range, NaNs, and themselves.
+        assert_eq!(fold_cmp(pred::OLT, MIN_DENORM, ONE), Some(true));
+        assert_eq!(fold_cmp(pred::OEQ, MIN_DENORM, ONE), Some(false));
+        assert_eq!(fold_cmp(pred::OGT, NEG_MIN_DENORM, INF), Some(false));
+        assert_eq!(fold_cmp(pred::UNO, MIN_DENORM, QNAN), Some(true));
+        assert_eq!(fold_cmp(pred::OEQ, MIN_DENORM, QNAN), Some(false));
+        assert_eq!(fold_cmp(pred::OEQ, MIN_DENORM, MIN_DENORM), Some(true));
+        // Normals, zeros, infinities and NaNs as before.
+        assert_eq!(fold_cmp(pred::OEQ, POS_ZERO, NEG_ZERO), Some(true));
+        assert_eq!(fold_cmp(pred::OLT, NEG_ZERO, POS_ZERO), Some(false));
+        assert_eq!(fold_cmp(pred::OLT, ONE, TWO), Some(true));
+        assert_eq!(fold_cmp(pred::UGE, ONE, TWO), Some(false));
+        assert_eq!(fold_cmp(pred::OGT, INF, TWO), Some(true));
+        assert_eq!(fold_cmp(pred::UNE, QNAN, QNAN), Some(true));
+        assert_eq!(fold_cmp(pred::ORD, QNAN, ONE), Some(false));
+        assert_eq!(fold_cmp(pred::FALSE, ONE, ONE), Some(false));
+        assert_eq!(fold_cmp(pred::TRUE, ONE, TWO), Some(true));
+    }
+
+    /// What `bitcast i32 bits to float` simplifies to: `Some(float bits)` when folded.
+    fn fold_bitcast(bits: u32) -> Option<u32> {
+        let (mut m, b) = kit();
+        let f32t = m.float();
+        let k = m.i32(bits);
+        let V::Inst(i) = m.cast(b, Cast::Bitcast, k, f32t) else {
+            unreachable!()
+        };
+        let mut changed = false;
+        let V::Const(c) = m.simplify(i, &mut changed)? else {
+            panic!("folded to a non-constant")
+        };
+        match m.consts[c as usize].1 {
+            Const::Float(f) => Some(f),
+            ref other => panic!("folded to {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_signalling_nan_pattern_stays_a_bitcast() {
+        for bits in [
+            0x7f80_0001, // least payload
+            0x7fbf_ffff, // largest payload
+            0x7fa0_0000,
+            0xff80_0001, // negative
+            0xffbf_ffff,
+        ] {
+            assert_eq!(fold_bitcast(bits), None, "{bits:#010x}");
+        }
+    }
+
+    #[test]
+    fn quiet_nans_infinities_and_numbers_still_fold() {
+        for bits in [
+            0x7fc0_0000, // quiet NaN
+            0x7fff_ffff, // quiet NaN, largest payload
+            0xffc0_0001, // negative quiet NaN
+            0x7f80_0000, // +inf
+            0xff80_0000, // -inf
+            0x3f80_0000, // 1.0
+            0x8000_0000, // -0
+            0x0000_0001, // least denormal
+        ] {
+            assert_eq!(fold_bitcast(bits), Some(bits), "{bits:#010x}");
+        }
     }
 }
