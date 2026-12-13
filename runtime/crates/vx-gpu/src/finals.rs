@@ -788,8 +788,10 @@ pub(crate) enum Path {
 ///
 /// Only the entries of `held` inside `[from, to)` are looked at (those of
 /// ranges no longer final go), not the whole map; the one-range case
-/// allocates nothing for the ranges found. Ported from neon-agi/tequila
-/// `3b383a4`.
+/// allocates nothing for the ranges found. The copied parts are marked in
+/// `held` after all the copies, under one lock, so a concurrent refresh of
+/// the same copy may copy a part again meanwhile: harmless, a final range's
+/// bytes are final. Ported from neon-agi/tequila `3b383a4`.
 pub(crate) fn refresh(
     held: &Held,
     from: usize,

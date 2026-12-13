@@ -71,7 +71,6 @@ which licence. Nothing listed here is presented as ReVIve's own.
   parts are found without allocating, and the copied parts are marked under one lock.
   Each ported function says so in its doc comment.
 
-
 ## Projects larp builds on (as larp credits them)
 
 | Project | Licence | What |
