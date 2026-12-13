@@ -45,7 +45,7 @@ export function installDialogs(api) {
           body = `<div class="h3">Welcome to Project ReVIve</div>${text('ReVIve runs your Xbox Series dump of the game on this PC with the ReVIve runtime (revive-runtime.exe, next to this launcher). The launcher finds your files, picks the console and memory settings for your graphics card, and starts the game the known-stable way.')}${text('Four short steps: your paths, the first start, the settings, and playing.')}`;
           break;
         case 1:
-          body = `<div class="h3">1 · Your paths</div>${text('ReVIve needs your dump\'s game_scarlett_master.exe and the runtime (revive-runtime.exe, next to this launcher). Most are found by themselves; a red line below needs you to pick it.')}
+          body = `<div class="h3">1 · Your paths</div>${text('ReVIve needs your dump\'s game executable and the runtime (revive-runtime.exe, next to this launcher). Most are found by themselves; a red line below needs you to pick it.')}
             <div class="g-list">${g.paths.map((p) => `<div class="g-row"><span class="semi">${esc(p.what)}</span><span class="${p.check.kind}">${esc(p.check.text)}</span></div>`).join('')}</div>
             ${ui.btn('Open Paths', { act: 'paths' })}`;
           break;

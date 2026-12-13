@@ -10,8 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-13-uma-tequila-port-design.md`
 
-**Port source:** TEQUILA @ `3b383a4`, read-only clone at
-`C:/Users/SzabolcsAsztali/AppData/Local/Temp/claude/s/373150246406/scratchpad/ext/tequila`
+**Port source:** TEQUILA @ `3b383a4`, a read-only local clone
 (written **T/** below; `T/gpu/` = `crates/larp-gpu/src/`, `T/shader/` = `crates/larp-shader/src/`).
 ReVIve paths are relative to the repo root; `R/gpu/` = `runtime/crates/vx-gpu/src/`,
 `R/shader/` = `runtime/crates/vx-shader/src/`. Where a step says "port T/x:a-b",
@@ -27,7 +26,7 @@ those lines are the reference body. Adapt the names (`LARP_`→`VICTORYX_`, `lar
 - BENCHMARKING.md: label every number with its evidence class ("synthetic micro-benchmark" or "offline translate"), the hardware (Ryzen + RX 9070 XT dev box), the build profile (`--release`) and the run count. Never present these as gameplay numbers.
 - Every UMA PR body says it has not been run on APU hardware and that `VICTORYX_UMA=0` switches it off.
 - Credit TEQUILA (GPL-3.0-or-later, neon-agi) in `CREDITS.md` and in doc comments ("Ported from neon-agi/tequila `<sha>`").
-- Commits end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- Commits end with the project's usual co-author trailer.
 
 ## Branches
 
