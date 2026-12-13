@@ -237,6 +237,15 @@ pub fn looks_integrated(vendor: u32, name: &str, dedicated_vram: u64) -> bool {
     generic_name || (vendor != VENDOR_NVIDIA && dedicated_vram < 2 * GIB && vendor != VENDOR_MICROSOFT)
 }
 
+/// The adapter whose UMA fact is probed: the selected one, only when it is AMD, not
+/// software, and integrated-looking or Strix Halo.
+pub fn probe_target(gpus: &[GpuInfo], selected: Option<usize>) -> Option<usize> {
+    let i = selected?;
+    let g = gpus.get(i)?;
+    (g.vendor_id == VENDOR_AMD && !g.software && (g.integrated || is_strix_halo(g.vendor_id, g.device_id, &g.name)))
+        .then_some(i)
+}
+
 /// The adapter to run on: never a software adapter; a discrete card when
 /// there is one; most dedicated VRAM first, then the system's high-performance order.
 pub fn select_gpu(gpus: &[GpuInfo]) -> Option<usize> {
@@ -436,8 +445,13 @@ pub fn summary(hw: &HardwareInfo) -> Vec<(String, String)> {
 
 #[cfg(windows)]
 pub fn detect() -> HardwareInfo {
-    let gpus = win::gpus();
+    let mut gpus = win::gpus();
     let selected_gpu = select_gpu(&gpus);
+    // The UMA probe creates a D3D12 device (~85 ms), so it runs once, for the picked adapter only.
+    // A user who later picks another GPU by hand gets `uma = false`: today's behaviour.
+    if let Some(i) = probe_target(&gpus, selected_gpu) {
+        gpus[i].uma = win::probe_uma_at(gpus[i].dxgi_index);
+    }
     HardwareInfo {
         selected_gpu,
         gpus,
@@ -487,6 +501,16 @@ mod win {
         }
     }
 
+    /// The UMA fact of the adapter at `dxgi_index` (re-opened by index); false on any failure.
+    pub fn probe_uma_at(dxgi_index: u32) -> bool {
+        // SAFETY: plain DXGI factory and adapter query.
+        unsafe {
+            CreateDXGIFactory1::<IDXGIFactory1>()
+                .and_then(|f| f.EnumAdapters1(dxgi_index))
+                .is_ok_and(|a| probe_uma(&a))
+        }
+    }
+
     pub fn gpus() -> Vec<GpuInfo> {
         let mut out = Vec::new();
         // SAFETY: plain DXGI factory and adapter queries.
@@ -515,11 +539,6 @@ mod win {
                         )
                     });
                     let integrated = !software && looks_integrated(desc.VendorId, &name, dedicated);
-                    // A discrete card is never UMA, and creating its D3D12 device costs ~80 ms:
-                    // only integrated (or Strix Halo) AMD adapters are probed.
-                    let probe = desc.VendorId == VENDOR_AMD
-                        && !software
-                        && (integrated || is_strix_halo(desc.VendorId, desc.DeviceId, &name));
                     out.push(GpuInfo {
                         dxgi_index: index,
                         family: gpu_family(desc.VendorId, desc.DeviceId, &name),
@@ -532,7 +551,7 @@ mod win {
                         software,
                         high_performance_rank: None,
                         driver_version,
-                        uma: probe && probe_uma(&adapter),
+                        uma: false,
                     });
                 }
                 index += 1;
@@ -945,6 +964,20 @@ pub mod tests {
         let no_shared = GpuInfo { shared_memory: 0, ..strix.clone() };
         assert_eq!(sizing_memory_on(&no_shared, false), no_shared.dedicated_vram);
         assert_eq!(sizing_memory_on(&strix, false), 12288 << 20);
+    }
+
+    #[test]
+    fn only_the_selected_integrated_amd_adapter_is_probed() {
+        // Discrete selected (owner's PC, iGPU present): nothing probed.
+        let pc = owner_pc();
+        assert_eq!(probe_target(&pc.gpus, pc.selected_gpu), None);
+        // AMD iGPU alone.
+        let igpu = vec![apu("AMD Radeon(TM) 780M Graphics", 0x15BF, 512, 16384, false)];
+        assert_eq!(probe_target(&igpu, select_gpu(&igpu)), Some(0));
+        // Intel iGPU.
+        let intel = vec![gpu(0, "Intel(R) UHD Graphics 770", VENDOR_INTEL, 0x4680, 0.1, Some(0))];
+        assert_eq!(probe_target(&intel, select_gpu(&intel)), None);
+        assert_eq!(probe_target(&igpu, None), None);
     }
 
     #[test]
