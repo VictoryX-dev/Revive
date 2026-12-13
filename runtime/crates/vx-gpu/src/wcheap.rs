@@ -102,6 +102,9 @@ struct Creating {
     /// The class's rule for it (`crate::bufobj`), once its memory is
     /// known (the heap, or why it is left out).
     decided: Option<Result<crate::bufobj::Heap, crate::bufobj::Out>>,
+    /// Taken, its title pages are given back at the creation's return
+    /// ([`decommits`]), decided once where it is registered.
+    decommit: bool,
 }
 
 thread_local! {
@@ -153,6 +156,27 @@ pub fn object_rings_making(entering: bool) {
     OBJECT_RING_DEPTH.with(|d| d.set(if entering { d.get() + 1 } else { d.get().saturating_sub(1) }));
 }
 
+/// Whether a buffer's duplicate title pages may be given back on this
+/// host: on an AMD APU (`uma`, `crate::host::uma_opt`) for a buffer the
+/// GPU owns (`gpu_owned`, taken) that is not a ring member. Never with
+/// `uma` false: today's path.
+/// Ported from neon-agi/tequila `3b383a4`.
+fn decommit_wanted(uma: bool, ring: bool, gpu_owned: bool) -> bool {
+    uma && !ring && gpu_owned
+}
+
+/// Whether the creation `c` (`taken`: its buffer was taken) gives its
+/// buffer's title pages back at its return (`crate::wcdemand::decommit_owned`):
+/// as [`decommit_wanted`] says, and only without initial data. Pages
+/// holding initial data are kept: each write lock's close sends the whole
+/// buffer up from title memory, and a lock that rewrites part of it would
+/// send zeros over the rest.
+/// Ported from neon-agi/tequila `3b383a4` (its after-first-upload decommit
+/// of a buffer with initial data is not).
+fn decommits(c: &Creating, taken: bool, uma: bool) -> bool {
+    decommit_wanted(uma, c.ring, taken) && !c.initial_data
+}
+
 /// The bind flags the take is for: unordered access, or a copy destination.
 fn take_bind(bind: u16) -> bool {
     bind & 0x80 != 0 || bind == 0x104 || bind == 0x108
@@ -186,6 +210,7 @@ pub fn creating(bind: u16, mem_flags: u16, allocates: bool, initial_data: bool) 
             registered: None,
             readback: false,
             decided: None,
+            decommit: false,
         }))
     });
     OBJECT.with(|o| o.borrow_mut().take());
@@ -257,6 +282,7 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     };
     let taken = candidate && left.is_none();
     c.registered = Some((start, len, taken));
+    c.decommit = taken && decommits(&c, taken, crate::host::uma_opt());
     // A buffer object of `crate::bufobj` (the API's creation is its
     // registration). A taken buffer is left out of that class for its
     // GPU-write bind.
@@ -361,6 +387,12 @@ pub fn create_ended(ok: bool) {
             }
             let _ = len;
         } else if ok {
+            // On an AMD APU, a buffer with no initial data: its title pages
+            // hold nothing the title wrote, and its copy is in the card's
+            // memory. Before the title has the buffer.
+            if c.decommit {
+                crate::wcdemand::decommit_owned(start);
+            }
             #[cfg(feature = "diagnostics")]
             {
                 let class = usize::from(c.bind & 0x80 == 0) * 2 + usize::from(c.initial_data);
@@ -691,6 +723,9 @@ pub fn locked(lock: Lock) {
     if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
     }
+    // Title pages given back early (`crate::wcdemand::decommit_owned`) are
+    // committed again before the title has the pointer.
+    crate::wcdemand::ensure_committed(lock.ptr, lock.size);
     crate::finals::end(lock.ptr, end, Ended::LockOpened);
     #[cfg(feature = "diagnostics")]
     {
@@ -1561,5 +1596,58 @@ pub(crate) mod check {
             CHANGED.load(Relaxed),
             UNREADABLE.load(Relaxed),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Creating, decommit_wanted, decommits};
+
+    fn creating(ring: bool, initial_data: bool) -> Creating {
+        Creating {
+            bind: 0x80,
+            mem_flags: 0,
+            allocates: true,
+            initial_data,
+            ring,
+            taken_ring: ring,
+            object_ring: false,
+            registered: None,
+            readback: false,
+            decided: None,
+            decommit: false,
+        }
+    }
+
+    #[test]
+    fn decommit_wanted_only_on_uma_for_a_taken_buffer_outside_rings() {
+        for ring in [false, true] {
+            for gpu_owned in [false, true] {
+                assert!(
+                    !decommit_wanted(false, ring, gpu_owned),
+                    "uma=false: today's path (ring {ring}, owned {gpu_owned})"
+                );
+            }
+        }
+        assert!(decommit_wanted(true, false, true));
+        assert!(!decommit_wanted(true, true, true));
+        assert!(!decommit_wanted(true, false, false));
+    }
+
+    #[test]
+    fn decommits_never_a_buffer_with_initial_data_nor_without_uma() {
+        assert!(decommits(&creating(false, false), true, true));
+        // Its pages hold bytes a later close would need: kept.
+        assert!(!decommits(&creating(false, true), true, true));
+        assert!(!decommits(&creating(true, false), true, true));
+        assert!(!decommits(&creating(false, false), false, true));
+        for (ring, data, taken) in [
+            (false, false, true),
+            (false, true, true),
+            (true, false, true),
+            (false, false, false),
+        ] {
+            assert!(!decommits(&creating(ring, data), taken, false));
+        }
     }
 }
