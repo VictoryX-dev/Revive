@@ -894,10 +894,11 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory).
+/// Staged descriptor sweeps (`crate::descriptor::stage::sweep`) run
+/// incrementally outside `Host::submitted` via [`sweep_staged_outside_lock`]
+/// (`larpcity/larp` #3986).
 fn sweep() {
     tick();
-    // Staged views, every few frames (`crate::descriptor::stage`).
-    crate::descriptor::stage::sweep();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -2887,6 +2888,12 @@ pub(crate) struct HostList {
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
     card_reads: Mutex<Vec<(usize, usize, usize)>>,
+    /// Whether this list recorded ray-tracing traversal reads (`rt::structure`
+    /// or `rt::heap_structures`) or acceleration-structure/positions writes
+    /// (`rt::record_jobs` or `rt::copied`), for cross-queue ordering in [`Touch`]
+    /// (ported from `larpcity/larp` #5507 / `Androtim/MiniXS` #567, GPL-3.0-or-later).
+    rt_read: std::sync::atomic::AtomicBool,
+    rt_write: std::sync::atomic::AtomicBool,
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
@@ -5145,6 +5152,10 @@ struct Touch {
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
     fills: FastSet<usize>,
+    /// Whether any list in this submission read or wrote host ray-tracing
+    /// acceleration structures / positions pools (`larpcity/larp` #5507).
+    rt_read: bool,
+    rt_write: bool,
     /// The value of its host queue's fence signalled last before its
     /// lists: its marks (the signals behind its groups,
     /// [`Host::send_groups`]) and its fence are above it, and no other
@@ -5163,6 +5174,8 @@ impl Touch {
             to.entry(shadow).or_default().push((from, end));
         };
         for list in runs {
+            t.rt_read |= list.rt_read.load(Ordering::Relaxed);
+            t.rt_write |= list.rt_write.load(Ordering::Relaxed);
             for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
             }
@@ -5283,6 +5296,12 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
         if x.fills.iter().any(|k| y.card.contains(k)) {
             s.order = true;
         }
+    }
+    // Order cross-queue ray-tracing structure/positions writes against any RT
+    // read or write on the other queue (non-RT compute still overlaps freely;
+    // `larpcity/larp` #5507).
+    if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
+        s.order = true;
     }
     if !a.card.is_empty() && !b.card.is_empty() {
         s.order = true;
@@ -7466,6 +7485,8 @@ impl Host {
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
+                rt_read: std::sync::atomic::AtomicBool::new(false),
+                rt_write: std::sync::atomic::AtomicBool::new(false),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
@@ -7918,7 +7939,7 @@ impl Host {
             });
         };
         let mut first_list: Option<Small> = None;
-        if opt && count > 1 {
+        if opt && count > 1 && copy_enhanced_barrier_enabled(self.is_amd()) {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -10621,6 +10642,10 @@ impl Host {
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
+        // Run incremental staged-descriptor sweep outside `submitted.lock()`
+        // behind a non-blocking guard (`larpcity/larp` #3986).
+        crate::submitzones::to(crate::submitzones::Place::Sweep);
+        sweep_staged_outside_lock();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -10946,7 +10971,7 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects = std::collections::HashSet::new();
+        let mut sent_objects = SentObjects::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -10954,7 +10979,7 @@ impl Host {
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
@@ -11822,6 +11847,8 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.rt_read.store(false, Ordering::Relaxed);
+        self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -11838,6 +11865,20 @@ impl HostList {
             // scratch memory any more, and the next list to ask takes it.
             give_chunks(std::mem::take(&mut scratch.chunks));
         }
+    }
+
+    /// Notes that this list recorded a ray-tracing traversal read so cross-queue
+    /// submissions carrying RT structure/positions writes are ordered against it.
+    pub(crate) fn note_rt_read(&self) {
+        self.rt_read.store(true, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes that this list recorded a ray-tracing structure/positions write so
+    /// cross-queue submissions carrying RT reads or writes are ordered against it.
+    pub(crate) fn note_rt_write(&self) {
+        self.rt_write.store(true, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Relaxed);
     }
 
     /// A command of the title's about to be recorded uses title texture
@@ -11970,6 +12011,28 @@ impl HostList {
             }
         }
         Some(layout)
+    }
+
+    /// Per-subresource host layouts of `copy` inside a title command list, for
+    /// bracketing an in-list layer copy read while keeping `LAYOUT_SHADER_RESOURCE`
+    /// intact (ported from `larpcity/larp` #5502, GPL-3.0-or-later).
+    pub(crate) fn layouts_for_read_copy(
+        &self,
+        copy: &crate::resource::HostTexture,
+        fallback_layout: u32,
+    ) -> Vec<([u32; 6], u32)> {
+        let in_list: Vec<([u32; 6], u32)> = {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries
+                .iter()
+                .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
+                .map(|(_, sub, stated)| (*sub, *stated))
+                .collect()
+        };
+        let needs_submitted = in_list.is_empty()
+            || !(in_list[0].0[1] == 0 && in_list[0].0[0] == u32::MAX);
+        let submitted = if needs_submitted { copy.layouts() } else { Vec::new() };
+        resolve_layouts_for_read_copy(copy.shape(), &submitted, &in_list, fallback_layout)
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
@@ -12896,12 +12959,11 @@ impl HostList {
         Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
     }
 
-    /// The budget's words in the card's own memory, if the list can zero
-    /// them itself (`WriteBufferImmediate`). The clamp charges them with
-    /// atomics, at least two in a row for every clamp; in mapped memory on
-    /// a card of its own each of them crosses the bus.
+    /// The budget's words in the card's own memory, zeroed by the list itself
+    /// (`list7.WriteBufferImmediate`, `larpcity/larp` #2416). The clamp charges
+    /// them with atomics, at least two in a row for every clamp; in mapped memory
+    /// on a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -12911,17 +12973,15 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
-        // SAFETY: an open list; the buffer is the list's own and in the
-        // common state at the start of every recording.
+        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList2); the
+        // buffer is the list's own and in the common state at the start of
+        // every recording.
         self.mark_work();
         unsafe {
             self.list.ResourceBarrier(&[transition(
@@ -12929,7 +12989,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            self.list7.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -18248,6 +18308,8 @@ pub(crate) mod pix_test_support {
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),
+            rt_read: std::sync::atomic::AtomicBool::new(false),
+            rt_write: std::sync::atomic::AtomicBool::new(false),
             repeat: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
@@ -18715,5 +18777,269 @@ mod elision_tests {
         // Late title lists (`!own && late`) elide only when untouched.
         assert!(should_elide_untouched(false, true, true));
         assert!(!should_elide_untouched(false, true, false));
+    }
+}
+
+thread_local! {
+    /// Per-thread scratch set for deduplicating open buffer-object uses across
+    /// the lists of one submission (ported from `larpcity/larp` #2416, GPL-3.0-or-later).
+    static SENT_OBJECTS: std::cell::RefCell<FastSet<usize>> =
+        std::cell::RefCell::new(FastSet::default());
+}
+
+/// Lazily takes the thread-local open-use dedupe set on first insert, returning
+/// its cleared/trimmed capacity to TLS on drop (`larpcity/larp` #2416).
+struct SentObjects(Option<FastSet<usize>>);
+
+impl SentObjects {
+    fn new() -> Self {
+        Self(None)
+    }
+
+    fn insert(&mut self, id: usize) -> bool {
+        let set = self
+            .0
+            .get_or_insert_with(|| SENT_OBJECTS.with(|cell| std::mem::take(&mut *cell.borrow_mut())));
+        set.insert(id)
+    }
+}
+
+impl Drop for SentObjects {
+    fn drop(&mut self) {
+        if let Some(mut set) = self.0.take() {
+            if std::thread::panicking() {
+                return;
+            }
+            set.reuse();
+            SENT_OBJECTS.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if set.capacity() >= slot.capacity() {
+                    *slot = set;
+                }
+            });
+        }
+    }
+}
+
+/// Runs the incremental staged-descriptor sweep outside `Host::submitted` behind
+/// a non-blocking re-entry guard (`larpcity/larp` #3986 / `Androtim/MiniXS` #522).
+fn sweep_staged_outside_lock() {
+    static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if let Some(_guard) = try_enter_sweep(&SWEEPING) {
+        crate::descriptor::stage::sweep();
+    }
+}
+
+fn try_enter_sweep(flag: &std::sync::atomic::AtomicBool) -> Option<SweepGuard<'_>> {
+    if flag.swap(true, Ordering::Acquire) {
+        None
+    } else {
+        Some(SweepGuard(flag))
+    }
+}
+
+struct SweepGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for SweepGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Whether overlapping copy runs on the `COPY` queue may be batched into a
+/// single command list with `D3D12_BARRIER_TYPE_GLOBAL` enhanced barriers.
+/// Defaults to `false` on AMD GPUs (avoiding `0x887A0006` SDMA COPY-queue hangs;
+/// `larpcity/larp` #2593 / `Androtim/MiniXS` #567) and `true` on NVIDIA/Intel.
+/// `VICTORYX_COPY_ENHANCED_BARRIER=1|0` overrides.
+fn copy_enhanced_barrier_enabled_for(asked: Option<bool>, is_amd: bool) -> bool {
+    asked.unwrap_or(!is_amd)
+}
+
+fn copy_enhanced_barrier_enabled(is_amd: bool) -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var_os("VICTORYX_COPY_ENHANCED_BARRIER").and_then(|v| {
+            let s = v.to_string_lossy();
+            match s.trim().to_ascii_lowercase().as_str() {
+                "1" | "on" | "true" | "yes" => Some(true),
+                "0" | "off" | "false" | "no" => Some(false),
+                _ => None,
+            }
+        })
+    });
+    copy_enhanced_barrier_enabled_for(asked, is_amd)
+}
+
+/// Pure subresource-layout resolver backing [`HostList::layouts_for_read_copy`]
+/// (ported from `larpcity/larp` #5502, GPL-3.0-or-later).
+fn resolve_layouts_for_read_copy(
+    shape: [u32; 3],
+    submitted: &[([u32; 6], u32)],
+    in_list: &[([u32; 6], u32)],
+    fallback_layout: u32,
+) -> Vec<([u32; 6], u32)> {
+    if in_list.is_empty() {
+        if !submitted.is_empty()
+            && submitted.iter().all(|&(_, l)| crate::barriers::is_read_layout(l))
+        {
+            return submitted.to_vec();
+        }
+        return vec![(crate::barriers::WHOLE, fallback_layout)];
+    }
+    let [mips, slices, planes] = shape;
+    let total = (mips * slices * planes) as usize;
+    let mut all: Option<u32> = None;
+    let mut each: Vec<u32> = Vec::new();
+    let starts_whole = in_list[0].0[1] == 0 && in_list[0].0[0] == u32::MAX;
+    if !starts_whole {
+        if submitted.len() == 1 && submitted[0].0 == crate::barriers::WHOLE {
+            let seed = if crate::barriers::is_read_layout(submitted[0].1) {
+                submitted[0].1
+            } else {
+                fallback_layout
+            };
+            all = Some(seed);
+        } else {
+            each = vec![fallback_layout; total];
+            for &(sub, l) in submitted {
+                if sub[1] == 0
+                    && (sub[0] as usize) < each.len()
+                    && crate::barriers::is_read_layout(l)
+                {
+                    each[sub[0] as usize] = l;
+                }
+            }
+        }
+    }
+    for &(sub, layout) in in_list {
+        if sub[1] == 0 && sub[0] == u32::MAX {
+            all = Some(layout);
+            each.clear();
+            continue;
+        }
+        if each.is_empty() {
+            let base = all.unwrap_or(fallback_layout);
+            if base == layout {
+                continue;
+            }
+            each = vec![base; total];
+            all = None;
+        }
+        if sub[1] == 0 {
+            if let Some(slot) = each.get_mut(sub[0] as usize) {
+                *slot = layout;
+            }
+        } else {
+            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
+                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
+                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                        let idx = (mip + slice * mips + plane * mips * slices) as usize;
+                        if let Some(slot) = each.get_mut(idx) {
+                            *slot = layout;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !each.is_empty() {
+        each.into_iter().enumerate().map(|(i, l)| ([i as u32, 0, 0, 0, 0, 0], l)).collect()
+    } else {
+        vec![(crate::barriers::WHOLE, all.unwrap_or(fallback_layout))]
+    }
+}
+
+#[cfg(test)]
+mod pack2_runtime_tests {
+    use super::*;
+    use crate::barriers::{LAYOUT_COMMON, LAYOUT_COPY_SOURCE, LAYOUT_SHADER_RESOURCE, WHOLE};
+
+    #[test]
+    fn copy_enhanced_barrier_defaults_off_on_amd_and_honors_override() {
+        assert!(!copy_enhanced_barrier_enabled_for(None, true));
+        assert!(copy_enhanced_barrier_enabled_for(None, false));
+        assert!(copy_enhanced_barrier_enabled_for(Some(true), true));
+        assert!(!copy_enhanced_barrier_enabled_for(Some(false), false));
+    }
+
+    #[test]
+    fn meet_orders_cross_queue_rt_writes_without_serializing_non_rt() {
+        let rt_write = Touch { rt_write: true, ..Touch::default() };
+        let rt_read = Touch { rt_read: true, ..Touch::default() };
+        let plain = Touch::default();
+        assert!(meet(&rt_write, &rt_read).order);
+        assert!(meet(&rt_read, &rt_write).order);
+        assert!(meet(&rt_write, &rt_write).order);
+        assert!(!meet(&rt_read, &rt_read).order);
+        assert!(!meet(&rt_write, &plain).order);
+    }
+
+    #[test]
+    fn sweep_guard_rejects_concurrent_reentry_and_unwinds_cleanly() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        {
+            let first = try_enter_sweep(&flag);
+            assert!(first.is_some());
+            assert!(try_enter_sweep(&flag).is_none());
+        }
+        assert!(!flag.load(Ordering::Acquire));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = try_enter_sweep(&flag).expect("flag free");
+            panic!("simulated panic in sweep");
+        }));
+        assert!(panicked.is_err());
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(try_enter_sweep(&flag).is_some());
+    }
+
+    #[test]
+    fn layouts_for_read_copy_handles_submitted_and_in_list_transitions() {
+        const LAYOUT_GENERIC_READ: u32 = 1;
+        const LAYOUT_RENDER_TARGET: u32 = 2;
+        const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+
+        assert_eq!(
+            resolve_layouts_for_read_copy([1, 1, 1], &[(WHOLE, LAYOUT_DIRECT_GENERIC_READ)], &[], LAYOUT_SHADER_RESOURCE),
+            vec![(WHOLE, LAYOUT_DIRECT_GENERIC_READ)],
+        );
+        assert_eq!(
+            resolve_layouts_for_read_copy([1, 1, 1], &[(WHOLE, LAYOUT_RENDER_TARGET)], &[], LAYOUT_SHADER_RESOURCE),
+            vec![(WHOLE, LAYOUT_SHADER_RESOURCE)],
+        );
+        assert_eq!(
+            resolve_layouts_for_read_copy(
+                [2, 1, 1],
+                &[(WHOLE, LAYOUT_RENDER_TARGET)],
+                &[(WHOLE, LAYOUT_SHADER_RESOURCE)],
+                LAYOUT_COMMON,
+            ),
+            vec![(WHOLE, LAYOUT_SHADER_RESOURCE)],
+        );
+        let range = [1, 1, 0, 2, 0, 1];
+        assert_eq!(
+            resolve_layouts_for_read_copy(
+                [2, 2, 1],
+                &[(WHOLE, LAYOUT_RENDER_TARGET)],
+                &[(range, LAYOUT_GENERIC_READ)],
+                LAYOUT_SHADER_RESOURCE,
+            ),
+            vec![
+                ([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
+                ([2, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                ([3, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
+            ],
+        );
+        let submitted = vec![
+            ([0, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET),
+            ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
+        ];
+        assert_eq!(
+            resolve_layouts_for_read_copy([2, 1, 1], &submitted, &[([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE)], LAYOUT_SHADER_RESOURCE),
+            vec![
+                ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
+                ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
+            ],
+        );
     }
 }

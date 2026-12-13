@@ -1344,10 +1344,12 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             }
             None => pool,
         };
+        list.note_rt_read();
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
     list.keep(&ready.empty);
+    list.note_rt_read();
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
 }
@@ -1965,6 +1967,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         return false;
     }
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
+    list.note_rt_read();
     // A slot the title wrote with another view since is let go of here.
     let entries: Vec<(u64, u64)> = heap_slots()
         .as_ref()
@@ -2440,6 +2443,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
         // SAFETY: an open list; both structures (and the pool if copying positions) live while the list holds them.
+        l.note_rt_write();
         l.mark_work();
         let copy_positions = need_copy && from_range.is_some() && range.is_some();
         let (pre_targets, pre_len) = pre_copy_uav_targets(
@@ -3716,6 +3720,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if !before.is_empty() {
         unsafe { l4.ResourceBarrier(&before) };
     }
+    l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
