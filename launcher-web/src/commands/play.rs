@@ -68,7 +68,7 @@ pub fn view(c: &mut Core) -> Value {
     } else if found {
         format!("The game is found, but: {}.", blockers.first().cloned().unwrap_or_default())
     } else {
-        "Choose game_scarlett_master.exe in your own copy of the game.".to_owned()
+        format!("Choose {} in your own copy of the game.", crate::settings::GAME_EXE)
     };
     let runs = c.runs().to_vec();
     let played = crate::runs::play_time(&runs);
@@ -173,7 +173,7 @@ pub fn play_view(app: State<App>, h: AppHandle) -> Value {
 pub fn pick_game_exe(app: State<App>, h: AppHandle) -> Value {
     let start = with(&app, &h, |c| c.d.facts.paths.game_exe.as_deref().and_then(|p| p.parent()).map(|p| p.to_path_buf()));
     let mut dlg = rfd::FileDialog::new()
-        .set_title("Choose your game's game_scarlett_master.exe")
+        .set_title(format!("Choose your game's {}", crate::settings::GAME_EXE))
         .add_filter("The game", &["exe"]);
     if let Some(dir) = start {
         dlg = dlg.set_directory(dir);

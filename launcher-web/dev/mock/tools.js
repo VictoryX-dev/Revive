@@ -33,7 +33,7 @@ const RUNS = [
 ].map((r) => ({ ...r, path: `C:\\Users\\u\\AppData\\Local\\VictoryX\\logs\\${r.file}` }));
 
 function makeLog(n, crash) {
-  const out = ['> revive-runtime.exe run "D:\\Games\\Forza\\game_scarlett_master.exe" --execute --console series-x -- -skipToIIS', 'VICTORYX_CACHE_DIR=D:\\ReVIve\\cache', 'VICTORYX_WARM_FROM_BLOBS=1'];
+  const out = ['> revive-runtime.exe run "D:\\Games\\MyGame\\game.exe" --execute --console series-x -- -skipToIIS', 'VICTORYX_CACHE_DIR=D:\\ReVIve\\cache', 'VICTORYX_WARM_FROM_BLOBS=1'];
   const words = ['streaming: area loaded', 'pipelines: warmed 412 from blobs', 'audio: voice pool grown', 'gpu: present 16.6 ms', 'hle: DirectStorage request batch', 'input: pad connected'];
   for (let i = 0; i < n; i++) {
     const t = `[${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.${String(i % 1000).padStart(3, '0')}]`;
@@ -69,7 +69,7 @@ function extraView() {
 function advanced() {
   const p = st.paths;
   const paths = [
-    { id: 'game_exe', label: 'Game exe (your own dump)', value: p.game_exe, auto: 'D:\\Games\\Forza\\game_scarlett_master.exe', folder: false, check: { kind: 'ok', text: 'game_scarlett_master.exe found (Forza Horizon 6)' } },
+    { id: 'game_exe', label: 'Game exe (your own dump)', value: p.game_exe, auto: 'D:\\Games\\MyGame\\game.exe', folder: false, check: { kind: 'ok', text: 'game.exe found' } },
     { id: 'runtime_exe', label: 'Runtime revive-runtime.exe', value: p.runtime_exe, auto: 'C:\\ReVIve\\revive-runtime.exe', folder: false, check: { kind: 'ok', text: 'revive-runtime 0.1.0 (2026.12.09-r9)' }, found: ['C:\\ReVIve\\revive-runtime.exe', 'D:\\old\\ReVIve\\revive-runtime.exe'], hash: 'blake3 4f1c09ab72de55c1' },
     { id: 'fidelityfx_dir', label: 'FidelityFX folder (VICTORYX_FSR_PATH)', value: p.fidelityfx_dir, auto: 'C:\\ReVIve\\fidelityfx', folder: true, check: { kind: 'warn', text: 'FSR 3.1 found; FSR 4 needs an RDNA 4 card' } },
     { id: 'dlss_dir', label: 'DLSS folder (VICTORYX_DLSS_PATH)', value: p.dlss_dir, auto: null, folder: true, check: { kind: 'bad', text: 'no nvngx_dlss.dll found' }, note: 'NVIDIA\'s nvngx_dlss.dll (and nvngx_dlssg.dll for its frame generation) in a dlss folder beside revive-runtime.exe. ReVIve ships nothing of NVIDIA\'s.' },
@@ -90,7 +90,7 @@ function advanced() {
     ...(st.log_level ? [['diagnostics', 'VICTORYX_LOG', st.log_level, 'Diagnostics']] : []),
     ...ex.lines.filter((l) => l.kind === 'var' && l.on).map((l) => ['extra', l.name, l.value, `your extra variable${l.tag === 'overrides the launcher' ? ' (overrides the launcher)' : ''}`]),
   ].map(([group, name, value, why]) => ({ group, name, value, why, mine: why.startsWith('your extra variable') }));
-  const command = 'revive-runtime.exe run "D:\\Games\\Forza\\game_scarlett_master.exe" --execute --console series-x -- -skipToIIS';
+  const command = 'revive-runtime.exe run "D:\\Games\\MyGame\\game.exe" --execute --console series-x -- -skipToIIS';
   const bad = paths.filter((x) => x.check.kind === 'bad').length;
   const warn = paths.filter((x) => x.check.kind === 'warn').length;
   return {

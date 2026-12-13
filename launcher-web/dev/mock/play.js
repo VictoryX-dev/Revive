@@ -1,7 +1,7 @@
 // Mock data for the Play page's commands (src/commands/play.rs).
 const view = {
   title: 'Ready to play', running: false,
-  game_line: 'Grand Theft Auto VI · E:\\Games\\GTA6\\GTA6.Xbox.v1.0.2.1',
+  game_line: 'Your game · E:\\Games\\MyGame',
   warnings: [],
   setup_done: true,
   steps: { found: true, ready: true, detected: true, played: true, next: 2, desc1: 'Found: the launcher knows where your game is.' },
@@ -30,5 +30,5 @@ export default {
   detect_settings: (_, m) => { m.toast('Set up for this PC: already on the Quality profile.'); return structuredClone(view); },
   set_launch_option: ({ what, value }) => { view.launch[what] = value; if (what === 'console') view.launch.rec_console = value === 'auto' ? null : 'Auto'; return structuredClone(view); },
   create_shortcut: (_, m) => { m.toast('Desktop shortcut created: C:\\Users\\u\\Desktop\\ReVIve Game.lnk'); return structuredClone(view); },
-  game_output: () => ['> revive-runtime.exe run game_scarlett_master.exe --execute', 'info: ready'],
+  game_output: () => ['> revive-runtime.exe run game.exe --execute', 'info: ready'],
 };

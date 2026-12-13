@@ -517,7 +517,7 @@ fn step_label(step: &Step) -> String {
 /// players stood in this title's own crash reports there).
 const KEY_LENTO_A: (f32, f32, f32) = (-2316.7, -5518.8, 12.0);
 const KEY_LENTO_B: (f32, f32, f32) = (-3187.5, -6603.5, 12.0);
-/// Downtown Vice City (read from the player standing there, 2026-12-12; the earlier point
+/// The city's downtown (read from the player standing there, 2026-12-12; the earlier point
 /// from a crash report was on the road north of the keys, short of the city).
 const VICE_CITY: (f32, f32, f32) = (-690.6, -423.1, 3.0);
 /// The height the flight to the city ends at: above its towers.

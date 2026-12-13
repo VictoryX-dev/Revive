@@ -83,7 +83,7 @@ impl LauncherApp {
     /// Lets the user pick the game's executable.
     fn pick_game_exe(&mut self) {
         let mut dlg = rfd::FileDialog::new()
-            .set_title("Choose your game's game_scarlett_master.exe")
+            .set_title(format!("Choose your game's {}", crate::settings::GAME_EXE))
             .add_filter("The game", &["exe"]);
         if let Some(dir) = self.d.facts.paths.game_exe.as_deref().and_then(|p| p.parent()) {
             dlg = dlg.set_directory(dir);
@@ -319,7 +319,7 @@ impl LauncherApp {
                 )
             } else {
                 (
-                    "Choose game_scarlett_master.exe in your own copy of the game.".to_owned(),
+                    format!("Choose {} in your own copy of the game.", crate::settings::GAME_EXE),
                     false,
                 )
             };
