@@ -32,6 +32,9 @@ blake3 = "1"
 anyhow = "1"
 
 [target.'cfg(windows)'.dependencies]
+# WebView2's own query for its runtime (already in the tree through tauri/wry): the launcher says
+# so, with Microsoft's download page, when the runtime is missing (some Windows 10 PCs).
+webview2-com = "0.39"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

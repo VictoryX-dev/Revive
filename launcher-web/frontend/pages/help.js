@@ -42,7 +42,7 @@ export function mount(el, api) {
       actions = ui.btn(u.state === 'checking' ? 'Checking…' : 'Check for updates', { kind: 'slant', act: 'check', icon: 'download', disabled: busy || u.state === 'developer', title: u.state === 'developer' ? 'A developer build has no update check.' : 'Ask GitHub for the newest release.' });
     }
     const bar = u.state === 'downloading' ? `<div class="hp-bar"><span style="width:${Math.max(2, Math.min(100, u.pct)).toFixed(1)}%"></span></div>` : '';
-    return ui.card(`<div class="hp-brand"><img src="assets/revive-banner.png" alt="REVIVE" draggable="false"><div class="sub">The launcher for the ReVIve runtime</div></div>
+    return ui.card(`<div class="hp-brand"><img src="assets/emblem.png" alt="" draggable="false"><div><div class="wordmark">RE<i>VI</i>VE</div><div class="sub">The launcher for the ReVIve runtime</div></div></div>
       <div class="hp-kv">
         <span class="k">Launcher</span><span class="v selectable">${esc(v.launcher)}</span>
         <span class="k">Runtime</span><span class="v selectable">${esc(v.runtime)}</span>

@@ -9,7 +9,9 @@
 # scripts\build-release.ps1 calls this for releases (names, checksums, validation);
 # this script is the one packaging procedure.
 #
-# It contains the launcher, the runtime, a guide, the licence and notices, and
+# It contains the launcher (revive.exe, built from launcher-web/: the web-UI launcher; the egui
+# launcher in launcher/ stays in the source as a fallback and is not shipped), the runtime, a
+# guide, the licence and notices, and
 # the exact source (the GPL requires the source to go with a shared build).
 # Third-party runtime binaries go in only when asked for with a switch:
 # -WithFidelityFx: AMD's signed FidelityFX DLLs from -FidelityFxDir into
@@ -59,7 +61,7 @@ param(
     [string]$SdlDir = $env:VICTORYX_SDL_DIR,
     # Skip building the .msi installer (used for Diagnostic packages, which ship as ZIP only).
     [switch]$NoMsi,
-    # Skip rebuilding the launcher (used when build-release.ps1 already built it in the Release pass).
+    # Skip rebuilding the launcher (launcher-web; used when build-release.ps1 already built it in the Release pass).
     [switch]$SkipLauncherBuild
 )
 $ErrorActionPreference = 'Stop'
@@ -172,12 +174,12 @@ if ($WithAgilitySdk) {
     $agilityVersion = "$((Get-Item $agilityCore).VersionInfo.ProductVersion -replace '^(\d+\.\d+\.\d+).*', '$1'), SDK version $shipped"
 }
 
-if (git status --porcelain --untracked-files=no -- launcher runtime packaging scripts) {
-    throw 'launcher/, runtime/, packaging/ or scripts/ has uncommitted changes: commit first, so the source matches the build'
+if (git status --porcelain --untracked-files=no -- launcher launcher-web runtime packaging scripts) {
+    throw 'launcher/, launcher-web/, runtime/, packaging/ or scripts/ has uncommitted changes: commit first, so the source matches the build'
 }
 # Untracked notes don't change the build; untracked source files would.
-$untracked = git ls-files --others --exclude-standard -- launcher runtime packaging scripts |
-    Where-Object { $_ -match '\.(rs|toml|lock|ps1|hlsl|wgsl|wxs|wixproj|rtf)$' }
+$untracked = git ls-files --others --exclude-standard -- launcher launcher-web runtime packaging scripts |
+    Where-Object { $_ -match '\.(rs|toml|lock|ps1|hlsl|wgsl|wxs|wixproj|rtf|json|html|css|js|png|jpg)$' }
 if ($untracked) {
     throw "untracked source files would change the build: $($untracked -join ', ')"
 }
@@ -193,7 +195,8 @@ function Get-TargetDir([string]$workspace) {
     $meta.target_directory
 }
 # The flags of <workspace>\.cargo\config.toml's [target.x86_64-pc-windows-msvc]
-# rustflags (runtime\ or launcher\): CARGO_ENCODED_RUSTFLAGS replaces them, so
+# rustflags (runtime\, launcher\ or launcher-web\: the static CRT): CARGO_ENCODED_RUSTFLAGS
+# replaces them, so
 # they are carried over.
 function Get-ConfigRustflags([string]$workspace = 'runtime') {
     $config = Join-Path $root "$workspace\.cargo\config.toml"
@@ -235,8 +238,9 @@ if (-not $NoBuild) {
         Push-Location runtime; cmd /c "cargo build --release --locked -p victory $features 2>&1"; $code = $LASTEXITCODE; Pop-Location
         if ($code -ne 0) { throw 'runtime build failed' }
         if (-not $SkipLauncherBuild) {
-            Set-Remap 'launcher' (Get-ConfigRustflags 'launcher')
-            Push-Location launcher; cmd /c 'cargo build --release --locked 2>&1'; $code = $LASTEXITCODE; Pop-Location
+            # The shipped launcher: launcher-web (Tauri, WebView2), its executable revive.exe.
+            Set-Remap 'launcher-web' (Get-ConfigRustflags 'launcher-web')
+            Push-Location launcher-web; cmd /c 'cargo build --release --locked 2>&1'; $code = $LASTEXITCODE; Pop-Location
             if ($code -ne 0) { throw 'launcher build failed' }
         }
     } finally {
@@ -244,9 +248,9 @@ if (-not $NoBuild) {
     }
 }
 # The runtime (`cargo build -p victory`), revive-runtime.exe: the name the launcher starts,
-# and the launcher, revive.exe.
+# and the launcher, revive.exe (launcher-web's: the web-UI launcher).
 $runtimeExe = Join-Path (Get-TargetDir 'runtime') 'release\revive-runtime.exe'
-$launcherExe = Join-Path (Get-TargetDir 'launcher') 'release\revive.exe'
+$launcherExe = Join-Path (Get-TargetDir 'launcher-web') 'release\revive.exe'
 foreach ($e in $runtimeExe, $launcherExe) { if (-not (Test-Path $e)) { throw "missing ${e}: build it (without -NoBuild)" } }
 # The runtime must be the one built from this revision, as a release build
 # with the asked-for features: what it says it was built from (revive-runtime

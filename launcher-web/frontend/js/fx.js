@@ -1,8 +1,8 @@
-// The effects: the looping background video, the highlight that follows the pointer over glass,
-// the PLAY ripple, counters that count up, and the switch that stops all of it. Everything stops
-// (the video paused on its frame, no requestAnimationFrame, CSS animations paused) while the game
-// runs, while the window is minimised or not focused, after a while without input, with Reduce
-// effects or reduced motion, and the video with Plain background; nothing then costs CPU or GPU.
+// The effects: the highlight that follows the pointer over glass, the PLAY ripple and light
+// sweep, counters that count up, and the switch that stops all of it. Everything stops (no
+// requestAnimationFrame, the endless CSS animations paused) while the game runs, while the window
+// is minimised or not focused, after a while without input, and with Reduce effects or reduced
+// motion; nothing then costs CPU or GPU. The background is a still picture.
 
 const root = document.documentElement;
 const state = { gameRunning: false, hidden: document.hidden, blurred: !document.hasFocus(), idle: false, reduce: false, plain: false, minimized: false };
@@ -18,16 +18,6 @@ export function live() {
 function apply() {
   const paused = state.gameRunning || state.hidden || state.minimized || state.blurred || state.idle;
   root.classList.toggle('paused', paused);
-  video();
-}
-
-/** The background video plays only while effects may move; paused it keeps its frame. */
-function video() {
-  const v = document.querySelector('#bg video');
-  if (!v) return;
-  if (live() && !state.plain && !root.classList.contains('novideo')) {
-    if (v.paused) v.play().catch(() => {});
-  } else if (!v.paused) v.pause();
 }
 
 export function setPlain(on) { state.plain = !!on; apply(); }
@@ -37,17 +27,6 @@ export function setMinimized(on) { state.minimized = !!on; apply(); }
 
 export function setGameRunning(on) { state.gameRunning = !!on; apply(); }
 export function setReduce(on) { state.reduce = !!on; root.classList.toggle('reduce', !!on); apply(); }
-
-/** Wires the background video: the JPEG (its poster) stays when it cannot play. */
-export function installVideo() {
-  const v = document.querySelector('#bg video');
-  if (!v) return;
-  const fail = () => { root.classList.add('novideo'); v.removeAttribute('src'); };
-  v.addEventListener('error', fail, true);
-  v.querySelector('source')?.addEventListener('error', fail);
-  v.addEventListener('playing', () => root.classList.add('video-on'), { once: true });
-  video();
-}
 
 function wakeUp() {
   if (state.idle) { state.idle = false; apply(); }

@@ -7,6 +7,35 @@ compiled here through `#[path]` in `src/main.rs`): never re-implement it in JS, 
 what the egui launcher writes (launcher.toml, settings.ini, menu_style.ini, env, args) for the
 same choice. Port each egui page's behaviour from `launcher/src/app/*.rs`.
 
+**This is the launcher that ships.** Release packages (zip and msi) carry this crate's
+`revive.exe` (`scripts/package.ps1` builds `launcher-web/`); the egui launcher in `launcher/` stays
+in the source as a fallback, built and tested by CI, not shipped. The page needs Microsoft's Edge
+WebView2 Runtime: `src/window.rs` checks for it at the start and, when it is missing, says so with
+Microsoft's download page (nothing is bundled or downloaded by the launcher).
+
+## Design system: Nordic Slate & Cherry
+
+Every colour is a token of `frontend/css/base.css`'s `:root`; nothing else is hard-coded (no pure
+black, no pure white for text, no `#FF0000`/`#FF1A27`):
+
+- Surfaces: `--bg-canvas` `#0B0F14`, `--bg-canvas-elevated` `#10151D`, `--bg-sidebar`, `--bg-card`
+  (cards, the PLAY dock), `--bg-card-hover` (also the active nav item), `--bg-input` (search,
+  key caps, drop-downs, fields), `--glass-blur` (`blur(18px) saturate(125%)`).
+- Borders: `--border-subtle`, `--border-default`, `--border-strong`, `--divider-sidebar`.
+- Accent (Alizarin Cherry): `--accent` `#F42A42` (card top bars, the active page, links),
+  `--accent-hover`, `--accent-muted`, `--accent-surface` / `--accent-border` (red icon boxes),
+  `--accent-glow` (restrained; use sparingly).
+- Text: `--text-primary`, `--text-secondary`, `--text-muted` (labels, paths, numbers, footer).
+- The primary call to action (PLAY, Detect settings, the chosen segment, the next step):
+  `--cta-bg` (solid, opaque), `--cta-bg-hover`, `--cta-text`.
+- Status: `--status-ok`, `--status-ok-surface`, `--status-ok-border` (Ready, Done, ticks);
+  `--status-warn` and `--status-attn` for unsaved and attention.
+- A tint of a token: `rgba(var(--ink-rgb), a)` (text), `--accent-rgb`, `--canvas-rgb`,
+  `--shade-rgb` (shadows), `--ok-rgb`, `--warn-rgb`, `--attn-rgb`.
+- The background is a still, matte wallpaper (`assets/background.jpg`); Plain background is the
+  solid `--bg-canvas`. The sidebar's header is the emblem alone (`assets/emblem.png`); the splash
+  and Help show the emblem with the text wordmark (`.wordmark`, its VI in `--accent`).
+
 ## Layout
 
 ```
@@ -110,8 +139,8 @@ module's closure.
 
 | markup helper | class | notes |
 | --- | --- | --- |
-| `ui.card(body, {accent, key, tight})` | `.glass.card(.accent)` | liquid glass panel; `.accent`: the red bar on its top edge |
-| `ui.cardHead(title, sub, icon, right)` | `.card-head`, `.icon-tile` | a card's title with its red icon tile |
+| `ui.card(body, {accent, key, tight})` | `.glass.card(.accent)` | frosted glass panel (`--bg-card`); `.accent`: the accent bar on its top edge |
+| `ui.cardHead(title, sub, icon, right)` | `.card-head`, `.icon-tile` | a card's title with its accent icon tile (`--accent-surface`, `--accent-border`) |
 | `ui.row({key, title, help, tip, marks:{changed,unsaved,restart}, control, rec:{label, act, data}})` | `.row` | one setting: title, one line of what it does, marks, its control, "Recommended: X Use it" |
 | `ui.toggle(name, on, {disabled})` | `.toggle` | animated switch, `ui-change` value `true`/`false` |
 | `ui.seg(name, value, [{v,label,title}])` | `.seg`, `.seg-ind` | segmented control with a sliding pill |
@@ -143,7 +172,7 @@ Page-specific CSS goes in `pages/<page>.css`, scoped under `.page-<id>` (the con
   the page). `dev\bundle.ps1 -Root <launcher-web> -Out preview.html` writes the whole preview into
   one self-contained HTML file that opens from disk, for sharing the design.
 - Animations: pausing (game running, minimised, unfocused, idle) stops only the endless ones
-  (background, glows, PLAY sweep, shimmer, and anything with the `.ambient` class); entrances
+  (the PLAY sweep, shimmer, indeterminate bars, and anything with the `.ambient` class); entrances
   (page-in, stagger, toasts) always finish, so content never stays hidden. Give your own endless
   animations the `.ambient` class.
 

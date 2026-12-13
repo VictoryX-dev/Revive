@@ -17,6 +17,9 @@ What you need
 -------------
 - Windows 10 (1909+ updated) or Windows 11 x64, a CPU with AVX2 (x86-64-v3),
   and a current GPU driver.
+- Microsoft Edge WebView2 Runtime, which draws the launcher's window: part of
+  Windows 11. If a Windows 10 PC lacks it, revive.exe says so and offers
+  Microsoft's download page (https://developer.microsoft.com/microsoft-edge/webview2/).
 - Nothing extra for DirectX: Microsoft's D3D12 Agility SDK runtime
   ({AGILITY_VERSION}) is included in the "D3D12" folder. Keep it next to
   revive-runtime.exe. It is Microsoft's file, unchanged, under Microsoft's licence

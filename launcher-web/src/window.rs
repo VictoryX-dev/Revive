@@ -17,6 +17,56 @@ pub fn shot_mode() -> bool {
     SHOT.load(Ordering::Relaxed)
 }
 
+/// Microsoft's page for the WebView2 Runtime (the Evergreen Bootstrapper or the Standalone Installer).
+pub const WEBVIEW2_PAGE: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
+
+/// The installed WebView2 Runtime's version, if there is one (WebView2's own query).
+#[cfg(windows)]
+fn webview2_version() -> Option<String> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::GetAvailableCoreWebView2BrowserVersionString;
+    let mut v = windows::core::PWSTR::null();
+    // SAFETY: WebView2's documented query; the string it returns is freed by take_pwstr.
+    unsafe { GetAvailableCoreWebView2BrowserVersionString(windows::core::PCWSTR::null(), &mut v) }.ok()?;
+    if v.is_null() {
+        return None;
+    }
+    Some(webview2_com::take_pwstr(v)).filter(|s| !s.is_empty())
+}
+
+#[cfg(not(windows))]
+fn webview2_version() -> Option<String> {
+    None
+}
+
+/// The WebView2 Runtime is missing: a message box with Microsoft's download page, opened on Yes.
+fn webview2_missing() {
+    let text = format!(
+        "ReVIve's launcher needs the Microsoft Edge WebView2 Runtime, which this PC does not have.
+
+
+         Windows 11 has it; some Windows 10 PCs do not. Install it from Microsoft's page (the 
+         Evergreen Bootstrapper is the usual choice), then start ReVIve again:
+
+{WEBVIEW2_PAGE}
+
+
+         Open the page now?"
+    );
+    #[cfg(windows)]
+    // SAFETY: null-terminated UTF-16 strings that outlive the modal MessageBoxW call.
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW};
+        use windows::core::PCWSTR;
+        let title: Vec<u16> = "ReVIve".encode_utf16().chain([0]).collect();
+        let body: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        if MessageBoxW(None, PCWSTR(body.as_ptr()), PCWSTR(title.as_ptr()), MB_YESNO | MB_ICONWARNING) == IDYES {
+            let _ = crate::settings::open_in_browser(WEBVIEW2_PAGE);
+        }
+    }
+    #[cfg(not(windows))]
+    eprintln!("{text}");
+}
+
 /// The page a `--tab` word opens (the earlier pages' words lead to where their content is now).
 fn page_of(word: &str) -> &'static str {
     match word {
@@ -30,6 +80,12 @@ fn page_of(word: &str) -> &'static str {
 }
 
 pub fn run(shot: Option<crate::shot::Shot>) -> anyhow::Result<()> {
+    // The page needs Microsoft's WebView2 runtime (in Windows 11; some Windows 10 PCs lack it):
+    // without it, say so and point to Microsoft's own download page, instead of failing quietly.
+    if webview2_version().is_none() {
+        webview2_missing();
+        anyhow::bail!("the Microsoft Edge WebView2 Runtime is not installed: {WEBVIEW2_PAGE}");
+    }
     SHOT.store(shot.is_some(), Ordering::Relaxed);
     let size = shot.as_ref().and_then(|s| s.size).unwrap_or([1280.0, 820.0]);
     let url = match &shot {
@@ -40,7 +96,7 @@ pub fn run(shot: Option<crate::shot::Shot>) -> anyhow::Result<()> {
         .manage(crate::commands::App::default())
         .invoke_handler(crate::commands::handler())
         // Focus and minimising, told to the page from here: WebView2 does not always see them
-        // (a minimised window can stay "visible" to the page), and the page pauses its video and
+        // (a minimised window can stay "visible" to the page), and the page pauses its
         // animations on them.
         .on_window_event(|w, e| match e {
             WindowEvent::Focused(on) => {
@@ -60,6 +116,8 @@ pub fn run(shot: Option<crate::shot::Shot>) -> anyhow::Result<()> {
                 .shadow(true)
                 .resizable(true)
                 .visible(false)
+                // A screenshot's window does not take the keyboard from what the user is typing in.
+                .focused(!shot_mode())
                 .center()
                 .background_color(Color(11, 11, 12, 255))
                 .build();
