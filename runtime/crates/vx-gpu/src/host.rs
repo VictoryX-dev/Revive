@@ -13906,6 +13906,10 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         // A title copy carried out in title memory: buffer objects of
         // `crate::bufobj`'s class there leave it.
         crate::bufobj::layer_writes(dst as usize, len);
+        // The kernel's write does not fault into the heap's handler: pages
+        // given back early (`crate::wcdemand::decommit_owned`) are
+        // committed again first, or the copy would be dropped.
+        crate::wcdemand::ensure_committed(dst as usize, len);
         crate::watch::writing(dst as usize, len)
     });
     #[cfg(feature = "diagnostics")]
@@ -14249,6 +14253,10 @@ pub(crate) fn on_wine() -> bool {
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // The kernel's write does not fault into the write-combined heap's
+    // handler: pages given back early there
+    // (`crate::wcdemand::decommit_owned`) are committed again first.
+    crate::wcdemand::ensure_committed(dst as usize, len);
     // Under Wine, writes into our own process (`NtWriteVirtualMemory`,
     // `WriteProcessMemory`) are wineserver requests, thousands a second
     // in gameplay behind one busy server thread; a read of our own process

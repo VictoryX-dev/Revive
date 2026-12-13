@@ -59,9 +59,9 @@ static LIVE: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new()
 static EVER_DECOMMITTED: AtomicBool = AtomicBool::new(false);
 /// Bytes committed now and at most, pages committed by the handler, and
 /// commits the host refused; then, since [`figures`] last took them, the
-/// commits of [`allocated`], nanoseconds in them, the decommits of
-/// [`freeing`] and nanoseconds in them (each under the live allocations'
-/// lock, in every build).
+/// commits of [`allocated`] and [`ensure_committed`], nanoseconds in them,
+/// the decommits of [`freeing`] and [`decommit_owned`] and nanoseconds in
+/// them (each under the live allocations' lock, in every build).
 static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 const COMMITS: usize = 4;
 const COMMIT_NS: usize = 5;
@@ -135,8 +135,8 @@ fn unshared_interior_pages(
 /// card's memory; title memory is a duplicate the title has not written.
 ///
 /// **The zero-page guarantee.** A page given back reads as zeros when it
-/// is touched again (committed by [`ensure_committed`] or by the handler
-/// for an access outside a live allocation). Those zeros are what the page
+/// is touched again (committed by [`ensure_committed`], or by the heap's
+/// fault handler on a CPU access). Those zeros are what the page
 /// held: the allocation's pages are committed fresh by [`allocated`] (a
 /// page no live allocation held was given back at its last free,
 /// [`freeing`]; one the handler committed meanwhile holds no live buffer's
@@ -150,6 +150,15 @@ fn unshared_interior_pages(
 /// commits the whole allocation again before the title has its pointer
 /// ([`ensure_committed`]), and nothing gives it back a second time.
 ///
+/// Writes into title memory must keep the bytes they put there: a CPU
+/// store faults into the handler, which commits the page and has the store
+/// run again; a write through the kernel does not fault (the kernel
+/// reports the page missing and writes nothing), so each of the layer's
+/// kernel writers into title memory commits the pages first
+/// ([`ensure_committed`]): the title copies the layer carries out
+/// (`crate::host::copy_mapped` with a title destination) and the copies of
+/// what shaders wrote back into title memory (`crate::host::write_mapped`).
+///
 /// TEQUILA also gives back a buffer with initial data after its first
 /// upload; that is not done here: a later write lock that rewrites only
 /// part of the buffer would send zeros over the untouched initial data,
@@ -160,9 +169,22 @@ pub(crate) fn decommit_owned(start: usize) {
         return;
     }
     let mut live = live();
-    let Some(&(len, 0)) = live.get(&start) else {
+    let Some(&(len, given)) = live.get(&start) else {
+        // The buffer's memory is not where an allocation of the heap
+        // starts: nothing is given back (said once).
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                start = format_args!("{start:#x}"),
+                "write-combined heap: a buffer the GPU owns does not start an allocation; its pages are \
+                 kept (said once)"
+            );
+        });
         return;
     };
+    if given != 0 {
+        return;
+    }
     let Some((from, to)) = unshared_interior_pages(start, len, &live) else {
         return;
     };
@@ -183,10 +205,12 @@ pub(crate) fn decommit_owned(start: usize) {
 }
 
 /// A write lock over `[start, start + len)` is about to give the title its
-/// pointer: every live allocation it meets whose pages were given back
-/// early ([`decommit_owned`]) is committed again, whole (the pages come
-/// back zero-filled, which is what they held). Nothing is asked until a
-/// page was given back early.
+/// pointer, or the layer is about to write there through the kernel
+/// (`crate::host::copy_mapped`, `crate::host::write_mapped`), whose writes
+/// do not fault into the heap's handler: every live allocation it meets
+/// whose pages were given back early ([`decommit_owned`]) is committed
+/// again, whole (the pages come back zero-filled, which is what they
+/// held). Nothing is asked until a page was given back early.
 /// Ported from neon-agi/tequila `3b383a4`.
 pub(crate) fn ensure_committed(start: usize, len: usize) {
     if !EVER_DECOMMITTED.load(SeqCst) || start == 0 || len == 0 || !in_range(start) {
@@ -337,12 +361,24 @@ fn install() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         if COUNTS[2].fetch_add(1, Relaxed) < 8 {
-            tracing::warn!(
-                at = format_args!("{at:#x}"),
-                code = format_args!("{:#x}", r.ExceptionAddress as usize),
-                write = what == 1,
-                "write-combined heap: an access outside a live allocation, its page committed"
-            );
+            // With pages given back early ([`decommit_owned`]), the page may
+            // be one of a live buffer's (no lock is taken here to tell).
+            if EVER_DECOMMITTED.load(Relaxed) {
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    code = format_args!("{:#x}", r.ExceptionAddress as usize),
+                    write = what == 1,
+                    "write-combined heap: an access to a page not committed (outside a live allocation, or \
+                     given back early from a buffer the GPU owns), its page committed"
+                );
+            } else {
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    code = format_args!("{:#x}", r.ExceptionAddress as usize),
+                    write = what == 1,
+                    "write-combined heap: an access outside a live allocation, its page committed"
+                );
+            }
         }
         EXCEPTION_CONTINUE_EXECUTION
     }
@@ -534,6 +570,36 @@ mod tests {
             freeing(allocator, b);
             freeing(allocator, a);
             assert_eq!(COUNTS[0].load(Relaxed), before);
+        });
+    }
+
+    /// The layer's kernel writes into title memory (which do not fault into
+    /// the heap's handler) land in an allocation given back early.
+    #[test]
+    fn kernel_writes_into_pages_given_back_early_land() {
+        with_heap(1 << 20, |base, allocator| {
+            let b = base + 0x10_000;
+            let len = 0x8000;
+            let bytes: Vec<u8> = (0..0x1000u32).map(|i| (i % 251) as u8 + 1).collect();
+            // A copy of what shaders wrote (`crate::host::write_mapped`).
+            allocated(allocator, b, len);
+            decommit_owned(b);
+            assert!(!committed(b + 0x2000));
+            crate::host::write_mapped((b + 0x2000) as *mut u8, bytes.as_ptr(), bytes.len());
+            // SAFETY: B's pages, committed again by the write.
+            let now = unsafe { std::slice::from_raw_parts(b as *const u8, len) };
+            assert_eq!(&now[0x2000..0x3000], &bytes[..]);
+            assert!(now[..0x2000].iter().chain(&now[0x3000..]).all(|&x| x == 0));
+            freeing(allocator, b);
+            // A title copy the layer carries out (`crate::host::copy_mapped`).
+            allocated(allocator, b, len);
+            decommit_owned(b);
+            assert!(!committed(b + 0x4000));
+            crate::host::copy_mapped((b + 0x4000) as *mut u8, bytes.as_ptr(), bytes.len(), true);
+            // SAFETY: as above.
+            let now = unsafe { std::slice::from_raw_parts(b as *const u8, len) };
+            assert_eq!(&now[0x4000..0x5000], &bytes[..]);
+            freeing(allocator, b);
         });
     }
 
