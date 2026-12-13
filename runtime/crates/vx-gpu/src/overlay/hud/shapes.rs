@@ -262,27 +262,13 @@ impl Surface<'_> {
     }
 
     /// Project ReVIve's emblem (`super::super::brand`) with its left edge at `x`, its middle at
-    /// `y`, `h` high, in its own red and white; where there is no ground, over the dark halo the
-    /// texts have then (so that its white reads over a bright picture). Its width.
+    /// `y`, `h` high, in its own cherry and light; where there is no ground, over the dark halo
+    /// the texts have then (so that its light reads over a bright picture). Its width.
     pub fn logo(&mut self, x: f32, y: f32, h: f32) -> f32 {
-        self.mark(false, x, y, h)
-    }
-
-    /// The brand's banner (emblem and wordmark, `super::super::brand::paint_banner`) as
-    /// [`Surface::logo`] draws the emblem. Its width.
-    pub fn banner(&mut self, x: f32, y: f32, h: f32) -> f32 {
-        self.mark(true, x, y, h)
-    }
-
-    fn mark(&mut self, banner: bool, x: f32, y: f32, h: f32) -> f32 {
         let mut drawn = Vec::new();
         let (x, y) = (x + self.o.0, y + self.o.1);
         let keep = |px: i32, py: i32, rgb: [u8; 3], alpha: f32| drawn.push((px, py, rgb, alpha));
-        let width = if banner {
-            super::super::brand::paint_banner(x, y, h, keep)
-        } else {
-            super::super::brand::paint_logo(x, y, h, keep)
-        };
+        let width = super::super::brand::paint_logo(x, y, h, keep);
         // (As `Canvas::text`'s halo: below and to the right, lighter on the other sides.)
         let off = (h / 14.0).round().max(1.0) as i32;
         let halo = [
@@ -297,7 +283,7 @@ impl Surface<'_> {
             for &(px, py, _, alpha) in &drawn {
                 let (px, py) = (px + dx, py + dy);
                 if px >= 0 && py >= 0 {
-                    self.put(px as u32, py as u32, [0, 0, 0], dark * alpha);
+                    self.put(px as u32, py as u32, [0x0B, 0x0F, 0x14], dark * alpha);
                 }
             }
         }

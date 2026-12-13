@@ -438,10 +438,11 @@ pub struct Palette {
     pub bad: [u8; 3],
 }
 
-/// ReVIve's red, #FF1A27 (`launcher/src/theme.rs` `BRAND`, `overlay::brand::RED`). A literal:
+/// ReVIve's accent, Alizarin Cherry #F42A42 (the Nordic Slate & Cherry palette's; `overlay::brand::RED`,
+/// the accent "red"). A literal:
 /// the launcher compiles this file on its own, where `overlay::brand` does not exist; a test in
 /// `overlay::brand` keeps the two equal.
-pub const BRAND: [u8; 3] = [0xFF, 0x1A, 0x27];
+pub const BRAND: [u8; 3] = [0xF4, 0x2A, 0x42];
 
 impl Theme {
     pub const ALL: [Theme; 6] = [
@@ -496,16 +497,18 @@ impl Theme {
     /// near the limit, red what is past it.
     pub fn palette(self) -> Palette {
         let base = Palette {
-            ground: Some(([13, 13, 16], [6, 6, 8])),
-            border: Some([44, 44, 48]),
+            // Nordic Slate & Cherry: the panel #131921 down to slate #0B0F14, cool mist edges, primary
+            // text #F0F4FA, muted #7E8DA3 labels and units, mint-emerald, amber and cherry states.
+            ground: Some(([0x13, 0x19, 0x21], [0x0B, 0x0F, 0x14])),
+            border: Some([0x2E, 0x36, 0x42]),
             least_opacity: 0,
-            value: [246, 246, 246],
-            label: [158, 158, 166],
+            value: [0xF0, 0xF4, 0xFA],
+            label: [0x7E, 0x8D, 0xA3],
             accent: BRAND,
-            track: [48, 48, 54],
-            good: [74, 214, 128],
-            warn: [240, 168, 48],
-            bad: [255, 56, 72],
+            track: [0x24, 0x2C, 0x38],
+            good: [0x4E, 0xD4, 0x98],
+            warn: [0xF2, 0xB2, 0x4C],
+            bad: BRAND,
         };
         match self {
             Theme::Revive => base,
@@ -518,22 +521,22 @@ impl Theme {
                 ..base
             },
             Theme::Contrast => Palette {
-                ground: Some(([0, 0, 0], [0, 0, 0])),
-                border: Some([255, 255, 255]),
+                ground: Some(([0x0B, 0x0F, 0x14], [0x0B, 0x0F, 0x14])),
+                border: Some([0xF0, 0xF4, 0xFA]),
                 least_opacity: 95,
-                value: [255, 255, 255],
-                label: [222, 222, 222],
-                accent: [255, 36, 56],
-                track: [90, 90, 90],
-                good: [255, 255, 255],
-                warn: [255, 200, 0],
-                bad: [255, 48, 64],
+                value: [0xF0, 0xF4, 0xFA],
+                label: [0xD4, 0xDC, 0xE8],
+                accent: BRAND,
+                track: [0x4A, 0x55, 0x66],
+                good: [0x4E, 0xD4, 0x98],
+                warn: [0xFF, 0xC8, 0x3D],
+                bad: BRAND,
             },
             Theme::Text => Palette {
                 ground: None,
                 border: None,
-                label: [222, 222, 226],
-                track: [160, 160, 166],
+                label: [0xD4, 0xDC, 0xE8],
+                track: [0xB6, 0xC2, 0xD4],
                 ..base
             },
             Theme::Wine => Palette {
@@ -990,7 +993,7 @@ mod tests {
         assert_eq!(c.offset.0, -12);
         assert!(c.set("anchor", "Bottom Center"));
         assert_eq!(c.anchor, Anchor::Bottom);
-        assert!(c.set("accent", "#FF1A27"));
+        assert!(c.set("accent", "#F42A42"));
         assert_eq!(c.accent, Accent::Rgb(BRAND));
         assert_eq!(c.accent.key(), "red");
         let before = c.clone();

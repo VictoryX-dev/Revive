@@ -1,6 +1,6 @@
 //! The settings menu's new look, laid out as Darner's F1 menu and styled as
 //! ReVIve's launcher ("liquid glass"): the whole picture on a see-through
-//! near-black ground, the ReVIve banner and the tabs along the top, the rows
+//! slate ground (Nordic Slate & Cherry), the emblem and the tabs along the top, the rows
 //! of the tab on a glass card on the left and what the row picked does on
 //! one on the right. The rows, their values and what changing them does are
 //! the menu's (`super::menu`); this file says which tab and section a row is
@@ -985,28 +985,34 @@ pub(super) fn show(s: &State) -> bool {
 
 type Rgb = (u8, u8, u8);
 
-// ReVIve's look, the launcher's (launcher/src/theme.rs): near-black "liquid glass". A dark
-// see-through ground with a faint red glow from its top right corner; the list and the help on
-// glass cards (a little lighter than the ground, a faint sheen from their tops, a thin light edge
-// brightest along the top, a soft shadow and a short red bar on the top edge at the left); the
-// ReVIve banner and the title in spaced capitals; Segoe UI, white text and muted grey for what
-// is secondary; the tab shown underlined in red; the row picked a glass pill with a red bar at
-// its left; switches as the launcher's two-part buttons, the part chosen white.
+// ReVIve's look, the launcher's, in its Nordic Slate & Cherry palette: "liquid glass" on slate.
+// A see-through slate ground (#10151D down to #0B0F14) with a faint muted-cherry light from its
+// top right corner; the list and the help on glass cards (a little lighter than the ground, a
+// faint sheen from their tops, a thin cool-mist edge brightest along the top, a soft slate
+// shadow and a short cherry bar on the top edge at the left); the emblem and the title in
+// spaced capitals; Segoe UI, light #F0F4FA text, secondary #B6C2D4 and muted #7E8DA3 for what is
+// less; the tab shown underlined in cherry; the row picked a slate glass pill with a cherry bar
+// at its left; switches as the launcher's two-part buttons, the part chosen light with slate
+// letters (its call to action).
 /// The ground's colour at its top and at its bottom.
-const GROUND_TOP: Rgb = (16, 16, 19);
-const GROUND_BOTTOM: Rgb = (7, 7, 9);
-/// The red light from the ground's corners (the launcher's backdrop's), at its strongest.
-const GLOW: Rgb = (120, 10, 22);
-const WHITE: Rgb = (246, 246, 246);
-/// Text that is secondary (the launcher's muted grey), and the help's text.
-const DIM: Rgb = (154, 154, 162);
-const SOFT: Rgb = (208, 208, 214);
-/// Dark text on a white part.
-const INK: Rgb = (14, 14, 16);
+const GROUND_TOP: Rgb = (0x10, 0x15, 0x1D);
+const GROUND_BOTTOM: Rgb = (0x0B, 0x0F, 0x14);
+/// The light from the ground's corners (the launcher's backdrop's: its muted cherry, #C41E34,
+/// deep), at its strongest.
+const GLOW: Rgb = (0x5E, 0x12, 0x20);
+/// The primary text, and the cool mist the edges, lines and see-through fills are of.
+const WHITE: Rgb = (0xF0, 0xF4, 0xFA);
+/// Text that is less: muted (captions, units, what is off), and secondary (the help's text).
+const DIM: Rgb = (0x7E, 0x8D, 0xA3);
+const SOFT: Rgb = (0xB6, 0xC2, 0xD4);
+/// Slate: letters on a light part, the shadows, the darkening under the reset question.
+const INK: Rgb = (0x0B, 0x0F, 0x14);
+/// The row picked: a slate glass pill, rgba(26, 34, 45, 0.72).
+const PILL: Rgb = (0x1A, 0x22, 0x2D);
 const PINK: Rgb = (BRAND[0], BRAND[1], BRAND[2]);
 const BRAND: [u8; 3] = vx_gpu::overlay::brand::RED;
-/// The banner's height at the top left, in the 1080-line reference's pixels.
-const BANNER_H: f32 = 40.0;
+/// The emblem's height at the top left, in the 1080-line reference's pixels.
+const EMBLEM_H: f32 = 38.0;
 /// The glass cards in the reference's pixels: the list's and the help's.
 const LIST_CARD: (f32, f32, f32, f32) = (15.0, 140.0, 1000.0, 935.0);
 const HELP_CARD: (f32, f32, f32, f32) = (1150.0, 140.0, 1900.0, 935.0);
@@ -1294,12 +1300,12 @@ impl Canvas {
         self.line((x + w / 2.0, y), (x - w / 2.0, y + h / 2.0), t, rgb);
     }
 
-    /// The brand's banner (`vx_gpu::overlay::brand::paint_banner`: the emblem and the REVIVE
-    /// wordmark) with its left edge at `x`, its middle at `y`, `h` high. Its width.
-    fn banner(&mut self, x: f32, y: f32, h: f32) -> f32 {
+    /// The brand's emblem (`vx_gpu::overlay::brand::paint_logo`) with its left edge at `x`, its
+    /// middle at `y`, `h` high. Its width.
+    fn emblem(&mut self, x: f32, y: f32, h: f32) -> f32 {
         let (w, hh) = (self.w, self.h);
         let px = self.px();
-        vx_gpu::overlay::brand::paint_banner(x, y, h, |x, y, [r, g, b], a| Canvas::put(px, w, hh, x, y, (r, g, b), a, true))
+        vx_gpu::overlay::brand::paint_logo(x, y, h, |x, y, [r, g, b], a| Canvas::put(px, w, hh, x, y, (r, g, b), a, true))
     }
 
     /// `text` in spaced letters (the small capitals of headings, tabs and the title): each drawn
@@ -1393,7 +1399,7 @@ impl Canvas {
                         let s = Self::round_box(shade, r, fx, fy);
                         let a = 0.32 * (1.0 - (s / room).clamp(0.0, 1.0)).powi(2) * (1.0 - cover);
                         if a > 0.003 {
-                            Self::put(px, w, h, x, y, (0, 0, 0), a, true);
+                            Self::put(px, w, h, x, y, INK, a, true);
                         }
                     }
                     if cover > 0.0 {
@@ -1432,7 +1438,7 @@ impl Canvas {
                 let t = ((fy - y0) / tall).clamp(0.0, 1.0);
                 let base = mix_rgb(GROUND_TOP, GROUND_BOTTOM, t);
                 let sheen = 0.07 * (1.0 - t / 0.5).max(0.0).powi(2);
-                let edge = 0.08 + 0.22 * (1.0 - t / 0.3).max(0.0).powi(2);
+                let edge = 0.12 + 0.08 * (1.0 - t / 0.3).max(0.0).powi(2);
                 for x in 0..w {
                     let fx = x as f32 + 0.5;
                     let d = Self::round_box(b, r, fx, fy);
@@ -1450,7 +1456,7 @@ impl Canvas {
                     let a = cover * card_a + (1.0 - cover) * shadow;
                     // (The card's colour weighed against the shadow's black at its edge.)
                     let keep = if a > 0.0 { cover * card_a / a } else { 0.0 };
-                    let colour = mix_rgb((0, 0, 0), colour, keep);
+                    let colour = mix_rgb(INK, colour, keep);
                     let i = ((y * w + x) * 4) as usize;
                     // At least 1: a pixel left at 0 is taken for GDI's letters by `finish`.
                     px[i..i + 4].copy_from_slice(&[colour.2, colour.1, colour.0, ((a * 255.0).round() as u8).max(1)]);
@@ -1526,7 +1532,7 @@ fn card_measures(geo: Geo) -> (f32, f32, f32, f32) {
 /// and how bright its edge is there (brightest along the top).
 fn card_shades((_, y0, _, y1): (f32, f32, f32, f32), fy: f32) -> (f32, f32) {
     let t = ((fy - y0) / (y1 - y0).max(1.0)).clamp(0.0, 1.0);
-    (0.035 + 0.06 * (1.0 - t / 0.45).max(0.0).powi(2), 0.08 + 0.20 * (1.0 - t / 0.25).max(0.0).powi(2))
+    (0.035 + 0.05 * (1.0 - t / 0.45).max(0.0).powi(2), 0.12 + 0.08 * (1.0 - t / 0.25).max(0.0).powi(2))
 }
 
 /// The inside of a glass card `b` at the height `fy` away from its edges and corners: its fill
@@ -1571,16 +1577,16 @@ fn draw_control(
             let left = right - 2.0 * part - 2.0 * inset;
             let (y0, y1) = (mid - ht / 2.0, mid + ht / 2.0);
             c.rounded((left, y0, right, y1), geo.s(7.0), WHITE, 0.05);
-            c.rounded_edge((left, y0, right, y1), geo.s(7.0), geo.s(1.0).max(1.0), WHITE, 0.16);
+            c.rounded_edge((left, y0, right, y1), geo.s(7.0), geo.s(1.0).max(1.0), WHITE, 0.12);
             for (i, word) in words.iter().enumerate() {
                 let x0 = left + inset + i as f32 * part;
                 let chosen = (i == 1) == on;
                 if chosen {
-                    let fill = if faded { (150, 150, 156) } else { WHITE };
+                    let fill = if faded { DIM } else { WHITE };
                     c.rounded((x0, y0 + inset, x0 + part, y1 - inset), geo.s(5.0), fill, 1.0);
                 }
                 let tw = c.width(word, f);
-                let colour = if chosen { INK } else if faded { (112, 112, 118) } else { DIM };
+                let colour = if chosen { INK } else if faded { (0x55, 0x62, 0x77) } else { DIM };
                 c.text(x0 + (part - tw) / 2.0, mid, word, f, colour);
             }
         }
@@ -1624,7 +1630,7 @@ fn keycap(c: &mut Canvas, geo: Geo, right: f32, mid: f32, key: &str) -> f32 {
     let (w, h) = (keycap_width(c, geo, key), geo.s(28.0) * geo.text.min(1.25));
     let b = (right - w, mid - h / 2.0, right, mid + h / 2.0);
     c.rounded(b, geo.s(5.0), WHITE, 0.08);
-    c.rounded_edge(b, geo.s(5.0), geo.s(1.0).max(1.0), WHITE, 0.34);
+    c.rounded_edge(b, geo.s(5.0), geo.s(1.0).max(1.0), WHITE, 0.20);
     c.text(right - w + (w - kw) / 2.0, mid, key, f, WHITE);
     w
 }
@@ -1638,8 +1644,8 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
         keycap(c, geo, right, mid, if pad { "LB / RB" } else { "Q / E" })
     } else if pad {
         let cx = right - r;
-        c.disc(cx, mid, r, (40, 40, 44));
-        c.ring(cx, mid, r - geo.s(1.0), geo.s(1.6), (200, 200, 206));
+        c.disc(cx, mid, r, PILL);
+        c.ring(cx, mid, r - geo.s(1.0), geo.s(1.6), SOFT);
         let k = key.to_string();
         let kf = (SEMI_FACE, geo.px(18.0), 600);
         let kw = c.width(&k, kf);
@@ -1666,12 +1672,12 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
     x
 }
 
-/// The row picked (or the value the cursor is on): a glass pill a little lighter than the card,
-/// its edge light, with a short red bar at its left.
+/// The row picked (or the value the cursor is on): a slate glass pill over the card,
+/// its edge cool mist, with a short cherry bar at its left.
 fn picked_pill(c: &mut Canvas, geo: Geo, (x0, y0, x1, y1): (f32, f32, f32, f32)) {
     let r = geo.s(8.0);
-    c.rounded((x0, y0, x1, y1), r, WHITE, 0.075);
-    c.rounded_edge((x0, y0, x1, y1), r, geo.s(1.0).max(1.0), WHITE, 0.15);
+    c.rounded((x0, y0, x1, y1), r, PILL, 0.72);
+    c.rounded_edge((x0, y0, x1, y1), r, geo.s(1.0).max(1.0), WHITE, 0.12);
     let inset = ((y1 - y0) * 0.24).max(geo.s(4.0));
     c.rounded((x0 + geo.s(1.0), y0 + inset, x0 + geo.s(5.0), y1 - inset), geo.s(2.0), PINK, 1.0);
 }
@@ -1750,9 +1756,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // Spaced capitals' room between letters (none between Chinese characters).
     let spaced = |n: f32| if v.chinese { 0.0 } else { geo.s(n) };
 
-    // The banner, then the title (without the REVIVE the banner says) in spaced capitals after a
-    // thin line.
-    let banner_w = c.banner(geo.x(33.0), geo.y(46.0), geo.s(BANNER_H));
+    // The emblem, then the title (without the REVIVE the launcher's mark no longer says) in
+    // spaced capitals after a thin line.
+    let banner_w = c.emblem(geo.x(33.0), geo.y(46.0), geo.s(EMBLEM_H));
     {
         let word = vx_gpu::overlay::brand::WORD;
         let title = match v.title.find(word) {
@@ -1762,7 +1768,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let title = title.trim();
         if !title.is_empty() {
             let x = geo.x(33.0) + banner_w + geo.s(20.0);
-            c.rect(x, geo.y(31.0), x + line_t, geo.y(61.0), WHITE, 0.22, true);
+            c.rect(x, geo.y(31.0), x + line_t, geo.y(61.0), WHITE, 0.20, true);
             c.tracked(x + geo.s(20.0), geo.y(46.0), title, (SEMI_FACE, geo.px(18.0), 600), SOFT, spaced(3.5));
         }
     }
@@ -2004,7 +2010,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
     // Reset the tab? Over all of it: the rest darkened, the question on a glass card.
     if v.ask_reset {
-        c.rect(0.0, 0.0, w as f32, h as f32, (0, 0, 0), 0.72, true);
+        c.rect(0.0, 0.0, w as f32, h as f32, INK, 0.72, true);
         let big = (SEMI_FACE, geo.px(46.0), 600);
         let (cx0, cx1, tx) = (440.0, 1480.0, 490.0);
         let titles = c.wrap(&v.words.reset_title, big, geo.s(cx1 - tx - 50.0));
@@ -2012,7 +2018,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let tall = 80.0 + titles.len().saturating_sub(1) as f32 * 58.0 + 44.0 + 48.0 + texts.len().saturating_sub(1) as f32 * 39.0 + 56.0;
         let cy0 = 500.0 - tall / 2.0;
         // (Under the card, the menu darker still: the card reads on its own.)
-        c.rect(geo.x(cx0), geo.y(cy0), geo.x(cx1), geo.y(cy0 + tall), (10, 10, 12), 0.85, true);
+        c.rect(geo.x(cx0), geo.y(cy0), geo.x(cx1), geo.y(cy0 + tall), INK, 0.85, true);
         c.glass_card((geo.x(cx0), geo.y(cy0), geo.x(cx1), geo.y(cy0 + tall)), geo, false);
         let mut yy = cy0 + 80.0;
         for l in &titles {
@@ -2039,7 +2045,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 /// The performance panel (`vx_gpu::overlay::perf`, F9; now the pipelines' progress at the top)
 /// painted in this look, for the corner at `scale` (`vx_gpu::overlay` draws its own panels at it:
 /// 3/4 at 96 DPI): a glass card as the menu's (with its shadow in a margin around it), the ReVIve
-/// banner over a thin line with what the panel is in spaced capitals at the right, a large
+/// emblem over a thin line with what the panel is in spaced capitals at the right, a large
 /// frame rate, labels and values in Segoe UI, the frame graph and the memory bars. Its size and
 /// RGBA pixels, or none where GDI paints nothing (the plain panel is drawn then).
 pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
@@ -2068,7 +2074,7 @@ pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<
         return None;
     }
     let mut c = Canvas::new(w, h, vx_core::i18n::language().starts_with("zh"))?;
-    c.glass_ground((o, o, o + width, o + height), 8.0 * u, u, 0.74, o);
+    c.glass_ground((o, o, o + width, o + height), 8.0 * u, u, 0.85, o);
     let body = |size: f32| -> Font { (BODY_FACE, (size * u).round().max(8.0) as u32, 400) };
     let semi = |size: f32| -> Font { (SEMI_FACE, (size * u).round().max(8.0) as u32, 600) };
     let columns = f32::from(panel.columns.max(1));
@@ -2080,8 +2086,8 @@ pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<
             Tone::Dim => DIM,
             Tone::Value => WHITE,
             Tone::Fixed => PINK,
-            Tone::Now => (74, 214, 128),
-            Tone::Later => (240, 168, 48),
+            Tone::Now => (0x4E, 0xD4, 0x98),
+            Tone::Later => (0xF2, 0xB2, 0x4C),
             Tone::Rgb([r, g, b]) => (r, g, b),
         }
     };
@@ -2090,8 +2096,8 @@ pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<
         let mid = y + rh / 2.0;
         match &row.band {
             Band::Title => {
-                c.banner(left, mid, 19.0 * u);
-                // The wordmark's spans (`vx_gpu::overlay::brand::spans`) are the banner's; what
+                c.emblem(left, mid, 18.0 * u);
+                // The wordmark's spans (`vx_gpu::overlay::brand::spans`) are the emblem's; what
                 // follows them (else after the first span) is held at the right.
                 let wordmark = vx_gpu::overlay::brand::starts_with_wordmark(&row.spans);
                 let skip = if wordmark { vx_gpu::overlay::brand::WORDMARK.len() } else { 1 };
@@ -2124,7 +2130,7 @@ pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<
             }
             Band::Bars(bars) => {
                 let base = y + rh - 3.0 * u;
-                c.rect(left, base, right, base + 1.0 * u, WHITE, 0.14, true);
+                c.rect(left, base, right, base + 1.0 * u, WHITE, 0.12, true);
                 if !bars.is_empty() {
                     let slot = (right - left) / bars.len() as f32;
                     for (i, &(tall, tone)) in bars.iter().enumerate() {
@@ -2133,7 +2139,7 @@ pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<
                             continue;
                         }
                         let x0 = left + i as f32 * slot;
-                        let rgb = if tone == Tone::Fixed { PINK } else { (206, 206, 210) };
+                        let rgb = if tone == Tone::Fixed { PINK } else { SOFT };
                         c.rect(x0, base - bar, x0 + (slot * 0.7).max(1.0), base, rgb, 0.9, true);
                     }
                 }
@@ -2143,7 +2149,7 @@ pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<
                 let (top, bottom) = (y + 1.0 * u, y + 1.0 * u + f32::from(*thick) * u);
                 let r = (bottom - top) / 2.0;
                 let track = right - left;
-                c.rounded((left, top, right, bottom), r, WHITE, 0.13);
+                c.rounded((left, top, right, bottom), r, WHITE, 0.12);
                 let mut at = 0.0f32;
                 for &(len, [cr, cg, cb]) in parts {
                     let l = f32::from(len) / 65535.0 * track;
