@@ -5126,14 +5126,19 @@ mod finite_tests {
             self.m.write();
         }
 
-        /// How many float selects, `fcmp oeq`s and float multiplies block `b` has.
+        /// How many `legacy_mul` selects (float, true value +0.0), `fcmp oeq`s and float
+        /// multiplies block `b` has.
         fn shape(&self, b: usize) -> (usize, usize, usize) {
             let (mut sel, mut oeq, mut mul) = (0, 0, 0);
             for &i in &self.m.blocks[b].body {
                 let inst = &self.m.insts[i as usize];
                 let float = self.m.types[inst.ty.0 as usize] == TypeDef::Float;
                 match inst.op {
-                    Op::Select(..) if float => sel += 1,
+                    Op::Select(_, t, _)
+                        if float && self.m.float_k(t).is_some_and(|k| k.to_bits() == 0) =>
+                    {
+                        sel += 1
+                    }
                     Op::Cmp(pred::OEQ, ..) => oeq += 1,
                     Op::Bin(Bin::Mul, ..) if float => mul += 1,
                     _ => {}
@@ -5287,6 +5292,21 @@ mod finite_tests {
         assert_eq!(k.m.max_abs_f32(f_ui_tight), Some(255.0));
         assert_eq!(k.m.max_abs_f32(f_sat), Some(1.0));
         assert_eq!(k.m.max_abs_f32(f_unk), None);
+        // The bound as an `f32` is rounded up but never past `f32::MAX` (never +Inf).
+        let f_max = k.k(f32::MAX);
+        let f_round_max = k.unary(26, f_max);
+        assert!(fin(&k, f_round_max));
+        assert_eq!(k.m.max_abs_f32(f_round_max), Some(f32::MAX));
+        use crate::emit::bitcode::f32_bound;
+        assert_eq!(f32_bound(1e39), f32::MAX);
+        assert_eq!(f32_bound(f64::from(f32::MAX) * (1.0 + 1e-9)), f32::MAX);
+        assert_eq!(f32_bound(255.0), 255.0);
+        assert_eq!(f32_bound(0.1), 0.1f32, "0.1f32 is just above 0.1");
+        assert_eq!(
+            f32_bound(1.0 + 1e-12),
+            1.0f32.next_up(),
+            "rounded up, not to nearest"
+        );
         assert!(k.m.is_provably_nonzero_finite_f32(f_clamp_pos));
         assert!(k.m.is_provably_nonzero_finite_f32(f_one_plus_sat));
         assert!(
@@ -5481,11 +5501,19 @@ mod finite_tests {
                 let y = k.unk_f32();
                 (a, y)
             }),
-            // A denormal constant: zero to a flushing compare, not to a preserving multiply.
+            // A factor that can be a denormal: zero to a flushing compare, not to a multiply
+            // that keeps it. Not a bare denormal constant: the constant-compare fold in
+            // `simplify` (`fcmp` of two float constants) folds `denormal == 0` to false
+            // with a compare that keeps denormals, which is not exact where the compare
+            // flushes. That fold predates this one and is left to its own change.
             ("denormal x unsigned", |k| {
-                let y = k.unk_i32();
+                let (x, y) = (k.unk_i32(), k.unk_i32());
+                let zero = k.m.i32(0);
+                let pick = k.m.cmp(k.b, pred::NE, x, zero);
+                let (d, one) = (k.m.f32(0x0000_0010), k.k(1.0));
+                let a = k.m.select(k.b, pick, d, one);
                 let b = k.m.cast(k.b, Cast::UiToFp, y, k.f32t);
-                (k.m.f32(0x0000_0010), b)
+                (a, b)
             }),
         ];
         for (name, make) in cases {
@@ -5496,7 +5524,15 @@ mod finite_tests {
             k.finish();
             let (sel, oeq, mul) = k.shape(k.b);
             assert_eq!((sel, mul), (1, 1), "{name}: the guard must stay");
+            // A constant factor's test is folded by the constant-compare fold (here only
+            // +Inf, which no denormal mode makes zero); every other test must stay.
             let consts = [a, b].iter().filter(|v| matches!(v, V::Const(_))).count();
+            assert!(
+                [a, b]
+                    .iter()
+                    .all(|&v| k.m.float_k(v).is_none_or(|c| !c.is_subnormal())),
+                "{name}: a denormal constant would lean on the constant-compare fold"
+            );
             assert_eq!(oeq, 2 - consts, "{name}: both tests must stay");
         }
     }

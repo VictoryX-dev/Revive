@@ -265,6 +265,17 @@ const LOG_PAD: f64 = 1e-3;
 /// D3D bounds a division's error only for divisors of magnitude up to 2^126.
 const DIV_MAX_DIVISOR: f64 = 8.507_059_173_023_462e37;
 
+/// The least `f32` at least `m` (a bound on a finite `f32`'s size), and at most `f32::MAX`,
+/// which bounds every finite `f32` anyway: never +Inf.
+#[cfg_attr(not(test), allow(dead_code))]
+fn f32_bound(m: f64) -> f32 {
+    if m >= f64::from(f32::MAX) {
+        return f32::MAX;
+    }
+    let r = m as f32;
+    if f64::from(r) < m { r.next_up() } else { r }
+}
+
 impl Module {
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
@@ -484,16 +495,14 @@ impl Module {
         self.nonneg_f32(v, RANGE_DEPTH)
     }
 
-    /// An upper bound on `|v|` (rounded up to an `f32`) where `v`, an `f32`, is provably
-    /// finite; `None` otherwise.
+    /// An upper bound on `|v|` (rounded up to an `f32`, and at most `f32::MAX`, which bounds
+    /// every finite `f32`) where `v`, an `f32`, is provably finite; `None` otherwise.
     ///
     /// Ported from neon-agi/tequila `3b383a4`.
     // No fold needs the bound itself yet (they ask only whether there is one).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn max_abs_f32(&self, v: V) -> Option<f32> {
-        let m = self.f32_abs(v, RANGE_DEPTH, &mut Vec::new())?;
-        let r = m as f32;
-        Some(if f64::from(r) < m { r.next_up() } else { r })
+        Some(f32_bound(self.f32_abs(v, RANGE_DEPTH, &mut Vec::new())?))
     }
 
     /// A `dx.op` call's name, opcode and operands after the opcode.
@@ -532,33 +541,38 @@ impl Module {
     }
 
     /// [`Module::is_provably_nonzero_finite_f32`]: a normal constant, a select of two, a
-    /// negation (`±0 - x`, exact) or `fabs` of one, or a finite value at least
-    /// [`NONZERO_LO`].
+    /// negation (`±0 - x`, exact) or `fabs` of one, or else a finite value at least
+    /// [`NONZERO_LO`]. The range check runs only where no form matches: for a select or a
+    /// bitcast it would ask no more than the check on each operand does, and it never holds
+    /// for a negation or `fabs` (lower bound at most 0).
     fn nonzero_f32(&self, v: V, depth: u32) -> bool {
         if self.float_k(v).is_some_and(f32::is_normal) {
             return true;
         }
-        let by_form =
-            self.f32_inst(v, depth)
-                .is_some_and(|(i, next)| match self.insts[i as usize].op {
-                    Op::Cast(Cast::Bitcast, inner) => self
-                        .float_source(inner)
-                        .is_some_and(|f| self.nonzero_f32(f, next)),
-                    Op::Select(_, x, y) => self.nonzero_f32(x, next) && self.nonzero_f32(y, next),
-                    Op::Bin(Bin::Sub, a, b, _) => {
-                        self.float_k(a).is_some_and(|k| k == 0.0) && self.nonzero_f32(b, next)
+        if let Some((i, next)) = self.f32_inst(v, depth) {
+            match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, inner) => {
+                    if let Some(f) = self.float_source(inner) {
+                        return self.nonzero_f32(f, next);
                     }
-                    Op::Call(..) => matches!(
-                        self.dx_call(i),
-                        Some(("dx.op.unary.f32", 6, &[x])) if self.nonzero_f32(x, next)
-                    ),
-                    _ => false,
-                });
-        by_form
-            || (self
-                .f32_lo(v, RANGE_DEPTH, &mut Vec::new())
-                .is_some_and(|lo| lo >= NONZERO_LO)
-                && self.f32_abs(v, RANGE_DEPTH, &mut Vec::new()).is_some())
+                }
+                Op::Select(_, x, y) => {
+                    return self.nonzero_f32(x, next) && self.nonzero_f32(y, next);
+                }
+                Op::Bin(Bin::Sub, a, b, _) if self.float_k(a).is_some_and(|k| k == 0.0) => {
+                    return self.nonzero_f32(b, next);
+                }
+                Op::Call(..) => {
+                    if let Some(("dx.op.unary.f32", 6, &[x])) = self.dx_call(i) {
+                        return self.nonzero_f32(x, next);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.f32_lo(v, RANGE_DEPTH, &mut Vec::new())
+            .is_some_and(|lo| lo >= NONZERO_LO)
+            && self.f32_abs(v, RANGE_DEPTH, &mut Vec::new()).is_some()
     }
 
     fn nonneg_f32(&self, v: V, depth: u32) -> bool {
