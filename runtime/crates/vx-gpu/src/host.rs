@@ -10280,19 +10280,22 @@ impl Host {
     /// 1047, a suspect of post-load device removals on RDNA 4). No cycle: a
     /// host queue waits only for copy signals sent before this. Under the
     /// submission lock, as the sends are.
-    /// `VICTORYX_PIECES_COPY_UNORDERED=1`: not done.
+    /// Off by default since the fed graphics heap is written straight into a GPU upload heap
+    /// (`FEED_DIRECT`): with it, ordering the remaining uploads behind the host queues cost
+    /// 8 to 12% of the frame rate on the fixed route and its waits made most of the hitches
+    /// ("too many in flight": hitch time 3.6 s ordered against 0.6 s not, 2 runs each on a
+    /// 7800X3D + RX 9070 XT). `VICTORYX_PIECES_COPY_UNORDERED=0` orders them.
     /// Ported from MrEikka/jaxe (`251ce4f5`, GPL-3.0-or-later).
     fn copies_behind_queues(&self) {
         static STATE: Mutex<Option<([ID3D12Fence; 2], [u64; 2])>> = Mutex::new(None);
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let off = *OFF.get_or_init(|| {
-            let off = std::env::var("VICTORYX_PIECES_COPY_UNORDERED")
-                .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
-            if off {
-                tracing::info!(
-                    "VICTORYX_PIECES_COPY_UNORDERED: the pieces' uploads are not put behind the host queues' work"
-                );
-            }
+            let off = !std::env::var("VICTORYX_PIECES_COPY_UNORDERED")
+                .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+            tracing::info!(
+                ordered = !off,
+                "copy queue: uploads put behind the host queues' work only with VICTORYX_PIECES_COPY_UNORDERED=0"
+            );
             off
         });
         if off {
