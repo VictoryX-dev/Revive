@@ -120,18 +120,28 @@ struct Slabs<H> {
     now: Option<Now<H>>,
 }
 
+/// What a placement gave: the heap, offset, lifetime guard, and aligned width
+/// (`None`: commit on its own), plus any replaced heap to drop after unlocking
+/// `SLABS` so an `ID3D12Heap` release never blocks other placements
+/// (ported from `larpcity/larp` #6276, GPL-3.0-or-later).
+struct Placing<H> {
+    placed: Option<(H, u64, Placed, u64)>,
+    gone: Option<H>,
+}
+
 impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes aligned to `align`, made by `make` if the last does not
-    /// hold it; `None` for a copy to commit on its own.
+    /// hold it; no placement for a copy to commit on its own.
     fn place_aligned(
         &mut self,
         size: u64,
         align: u64,
         make: impl FnOnce() -> Option<H>,
-    ) -> Option<(H, u64, Placed, u64)> {
+    ) -> Placing<H> {
+        let mut out = Placing { placed: None, gone: None };
         if size == 0 || size > LARGEST {
-            return None;
+            return out;
         }
         let bytes = size.next_multiple_of(align);
         let counts = self.counts;
@@ -144,17 +154,19 @@ impl<H: Clone> Slabs<H> {
                 book: n.book.clone(),
                 bytes,
             };
-            return Some((n.heap.clone(), at, placed, bytes));
+            out.placed = Some((n.heap.clone(), at, placed, bytes));
+            return out;
         }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
+        // The last heap is let go here: the copies in it hold it. Its book
+        // goes now (an atomic); the heap is dropped by the caller after unlock.
+        out.gone = self.now.take().map(|n| n.heap);
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return None;
+            return out;
         }
-        let heap = make()?;
+        let Some(heap) = make() else { return out };
+        let Some((at, end)) = fit_aligned(0, bytes, align) else { return out };
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });
-        let (at, end) = fit_aligned(0, bytes, align)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -165,12 +177,13 @@ impl<H: Clone> Slabs<H> {
             next: end,
             book,
         });
-        Some((heap, at, placed, bytes))
+        out.placed = Some((heap, at, placed, bytes));
+        out
     }
 
     #[cfg(test)]
     fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        let (h, at, p, _) = self.place_aligned(size, ALIGN, make)?;
+        let (h, at, p, _) = self.place_aligned(size, ALIGN, make).placed?;
         Some((h, at, p))
     }
 }
@@ -211,10 +224,13 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed, u64, bool)> {
         }
         None => (ALIGN, size, false),
     };
-    let (heap, at, placed, width) = SLABS
+    let p = SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place_aligned(alloc_size, align, make)?;
+        .place_aligned(alloc_size, align, make);
+    // Drop any replaced ID3D12Heap outside SLABS so driver release never stalls placements.
+    drop(p.gone);
+    let (heap, at, placed, width) = p.placed?;
     Some((heap, at, placed, width, tight))
 }
 
@@ -384,6 +400,7 @@ mod tests {
                     heaps_made += 1;
                     Some(heaps_made)
                 })
+                .placed
                 .unwrap();
             assert_eq!(width, 1024);
             assert_eq!(h, 1, "4000 x 1 KiB tight-aligned buffers (~4 MiB) must fit in one 16 MiB heap");
@@ -392,6 +409,23 @@ mod tests {
         assert_eq!(heaps_made, 1);
         assert_eq!(c.live.load(Relaxed), 4_000 * 1024);
         assert_eq!(c.kept.load(Relaxed), HEAP);
+    }
+
+    #[test]
+    fn the_heap_let_go_is_handed_back_for_off_lock_drop() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> { counts: c, now: None };
+        let first = slabs.place_aligned(LARGEST, ALIGN, || Some(1));
+        assert!(first.gone.is_none());
+        let mut alive = vec![first.placed.unwrap().2];
+        while slabs.now.as_ref().is_some_and(|n| fit_aligned(n.next, LARGEST, ALIGN).is_some()) {
+            alive.push(slabs.place_aligned(LARGEST, ALIGN, || unreachable!()).placed.unwrap().2);
+        }
+        let second = slabs.place_aligned(LARGEST, ALIGN, || Some(2));
+        assert_eq!(second.gone, Some(1));
+        assert_eq!(second.placed.as_ref().map(|p| (p.0, p.1)), Some((2, 0)));
+        drop(alive);
+        drop(second);
     }
 
     #[test]
