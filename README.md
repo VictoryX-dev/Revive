@@ -147,7 +147,7 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 | **FSR Ultra Quality + sharpening 0.3 (★ Best preset)** | **48.3** | **31.6** |
 | FSR Native AA | 41.3 | 26.3 |
 
-The launcher's **★ Best preset** selects FSR Ultra Quality (DLSS on NVIDIA), sharpening `0.3`, no frame generation, and Anti-Lag 2 or Reflex — near-Quality frame rates with a noticeably sharper image.
+The launcher's **★ Best preset** selects FSR Ultra Quality (DLSS on NVIDIA), sharpening `0.3`, no frame generation, and Reflex on NVIDIA (Anti-Lag 2 stays off on AMD: it lowered frame rates and made streaming hitches bigger) — near-Quality frame rates with a noticeably sharper image.
 
 ### Engineering targets
 
