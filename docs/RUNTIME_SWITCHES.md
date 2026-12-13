@@ -56,6 +56,7 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `VICTORYX_LOG` | Tracing filter for the log (capped at info in release builds) |
 | `VICTORYX_D3D12_DEBUG`, `VICTORYX_D3D12_DRED` | The D3D12 debug layer; device-removed data in the log |
 | `VICTORYX_AGILITY` | `0` uses Windows' own D3D12 runtime instead of `D3D12\D3D12Core.dll` |
+| `VICTORYX_UMA` | `0` turns UMA optimisations off on AMD APUs; triage switch, removed after APU soak |
 
 ### Build-time variables
 
