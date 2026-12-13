@@ -3020,9 +3020,14 @@ impl State {
     ) -> u32 {
         use vx_shader::emit::{
             USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+            USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
+            return 0;
+        }
+        // Host zero dword added to NVIDIA graphics user-data rows (`USER_ZERO`, larpcity/larp #2811).
+        if kind == USER_ZERO {
             return 0;
         }
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).

@@ -842,6 +842,10 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        // Carry native Windows NVIDIA static-sampler places in the serialized root
+        // signature (larpcity/larp #2206 / Androtim/MiniXS #480, GPL-3.0-or-later) so
+        // NVIDIA's DXCache cannot serve stale pre-upgrade entries. No-op on AMD/Intel/Wine.
+        samplers.extend(super::samplers::sentinel(&places));
         let (root, root_blob_arc) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -1465,45 +1469,8 @@ fn root_signature(
         return Ok((root.0.clone(), Arc::clone(bytes)));
     }
 
-    let input = if compute {
-        D3D12_ROOT_SIGNATURE_FLAG_NONE
-    } else {
-        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
-    };
-    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
-        Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
-        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
-            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
-                NumParameters: params.len() as u32,
-                pParameters: params.as_ptr(),
-                NumStaticSamplers: samplers.len() as u32,
-                pStaticSamplers: samplers.as_ptr(),
-                Flags: input
-                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
-            },
-        },
-    };
-    // SAFETY: the description points at live arrays; the blob is read in
-    // full before it is released.
-    let (root, bytes_arc) = unsafe {
-        let mut blob: Option<ID3DBlob> = None;
-        let mut error: Option<ID3DBlob> = None;
-        if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
-            if let Some(error) = error {
-                let text = std::slice::from_raw_parts(
-                    error.GetBufferPointer().cast::<u8>(),
-                    error.GetBufferSize(),
-                );
-                tracing::warn!("host root signature: not serialized: {}", String::from_utf8_lossy(text));
-            }
-            return Err(e);
-        }
-        let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        (cached_root(device, bytes)?, Arc::<[u8]>::from(bytes))
-    };
+    let bytes = serialize_root_signature(params, samplers, compute)?;
+    let (root, bytes_arc) = (cached_root(device, &bytes)?, Arc::<[u8]>::from(bytes));
     let mut cache = PRE_ROOTS.write();
     let entry = cache
         .entry(raw)
@@ -1709,5 +1676,88 @@ mod quad_mask_tests {
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
+    }
+
+    #[test]
+    fn static_sampler_root_differs_with_sentinel_and_is_unchanged_without() {
+        let title_sampler = || D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER(0x15),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE(3),
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE(3),
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE(3),
+            MipLODBias: 0.0,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D12_COMPARISON_FUNC(1),
+            BorderColor: D3D12_STATIC_BORDER_COLOR(0),
+            MinLOD: 0.0,
+            MaxLOD: 12.0,
+            ShaderRegister: 0,
+            RegisterSpace: SAMPLER_SPACE,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let root = |places: &[u8], compute: bool| {
+            let mut samplers = vec![title_sampler()];
+            samplers.extend(super::super::samplers::sentinel(places));
+            serialize_root_signature(&[], &samplers, compute).expect("serialized")
+        };
+        let title = [b"sampler places".as_slice(), &0u32.to_le_bytes()].concat();
+        let other = [title.as_slice(), &1234u128.to_le_bytes()].concat();
+        for compute in [true, false] {
+            let before = serialize_root_signature(&[], &[title_sampler()], compute).expect("serialized");
+            assert_eq!(root(&[], compute), before, "compute {compute}: unchanged without places");
+            let with = root(&title, compute);
+            assert_ne!(with, before, "compute {compute}");
+            assert_ne!(root(&other, compute), with, "compute {compute}: other places");
+            assert_eq!(root(&title, compute), with, "compute {compute}: same places");
+        }
+    }
+}
+
+/// The serialized root signature (version 1.1) of [`root_signature`]: no device needed.
+pub(super) fn serialize_root_signature(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> windows::core::Result<Vec<u8>> {
+    let input = if compute {
+        D3D12_ROOT_SIGNATURE_FLAG_NONE
+    } else {
+        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+    };
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: samplers.len() as u32,
+                pStaticSamplers: samplers.as_ptr(),
+                Flags: input
+                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+            },
+        },
+    };
+    // SAFETY: the description points at live arrays; the blob is read in
+    // full before it is released.
+    unsafe {
+        let mut blob: Option<ID3DBlob> = None;
+        let mut error: Option<ID3DBlob> = None;
+        if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
+            if let Some(error) = error {
+                let text = std::slice::from_raw_parts(
+                    error.GetBufferPointer().cast::<u8>(),
+                    error.GetBufferSize(),
+                );
+                tracing::warn!("host root signature: not serialized: {}", String::from_utf8_lossy(text));
+            }
+            return Err(e);
+        }
+        let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        Ok(std::slice::from_raw_parts(
+            blob.GetBufferPointer().cast::<u8>(),
+            blob.GetBufferSize(),
+        )
+        .to_vec())
     }
 }

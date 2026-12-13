@@ -2605,11 +2605,20 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let is_amd = adapter
+        let vendor = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x1002);
+            .map(|d| d.VendorId);
+        let is_nvidia = vendor == Some(0x10de);
+        let is_amd = vendor == Some(0x1002);
+        vx_shader::emit::set_host_nvidia(is_nvidia);
         vx_shader::emit::set_host_amd(is_amd);
+        if is_nvidia {
+            tracing::info!(
+                user_zero = true,
+                "host device: NVIDIA GPU detected (NVIDIA graphics user-data zero guard active; AMD unaffected)"
+            );
+        }
         if is_amd {
             tracing::info!(
                 bvh_fences = vx_shader::emit::bvh_fences_enabled(),

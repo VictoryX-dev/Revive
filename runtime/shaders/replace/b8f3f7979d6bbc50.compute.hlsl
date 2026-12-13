@@ -169,7 +169,7 @@ void main(uint3 group_id : SV_GroupID)
     uint count = k.y;
     uint width = k.z;
     // 0x38: table 0 +0x780, the typed buffer read at 0x124 and written at 0x10f4.
-    RWBuffer<float4> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];
+    RWBuffer<uint> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];
 
     uint x, y;
     divide(gid, width, y, x);                   // v1 = x, v2 = y
@@ -189,7 +189,7 @@ void main(uint3 group_id : SV_GroupID)
     uint word = 0u;
     if (in_x && in_y && gid < count)
     {
-        word = asuint(words[min((count << 1u) + gid, MAX_ELEMENT)].x);
+        word = words[min((count << 1u) + gid, MAX_ELEMENT)];
         live = true;
     }
 
@@ -300,7 +300,7 @@ void main(uint3 group_id : SV_GroupID)
                 uint first_c = fv.Load((c << 3u) + fs);
                 uint in_wave = below[c] + (upper ? xch[lower_wave + c] : 0u);
                 uint at = first_c + lds[800u + c] + lds[w + (c << 5u)] + in_wave;
-                words[min(at, MAX_ELEMENT)] = asfloat(uint4(value, value, value, value));
+                words[min(at, MAX_ELEMENT)] = value;
             }
         }
     }
