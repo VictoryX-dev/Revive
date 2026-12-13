@@ -43,6 +43,10 @@ pub struct GpuInfo {
     /// User-mode driver version, `a.b.c.d`.
     pub driver_version: Option<String>,
     pub family: GpuFamily,
+    /// D3D12 `ARCHITECTURE1.UMA`: the GPU shares system memory (an APU). Probed
+    /// for AMD adapters only; false when the probe fails or is skipped.
+    #[serde(default)]
+    pub uma: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +101,69 @@ impl GpuFamily {
 }
 
 pub const VENDOR_AMD: u32 = 0x1002;
+
+/// Strix Halo (Ryzen AI Max, Radeon 8050S/8060S): the one APU class whose
+/// unified memory is big and fast enough to size as a Series X.
+pub fn is_strix_halo(vendor: u32, device: u32, name: &str) -> bool {
+    vendor == VENDOR_AMD && (device == 0x1586 || name.contains("8060S") || name.contains("8050S"))
+}
+
+/// Whether the process runs under Wine/Proton (Steam Deck): `ntdll.dll` exports
+/// `wine_get_version`. Cached.
+#[cfg(windows)]
+pub fn on_wine() -> bool {
+    use std::sync::OnceLock;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::core::{s, w};
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        // SAFETY: ntdll is loaded in every Windows process; the lookup is by a constant name.
+        unsafe { GetModuleHandleW(w!("ntdll.dll")).is_ok_and(|h| GetProcAddress(h, s!("wine_get_version")).is_some()) }
+    })
+}
+
+#[cfg(not(windows))]
+pub fn on_wine() -> bool {
+    false
+}
+
+/// Unified-memory sizing applies to AMD APUs on native Windows only (Intel
+/// iGPUs and Proton/Steam Deck keep today's sizing).
+pub fn uma_in_scope(gpu: &GpuInfo) -> bool {
+    uma_in_scope_on(gpu, on_wine())
+}
+
+pub fn uma_in_scope_on(gpu: &GpuInfo, wine: bool) -> bool {
+    gpu.uma && gpu.vendor_id == VENDOR_AMD && !wine
+}
+
+/// The memory a unified-memory GPU can use, from its BIOS carveout (`dedicated`)
+/// and the shared system memory (`shared`): at least 12 GiB, at most the
+/// carveout plus half the shared pool. 0 when `shared` is unknown.
+///
+/// Must stay identical to `uma_budget_cap` in `runtime/crates/vx-gpu/src/cardmem.rs`
+/// (the launcher cannot depend on vx-gpu): both sides size from the same figure.
+pub fn uma_budget_cap(dedicated: u64, shared: u64) -> u64 {
+    if shared == 0 {
+        return 0;
+    }
+    dedicated.max(12 * GIB).min(dedicated + shared / 2)
+}
+
+/// The memory the console and stream budget are sized from.
+pub fn sizing_memory(gpu: &GpuInfo) -> u64 {
+    sizing_memory_on(gpu, on_wine())
+}
+
+pub fn sizing_memory_on(gpu: &GpuInfo, wine: bool) -> u64 {
+    if !uma_in_scope_on(gpu, wine) {
+        return gpu.dedicated_vram;
+    }
+    match uma_budget_cap(gpu.dedicated_vram, gpu.shared_memory) {
+        0 => gpu.dedicated_vram,
+        cap => cap,
+    }
+}
 pub const VENDOR_NVIDIA: u32 = 0x10DE;
 pub const VENDOR_INTEL: u32 = 0x8086;
 pub const VENDOR_MICROSOFT: u32 = 0x1414;
@@ -313,6 +380,9 @@ pub fn summary(hw: &HardwareInfo) -> Vec<(String, String)> {
             ),
         ));
     }
+    if hw.gpu().is_some_and(|g| g.uma) {
+        rows.push(("Memory type".into(), "Unified memory (APU)".into()));
+    }
     let c = &hw.cpu;
     rows.push((
         "  CPU".into(),
@@ -385,10 +455,37 @@ pub fn detect() -> HardwareInfo {
 #[cfg(windows)]
 mod win {
     use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
     use windows::Win32::System::SystemInformation::*;
     use windows::core::{Interface, PCWSTR};
+
+    /// D3D12 `ARCHITECTURE1.UMA` of `adapter`; any failure is "not UMA". Skipped
+    /// under Wine, where the D3D12 device is vkd3d's and the sizing stays as before.
+    fn probe_uma(adapter: &IDXGIAdapter1) -> bool {
+        if on_wine() {
+            return false;
+        }
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: device creation on a live adapter, then a plain feature query into a sized struct.
+        unsafe {
+            if D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                return false;
+            }
+            let Some(device) = device else { return false };
+            let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_ARCHITECTURE1,
+                    (&raw mut arch).cast(),
+                    std::mem::size_of::<D3D12_FEATURE_DATA_ARCHITECTURE1>() as u32,
+                )
+                .is_ok()
+                && arch.UMA.as_bool()
+        }
+    }
 
     pub fn gpus() -> Vec<GpuInfo> {
         let mut out = Vec::new();
@@ -417,10 +514,16 @@ mod win {
                             v & 0xFFFF
                         )
                     });
+                    let integrated = !software && looks_integrated(desc.VendorId, &name, dedicated);
+                    // A discrete card is never UMA, and creating its D3D12 device costs ~80 ms:
+                    // only integrated (or Strix Halo) AMD adapters are probed.
+                    let probe = desc.VendorId == VENDOR_AMD
+                        && !software
+                        && (integrated || is_strix_halo(desc.VendorId, desc.DeviceId, &name));
                     out.push(GpuInfo {
                         dxgi_index: index,
                         family: gpu_family(desc.VendorId, desc.DeviceId, &name),
-                        integrated: !software && looks_integrated(desc.VendorId, &name, dedicated),
+                        integrated,
                         name,
                         vendor_id: desc.VendorId,
                         device_id: desc.DeviceId,
@@ -429,6 +532,7 @@ mod win {
                         software,
                         high_performance_rank: None,
                         driver_version,
+                        uma: probe && probe_uma(&adapter),
                     });
                 }
                 index += 1;
@@ -622,6 +726,7 @@ pub mod tests {
             high_performance_rank: rank,
             driver_version: Some("32.0.21025.1024".into()),
             family: gpu_family(vendor, device, name),
+            uma: false,
         }
     }
 
@@ -793,5 +898,60 @@ pub mod tests {
         };
         let v = single.vcache().unwrap();
         assert!(!v.asymmetric);
+    }
+
+    pub fn apu(name: &str, device: u32, dedicated_mb: u64, shared_mb: u64, uma: bool) -> GpuInfo {
+        let mut g = gpu(0, name, VENDOR_AMD, device, 0.0, Some(0));
+        g.dedicated_vram = dedicated_mb << 20;
+        g.shared_memory = shared_mb << 20;
+        g.uma = uma;
+        g.integrated = true;
+        g
+    }
+
+    #[test]
+    fn strix_halo_is_recognised_by_id_or_name() {
+        assert!(is_strix_halo(0x1002, 0x1586, "AMD Radeon(TM) 8060S Graphics"));
+        assert!(is_strix_halo(0x1002, 0x0000, "AMD Radeon(TM) 8050S Graphics"));
+        assert!(!is_strix_halo(0x1002, 0x15BF, "AMD Radeon(TM) 780M Graphics"));
+        assert!(!is_strix_halo(VENDOR_NVIDIA, 0x1586, "AMD Radeon(TM) 8060S Graphics"));
+    }
+
+    #[test]
+    fn uma_budget_cap_matches_the_runtime() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(uma_budget_cap(8014 * MB, 12107 * MB), 12288 * MB);
+        assert_eq!(uma_budget_cap(16384 * MB, 8192 * MB), 16384 * MB);
+        assert_eq!(uma_budget_cap(4096 * MB, 6144 * MB), 7168 * MB);
+        // No shared figure: no answer, the caller keeps the dedicated size.
+        assert_eq!(uma_budget_cap(512 * MB, 0), 0);
+    }
+
+    #[test]
+    fn uma_scope_is_amd_native_only() {
+        let strix = apu("AMD Radeon(TM) 8060S Graphics", 0x1586, 8014, 12107, true);
+        assert!(uma_in_scope_on(&strix, false));
+        // An APU under Wine/Proton (Steam Deck) keeps today's sizing.
+        assert!(!uma_in_scope_on(&strix, true));
+        assert_eq!(sizing_memory_on(&strix, true), strix.dedicated_vram);
+        // Probe said discrete / failed.
+        let no_uma = GpuInfo { uma: false, ..strix.clone() };
+        assert!(!uma_in_scope_on(&no_uma, false));
+        assert_eq!(sizing_memory_on(&no_uma, false), no_uma.dedicated_vram);
+        // Intel iGPUs are out of scope even if they report UMA.
+        let intel = GpuInfo { vendor_id: VENDOR_INTEL, ..strix.clone() };
+        assert!(!uma_in_scope_on(&intel, false));
+        // No shared figure: dedicated size.
+        let no_shared = GpuInfo { shared_memory: 0, ..strix.clone() };
+        assert_eq!(sizing_memory_on(&no_shared, false), no_shared.dedicated_vram);
+        assert_eq!(sizing_memory_on(&strix, false), 12288 << 20);
+    }
+
+    #[test]
+    fn summary_shows_memory_type_only_for_uma() {
+        let mut hw = owner_pc();
+        assert!(!summary(&hw).iter().any(|(k, _)| k.contains("Memory type")));
+        hw.gpus[0].uma = true;
+        assert!(summary(&hw).iter().any(|(k, v)| k == "Memory type" && v == "Unified memory (APU)"));
     }
 }
