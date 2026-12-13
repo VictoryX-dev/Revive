@@ -45,6 +45,12 @@ struct Journal {
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
     kept: bool,
+    /// An [`ask_once`] is between its ahead asking ([`ask_ahead`], which
+    /// sets `ahead_asked`) and the end of its own askings of the ranges that
+    /// asking left out, which note what they find under that same, older
+    /// `ahead_asked`: [`writes_fresh`] answers are not fresh meanwhile
+    /// ([`fresh_answer`]). A count, should two submissions ask at once.
+    once_in_flight: u32,
 }
 
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
@@ -54,6 +60,7 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
+    once_in_flight: 0,
 });
 
 /// Mirrors `Journal::kept` so callers can skip redundant `ask_ahead` /
@@ -80,8 +87,15 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in one run). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    ask_ahead_marked(ranges, false);
+}
+
+/// [`ask_ahead`]; `once`: for an [`ask_once`], which marks the journal
+/// (`Journal::once_in_flight`) under the lock that sets `ahead_asked`.
+/// Whether it marked it.
+fn ask_ahead_marked(ranges: &[(usize, usize)], once: bool) -> bool {
     if kept() {
-        return;
+        return false;
     }
     let _zone = vx_tracy::zone!("write watch: ask ahead");
     let mut pieces: Vec<(usize, usize)> = ranges
@@ -100,19 +114,22 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         }
     }
     if pieces.len() < 2 {
-        return;
+        return false;
     }
     pieces.sort_unstable();
     let mut j = journal_write();
     // The submission's one asking stands ([`ask_once`]): what it does not
     // hold is left to `writes`.
     if j.kept {
-        return;
+        return false;
     }
     let j = &mut *j;
     j.asked += 1;
     j.ahead_asked = j.asked;
     j.ahead.clear();
+    if once {
+        j.once_in_flight += 1;
+    }
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
@@ -131,6 +148,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     #[cfg(feature = "diagnostics")]
     calls::covering(&j.ahead, ranges);
     normalize_ahead(&mut j.ahead);
+    once
 }
 
 /// Sorts and merges overlapping or adjacent `[first, last)` page runs in
@@ -273,10 +291,40 @@ pub(crate) fn ask_ahead_done() {
 /// written before they were submitted, so before the asking. Our own
 /// writes into title memory while preparing are told to the journal
 /// ([`wrote`]) or end the asking ([`ask_once_end`]).
+///
+/// The journal is let go between the ahead asking and the askings of the
+/// ranges it left out, which note the pages they find under the ahead
+/// asking's number `A`. A [`writes_fresh`] in between asks the kernel under
+/// a later number `N > A`; were that answer fresh, a direct copy would move
+/// its watermark to `N` (`crate::shadow` `watch_plan`), and a page the title
+/// wrote after it, found here and noted under `A < N`, would be skipped by
+/// the copy's next pages-only update: lost. So the ahead asking marks the
+/// journal (`Journal::once_in_flight`) under the lock that sets `A`, and the
+/// mark is cleared only under the lock that ends this asking: a
+/// `writes_fresh` in between is not fresh ([`fresh_answer`]), and its
+/// copy diffs whole and keeps its watermark. One taken before the mark
+/// has `N < A`, so what this asking notes is past it; one taken after,
+/// over a range this asking holds, answers from the journal (not fresh),
+/// and over any other range asks under a number past `A`. Only that flag
+/// changes: every caller's answers and kernel askings are as before.
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let _zone = vx_tracy::zone!("write watch: one asking");
+    let marked = ask_once_begin(ranges);
+    ask_once_finish(ranges, marked);
+}
+
+/// [`ask_once`]'s ahead asking: any asking standing ends, and `ranges` are
+/// asked as [`ask_ahead`] does, marking the journal. Whether it marked it
+/// (it asked under the lock and let it go).
+fn ask_once_begin(ranges: &[(usize, usize)]) -> bool {
     ask_once_end();
-    ask_ahead(ranges);
+    ask_ahead_marked(ranges, true)
+}
+
+/// [`ask_once`] after [`ask_once_begin`]: the ranges its asking left out
+/// are asked, the asking made to stand, and the journal's mark (`marked`)
+/// taken off.
+fn ask_once_finish(ranges: &[(usize, usize)], marked: bool) {
     let mut j = journal_write();
     let j = &mut *j;
     if j.ahead.is_empty() {
@@ -311,7 +359,17 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     #[cfg(not(feature = "diagnostics"))]
     let _ = added;
     j.kept = !j.ahead.is_empty();
+    if marked {
+        j.once_in_flight -= 1;
+    }
     KEPT.store(j.kept, Ordering::Release);
+}
+
+/// Whether a [`writes_fresh`] answer that asked the kernel now may be told
+/// fresh: not while an [`ask_once`] is in flight (`Journal::once_in_flight`),
+/// whose later askings note pages under an older number than this answer's.
+fn fresh_answer(once_in_flight: u32) -> bool {
+    once_in_flight == 0
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -433,6 +491,15 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is neither write-watched nor
 /// view memory, which is guarded.
 pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_fresh(start, end).map(|(now, written, _)| (now, written))
+}
+
+/// [`writes`], and whether the answer is of an asking made now (`true`)
+/// rather than of the asking made ahead for the submission being prepared
+/// ([`ask_once`]), which does not see what was written after it. An asking
+/// made now while an [`ask_once`] is in flight is not fresh either
+/// ([`fresh_answer`]).
+pub(crate) fn writes_fresh(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>, bool)> {
     let _zone = vx_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
@@ -442,14 +509,14 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     {
         let j = journal_read();
         if ahead_covers(&j.ahead, first, last) {
-            return Some((j.ahead_asked, j.written.collect_range(first, last)));
+            return Some((j.ahead_asked, j.written.collect_range(first, last), false));
         }
     }
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
     if ahead_covers(&j.ahead, first, last) {
-        return Some((j.ahead_asked, j.written.collect_range(first, last)));
+        return Some((j.ahead_asked, j.written.collect_range(first, last), false));
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -500,6 +567,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     }
     j.asked += 1;
     let now = j.asked;
+    let fresh = fresh_answer(j.once_in_flight);
     let Journal { found, written, .. } = j;
     let mut last_page = usize::MAX;
     for &at in &found[..count] {
@@ -512,7 +580,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     for page in guarded {
         written.insert(page, now);
     }
-    Some((now, written.collect_range(first, last)))
+    Some((now, written.collect_range(first, last), fresh))
 }
 
 /// Guarded blocks of view memory.
@@ -2191,6 +2259,66 @@ mod tests {
             guarded_at: BTreeMap::new(),
             hot: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn an_answer_is_fresh_only_with_no_ask_once_in_flight() {
+        assert!(fresh_answer(0));
+        assert!(!fresh_answer(1));
+        assert!(!fresh_answer(2));
+    }
+
+    /// The race [`ask_once`] closes: a `writes_fresh` between its ahead
+    /// asking and its askings of the ranges that asking left out asks the
+    /// kernel under a number `n` past the ahead asking's `a`, and a page the
+    /// title writes after it is noted under `a < n`. Were that answer fresh,
+    /// a direct copy's watermark would move to `n` and its next pages-only
+    /// update would skip the page.
+    #[test]
+    fn a_writes_answer_between_an_ask_onces_askings_is_not_fresh() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const SIZE: usize = 32 << 20;
+        // SAFETY: a reservation of our own, written only below and freed at the end.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(base, 0);
+        // Two ranges close together (one ahead asking) and one lying alone,
+        // which the ahead asking leaves to `ask_once`'s own askings.
+        let alone = (base + (20 << 20), base + (20 << 20) + 4 * PAGE);
+        let ranges = [(base, base + PAGE), (base + 2 * PAGE, base + 3 * PAGE), alone];
+        let written_page = (alone.0 + PAGE) / PAGE;
+
+        // Asked before the ask_once: fresh, and below what it notes.
+        let (n0, _, fresh) = writes_fresh(alone.0, alone.1).expect("write-watched");
+        assert!(fresh);
+        let marked = ask_once_begin(&ranges);
+        assert!(marked, "two ranges close together are asked ahead");
+        let a = journal_read().ahead_asked;
+        assert!(n0 < a);
+        // In the gap: the kernel is asked now, but the answer is not fresh.
+        let (n, _, fresh) = writes_fresh(alone.0, alone.1).expect("write-watched");
+        assert!(a < n);
+        assert!(!fresh, "an answer while an ask_once is in flight must not be fresh");
+        // The title writes the lone range after that answer.
+        // SAFETY: committed read-write memory of the reservation above.
+        unsafe { ((alone.0 + PAGE) as *mut u8).write_volatile(1) };
+        ask_once_finish(&ranges, marked);
+        // Found by the ask_once's own asking, under `a`: past `n0`, below `n`.
+        let (_, pages) = asked(alone.0, alone.1).expect("held by the standing asking");
+        let w = pages.iter().find(|&&(p, _)| p == written_page).map(|&(_, w)| w);
+        assert_eq!(w, Some(a));
+        assert_eq!(journal_read().once_in_flight, 0);
+        // An answer from the standing asking is not fresh; once it ends, an
+        // asking made now is again.
+        assert!(!writes_fresh(alone.0, alone.1).expect("write-watched").2);
+        ask_once_end();
+        assert!(writes_fresh(alone.0, alone.1).expect("write-watched").2);
+        // SAFETY: the reservation above, no longer used.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

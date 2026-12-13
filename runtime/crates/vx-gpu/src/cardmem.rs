@@ -125,8 +125,60 @@ impl Figures {
     /// textures of the next frames take with no heap made. A sixteenth of
     /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        reserve_for(self.budget, crate::host::uma_opt())
     }
+}
+
+/// [`Figures::reserve`] for a `budget`: on an AMD APU (`uma`) the card's
+/// memory is the PC's, so a fixed 128 MB is kept free; elsewhere a sixteenth
+/// of the budget. Ported from neon-agi/tequila 3b383a4 (GPL-3.0-or-later).
+fn reserve_for(budget: u64, uma: bool) -> u64 {
+    if uma {
+        return 128 << 20;
+    }
+    (budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+}
+
+/// The budget cap on an AMD APU, from its dedicated (carved-out) memory and
+/// the shared memory the system reports, 0 (no cap) when it reports no shared
+/// memory. Windows
+/// reports the combined segment budget as the card's own (~19.3 GB on a
+/// 32 GB Strix Halo), so the budget is bounded: at carveouts up to 8 GB, to
+/// 12 GiB or `dedicated + shared / 2` where that is less; at larger ones, to
+/// the dedicated memory, so the pools stay inside it. Ported from
+/// neon-agi/tequila 3b383a4 (GPL-3.0-or-later).
+pub(crate) fn uma_budget_cap(dedicated: u64, shared: u64) -> u64 {
+    // No shared figure: no cap (a small carve-out would otherwise become the budget).
+    if shared == 0 {
+        return 0;
+    }
+    dedicated
+        .max(12 << 30)
+        .min(dedicated.saturating_add(shared / 2))
+}
+
+/// The system's budget and the card's use, from the four figures of
+/// `video_memory`. Not `uma`: the card's own, as ever. `uma` (an AMD APU):
+/// the own budget with half the shared one, bounded by `cap`; the use counts
+/// the shared memory too. With no cap (the adapter reports no shared memory,
+/// [`uma_budget_cap`]) the own figures alone: Windows' own budget then
+/// already holds what the shared one would add, so adding half of it would
+/// count it twice; and it is never zero for want of shared figures. Ported
+/// from neon-agi/tequila 3b383a4 (GPL-3.0-or-later); the no-cap case is
+/// ReVIve's own (tequila adds half the shared budget there too).
+fn uma_figures(
+    uma: bool,
+    own_budget: u64,
+    own_used: u64,
+    shared_budget: u64,
+    shared_used: u64,
+    cap: u64,
+) -> (u64, u64) {
+    if !uma || cap == 0 {
+        return (own_budget, own_used);
+    }
+    let combined = own_budget.saturating_add(shared_budget / 2);
+    (combined.min(cap), own_used.saturating_add(shared_used))
 }
 
 /// The least margin between the budget and the target.
@@ -165,10 +217,11 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    let uma = crate::host::uma_opt();
+    let cap = if uma { uma_budget_cap(host.adapter_memory(), host.adapter_shared_memory()) } else { 0 };
+    l.figures = host.video_memory().map(|[own_budget, own_used, shared_budget, shared_used]| {
+        let (system, used) = uma_figures(uma, own_budget, own_used, shared_budget, shared_used, cap);
+        Figures { budget: if asked == 0 { system } else { system.min(asked) }, system, used }
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
@@ -253,11 +306,18 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= place_limit(&f, crate::host::uma_opt());
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
     may
+}
+
+/// What the use may come to by placing copies in the card's memory: on an
+/// AMD APU the target, elsewhere four fifths of the budget. The UMA arm is
+/// ported from neon-agi/tequila 3b383a4 (GPL-3.0-or-later).
+fn place_limit(f: &Figures, uma: bool) -> u64 {
+    if uma { f.target() } else { f.budget / 10 * 8 }
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -307,14 +367,31 @@ fn by_card() -> Option<&'static str> {
         return why;
     }
     let asked = share_asked();
-    let uma = asked.is_none() && crate::host::is_uma_if_ready();
-    let budget = if asked.is_none() && !uma { figures().map(|f| f.budget) } else { None };
-    let decision = share_decision(asked, uma, budget, crate::host::on_wine())?;
+    let uma_opt = asked.is_none() && crate::host::uma_opt();
+    // A UMA host out of scope (Intel, or an APU under Wine) keeps today's rule.
+    let legacy_uma = asked.is_none() && !uma_opt && crate::host::is_uma_if_ready();
+    let budget = if asked.is_none() && !uma_opt && !legacy_uma { figures().map(|f| f.budget) } else { None };
+    // The budget with the host's memory its card shares: figures() on a UMA
+    // host already holds the shared half, so the larger of the two is used.
+    let effective = if uma_opt {
+        let budget = figures().map_or(0, |f| f.budget);
+        crate::host::host().map_or(budget, |h| h.effective_gpu_memory().max(budget))
+    } else {
+        0
+    };
+    let decision = share_decision(asked, uma_opt, legacy_uma, effective, budget, crate::host::on_wine())?;
     *DECIDED.get_or_init(|| {
         match decision.source {
             ShareSource::Override => tracing::info!(
                 "alias pool: host memory sharing {} (VICTORYX_ALIAS_SHARE)",
                 if decision.share { "on" } else { "off" }
+            ),
+            ShareSource::Uma if uma_opt => tracing::info!(
+                "alias pool: host memory sharing {} (AMD APU, effective {} MB, threshold {} MB); \
+                 VICTORYX_ALIAS_SHARE=1 or 0 sets it",
+                if decision.share { "on" } else { "off" },
+                effective >> 20,
+                SHARE_UNDER >> 20
             ),
             ShareSource::Uma => {
                 tracing::info!("alias pool: host memory sharing on (UMA host); VICTORYX_ALIAS_SHARE=0 turns it off");
@@ -389,11 +466,26 @@ struct ShareDecision {
     source: ShareSource,
 }
 
-fn share_decision(asked: Option<bool>, uma: bool, budget: Option<u64>, wine: bool) -> Option<ShareDecision> {
+/// Order: the override; an AMD APU in scope (`uma_opt`), which shares under
+/// [`SHARE_UNDER`] of effective memory (Strix Halo above that keeps off, for
+/// RDNA 3.5's aliased-target edge halos); any other UMA host (`legacy_uma`:
+/// Intel, or an APU under Wine) as ever, sharing; the budget as ever.
+/// `uma_opt` after neon-agi/tequila 3b383a4 (GPL-3.0-or-later).
+fn share_decision(
+    asked: Option<bool>,
+    uma_opt: bool,
+    legacy_uma: bool,
+    effective: u64,
+    budget: Option<u64>,
+    wine: bool,
+) -> Option<ShareDecision> {
     if let Some(share) = asked {
         return Some(ShareDecision { share, source: ShareSource::Override });
     }
-    if uma {
+    if uma_opt {
+        return Some(ShareDecision { share: effective < SHARE_UNDER, source: ShareSource::Uma });
+    }
+    if legacy_uma {
         return Some(ShareDecision { share: true, source: ShareSource::Uma });
     }
     let budget = budget?;
@@ -444,7 +536,7 @@ pub(crate) fn pack_copies() -> bool {
         Some(&pack) => pack,
         None => {
             let amd = crate::host::host_if_initialized().is_some_and(|h| h.is_amd());
-            figures().is_some_and(|f| *BY_CARD.get_or_init(|| packs_on(amd, f.budget)))
+            figures().is_some_and(|f| *BY_CARD.get_or_init(|| packs_on(amd, f.budget, crate::host::uma_opt())))
         }
     })
 }
@@ -466,8 +558,11 @@ pub(crate) fn prefer_copyheaps_first() -> bool {
     tight_budget || no_tight_align
 }
 
-fn packs_on(amd: bool, budget: u64) -> bool {
-    amd && budget < COPY_PACK_UNDER
+/// `uma`: an AMD APU out of Wine (`uma_opt`) packs whatever its budget, as
+/// its card's memory is the PC's. The `uma` arm is ported from
+/// neon-agi/tequila 3b383a4 (GPL-3.0-or-later).
+fn packs_on(amd: bool, budget: u64, uma: bool) -> bool {
+    uma || (amd && budget < COPY_PACK_UNDER)
 }
 
 /// The bytes [`may_place`] allowed since the last look at the system.
@@ -550,16 +645,88 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{COPY_PACK_UNDER, packs_on, share_decision, shares_by_need};
+    use super::{
+        COPY_PACK_UNDER, Figures, packs_on, place_limit, reserve_for, share_decision, shares_by_need, uma_budget_cap,
+        uma_figures,
+    };
+
+    const MB: u64 = 1 << 20;
+    const GB: u64 = 1 << 30;
 
     #[test]
     fn copy_packing_gates_on_amd_and_budget() {
-        assert!(packs_on(true, 7 << 30));
-        assert!(packs_on(true, 15 << 30));
-        assert!(!packs_on(true, COPY_PACK_UNDER));
-        assert!(!packs_on(true, 24 << 30));
-        assert!(!packs_on(false, 7 << 30));
-        assert!(!packs_on(false, 15 << 30));
+        assert!(packs_on(true, 7 << 30, false));
+        assert!(packs_on(true, 15 << 30, false));
+        assert!(!packs_on(true, COPY_PACK_UNDER, false));
+        assert!(!packs_on(true, 24 << 30, false));
+        assert!(!packs_on(false, 7 << 30, false));
+        assert!(!packs_on(false, 15 << 30, false));
+        assert!(packs_on(true, 20 * GB, true));
+        assert!(!packs_on(true, 20 * GB, false));
+    }
+
+    #[test]
+    fn uma_budget_cap_scales_safely_across_8gb_and_16gb_carveouts() {
+        // 8 GB BIOS carveout on 32 GB Strix Halo (8,014 MB L1 + 12,107 MB shared L0) -> 12,288 MB cap
+        assert_eq!(uma_budget_cap(8014 * MB, 12107 * MB), 12288 * MB);
+        // 16 GB BIOS carveout on 32 GB Strix Halo (16,384 MB L1 + 8,192 MB shared L0) -> 16,384 MB cap (stays inside L1)
+        assert_eq!(uma_budget_cap(16384 * MB, 8192 * MB), 16384 * MB);
+        // 4 GB BIOS carveout on 16 GB APU (4,096 MB L1 + 6,144 MB shared L0) -> bounded to 7,168 MB
+        assert_eq!(uma_budget_cap(4096 * MB, 6144 * MB), 7168 * MB);
+        assert_eq!(uma_budget_cap(0, 0), 0);
+        // no shared figure: no cap, so a small carve-out is not the budget
+        assert_eq!(uma_budget_cap(512 * MB, 0), 0);
+        assert_eq!(uma_figures(true, 8 * GB, GB, 0, 0, uma_budget_cap(512 * MB, 0)), (8 * GB, GB));
+    }
+
+    #[test]
+    fn uma_figures_are_todays_off_an_apu_and_never_zero_on_one() {
+        // not UMA: today's figures
+        assert_eq!(uma_figures(false, 10 * GB, 3 * GB, 8 * GB, GB, 0), (10 * GB, 3 * GB));
+        // UMA: own + shared/2 capped; used includes shared
+        assert_eq!(uma_figures(true, 8014 * MB, 2 * GB, 12000 * MB, GB, 12288 * MB), (12288 * MB, 3 * GB));
+        // UMA with no shared figures and no cap: own budget, no zero
+        assert_eq!(uma_figures(true, 8 * GB, GB, 0, 0, 0), (8 * GB, GB));
+        assert_eq!(reserve_for(16 * GB, true), 128 * MB);
+        assert_eq!(reserve_for(16 * GB, false), GB);
+    }
+
+    #[test]
+    fn uma_figures_with_no_shared_memory_reported_count_the_own_budget_once() {
+        // The adapter reports no shared memory (cap 0) but the segments do:
+        // the own budget already holds them, so neither half the shared budget
+        // nor the shared use is added on top.
+        let cap = uma_budget_cap(512 * MB, 0);
+        assert_eq!(cap, 0);
+        assert_eq!(uma_figures(true, 19 * GB, 2 * GB, 8 * GB, GB, cap), (19 * GB, 2 * GB));
+        // With a cap the combined figures, as before.
+        assert_eq!(uma_figures(true, 8 * GB, 2 * GB, 8 * GB, GB, 12 * GB), (12 * GB, 3 * GB));
+        // Not UMA: the cap is never consulted.
+        assert_eq!(uma_figures(false, 19 * GB, 2 * GB, 8 * GB, GB, 12 * GB), (19 * GB, 2 * GB));
+    }
+
+    #[test]
+    fn the_placement_limit_is_the_target_on_an_apu_and_four_fifths_elsewhere() {
+        let f = Figures { budget: 16 * GB, system: 16 * GB, used: 0 };
+        assert_eq!(place_limit(&f, true), 15 * GB);
+        // not UMA: today's limit, four fifths of the budget in whole tenths
+        assert_eq!(place_limit(&f, false), 16 * GB / 10 * 8);
+        let small = Figures { budget: 3 * GB + 7, system: 4 * GB, used: GB };
+        assert_eq!(place_limit(&small, true), small.target());
+        assert_eq!(place_limit(&small, false), (3 * GB + 7) / 10 * 8);
+    }
+
+    #[test]
+    fn the_alias_share_rule_by_host() {
+        // the override wins; an APU in scope shares only under 10 GiB effective
+        assert!(share_decision(Some(true), true, false, 20 * GB, None, false).unwrap().share);
+        assert!(!share_decision(None, true, false, 20 * GB, None, false).unwrap().share);
+        assert!(share_decision(None, true, false, 8 * GB, None, false).unwrap().share);
+        // not UMA: unchanged
+        assert!(share_decision(None, false, false, 0, Some(8 * GB), false).unwrap().share);
+        assert!(!share_decision(None, false, false, 0, Some(12 * GB), false).unwrap().share);
+        // a UMA host out of scope (Intel, APU under Wine) shares as ever
+        assert!(share_decision(None, false, true, 0, None, false).unwrap().share);
     }
 
     #[test]
@@ -583,7 +750,7 @@ mod tests {
     fn a_sharing_decision_gives_its_reason_in_words() {
         let gib = |n: u64| n << 30;
         let why = |asked, uma, budget, wine| {
-            share_decision(asked, uma, budget, wine).filter(|d| d.share).map(|d| d.source.why())
+            share_decision(asked, false, uma, 0, budget, wine).filter(|d| d.share).map(|d| d.source.why())
         };
         assert_eq!(why(Some(true), false, None, false), Some("VICTORYX_ALIAS_SHARE"));
         assert_eq!(why(None, true, None, false), Some("the card's memory is the system's"));

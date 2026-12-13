@@ -1760,13 +1760,15 @@ impl Store {
                 "the system reports no budget for the card's memory: nothing is kept, or up to VICTORYX_KEPT_MIPS_MB if set"
                     .into()
             });
-            self.limit = kept_limit(None, kept_cap());
+            let cap = kept_cap();
+            self.limit = kept_limit(None, cap.explicit, cap.ceiling);
             self.trim_to_limit(frame);
             LAST_TRIM_FRAME.store(frame, Relaxed);
             KEPT_NONEMPTY.store(!self.kept.is_empty(), Relaxed);
             return;
         };
-        self.limit = kept_limit(Some(f.target()), kept_cap());
+        let cap = kept_cap();
+        self.limit = kept_limit(Some(f.target()), cap.explicit, cap.ceiling);
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -1807,24 +1809,53 @@ impl Store {
     }
 }
 
-/// An explicit launch limit takes precedence over the target-based ceiling,
-/// with a budget for the card's memory (`target`) or without one (then
-/// nothing is kept unless the limit asks for it).
-fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
+/// An explicit launch limit (`cap`) replaces the target-based limit, with a
+/// budget for the card's memory (`target`) or without one (then nothing is
+/// kept unless the limit asks for it). A `ceiling` (the UMA default) only
+/// lowers what the target gives: it never raises it, and never keeps
+/// anything without a budget.
+fn kept_limit(target: Option<u64>, cap: Option<u64>, ceiling: Option<u64>) -> u64 {
     match (cap, target) {
         (Some(cap), _) => cap,
-        (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
+        (None, Some(target)) => {
+            let limit = (target / 24).clamp(128 << 20, 512 << 20);
+            ceiling.map_or(limit, |c| limit.min(c))
+        }
         (None, None) => 0,
     }
 }
 
+/// The explicit cap and the ceiling [`kept_limit`] takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeptCap {
+    explicit: Option<u64>,
+    ceiling: Option<u64>,
+}
+
 /// `VICTORYX_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
-fn kept_cap() -> Option<u64> {
-    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+/// On a UMA host (`crate::host::uma_opt`) with no number given there is
+/// instead a ceiling of [`DEFAULT_UMA_KEPT_MIPS_MB`] (shared memory the PC
+/// needs too); `none`, `off` or `unlimited` remove it. Ported from
+/// neon-agi/tequila `3b383a4` (GPL-3.0-or-later), as a ceiling rather than a
+/// replacement of the target-based limit.
+///
+/// Before the host exists `uma_opt()` cannot say, so nothing is decided or
+/// cached until it does.
+fn kept_cap() -> KeptCap {
+    static CAP: std::sync::OnceLock<KeptCap> = std::sync::OnceLock::new();
+    if let Some(&cap) = CAP.get() {
+        return cap;
+    }
+    if crate::host::host_if_initialized().is_none() {
+        return effective_kept_cap(std::env::var("VICTORYX_KEPT_MIPS_MB").ok().as_deref(), false);
+    }
     *CAP.get_or_init(|| {
-        let cap = parse_kept_cap(std::env::var("VICTORYX_KEPT_MIPS_MB").ok().as_deref());
-        if let Some(bytes) = cap {
+        let uma = crate::host::uma_opt();
+        let cap = effective_kept_cap(std::env::var("VICTORYX_KEPT_MIPS_MB").ok().as_deref(), uma);
+        if let Some(bytes) = cap.explicit {
             tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (VICTORYX_KEPT_MIPS_MB)");
+        } else if let Some(bytes) = cap.ceiling {
+            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (UMA ceiling)");
         }
         cap
     })
@@ -1835,25 +1866,47 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     Some(mb.min(1 << 20) << 20)
 }
 
+/// The kept-mips cap for `value` (`VICTORYX_KEPT_MIPS_MB`): its megabytes as
+/// the explicit cap; none for `none` / `off` / `unlimited`; else on UMA the
+/// default ceiling. Ported from neon-agi/tequila `3b383a4`
+/// (GPL-3.0-or-later).
+fn effective_kept_cap(value: Option<&str>, uma: bool) -> KeptCap {
+    let none = KeptCap { explicit: None, ceiling: None };
+    if let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("unlimited") {
+            return none;
+        }
+        if let Some(cap) = parse_kept_cap(Some(raw)) {
+            return KeptCap { explicit: Some(cap), ceiling: None };
+        }
+    }
+    if uma { KeptCap { explicit: None, ceiling: Some(DEFAULT_UMA_KEPT_MIPS_MB << 20) } } else { none }
+}
+
+/// The kept-mips ceiling on a UMA host, in MiB. [`kept_limit`]'s
+/// target-based limit is already at most 512 MiB, so today this changes
+/// nothing; it is an explicit safety cap should that limit grow.
+const DEFAULT_UMA_KEPT_MIPS_MB: u64 = 512;
+
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{KeptCap, effective_kept_cap, kept_limit, parse_kept_cap};
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(Some(0), None), 128 << 20);
-        assert_eq!(kept_limit(Some(7680 << 20), None), 320 << 20);
-        assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
-        assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
-        assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
+        assert_eq!(kept_limit(Some(0), None, None), 128 << 20);
+        assert_eq!(kept_limit(Some(7680 << 20), None, None), 320 << 20);
+        assert_eq!(kept_limit(Some(u64::MAX), None, None), 512 << 20);
+        assert_eq!(kept_limit(Some(7680 << 20), Some(0), None), 0);
+        assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20), None), 1024 << 20);
     }
 
     #[test]
     fn with_no_card_budget_only_an_explicit_limit_keeps_anything() {
-        assert_eq!(kept_limit(None, None), 0);
+        assert_eq!(kept_limit(None, None, None), 0);
         // VICTORYX_KEPT_MIPS_MB still takes precedence (#2470 item 7).
-        assert_eq!(kept_limit(None, Some(256 << 20)), 256 << 20);
-        assert_eq!(kept_limit(None, Some(0)), 0);
+        assert_eq!(kept_limit(None, Some(256 << 20), None), 256 << 20);
+        assert_eq!(kept_limit(None, Some(0), None), 0);
     }
 
     #[test]
@@ -1866,6 +1919,38 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("0")), Some(0));
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+
+    #[test]
+    fn uma_default_is_a_ceiling_and_keywords_lift_it() {
+        let ceiling = KeptCap { explicit: None, ceiling: Some(512 << 20) };
+        let none = KeptCap { explicit: None, ceiling: None };
+        let explicit = |mb: u64| KeptCap { explicit: Some(mb << 20), ceiling: None };
+        assert_eq!(effective_kept_cap(None, true), ceiling);
+        assert_eq!(effective_kept_cap(None, false), none);
+        assert_eq!(effective_kept_cap(Some(""), true), ceiling);
+        assert_eq!(effective_kept_cap(Some("lots"), true), ceiling);
+        assert_eq!(effective_kept_cap(Some("none"), true), none);
+        assert_eq!(effective_kept_cap(Some(" Off "), true), none);
+        assert_eq!(effective_kept_cap(Some("UNLIMITED"), true), none);
+        assert_eq!(effective_kept_cap(Some("256"), true), explicit(256));
+        assert_eq!(effective_kept_cap(Some("256"), false), explicit(256));
+        assert_eq!(effective_kept_cap(Some("0"), true), explicit(0));
+    }
+
+    #[test]
+    fn the_uma_ceiling_only_lowers_the_limit() {
+        let c = Some(512 << 20);
+        // A 4 GiB target gives (4 GiB / 24) = ~170 MiB: kept, not raised to 512.
+        assert_eq!(kept_limit(Some(4 << 30), None, c), (4u64 << 30) / 24);
+        assert_eq!(kept_limit(Some(4 << 30), None, c), kept_limit(Some(4 << 30), None, None));
+        // No figures: nothing kept, as today.
+        assert_eq!(kept_limit(None, None, c), 0);
+        assert_eq!(kept_limit(Some(u64::MAX), None, c), 512 << 20);
+        // A smaller ceiling does lower it.
+        assert_eq!(kept_limit(Some(u64::MAX), None, Some(256 << 20)), 256 << 20);
+        // An explicit number replaces the limit outright.
+        assert_eq!(kept_limit(Some(4 << 30), Some(1024 << 20), c), 1024 << 20);
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the

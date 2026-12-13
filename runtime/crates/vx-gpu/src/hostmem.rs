@@ -151,9 +151,23 @@ pub(crate) enum Place {
 
 /// Where a heap of `heap`'s properties lies.
 pub(crate) fn place_of(heap: &D3D12_HEAP_PROPERTIES) -> Place {
+    place_for(heap, crate::host::uma_opt())
+}
+
+/// [`place_of`] on a UMA host or not. On UMA the card's own memory is system
+/// memory, so write-back heaps in L0 are the card's (ported from
+/// neon-agi/tequila `3b383a4`, GPL-3.0-or-later).
+pub(crate) fn place_for(heap: &D3D12_HEAP_PROPERTIES, uma: bool) -> Place {
     match heap.Type {
         D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_GPU_UPLOAD => Place::Card,
         D3D12_HEAP_TYPE_CUSTOM if heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L1 => Place::Card,
+        D3D12_HEAP_TYPE_CUSTOM
+            if uma
+                && heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+                && heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L0 =>
+        {
+            Place::Card
+        }
         _ => Place::Pc,
     }
 }
@@ -467,4 +481,34 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+}
+
+#[cfg(test)]
+mod uma_place_tests {
+    use super::*;
+
+    fn custom(page: D3D12_CPU_PAGE_PROPERTY, pool: D3D12_MEMORY_POOL) -> D3D12_HEAP_PROPERTIES {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: page,
+            MemoryPoolPreference: pool,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn write_back_l0_counts_as_card_on_uma_only() {
+        let wb_l0 = custom(D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0);
+        assert_eq!(place_for(&wb_l0, true), Place::Card);
+        assert_eq!(place_for(&wb_l0, false), Place::Pc);
+        // Everything else is as before either way.
+        let wc_l0 = custom(D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE, D3D12_MEMORY_POOL_L0);
+        assert_eq!(place_for(&wc_l0, true), Place::Pc);
+        let l1 = custom(D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_MEMORY_POOL_L1);
+        assert_eq!(place_for(&l1, false), Place::Card);
+        let default = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        assert_eq!(place_for(&default, false), Place::Card);
+        let upload = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        assert_eq!(place_for(&upload, true), Place::Pc);
+    }
 }
