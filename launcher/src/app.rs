@@ -722,7 +722,9 @@ impl eframe::App for LauncherApp {
         if self.game.is_some() || self.copying() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
+        theme::set_glass(ui.ctx(), !self.user.plain_background);
         theme::paint_ground(ui.ctx(), false);
+        let bg = theme::panel_fill(ui.ctx(), theme::BG);
         let ctx = ui.ctx().clone();
         self.shortcuts(&ctx);
 
@@ -735,7 +737,7 @@ impl eframe::App for LauncherApp {
             .exact_size(nav_w)
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(theme::GRAPH_BG).inner_margin(egui::Margin {
+            .frame(egui::Frame::new().fill(theme::panel_fill(&ctx, theme::GRAPH_BG)).inner_margin(egui::Margin {
                 left: 0,
                 right: 0,
                 top: 18,
@@ -752,7 +754,7 @@ impl eframe::App for LauncherApp {
             .exact_size(60.0)
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin {
+            .frame(egui::Frame::new().fill(bg).inner_margin(egui::Margin {
                 left: pad_x,
                 right: 0,
                 top: 12,
@@ -763,7 +765,7 @@ impl eframe::App for LauncherApp {
         egui::Panel::bottom("dock")
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin {
+            .frame(egui::Frame::new().fill(bg).inner_margin(egui::Margin {
                 left: pad_x,
                 right: pad_x,
                 top: 6,
@@ -772,7 +774,7 @@ impl eframe::App for LauncherApp {
             .show(ui, |ui| self.dock(ui));
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin {
+            .frame(egui::Frame::new().fill(bg).inner_margin(egui::Margin {
                 left: pad_x,
                 right: pad_x,
                 top: 4,
@@ -960,7 +962,7 @@ fn fold(
     if force_open {
         state.set_open(true);
     }
-    let inner = theme::card_frame().show(ui, |ui| {
+    let inner = theme::panel(ui, egui::Margin::symmetric(22, 18), |ui| {
         ui.set_width(ui.available_width());
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
         if resp.clicked() {

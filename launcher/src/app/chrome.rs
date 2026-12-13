@@ -26,6 +26,13 @@ impl LauncherApp {
     }
 
     pub(super) fn sidebar(&mut self, ui: &mut egui::Ui) {
+        // Frosted glass over the window's picture (the panel itself has no fill then).
+        if theme::glass(ui.ctx()) {
+            let screen = ui.ctx().content_rect();
+            let r = ui.max_rect();
+            let area = egui::Rect::from_min_max(egui::pos2(r.left(), screen.top()), egui::pos2(r.right(), screen.bottom()));
+            ui.painter().add(theme::frosted(ui.ctx(), area, 155));
+        }
         ui.horizontal(|ui| {
             ui.add_space(20.0);
             let (rect, _) = ui.allocate_exact_size(egui::vec2(46.0, 31.0), Sense::hover());
@@ -106,7 +113,7 @@ impl LauncherApp {
         let mut open = false;
         ui.horizontal(|ui| {
             ui.add_space(14.0);
-            let r = theme::accent_frame().show(ui, |ui| {
+            let r = theme::panel(ui, egui::Margin::symmetric(14, 12), |ui| {
                 ui.set_width(w - 28.0);
                 ui.vertical(|ui| {
                     ui.label(
@@ -159,7 +166,7 @@ impl LauncherApp {
         let mut check = false;
         ui.horizontal(|ui| {
             ui.add_space(14.0);
-            let r = theme::accent_frame().show(ui, |ui| {
+            let r = theme::panel(ui, egui::Margin::symmetric(14, 12), |ui| {
                 ui.set_width(w - 28.0); ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
                 ui.label(RichText::new("STATUS").font(theme::semi(10.5)).color(FAINT).extra_letter_spacing(1.2));
@@ -236,11 +243,7 @@ impl LauncherApp {
             let w = (ui.available_width() * 0.45).clamp(260.0, 440.0);
             let focused_id = egui::Id::unique("search-box");
             let has_focus = ui.ctx().memory(|m| m.has_focus(focused_id));
-            let frame = egui::Frame::new()
-                .fill(theme::PANEL)
-                .stroke(Stroke::new(1.0, if has_focus { WHITE } else { theme::LINE }))
-                .inner_margin(egui::Margin::symmetric(10, 0));
-            frame.show(ui, |ui| {
+            let sr = theme::panel(ui, egui::Margin::symmetric(10, 0), |ui| {
                 ui.set_width(w);
                 ui.set_height(36.0);
                 ui.horizontal_centered(|ui| {
@@ -274,6 +277,10 @@ impl LauncherApp {
                     }
                 });
             });
+            if has_focus {
+                ui.painter()
+                    .rect_stroke(sr.response.rect, 0.0, Stroke::new(1.0, WHITE), egui::StrokeKind::Inside);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(24.0);
                 match self.updater.state() {
@@ -379,14 +386,7 @@ impl LauncherApp {
         let mut save = false;
         let mut go = false;
         let mut fix = false;
-        let r = theme::accent_frame()
-            .inner_margin(egui::Margin {
-                left: 14,
-                right: 14,
-                top: 12,
-                bottom: 12,
-            })
-            .show(ui, |ui| {
+        let r = theme::panel(ui, egui::Margin::symmetric(14, 12), |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     // The state at a glance.

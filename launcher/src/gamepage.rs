@@ -762,7 +762,7 @@ pub(crate) fn collapsible_card(
 ) {
     let id = ui.make_persistent_id(id_salt);
     let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, default_open);
-    theme::card_frame().show(ui, |ui| {
+    theme::panel(ui, egui::Margin::symmetric(22, 18), |ui| {
         ui.set_width(ui.available_width());
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
         if resp.clicked() {

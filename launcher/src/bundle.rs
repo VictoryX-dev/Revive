@@ -25,6 +25,7 @@ pub struct Choices {
     pub perf_overlay: Pick,
     pub display_mode: DisplayChoice,
     pub fixes: BTreeMap<String, String>,
+    pub plain_background: bool,
 }
 
 impl Choices {
@@ -41,6 +42,7 @@ impl Choices {
             perf_overlay: u.perf_overlay,
             display_mode: u.display_mode,
             fixes: u.fixes.clone(),
+            plain_background: u.plain_background,
         }
     }
 
@@ -56,6 +58,7 @@ impl Choices {
         u.perf_overlay = self.perf_overlay;
         u.display_mode = self.display_mode;
         u.fixes = self.fixes.clone();
+        u.plain_background = self.plain_background;
     }
 }
 

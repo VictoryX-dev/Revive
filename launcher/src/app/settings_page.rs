@@ -25,6 +25,7 @@ enum Own {
     Intro,
     Trainer,
     AllCards,
+    PlainBackground,
 }
 
 /// One row of a category.
@@ -140,10 +141,10 @@ static CATEGORIES: [Category; 8] = [
         more: &[],
     },
     Category {
-        name: "Launcher",
+        name: "Launcher & look",
         icon: Icon::Window,
-        about: "What this launcher does at the start of the game.",
-        main: &[L(Own::Intro), L(Own::Trainer), L(Own::AllCards)],
+        about: "What this launcher does at the start of the game, and how it looks.",
+        main: &[L(Own::Intro), L(Own::Trainer), L(Own::AllCards), L(Own::PlainBackground)],
         more: &[],
     },
 ];
@@ -177,6 +178,7 @@ impl Own {
             Own::Intro => "Play the intro video",
             Own::Trainer => "Controller in mod menus",
             Own::AllCards => "Show every card maker's options",
+            Own::PlainBackground => "Plain background",
         }
     }
 
@@ -192,6 +194,7 @@ impl Own {
             Own::Intro => "Off goes straight to the game.",
             Own::Trainer => "Mod menus get controller support. On by default.",
             Own::AllCards => "Also shows options only other makers' cards use (DLSS, Reflex, Anti-Lag 2).",
+            Own::PlainBackground => "A plain dark window instead of the picture and the glass panels.",
         }
     }
 
@@ -209,6 +212,7 @@ impl Own {
             Own::Intro => u.intro_video != d.intro_video,
             Own::Trainer => u.trainer != d.trainer,
             Own::AllCards => all_cards,
+            Own::PlainBackground => u.plain_background != d.plain_background,
         }
     }
 }
@@ -773,7 +777,7 @@ impl LauncherApp {
             Own::DsTriggers if u.ds_triggers != d.ds_triggers => Some("On"),
             _ => None,
         };
-        let restart = !matches!(o, Own::AllCards);
+        let restart = !matches!(o, Own::AllCards | Own::PlainBackground);
         let all_cards = &mut self.game_page.all_cards;
         let marks = RowMarks {
             changed,
@@ -852,6 +856,9 @@ impl LauncherApp {
             Own::AllCards => {
                 theme::onoff(ui, Some(all_cards));
             }
+            Own::PlainBackground => {
+                theme::onoff(ui, Some(&mut u.plain_background));
+            }
         });
         if use_rec {
             match o {
@@ -883,15 +890,13 @@ fn profile_card(
     );
     let p = ui.painter();
     let hot = resp.hovered() && enabled;
-    p.rect_filled(
-        rect,
-        0.0,
-        if on {
-            egui::Color32::from_rgb(26, 26, 29)
-        } else {
-            theme::PANEL
-        },
-    );
+    p.add(theme::panel_shape(
+        ui.ctx(),
+        &[rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()],
+    ));
+    if on {
+        p.rect_filled(rect, 0.0, egui::Color32::from_white_alpha(10));
+    }
     p.rect_stroke(
         rect,
         0.0,

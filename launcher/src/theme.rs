@@ -275,11 +275,210 @@ pub fn slab(painter: &egui::Painter, rect: Rect, fill: Color32) {
     painter.add(Shape::convex_polygon(slanted(rect, LEAN), fill, Stroke::NONE));
 }
 
-/// The window's ground: calm, flat near-black (#0B0B0C).
+// ---------------------------------------------------------------------------
+// The window's picture and the "liquid glass" panels over it.
+
+/// The picture behind the window, shipped inside the launcher: dark glass ribbons with a red glow.
+const BACKDROP_JPG: &[u8] = include_bytes!("../../assets/launcher-background.jpg");
+
+fn glass_id() -> egui::Id {
+    egui::Id::NULL.with("revive-glass")
+}
+
+/// Turns the picture and the glass panels on (the default) or off (Settings > Launcher, "Plain
+/// background"): the panels are then solid, as on a plain dark window.
+pub fn set_glass(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(glass_id(), on));
+}
+
+/// Whether the window shows the picture with glass panels.
+pub fn glass(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(glass_id())).unwrap_or(false) && backdrop(ctx).is_some()
+}
+
+/// The picture as textures: sharp for the window, and a small blurred copy that the glass panels
+/// show through (egui has no backdrop blur: the blur is made once, here).
+#[derive(Clone)]
+struct Backdrop {
+    sharp: egui::TextureHandle,
+    soft: egui::TextureHandle,
+    aspect: f32,
+}
+
+fn backdrop(ctx: &egui::Context) -> Option<Backdrop> {
+    let id = egui::Id::NULL.with("revive-backdrop");
+    if let Some(b) = ctx.data(|d| d.get_temp::<Option<Backdrop>>(id)) {
+        return b;
+    }
+    let b = image::load_from_memory_with_format(BACKDROP_JPG, image::ImageFormat::Jpeg)
+        .ok()
+        .map(|img| {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let load = |name: &str, im: &image::RgbaImage| {
+                let size = [im.width() as usize, im.height() as usize];
+                ctx.load_texture(
+                    name,
+                    egui::ColorImage::from_rgba_unmultiplied(size, im.as_raw()),
+                    egui::TextureOptions::LINEAR,
+                )
+            };
+            let small = image::imageops::resize(
+                &rgba,
+                (w / 4).max(1),
+                (h / 4).max(1),
+                image::imageops::FilterType::Triangle,
+            );
+            let soft = image::imageops::blur(&small, 5.0);
+            Backdrop {
+                sharp: load("backdrop", &rgba),
+                soft: load("backdrop-soft", &soft),
+                aspect: w as f32 / h.max(1) as f32,
+            }
+        });
+    ctx.data_mut(|d| d.insert_temp(id, b.clone()));
+    b
+}
+
+/// Where a point of the window falls on the picture (texture coordinates), the picture covering
+/// the whole window (its proportions kept, centred, the overflow cut off).
+fn cover_uv(screen: Rect, aspect: f32, p: Pos2) -> Pos2 {
+    let sa = screen.width() / screen.height().max(1.0);
+    let (uw, uh) = if sa > aspect { (1.0, aspect / sa) } else { (sa / aspect, 1.0) };
+    pos2(
+        (1.0 - uw) / 2.0 + (p.x - screen.left()) / screen.width().max(1.0) * uw,
+        (1.0 - uh) / 2.0 + (p.y - screen.top()) / screen.height().max(1.0) * uh,
+    )
+}
+
+/// The convex shape `pts` filled with the picture (`soft`: its blurred copy) where it lies on
+/// the window, shaded by `tint`.
+fn picture_in(ctx: &egui::Context, b: &Backdrop, soft: bool, pts: &[Pos2], tint: Color32) -> Shape {
+    let screen = ctx.content_rect();
+    let tex = if soft { &b.soft } else { &b.sharp };
+    let mut m = egui::Mesh::with_texture(tex.id());
+    for &p in pts {
+        m.vertices.push(egui::epaint::Vertex {
+            pos: p,
+            uv: cover_uv(screen, b.aspect, p),
+            color: tint,
+        });
+    }
+    for i in 1..pts.len().saturating_sub(1) {
+        m.add_triangle(0, i as u32, i as u32 + 1);
+    }
+    Shape::mesh(m)
+}
+
+fn corners(r: Rect) -> [Pos2; 4] {
+    [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]
+}
+
+/// The window's ground: the picture under a dark veil (darker on the left, where the text is),
+/// or flat near-black (#0B0B0C) with the plain background.
 pub fn paint_ground(ctx: &egui::Context, _slashes: bool) {
     let rect = ctx.content_rect();
     let p = ctx.layer_painter(egui::LayerId::background());
     p.rect_filled(rect, 0.0, BG);
+    if !glass(ctx) {
+        return;
+    }
+    let Some(b) = backdrop(ctx) else { return };
+    p.add(picture_in(ctx, &b, false, &corners(rect), Color32::WHITE));
+    p.rect_filled(rect, 0.0, Color32::from_black_alpha(96));
+    let left = Rect::from_min_max(rect.min, pos2(rect.left() + rect.width() * 0.62, rect.bottom()));
+    p.add(gradient_shape(left, Color32::from_black_alpha(90), Color32::TRANSPARENT));
+}
+
+/// A rectangle shaded from `left` to `right`.
+fn gradient_shape(rect: Rect, left: Color32, right: Color32) -> Shape {
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(rect.left_top(), left);
+    m.colored_vertex(rect.right_top(), right);
+    m.colored_vertex(rect.left_bottom(), left);
+    m.colored_vertex(rect.right_bottom(), right);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(1, 3, 2);
+    Shape::mesh(m)
+}
+
+/// A frosted area: the blurred picture under a dark tint of `alpha` (the sidebar).
+pub fn frosted(ctx: &egui::Context, rect: Rect, alpha: u8) -> Shape {
+    match backdrop(ctx).filter(|_| glass(ctx)) {
+        Some(b) => Shape::Vec(vec![
+            picture_in(ctx, &b, true, &corners(rect), Color32::WHITE),
+            Shape::rect_filled(rect, 0.0, Color32::from_black_alpha(alpha)),
+        ]),
+        None => Shape::rect_filled(rect, 0.0, GRAPH_BG),
+    }
+}
+
+/// A panel's look for the convex shape `pts` (its first edge the top): liquid glass (the blurred
+/// picture under a dark tint, a faint sheen at the top, a thin light edge brighter on top, a soft
+/// shadow), or solid with the plain background.
+pub fn panel_shape(ctx: &egui::Context, pts: &[Pos2]) -> Shape {
+    let solid = || {
+        Shape::Vec(vec![
+            Shape::convex_polygon(pts.to_vec(), PANEL, Stroke::NONE),
+            Shape::closed_line(pts.to_vec(), Stroke::new(1.0, LINE)),
+        ])
+    };
+    let Some(b) = backdrop(ctx).filter(|_| glass(ctx)) else {
+        return solid();
+    };
+    if pts.len() < 3 {
+        return solid();
+    }
+    let bb = Rect::from_points(pts);
+    let shadow = egui::epaint::Shadow {
+        offset: [0, 8],
+        blur: 28,
+        spread: 0,
+        color: Color32::from_black_alpha(120),
+    };
+    let sheen_h = bb.height().min(64.0);
+    let sheen = Rect::from_min_size(bb.min, vec2(bb.width(), sheen_h));
+    let mut shapes = vec![
+        Shape::Rect(shadow.as_shape(bb, 0)),
+        picture_in(ctx, &b, true, pts, Color32::WHITE),
+        Shape::convex_polygon(pts.to_vec(), Color32::from_black_alpha(140), Stroke::NONE),
+    ];
+    // The sheen: light at the top edge, gone a little lower (vertices' colours blend).
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(sheen.left_top(), Color32::from_white_alpha(14));
+    m.colored_vertex(sheen.right_top(), Color32::from_white_alpha(14));
+    m.colored_vertex(sheen.left_bottom(), Color32::TRANSPARENT);
+    m.colored_vertex(sheen.right_bottom(), Color32::TRANSPARENT);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(1, 3, 2);
+    shapes.push(Shape::mesh(m));
+    shapes.push(Shape::closed_line(pts.to_vec(), Stroke::new(1.0, Color32::from_white_alpha(30))));
+    shapes.push(Shape::line_segment([pts[0], pts[1]], Stroke::new(1.0, Color32::from_white_alpha(64))));
+    Shape::Vec(shapes)
+}
+
+/// A panel around `add`, with `margin`: [`panel_shape`] under it.
+pub fn panel<R>(ui: &mut egui::Ui, margin: Margin, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    let ground = ui.painter().add(Shape::Noop);
+    let inner = egui::Frame::new().inner_margin(margin).show(ui, add);
+    let shape = panel_shape(ui.ctx(), &corners(inner.response.rect));
+    ui.painter().set(ground, shape);
+    inner
+}
+
+/// A panel's own fill where the window's panels (sidebar, top bar, page) need one: none over the
+/// picture, the flat ground otherwise.
+pub fn panel_fill(ctx: &egui::Context, solid: Color32) -> Color32 {
+    if glass(ctx) { Color32::TRANSPARENT } else { solid }
+}
+
+/// A square card around a block of related controls: a [`panel`] with generous padding.
+pub fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    panel(ui, Margin::symmetric(22, 18), |ui| {
+        ui.set_width(ui.available_width());
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), add);
+    });
+    ui.add_space(14.0);
 }
 
 /// A card section heading: crisp Segoe UI Semibold, sentence case.
@@ -288,23 +487,6 @@ pub fn heading(ui: &mut egui::Ui, text: &str) {
     ui.add_space(2.0);
 }
 
-/// A square card around a block of related controls: `#141416` fill, hairline `LINE` border,
-/// generous padding.
-pub fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.with_layout(egui::Layout::top_down(egui::Align::Min), add);
-    });
-    ui.add_space(14.0);
-}
-
-pub fn card_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0, LINE))
-        .corner_radius(CornerRadius::same(RADIUS_MD as u8))
-        .inner_margin(Margin::symmetric(22, 18))
-}
 
 /// A dialog's frame: solid panel, hairline border, consistent radius.
 pub fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
@@ -1044,22 +1226,11 @@ pub fn cut_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> e
         r.right_bottom(),
         r.left_bottom(),
     ];
-    let mut shapes = vec![
-        Shape::convex_polygon(pts.clone(), PANEL, Stroke::NONE),
-        Shape::closed_line(pts, Stroke::new(1.0, LINE)),
-    ];
+    let mut shapes = vec![panel_shape(ui.ctx(), &pts)];
     let bar = Rect::from_min_size(r.left_top(), vec2(56.0, 3.0));
     shapes.push(Shape::rect_filled(bar, 0.0, BRAND));
     ui.painter().set(ground, Shape::Vec(shapes));
     inner
-}
-
-/// A plain square panel with the red mark (the sidebar's status panel, the launch bar).
-pub fn accent_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0, LINE))
-        .inner_margin(Margin::symmetric(14, 12))
 }
 
 /// A tile with one figure: an icon and a label over the value (with an optional status square
@@ -1075,8 +1246,7 @@ pub fn stat_tile(
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 78.0), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, 0.0, PANEL);
-    p.rect_stroke(rect, 0.0, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+    p.add(panel_shape(ui.ctx(), &corners(rect)));
     let clip = p.with_clip_rect(rect.shrink(1.0));
     icon(
         &clip,
@@ -1216,7 +1386,8 @@ pub fn nav_item(
     let hot = resp.hovered();
     let p = ui.painter();
     if on {
-        p.rect_filled(rect, 0.0, c([24, 24, 27]));
+        let lift = if glass(ui.ctx()) { Color32::from_white_alpha(16) } else { c([24, 24, 27]) };
+        p.rect_filled(rect, 0.0, lift);
         p.rect_stroke(rect, 0.0, Stroke::new(1.0, c([80, 80, 86])), egui::StrokeKind::Inside);
         p.rect_filled(
             Rect::from_min_max(rect.left_top(), pos2(rect.left() + 3.0, rect.bottom())),
