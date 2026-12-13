@@ -144,7 +144,12 @@ static CATEGORIES: [Category; 8] = [
         name: "Launcher & look",
         icon: Icon::Window,
         about: "What this launcher does at the start of the game, and how it looks.",
-        main: &[L(Own::Intro), L(Own::Trainer), L(Own::AllCards), L(Own::PlainBackground)],
+        main: &[
+            L(Own::Intro),
+            L(Own::Trainer),
+            L(Own::AllCards),
+            L(Own::PlainBackground),
+        ],
         more: &[],
     },
 ];
@@ -336,12 +341,16 @@ impl LauncherApp {
                     egui::vec2(list_w, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        self.category_list(ui);
+                        theme::panel(ui, egui::Margin::symmetric(8, 10), |ui| {
+                            ui.set_width(ui.available_width());
+                            self.category_list(ui);
+                        });
                     },
                 );
                 ui.add_space(26.0);
                 ui.vertical(|ui| {
-                    self.category_body(ui, self.settings_cat);
+                    let cat = self.settings_cat;
+                    theme::card(ui, |ui| self.category_body(ui, cat));
                 });
             });
         } else {
@@ -507,14 +516,14 @@ impl LauncherApp {
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), Sense::click());
             let p = ui.painter();
             if on {
-                p.rect_filled(rect, 0.0, egui::Color32::from_rgb(23, 23, 26));
+                p.rect_filled(rect, 0.0, egui::Color32::from_white_alpha(16));
                 p.rect_filled(
                     egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
                     0.0,
                     BRAND,
                 );
             } else if resp.hovered() {
-                p.rect_filled(rect, 0.0, egui::Color32::from_rgb(17, 17, 19));
+                p.rect_filled(rect, 0.0, egui::Color32::from_white_alpha(8));
             }
             let ink = if on || resp.hovered() { WHITE } else { MUTED };
             theme::icon(
@@ -677,20 +686,22 @@ impl LauncherApp {
         );
         let mut jump = None;
         for (i, items) in groups {
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(CATEGORIES[i].name).font(theme::semi(17.0)).color(WHITE));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::link(ui, &format!("Open {}", CATEGORIES[i].name), MUTED).clicked() {
-                        jump = Some((i, items[0]));
-                    }
+            ui.add_space(6.0);
+            theme::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(CATEGORIES[i].name).font(theme::semi(17.0)).color(WHITE));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::link(ui, &format!("Open {}", CATEGORIES[i].name), MUTED).clicked() {
+                            jump = Some((i, items[0]));
+                        }
+                    });
                 });
-            });
-            for it in items {
-                if self.item_row(ui, it, &rec, Some(i)) {
-                    jump = Some((i, it));
+                for it in items {
+                    if self.item_row(ui, it, &rec, Some(i)) {
+                        jump = Some((i, it));
+                    }
                 }
-            }
+            });
         }
         if let Some((i, it)) = jump {
             self.jump_to(i, it);
@@ -892,7 +903,12 @@ fn profile_card(
     let hot = resp.hovered() && enabled;
     p.add(theme::panel_shape(
         ui.ctx(),
-        &[rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()],
+        &[
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom(),
+            rect.left_bottom(),
+        ],
     ));
     if on {
         p.rect_filled(rect, 0.0, egui::Color32::from_white_alpha(10));

@@ -267,6 +267,8 @@ struct LauncherApp {
     settings_jump: Option<(String, Instant)>,
     /// Enter was pressed in the search box: Settings opens the first result.
     search_enter: bool,
+    /// The page shown and since when (it fades in when it changes).
+    page_shown: (Page, Instant),
 }
 
 /// The editor text kept in the settings, unless the variables were changed elsewhere
@@ -388,6 +390,7 @@ impl LauncherApp {
             confirm: None,
             settings_jump: None,
             search_enter: false,
+            page_shown: (page, Instant::now()),
         }
     }
 
@@ -737,12 +740,16 @@ impl eframe::App for LauncherApp {
             .exact_size(nav_w)
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(theme::panel_fill(&ctx, theme::GRAPH_BG)).inner_margin(egui::Margin {
-                left: 0,
-                right: 0,
-                top: 18,
-                bottom: 14,
-            }))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::panel_fill(&ctx, theme::GRAPH_BG))
+                    .inner_margin(egui::Margin {
+                        left: 0,
+                        right: 0,
+                        top: 18,
+                        bottom: 14,
+                    }),
+            )
             .show(ui, |ui| {
                 self.sidebar(ui);
                 let r = ui.max_rect();
@@ -781,14 +788,25 @@ impl eframe::App for LauncherApp {
                 bottom: 0,
             }))
             .show(ui, |ui| {
-                // Readable on wide screens: the content keeps to a column.
-                let max_w = 1100.0_f32.min(ui.available_width());
-                let extra = ((ui.available_width() - max_w) * 0.5).max(0.0);
                 let page = self.page;
+                // A short fade in when the page changes.
+                if self.page_shown.0 != page {
+                    self.page_shown = (page, Instant::now());
+                }
+                let t = (self.page_shown.1.elapsed().as_secs_f32() / 0.16).min(1.0);
+                if t < 1.0 {
+                    ui.multiply_opacity(0.35 + 0.65 * t);
+                    ui.ctx().request_repaint();
+                }
                 egui::ScrollArea::vertical()
                     .id_salt(("page", page.name()))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        // Readable on wide screens: the content keeps to a column, with a gutter
+                        // before the scrollbar.
+                        let room = (ui.available_width() - 14.0).max(200.0);
+                        let max_w = 1100.0_f32.min(room);
+                        let extra = ((room - max_w) * 0.5).max(0.0);
                         ui.horizontal_top(|ui| {
                             ui.add_space(extra);
                             ui.vertical(|ui| {

@@ -137,10 +137,12 @@ impl LauncherApp {
         });
         ui.add_space(18.0);
 
-        if !self.setup_done() {
+        if self.setup_done() {
+            self.all_set(ui);
+        } else {
             self.steps_card(ui, &blockers);
-            ui.add_space(18.0);
         }
+        ui.add_space(18.0);
 
         // Three figures.
         let now = crate::state::now();
@@ -207,11 +209,11 @@ impl LauncherApp {
 
         if ui.available_width() >= 880.0 {
             ui.columns(2, |c| {
-                self.setup_card(&mut c[0]);
+                self.why_card(&mut c[0]);
                 self.launch_card(&mut c[1]);
             });
         } else {
-            self.setup_card(ui);
+            self.why_card(ui);
             ui.add_space(16.0);
             self.launch_card(ui);
         }
@@ -367,8 +369,9 @@ impl LauncherApp {
         }
     }
 
-    /// Set up for this PC, and why the settings are what they are.
-    fn setup_card(&mut self, ui: &mut egui::Ui) {
+    /// Why the settings are what they are: what was found on this PC and what it led to, and
+    /// Detect again.
+    fn why_card(&mut self, ui: &mut egui::Ui) {
         let mut detect = false;
         let now = crate::state::now();
         let rec = self.recommended_profile();
@@ -376,57 +379,54 @@ impl LauncherApp {
             ui.horizontal(|ui| {
                 icon_tile(ui, Icon::Scan);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("Set up for this PC").font(theme::semi(16.0)).color(WHITE));
+                    ui.label(RichText::new("Why these settings").font(theme::semi(16.0)).color(WHITE));
+                    let when = self.user.detected_at.map_or("not detected yet".to_owned(), |t| {
+                        format!("detected {}", crate::runs::ago(t, now))
+                    });
                     ui.label(
-                        RichText::new(format!("Recommended here: the {} profile.", rec.name()))
+                        RichText::new(format!("The {} profile suits this PC · {when}", rec.name()))
                             .font(theme::body(12.5))
                             .color(MUTED),
                     );
                 });
             });
-            ui.add_space(10.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "Reads your graphics card, processor, memory and screen, then picks the upscaler, its \
-                         quality and the frame-rate cap that suit them.",
-                    )
-                    .font(theme::body(13.0))
-                    .color(theme::LILAC),
-                )
-                .wrap(),
-            );
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                detect = ui
-                    .add_enabled(self.game.is_none(), theme::button("Detect now"))
-                    .on_hover_text(crate::recommend::explain(&self.hw))
-                    .on_disabled_hover_text("Close the game first.")
-                    .clicked();
-                let when = self.user.detected_at.map_or("Not run yet".to_owned(), |t| {
-                    format!("Last: {}", crate::runs::ago(t, now))
-                });
-                ui.label(RichText::new(when).font(theme::body(12.5)).color(MUTED));
-            });
-            ui.add_space(12.0);
-            let id = ui.make_persistent_id("why-settings");
-            let mut st = CollapsingState::load_with_default_open(ui.ctx(), id, false);
-            let label = if st.is_open() {
-                "▾ Why these settings"
-            } else {
-                "▸ Why these settings"
-            };
-            if theme::link(ui, label, WHITE).clicked() {
-                st.toggle(ui);
+            ui.add_space(8.0);
+            for (what, found, decision, ok) in self.why_rows() {
+                why_row(ui, what, &found, &decision, ok);
             }
-            st.show_body_unindented(ui, |ui| {
-                ui.add_space(6.0);
-                for (what, found, decision, ok) in self.why_rows() {
-                    why_row(ui, what, &found, &decision, ok);
-                }
-            });
+            ui.add_space(10.0);
+            detect = ui
+                .add_enabled(self.game.is_none(), theme::button("Detect again"))
+                .on_hover_text(crate::recommend::explain(&self.hw))
+                .on_disabled_hover_text("Close the game first.")
+                .clicked();
         });
         if detect {
+            self.detect_and_apply();
+        }
+    }
+
+    /// The slim line that stands for the first-run steps once they are all done.
+    fn all_set(&mut self, ui: &mut egui::Ui) {
+        let mut again = false;
+        theme::panel(ui, egui::Margin::symmetric(16, 10), |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                theme::icon_ui(ui, Icon::Check, 18.0, GREEN);
+                ui.label(RichText::new("You're all set").font(theme::semi(14.0)).color(WHITE));
+                ui.label(
+                    RichText::new("Game found, set up for this PC, played once. Press PLAY to start.")
+                        .font(theme::body(12.5))
+                        .color(MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    again = theme::link(ui, "Set up again", MUTED)
+                        .on_hover_text("Read this PC again and apply the settings recommended for it.")
+                        .clicked();
+                });
+            });
+        });
+        if again {
             self.detect_and_apply();
         }
     }

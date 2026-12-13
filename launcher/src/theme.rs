@@ -255,6 +255,20 @@ pub fn apply(ctx: &egui::Context) {
         s.spacing.interact_size.y = CONTROL_H;
         s.spacing.window_margin = Margin::same(22);
         s.spacing.combo_height = 320.0;
+        // A thin scrollbar in a gutter of its own (never over the content), a light glass handle.
+        s.spacing.scroll = egui::style::ScrollStyle {
+            bar_width: 6.0,
+            bar_inner_margin: 6.0,
+            bar_outer_margin: 2.0,
+            floating: false,
+            dormant_background_opacity: 0.0,
+            active_background_opacity: 0.25,
+            foreground_color: true,
+            dormant_handle_opacity: 0.28,
+            active_handle_opacity: 0.5,
+            interact_handle_opacity: 0.75,
+            ..egui::style::ScrollStyle::solid()
+        };
     });
 }
 
@@ -325,11 +339,11 @@ fn backdrop(ctx: &egui::Context) -> Option<Backdrop> {
             };
             let small = image::imageops::resize(
                 &rgba,
-                (w / 4).max(1),
-                (h / 4).max(1),
+                (w / 3).max(1),
+                (h / 3).max(1),
                 image::imageops::FilterType::Triangle,
             );
-            let soft = image::imageops::blur(&small, 5.0);
+            let soft = image::imageops::blur(&small, 3.5);
             Backdrop {
                 sharp: load("backdrop", &rgba),
                 soft: load("backdrop-soft", &soft),
@@ -341,12 +355,17 @@ fn backdrop(ctx: &egui::Context) -> Option<Backdrop> {
 }
 
 /// Where a point of the window falls on the picture (texture coordinates), the picture covering
-/// the whole window (its proportions kept, centred, the overflow cut off).
+/// the whole window (its proportions kept, the overflow cut off): kept to its right edge, so that its
+/// lower red glow falls behind the sidebar and the ribbons cross the page; centred vertically.
 fn cover_uv(screen: Rect, aspect: f32, p: Pos2) -> Pos2 {
     let sa = screen.width() / screen.height().max(1.0);
-    let (uw, uh) = if sa > aspect { (1.0, aspect / sa) } else { (sa / aspect, 1.0) };
+    let (uw, uh) = if sa > aspect {
+        (1.0, aspect / sa)
+    } else {
+        (sa / aspect, 1.0)
+    };
     pos2(
-        (1.0 - uw) / 2.0 + (p.x - screen.left()) / screen.width().max(1.0) * uw,
+        (1.0 - uw) + (p.x - screen.left()) / screen.width().max(1.0) * uw,
         (1.0 - uh) / 2.0 + (p.y - screen.top()) / screen.height().max(1.0) * uh,
     )
 }
@@ -385,9 +404,13 @@ pub fn paint_ground(ctx: &egui::Context, _slashes: bool) {
     }
     let Some(b) = backdrop(ctx) else { return };
     p.add(picture_in(ctx, &b, false, &corners(rect), Color32::WHITE));
-    p.rect_filled(rect, 0.0, Color32::from_black_alpha(96));
+    p.rect_filled(rect, 0.0, Color32::from_black_alpha(84));
     let left = Rect::from_min_max(rect.min, pos2(rect.left() + rect.width() * 0.62, rect.bottom()));
-    p.add(gradient_shape(left, Color32::from_black_alpha(90), Color32::TRANSPARENT));
+    p.add(gradient_shape(
+        left,
+        Color32::from_black_alpha(40),
+        Color32::TRANSPARENT,
+    ));
 }
 
 /// A rectangle shaded from `left` to `right`.
@@ -417,9 +440,14 @@ pub fn frosted(ctx: &egui::Context, rect: Rect, alpha: u8) -> Shape {
 /// picture under a dark tint, a faint sheen at the top, a thin light edge brighter on top, a soft
 /// shadow), or solid with the plain background.
 pub fn panel_shape(ctx: &egui::Context, pts: &[Pos2]) -> Shape {
+    panel_shape_hot(ctx, pts, false)
+}
+
+/// [`panel_shape`], a little brighter under the pointer (`hot`).
+pub fn panel_shape_hot(ctx: &egui::Context, pts: &[Pos2], hot: bool) -> Shape {
     let solid = || {
         Shape::Vec(vec![
-            Shape::convex_polygon(pts.to_vec(), PANEL, Stroke::NONE),
+            Shape::convex_polygon(pts.to_vec(), if hot { SURFACE } else { PANEL }, Stroke::NONE),
             Shape::closed_line(pts.to_vec(), Stroke::new(1.0, LINE)),
         ])
     };
@@ -434,34 +462,45 @@ pub fn panel_shape(ctx: &egui::Context, pts: &[Pos2]) -> Shape {
         offset: [0, 8],
         blur: 28,
         spread: 0,
-        color: Color32::from_black_alpha(120),
+        color: Color32::from_black_alpha(110),
     };
-    let sheen_h = bb.height().min(64.0);
+    let sheen_h = bb.height().min(72.0);
     let sheen = Rect::from_min_size(bb.min, vec2(bb.width(), sheen_h));
+    // See-through: the frosted picture under a tint of about 45% (a little less under the pointer).
+    let tint = if hot { 96 } else { 116 };
     let mut shapes = vec![
         Shape::Rect(shadow.as_shape(bb, 0)),
         picture_in(ctx, &b, true, pts, Color32::WHITE),
-        Shape::convex_polygon(pts.to_vec(), Color32::from_black_alpha(140), Stroke::NONE),
+        Shape::convex_polygon(pts.to_vec(), Color32::from_black_alpha(tint), Stroke::NONE),
     ];
     // The sheen: light at the top edge, gone a little lower (vertices' colours blend).
+    let top = if hot { 30 } else { 22 };
     let mut m = egui::Mesh::default();
-    m.colored_vertex(sheen.left_top(), Color32::from_white_alpha(14));
-    m.colored_vertex(sheen.right_top(), Color32::from_white_alpha(14));
+    m.colored_vertex(sheen.left_top(), Color32::from_white_alpha(top));
+    m.colored_vertex(sheen.right_top(), Color32::from_white_alpha(top));
     m.colored_vertex(sheen.left_bottom(), Color32::TRANSPARENT);
     m.colored_vertex(sheen.right_bottom(), Color32::TRANSPARENT);
     m.add_triangle(0, 1, 2);
     m.add_triangle(1, 3, 2);
     shapes.push(Shape::mesh(m));
-    shapes.push(Shape::closed_line(pts.to_vec(), Stroke::new(1.0, Color32::from_white_alpha(30))));
-    shapes.push(Shape::line_segment([pts[0], pts[1]], Stroke::new(1.0, Color32::from_white_alpha(64))));
+    shapes.push(Shape::closed_line(
+        pts.to_vec(),
+        Stroke::new(1.0, Color32::from_white_alpha(if hot { 52 } else { 36 })),
+    ));
+    shapes.push(Shape::line_segment(
+        [pts[0], pts[1]],
+        Stroke::new(1.0, Color32::from_white_alpha(110)),
+    ));
     Shape::Vec(shapes)
 }
 
-/// A panel around `add`, with `margin`: [`panel_shape`] under it.
+/// A panel around `add`, with `margin`: [`panel_shape`] under it, brighter under the pointer.
 pub fn panel<R>(ui: &mut egui::Ui, margin: Margin, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
     let ground = ui.painter().add(Shape::Noop);
     let inner = egui::Frame::new().inner_margin(margin).show(ui, add);
-    let shape = panel_shape(ui.ctx(), &corners(inner.response.rect));
+    let r = inner.response.rect;
+    let hot = ui.rect_contains_pointer(r);
+    let shape = panel_shape_hot(ui.ctx(), &corners(r), hot);
     ui.painter().set(ground, shape);
     inner
 }
@@ -486,7 +525,6 @@ pub fn heading(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).font(semi(16.0)).color(WHITE));
     ui.add_space(2.0);
 }
-
 
 /// A dialog's frame: solid panel, hairline border, consistent radius.
 pub fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
@@ -664,11 +702,12 @@ pub fn wordmark(ui: &mut egui::Ui, size: f32) -> Response {
     }
     let galley = ui.painter().layout_job(job);
     let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::hover());
-    // Bahnschrift's default instance is light: drawn a second time a hair to the right for a
-    // semibold weight.
     let p = ui.painter();
-    p.galley(rect.min, galley.clone(), WHITE);
-    p.galley(rect.min + vec2((size * 0.03).max(0.5), 0.0), galley, WHITE);
+    // Bahnschrift's default instance is light: drawn three times a hair apart for a heavy weight.
+    let d = (size * 0.022).max(0.45);
+    for i in 0..3 {
+        p.galley(rect.min + vec2(d * i as f32, 0.0), galley.clone(), WHITE);
+    }
     resp
 }
 
@@ -1226,7 +1265,7 @@ pub fn cut_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> e
         r.right_bottom(),
         r.left_bottom(),
     ];
-    let mut shapes = vec![panel_shape(ui.ctx(), &pts)];
+    let mut shapes = vec![panel_shape_hot(ui.ctx(), &pts, ui.rect_contains_pointer(r))];
     let bar = Rect::from_min_size(r.left_top(), vec2(56.0, 3.0));
     shapes.push(Shape::rect_filled(bar, 0.0, BRAND));
     ui.painter().set(ground, Shape::Vec(shapes));
@@ -1246,7 +1285,7 @@ pub fn stat_tile(
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 78.0), Sense::hover());
     let p = ui.painter();
-    p.add(panel_shape(ui.ctx(), &corners(rect)));
+    p.add(panel_shape_hot(ui.ctx(), &corners(rect), resp.hovered()));
     let clip = p.with_clip_rect(rect.shrink(1.0));
     icon(
         &clip,
@@ -1386,16 +1425,28 @@ pub fn nav_item(
     let hot = resp.hovered();
     let p = ui.painter();
     if on {
-        let lift = if glass(ui.ctx()) { Color32::from_white_alpha(16) } else { c([24, 24, 27]) };
-        p.rect_filled(rect, 0.0, lift);
-        p.rect_stroke(rect, 0.0, Stroke::new(1.0, c([80, 80, 86])), egui::StrokeKind::Inside);
+        if glass(ui.ctx()) {
+            // A glass pill: a light veil, a sheen at the top, a light edge.
+            p.rect_filled(rect, 0.0, Color32::from_white_alpha(16));
+            let top = Rect::from_min_size(rect.min, vec2(rect.width(), rect.height() * 0.5));
+            gradient_v(p, top, Color32::from_white_alpha(18), Color32::TRANSPARENT);
+            p.rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(1.0, Color32::from_white_alpha(58)),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            p.rect_filled(rect, 0.0, c([24, 24, 27]));
+            p.rect_stroke(rect, 0.0, Stroke::new(1.0, c([80, 80, 86])), egui::StrokeKind::Inside);
+        }
         p.rect_filled(
             Rect::from_min_max(rect.left_top(), pos2(rect.left() + 3.0, rect.bottom())),
             0.0,
             BRAND,
         );
     } else if hot {
-        p.rect_filled(rect, 0.0, c([17, 17, 19]));
+        p.rect_filled(rect, 0.0, Color32::from_white_alpha(9));
     }
     let ink = if on || hot { WHITE } else { MUTED };
     let icon_col = if on {
@@ -1517,7 +1568,8 @@ pub fn pref_row(
     let full = Rect::from_min_max(r.min, pos2(ui.max_rect().right(), r.bottom()));
     ui.ctx().data_mut(|d| d.insert_temp(id, full));
     if hot {
-        ui.painter().set(ground, Shape::rect_filled(full, 0.0, c([22, 22, 25])));
+        ui.painter()
+            .set(ground, Shape::rect_filled(full, 0.0, Color32::from_white_alpha(9)));
     }
     ui.painter()
         .hline(full.x_range(), full.bottom(), Stroke::new(1.0, LINE_SUBTLE));

@@ -630,14 +630,14 @@ impl LauncherApp {
                                     ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), Sense::click());
                                 let p = ui.painter();
                                 if sel {
-                                    p.rect_filled(rect, 0.0, egui::Color32::from_rgb(28, 28, 32));
+                                    p.rect_filled(rect, 0.0, egui::Color32::from_white_alpha(16));
                                     p.rect_filled(
                                         egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
                                         0.0,
                                         WHITE,
                                     );
                                 } else if resp.hovered() {
-                                    p.rect_filled(rect, 0.0, egui::Color32::from_rgb(21, 21, 23));
+                                    p.rect_filled(rect, 0.0, egui::Color32::from_white_alpha(8));
                                 }
                                 p.text(
                                     egui::pos2(rect.left() + 12.0, rect.top() + 14.0),

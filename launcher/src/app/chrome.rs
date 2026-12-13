@@ -30,8 +30,11 @@ impl LauncherApp {
         if theme::glass(ui.ctx()) {
             let screen = ui.ctx().content_rect();
             let r = ui.max_rect();
-            let area = egui::Rect::from_min_max(egui::pos2(r.left(), screen.top()), egui::pos2(r.right(), screen.bottom()));
-            ui.painter().add(theme::frosted(ui.ctx(), area, 155));
+            let area = egui::Rect::from_min_max(
+                egui::pos2(r.left(), screen.top()),
+                egui::pos2(r.right(), screen.bottom()),
+            );
+            ui.painter().add(theme::frosted(ui.ctx(), area, 104));
         }
         ui.horizontal(|ui| {
             ui.add_space(20.0);
@@ -387,101 +390,99 @@ impl LauncherApp {
         let mut go = false;
         let mut fix = false;
         let r = theme::panel(ui, egui::Margin::symmetric(14, 12), |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    // The state at a glance.
-                    let (col, which) = if running {
-                        (YELLOW, Icon::Play)
-                    } else if blockers.is_empty() {
-                        (GREEN, Icon::Check)
-                    } else {
-                        (RED, Icon::Cross)
-                    };
-                    let (sq, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), Sense::hover());
-                    ui.painter().rect_filled(sq, 0.0, col.gamma_multiply(0.12));
-                    ui.painter().rect_stroke(
-                        sq,
-                        0.0,
-                        Stroke::new(1.0, col.gamma_multiply(0.45)),
-                        egui::StrokeKind::Inside,
-                    );
-                    theme::icon(ui.painter(), sq.shrink(12.0), which, col);
-                    ui.add_space(6.0);
-                    let play_w = 230.0;
-                    let mid_w = (ui.available_width() - play_w - 12.0).max(120.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(mid_w, 44.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                let eyebrow = if running {
-                                    "GAME RUNNING"
-                                } else if blockers.is_empty() {
-                                    "STARTS WITH"
-                                } else {
-                                    "CAN'T START YET"
-                                };
-                                ui.label(
-                                    RichText::new(eyebrow)
-                                        .font(theme::semi(11.0))
-                                        .color(MUTED)
-                                        .extra_letter_spacing(1.2),
-                                );
-                                if unsaved > 0 {
-                                    save = ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(format!("{unsaved} unsaved · Save"))
-                                                    .font(theme::semi(11.0))
-                                                    .color(YELLOW),
-                                            )
-                                            .fill(YELLOW.gamma_multiply(0.12))
-                                            .stroke(Stroke::new(1.0, YELLOW.gamma_multiply(0.7)))
-                                            .corner_radius(0)
-                                            .min_size(egui::vec2(0.0, 20.0)),
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                // The state at a glance.
+                let (col, which) = if running {
+                    (YELLOW, Icon::Play)
+                } else if blockers.is_empty() {
+                    (GREEN, Icon::Check)
+                } else {
+                    (RED, Icon::Cross)
+                };
+                let (sq, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), Sense::hover());
+                ui.painter().rect_filled(sq, 0.0, col.gamma_multiply(0.12));
+                ui.painter().rect_stroke(
+                    sq,
+                    0.0,
+                    Stroke::new(1.0, col.gamma_multiply(0.45)),
+                    egui::StrokeKind::Inside,
+                );
+                theme::icon(ui.painter(), sq.shrink(12.0), which, col);
+                ui.add_space(6.0);
+                let play_w = 230.0;
+                let mid_w = (ui.available_width() - play_w - 12.0).max(120.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(mid_w, 44.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            let eyebrow = if running {
+                                "GAME RUNNING"
+                            } else if blockers.is_empty() {
+                                "STARTS WITH"
+                            } else {
+                                "CAN'T START YET"
+                            };
+                            ui.label(
+                                RichText::new(eyebrow)
+                                    .font(theme::semi(11.0))
+                                    .color(MUTED)
+                                    .extra_letter_spacing(1.2),
+                            );
+                            if unsaved > 0 {
+                                save = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(format!("{unsaved} unsaved · Save"))
+                                                .font(theme::semi(11.0))
+                                                .color(YELLOW),
                                         )
-                                        .on_hover_text("Save the changed settings now (Ctrl+S). Play saves them too.")
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked();
-                                }
-                            });
-                            if blockers.is_empty() {
+                                        .fill(YELLOW.gamma_multiply(0.12))
+                                        .stroke(Stroke::new(1.0, YELLOW.gamma_multiply(0.7)))
+                                        .corner_radius(0)
+                                        .min_size(egui::vec2(0.0, 20.0)),
+                                    )
+                                    .on_hover_text("Save the changed settings now (Ctrl+S). Play saves them too.")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked();
+                            }
+                        });
+                        if blockers.is_empty() {
+                            ui.add(
+                                egui::Label::new(RichText::new(&summary).font(theme::body(13.0)).color(theme::LILAC))
+                                    .truncate(),
+                            );
+                        } else {
+                            ui.horizontal(|ui| {
+                                fix = theme::link(ui, "Fix it", WHITE).clicked();
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&summary).font(theme::body(13.0)).color(theme::LILAC),
+                                        RichText::new(plain_blocker(&blockers[0]))
+                                            .font(theme::body(13.0))
+                                            .color(RED),
                                     )
                                     .truncate(),
                                 );
-                            } else {
-                                ui.horizontal(|ui| {
-                                    fix = theme::link(ui, "Fix it", WHITE).clicked();
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(plain_blocker(&blockers[0]))
-                                                .font(theme::body(13.0))
-                                                .color(RED),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
-                            }
-                        },
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        go = play_button(ui, running, self.closing.is_some(), blockers.is_empty())
-                            .on_hover_text(if running {
-                                "Close the running game.".to_owned()
-                            } else if blockers.is_empty() {
-                                "Start the game with these settings (F5). Unsaved settings are saved first.".to_owned()
-                            } else {
-                                format!("Can't start yet: {}", blockers.join("; "))
-                            })
-                            .clicked();
-                    });
+                            });
+                        }
+                    },
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    go = play_button(ui, running, self.closing.is_some(), blockers.is_empty())
+                        .on_hover_text(if running {
+                            "Close the running game.".to_owned()
+                        } else if blockers.is_empty() {
+                            "Start the game with these settings (F5). Unsaved settings are saved first.".to_owned()
+                        } else {
+                            format!("Can't start yet: {}", blockers.join("; "))
+                        })
+                        .clicked();
                 });
             });
+        });
         theme::accent(ui.painter(), r.response.rect);
         if save {
             self.save_game_settings();
