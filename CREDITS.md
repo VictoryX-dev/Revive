@@ -70,7 +70,10 @@ which licence. Nothing listed here is presented as ReVIve's own.
   or never zero, and a bound on its size) and the folds they allow: `fcmp oeq x, 0` where
   `x` is never zero, and the zero tests of `legacy_mul` where they cannot change its value.
   Only the cases exact under every denormal mode were taken; tequila's `host_fast` cases
-  were left out. Each ported function says so in its doc comment.
+  were left out. Also the retyping of `i32` joins that only carry float bits as `f32`
+  joins, which drops the bitcasts on a loop's edges (`retype_float_phis`; a join that
+  takes a signalling-NaN constant or is read as an integer stays `i32`). Each ported
+  function says so in its doc comment.
 
 ## Projects larp builds on (as larp credits them)
 
