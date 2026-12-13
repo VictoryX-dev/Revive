@@ -244,6 +244,38 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
 }
 
+/// How many instructions deep the f32 value-range analyses look
+/// ([`Module::is_provably_finite_f32`] and its kin).
+const RANGE_DEPTH: u32 = 6;
+/// The least lower bound that makes a value non-zero: far above the least normal (~1.2e-38),
+/// so the value never flushes.
+const NONZERO_LO: f64 = 1e-30;
+/// Arithmetic bounds give up above this, far below `f32::MAX` (~3.4e38), so a sum or a
+/// product of two bounded values cannot round to infinity.
+const MAX_ARITH_BOUND: f64 = 1e35;
+/// Relative slack per step: `fadd` and `fmul` round correctly (2^-24), and D3D holds `fdiv`
+/// (2.5 ulp), `sqrt`, `rsqrt`, `exp` and `log` to about 2^-21; 1e-6 is above all of them.
+const ROUND_UP: f64 = 1.0 + 1e-6;
+const ROUND_DOWN: f64 = 1.0 - 1e-6;
+/// D3D bounds `sin` and `cos` to an absolute error of 0.0008 for inputs within ±100π only.
+const TRIG_DOMAIN: f64 = 100.0 * std::f64::consts::PI;
+const TRIG_BOUND: f64 = 1.001;
+/// An absolute slack on `log2` (D3D bounds its absolute error near 1).
+const LOG_PAD: f64 = 1e-3;
+/// D3D bounds a division's error only for divisors of magnitude up to 2^126.
+const DIV_MAX_DIVISOR: f64 = 8.507_059_173_023_462e37;
+
+/// The least `f32` at least `m` (a bound on a finite `f32`'s size), and at most `f32::MAX`,
+/// which bounds every finite `f32` anyway: never +Inf.
+#[cfg_attr(not(test), allow(dead_code))]
+fn f32_bound(m: f64) -> f32 {
+    if m >= f64::from(f32::MAX) {
+        return f32::MAX;
+    }
+    let r = m as f32;
+    if f64::from(r) < m { r.next_up() } else { r }
+}
+
 impl Module {
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
@@ -400,6 +432,621 @@ impl Module {
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    /// The value of an f32 constant, through bitcasts (an `i32` constant bitcast to `float`
+    /// included); `None` for anything else.
+    ///
+    /// Ported from neon-agi/tequila `3b383a4`.
+    pub fn float_k(&self, mut v: V) -> Option<f32> {
+        loop {
+            match v {
+                V::Const(i) => {
+                    let (ty, c) = &self.consts[i as usize];
+                    return match *c {
+                        Const::Float(bits) => Some(f32::from_bits(bits)),
+                        Const::Int(bits) if self.types[ty.0 as usize] == TypeDef::Int(32) => {
+                            Some(f32::from_bits(bits as u32))
+                        }
+                        _ => None,
+                    };
+                }
+                V::Inst(i) => match self.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, inner) => v = inner,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+    }
+
+    // ---- f32 value ranges ----
+    //
+    // Sound facts about an `f32` value for every input, used by the bit-exact folds in
+    // `opt.rs`. DXIL's default `fp32` denormal mode (ReVIve declares none) lets the
+    // implementation flush denormals or keep them, so nothing here leans on either: a value
+    // proven non-zero is never a denormal, and a positive lower bound below the least normal
+    // counts as 0. Bounds on approximate operations (`fdiv`, `sqrt`, `rsqrt`, `exp`, `log`,
+    // `sin`, `cos`) use the D3D precision rules, padded.
+
+    /// Whether `v`, an `f32`, is never ±0, a denormal, ±Inf or NaN: a test `v == 0` is false
+    /// whether denormals flush or not.
+    ///
+    /// Ported from neon-agi/tequila `3b383a4`.
+    pub fn is_provably_nonzero_finite_f32(&self, v: V) -> bool {
+        self.nonzero_f32(v, 4)
+    }
+
+    /// Whether `v`, an `f32`, is never ±Inf or NaN.
+    ///
+    /// Ported from neon-agi/tequila `3b383a4`.
+    pub fn is_provably_finite_f32(&self, v: V) -> bool {
+        self.f32_abs(v, RANGE_DEPTH, &mut Vec::new()).is_some()
+    }
+
+    /// Whether `v`, an `f32`, is never negative, -0, NaN or a denormal: +0, a positive
+    /// normal, or +Inf. A test `v == 0` is then true exactly for +0, whether denormals flush
+    /// or not.
+    ///
+    /// Ported from neon-agi/tequila `3b383a4`, without denormals (TEQUILA allows them: a
+    /// denormal is +0 to a flushing compare and not to a multiply that keeps it).
+    pub fn is_provably_nonneg_f32(&self, v: V) -> bool {
+        self.nonneg_f32(v, RANGE_DEPTH)
+    }
+
+    /// An upper bound on `|v|` (rounded up to an `f32`, and at most `f32::MAX`, which bounds
+    /// every finite `f32`) where `v`, an `f32`, is provably finite; `None` otherwise.
+    ///
+    /// Ported from neon-agi/tequila `3b383a4`.
+    // No fold needs the bound itself yet (they ask only whether there is one).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn max_abs_f32(&self, v: V) -> Option<f32> {
+        Some(f32_bound(self.f32_abs(v, RANGE_DEPTH, &mut Vec::new())?))
+    }
+
+    /// A `dx.op` call's name, opcode and operands after the opcode.
+    fn dx_call(&self, i: u32) -> Option<(&str, i64, &[V])> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        let (code, rest) = args.split_first()?;
+        Some((
+            self.funcs[*f as usize].name.as_str(),
+            self.int_value(*code)?,
+            rest,
+        ))
+    }
+
+    /// The `f32` behind `inner`, the operand of a bitcast to `f32`: itself if it is one, or
+    /// the `f32` an `i32` was bitcast from.
+    fn float_source(&self, inner: V) -> Option<V> {
+        if self.types[self.type_of(inner).0 as usize] == TypeDef::Float {
+            return Some(inner);
+        }
+        if let V::Inst(j) = inner
+            && let Op::Cast(Cast::Bitcast, f) = self.insts[j as usize].op
+            && self.types[self.type_of(f).0 as usize] == TypeDef::Float
+        {
+            return Some(f);
+        }
+        None
+    }
+
+    /// The instruction behind `v` if it is an `f32` one, with the depth left below it.
+    fn f32_inst(&self, v: V, depth: u32) -> Option<(u32, u32)> {
+        let V::Inst(i) = v else { return None };
+        let next = depth.checked_sub(1)?;
+        (self.types[self.insts[i as usize].ty.0 as usize] == TypeDef::Float).then_some((i, next))
+    }
+
+    /// [`Module::is_provably_nonzero_finite_f32`]: a normal constant, a select of two, a
+    /// negation (`±0 - x`, exact) or `fabs` of one, or else a finite value at least
+    /// [`NONZERO_LO`]. The range check runs only where no form matches: for a select or a
+    /// bitcast it would ask no more than the check on each operand does, and it never holds
+    /// for a negation or `fabs` (lower bound at most 0).
+    fn nonzero_f32(&self, v: V, depth: u32) -> bool {
+        if self.float_k(v).is_some_and(f32::is_normal) {
+            return true;
+        }
+        if let Some((i, next)) = self.f32_inst(v, depth) {
+            match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, inner) => {
+                    if let Some(f) = self.float_source(inner) {
+                        return self.nonzero_f32(f, next);
+                    }
+                }
+                Op::Select(_, x, y) => {
+                    return self.nonzero_f32(x, next) && self.nonzero_f32(y, next);
+                }
+                Op::Bin(Bin::Sub, a, b, _) if self.float_k(a).is_some_and(|k| k == 0.0) => {
+                    return self.nonzero_f32(b, next);
+                }
+                Op::Call(..) => {
+                    if let Some(("dx.op.unary.f32", 6, &[x])) = self.dx_call(i) {
+                        return self.nonzero_f32(x, next);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.f32_lo(v, RANGE_DEPTH, &mut Vec::new())
+            .is_some_and(|lo| lo >= NONZERO_LO)
+            && self.f32_abs(v, RANGE_DEPTH, &mut Vec::new()).is_some()
+    }
+
+    fn nonneg_f32(&self, v: V, depth: u32) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return !k.is_nan() && k.is_sign_positive() && !k.is_subnormal();
+        }
+        let Some((i, next)) = self.f32_inst(v, depth) else {
+            return false;
+        };
+        let integer = |x: V| {
+            matches!(x, V::Inst(j)
+                if matches!(self.insts[j as usize].op, Op::Cast(Cast::UiToFp | Cast::SiToFp, _)))
+        };
+        match self.insts[i as usize].op {
+            // An integer: +0 or at least 1.
+            Op::Cast(Cast::UiToFp, _) => true,
+            Op::Cast(Cast::Bitcast, inner) => self
+                .float_source(inner)
+                .is_some_and(|f| self.nonneg_f32(f, next)),
+            Op::Select(_, x, y) => self.nonneg_f32(x, next) && self.nonneg_f32(y, next),
+            // `fabs` clears the sign; of a value that is never a denormal.
+            Op::Call(..) => matches!(
+                self.dx_call(i),
+                Some(("dx.op.unary.f32", 6, &[x]))
+                    if integer(x) || self.nonneg_f32(x, next) || self.nonzero_f32(x, next)
+            ),
+            _ => false,
+        }
+    }
+
+    /// A sound upper bound on `|v|` where `v`, an `f32`, is provably never ±Inf or NaN; at
+    /// most [`MAX_ARITH_BOUND`] for arithmetic, so a sum or product of two bounded values
+    /// cannot round to infinity. A loop's phi (met again in `visiting`) is not bounded.
+    ///
+    /// Ported from neon-agi/tequila `3b383a4` (`max_abs_f32`), without its `sampleCmp`
+    /// rule (only lane 0 of a `sampleCmp` is the comparison), with `sin`/`cos` held to the
+    /// domain where D3D bounds their error, and `fdiv` to divisors at most 2^126 (likewise).
+    fn f32_abs(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f64> {
+        if let Some(k) = self.float_k(v) {
+            return k.is_finite().then(|| f64::from(k).abs());
+        }
+        let (idx, next) = self.f32_inst(v, depth)?;
+        let bounded = |b: f64| (b.is_finite() && b <= MAX_ARITH_BOUND).then_some(b);
+        match &self.insts[idx as usize].op {
+            Op::Cast(Cast::UiToFp, x) => match self.types[self.type_of(*x).0 as usize] {
+                // Rounding to f32 keeps the order, so the rounded bound bounds the rounded value.
+                TypeDef::Int(32) => Some(f64::from(self.max_u32(*x, 4) as f32)),
+                TypeDef::Int(b) if b < 32 => Some(f64::from(((1u64 << b) - 1) as f32)),
+                TypeDef::Int(b) if b <= 64 => Some(u64::MAX as f64),
+                _ => None,
+            },
+            Op::Cast(Cast::SiToFp, x) => match self.types[self.type_of(*x).0 as usize] {
+                TypeDef::Int(b) if b <= 32 => Some(2f64.powi(31)),
+                TypeDef::Int(b) if b <= 64 => Some(2f64.powi(63)),
+                _ => None,
+            },
+            Op::Cast(Cast::Bitcast, inner) => {
+                let f = self.float_source(*inner)?;
+                self.f32_abs(f, next, visiting)
+            }
+            Op::Select(_, x, y) => {
+                let mx = self.f32_abs(*x, next, visiting)?;
+                Some(mx.max(self.f32_abs(*y, next, visiting)?))
+            }
+            Op::Bin(op @ (Bin::Add | Bin::Sub), a, b, _) => {
+                if *op == Bin::Sub && self.float_k(*a).is_some_and(|k| k == 0.0) {
+                    return self.f32_abs(*b, next, visiting);
+                }
+                let ma = self.f32_abs(*a, next, visiting)?;
+                let mb = self.f32_abs(*b, next, visiting)?;
+                bounded((ma + mb) * ROUND_UP)
+            }
+            Op::Bin(Bin::Mul, a, b, _) => {
+                let ma = self.f32_abs(*a, next, visiting)?;
+                let mb = self.f32_abs(*b, next, visiting)?;
+                bounded(ma * mb * ROUND_UP)
+            }
+            // `fdiv` (the float form of SDiv's code).
+            Op::Bin(Bin::SDiv, num, den, _) => {
+                let mn = self.f32_abs(*num, next, visiting)?;
+                let (lo, hi) = match self.float_k(*den) {
+                    Some(k) => (f64::from(k).abs(), f64::from(k).abs()),
+                    None => (
+                        self.f32_lo(*den, next, &mut Vec::new())?,
+                        self.f32_abs(*den, next, visiting)?,
+                    ),
+                };
+                if lo < NONZERO_LO || hi > DIV_MAX_DIVISOR {
+                    return None;
+                }
+                bounded(mn / lo * ROUND_UP)
+            }
+            Op::Phi(inc) => {
+                if inc.is_empty() || visiting.contains(&idx) {
+                    return None;
+                }
+                visiting.push(idx);
+                let mut best = Some(0.0f64);
+                for &(val, _) in inc {
+                    best = best
+                        .zip(self.f32_abs(val, next, visiting))
+                        .map(|(b, m)| b.max(m));
+                    if best.is_none() {
+                        break;
+                    }
+                }
+                visiting.pop();
+                best
+            }
+            Op::Call(..) => {
+                let (name, code, args) = self.dx_call(idx)?;
+                match (name, code, args) {
+                    // saturate: [0, 1], NaN gives 0.
+                    ("dx.op.unary.f32", 7, _) => Some(1.0),
+                    // fabs.
+                    ("dx.op.unary.f32", 6, &[x]) => self.f32_abs(x, next, visiting),
+                    // cos, sin.
+                    ("dx.op.unary.f32", 12 | 13, &[x]) => {
+                        (self.f32_abs(x, next, visiting)? <= TRIG_DOMAIN).then_some(TRIG_BOUND)
+                    }
+                    // frc: [0, 1) for a finite value.
+                    ("dx.op.unary.f32", 22, &[x]) => self.f32_abs(x, next, visiting).map(|_| 1.0),
+                    // exp (2^x): finite below 2^117 (and 2^-Inf is 0).
+                    ("dx.op.unary.f32", 21, &[x]) => {
+                        let hi = self.f32_hi(x, next, &mut Vec::new())?;
+                        if hi > 116.0 {
+                            return None;
+                        }
+                        bounded(2f64.powf(hi.max(-150.0)) * ROUND_UP)
+                    }
+                    // log (log2): finite for 0 < lo <= x <= ma.
+                    ("dx.op.unary.f32", 23, &[x]) => {
+                        let ma = self.f32_abs(x, next, visiting)?;
+                        let lo = self.f32_lo(x, next, &mut Vec::new())?;
+                        if lo < NONZERO_LO || ma < lo {
+                            return None;
+                        }
+                        bounded((lo.log2().abs().max(ma.log2().abs()) + LOG_PAD) * ROUND_UP)
+                    }
+                    // sqrt: finite for 0 <= x <= ma (sqrt(-0) is -0).
+                    ("dx.op.unary.f32", 24, &[x]) => {
+                        let ma = self.f32_abs(x, next, visiting)?;
+                        if self.f32_lo(x, next, &mut Vec::new())? < 0.0 {
+                            return None;
+                        }
+                        bounded(ma.sqrt() * ROUND_UP)
+                    }
+                    // rsqrt: finite for x >= lo > 0 (rsqrt(+Inf) is +0).
+                    ("dx.op.unary.f32", 25, &[x]) => {
+                        let lo = self.f32_lo(x, next, &mut Vec::new())?;
+                        if lo < NONZERO_LO {
+                            return None;
+                        }
+                        bounded(ROUND_UP / lo.sqrt())
+                    }
+                    // round_ne, round_ni, round_pi, round_z: at most 1 further from 0.
+                    ("dx.op.unary.f32", 26..=29, &[x]) => {
+                        self.f32_abs(x, next, visiting).map(|m| m + 1.0)
+                    }
+                    // max, min: finite where both are, or where one is and the other is
+                    // bounded on the side the finite one does not cap (NaN gives the other).
+                    ("dx.op.binary.f32", 35 | 36, &[a, b]) => {
+                        let fa = self.f32_abs(a, next, visiting);
+                        let fb = self.f32_abs(b, next, visiting);
+                        match (fa, fb) {
+                            (Some(ma), Some(mb)) => Some(ma.max(mb)),
+                            (None, Some(m)) => {
+                                self.minmax_reach(code, a, next, visiting).map(|u| m.max(u))
+                            }
+                            (Some(m), None) => {
+                                self.minmax_reach(code, b, next, visiting).map(|u| m.max(u))
+                            }
+                            (None, None) => None,
+                        }
+                    }
+                    // mad: a * b + c.
+                    ("dx.op.tertiary.f32", 46, &[a, b, c]) => {
+                        let ma = self.f32_abs(a, next, visiting)?;
+                        let mb = self.f32_abs(b, next, visiting)?;
+                        let mc = self.f32_abs(c, next, visiting)?;
+                        bounded((ma * mb + mc) * ROUND_UP)
+                    }
+                    // dot2, dot3, dot4.
+                    ("dx.op.dot2.f32", 54, _)
+                    | ("dx.op.dot3.f32", 55, _)
+                    | ("dx.op.dot4.f32", 56, _) => {
+                        let n = (code - 52) as usize;
+                        if args.len() != 2 * n {
+                            return None;
+                        }
+                        let mut sum = 0.0f64;
+                        for k in 0..n {
+                            let ma = self.f32_abs(args[k], next, visiting)?;
+                            let mb = self.f32_abs(args[n + k], next, visiting)?;
+                            sum += ma * mb;
+                        }
+                        bounded(sum * ROUND_UP)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// For `max(x, y)` (`code` 35) or `min(x, y)` (36) with `y` finite: how far `x` reaches
+    /// on the side `y` does not cap (up for max, down for min), as a magnitude, if finite.
+    /// `x` that is itself a `min` (for max) or `max` (for min) of a finite value is capped
+    /// by it.
+    ///
+    /// Ported from neon-agi/tequila `3b383a4` (`fmin_operand_max_abs_f32`,
+    /// `fmax_operand_max_abs_f32`).
+    fn minmax_reach(&self, code: i64, x: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f64> {
+        let other = if code == 35 { 36 } else { 35 };
+        if let V::Inst(j) = x
+            && let Some(next) = depth.checked_sub(1)
+            && let Some(("dx.op.binary.f32", c, &[p, q])) = self.dx_call(j)
+            && c == other
+            && let Some(m) = self
+                .f32_abs(p, next, visiting)
+                .or_else(|| self.f32_abs(q, next, visiting))
+        {
+            return Some(m);
+        }
+        if code == 35 {
+            self.f32_hi(x, depth, &mut Vec::new()).map(f64::abs)
+        } else {
+            self.f32_lo(x, depth, &mut Vec::new()).map(f64::abs)
+        }
+    }
+
+    /// A sound lower bound on `v`, an `f32` that is provably never NaN or -Inf (+Inf is
+    /// allowed). A positive bound below the least normal is 0: such a value can flush.
+    ///
+    /// Ported from neon-agi/tequila `3b383a4` (`min_val_f32`), with that flush rule and
+    /// without its `sampleCmp` rule.
+    fn f32_lo(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f64> {
+        let lo = self.f32_lo_form(v, depth, visiting)?;
+        Some(if lo > 0.0 && lo < f64::from(f32::MIN_POSITIVE) {
+            0.0
+        } else {
+            lo
+        })
+    }
+
+    fn f32_lo_form(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f64> {
+        if let Some(k) = self.float_k(v) {
+            return k.is_finite().then(|| f64::from(k));
+        }
+        let (idx, next) = self.f32_inst(v, depth)?;
+        let finite = |v: V| self.f32_abs(v, next, &mut Vec::new()).is_some();
+        match &self.insts[idx as usize].op {
+            Op::Cast(Cast::UiToFp, _) => Some(0.0),
+            Op::Cast(Cast::Bitcast, inner) => {
+                let f = self.float_source(*inner)?;
+                self.f32_lo(f, next, visiting)
+            }
+            Op::Select(_, x, y) => {
+                let lx = self.f32_lo(*x, next, visiting)?;
+                Some(lx.min(self.f32_lo(*y, next, visiting)?))
+            }
+            Op::Phi(inc) => {
+                if inc.is_empty() || visiting.contains(&idx) {
+                    return None;
+                }
+                visiting.push(idx);
+                let mut best = Some(f64::INFINITY);
+                for &(val, _) in inc {
+                    best = best
+                        .zip(self.f32_lo(val, next, visiting))
+                        .map(|(b, l)| b.min(l));
+                    if best.is_none() {
+                        break;
+                    }
+                }
+                visiting.pop();
+                best.filter(|b| b.is_finite())
+            }
+            Op::Bin(Bin::Add, a, b, _) => {
+                let la = self.f32_lo(*a, next, visiting)?;
+                let lb = self.f32_lo(*b, next, visiting)?;
+                let raw = la + lb;
+                let lo = if la >= 0.0 && lb >= 0.0 {
+                    // a + b >= a and >= b, rounding keeping the order.
+                    (raw * ROUND_DOWN).max(la.max(lb))
+                } else if raw >= 0.0 {
+                    raw * ROUND_DOWN
+                } else {
+                    raw * ROUND_UP
+                };
+                (lo.is_finite() && lo >= -MAX_ARITH_BOUND).then_some(lo)
+            }
+            Op::Bin(Bin::Sub, a, b, _) => {
+                let la = self.f32_lo(*a, next, visiting)?;
+                let mb = self.f32_abs(*b, next, &mut Vec::new())?;
+                let raw = la - mb;
+                let lo = if raw >= 0.0 {
+                    raw * ROUND_DOWN
+                } else {
+                    raw * ROUND_UP
+                };
+                (lo.is_finite() && lo >= -MAX_ARITH_BOUND).then_some(lo)
+            }
+            Op::Bin(Bin::Mul, a, b, _) => {
+                if a == b && finite(*a) {
+                    return Some(0.0);
+                }
+                let la = self.f32_lo(*a, next, visiting)?;
+                let lb = self.f32_lo(*b, next, visiting)?;
+                if la < 0.0 || lb < 0.0 {
+                    return None;
+                }
+                // +Inf × 0 is NaN: either both are at least a normal, or both are finite.
+                if !(la >= NONZERO_LO && lb >= NONZERO_LO) && !(finite(*a) && finite(*b)) {
+                    return None;
+                }
+                let prod = la * lb;
+                Some(if prod < 1e-35 { 0.0 } else { prod * ROUND_DOWN })
+            }
+            Op::Call(..) => {
+                let (name, code, args) = self.dx_call(idx)?;
+                match (name, code, args) {
+                    // saturate; frc and fabs of a finite value.
+                    ("dx.op.unary.f32", 7, _) => Some(0.0),
+                    ("dx.op.unary.f32", 6 | 22, &[x]) => finite(x).then_some(0.0),
+                    // cos, sin.
+                    ("dx.op.unary.f32", 12 | 13, &[x]) => {
+                        (self.f32_abs(x, next, &mut Vec::new())? <= TRIG_DOMAIN)
+                            .then_some(-TRIG_BOUND)
+                    }
+                    // sqrt of x >= 0.
+                    ("dx.op.unary.f32", 24, &[x]) => {
+                        let lo = self.f32_lo(x, next, visiting)?;
+                        if lo >= NONZERO_LO {
+                            Some(lo.sqrt() * ROUND_DOWN)
+                        } else {
+                            (lo >= 0.0).then_some(0.0)
+                        }
+                    }
+                    // rsqrt of x >= lo > 0: at least 1 / sqrt(max), or +0 (of +Inf).
+                    ("dx.op.unary.f32", 25, &[x]) => {
+                        let lo = self.f32_lo(x, next, visiting)?;
+                        if lo < NONZERO_LO {
+                            return None;
+                        }
+                        Some(match self.f32_abs(x, next, &mut Vec::new()) {
+                            Some(ma) => {
+                                let lb = ROUND_DOWN / ma.max(lo).sqrt();
+                                if lb < 1e-35 { 0.0 } else { lb }
+                            }
+                            None => 0.0,
+                        })
+                    }
+                    // exp (2^x): at least 2^lo.
+                    ("dx.op.unary.f32", 21, &[x]) => {
+                        if let Some(lo) = self.f32_lo(x, next, visiting) {
+                            Some(if lo >= -100.0 {
+                                2f64.powf(lo.min(100.0)) * ROUND_DOWN
+                            } else {
+                                0.0
+                            })
+                        } else {
+                            let ma = self.f32_abs(x, next, &mut Vec::new())?;
+                            Some(if ma <= 100.0 {
+                                2f64.powf(-ma) * ROUND_DOWN
+                            } else {
+                                0.0
+                            })
+                        }
+                    }
+                    // max: at least either bound (NaN gives the other).
+                    ("dx.op.binary.f32", 35, &[a, b]) => {
+                        match (
+                            self.f32_lo(a, next, visiting),
+                            self.f32_lo(b, next, visiting),
+                        ) {
+                            (Some(x), Some(y)) => Some(x.max(y)),
+                            (x, y) => x.or(y),
+                        }
+                    }
+                    // min: at least the lower of both bounds.
+                    ("dx.op.binary.f32", 36, &[a, b]) => {
+                        let la = self.f32_lo(a, next, visiting)?;
+                        Some(la.min(self.f32_lo(b, next, visiting)?))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// A sound upper bound on `v`, an `f32` that is provably never NaN or +Inf (-Inf is
+    /// allowed). A negative bound above minus the least normal is 0: such a value can flush.
+    ///
+    /// Ported from neon-agi/tequila `3b383a4` (`max_val_f32`), with that flush rule and
+    /// without its `sampleCmp` rule.
+    fn f32_hi(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f64> {
+        let hi = self.f32_hi_form(v, depth, visiting)?;
+        Some(if hi < 0.0 && hi > -f64::from(f32::MIN_POSITIVE) {
+            0.0
+        } else {
+            hi
+        })
+    }
+
+    fn f32_hi_form(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f64> {
+        if let Some(k) = self.float_k(v) {
+            return k.is_finite().then(|| f64::from(k));
+        }
+        let (idx, next) = self.f32_inst(v, depth)?;
+        let abs = |v: V| self.f32_abs(v, depth, &mut Vec::new());
+        match &self.insts[idx as usize].op {
+            Op::Cast(Cast::Bitcast, inner) => {
+                let f = self.float_source(*inner)?;
+                self.f32_hi(f, next, visiting)
+            }
+            Op::Select(_, x, y) => {
+                let hx = self.f32_hi(*x, next, visiting)?;
+                Some(hx.max(self.f32_hi(*y, next, visiting)?))
+            }
+            Op::Phi(inc) => {
+                if inc.is_empty() || visiting.contains(&idx) {
+                    return None;
+                }
+                visiting.push(idx);
+                let mut best = Some(f64::NEG_INFINITY);
+                for &(val, _) in inc {
+                    best = best
+                        .zip(self.f32_hi(val, next, visiting))
+                        .map(|(b, h)| b.max(h));
+                    if best.is_none() {
+                        break;
+                    }
+                }
+                visiting.pop();
+                best.filter(|b| b.is_finite())
+            }
+            Op::Bin(Bin::Add, a, b, _) => {
+                let ha = self.f32_hi(*a, next, visiting)?;
+                let hb = self.f32_hi(*b, next, visiting)?;
+                let raw = ha + hb;
+                let hi = if raw >= 0.0 {
+                    raw * ROUND_UP
+                } else {
+                    raw * ROUND_DOWN
+                };
+                (hi.is_finite() && hi <= MAX_ARITH_BOUND).then_some(hi)
+            }
+            // A negation (`±0 - x`, exact).
+            Op::Bin(Bin::Sub, a, b, _) if self.float_k(*a).is_some_and(|k| k == 0.0) => {
+                self.f32_lo(*b, next, &mut Vec::new()).map(|lo| -lo)
+            }
+            Op::Call(..) => match self.dx_call(idx) {
+                // saturate.
+                Some(("dx.op.unary.f32", 7, _)) => Some(1.0),
+                // min: at most either bound (NaN gives the other).
+                Some(("dx.op.binary.f32", 36, &[a, b])) => {
+                    match (
+                        self.f32_hi(a, next, visiting),
+                        self.f32_hi(b, next, visiting),
+                    ) {
+                        (Some(x), Some(y)) => Some(x.min(y)),
+                        (x, y) => x.or(y),
+                    }
+                }
+                // max: at most the higher of both bounds.
+                Some(("dx.op.binary.f32", 35, &[a, b])) => {
+                    let ha = self.f32_hi(a, next, visiting)?;
+                    Some(ha.max(self.f32_hi(b, next, visiting)?))
+                }
+                _ => abs(v),
+            },
+            _ => abs(v),
         }
     }
 

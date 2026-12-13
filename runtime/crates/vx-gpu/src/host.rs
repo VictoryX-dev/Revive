@@ -2221,6 +2221,71 @@ pub(crate) fn host_if_initialized() -> Option<&'static Host> {
     initialized(&HOST)
 }
 
+/// Whether UMA optimisations apply: a UMA adapter that is AMD, on native
+/// Windows, and not switched off with `VICTORYX_UMA=0`. Intel iGPUs and
+/// Proton/Steam Deck keep today's behaviour.
+pub(crate) fn uma_scope(uma: bool, amd: bool, wine: bool, off: bool) -> bool {
+    uma && amd && !wine && !off
+}
+
+/// Whether `VICTORYX_UMA` says off (`0`, `off`, `false`, `no`; trimmed, any
+/// case). There is no force-on value.
+pub(crate) fn parse_uma_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        ["0", "off", "false", "no"]
+            .iter()
+            .any(|w| v.eq_ignore_ascii_case(w))
+    })
+}
+
+/// Whether UMA optimisations are on for this run. False while no host
+/// exists (not cached then, so it never creates the D3D12 device); cached
+/// once it does. Ported from neon-agi/tequila 3b383a4 (GPL-3.0-or-later).
+pub(crate) fn uma_opt() -> bool {
+    static OPT: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = OPT.get() {
+        return on;
+    }
+    let Some(host) = host_if_initialized() else {
+        return false;
+    };
+    *OPT.get_or_init(|| {
+        let off = parse_uma_off(std::env::var("VICTORYX_UMA").ok().as_deref());
+        let on = uma_scope(host.is_uma(), host.is_amd(), on_wine(), off);
+        if on {
+            tracing::info!(
+                "UMA host: dedicated {} MB, shared {} MB, effective {} MB; UMA optimisations on (VICTORYX_UMA=0 turns them off)",
+                host.adapter_memory() >> 20,
+                host.adapter_shared_memory() >> 20,
+                host.effective_gpu_memory() >> 20
+            );
+        }
+        on
+    })
+}
+
+/// Whether buffer objects' copies and taken rings' copies are CPU-mapped
+/// buffers written straight from title memory (`crate::shadow`): a UMA host
+/// in scope ([`uma_opt`]) whose device has `GPU_UPLOAD` heaps. False while
+/// no host exists. Each copy keeps the kind it was made with, so a copy made
+/// under one answer is written and let go as that kind.
+/// Ported from neon-agi/tequila `3b383a4`.
+pub(crate) fn wb_uploads() -> bool {
+    uma_opt() && host_if_initialized().is_some_and(|h| h.gpu_upload_supported())
+}
+
+/// `CUSTOM` heap properties of memory the CPU maps write-back (cached) in
+/// the GPU's own pool (`L0`): on a UMA host, the card's memory.
+fn wb_l0_heap() -> D3D12_HEAP_PROPERTIES {
+    D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_CUSTOM,
+        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+        ..Default::default()
+    }
+}
+
 /// Whether the host adapter is a unified memory architecture (UMA / APU),
 /// queried without initializing the host if it is not yet created.
 pub(crate) fn is_uma_if_ready() -> bool {
@@ -3687,6 +3752,14 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+/// [`SPARE_MOST`] on a UMA host (ported from neon-agi/tequila `3b383a4`,
+/// GPL-3.0-or-later).
+const SPARE_MOST_UMA: u64 = 64 << 20;
+
+/// The most bytes of spare chunks kept, on a UMA host or not.
+fn spare_most(uma: bool) -> u64 {
+    if uma { SPARE_MOST_UMA } else { SPARE_MOST }
+}
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -3797,7 +3870,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, spare_most(crate::host::uma_opt())) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -13940,6 +14013,10 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         // A title copy carried out in title memory: buffer objects of
         // `crate::bufobj`'s class there leave it.
         crate::bufobj::layer_writes(dst as usize, len);
+        // The kernel's write does not fault into the heap's handler: pages
+        // given back early (`crate::wcdemand::decommit_owned`) are
+        // committed again first, or the copy would be dropped.
+        crate::wcdemand::ensure_committed(dst as usize, len);
         crate::watch::writing(dst as usize, len)
     });
     #[cfg(feature = "diagnostics")]
@@ -14283,6 +14360,10 @@ pub(crate) fn on_wine() -> bool {
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // The kernel's write does not fault into the write-combined heap's
+    // handler: pages given back early there
+    // (`crate::wcdemand::decommit_owned`) are committed again first.
+    crate::wcdemand::ensure_committed(dst as usize, len);
     // Under Wine, writes into our own process (`NtWriteVirtualMemory`,
     // `WriteProcessMemory`) are wineserver requests, thousands a second
     // in gameplay behind one busy server thread; a read of our own process
@@ -16918,6 +16999,31 @@ impl Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
+    /// Whether the host adapter is a unified memory architecture (cached).
+    pub(crate) fn is_uma(&self) -> bool {
+        is_uma_if_ready()
+    }
+
+    /// The host adapter's shared system memory in bytes
+    /// (`SharedSystemMemory`), or 0 where it cannot be asked.
+    pub(crate) fn adapter_shared_memory(&self) -> u64 {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map_or(0, |d| d.SharedSystemMemory as u64)
+    }
+
+    /// Memory the GPU can use: dedicated plus half the shared memory on a
+    /// UMA host, otherwise dedicated. Ported from neon-agi/tequila 3b383a4.
+    pub(crate) fn effective_gpu_memory(&self) -> u64 {
+        let dedicated = self.adapter_memory();
+        if self.is_uma() {
+            dedicated + self.adapter_shared_memory() / 2
+        } else {
+            dedicated
+        }
+    }
+
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
@@ -17427,6 +17533,194 @@ impl Host {
         crate::hostmem::heap(pool, &heap);
         crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
         Some(heap)
+    }
+
+    /// A zeroed buffer-only heap of `size` bytes of `CUSTOM` memory the CPU
+    /// maps write-back (cached) in the GPU's own pool (`L0`, the PC's memory
+    /// on a UMA host), counted in `pool` (`crate::hostmem`), for
+    /// `crate::copyheaps`' packed copies the CPU writes and reads.
+    /// Ported from neon-agi/tequila `3b383a4`.
+    #[track_caller]
+    pub(crate) fn buffer_wb_l0_heap(&self, pool: Pool, size: u64) -> Option<ID3D12Heap> {
+        self.buffer_heap_mapped(pool, size, wb_l0_heap(), "card buffer heap (WB L0)")
+    }
+
+    /// A zeroed buffer-only `GPU_UPLOAD` heap of `size` bytes (CPU-mapped
+    /// write-combined), counted in `pool` (`crate::hostmem`), for
+    /// `crate::copyheaps`' packed copies the CPU only writes. `None` where
+    /// the device has no such heaps.
+    /// Ported from neon-agi/tequila `3b383a4`.
+    #[track_caller]
+    pub(crate) fn buffer_gpu_upload_heap(&self, pool: Pool, size: u64) -> Option<ID3D12Heap> {
+        if !self.gpu_upload_supported() {
+            return None;
+        }
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+            ..Default::default()
+        };
+        self.buffer_heap_mapped(pool, size, heap, "card buffer heap (GPU_UPLOAD)")
+    }
+
+    /// [`Host::buffer_heap`] with heap properties `properties`.
+    #[track_caller]
+    fn buffer_heap_mapped(
+        &self,
+        pool: Pool,
+        size: u64,
+        properties: D3D12_HEAP_PROPERTIES,
+        what: &'static str,
+    ) -> Option<ID3D12Heap> {
+        crate::made::at(what, size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size.max(1),
+            Properties: properties,
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation on a live device; default flags zero the heap.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = match made.as_ref().ok().and(heap) {
+            Some(heap) => heap,
+            None => {
+                tracing::warn!(error = ?made.err(), size, what, "host buffers: no CPU-mapped heap for small copies");
+                return None;
+            }
+        };
+        crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        Some(heap)
+    }
+
+    /// Title memory as [`Host::owned_title_buffer`]'s (enhanced barriers,
+    /// undefined layout, unordered access), in `CUSTOM` write-back `L0`
+    /// memory the CPU maps for good, with that mapping: placed at
+    /// `placement` (a heap of [`Host::buffer_wb_l0_heap`]'s), else committed
+    /// and counted in the copies' pool. The CPU may read it at full speed,
+    /// so changed bytes alone can be written (`crate::shadow::diff_copy_wb`).
+    /// For a UMA host only. Ported from neon-agi/tequila `3b383a4`.
+    #[track_caller]
+    pub(crate) fn owned_title_wb_l0_buffer(
+        &self,
+        size: u64,
+        placement: Option<(&ID3D12Heap, u64)>,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        if !self.is_uma() {
+            return None;
+        }
+        self.owned_title_mapped_buffer(
+            size,
+            placement,
+            wb_l0_heap(),
+            "unordered access (UMA WB L0)",
+        )
+    }
+
+    /// [`Host::owned_title_wb_l0_buffer`] in `GPU_UPLOAD` memory (the CPU
+    /// maps it write-combined: it writes it and must not read it); placed at
+    /// `placement` in a heap of [`Host::buffer_gpu_upload_heap`]'s, else
+    /// committed. `None` where the device has no such heaps.
+    /// Ported from neon-agi/tequila `3b383a4`.
+    #[track_caller]
+    pub(crate) fn owned_title_gpu_upload_buffer(
+        &self,
+        size: u64,
+        placement: Option<(&ID3D12Heap, u64)>,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        if !self.gpu_upload_supported() {
+            return None;
+        }
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+            ..Default::default()
+        };
+        self.owned_title_mapped_buffer(size, placement, heap, "unordered access (UMA GPU_UPLOAD)")
+    }
+
+    /// The buffer of [`Host::owned_title_wb_l0_buffer`] and
+    /// [`Host::owned_title_gpu_upload_buffer`], committed in `heap` where
+    /// `placement` is `None`, and mapped; `None` if either fails.
+    #[track_caller]
+    fn owned_title_mapped_buffer(
+        &self,
+        size: u64,
+        placement: Option<(&ID3D12Heap, u64)>,
+        heap: D3D12_HEAP_PROPERTIES,
+        what: &'static str,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a plain buffer, with a live heap for a placed allocation,
+        // and its mapping (subresource 0, the whole buffer).
+        let made = unsafe {
+            if let Some((placed_in, offset)) = placement {
+                device.CreatePlacedResource2(
+                    placed_in,
+                    offset,
+                    &desc,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    None,
+                    None,
+                    &mut buffer,
+                )
+            } else {
+                crate::made::at(what, size);
+                MADE[4].fetch_add(1, Ordering::Relaxed);
+                MADE[5].fetch_add(size, Ordering::Relaxed);
+                device.CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    None,
+                    None,
+                    None,
+                    &mut buffer,
+                )
+            }
+            .and_then(|()| {
+                let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                b.Map(0, None, Some(&mut data))
+            })
+        };
+        match made {
+            Ok(()) if !data.is_null() => {
+                let buffer = buffer?;
+                if placement.is_none() {
+                    crate::hostmem::committed(Pool::Copies, &heap, &buffer);
+                    crate::residency::set_resource(
+                        &self.device,
+                        &buffer,
+                        crate::residency::Priority::Elevated,
+                    );
+                }
+                note_buffer(what, &buffer, size);
+                Some((buffer, data.cast()))
+            }
+            Ok(()) => None,
+            Err(error) => {
+                tracing::warn!(%error, size, placed = placement.is_some(), what, "host buffers: no CPU-mapped title buffer");
+                None
+            }
+        }
     }
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of
@@ -19328,5 +19622,55 @@ mod pack2_runtime_tests {
                 ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
             ],
         );
+    }
+}
+
+#[cfg(test)]
+mod uma_tests {
+    use super::{parse_uma_off, uma_opt, uma_scope, wb_uploads};
+
+    #[test]
+    fn scope_needs_uma_amd_native_and_not_switched_off() {
+        assert!(uma_scope(true, true, false, false));
+        assert!(!uma_scope(false, true, false, false)); // discrete AMD
+        assert!(!uma_scope(true, false, false, false)); // Intel iGPU
+        assert!(!uma_scope(true, true, true, false)); // APU under Wine
+        assert!(!uma_scope(true, true, false, true)); // VICTORYX_UMA=0
+    }
+
+    #[test]
+    fn off_words() {
+        assert!(parse_uma_off(Some("0")));
+        assert!(parse_uma_off(Some(" off ")));
+        assert!(parse_uma_off(Some("FALSE")));
+        assert!(parse_uma_off(Some("No")));
+        assert!(!parse_uma_off(Some("1")));
+        assert!(!parse_uma_off(Some("")));
+        assert!(!parse_uma_off(None));
+    }
+
+    #[test]
+    fn false_while_no_host_exists() {
+        if super::host_if_initialized().is_none() {
+            assert!(!uma_opt());
+        }
+    }
+
+    #[test]
+    fn wb_uploads_false_while_no_host_exists() {
+        if super::host_if_initialized().is_none() {
+            assert!(!wb_uploads());
+        }
+    }
+}
+
+#[cfg(test)]
+mod uma_size_tests {
+    use super::*;
+
+    #[test]
+    fn fewer_spare_scratch_bytes_on_uma_only() {
+        assert_eq!(spare_most(true), 64 << 20);
+        assert_eq!(spare_most(false), 128 << 20);
     }
 }

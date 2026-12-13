@@ -160,4 +160,16 @@ mod tests {
         hw.gpus = vec![gpu(0, "AMD Radeon RX 7800 XT", VENDOR_AMD, 0x747E, 16.0, Some(0))];
         assert!(pc_warnings(&hw).is_empty());
     }
+
+    #[test]
+    fn strix_halo_is_never_said_to_lack_mesh_shaders() {
+        let mut hw = owner_pc();
+        hw.memory.commit_limit_bytes = 64 << 30;
+        // Even where it looks discrete (a 16 GB carveout).
+        let mut strix = gpu(0, "AMD Radeon(TM) 8060S Graphics", VENDOR_AMD, 0x1586, 16.0, Some(0));
+        strix.integrated = false;
+        hw.gpus = vec![strix];
+        hw.selected_gpu = Some(0);
+        assert!(pc_warnings(&hw).is_empty(), "{:?}", pc_warnings(&hw));
+    }
 }
