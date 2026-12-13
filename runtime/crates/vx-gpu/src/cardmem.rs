@@ -164,7 +164,8 @@ pub(crate) fn uma_budget_cap(dedicated: u64, shared: u64) -> u64 {
 /// [`uma_budget_cap`]) the own figures alone: Windows' own budget then
 /// already holds what the shared one would add, so adding half of it would
 /// count it twice; and it is never zero for want of shared figures. Ported
-/// from neon-agi/tequila 3b383a4 (GPL-3.0-or-later).
+/// from neon-agi/tequila 3b383a4 (GPL-3.0-or-later); the no-cap case is
+/// ReVIve's own (tequila adds half the shared budget there too).
 fn uma_figures(
     uma: bool,
     own_budget: u64,
@@ -313,7 +314,8 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 }
 
 /// What the use may come to by placing copies in the card's memory: on an
-/// AMD APU the target, elsewhere four fifths of the budget.
+/// AMD APU the target, elsewhere four fifths of the budget. The UMA arm is
+/// ported from neon-agi/tequila 3b383a4 (GPL-3.0-or-later).
 fn place_limit(f: &Figures, uma: bool) -> u64 {
     if uma { f.target() } else { f.budget / 10 * 8 }
 }
@@ -557,7 +559,8 @@ pub(crate) fn prefer_copyheaps_first() -> bool {
 }
 
 /// `uma`: an AMD APU out of Wine (`uma_opt`) packs whatever its budget, as
-/// its card's memory is the PC's.
+/// its card's memory is the PC's. The `uma` arm is ported from
+/// neon-agi/tequila 3b383a4 (GPL-3.0-or-later).
 fn packs_on(amd: bool, budget: u64, uma: bool) -> bool {
     uma || (amd && budget < COPY_PACK_UNDER)
 }
