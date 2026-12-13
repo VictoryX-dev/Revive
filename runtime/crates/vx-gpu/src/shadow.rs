@@ -1653,6 +1653,231 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     changed_runs_scalar(now, was)
 }
 
+// Diff copy: write only the bytes of `src` that differ from `dst`.
+// Ported from neon-agi/tequila 3b383a4 (GPL-3.0-or-later), crates/larp-gpu/src/shadow.rs;
+// adapted to a raw destination pointer so the callee can sit on mapped GPU memory.
+
+/// Scalar reference of [`diff_copy_wb`].
+///
+/// # Safety
+/// `dst` must be valid for reads and writes of `src.len()` bytes and must not
+/// overlap `src`.
+#[cfg_attr(not(test), allow(dead_code))]
+unsafe fn diff_copy_scalar(dst: *mut u8, src: &[u8]) -> usize {
+    let n = src.len();
+    let s = src.as_ptr();
+    let mut written = 0usize;
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`; the caller guarantees `dst` covers `n` bytes.
+        let (a, b) = unsafe {
+            (
+                (s.add(i) as *const u64).read_unaligned(),
+                (dst.add(i) as *const u64).read_unaligned(),
+            )
+        };
+        if a != b {
+            for k in 0..8 {
+                // SAFETY: `i + k < n`.
+                unsafe {
+                    let v = *s.add(i + k);
+                    if v != *dst.add(i + k) {
+                        *dst.add(i + k) = v;
+                        written += 1;
+                    }
+                }
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            let v = *s.add(i);
+            if v != *dst.add(i) {
+                *dst.add(i) = v;
+                written += 1;
+            }
+        }
+        i += 1;
+    }
+    written
+}
+
+/// Writes the changed bytes of one 32-byte block from the already-loaded
+/// source register (the source is never re-read). `mask` is the
+/// `movemask(cmpeq)` of the block: -1 means unchanged, 0 means all changed.
+///
+/// # Safety
+/// `d_ptr` must be valid for writes of 32 bytes; AVX2 must be available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn store_diff_32(d_ptr: *mut u8, sv: std::arch::x86_64::__m256i, mask: i32) -> usize {
+    use std::arch::x86_64::_mm256_storeu_si256;
+    if mask == -1 {
+        return 0;
+    }
+    if mask == 0 {
+        // All 32 bytes changed: one unaligned 256-bit store.
+        unsafe { _mm256_storeu_si256(d_ptr.cast(), sv) };
+        return 32;
+    }
+    let mut tmp = [0u8; 32];
+    unsafe { _mm256_storeu_si256(tmp.as_mut_ptr().cast(), sv) };
+    let mut diff = !(mask as u32);
+    let mut written = 0usize;
+    while diff != 0 {
+        let bit = diff.trailing_zeros() as usize;
+        // SAFETY: `bit < 32`.
+        unsafe { *d_ptr.add(bit) = *tmp.get_unchecked(bit) };
+        written += 1;
+        diff &= diff - 1;
+    }
+    written
+}
+
+/// AVX2 variant of [`diff_copy_wb`].
+///
+/// # Safety
+/// As [`diff_copy_scalar`], and AVX2 must be available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn diff_copy_avx2(dst: *mut u8, src: &[u8]) -> usize {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+    };
+    let n = src.len();
+    let s_ptr = src.as_ptr();
+    let mut written = 0usize;
+    let mut i = 0usize;
+    while i + 64 <= n {
+        // SAFETY: `i + 64 <= n`.
+        let (sv0, dv0, sv1, dv1) = unsafe {
+            (
+                _mm256_loadu_si256(s_ptr.add(i).cast::<__m256i>()),
+                _mm256_loadu_si256(dst.add(i).cast::<__m256i>()),
+                _mm256_loadu_si256(s_ptr.add(i + 32).cast::<__m256i>()),
+                _mm256_loadu_si256(dst.add(i + 32).cast::<__m256i>()),
+            )
+        };
+        let eq0 = _mm256_cmpeq_epi8(sv0, dv0);
+        let eq1 = _mm256_cmpeq_epi8(sv1, dv1);
+        if _mm256_movemask_epi8(_mm256_and_si256(eq0, eq1)) != -1 {
+            let m0 = _mm256_movemask_epi8(eq0);
+            let m1 = _mm256_movemask_epi8(eq1);
+            written += unsafe { store_diff_32(dst.add(i), sv0, m0) };
+            written += unsafe { store_diff_32(dst.add(i + 32), sv1, m1) };
+        }
+        i += 64;
+    }
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n`.
+        let (sv, dv) = unsafe {
+            (
+                _mm256_loadu_si256(s_ptr.add(i).cast::<__m256i>()),
+                _mm256_loadu_si256(dst.add(i).cast::<__m256i>()),
+            )
+        };
+        let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(sv, dv));
+        if mask != -1 {
+            written += unsafe { store_diff_32(dst.add(i), sv, mask) };
+        }
+        i += 32;
+    }
+    if i < n {
+        written += unsafe { diff_copy_scalar(dst.add(i), &src[i..]) };
+    }
+    written
+}
+
+/// AVX-512BW variant of [`diff_copy_wb`]. Byte-masked stores (`vmovdqu8 {k}`)
+/// write only the changed bytes and never touch a byte outside the mask.
+///
+/// # Safety
+/// As [`diff_copy_scalar`], and AVX-512F and AVX-512BW must be available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn diff_copy_avx512(dst: *mut u8, src: &[u8]) -> usize {
+    use std::arch::x86_64::{_mm512_cmpneq_epi8_mask, _mm512_loadu_si512, _mm512_mask_storeu_epi8};
+    let n = src.len();
+    let s_ptr = src.as_ptr();
+    let mut written = 0usize;
+    let mut i = 0usize;
+    while i + 128 <= n {
+        // SAFETY: `i + 128 <= n`.
+        let (sv0, dv0, sv1, dv1) = unsafe {
+            (
+                _mm512_loadu_si512(s_ptr.add(i).cast()),
+                _mm512_loadu_si512(dst.add(i).cast_const().cast()),
+                _mm512_loadu_si512(s_ptr.add(i + 64).cast()),
+                _mm512_loadu_si512(dst.add(i + 64).cast_const().cast()),
+            )
+        };
+        let neq0 = _mm512_cmpneq_epi8_mask(sv0, dv0);
+        let neq1 = _mm512_cmpneq_epi8_mask(sv1, dv1);
+        if (neq0 | neq1) != 0 {
+            if neq0 != 0 {
+                unsafe { _mm512_mask_storeu_epi8(dst.add(i).cast(), neq0, sv0) };
+                written += neq0.count_ones() as usize;
+            }
+            if neq1 != 0 {
+                unsafe { _mm512_mask_storeu_epi8(dst.add(i + 64).cast(), neq1, sv1) };
+                written += neq1.count_ones() as usize;
+            }
+        }
+        i += 128;
+    }
+    while i + 64 <= n {
+        // SAFETY: `i + 64 <= n`.
+        let (sv, dv) = unsafe {
+            (
+                _mm512_loadu_si512(s_ptr.add(i).cast()),
+                _mm512_loadu_si512(dst.add(i).cast_const().cast()),
+            )
+        };
+        let neq = _mm512_cmpneq_epi8_mask(sv, dv);
+        if neq != 0 {
+            unsafe { _mm512_mask_storeu_epi8(dst.add(i).cast(), neq, sv) };
+            written += neq.count_ones() as usize;
+        }
+        i += 64;
+    }
+    if i < n {
+        // SAFETY: AVX-512 implies AVX2; the tail is inside `[0, n)`.
+        written += unsafe { diff_copy_avx2(dst.add(i), &src[i..]) };
+    }
+    written
+}
+
+/// Copies into `dst` only the bytes of `src` that differ from what `dst`
+/// already holds, and returns how many bytes it wrote. Unchanged bytes are
+/// never written, so a reader of the unchanged part of write-combined or
+/// in-flight GPU-visible memory never sees a torn value, and no store is
+/// spent on them. Picks AVX-512BW, AVX2 or scalar at run time.
+///
+/// # Safety
+/// `dst` must be valid for reads and writes of `src.len()` bytes, must not
+/// overlap `src`, and nothing else may write it during the call. No byte
+/// outside `[dst, dst + src.len())` is read or written.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) unsafe fn diff_copy_wb(dst: *mut u8, src: &[u8]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let n = src.len();
+        if n >= 64 && has_avx512bw() {
+            // SAFETY: runtime AVX-512F/BW check succeeded above; caller contract.
+            return unsafe { diff_copy_avx512(dst, src) };
+        }
+        if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime AVX2 check succeeded above; caller contract.
+            return unsafe { diff_copy_avx2(dst, src) };
+        }
+    }
+    // SAFETY: caller contract.
+    unsafe { diff_copy_scalar(dst, src) }
+}
+
 /// Host copies alive (also those only a list, a descriptor pass or a
 /// snapshot still holds) and the bytes of title memory they copy.
 pub(crate) static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -5562,6 +5787,171 @@ mod tests {
                 gb / (t5 * 1e-6),
                 t2 / t5
             );
+        }
+    }
+
+    /// Every diff-copy variant this CPU can run, by name.
+    fn diff_copy_variants() -> Vec<(&'static str, unsafe fn(*mut u8, &[u8]) -> usize)> {
+        let mut v: Vec<(&'static str, unsafe fn(*mut u8, &[u8]) -> usize)> =
+            vec![("scalar", diff_copy_scalar), ("wb", diff_copy_wb)];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                v.push(("avx2", diff_copy_avx2));
+            }
+            if has_avx512bw() {
+                v.push(("avx512", diff_copy_avx512));
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn diff_copy_matches_scalar_over_offsets_and_lengths_with_guards() {
+        const GUARD: u8 = 0xEE;
+        const PAD: usize = 64;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (name, f) in diff_copy_variants() {
+            for off in 0..64usize {
+                for len in 0..300usize {
+                    // Guards before and after the destination region.
+                    let mut buf = vec![GUARD; PAD + off + len + PAD];
+                    let base: Vec<u8> = (0..len).map(|_| rnd() as u8).collect();
+                    buf[PAD + off..PAD + off + len].copy_from_slice(&base);
+                    let mut src = base.clone();
+                    // Random diffs: a mix of sparse bytes and short runs.
+                    let flips = if len == 0 {
+                        0
+                    } else {
+                        (rnd() as usize % len.min(40)) + 1
+                    };
+                    for _ in 0..flips {
+                        let p = rnd() as usize % len.max(1);
+                        let run = 1 + rnd() as usize % 9;
+                        for b in src.iter_mut().skip(p).take(run) {
+                            *b = b.wrapping_add(1 + (rnd() as u8 | 1) % 255);
+                        }
+                    }
+                    let expected = src.iter().zip(&base).filter(|(a, b)| a != b).count();
+                    // SAFETY: the region lies inside `buf` and does not overlap `src`.
+                    let written = unsafe { f(buf.as_mut_ptr().add(PAD + off), &src) };
+                    assert!(
+                        written <= len,
+                        "{name} off={off} len={len}: wrote {written} > len"
+                    );
+                    assert_eq!(written, expected, "{name} off={off} len={len}: count");
+                    assert_eq!(
+                        &buf[PAD + off..PAD + off + len],
+                        &src[..],
+                        "{name} off={off} len={len}: dst != src"
+                    );
+                    assert!(
+                        buf[..PAD + off].iter().all(|&b| b == GUARD),
+                        "{name} off={off} len={len}: guard before clobbered"
+                    );
+                    assert!(
+                        buf[PAD + off + len..].iter().all(|&b| b == GUARD),
+                        "{name} off={off} len={len}: guard after clobbered"
+                    );
+                    // A second pass has nothing to write.
+                    let again = unsafe { f(buf.as_mut_ptr().add(PAD + off), &src) };
+                    assert_eq!(again, 0, "{name} off={off} len={len}: second pass wrote");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn diff_copy_single_changed_byte_in_every_slot() {
+        for (name, f) in diff_copy_variants() {
+            for pos in 0..320usize {
+                let base = vec![0x3Cu8; 320];
+                let mut src = base.clone();
+                src[pos] = 0xC3;
+                let mut dst = base.clone();
+                let w = unsafe { f(dst.as_mut_ptr(), &src) };
+                assert_eq!((w, &dst), (1, &src), "{name} pos={pos}");
+            }
+        }
+    }
+
+    /// Fraction-of-lines bench input: `a` and `b` differ on `pct` percent of
+    /// 64-byte lines (spread evenly), byte-wise on the whole line.
+    #[cfg(target_arch = "x86_64")]
+    fn diff_copy_inputs(size: usize, pct: usize) -> (Vec<u8>, Vec<u8>) {
+        let a: Vec<u8> = (0..size)
+            .map(|i| (i.wrapping_mul(131) >> 3) as u8)
+            .collect();
+        let mut b = a.clone();
+        let lines = size / 64;
+        let want = lines * pct / 100;
+        for k in 0..want {
+            let line = k * lines / want.max(1);
+            for x in &mut b[line * 64..line * 64 + 64] {
+                *x = !*x;
+            }
+        }
+        (a, b)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "benchmark"]
+    fn diff_copy_vs_copy_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        // Each timed unit alternates `a` and `b` into one destination so every
+        // call sees `pct` percent changed lines; one call's time is half a pair.
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        let avx512 = has_avx512bw();
+        eprintln!("bench cpu: avx2={avx2} avx512bw={avx512}");
+        for &size in &[64usize << 10, 1 << 20, 8 << 20] {
+            let size_label = match size {
+                s if s == 64 << 10 => "64KiB",
+                s if s == 1 << 20 => "1MiB",
+                _ => "8MiB",
+            };
+            for &pct in &[0usize, 5, 50, 100] {
+                let (a, b) = diff_copy_inputs(size, pct);
+                let pairs = ((32usize << 20) / size).max(1);
+                let mut variants: Vec<(&str, unsafe fn(*mut u8, &[u8]) -> usize)> = Vec::new();
+                variants.push(("copy", |d, s| {
+                    unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), d, s.len()) };
+                    s.len()
+                }));
+                if avx2 {
+                    variants.push(("avx2", diff_copy_avx2));
+                }
+                if avx512 {
+                    variants.push(("avx512", diff_copy_avx512));
+                }
+                for (name, f) in variants {
+                    let mut dst = a.clone();
+                    let mut best = f64::MAX;
+                    // Run 0 is a warm-up; best of the 20 that follow.
+                    for run in 0..21 {
+                        let t = Instant::now();
+                        for _ in 0..pairs {
+                            // SAFETY: `dst` is `size` bytes and disjoint from `a`/`b`.
+                            black_box(unsafe { f(black_box(dst.as_mut_ptr()), black_box(&b)) });
+                            black_box(unsafe { f(black_box(dst.as_mut_ptr()), black_box(&a)) });
+                        }
+                        let per_call = t.elapsed().as_secs_f64() / (2 * pairs) as f64;
+                        if run > 0 {
+                            best = best.min(per_call);
+                        }
+                    }
+                    assert_eq!(dst, a);
+                    let gbps = size as f64 / 1e9 / best;
+                    println!("BENCH diff_copy/{name}/{size_label}/{pct} {gbps:.2} GB/s");
+                }
+            }
         }
     }
 }
