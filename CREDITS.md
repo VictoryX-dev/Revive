@@ -81,6 +81,10 @@ which licence. Nothing listed here is presented as ReVIve's own.
     since a direct copy's last update; and the give-back of the pages only a taken buffer
     created without initial data holds, at its creation, committed again before anything
     writes there.
+  - In the launcher, AMD APUs on native Windows only: the budget formula of unified memory
+    (`uma_budget_cap`, as the runtime's), from which the console profile and the stream
+    budget are sized on such a PC instead of from the BIOS carveout, and Strix Halo's device
+    id and names.
   - On every machine, behaviour unchanged: the scoped refresh of a host copy's final ranges
     in `vx-gpu` (`finals::refresh`): only the entries inside the asked range are checked for
     ranges no longer final, the one-range case allocates nothing, missing parts are found
