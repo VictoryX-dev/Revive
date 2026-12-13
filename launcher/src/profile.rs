@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::hw::{GIB, HardwareInfo};
+use crate::hw::{GIB, HardwareInfo, is_strix_halo, sizing_memory, uma_in_scope};
 use crate::settings::{BudgetChoice, ConsoleChoice, Pick, ResolvedPaths, UserSettings, check_dlss, check_fidelityfx};
 
 /// The runtime's variables: every inherited one is cleared before a run.
@@ -123,15 +123,19 @@ pub fn decide(hw: &HardwareInfo, user: &UserSettings, facts: &Facts) -> Decision
     let gpu = hw.gpu();
     match gpu {
         Some(g) => notes.push(format!(
-            "GPU: {} ({}, {} of VRAM)",
+            "GPU: {} ({}, {} of VRAM{})",
             g.name,
             g.family.label(),
-            gb(g.dedicated_vram)
+            gb(g.dedicated_vram),
+            if g.uma { ", unified memory (APU)" } else { "" }
         )),
         None => warnings.push("No hardware GPU detected: the runtime takes Windows' default adapter.".into()),
     }
-    let vram = gpu.map_or(0, |g| g.dedicated_vram);
-    let small_card = gpu.is_some() && vram < SERIES_X_VRAM_BYTES;
+    // On an AMD APU in scope the memory is the usable unified memory, not the BIOS carveout.
+    let uma = gpu.filter(|g| uma_in_scope(g));
+    let vram = gpu.map_or(0, sizing_memory);
+    let small_card = gpu.is_some()
+        && (vram < SERIES_X_VRAM_BYTES || uma.is_some_and(|g| !is_strix_halo(g.vendor_id, g.device_id, &g.name)));
 
     // Console: the launcher's choice, else the game menu's, else by the card.
     let by_card = if small_card { Console::SeriesS } else { Console::SeriesX };
@@ -150,12 +154,20 @@ pub fn decide(hw: &HardwareInfo, user: &UserSettings, facts: &Facts) -> Decision
                 (c, None)
             }
             None => {
-                notes.push(format!(
-                    "Console: {} (auto: {} of VRAM, {})",
-                    by_card.name(),
-                    gb(vram),
-                    if small_card { "under 12 GB" } else { "12 GB or more" }
-                ));
+                notes.push(match uma {
+                    Some(g) => format!(
+                        "Console: {} (auto: unified memory, {} usable of {} carveout)",
+                        by_card.name(),
+                        gb(vram),
+                        gb(g.dedicated_vram)
+                    ),
+                    None => format!(
+                        "Console: {} (auto: {} of VRAM, {})",
+                        by_card.name(),
+                        gb(vram),
+                        if small_card { "under 12 GB" } else { "12 GB or more" }
+                    ),
+                });
                 // Series X is the runtime's own default: only Series S is passed, as the reference launcher does.
                 (by_card, (by_card == Console::SeriesS).then_some(by_card.arg()))
             }
@@ -840,5 +852,50 @@ mod tests {
             .filter(|n| !text.contains(&format!("\"{n}\"")))
             .collect();
         assert!(missing.is_empty(), "not in the runtime: {missing:?}");
+    }
+
+    fn apu_decision(name: &str, device: u32, ded_mb: u64, shared_mb: u64, uma: bool) -> (Console, Option<u32>) {
+        let mut hw = owner_pc();
+        hw.gpus = vec![crate::hw::tests::apu(name, device, ded_mb, shared_mb, uma)];
+        hw.selected_gpu = select_gpu(&hw.gpus);
+        let d = decide(&hw, &UserSettings::default(), &facts(true));
+        (d.console, d.stream_budget)
+    }
+
+    #[test]
+    fn unified_memory_sizes_the_console_and_budget_from_usable_memory() {
+        let s8060 = "AMD Radeon(TM) 8060S Graphics";
+        // Strix Halo, 16 GB carveout, 32 GB RAM: 16 GiB, no budget.
+        assert_eq!(apu_decision(s8060, 0x1586, 16384, 8192, true), (Console::SeriesX, None));
+        // 8 GB carveout: 12 GiB usable -> Series X, 3000.
+        assert_eq!(apu_decision(s8060, 0x1586, 8014, 12107, true), (Console::SeriesX, Some(3000)));
+        // 780M, 512 MB carveout: 8.5 GiB -> Series S, 2000.
+        assert_eq!(
+            apu_decision("AMD Radeon(TM) 780M Graphics", 0x15BF, 512, 16384, true),
+            (Console::SeriesS, Some(2000))
+        );
+    }
+
+    #[test]
+    fn an_apu_without_the_uma_fact_keeps_todays_decision() {
+        // Probe failed / Steam Deck-like: sized from the carveout alone.
+        assert_eq!(
+            apu_decision("AMD Radeon(TM) 8060S Graphics", 0x1586, 8014, 12107, false),
+            (Console::SeriesS, Some(2000))
+        );
+        // Discrete RX 9070 XT, uma=false: the owner's PC as before.
+        let d = decide(&owner_pc(), &UserSettings::default(), &facts(true));
+        assert_eq!((d.console, d.stream_budget), (Console::SeriesX, None));
+        assert!(!d.notes.iter().any(|n| n.contains("unified memory")));
+    }
+
+    #[test]
+    fn unified_memory_notes_say_so() {
+        let mut hw = owner_pc();
+        hw.gpus = vec![crate::hw::tests::apu("AMD Radeon(TM) 8060S Graphics", 0x1586, 8014, 12107, true)];
+        hw.selected_gpu = select_gpu(&hw.gpus);
+        let d = decide(&hw, &UserSettings::default(), &facts(true));
+        assert!(d.notes.iter().any(|n| n.starts_with("GPU:") && n.ends_with(", unified memory (APU))")), "{:?}", d.notes);
+        assert!(d.notes.iter().any(|n| n.contains("auto: unified memory, 12.0 GB usable of 7.8 GB carveout")), "{:?}", d.notes);
     }
 }
