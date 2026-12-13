@@ -61,6 +61,17 @@ which licence. Nothing listed here is presented as ReVIve's own.
   laranjeirajulianoo, oloStar1337, Yoshi-233 and the contributors named in each commit.
 
 
+## UMA optimisations from tequila
+
+- **Project:** tequila, a larp fork, https://github.com/neon-agi/tequila, by **neon-agi**;
+  commit 3b383a4.
+- **Licence:** GPL-3.0-or-later.
+- **What was taken** (ported, gated on AMD APUs and switched off with `VICTORYX_UMA=0`): the
+  unified-memory sizes of texture heap blocks, upload buffers and arenas, host-copy heaps,
+  spare heaps and scratch chunks, write-back L0 heaps counted as card memory, and the kept
+  mip default. Each ported function says so in its doc comment.
+
+
 ## Projects larp builds on (as larp credits them)
 
 | Project | Licence | What |
