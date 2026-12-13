@@ -227,8 +227,10 @@ pub fn set_in(ini: &mut Ini, key: &str, value: &str) {
     }
 }
 
-/// The view: a preview, then a row for each option. Changes go into `pending` (key -> value) as
-/// the page's other unsaved changes do.
+/// Core HUD keys shown directly in the main card.
+const HUD_CORE: &[&str] = &["hud_preset", "hud_layout", "hud_anchor", "hud_scale", "hud_theme"];
+
+/// The view: live preview + core HUD controls, with appearance & metrics fine-tuning folded cleanly.
 pub fn page(ui: &mut egui::Ui, menu: &Ini, pending: &mut BTreeMap<&'static str, String>, path: &str) {
     let saved = from_ini(menu);
     let mut now = saved.clone();
@@ -241,22 +243,64 @@ pub fn page(ui: &mut egui::Ui, menu: &Ini, pending: &mut BTreeMap<&'static str, 
         ui.add(
             egui::Label::new(
                 RichText::new(
-                    "The performance HUD over the game: F9 shows and hides it, Shift+F9 goes to the next preset. \
-                     The game's menu (F10, HUD and stats) changes most of these while playing; Save writes them \
-                     for the next start. Whether it shows from the start is on the Start options page.",
+                    "In-game performance overlay (F9 toggles, Shift+F9 cycles presets). Drag the HUD in the preview to reposition.",
                 )
+                .size(12.5)
                 .color(MUTED),
             )
             .wrap(),
         );
-        ui.label(RichText::new(path).small().monospace().color(FAINT));
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         preview(ui, &now, &mut changes);
-        ui.add_space(8.0);
-        for o in &OPTIONS {
-            row(ui, o, &now, pending.contains_key(o.key), &mut changes);
+        ui.add_space(12.0);
+        let core: Vec<&'static HudOption> = OPTIONS.iter().filter(|o| HUD_CORE.contains(&o.key)).collect();
+        for (idx, o) in core.iter().enumerate() {
+            row(
+                ui,
+                o,
+                &now,
+                pending.contains_key(o.key),
+                &mut changes,
+                idx + 1 < core.len(),
+            );
         }
     });
+
+    let extra: Vec<&'static HudOption> = OPTIONS.iter().filter(|o| !HUD_CORE.contains(&o.key)).collect();
+    let extra_pending = extra.iter().filter(|o| pending.contains_key(o.key)).count();
+    let default_open = now.preset == Preset::Custom || extra_pending > 0;
+    let summary = if now.preset == Preset::Custom {
+        format!("Custom preset · {} widgets", now.widgets.len())
+    } else {
+        "Offsets, opacity, accent, FPS targets, widgets".to_owned()
+    };
+    crate::gamepage::collapsible_card(
+        ui,
+        "hud-customize",
+        "Customize Appearance & Metrics",
+        &summary,
+        default_open,
+        |ui| {
+            ui.label(
+                RichText::new(format!("Menu file: {path}"))
+                    .small()
+                    .monospace()
+                    .color(FAINT),
+            );
+            ui.add_space(8.0);
+            for (idx, o) in extra.iter().enumerate() {
+                row(
+                    ui,
+                    o,
+                    &now,
+                    pending.contains_key(o.key),
+                    &mut changes,
+                    idx + 1 < extra.len(),
+                );
+            }
+        },
+    );
+
     for (key, value) in changes {
         if !now.set(key, &value) {
             continue;
@@ -276,10 +320,12 @@ fn row(
     now: &Config,
     pending: bool,
     changes: &mut Vec<(&'static str, String)>,
+    divider: bool,
 ) {
     let value = now.get(o.key).unwrap_or_default();
     let id = ui.make_persistent_id(("hud-row", o.key));
-    crate::gamepage::menu_row(ui, id, o.label, pending, |ui, _hot| match &o.kind {
+    let badge = pending.then_some(("Unsaved", YELLOW));
+    crate::gamepage::menu_row(ui, id, o.label, o.help, badge, pending, |ui, _hot| match &o.kind {
         Kind::Choice(values) => {
             let name = |v: &str| {
                 values
@@ -289,7 +335,7 @@ fn row(
             };
             egui::ComboBox::from_id_salt(("hud", o.key))
                 .selected_text(name(&value))
-                .width(300.0)
+                .width(220.0)
                 .show_ui(ui, |ui| {
                     for (v, n) in *values {
                         let default = Config::default().get(o.key).as_deref() == Some(*v);
@@ -312,6 +358,10 @@ fn row(
                 .unwrap_or(("", 0, 100));
             let mut v: i32 = value.parse().unwrap_or(0);
             let speed = if most - least > 1000 { 2.0 } else { 0.5 };
+            let default = Config::default().get(o.key).unwrap_or_default();
+            if value != default && ui.add(theme::small("Reset")).clicked() {
+                changes.push((o.key, default));
+            }
             let r = ui.add(
                 egui::DragValue::new(&mut v)
                     .range(least..=most)
@@ -321,28 +371,15 @@ fn row(
             if r.changed() {
                 changes.push((o.key, v.to_string()));
             }
-            let default = Config::default().get(o.key).unwrap_or_default();
-            if value != default && ui.add(theme::small("default")).clicked() {
-                changes.push((o.key, default));
-            }
         }
         Kind::Switch => {
             let mut on = value == "1";
-            let word = if on { "on" } else { "off" };
+            let word = if on { "On" } else { "Off" };
             if ui.checkbox(&mut on, word).changed() {
                 changes.push((o.key, if on { "1" } else { "0" }.to_owned()));
             }
         }
         Kind::Warn => {
-            let mut auto = now.fps_warn.is_none();
-            if ui.checkbox(&mut auto, "auto (half the target)").changed() {
-                let v = if auto {
-                    "auto".to_owned()
-                } else {
-                    now.warn_fps().max(5).to_string()
-                };
-                changes.push((o.key, v));
-            }
             if let Some(mut v) = now.fps_warn
                 && ui
                     .add(egui::DragValue::new(&mut v).range(5..=1000).speed(0.5).suffix(" FPS"))
@@ -350,22 +387,39 @@ fn row(
             {
                 changes.push((o.key, v.to_string()));
             }
+            let mut auto = now.fps_warn.is_none();
+            if ui.checkbox(&mut auto, "Auto").changed() {
+                let v = if auto {
+                    "auto".to_owned()
+                } else {
+                    now.warn_fps().max(5).to_string()
+                };
+                changes.push((o.key, v));
+            }
         }
         Kind::Accent => accent(ui, o.key, now, changes),
         Kind::Widgets => {
             let shown = if now.preset == Preset::Custom {
-                "in use (custom preset)"
+                "active"
             } else {
-                "used by the custom preset"
+                "custom preset"
             };
-            ui.label(RichText::new(format!("{} widgets, {shown}", now.widgets.len())).color(MUTED));
+            ui.label(
+                RichText::new(format!("{} widgets ({shown})", now.widgets.len()))
+                    .size(12.5)
+                    .color(MUTED),
+            );
         }
     })
     .on_hover_text(format!("{} in menu_style.ini", o.key));
     if matches!(o.kind, Kind::Widgets) {
+        ui.add_space(4.0);
         widgets(ui, now, changes);
+        ui.add_space(4.0);
     }
-    crate::gamepage::row_help(ui, o.help);
+    if divider {
+        theme::row_line(ui);
+    }
 }
 
 /// The accent: the theme's, a named colour, or `#RRGGBB` typed in.

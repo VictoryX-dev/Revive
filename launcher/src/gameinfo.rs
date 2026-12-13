@@ -58,6 +58,7 @@ pub fn read(game_exe: &Path) -> GameInfo {
 }
 
 /// A Roman numeral's value (I to XXX), if `w` is one.
+#[allow(dead_code)]
 fn roman(w: &str) -> Option<u32> {
     let mut total = 0u32;
     let mut last = 0u32;
@@ -81,6 +82,7 @@ fn roman(w: &str) -> Option<u32> {
 /// The name short, as players say it: the initials of a name of three words or more, and a
 /// Roman numeral at its end as a number ("Big Space Racing Club IV" -> "BSRC 4"). A short
 /// name as it is.
+#[allow(dead_code)]
 pub fn short_name(name: &str) -> String {
     let words: Vec<&str> = name.split_whitespace().collect();
     let (words, number) = match words.split_last() {
