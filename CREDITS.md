@@ -47,7 +47,7 @@ which licence. Nothing listed here is presented as ReVIve's own.
 ## Fixes from larp-amd
 
 - **Project:** larp-amd, an AMD-focused fork of larp, https://github.com/iceboerg00/larp-amd,
-  maintained by **iceboerg00**; release `amd-4.6` (commit d9a350d).
+  maintained by **iceboerg00**; releases `amd-4.6` (commit d9a350d) through `amd-4.7.3` (commit 3b762b79).
 - **Licence:** GPL-3.0-or-later.
 - **What was taken** (cherry-picked onto the runtime above): black in-game phone photos (8116a80, from laranjeirajulianoo's pull request 393);
   render targets of a frame reset let go after a respawn or an upscaler change (88c323f,
@@ -56,7 +56,15 @@ which licence. Nothing listed here is presented as ReVIve's own.
   slices (ec87aa3, from Sasha's card-wait patch); small streaming categories keep their
   budget (part of 730235c, after oloStar1337's analysis); HDR luminance from the HDR display
   (877c2b3, sahilas-gif's pull request 235); PlayStation rumble slots (673008f, Yoshi-233);
-  button prompts' automatic choice (d9a350d); two shader decoder fixes (4385d73, 5f4426e).
+  button prompts' automatic choice (d9a350d); two shader decoder fixes (4385d73, 5f4426e);
+  from `amd-4.7`–`4.7.3`: AMD first-lane & non-uniform heap handle guards, inverted-branch
+  simplification, secondary sampler LOD bias & anisotropy floor (after SousaTrashBin/larp),
+  keep-display-on controller thread, AMD PCI generation detection & RX 6000/7000 glass prepass
+  (after vodka-rdna), pipeline hold stall watchdog, buffer-view heap pass echo suppression
+  (after larp-amd-refined), bucketed watch index and cached span snapshots, lock-free descriptor
+  slot ready key (after skuza-oss/vodka), RT unbuilt-structure dispatch drop and compaction
+  preservation across updates, decoded zlib RAM working-set cache, and transient Windows
+  DirectStorage read retries.
 - **Authors of the commits taken** (git authors and co-authors): larp-amd-fix,
   laranjeirajulianoo, oloStar1337, Yoshi-233 and the contributors named in each commit.
 
