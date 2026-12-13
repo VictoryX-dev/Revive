@@ -25,11 +25,11 @@ The repository contains two Cargo workspaces (`runtime/` and `launcher/`) plus t
 .\scripts\ci.ps1 -Step clippy             # cargo clippy, failing on warnings in gated packages
 .\scripts\ci.ps1 -Step test               # cargo test --workspace (CPU and WARP tests)
 .\scripts\ci.ps1 -Step test-diagnostics   # cargo test --workspace --all-features (one thread)
-.\scripts\ci.ps1 -Step launcher           # launcher build and tests
+.\scripts\ci.ps1 -Step launcher           # both launchers' builds and tests (launcher/, launcher-web/)
 .\scripts\check-restricted.ps1            # restricted-content scan (section 3)
 ```
 
-Or directly: `cargo test --workspace --locked` in `runtime/`, and `cargo test --locked` in `launcher/`.
+Or directly: `cargo test --workspace --locked` in `runtime/`, and `cargo test --locked` in `launcher/` and `launcher-web/`.
 
 ### Required CI jobs & speed optimizations
 
@@ -66,7 +66,7 @@ Tests that render on Direct3D 12's software adapter (WARP) run in normal `cargo 
 
 1. `scripts\ci.ps1 -Step fmt` and `-Step clippy` pass (and touched files are `cargo fmt` clean).
 2. `scripts\ci.ps1 -Step test` and `-Step test-diagnostics` pass (or `cargo test` for touched crates).
-3. `scripts\ci.ps1 -Step launcher` passes if you touched `launcher/` or `runtime/crates/vx-game/src/settings.rs`.
+3. `scripts\ci.ps1 -Step launcher` passes if you touched `launcher/`, `launcher-web/` or `runtime/crates/vx-game/src/settings.rs`.
 4. `scripts\check-restricted.ps1` passes with zero failing hits.
 
 ---

@@ -78,14 +78,14 @@ jobs:
           LAUNCHER=false
           PACKAGE=false
 
-          if echo "$FILES" | grep -qE '(\.rs$|rustfmt\.toml$|^runtime/Cargo\.toml$|^launcher/Cargo\.toml$|^runtime/rust-toolchain\.toml$)'; then
+          if echo "$FILES" | grep -qE '(\.rs$|rustfmt\.toml$|^runtime/Cargo\.toml$|^launcher/Cargo\.toml$|^launcher-web/Cargo\.toml$|^runtime/rust-toolchain\.toml$)'; then
             FMT=true
           fi
           if echo "$FILES" | grep -qE '^runtime/'; then
             RUNTIME=true
             PACKAGE=true
           fi
-          if echo "$FILES" | grep -qE '^(launcher/|runtime/crates/vx-game/src/settings\.rs$|runtime/rust-toolchain\.toml$)'; then
+          if echo "$FILES" | grep -qE '^(launcher/|launcher-web/|runtime/crates/vx-game/src/settings\.rs$|runtime/crates/vx-gpu/src/overlay/hud/config\.rs$|runtime/rust-toolchain\.toml$)'; then
             LAUNCHER=true
             PACKAGE=true
           fi
@@ -318,10 +318,10 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - name: Skip when launcher/ did not change
+      - name: Skip when launcher/ and launcher-web/ did not change
         if: needs.changes.outputs.launcher != 'true'
         shell: powershell
-        run: Write-Host "No launcher/ files changed in this PR."
+        run: Write-Host "No launcher/ or launcher-web/ files changed in this PR."
       - uses: actions/checkout@v5
         if: needs.changes.outputs.launcher == 'true'
         with:
@@ -340,11 +340,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: needs.changes.outputs.launcher == 'true'
         with:
-          workspaces: launcher -> target
-          shared-key: launcher-v2
+          workspaces: |
+            launcher -> target
+            launcher-web -> target
+          shared-key: launcher-v3
           cache-on-failure: true
           save-if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
-      - name: Build and test the launcher
+      - name: Build and test both launchers
         if: needs.changes.outputs.launcher == 'true'
         shell: powershell
         run: ./scripts/ci.ps1 -Step launcher
