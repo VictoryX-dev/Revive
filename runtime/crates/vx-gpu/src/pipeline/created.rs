@@ -1901,7 +1901,7 @@ mod seed_tests {
         let w_start = Instant::now();
         for &(container, ref full_hash) in &cache_sample {
             let _ = cache.get_or_translate(
-                false,
+                crate::shader_cache::VARIANT_NORMAL,
                 build_id,
                 vx_shader::emit::host_uses_wave32(),
                 vx_shader::emit::differs_by_diagnostics(container),
@@ -1926,7 +1926,7 @@ mod seed_tests {
         let r_start = Instant::now();
         for &(container, ref full_hash) in &cache_sample {
             let _ = reopened.get_or_translate(
-                false,
+                crate::shader_cache::VARIANT_NORMAL,
                 build_id,
                 vx_shader::emit::host_uses_wave32(),
                 vx_shader::emit::differs_by_diagnostics(container),

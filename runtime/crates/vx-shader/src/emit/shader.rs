@@ -103,6 +103,20 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// of them.
 pub const SLOT_TABLES: u8 = 252;
 
+/// `t<SLOT_DIRECT_BASE + k>` in [`ROOT_CBV_SPACE`]: a root SRV the host
+/// binds at the constants of a table's constant view the shader reads only
+/// at offsets fixed in its code (`emit::DirectConstant`), in place of
+/// that view's dword in the lists ([`SLOT_TABLES`]).
+/// Ported from `larpcity/larp` PR #3458 (GPL-3.0-or-later).
+pub const SLOT_DIRECT_BASE: u8 = 128;
+/// How many [`SLOT_DIRECT_BASE`] slots a shader may take.
+pub const MAX_DIRECT_SLOTS: u8 = 16;
+
+/// Whether root SRV `slot` is a table constant view's ([`SLOT_DIRECT_BASE`]).
+pub const fn is_direct_constant_slot(slot: u8) -> bool {
+    slot >= SLOT_DIRECT_BASE && slot < SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS
+}
+
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its constants lie in title memory the card reads in place.
 pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
@@ -239,6 +253,8 @@ pub(crate) mod flags {
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    /// Native SM 6.2 16-bit types: `LowPrecisionPresent` (bit 5) + `UseNativeLowPrecision` (bit 23).
+    pub const NATIVE_LOW_PRECISION: u64 = (1 << 5) | (1 << 23);
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -755,7 +771,13 @@ impl Shader {
             && !super::lower::in_lane_pairs()
         {
             self.flags |= flags::WAVE_OPS;
-            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, self.t.i32, 118, &[index])
+            let first = self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, self.t.i32, 118, &[index]);
+            // Pin for `fold_uniform_wave_reads` so AMD's `amdxc64` scalarization stays intact
+            // (`Androtim/MiniXS` #660 guard).
+            if let V::Inst(id) = first {
+                self.m.pinned_wave_reads.insert(id);
+            }
+            first
         } else {
             index
         };
@@ -855,7 +877,17 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_observing(|_| {})
+    }
+
+    /// As `finish`, observing the cleaned module before metadata/DXIL emission.
+    #[cfg(test)]
+    pub(super) fn finish_with(self, inspect: impl FnOnce(&Self)) -> Vec<u8> {
+        self.finish_observing(inspect)
+    }
+
+    fn finish_observing(mut self, inspect: impl FnOnce(&Self)) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -892,6 +924,7 @@ impl Shader {
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (flags::NATIVE_LOW_PRECISION, used.native_low_precision),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -902,6 +935,8 @@ impl Shader {
                 }
             }
         }
+        inspect(&self);
+        self.m.native_low_precision = self.flags & flags::NATIVE_LOW_PRECISION != 0;
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1254,6 +1289,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;

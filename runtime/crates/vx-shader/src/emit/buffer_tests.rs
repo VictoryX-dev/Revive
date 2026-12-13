@@ -138,14 +138,14 @@ mod gpu {
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, None, |_| {})
+        build_cs_full(body, heap, test_cs_io([1, 1, 1]), false, false, None, |_| {})
     }
 
     /// [`build_cs`] for `threads`, a wave64 program with `wave64`; `emitted`: through
     /// [`super::super::emit`] (its retries included, such as taking per-lane branches
     /// wave-wide), else lowered once.
     fn build_cs_with(body: &[u32], heap: bool, threads: [u32; 3], wave64: bool, emitted: bool) -> HostShader {
-        build_cs_full(body, heap, threads, wave64, emitted, None, |_| {})
+        build_cs_full(body, heap, test_cs_io(threads), wave64, emitted, None, |_| {})
     }
 
     fn build_cs_with_table_entry(
@@ -154,16 +154,30 @@ mod gpu {
         extra_uav: Option<u32>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, check)
+        build_cs_full(
+            body,
+            heap,
+            test_cs_io([1, 1, 1]),
+            false,
+            false,
+            extra_uav.map(|d| (d, ResourceType::Uav)),
+            check,
+        )
+    }
+
+    // A barrier can order global memory without using LDS. Only fixtures
+    // accessing shared memory should request it in COMPUTE_PGM_RSRC2.
+    fn test_cs_io(threads: [u32; 3]) -> ComputeIo {
+        ComputeIo { rsrc2: 5 << 1, threads } // user SGPRs s0..s4
     }
 
     fn build_cs_full(
         body: &[u32],
         heap: bool,
-        threads: [u32; 3],
+        compute: ComputeIo,
         wave64: bool,
         emitted: bool,
-        extra_uav: Option<u32>,
+        extra: Option<(u32, ResourceType)>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
@@ -206,14 +220,11 @@ mod gpu {
                 user_data: 4,
                 slot: 1,
             }],
-            io: StageIo::Cs(ComputeIo {
-                rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
-                threads,
-            }),
+            io: StageIo::Cs(compute),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        if let Some(table_offset_dwords) = extra_uav {
-            native.used.push(UsedResource { table_offset_dwords, ..native.used[0] });
+        if let Some((table_offset_dwords, kind)) = extra {
+            native.used.push(UsedResource { table_offset_dwords, kind, ..native.used[0] });
         }
         if heap {
             native.layout.push(RootParam {
@@ -225,8 +236,8 @@ mod gpu {
                 slot: 2,
             });
             native.io = StageIo::Cs(ComputeIo {
-                rsrc2: 8 << 1, // 8 user SGPRs: s0..s7
-                threads,
+                rsrc2: (compute.rsrc2 & !(0x1f << 1)) | (8 << 1), // user SGPRs s0..s7
+                ..compute
             });
         }
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
@@ -270,6 +281,7 @@ mod gpu {
             lds_meetings: l.lds_meetings,
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
+            direct_constants: l.direct_constants,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -439,7 +451,8 @@ mod gpu {
             let list: ID3D12GraphicsCommandList = device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                 .map_err(|e| e.to_string())?;
-            let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let target_words = words_u64.max(64);
+            let target = buffer(device, 4 * target_words, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
             let back = buffer(device, 4 * words_u64 * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             let heap: ID3D12DescriptorHeap = device
@@ -456,7 +469,7 @@ mod gpu {
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_UAV {
                         FirstElement: 0,
-                        NumElements: 64,
+                        NumElements: target_words as u32,
                         Flags: D3D12_BUFFER_UAV_FLAG_RAW,
                         ..Default::default()
                     },
@@ -803,6 +816,28 @@ mod gpu {
         0x8000_0000 | 0x11 << 23 | EXEC_LO << 16 | s << 8 | EXEC_LO
     }
 
+    /// Available D3D12 hosts (hardware and WARP) whose wave ops support `width` lanes.
+    fn wave_hosts(width: u32) -> Vec<(&'static str, Host)> {
+        let mut out = Vec::new();
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = device(warp) else { continue };
+            let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            // SAFETY: plain feature query with a valid out pointer.
+            let ok = unsafe {
+                host.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS1,
+                    (&raw mut opts1).cast(),
+                    size_of_val(&opts1) as u32,
+                )
+            }
+            .is_ok();
+            if ok && opts1.WaveOps.as_bool() && opts1.WaveLaneCountMin <= width && opts1.WaveLaneCountMax >= width {
+                out.push((label, host));
+            }
+        }
+        out
+    }
+
     /// The heap handles (`(sampler, nonuniform)`) that translating `body` (a wave64 program
     /// with `wave64`) in a group of `threads` as `emit` does makes, and how many branches it
     /// took wave-wide. `host_wave32`: on a host whose widest wave is 32 lanes.
@@ -950,6 +985,13 @@ mod gpu {
     /// `v0` through `s[12:15]`. It exports nothing. Translated as `emit` does, and validated
     /// where `dxil.dll` is. The heap handles it made.
     fn mesh_handles_of(body: &[u32]) -> Vec<(bool, bool)> {
+        let handles = mesh_translated(body).1;
+        assert!(!handles.is_empty(), "no heap handle made");
+        handles
+    }
+
+    /// [`mesh_handles_of`]'s program, translated, and the heap handles it made.
+    fn mesh_translated(body: &[u32]) -> (HostShader, Vec<(bool, bool)>) {
         let mut words = vec![s_mov_b32(9, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(12, 8));
         // v_mbcnt_lo_u32_b32 v0, -1, 0
@@ -1005,8 +1047,7 @@ mod gpu {
             v.validate(&mut copy).expect("DXIL validation failed");
         }
         let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
-        assert!(!handles.is_empty(), "no heap handle made");
-        handles
+        (shader, handles)
     }
 
     /// [`per_lane_skip`] in a mesh program (the descriptor `s[12:15]`, loaded again in the
@@ -1726,7 +1767,7 @@ mod gpu {
             }
             let mut counts = (0, 0);
             let (shader, ops) = super::super::shader::recording(|| {
-                build_cs_full(&body, false, [1, 1, 1], wave64, false, None, |l| counts = l.blocks_and_phis)
+                build_cs_full(&body, false, test_cs_io([1, 1, 1]), wave64, false, None, |l| counts = l.blocks_and_phis)
             });
             let sites = ops.iter().filter(|op| *op == "atomicCompareExchange.i32").count();
             assert_eq!(sites, if separate { 5 } else { 1 });
@@ -1761,5 +1802,279 @@ mod gpu {
             }
             assert!(ran > 0, "neither hardware D3D12 nor WARP ran");
         }
+    }
+
+    // --- larp#5590: v_dot4_i32_i8 & v_dot4c_i32_i8 ---
+
+    /// The console's integer dot product of four signed bytes: `acc` plus the
+    /// products of the bytes of `a` and `b`, wrapping at 32 bits.
+    fn dot4_i8_reference(a: u32, b: u32, acc: u32) -> u32 {
+        let byte = |x: u32, i: u32| i32::from((x >> (8 * i)) as u8 as i8);
+        (0..4).fold(acc as i32, |s, i| s.wrapping_add(byte(a, i) * byte(b, i))) as u32
+    }
+
+    #[test]
+    fn integer_dot4_adds_signed_byte_products_with_wraparound() {
+        let dot4c = build_valu_cs(&[vop1(0x001, 0, vgpr(3)), 0x1A00_0501]);
+        let dot4 = build_valu_cs(&[0xCC16_4000, 0x1C0E_0501]);
+        let swapped = build_valu_cs(&[0xCC16_5000, 0x0C0E_0501]);
+        let low_twice = build_valu_cs(&[0xCC16_4000, 0x0C0E_0501]);
+        let cases: &[[u32; 4]] = &[
+            [0x0102_0304, 0x0506_0708, 10, 0],
+            [0x80FF_7F01, 0x80FF_7F01, 0, 0],
+            [0x7F7F_7F7F, 0x7F7F_7F7F, 0x7FFF_FFFF, 0],
+            [0x8080_8080, 0x7F7F_7F7F, 5, 0],
+            [0x12F3_C47A, 0xE5D6_0B91, 0xFFFF_FF00, 0],
+            [0x8080_8080, 0x8080_8080, 0, 0],
+            [0x8080_8080, 0x8080_8080, 0x7FFF_FFFF, 0],
+            [0x8000_0080, 0x80FF_8001, 0xFFFF_0000, 0],
+        ];
+        let shaders: [(&str, &HostShader, fn(u32) -> u32); 4] = [
+            ("v_dot4c_i32_i8", &dot4c, |b| b),
+            ("v_dot4_i32_i8", &dot4, |b| b),
+            ("v_dot4_i32_i8 swapped", &swapped, |b| b.rotate_left(16)),
+            ("v_dot4_i32_i8 low twice", &low_twice, |b| b & 0xFFFF | b << 16),
+        ];
+        for (label, shader, src1) in shaders {
+            run_cases(shader, cases, |backend, [a, b, acc, _], got| {
+                let want = dot4_i8_reference(a, src1(b), acc);
+                assert_eq!(
+                    got, want,
+                    "{backend}: {label}({a:#010x}, {b:#010x}, {acc:#010x}) = {got:#010x}, want {want:#010x}",
+                );
+            });
+        }
+    }
+
+    // --- larp#4114: EXECZ scalar joins & entry barrier participation ---
+
+    #[test]
+    fn entry_barrier_then_scalar_join_is_not_a_loop() {
+        let words = [
+            v_cmp_eq_v0(0), s_and_saveexec_vcc64(20), s_cbranch_execz(1),
+            S_BARRIER, s_or_exec64(20), s_mov_b32(16, 129), v_cmp_eq_v0(32),
+            s_and_saveexec_vcc64(20), s_cbranch_execz(1), s_mov_b32(16, 130),
+            s_or_exec64(20), vop1(1, 0, 16),
+        ];
+        let code = words.iter().copied().chain([S_ENDPGM]).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let p = ir::build(&code, true, 8).unwrap();
+        let mut rewritten = ir::reconverge_entry_barrier(&p).unwrap();
+        let st = structure::structure(&rewritten).unwrap();
+        let wide = lower::escaping_execz_branches(&rewritten, &st);
+        assert_eq!(wide.len(), 1);
+        assert!(!lower::unsafe_scalar_widening(&rewritten, &wide));
+        let end = rewritten.blocks.iter_mut().find(|b| b.exit == ir::Exit::End).unwrap();
+        end.exit = ir::Exit::Jump(0);
+        assert!(lower::unsafe_scalar_widening(&rewritten, &wide));
+        for wave32 in [true, false] {
+            let was = lower::TEST_HOST_WAVE32.replace(Some(wave32));
+            build_cs_with(&words, false, [128, 1, 1], true, true);
+            lower::TEST_HOST_WAVE32.set(was);
+        }
+    }
+
+    #[test]
+    fn non_entry_scalar_join_cannot_widen_over_a_group_barrier() {
+        let words = [
+            s_mov_b32(16, 129), 0xbf06_8000, 0xbf84_0001, vop1(1, 2, 128),
+            v_cmp_eq_v0(0), s_and_saveexec_vcc64(20), s_cbranch_execz(2),
+            s_mov_b32(16, 130), S_BARRIER, s_or_exec64(20), vop1(1, 5, 16), S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo { threads: [128, 1, 1], rsrc2: 1 << 15 }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let p = ir::build(&native.code, true, 8).unwrap();
+        assert!(ir::reconverge_entry_barrier(&p).is_none());
+        let st = structure::structure(&p).unwrap();
+        let wide = lower::escaping_execz_branches(&p, &st);
+        assert_eq!(wide.len(), 1);
+        assert!(!wide.contains(&0));
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        for host_wave32 in [true, false] {
+            let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let result = super::super::emit(&c, &native, &p, &st, &io, &res);
+            lower::TEST_HOST_WAVE32.set(was);
+            assert!(
+                matches!(result, Err(crate::ShaderError::Unsupported { what: "a wave-wide EXECZ branch can bypass a group barrier", .. })),
+                "host_wave32={host_wave32}: {:?}",
+                result.err()
+            );
+        }
+    }
+
+    #[test]
+    fn single_guard_scalar_and_barrier_preserve_both_wave_decisions() {
+        let body = [
+            s_mov_b32(16, 129), v_cmp_eq_v0(32), s_and_saveexec_vcc64(20), s_cbranch_execz(2),
+            s_mov_b32(16, 130), S_BARRIER, s_or_exec64(20), vop1(1, 0, 16),
+        ];
+        for host_wave32 in [true, false] {
+            let (_, widened) = translated(&body, 128, true, host_wave32);
+            assert_eq!(widened, 2, "host_wave32={host_wave32}");
+        }
+    }
+
+    #[test]
+    fn execz_scalar_and_group_barrier_readback() {
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for width in [32, 64] {
+            let hosts = wave_hosts(width);
+            if hosts.is_empty() {
+                eprintln!("EXECZ readback skipped: no D3D12 adapter supporting wave{width}");
+                continue;
+            }
+            let previous = lower::TEST_HOST_WAVE32.replace(Some(width == 32));
+            for (adapter, host) in hosts {
+                for (selected, barrier) in [0, 32, 64, 255].into_iter().flat_map(|lane| [(lane, false), (lane, true)]) {
+                    let compare = if selected == 255 { 0x7d84_00c1 } else { v_cmp_eq_v0(selected) };
+                    let mut words = vec![
+                        s_mov_b32(16, 129), compare, s_and_saveexec_vcc64(20),
+                        s_cbranch_execz(1 + u32::from(barrier)), s_mov_b32(16, 130),
+                    ];
+                    if barrier {
+                        words.push(S_BARRIER);
+                    }
+                    words.extend([s_or_exec64(20), vop1(1, 5, 16), 0x340c_0082]);
+                    let mut store = mubuf(0x1c, 5, 6, 8, false, 4);
+                    store[0] |= 1 << 12;
+                    words.extend(store);
+                    let shader = build_cs_with(&words, false, [128, 1, 1], true, true);
+                    let result = run_words(&host, &shader, &[[0; 4]], None, 129).unwrap();
+                    for lane in 0..128 {
+                        assert_eq!(
+                            result[lane + 1],
+                            if lane as u32 / 64 == selected / 64 { 2 } else { 1 },
+                            "{adapter} {width} selected {selected} barrier {barrier} lane {lane}"
+                        );
+                    }
+                }
+                let mut body = vec![
+                    0x340c_0082, 0x3a0e_00c0, 0x340e_0e82, 0xd834_0000, 0x0000_0006, 0x360a_0081, 0x7d84_0a80,
+                    s_and_saveexec_vcc64(20), s_cbranch_execz(1), S_BARRIER, s_or_exec64(20), 0xd8d8_0000, 0x0500_0007, 0xbf8c_c07f,
+                ];
+                let mut store = mubuf(0x1c, 5, 6, 8, false, 4);
+                store[0] |= 1 << 12;
+                body.extend(store);
+                let mut compute = test_cs_io([128, 1, 1]);
+                compute.rsrc2 |= 1 << 15; // 128 LDS dwords for the cross-wave exchange
+                let shader = build_cs_full(&body, false, compute, true, true, None, |_| {});
+                let result = run_words(&host, &shader, &[[0; 4]], None, 129).unwrap();
+                for lane in 0..128 {
+                    assert_eq!(result[lane + 1], (lane ^ 64) as u32, "{adapter} {width} lane {lane}");
+                }
+                eprintln!("EXECZ scalar and group barrier readbacks passed: {adapter}, wave{width} target");
+            }
+            lower::TEST_HOST_WAVE32.set(previous);
+        }
+    }
+
+    // --- larp#3458: DirectConstant promotion ---
+
+    const fn smem(op: u8, dst: u8, base: u8, offset: u32, soffset: u8) -> [u32; 2] {
+        [0x3D << 26 | (op as u32) << 18 | (dst as u32) << 6 | (base as u32 >> 1), (soffset as u32) << 25 | (offset & 0x1F_FFFF)]
+    }
+    const S_LOAD_DWORDX4: u8 = 0x02;
+    const S_BUFFER_LOAD_DWORD: u8 = 0x08;
+    const S_BUFFER_LOAD_DWORDX4: u8 = 0x0A;
+    const NO_SOFFSET: u8 = 125;
+
+    fn constants_cs(body: &[u32]) -> (HostShader, usize) {
+        super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+        let shader = build_cs_full(body, false, test_cs_io([1, 1, 1]), false, true, Some((8, ResourceType::Cbv)), |_| {});
+        (shader, super::super::shader::HEAP_HANDLES.with(|h| h.take()).len())
+    }
+
+    fn root_dwords(s: &HostShader) -> u32 {
+        let srvs: u32 = s.root_srvs.iter().map(|&r| if r == super::super::SLOT_TABLES { 1 } else { 2 }).sum();
+        s.user_data_dwords() + srvs + 2 * (s.root_cbvs.len() + s.root_uavs.len()) as u32
+    }
+
+    #[test]
+    fn a_constant_view_read_at_fixed_offsets_is_a_root_srv_of_its_own() {
+        use super::super::{DirectConstant, SLOT_DIRECT_BASE};
+        let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
+        body.extend(smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET));
+        body.push(vop1(0x001, 0, sgpr(17)));
+        let (shader, handles) = constants_cs(&body);
+        assert_eq!(
+            shader.direct_constants,
+            [DirectConstant { root_slot: SLOT_DIRECT_BASE, table_param: 1, entry: 1, end: 32 }]
+        );
+        assert!(shader.root_srvs.contains(&SLOT_DIRECT_BASE), "{:?}", shader.root_srvs);
+        assert_eq!(handles, 1, "the stored-to view's heap handle alone");
+        let (lists, handles) = lower::with_lists(|| constants_cs(&body));
+        assert!(lists.direct_constants.is_empty() && !lists.root_srvs.contains(&SLOT_DIRECT_BASE));
+        assert_eq!(handles, 2);
+        let (quad, handles) = lower::with_quad_mask(|| constants_cs(&body));
+        assert!(quad.direct_constants.is_empty() && !quad.root_srvs.contains(&SLOT_DIRECT_BASE));
+        assert_eq!(handles, 2);
+    }
+
+    #[test]
+    fn a_constant_view_read_otherwise_stays_in_the_lists() {
+        let load = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET);
+        let computed = [&load[..], &smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 0, 0), &[vop1(0x001, 0, sgpr(17))]].concat();
+        let as_buffer = [&load[..], &smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET), &mubuf(0x0C, 0, 0, 12, false, 0)].concat();
+        let picked = [
+            &load[..],
+            &smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET),
+            &[0x8000_0000 | 0x1E << 23 | 7 << 16 | 133 << 8],
+            &smem(S_LOAD_DWORDX4, 20, 4, 0, 7),
+            &smem(S_BUFFER_LOAD_DWORD, 24, 20, 0, NO_SOFFSET),
+            &[vop1(0x001, 0, sgpr(24))],
+        ]
+        .concat();
+        for (what, body) in [("computed", computed), ("as a buffer", as_buffer), ("picked", picked)] {
+            let (shader, handles) = constants_cs(&body);
+            assert!(shader.direct_constants.is_empty(), "{what}: {:?}", shader.direct_constants);
+            assert!(!shader.root_srvs.iter().any(|&s| super::super::is_direct_constant_slot(s)), "{what}");
+            assert!(handles >= 2, "{what}: the view's heap handle too");
+        }
+    }
+
+    #[test]
+    fn a_root_srv_view_found_read_otherwise_goes_back_to_the_lists() {
+        let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
+        body.extend(smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET));
+        body.extend(mubuf(0x0C, 0, 0, 12, false, 0));
+        lower::direct::FORCED_DIRECT.set(Some(((1, 1), 32, 1)));
+        let (shader, handles) = constants_cs(&body);
+        assert_eq!(lower::direct::FORCED_DIRECT.take(), None, "taken");
+        assert!(shader.direct_constants.is_empty(), "{:?}", shader.direct_constants);
+        assert!(!shader.root_srvs.iter().any(|&s| super::super::is_direct_constant_slot(s)));
+        assert!(handles >= 2);
+    }
+
+    #[test]
+    fn root_srvs_of_constant_views_keep_within_the_stages_budget() {
+        let views = |table: u8| {
+            let mut body = Vec::new();
+            for entry in 1..=16u32 {
+                body.extend(smem(S_LOAD_DWORDX4, 16, table, 32 * entry, NO_SOFFSET));
+                for k in 0..entry.saturating_sub(13).max(1) {
+                    body.extend(smem(S_BUFFER_LOAD_DWORD, 20 + k as u8, 16, 4 * k, NO_SOFFSET));
+                }
+            }
+            body
+        };
+        let order = |s: &HostShader| s.direct_constants.iter().map(|d| (d.root_slot, d.entry)).collect::<Vec<_>>();
+        let (mesh, _) = mesh_translated(&views(8));
+        let kept = mesh.direct_constants.len();
+        assert!((3..16).contains(&kept), "{:?}", order(&mesh));
+        assert!(root_dwords(&mesh) <= 30, "{} dwords: {:?}", root_dwords(&mesh), order(&mesh));
+        let want: Vec<(u8, u32)> =
+            [16, 15].into_iter().chain(1..).take(kept).enumerate().map(|(k, e)| (128 + k as u8, e)).collect();
+        assert_eq!(order(&mesh), want);
+        let compute = build_cs_full(&views(4), false, test_cs_io([1, 1, 1]), false, true, None, |_| {});
+        assert_eq!(compute.direct_constants.len(), 16, "{:?}", order(&compute));
+        assert!(root_dwords(&compute) <= 56, "{} dwords", root_dwords(&compute));
     }
 }

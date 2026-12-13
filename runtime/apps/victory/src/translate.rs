@@ -195,6 +195,9 @@ pub fn run(
     if let Some(n) = host_max_wave_from_env(std::env::var("VICTORYX_HOST_MAX_WAVE").ok().as_deref()) {
         vx_shader::emit::set_host_max_wave(n);
     }
+    vx_shader::emit::set_host_uses_native_f16(
+        vx_shader::emit::host_native_f16_override() == Some(true),
+    );
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
