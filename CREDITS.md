@@ -72,7 +72,6 @@ which licence. Nothing listed here is presented as ReVIve's own.
   Only the cases exact under every denormal mode were taken; tequila's `host_fast` cases
   were left out. Each ported function says so in its doc comment.
 
-
 ## Projects larp builds on (as larp credits them)
 
 | Project | Licence | What |
