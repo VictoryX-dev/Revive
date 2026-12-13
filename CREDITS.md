@@ -74,7 +74,10 @@ which licence. Nothing listed here is presented as ReVIve's own.
   buffers and arenas, host-copy heaps and their slack, warm upload spare heaps and spare
   scratch chunks, write-back L0 heaps counted as card memory, and a 512 MiB ceiling on the
   kept mip levels (the target-based limit is already at most 512 MiB, so it is an explicit
-  safety cap). Each ported function says so in its doc comment.
+  safety cap); the SIMD copy that writes only the changed bytes (`diff_copy_wb`), the direct
+  uploads of buffer objects' and taken rings' copies in write-back L0 or `GPU_UPLOAD`
+  memory, the packing of those copies in copy heaps, and the write watch's skip of pages not
+  written since a direct copy's last update. Each ported function says so in its doc comment.
 
 ## Projects larp builds on (as larp credits them)
 
