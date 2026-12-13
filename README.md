@@ -8,16 +8,16 @@
 
 **Native execution. Accurate rendering. Modern performance.**
 
-![Rust](https://img.shields.io/badge/Rust-1.98.1%20(Edition%202024)-FF1A27?style=for-the-badge&logo=rust&logoColor=white)
-![Direct3D 12](https://img.shields.io/badge/Graphics-Direct3D%2012-FF1A27?style=for-the-badge)
-![Windows](https://img.shields.io/badge/Platform-Windows%20x64-FF1A27?style=for-the-badge)
+![Rust](https://img.shields.io/badge/Rust-1.98.1%20(Edition%202024)-F42A42?style=for-the-badge&logo=rust&logoColor=white)
+![Direct3D 12](https://img.shields.io/badge/Graphics-Direct3D%2012-F42A42?style=for-the-badge)
+![Windows](https://img.shields.io/badge/Platform-Windows%20x64-F42A42?style=for-the-badge)
 ![Status](https://img.shields.io/badge/Status-Experimental-F59E0B?style=for-the-badge)
 ![Contributions](https://img.shields.io/badge/Contributions-Welcome-22A06B?style=for-the-badge)
 
-[![GitHub stars](https://img.shields.io/github/stars/VictoryX-dev/Revive?style=for-the-badge&logo=github&color=FF1A27)](https://github.com/VictoryX-dev/Revive/stargazers)
-[![Releases](https://img.shields.io/github/v/release/VictoryX-dev/Revive?include_prereleases&style=for-the-badge&logo=github&color=FF1A27)](https://github.com/VictoryX-dev/Revive/releases)
-[![Fluxer](https://img.shields.io/badge/Fluxer-Join%20the%20ReVIve%20community-FF1A27?style=for-the-badge)](https://fluxer.gg/yTRJDFQ7)
-[![Telegram](https://img.shields.io/badge/Telegram-Join%20the%20ReVIve%20channel-FF1A27?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/victoryx_updates)
+[![GitHub stars](https://img.shields.io/github/stars/VictoryX-dev/Revive?style=for-the-badge&logo=github&color=F42A42)](https://github.com/VictoryX-dev/Revive/stargazers)
+[![Releases](https://img.shields.io/github/v/release/VictoryX-dev/Revive?include_prereleases&style=for-the-badge&logo=github&color=F42A42)](https://github.com/VictoryX-dev/Revive/releases)
+[![Fluxer](https://img.shields.io/badge/Fluxer-Join%20the%20ReVIve%20community-F42A42?style=for-the-badge)](https://fluxer.gg/yTRJDFQ7)
+[![Telegram](https://img.shields.io/badge/Telegram-Join%20the%20ReVIve%20channel-F42A42?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/victoryx_updates)
 
 ### Join the community & get new builds first: **[Fluxer (`fluxer.gg/yTRJDFQ7`)](https://fluxer.gg/yTRJDFQ7)** · **[Telegram (`t.me/victoryx_updates`)](https://t.me/victoryx_updates)**
 

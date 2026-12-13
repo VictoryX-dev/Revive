@@ -3,19 +3,19 @@
 # the game without a commit. Not for sharing or definitive benchmarks: those are
 # scripts\package.ps1's (thin LTO, one codegen unit, the exact source).
 #
-#   scripts\dev-build.ps1                 # dist\dev        (runtime + launcher)
+#   scripts\dev-build.ps1                 # dist\dev        (runtime + launcher, launcher-web's revive.exe)
 #   scripts\dev-build.ps1 -Diag           # dist\dev-diag   (--features diagnostics)
 #
 # What it does:
 # - builds `victory` (revive-runtime.exe) with `--profile fast` (or `diag` with -Diag; each has its
 #   own folder under cargo's target directory, so switching does not evict the
-#   other), and the launcher (`cargo build --release`: a no-op when it did not
-#   change); CARGO_TARGET_DIR and [build] target-dir are honoured;
+#   other), and the launcher (launcher-web, the one the packages ship: `cargo build --release`:
+#   a no-op when it did not change); CARGO_TARGET_DIR and [build] target-dir are honoured;
 # - fails, and leaves no runnable revive-runtime.exe in the folder, when a binary is
 #   missing or the runtime does not say it was built as this build
 #   (`revive-runtime build-info`: commit label, profile, features);
 # - names the build after the source it was built from: `dev <hash>` or
-#   `dev <hash>-dirty` (uncommitted changes under runtime\ or launcher\), shown
+#   `dev <hash>-dirty` (uncommitted changes under runtime\, launcher\ or launcher-web\), shown
 #   in the overlay and the log (runinfo), and written to BUILD.txt;
 # - copies into the folder only files that differ (by size and content);
 #   FidelityFX and D3D12 Agility SDK DLLs only when missing or different, so
@@ -56,7 +56,7 @@ New-Item -ItemType Directory -Force $Out, "$Out\fidelityfx", "$Out\D3D12" | Out-
 
 # What the build is made from.
 $hash = git rev-parse --short HEAD
-$dirty = [bool](git status --porcelain --untracked-files=normal -- runtime launcher)
+$dirty = [bool](git status --porcelain --untracked-files=normal -- runtime launcher launcher-web)
 $label = "$hash$(if ($dirty) { '-dirty' })$(if ($Diag) { '-diag' })"
 # The overlay's build line: only apps\victory reads these (runinfo is told at
 # start), so a new label relinks the executable and recompiles nothing else.
@@ -77,7 +77,7 @@ $code = $LASTEXITCODE
 Pop-Location
 if ($code -ne 0) { Fail "runtime build failed (profile $cargoProfile)" }
 if (-not $NoLauncher) {
-    Push-Location launcher
+    Push-Location launcher-web
     cmd /c 'cargo build --release 2>&1'
     $code = $LASTEXITCODE
     Pop-Location
@@ -110,7 +110,7 @@ function Get-TargetDir([string]$workspace) {
 }
 $built = Join-Path (Get-TargetDir 'runtime') $cargoProfile
 $runtimeExe = Join-Path $built 'revive-runtime.exe'
-$launcherExe = Join-Path (Get-TargetDir 'launcher') 'release\revive.exe'
+$launcherExe = Join-Path (Get-TargetDir 'launcher-web') 'release\revive.exe'
 foreach ($e in @($runtimeExe, (Join-Path $built 'revive-runtime.pdb')) + $(if ($NoLauncher) { @() } else { @($launcherExe) })) {
     if (-not (Test-Path $e)) { Fail "the build left no $e" }
 }
@@ -163,7 +163,7 @@ if (Test-Path $core) {
 $exeHash = (Get-FileHash (Join-Path $Out 'revive-runtime.exe')).Hash.Substring(0, 12)
 $info = @(
     "Project ReVIve development build: dev $label"
-    "source       $(git rev-parse HEAD)$(if ($dirty) { ' with uncommitted changes under runtime\ or launcher\' })"
+    "source       $(git rev-parse HEAD)$(if ($dirty) { ' with uncommitted changes under runtime\, launcher\ or launcher-web\' })"
     "profile      $cargoProfile$(if ($Diag) { ' (--features diagnostics)' })"
     "built        $(Get-Date -Format s)"
     "revive-runtime.exe sha256 $exeHash..."

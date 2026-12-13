@@ -7,7 +7,7 @@
 
 </div>
 
-This guide covers building the runtime (`runtime/`, `revive-runtime.exe`), the desktop launcher (`launcher/`, `revive.exe`), the compiled replacement shaders, and release packages (`.msi` installer and `.zip` archives) on Windows.
+This guide covers building the runtime (`runtime/`, `revive-runtime.exe`), the desktop launcher (`launcher-web/`, `revive.exe`; the egui launcher in `launcher/` is kept as a fallback and not shipped), the compiled replacement shaders, and release packages (`.msi` installer and `.zip` archives) on Windows.
 
 ---
 
@@ -30,9 +30,10 @@ This guide covers building the runtime (`runtime/`, `revive-runtime.exe`), the d
 | `runtime/` | `fast` | `lto = false`, `codegen-units = 64`, `incremental = true` | Fast local iteration (`scripts\dev-build.ps1`) — never for benchmarks or shipping |
 | `runtime/` | `diag` | inherits `release`, separate target dir | With `--features diagnostics` (debug logs and debugging switches) |
 | `runtime/` | `tracy` | inherits `release`, separate target dir | With `--features tracy` (Tracy profiler client, `vx-tracy`) |
-| `launcher/` | `release` | `opt-level = 3`, `lto = "thin"`, `codegen-units = 4`, `strip = true`, `+crt-static` | Desktop launcher (`revive.exe`) |
+| `launcher-web/` | `release` | `opt-level = 3`, `lto = "thin"`, `codegen-units = 4`, `strip = true`, `+crt-static` | The shipped desktop launcher (`revive.exe`: Tauri 2 + WebView2) |
+| `launcher/` | `release` | `opt-level = 3`, `lto = "thin"`, `codegen-units = 4`, `strip = true`, `+crt-static` | The egui launcher (`revive.exe` too): a fallback, built and tested by CI, not shipped |
 
-`launcher/` is its own Cargo workspace (`[workspace]` in `launcher/Cargo.toml`) so GUI dependencies stay out of `runtime/`. Because it compiles `runtime/crates/vx-game/src/settings.rs`, build from a complete checkout.
+`launcher/` and `launcher-web/` are their own Cargo workspaces (`[workspace]` in their `Cargo.toml`) so GUI dependencies stay out of `runtime/`. `launcher-web/` compiles `launcher/`'s logic modules through `#[path]` (one logic for both), and both compile `runtime/crates/vx-game/src/settings.rs`: build from a complete checkout. Packages ship `launcher-web/`'s `revive.exe`; it needs Microsoft's Edge WebView2 Runtime (part of Windows 11; on a Windows 10 PC without it, `revive.exe` says so and offers Microsoft's download page).
 
 ---
 
@@ -44,8 +45,11 @@ cargo build --release --locked -p victory                              # target\
 cargo build --profile diag --locked -p victory --features diagnostics  # target\diag\revive-runtime.exe
 cargo build --profile tracy --locked -p victory --features tracy       # target\tracy\revive-runtime.exe
 
+cd ..\launcher-web
+cargo build --release --locked                                         # target\release\revive.exe (shipped)
+
 cd ..\launcher
-cargo build --release --locked                                         # target\release\revive.exe
+cargo build --release --locked                                         # target\release\revive.exe (egui fallback)
 ```
 
 Verify your build:
@@ -68,7 +72,7 @@ The runtime requires its compiled replacement shaders (`runtime/shaders/replace/
 
 ## Packaging (`scripts/package.ps1`)
 
-`scripts/package.ps1` is the single packaging procedure. It requires a clean Git tree under `launcher/`, `runtime/`, `packaging/`, and `scripts/`, builds `revive-runtime.exe` and `revive.exe` with remapped source/toolchain paths (`--remap-path-prefix` + `/PDBALTPATH:%_PDB%`), verifies `victory build-info`, stages `<OutDir>\<Name>\`, writes `<Name>.zip`, and builds the standard Windows Installer `<Name>.msi` via `dotnet build packaging\msi\ReVIve.wixproj` (skip with `-NoMsi`).
+`scripts/package.ps1` is the single packaging procedure. It requires a clean Git tree under `launcher/`, `launcher-web/`, `runtime/`, `packaging/`, and `scripts/`, builds `revive-runtime.exe` and `revive.exe` (from `launcher-web/`) with remapped source/toolchain paths (`--remap-path-prefix` + `/PDBALTPATH:%_PDB%`), verifies `victory build-info`, stages `<OutDir>\<Name>\`, writes `<Name>.zip`, and builds the standard Windows Installer `<Name>.msi` via `dotnet build packaging\msi\ReVIve.wixproj` (skip with `-NoMsi`).
 
 ```powershell
 # Check package (no shaders or third-party binaries)

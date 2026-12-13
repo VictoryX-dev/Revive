@@ -169,13 +169,13 @@ pub(super) struct Taker {
     memory: VecDeque<Memory>,
 }
 
-/// The pools' colours by their size: the two largest in the brand red, the next white, the rest
-/// grey (`super::paint` draws each pool's bar in it).
+/// The pools' colours by their size: the two largest in the brand's cherry, the next in its
+/// light, the rest in its muted grey (`super::paint` draws each pool's bar in it).
 pub(crate) fn pool_colour(rank: usize) -> [u8; 3] {
     match rank {
         0 | 1 => super::config::BRAND,
-        2..=3 => [236, 236, 240],
-        _ => [150, 150, 156],
+        2..=3 => [0xF0, 0xF4, 0xFA],
+        _ => [0x7E, 0x8D, 0xA3],
     }
 }
 

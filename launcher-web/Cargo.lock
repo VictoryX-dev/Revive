@@ -2447,6 +2447,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "toml",
+ "webview2-com",
  "windows",
 ]
 

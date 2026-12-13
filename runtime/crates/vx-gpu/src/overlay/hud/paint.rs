@@ -1,14 +1,15 @@
 //! The HUD painted from a [`Snapshot`] as its [`Config`] asks, in the look of ReVIve's launcher
-//! (its "liquid glass" cards): a see-through near-black ground with a faint sheen from its top, a
-//! thin light edge brightest along the top, a soft shadow and a short red bar on its top edge at
-//! the left; the ReVIve banner (emblem and wordmark) over a thin line, with the preset's name in
-//! small spaced capitals (or warning tags) at the right; the frame rate large in Segoe UI
-//! Semibold with a small "FPS" and a square of its state (green, amber, red), the frame time at the
-//! right; under it a bar for each of the last frames, the ones past the target's frame time red
-//! and the hitches marked; then rows, grey labels at the left and their values (tabular figures)
-//! in one or two right-aligned columns; the card's memory with a stacked bar, the pools each with
-//! a bar under its name. White and grey, green for what is good, amber for what is near the
-//! limit, red for what is past it. The bar (minimal, compact) says the same in one line.
+//! and its Nordic Slate & Cherry palette: a see-through slate panel (#131921 down to #0B0F14) with
+//! a faint sheen from its top, a thin cool-mist edge brightest along the top, a soft slate shadow
+//! and a short cherry bar on its top edge at the left; a header of the emblem alone with the
+//! preset's chip beside it and the badges' chips at the right, a line of warnings under it when
+//! there are any; the frame rate large in Segoe UI Semibold with a small "FPS" and a square of
+//! its state (mint, amber, cherry), the frame time and the generated rate as captioned stats; a
+//! thin line graph of the last frames; then a grid of captions over values (tabular figures),
+//! the card's memory and the PC's with slim bars, the pools each with a bar under its name.
+//! Light #F0F4FA figures, muted #7E8DA3 labels and units; mint for what is good, amber for what
+//! is near the limit, cherry for what is past it. The bar (minimal, compact) says the same in one
+//! line.
 //!
 //! Laid out at a 1080-line reference and scaled; the other themes change its colours (the
 //! high-contrast one keeps a flat, solid ground). The glass ground is worked out once a size and
@@ -112,6 +113,12 @@ const BAR_HERO: Font = semi(28.0);
 const CAPS: Font = semi(9.5);
 /// The room between the letters of [`CAPS`], in the reference's pixels.
 const TRACK: f32 = 0.9;
+
+/// The Nordic Slate & Cherry palette's cool mist (edges, tracks and lines, see-through), its
+/// secondary text, and its slate (dark letters on a light chip, the shadow).
+const MIST: [u8; 3] = [0xF0, 0xF4, 0xFA];
+const SECONDARY: [u8; 3] = [0xB6, 0xC2, 0xD4];
+const SLATE: [u8; 3] = [0x0B, 0x0F, 0x14];
 
 /// Pieces of text drawn one after another: (text, font, colour).
 type Cell = Vec<(String, Font, [u8; 3])>;
@@ -400,7 +407,7 @@ pub(super) fn items(s: &Snapshot, c: &Config, p: &Palette, bar: bool) -> Vec<Ite
                         parts.push((used.min(target) as f32 / scale, p.value));
                         parts.push((used.saturating_sub(target) as f32 / scale, p.bad));
                     } else {
-                        parts.push((rest, [96, 96, 104]));
+                        parts.push((rest, [0x3A, 0x46, 0x57]));
                     }
                     out.push(Item::Row {
                         label: t("hud.label.vram").to_owned(),
@@ -441,7 +448,7 @@ pub(super) fn items(s: &Snapshot, c: &Config, p: &Palette, bar: bool) -> Vec<Ite
                     let (v, u) = size(rest);
                     out.push(Item::Pool {
                         name: t("hud.label.other").to_owned(),
-                        colour: [110, 110, 116],
+                        colour: [0x4A, 0x56, 0x68],
                         size: vec![num(v, p.value), unit(u)],
                         share: rest as f32 / scale,
                     });
@@ -468,7 +475,7 @@ pub(super) fn items(s: &Snapshot, c: &Config, p: &Palette, bar: bool) -> Vec<Ite
                             unit(&format!("/ {:.0} GB", gb(total))),
                         ],
                         meter: Some(Meter {
-                            parts: vec![(used as f32 / total.max(1) as f32, [214, 214, 220])],
+                            parts: vec![(used as f32 / total.max(1) as f32, SECONDARY)],
                             mark: None,
                         }),
                         group: 0,
@@ -638,8 +645,8 @@ mod px {
     pub const SHADOW: f32 = 8.0;
 }
 
-/// The banner's height in the panel's header, and the emblem's in the bar.
-const BANNER_H: f32 = 14.0;
+/// The emblem's height in the panel's header, and in the bar.
+const EMBLEM_H: f32 = 17.0;
 const BAR_LOGO_H: f32 = 20.0;
 /// How far below the text's middle the emblem's middle goes in the bar.
 const BAR_LOGO_DROP: f32 = 0.5;
@@ -739,7 +746,7 @@ impl Pen<'_> {
     /// The colour and opacity of a track (a meter's, the graph's baseline).
     fn track(&self, p: &Palette) -> ([u8; 3], f32) {
         if self.glass {
-            ([255, 255, 255], 0.13)
+            (MIST, 0.12)
         } else {
             (p.track, 1.0)
         }
@@ -748,7 +755,7 @@ impl Pen<'_> {
     /// The colour and opacity of a thin line between parts.
     fn hair(&self, p: &Palette) -> ([u8; 3], f32) {
         if self.glass {
-            ([255, 255, 255], 0.10)
+            (MIST, 0.08)
         } else {
             (p.track, 1.0)
         }
@@ -987,7 +994,9 @@ fn glass_ground(
             a + under[3] * keep,
         ]
     };
-    const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
+    // The mist the sheen and the edge are of, and the slate the shadow is of (no black).
+    let mist = MIST.map(|v| f32::from(v) / 255.0);
+    let slate = SLATE.map(|v| f32::from(v) / 255.0);
     for y in 0..h {
         let fy = y as f32 + 0.5;
         let t = ((fy - shape.y0) / ph).clamp(0.0, 1.0);
@@ -996,7 +1005,8 @@ fn glass_ground(
         // A faint sheen down from the top, and the edge: brightest along the top, dimmer down
         // the sides and along the bottom.
         let sheen = 0.05 * (1.0 - t / 0.5).max(0.0).powi(2);
-        let edge = 0.08 + 0.22 * (1.0 - t / 0.3).max(0.0).powi(2);
+        // (The mist edge at its default 0.12, rising to its strong 0.20 along the top.)
+        let edge = 0.12 + 0.08 * (1.0 - t / 0.3).max(0.0).powi(2);
         let row = (y * w) as usize * 4;
         for x in 0..w {
             let fx = x as f32 + 0.5;
@@ -1006,12 +1016,12 @@ fn glass_ground(
             if cover > 0.0 {
                 px = [base[0] * alpha, base[1] * alpha, base[2] * alpha, alpha];
                 if sheen > 0.0 {
-                    px = over(WHITE, sheen, px);
+                    px = over(mist, sheen, px);
                 }
                 // The edge: the part of the pixel within `edge_w` of the outline.
                 let band = 1.0 - (0.5 - (d + edge_w)).clamp(0.0, 1.0);
                 if band > 0.0 {
-                    px = over(WHITE, edge * band, px);
+                    px = over(mist, edge * band, px);
                 }
                 if let Some((bar_rect, rgb, thick)) = accent {
                     let on = bar_rect.cover(fx, fy);
@@ -1033,7 +1043,7 @@ fn glass_ground(
             if cover < 1.0 && sh > 0.0 {
                 let s = shade.distance(fx, fy);
                 let a = 0.34 * (1.0 - (s / blur).clamp(0.0, 1.0)).powi(2) * (1.0 - cover);
-                px[3] += a * (1.0 - px[3]);
+                px = over(slate, a, px);
             }
             let i = row + x as usize * 4;
             for n in 0..4 {
@@ -1065,19 +1075,20 @@ fn draw_chip(pen: &mut Pen, right: f32, mid: f32, text: &str, colour: Option<[u8
         let mut s = pen.surface();
         match colour {
             Some(colour) if glass => {
-                s.fill(r, colour, colour, 0.18, None);
-                s.outline(r, k.max(1.0), colour, 0.7);
-                colour.map(|v| (f32::from(v) + (255.0 - f32::from(v)) * 0.35) as u8)
+                // (An accent surface: its colour at 0.12 with a 0.32 edge, the letters a lighter tint.)
+                s.fill(r, colour, colour, 0.12, None);
+                s.outline(r, k.max(1.0), colour, 0.32);
+                std::array::from_fn(|n| (f32::from(colour[n]) + (f32::from(MIST[n]) - f32::from(colour[n])) * 0.3) as u8)
             }
             Some(colour) => {
                 s.fill(r, colour, colour, 1.0, None);
                 // Dark text on amber and white, white on red.
-                if colour[1] > 140 { [16, 16, 18] } else { [255, 255, 255] }
+                if colour[1] > 140 { SLATE } else { MIST }
             }
             None => {
-                s.fill(r, [255, 255, 255], [255, 255, 255], if glass { 0.06 } else { 0.12 }, None);
-                s.outline(r, k.max(1.0), [255, 255, 255], 0.16);
-                [196, 196, 204]
+                s.fill(r, MIST, MIST, if glass { 0.06 } else { 0.12 }, None);
+                s.outline(r, k.max(1.0), MIST, 0.12);
+                SECONDARY
             }
         }
     };
@@ -1185,7 +1196,7 @@ fn warn_icon(pen: &mut Pen, x: f32, mid: f32, h: f32, colour: [u8; 3]) {
     let mut s = pen.surface();
     let half = h * 0.58;
     s.polygon(&[(x, mid - h / 2.0), (x + half, mid + h / 2.0), (x - half, mid + h / 2.0)], colour, 1.0);
-    let ink = [14, 14, 16];
+    let ink = SLATE;
     let t = (1.3 * k).max(1.0);
     s.fill(Rect::new(x - t / 2.0, mid - h * 0.18, x + t / 2.0, mid + h * 0.2, t / 2.0), ink, ink, 1.0, None);
     s.fill(Rect::new(x - t / 2.0, mid + h * 0.28, x + t / 2.0, mid + h * 0.28 + t, t / 2.0), ink, ink, 1.0, None);
@@ -1196,10 +1207,10 @@ fn lay_panel(pen: &mut Pen, items: &[Item], badges: &[Badge], c: &Config, p: &Pa
     let mut y = px::TOP * k;
     let mut width = px::MIN_W * k;
     let pad2 = 2.0 * px::PAD * k;
-    // The header: the banner, then the chips at the right (the badges' that do not warn, then
-    // the preset's).
+    // The header: the emblem and the preset's chip, then the badges' chips at the right (the
+    // ones that do not warn).
     if c.header {
-        let mut need = brand::banner_width(BANNER_H * k) + 16.0 * k + chip_width(pen, &mode_chip(c));
+        let mut need = brand::logo_width(EMBLEM_H * k) + 8.0 * k + chip_width(pen, &mode_chip(c));
         for b in badges.iter().filter(|b| !b.2) {
             need += 6.0 * k + chip_width(pen, &b.0);
         }
@@ -1296,9 +1307,12 @@ fn draw_panel(
     let column = left + (right - left + px::COLUMN_GAP * k) / 2.0;
     if c.header {
         let mid = px::TOP * k + px::HEADER * k / 2.0 - 2.0 * k;
-        pen.surface().banner(left, mid, BANNER_H * k);
+        // The emblem alone, and the preset's chip beside it; the badges' chips at the right.
+        let emblem = pen.surface().logo(left, mid, EMBLEM_H * k);
+        let chip = mode_chip(c);
+        let cw = chip_width(pen, &chip);
+        draw_chip(pen, left + emblem + 8.0 * k + cw, mid, &chip, None);
         let mut at = right;
-        at -= draw_chip(pen, at, mid, &mode_chip(c), None) + 6.0 * k;
         for b in badges.iter().filter(|b| !b.2) {
             at -= draw_chip(pen, at, mid, &b.0, Some(b.1)) + 6.0 * k;
         }
@@ -1421,7 +1435,7 @@ fn graph(
     let base = y1 - k.max(1.0);
     let line_w = (1.5 * k).max(1.0);
     let y_of = |ms: f32| base - (ms / top).clamp(0.0, 1.0) * (base - y0 - line_w);
-    let light = if p.ground.is_some() && p.value != [246, 246, 246] { p.label } else { [222, 222, 228] };
+    let light = if p.ground.is_some() && p.value != Theme::Revive.palette().value { p.label } else { SECONDARY };
     let (track, ta) = pen.track(p);
     let mut sf = pen.surface();
     sf.fill(Rect::new(x0, base, x1, y1, 0.0), track, track, ta, None);

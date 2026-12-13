@@ -56,12 +56,11 @@ export const api = {
 // ---- Shell markup -------------------------------------------------------------------------
 function frame() {
   document.body.insertAdjacentHTML('afterbegin', `
-  <div id="bg"><div class="img"></div><video class="vid" autoplay muted loop playsinline disablepictureinpicture disableremoteplayback preload="auto" poster="assets/background.jpg" aria-hidden="true"><source src="assets/background-loop.webm" type="video/webm"></video><div class="glow a"></div><div class="glow b"></div><div class="veil"></div><div class="grain"></div></div>
+  <div id="bg"><div class="img"></div></div>
   <div id="app">
     <aside id="side">
       <div class="brand" data-tauri-drag-region>
-        <img class="banner" src="assets/revive-banner.png" alt="REVIVE" draggable="false">
-        <div class="tagline">COMPATIBILITY RUNTIME</div>
+        <img class="emblem" src="assets/emblem.png" alt="ReVIve" draggable="false" data-tauri-drag-region>
       </div>
       <nav id="nav"></nav>
       <div class="side-foot" id="side-foot"></div>
@@ -77,9 +76,9 @@ function frame() {
     </div>
   </div>
   <div id="toasts"></div>`);
-  const img = $('.brand .banner');
+  const img = $('.brand .emblem');
   img.addEventListener('error', () => {
-    img.outerHTML = '<div class="wordmark">RE<i>VI</i>VE</div>';
+    img.outerHTML = '<div class="wordmark sm">RE<i>VI</i>VE</div>';
   });
 }
 
@@ -295,9 +294,8 @@ addProvider(() => [
 
 // ---- Start ----------------------------------------------------------------------------------
 async function start() {
-  document.body.insertAdjacentHTML('beforeend', `<div id="splash"><div class="inner"><img src="assets/revive-banner.png" alt="REVIVE"><div class="tagline">COMPATIBILITY RUNTIME</div><div class="load"></div></div></div>`);
+  document.body.insertAdjacentHTML('beforeend', `<div id="splash"><div class="inner"><img src="assets/emblem.png" alt=""><div class="wordmark">RE<i>VI</i>VE</div><div class="tagline">COMPATIBILITY RUNTIME</div><div class="load"></div></div></div>`);
   frame();
-  fx.installVideo();
   ui.installComponents();
   fx.install();
   fx.setReduce(api.prefs.reduce);

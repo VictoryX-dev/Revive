@@ -9,6 +9,9 @@ use std::cell::RefCell;
 /// How much larger the figures (Bahnschrift) are drawn than the size asked.
 pub(crate) const FIGURES: f32 = 1.18;
 
+/// The halo's colour (the text-only theme's): the brand's slate, #0B0F14, not black.
+const SLATE: [u8; 3] = [0x0B, 0x0F, 0x14];
+
 /// A premultiplied RGBA picture (bytes R, G, B, A).
 pub(crate) struct Canvas {
     pub w: u32,
@@ -159,11 +162,11 @@ impl Canvas {
         let off = (size / 14.0).round().max(1.0) as i32;
         let shade = if self.halo { 1.0 } else { 0.0 };
         for (dx, dy, c, a) in [
-            (off, off, [0u8, 0, 0], 0.80 * alpha * shade),
-            (off, 0, [0u8, 0, 0], 0.55 * alpha * shade),
-            (0, off, [0u8, 0, 0], 0.55 * alpha * shade),
-            (-off, 0, [0u8, 0, 0], 0.30 * alpha * shade),
-            (0, -off, [0u8, 0, 0], 0.30 * alpha * shade),
+            (off, off, SLATE, 0.80 * alpha * shade),
+            (off, 0, SLATE, 0.55 * alpha * shade),
+            (0, off, SLATE, 0.55 * alpha * shade),
+            (-off, 0, SLATE, 0.30 * alpha * shade),
+            (0, -off, SLATE, 0.30 * alpha * shade),
             (0, 0, color, alpha),
         ] {
             if a <= 0.0 {

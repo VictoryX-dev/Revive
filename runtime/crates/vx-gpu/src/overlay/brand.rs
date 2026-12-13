@@ -1,11 +1,11 @@
 //! Project ReVIve's emblem and wordmark, for every picture that carries the brand (the F9 HUD's
-//! header, the F10 menu's, the pipelines' progress panel): the emblem (the red and white V with
-//! the white palm in it, `assets/revive-logo.png`) from its raw bitmaps, scaled to any height, and
-//! the "REVIVE" wordmark with its middle V and I in the brand red; and the banner (emblem and
-//! wordmark in one picture, `assets/raw/revive-banner-96.rgba`) that heads the HUD and the menu.
+//! header, the F10 menu's, the pipelines' progress panel): the emblem (the cherry V with the
+//! light R and the palm cut out of it, the Nordic Slate & Cherry mark, `assets/raw/revive-emblem-128.rgba`)
+//! from its raw bitmap, scaled to any height, and the "REVIVE" wordmark with its middle V and I in
+//! the brand's cherry (the classic panels' text).
 
-/// The brand red, #FF1A27 (taken from the emblem).
-pub const RED: [u8; 3] = [255, 26, 39];
+/// The brand's accent, Alizarin Cherry #F42A42 (the emblem's triangle).
+pub const RED: [u8; 3] = [0xF4, 0x2A, 0x42];
 
 /// The wordmark's pieces from the left: the text, and whether it is in [`RED`] (the V and I in the
 /// middle) or white. Drawn one after another they read "REVIVE".
@@ -14,8 +14,9 @@ pub const WORDMARK: [(&str, bool); 3] = [("RE", false), ("VI", true), ("VE", fal
 /// The wordmark's letters in one piece.
 pub const WORD: &str = "REVIVE";
 
-/// White, as the wordmark's other letters are on a dark ground.
-pub const WHITE: [u8; 3] = [246, 246, 246];
+/// The light the wordmark's other letters are in on a dark ground: the brand's primary text,
+/// #F0F4FA.
+pub const WHITE: [u8; 3] = [0xF0, 0xF4, 0xFA];
 
 /// The wordmark as a panel's spans from `column` on, each piece in its colour (a panel drawn
 /// in text has no emblem; the settings menu's look puts it before them).
@@ -44,10 +45,9 @@ pub fn starts_with_wordmark(spans: &[super::Span]) -> bool {
             .all(|(s, (text, _))| s.text == text)
 }
 
-/// The emblem's raw bitmaps (`assets/raw/`): u32 LE width and height, then straight RGBA8 rows,
-/// top to bottom. The small one for small sizes, the large one for the rest.
-static SMALL: &[u8] = include_bytes!("../../../../../assets/raw/revive-logo-96.rgba");
-static LARGE: &[u8] = include_bytes!("../../../../../assets/raw/revive-logo-256.rgba");
+/// The emblem's raw bitmap (`assets/raw/`, from the brand's `emblem-nordic.png`, trimmed and
+/// brought to 128 lines): u32 LE width and height, then straight RGBA8 rows, top to bottom.
+static EMBLEM: &[u8] = include_bytes!("../../../../../assets/raw/revive-emblem-128.rgba");
 
 /// One of the emblem's bitmaps: its size and straight RGBA8 pixels.
 #[derive(Clone, Copy)]
@@ -107,16 +107,16 @@ impl Bitmap {
     }
 }
 
-/// The emblem's bitmaps, read once.
-fn bitmaps() -> &'static (Bitmap, Bitmap) {
-    static BITMAPS: std::sync::OnceLock<(Bitmap, Bitmap)> = std::sync::OnceLock::new();
-    BITMAPS.get_or_init(|| (Bitmap::of(SMALL), Bitmap::of(LARGE)))
+/// The emblem's bitmap, read once.
+fn emblem() -> Bitmap {
+    static B: std::sync::OnceLock<Bitmap> = std::sync::OnceLock::new();
+    *B.get_or_init(|| Bitmap::of(EMBLEM))
 }
 
 /// The emblem's width over its height.
 pub fn aspect() -> f32 {
-    let large = bitmaps().1;
-    large.w as f32 / large.h as f32
+    let e = emblem();
+    e.w as f32 / e.h as f32
 }
 
 /// The emblem's width when it is `h` high.
@@ -134,38 +134,7 @@ pub fn paint_logo(x: f32, y: f32, h: f32, put: impl FnMut(i32, i32, [u8; 3], f32
     if !(h >= 1.0) {
         return width.max(0.0);
     }
-    let (small, large) = *bitmaps();
-    // The smallest bitmap at least as tall as the emblem is drawn (no bitmap is enlarged).
-    let bitmap = if h <= small.h as f32 { small } else { large };
-    paint_bitmap(bitmap, x, y, h, width, put);
-    width
-}
-
-/// The banner (`assets/raw/revive-banner-96.rgba`, from the brand's `revive-banner.png`): the
-/// emblem, a thin red divider and the REVIVE wordmark with its glowing red VI, trimmed to what
-/// it draws and brought down to 96 lines. The settings menu's and the HUD's header.
-static BANNER: &[u8] = include_bytes!("../../../../../assets/raw/revive-banner-96.rgba");
-
-fn banner() -> Bitmap {
-    static B: std::sync::OnceLock<Bitmap> = std::sync::OnceLock::new();
-    *B.get_or_init(|| Bitmap::of(BANNER))
-}
-
-/// The banner's width when it is `h` high.
-pub fn banner_width(h: f32) -> f32 {
-    let b = banner();
-    h * b.w as f32 / b.h as f32
-}
-
-/// Paints the banner as [`paint_logo`] paints the emblem: its left edge at `x`, its middle at
-/// `y`, `h` high (up to the bitmap's 96 lines it is brought down, past them drawn larger,
-/// smoothly). Its width.
-pub fn paint_banner(x: f32, y: f32, h: f32, put: impl FnMut(i32, i32, [u8; 3], f32)) -> f32 {
-    let width = banner_width(h);
-    if h.is_nan() || h < 1.0 {
-        return width.max(0.0);
-    }
-    paint_bitmap(banner(), x, y, h, width, put);
+    paint_bitmap(emblem(), x, y, h, width, put);
     width
 }
 
@@ -248,10 +217,9 @@ mod tests {
 
     #[test]
     fn the_bitmaps_are_whole_and_alike() {
-        let (small, large) = *bitmaps();
-        assert_eq!((small.w, small.h), (141, 96));
-        assert_eq!((large.w, large.h), (375, 256));
-        assert!((small.w as f32 / small.h as f32 - aspect()).abs() < 0.02);
+        let e = emblem();
+        assert_eq!((e.w, e.h), (184, 128));
+        assert!((aspect() - 184.0 / 128.0).abs() < 1e-6);
         assert_eq!(WORDMARK.iter().map(|w| w.0).collect::<String>(), WORD);
         let spans = spans(0);
         assert!(starts_with_wordmark(&spans));
@@ -280,30 +248,22 @@ mod tests {
         assert!((width - 30.0 * aspect()).abs() < 1e-3);
         let solid: Vec<_> = px.iter().filter(|p| p[3] > 0.9).collect();
         assert!(solid.len() > 150, "{} solid pixels", solid.len());
-        // Red (#FF1A27-ish) and white both appear.
+        // Cherry (#F42A42-ish) and the light R (#F0F4FA-ish) both appear.
         assert!(
             solid
                 .iter()
-                .any(|p| p[0] > 230.0 && p[1] < 70.0 && p[2] < 80.0)
+                .any(|p| p[0] > 220.0 && p[1] < 80.0 && p[2] < 100.0)
         );
         assert!(
             solid
                 .iter()
-                .any(|p| p[0] > 230.0 && p[1] > 230.0 && p[2] > 230.0)
+                .any(|p| p[0] > 220.0 && p[1] > 225.0 && p[2] > 230.0)
         );
-        // The banner: wide, red and white, inside its box, the same when asked again (kept).
-        let b = banner();
-        assert_eq!((b.w, b.h), (628, 96));
+        // Asked again at a size, the same (kept).
         let mut first = Vec::new();
-        let bw = paint_banner(10.0, 20.0, 24.0, |x, y, rgb, a| {
-            assert!(x >= 10 && (x as f32) < 10.0 + banner_width(24.0) + 1.0 && (8..32).contains(&y), "({x}, {y})");
-            first.push((x, y, rgb, a));
-        });
-        assert!(bw > 140.0 && bw < 170.0, "{bw}");
-        assert!(first.iter().any(|p| p.3 > 0.9 && p.2[0] > 220 && p.2[1] < 80));
-        assert!(first.iter().any(|p| p.3 > 0.9 && p.2[1] > 220 && p.2[2] > 220));
+        paint_logo(10.0, 20.0, 24.0, |x, y, rgb, a| first.push((x, y, rgb, a)));
         let mut again = Vec::new();
-        paint_banner(10.0, 20.0, 24.0, |x, y, rgb, a| again.push((x, y, rgb, a)));
+        paint_logo(10.0, 20.0, 24.0, |x, y, rgb, a| again.push((x, y, rgb, a)));
         assert_eq!(first, again);
         // Nothing is drawn for a size too small.
         assert_eq!(

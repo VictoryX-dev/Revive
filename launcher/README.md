@@ -1,5 +1,7 @@
 # Project ReVIve launcher
 
+> **Which launcher ships:** release packages (the `.zip` and the `.msi`) ship the web-UI launcher, `launcher-web/` (Tauri 2 + WebView2), as `revive.exe`. It compiles this crate's logic modules (`src/*.rs`) through `#[path]`, so one logic serves both. This egui launcher stays in the source as a fallback: CI builds and tests it, packages do not ship it. Its window and the pages described below are the fallback's.
+
 `revive.exe` is the Windows desktop launcher for the ReVIve runtime in `../runtime` (shipped beside it as `revive-runtime.exe`; a folder with the earlier `victory.exe` still works). It detects the PC's hardware, builds the run's environment and command line, edits the game's settings and menu files, imports saves and pipeline caches from earlier installs, checks GitHub Releases for `.msi` updates, and launches/stops the game with live logging.
 
 The launcher contains no game files and nothing derived from them (see [CONTRIBUTING.md](../CONTRIBUTING.md) and [docs/DEVELOPMENT.md](../docs/DEVELOPMENT.md)). It is its own Cargo workspace (`[workspace]` in `launcher/Cargo.toml`) so its GUI dependencies (`eframe`/`egui`) stay out of `runtime/`. It compiles one runtime file into itself (`runtime/crates/vx-game/src/settings.rs`, the table of game settings), so build it from a full checkout.
