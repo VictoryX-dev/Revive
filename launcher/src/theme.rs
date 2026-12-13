@@ -1,10 +1,11 @@
-//! The launcher's look, Project ReVIve's own: black, red and white. A flat near-black ground, a
-//! black sidebar, solid dark panels; heavy condensed capitals (Impact) for the name, the pages,
-//! headings and buttons over Segoe UI; everything that leans leans the same way, as a slash
-//! (the emblem's own angle): the big button, the picked page, the heading tags, the red bands.
-//! White is what is chosen, red is what acts and what is on. No blue, no purple, no gradients.
-//! State keeps the in-game overlay's colours: green ready, yellow working, orange attention,
-//! red error.
+//! The launcher's look, Project ReVIve's own: black, red and white.
+//!
+//! Flat near-black ground (`#0B0B0C`), black sidebar (`#030303`), solid dark cards (`#141416`),
+//! hairline dividers (`#28282B`), and brand red (`#FF1A27`). Impact and slanted slash geometry
+//! are reserved strictly for the brand mark, the primary PLAY CTA, and the active navigation
+//! indicator. Everything else uses crisp Segoe UI with clear weight and contrast steps.
+//! No blue, no purple, no chrome gradients. State keeps the in-game overlay's colours:
+//! green ready, yellow working, orange attention, red error.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,16 +20,22 @@ const fn c([r, g, b]: [u8; 3]) -> Color32 {
 }
 
 // Grounds.
-/// The window, behind everything.
+/// The window, behind everything (#0B0B0C).
 pub const BG: Color32 = c([11, 11, 12]);
-/// The sidebar and the icon's ground.
+/// The sidebar and the icon's ground (#030303).
 pub const GRAPH_BG: Color32 = c([3, 3, 3]);
-/// A panel (card, dialog).
+/// A panel (card, dialog) (#141416).
 pub const PANEL: Color32 = c([20, 20, 22]);
-/// A panel's outline and the lines between rows.
+/// A subtle lifted surface inside a card (hover row, recessed well) (#1A1A1D).
+pub const SURFACE: Color32 = c([26, 26, 29]);
+/// A panel's outline and section hairline dividers (#28282B).
 pub const LINE: Color32 = c([40, 40, 43]);
-/// A control at rest (an unchosen choice).
-pub const CONTROL: Color32 = c([30, 30, 33]);
+/// Subtle inner hairline between rows inside a card (#1F1F23).
+pub const LINE_SUBTLE: Color32 = c([31, 31, 35]);
+/// A control at rest (#1E1E22).
+pub const CONTROL: Color32 = c([30, 30, 34]);
+/// A control under the pointer (#2A2A30).
+pub const CONTROL_HOVER: Color32 = c([42, 42, 48]);
 
 // The brand: the emblem's red, #FF1A27.
 pub const BRAND: Color32 = c(crate::mark::RED);
@@ -37,11 +44,11 @@ pub const BRAND_DEEP: Color32 = c([178, 12, 24]);
 
 // Text.
 pub const WHITE: Color32 = c([246, 246, 246]);
-/// Light grey: identifiers, unchosen choices.
-pub const LILAC: Color32 = c([190, 190, 194]);
+/// Light grey: secondary labels, identifiers, unchosen choices.
+pub const LILAC: Color32 = c([194, 194, 198]);
 /// Letters on white.
-pub const INK: Color32 = c([8, 8, 8]);
-pub const MUTED: Color32 = c([150, 150, 155]);
+pub const INK: Color32 = c([11, 11, 12]);
+pub const MUTED: Color32 = c([146, 146, 152]);
 pub const FAINT: Color32 = c([98, 98, 104]);
 /// Variable names and other identifiers: light grey, so they part from the white values.
 pub const LABEL: Color32 = LILAC;
@@ -56,8 +63,16 @@ pub const RED: Color32 = c([255, 96, 86]);
 pub const BAR_FILL_LO: Color32 = LILAC;
 pub const BAR_FILL_HI: Color32 = BRAND;
 
-/// How far everything leans: x moved per unit of height (the slash).
-pub const LEAN: f32 = 0.27;
+/// Consistent corner radii across the launcher.
+pub const RADIUS_SM: f32 = 7.0;
+pub const RADIUS_MD: f32 = 12.0;
+pub const RADIUS_LG: f32 = 16.0;
+
+/// Standard interactive control height.
+pub const CONTROL_H: f32 = 32.0;
+
+/// How far brand slash accents lean: x moved per unit of height.
+pub const LEAN: f32 = 0.24;
 
 /// White laid over the ground, `a` of 255: see-through lines and fills.
 pub fn veil(a: u8) -> Color32 {
@@ -69,7 +84,7 @@ pub fn shade(a: u8) -> Color32 {
     Color32::from_black_alpha(a)
 }
 
-/// The display face: the name, pages, headings, buttons and key hints.
+/// The display face (Impact): reserved for the brand wordmark and primary PLAY CTA.
 pub fn condensed() -> FontFamily {
     FontFamily::Name("condensed".into())
 }
@@ -78,14 +93,18 @@ pub fn cond(size: f32) -> FontId {
     FontId::new(size, condensed())
 }
 
-/// Segoe UI Semibold: the words on buttons and choices. Clear at small sizes, where the display
-/// face's heavy letters run together.
+/// Segoe UI Semibold: headings, tab labels, buttons, and emphasis.
 pub fn semibold() -> FontFamily {
     FontFamily::Name("semibold".into())
 }
 
 pub fn semi(size: f32) -> FontId {
     FontId::new(size, semibold())
+}
+
+/// Regular Segoe UI at a specific point size.
+pub fn body(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Proportional)
 }
 
 /// One of Windows' own fonts, read at run time (ReVIve ships none of them). None in the
@@ -159,11 +178,11 @@ pub fn apply(ctx: &egui::Context) {
     v.panel_fill = BG;
     v.window_fill = PANEL;
     v.window_stroke = Stroke::new(1.0, LINE);
-    v.window_corner_radius = CornerRadius::ZERO;
-    v.menu_corner_radius = CornerRadius::ZERO;
-    v.extreme_bg_color = c([6, 6, 7]);
-    v.text_edit_bg_color = Some(c([6, 6, 7]));
-    v.faint_bg_color = veil(5);
+    v.window_corner_radius = CornerRadius::same(RADIUS_MD as u8);
+    v.menu_corner_radius = CornerRadius::same(8);
+    v.extreme_bg_color = c([12, 12, 14]);
+    v.text_edit_bg_color = Some(c([12, 12, 14]));
+    v.faint_bg_color = veil(4);
     v.code_bg_color = GRAPH_BG;
     v.hyperlink_color = WHITE;
     v.warn_fg_color = YELLOW;
@@ -171,56 +190,56 @@ pub fn apply(ctx: &egui::Context) {
     v.selection.bg_fill = BRAND_DEEP;
     v.selection.stroke = Stroke::new(1.0, WHITE);
     v.text_cursor.stroke = Stroke::new(2.0, BRAND);
-    let r = CornerRadius::ZERO;
+    let r = CornerRadius::same(RADIUS_SM as u8);
     let w = &mut v.widgets;
     // Labels, separators, frames.
     w.noninteractive.bg_fill = PANEL;
     w.noninteractive.weak_bg_fill = PANEL;
     w.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
-    w.noninteractive.fg_stroke = Stroke::new(1.0, c([214, 214, 218]));
+    w.noninteractive.fg_stroke = Stroke::new(1.0, LILAC);
     w.noninteractive.corner_radius = r;
-    // Buttons at rest: dark, outlined in grey.
+    // Controls at rest: quiet dark surface with hairline border.
     w.inactive.bg_fill = CONTROL;
     w.inactive.weak_bg_fill = CONTROL;
-    w.inactive.bg_stroke = Stroke::new(1.0, c([62, 62, 66]));
+    w.inactive.bg_stroke = Stroke::new(1.0, LINE);
     w.inactive.fg_stroke = Stroke::new(1.0, WHITE);
     w.inactive.corner_radius = r;
-    // Under the pointer: outlined in white.
-    w.hovered.bg_fill = c([40, 40, 44]);
-    w.hovered.weak_bg_fill = c([40, 40, 44]);
-    w.hovered.bg_stroke = Stroke::new(1.0, WHITE);
+    // Under the pointer: subtle surface lift and crisp border.
+    w.hovered.bg_fill = CONTROL_HOVER;
+    w.hovered.weak_bg_fill = CONTROL_HOVER;
+    w.hovered.bg_stroke = Stroke::new(1.0, c([76, 76, 84]));
     w.hovered.fg_stroke = Stroke::new(1.0, WHITE);
     w.hovered.corner_radius = r;
     w.hovered.expansion = 0.0;
-    // Pressed: the red.
+    // Pressed: brand red.
     w.active.bg_fill = BRAND;
     w.active.weak_bg_fill = BRAND;
     w.active.bg_stroke = Stroke::new(1.0, BRAND_HOT);
     w.active.fg_stroke = Stroke::new(1.0, WHITE);
     w.active.corner_radius = r;
     w.active.expansion = 0.0;
-    w.open.bg_fill = c([40, 40, 44]);
-    w.open.weak_bg_fill = c([40, 40, 44]);
-    w.open.bg_stroke = Stroke::new(1.0, WHITE);
+    w.open.bg_fill = CONTROL_HOVER;
+    w.open.weak_bg_fill = CONTROL_HOVER;
+    w.open.bg_stroke = Stroke::new(1.0, c([88, 88, 96]));
     w.open.fg_stroke = Stroke::new(1.0, WHITE);
     w.open.corner_radius = r;
     ctx.set_visuals_of(Theme::Dark, v);
     ctx.set_fonts(font_definitions());
     ctx.set_theme(egui::ThemePreference::Dark);
     ctx.style_mut_of(Theme::Dark, |s| {
-        s.text_styles.insert(TextStyle::Heading, cond(22.0));
+        s.text_styles.insert(TextStyle::Heading, semi(18.0));
         s.text_styles
-            .insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
-        s.text_styles
-            .insert(TextStyle::Button, FontId::new(13.0, FontFamily::Proportional));
+            .insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
+        s.text_styles.insert(TextStyle::Button, semi(13.0));
         s.text_styles
             .insert(TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace));
         s.text_styles
-            .insert(TextStyle::Small, FontId::new(11.5, FontFamily::Proportional));
-        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        s.spacing.button_padding = egui::vec2(10.0, 3.0);
-        s.spacing.interact_size.y = 24.0;
-        s.spacing.window_margin = Margin::same(18);
+            .insert(TextStyle::Small, FontId::new(12.0, FontFamily::Proportional));
+        s.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        s.spacing.button_padding = egui::vec2(12.0, 6.0);
+        s.spacing.interact_size.y = CONTROL_H;
+        s.spacing.window_margin = Margin::same(22);
+        s.spacing.combo_height = 320.0;
     });
 }
 
@@ -236,127 +255,80 @@ pub fn slanted(rect: Rect, lean: f32) -> Vec<Pos2> {
     ]
 }
 
-/// A filled slash-leaning block.
+/// A filled slash-leaning block (used strictly for the brand mark, PLAY CTA, and active nav).
 pub fn slab(painter: &egui::Painter, rect: Rect, fill: Color32) {
     painter.add(Shape::convex_polygon(slanted(rect, LEAN), fill, Stroke::NONE));
 }
 
-/// The window's ground: flat near-black, and at the top right two red slashes, a wide one
-/// and a thin one beside it, cut off by the window's edge (not behind the Play page's large mark).
-pub fn paint_ground(ctx: &egui::Context, slashes: bool) {
+/// The window's ground: calm, flat near-black (#0B0B0C).
+pub fn paint_ground(ctx: &egui::Context, _slashes: bool) {
     let rect = ctx.content_rect();
     let p = ctx.layer_painter(egui::LayerId::background());
     p.rect_filled(rect, 0.0, BG);
-    if !slashes {
-        return;
-    }
-    let h = 72.0;
-    let wide = Rect::from_min_size(pos2(rect.right() - 70.0, rect.top() - 2.0), vec2(110.0, h));
-    p.add(Shape::convex_polygon(slanted(wide, 0.9), BRAND, Stroke::NONE));
-    let thin = Rect::from_min_size(pos2(rect.right() - 112.0, rect.top() - 2.0), vec2(12.0, h));
-    p.add(Shape::convex_polygon(slanted(thin, 0.9), BRAND_DEEP, Stroke::NONE));
 }
 
-/// The picked row (under the pointer): a little lighter, a red bar at its left.
+/// The hovered row inside a settings card: subtle lifted surface, rounded corners.
 pub fn picked_shape(rect: Rect) -> Shape {
-    Shape::Vec(vec![
-        Shape::rect_filled(rect, 0.0, c([34, 34, 37])),
-        Shape::rect_filled(
-            Rect::from_min_max(rect.min, pos2(rect.left() + 3.0, rect.bottom())),
-            0.0,
-            BRAND,
-        ),
-    ])
+    Shape::rect_filled(rect, CornerRadius::same(RADIUS_SM as u8), SURFACE)
 }
 
-/// A heading: a small red slash, then the words in the display face.
+/// A card section heading: crisp Segoe UI Semibold, sentence case.
 pub fn heading(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(1.0);
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(9.0, 20.0), Sense::hover());
-        slab(ui.painter(), rect.shrink2(vec2(0.0, 1.0)), BRAND);
-        ui.add_space(3.0);
-        ui.label(RichText::new(text.to_uppercase()).font(cond(22.0)).color(WHITE));
-    });
+    ui.label(RichText::new(text).font(semi(16.0)).color(WHITE));
     ui.add_space(2.0);
 }
 
-/// A panel around a block of related controls: solid dark, a thin outline, a short red bar
-/// along its top at the left.
+/// A small uppercase category eyebrow for grouping rows inside a card.
+pub fn section_eyebrow(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(4.0);
+    ui.label(RichText::new(text.to_uppercase()).font(semi(11.0)).color(FAINT));
+    ui.add_space(2.0);
+}
+
+/// A clean card around a block of related controls: `#141416` fill, hairline `LINE` border,
+/// generous padding, and consistent `10px` radius.
 pub fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    let shown = card_frame().show(ui, |ui| {
+    card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         add(ui);
     });
-    red_edge(ui, shown.response.rect);
-    ui.add_space(12.0);
+    ui.add_space(14.0);
 }
 
 pub fn card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(PANEL)
         .stroke(Stroke::new(1.0, LINE))
-        .inner_margin(Margin {
-            left: 18,
-            right: 14,
-            top: 11,
-            bottom: 12,
-        })
+        .corner_radius(CornerRadius::same(RADIUS_MD as u8))
+        .inner_margin(Margin::symmetric(22, 18))
 }
 
-/// The panel's mark: a short red bar along the top of `rect` at its left, its end cut as a slash.
-pub fn red_edge(ui: &egui::Ui, rect: Rect) {
-    top_bar(ui.painter(), rect);
-}
-
-fn top_bar(painter: &egui::Painter, rect: Rect) {
-    let (x, y, w, h) = (rect.left(), rect.top(), 64.0_f32.min(rect.width()), 3.0);
-    painter.add(Shape::convex_polygon(
-        vec![pos2(x, y), pos2(x + w + h, y), pos2(x + w, y + h), pos2(x, y + h)],
-        BRAND,
-        Stroke::NONE,
-    ));
-}
-
-/// A dialog's frame: the solid panel, a thin outline, the shadow.
+/// A dialog's frame: solid panel, hairline border, consistent radius.
 pub fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::window(&ctx.global_style())
         .fill(PANEL)
-        .stroke(Stroke::new(1.0, c([58, 58, 62])))
-        .corner_radius(0)
-        .inner_margin(Margin {
-            left: 22,
-            right: 20,
-            top: 16,
-            bottom: 16,
-        })
+        .stroke(Stroke::new(1.0, c([56, 56, 62])))
+        .corner_radius(CornerRadius::same(RADIUS_MD as u8))
+        .inner_margin(Margin::symmetric(24, 20))
 }
 
-/// A dialog's title: the emblem and the words in the display face over a red line.
+/// A dialog's title: emblem and crisp semibold title over a hairline divider.
 pub fn dialog_title(ui: &mut egui::Ui, text: &str) {
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(34.0, 23.0), Sense::hover());
-        ui.add_space(4.0);
-        let words = ui.label(RichText::new(text.to_uppercase()).font(cond(24.0)).color(WHITE));
-        paint_mark(ui.painter(), beside_caps(rect, &words, 24.0));
+        let (rect, _) = ui.allocate_exact_size(vec2(30.0, 20.0), Sense::hover());
+        paint_mark(ui.painter(), rect);
+        ui.add_space(6.0);
+        ui.label(RichText::new(text).font(semi(19.0)).color(WHITE));
     });
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, BRAND);
-    ui.add_space(8.0);
+    ui.add_space(10.0);
+    row_line(ui);
+    ui.add_space(10.0);
 }
 
-/// The panel's red bar on a dialog, once it is shown.
-pub fn dialog_edge(ctx: &egui::Context, shown: Option<&Response>) {
-    if let Some(r) = shown {
-        top_bar(&ctx.layer_painter(r.layer_id), r.rect);
-    }
-}
-
-/// The big button (PLAY, Import, Save): a white slash with black capitals; red with white
-/// ones under the pointer; grey while it cannot be pressed.
+/// Primary action button (Save, Import, Zip logs): brand red, rounded, crisp semibold text.
 pub fn primary(text: &str, size: f32) -> Primary {
     Primary {
-        text: text.to_uppercase(),
+        text: text.to_owned(),
         size,
         min: Vec2::ZERO,
     }
@@ -378,26 +350,24 @@ impl Primary {
 impl egui::Widget for Primary {
     fn ui(self, ui: &mut egui::Ui) -> Response {
         let enabled = ui.is_enabled();
-        // Small ones in the semibold text face: the display face's letters run together there.
-        let font = if self.size < 22.0 { semi(self.size * 0.8) } else { cond(self.size) };
-        let galley = ui.painter().layout_no_wrap(self.text.clone(), font, WHITE);
-        let size = (galley.size() + vec2(self.size * 1.6, self.size * 0.55)).max(self.min);
-        // Room for the lean on both sides.
-        let lean = size.y * LEAN / 2.0;
-        let (outer, resp) = ui.allocate_exact_size(size + vec2(lean * 2.0, 0.0), Sense::click());
-        let rect = outer.shrink2(vec2(lean, 0.0));
-        if ui.is_rect_visible(outer) {
+        let font_size = (self.size * 0.8).clamp(13.0, 16.0);
+        let galley = ui.painter().layout_no_wrap(self.text.clone(), semi(font_size), WHITE);
+        let size = (galley.size() + vec2(28.0, 12.0))
+            .max(vec2(0.0, CONTROL_H + 2.0))
+            .max(self.min);
+        let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+        if ui.is_rect_visible(rect) {
             let p = ui.painter();
             let (fill, ink) = if !enabled {
-                (c([44, 44, 48]), MUTED)
+                (c([36, 36, 40]), FAINT)
             } else if resp.is_pointer_button_down_on() {
                 (BRAND_DEEP, WHITE)
             } else if resp.hovered() {
-                (BRAND, WHITE)
+                (BRAND_HOT, WHITE)
             } else {
-                (WHITE, INK)
+                (BRAND, WHITE)
             };
-            p.add(Shape::convex_polygon(slanted(rect, LEAN), fill, Stroke::NONE));
+            p.rect_filled(rect, RADIUS_SM, fill);
             p.galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, ink);
         }
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &self.text));
@@ -409,24 +379,35 @@ impl egui::Widget for Primary {
     }
 }
 
-/// Any other button: dark, outlined, its word in the display face.
+/// Standard secondary button: calm dark surface, hairline border, crisp semibold sentence case.
 pub fn button(text: &str) -> egui::Button<'static> {
     button_in(text, WHITE)
 }
 
-/// [`button`] with its word in `color` (red for Stop and Cancel).
+/// [`button`] with its text in `color` (red for destructive actions).
 pub fn button_in(text: &str, color: Color32) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_uppercase()).font(semi(13.5)).color(color))
+    egui::Button::new(RichText::new(text).font(semi(13.0)).color(color))
+        .corner_radius(CornerRadius::same(RADIUS_SM as u8))
+        .min_size(vec2(0.0, CONTROL_H))
 }
 
-/// A small [`button`], as high as the text beside it.
+/// Quiet ghost button for tucked secondary actions: transparent at rest, subtle surface on hover.
+pub fn ghost(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text).font(semi(13.0)).color(LILAC))
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(CornerRadius::same(RADIUS_SM as u8))
+        .min_size(vec2(0.0, CONTROL_H))
+}
+
+/// A compact button for inline utility actions.
 pub fn small(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_uppercase()).font(semi(12.0)).color(WHITE)).small()
+    egui::Button::new(RichText::new(text).font(semi(12.0)).color(LILAC))
+        .corner_radius(CornerRadius::same(RADIUS_SM as u8))
+        .min_size(vec2(0.0, 26.0))
 }
 
-/// A strip of tabs: each its name in the display face, grey; the one shown white over a red
-/// slash under it; under the pointer white. A tab is its name, maybe a count after it, and maybe
-/// a coloured dot at its corner. The tab clicked.
+/// A clean horizontal tab strip: crisp Segoe UI Semibold, subtle count badge, flat 2px red underline.
 pub fn tab_strip(
     ui: &mut egui::Ui,
     tabs: &[(&str, Option<String>, Option<Color32>)],
@@ -435,33 +416,45 @@ pub fn tab_strip(
     height: f32,
 ) -> Option<usize> {
     let mut clicked = None;
+    let font_size = size.clamp(13.5, 15.0);
+    let h = height.max(32.0);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 18.0;
+        ui.spacing_mut().item_spacing.x = 22.0;
         for (i, (name, count, dot)) in tabs.iter().enumerate() {
             let on = i == active;
             let hot_id = ui.make_persistent_id(("tab", *name));
             let was_hot = ui.ctx().data(|d| d.get_temp::<bool>(hot_id)).unwrap_or(false);
-            let ink = if on || was_hot { WHITE } else { MUTED };
+            let ink = if on {
+                WHITE
+            } else if was_hot {
+                LILAC
+            } else {
+                MUTED
+            };
             let mut job = LayoutJob::default();
-            job.append(&name.to_uppercase(), 0.0, egui::TextFormat::simple(cond(size), ink));
+            job.append(name, 0.0, egui::TextFormat::simple(semi(font_size), ink));
             if let Some(n) = count {
-                job.append(n, size * 0.35, egui::TextFormat::simple(cond(size * 0.75), FAINT));
+                job.append(n, 6.0, egui::TextFormat::simple(body(font_size - 2.0), FAINT));
             }
             let galley = ui.painter().layout_job(job);
-            let w = galley.size().x + 6.0;
-            let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
+            let w = galley.size().x + 4.0;
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
             ui.ctx().data_mut(|d| d.insert_temp(hot_id, resp.hovered()));
             let p = ui.painter();
-            p.galley(pos2(rect.left() + 3.0, rect.top()), galley, ink);
+            p.galley(
+                pos2(rect.left() + 2.0, rect.center().y - galley.size().y / 2.0 - 2.0),
+                galley,
+                ink,
+            );
             if on {
                 let bar = Rect::from_min_max(
-                    pos2(rect.left() + 2.0, rect.bottom() - 4.0),
-                    pos2(rect.right() - 2.0, rect.bottom()),
+                    pos2(rect.left(), rect.bottom() - 2.5),
+                    pos2(rect.right(), rect.bottom()),
                 );
-                slab(p, bar, BRAND);
+                p.rect_filled(bar, 1.0, BRAND);
             }
             if let Some(d) = dot {
-                p.circle_filled(pos2(rect.right() + 2.0, rect.top() + 5.0), 3.5, *d);
+                p.circle_filled(pos2(rect.right() + 4.0, rect.top() + 8.0), 3.5, *d);
             }
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 clicked = Some(i);
@@ -471,67 +464,43 @@ pub fn tab_strip(
     clicked
 }
 
-/// The foot's state: a WORD and its state in a small block (here `key` in the block, the block
-/// outlined in `color`, filled in it when it is not white).
-pub fn key_hint(ui: &mut egui::Ui, word: &str, key: &str, color: Color32) -> Response {
-    let wg = ui.painter().layout_no_wrap(word.to_uppercase(), cond(17.0), MUTED);
-    let kg = ui.painter().layout_no_wrap(key.to_uppercase(), semi(11.5), WHITE);
-    let (gap, box_h): (f32, f32) = (8.0, 20.0);
-    let box_w = kg.size().x + 16.0;
-    let size = vec2(wg.size().x + gap + box_w, box_h.max(wg.size().y));
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-    let p = ui.painter();
-    p.galley(pos2(rect.left(), rect.center().y - wg.size().y / 2.0), wg, MUTED);
-    let b = Rect::from_min_size(
-        pos2(rect.right() - box_w, rect.center().y - box_h / 2.0),
-        vec2(box_w, box_h),
-    );
-    let fill = if color == WHITE {
-        CONTROL
-    } else {
-        color.gamma_multiply(0.22)
-    };
-    p.add(Shape::convex_polygon(slanted(b, LEAN), fill, Stroke::new(1.0, color)));
-    p.galley(b.center() - kg.size() / 2.0, kg, WHITE);
-    resp
-}
-
-/// A choice in a list (a drop-down's): under the pointer red with white letters, the chosen
-/// one marked with a white slash.
+/// A choice in a drop-down list: calm hover surface, subtle red bar when selected.
 pub fn option(ui: &mut egui::Ui, selected: bool, text: impl Into<String>) -> Response {
-    ui.spacing_mut().item_spacing.y = 0.0;
+    ui.spacing_mut().item_spacing.y = 2.0;
     let font = TextStyle::Body.resolve(ui.style());
     let galley = ui.painter().layout_no_wrap(text.into(), font, WHITE);
-    let h = (galley.size().y + 9.0).max(24.0);
-    let w = ui.available_width().max(galley.size().x + 30.0);
+    let h = (galley.size().y + 12.0).max(30.0);
+    let w = ui.available_width().max(galley.size().x + 32.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let hot = resp.hovered();
     let p = ui.painter();
     if hot {
-        p.rect_filled(rect, 0.0, BRAND);
+        p.rect_filled(rect, RADIUS_SM, CONTROL_HOVER);
     } else if selected {
-        p.rect_filled(rect, 0.0, c([36, 36, 40]));
+        p.rect_filled(rect, RADIUS_SM, SURFACE);
     }
     if selected {
-        let mark = Rect::from_center_size(pos2(rect.left() + 9.0, rect.center().y), vec2(4.0, 12.0));
-        slab(p, mark, WHITE);
+        let bar = Rect::from_min_max(
+            pos2(rect.left() + 4.0, rect.top() + 6.0),
+            pos2(rect.left() + 7.0, rect.bottom() - 6.0),
+        );
+        p.rect_filled(bar, 1.5, BRAND);
     }
     p.galley_with_override_text_color(
-        pos2(rect.left() + 20.0, rect.center().y - galley.size().y / 2.0),
+        pos2(rect.left() + 16.0, rect.center().y - galley.size().y / 2.0),
         galley,
-        WHITE,
+        if selected || hot { WHITE } else { LILAC },
     );
-    resp
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A thin line across, as under the rows.
+/// A subtle hairline divider across a card or section.
 pub fn row_line(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, LINE);
+    ui.painter().rect_filled(rect, 0.0, LINE_SUBTLE);
 }
 
-/// The name as a word mark: REVIVE in white with its middle V and I in the red, in the display
-/// face, a little spaced.
+/// The name as a word mark: REVIVE in white with its middle V and I in the red, in Impact.
 pub fn wordmark(ui: &mut egui::Ui, size: f32) -> Response {
     let mut job = LayoutJob::default();
     for (part, color) in [("RE", WHITE), ("VI", BRAND), ("VE", WHITE)] {
@@ -542,82 +511,178 @@ pub fn wordmark(ui: &mut egui::Ui, size: f32) -> Response {
     ui.label(job)
 }
 
-// ---------------------------------------------------------------------------
-// The Play page's rounded parts: warm dark cards, pills, compact choices.
-
-/// The Play page's cards: a warm near-black.
-pub const CARD: Color32 = c([22, 17, 19]);
-pub const CARD_LINE: Color32 = c([50, 37, 41]);
-
-/// A rounded card filling the width it is given.
+/// A rounded card filling the width it is given (unified with `card`).
 pub fn round_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
-    egui::Frame::new()
-        .fill(CARD)
-        .stroke(Stroke::new(1.0, CARD_LINE))
-        .corner_radius(14)
-        .inner_margin(Margin::symmetric(22, 18))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui)
-        })
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui)
+    })
 }
 
-/// A card's title: a red bar, then the words in the display face.
+/// A card's title: crisp Segoe UI Semibold, sentence case.
 pub fn card_title(ui: &mut egui::Ui, text: &str) {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(4.0, 24.0), Sense::hover());
-        ui.painter().rect_filled(rect, 1.0, BRAND);
-        ui.add_space(6.0);
-        ui.label(RichText::new(text.to_uppercase()).font(cond(25.0)).color(WHITE));
-    });
+    ui.label(RichText::new(text).font(semi(15.5)).color(WHITE));
     ui.add_space(8.0);
 }
 
-/// A state pill: a dot and the words in `color`, rounded, outlined in it.
+/// A compact status pill: a dot and clean text in `color`, rounded.
 pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) -> Response {
-    let font = FontId::new(13.5, FontFamily::Proportional);
-    let g = ui.painter().layout_no_wrap(text.to_uppercase(), font, color);
-    let size = vec2(g.size().x + 34.0, 28.0);
+    let font = semi(12.0);
+    let g = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+    let size = vec2(g.size().x + 28.0, 26.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let p = ui.painter();
-    p.rect_filled(rect, 6.0, color.gamma_multiply(0.13));
+    let bg_alpha = if resp.hovered() { 0.20 } else { 0.12 };
+    p.rect_filled(rect, RADIUS_SM, color.gamma_multiply(bg_alpha));
     p.rect_stroke(
         rect,
-        6.0,
-        Stroke::new(1.0, color.gamma_multiply(0.55)),
+        RADIUS_SM,
+        Stroke::new(1.0, color.gamma_multiply(0.45)),
         egui::StrokeKind::Inside,
     );
-    p.circle_filled(pos2(rect.left() + 13.0, rect.center().y), 3.5, color);
-    p.galley(pos2(rect.left() + 23.0, rect.center().y - g.size().y / 2.0), g, color);
+    p.circle_filled(pos2(rect.left() + 11.0, rect.center().y), 3.0, color);
+    p.galley(pos2(rect.left() + 20.0, rect.center().y - g.size().y / 2.0), g, color);
     resp
 }
 
-/// A chip on the poster: an icon and words, rounded, on a dark see-through ground.
-pub fn chip(painter: &egui::Painter, at: Pos2, icon: &str, text: &str) -> Rect {
-    let font = FontId::new(15.0, FontFamily::Proportional);
-    let ig = painter.layout_no_wrap(icon.to_owned(), FontId::new(15.0, FontFamily::Proportional), WHITE);
-    let tg = painter.layout_no_wrap(text.to_owned(), font, WHITE);
-    let rect = Rect::from_min_size(at, vec2(ig.size().x + tg.size().x + 34.0, 36.0));
-    painter.rect_filled(rect, 8.0, Color32::from_black_alpha(150));
-    painter.rect_stroke(rect, 8.0, Stroke::new(1.0, veil(46)), egui::StrokeKind::Inside);
-    let tx = rect.left() + 13.0 + ig.size().x + 8.0;
-    painter.galley(pos2(rect.left() + 13.0, rect.center().y - ig.size().y / 2.0), ig, WHITE);
-    painter.galley(pos2(tx, rect.center().y - tg.size().y / 2.0), tg, WHITE);
-    rect
+/// A small rounded badge for inline row status (Modified, Overridden, Active).
+pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let g = ui.painter().layout_no_wrap(text.to_owned(), semi(11.0), color);
+    let size = vec2(g.size().x + 14.0, 20.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 10.0, color.gamma_multiply(0.14));
+    p.rect_stroke(
+        rect,
+        10.0,
+        Stroke::new(1.0, color.gamma_multiply(0.4)),
+        egui::StrokeKind::Inside,
+    );
+    p.galley(rect.center() - g.size() / 2.0, g, color);
 }
 
-/// A compact row of choices in a rounded box; the chosen one red. Whether it changed.
+/// A modern segmented control backed by `&[&str]` labels and an active index (`usize`).
+/// Returns `Some(new_index)` when the user clicks a different option.
+pub fn seg_labels(ui: &mut egui::Ui, active: Option<usize>, labels: &[String]) -> Option<usize> {
+    let font = semi(12.0);
+    let galleys: Vec<_> = labels
+        .iter()
+        .map(|l| ui.painter().layout_no_wrap(l.clone(), font.clone(), WHITE))
+        .collect();
+    let widths: Vec<f32> = galleys.iter().map(|g| (g.size().x + 18.0).max(38.0)).collect();
+    let size = vec2(widths.iter().sum::<f32>() + 6.0, CONTROL_H);
+    let (outer, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(outer, RADIUS_SM, c([13, 13, 15]));
+    ui.painter()
+        .rect_stroke(outer, RADIUS_SM, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+    let mut x = outer.left() + 3.0;
+    let mut picked = None;
+    for (i, (g, w)) in galleys.into_iter().zip(widths).enumerate() {
+        let r = Rect::from_min_size(pos2(x, outer.top() + 3.0), vec2(w, outer.height() - 6.0));
+        let resp = ui.interact(
+            r,
+            ui.make_persistent_id(("seg-l", i, outer.left() as i32, outer.top() as i32)),
+            Sense::click(),
+        );
+        let on = active == Some(i);
+        let p = ui.painter();
+        if on {
+            p.rect_filled(r, 5.0, WHITE);
+        } else if resp.hovered() {
+            p.rect_filled(r, 5.0, CONTROL_HOVER);
+        }
+        let ink = if on {
+            INK
+        } else if resp.hovered() {
+            WHITE
+        } else {
+            MUTED
+        };
+        p.galley_with_override_text_color(r.center() - g.size() / 2.0, g, ink);
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
+            picked = Some(i);
+        }
+        x += w;
+    }
+    picked
+}
+
+/// A modern stepped slider for discrete choices (e.g. sharpening, exposure, HUD scale).
+/// `index` is `0..count` (or `None` for Auto/Default); returns `Some(new_index)` when dragged/clicked.
+pub fn stepped_slider(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    index: usize,
+    count: usize,
+    value_label: &str,
+) -> Option<usize> {
+    if count <= 1 {
+        return None;
+    }
+    let mut changed = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let track_w = 156.0;
+        let (rect, resp) = ui.allocate_exact_size(vec2(track_w, CONTROL_H), Sense::click_and_drag());
+        let max_i = (count - 1) as f32;
+        if (resp.clicked() || resp.dragged())
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let pad = 8.0;
+            let t = ((pos.x - (rect.left() + pad)) / (rect.width() - pad * 2.0)).clamp(0.0, 1.0);
+            let next = (t * max_i).round() as usize;
+            if next != index {
+                changed = Some(next);
+            }
+        }
+        let cur = changed.unwrap_or(index);
+        let frac = (cur as f32 / max_i).clamp(0.0, 1.0);
+        let pad = 8.0;
+        let track = Rect::from_min_max(
+            pos2(rect.left() + pad, rect.center().y - 2.5),
+            pos2(rect.right() - pad, rect.center().y + 2.5),
+        );
+        let knob_x = egui::lerp(track.left()..=track.right(), frac);
+        let p = ui.painter();
+        p.rect_filled(track, 2.5, c([40, 40, 46]));
+        if frac > 0.0 {
+            let fill = Rect::from_min_max(track.min, pos2(knob_x, track.bottom()));
+            p.rect_filled(fill, 2.5, BRAND);
+        }
+        let hot = resp.hovered() || resp.dragged();
+        let r = if hot { 8.0 } else { 7.0 };
+        p.circle_filled(pos2(knob_x, rect.center().y), r, WHITE);
+        if hot {
+            p.circle_stroke(pos2(knob_x, rect.center().y), r + 2.0, Stroke::new(1.5, BRAND.gamma_multiply(0.5)));
+        }
+        let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let _ = id;
+        // Crisp fixed-width readout pill.
+        let vg = ui.painter().layout_no_wrap(value_label.to_owned(), semi(12.0), WHITE);
+        let pill_w = (vg.size().x + 16.0).max(58.0);
+        let (pr, _) = ui.allocate_exact_size(vec2(pill_w, 26.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(pr, RADIUS_SM, CONTROL);
+        p.rect_stroke(pr, RADIUS_SM, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        p.galley(pr.center() - vg.size() / 2.0, vg, WHITE);
+    });
+    changed
+}
+
+/// A compact segmented control: dark well with hairline border; the selected choice is crisp
+/// white with dark ink so brand red stays reserved for primary actions and active states.
 pub fn seg<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) -> bool {
-    let font = FontId::new(12.5, FontFamily::Proportional);
+    let font = semi(12.0);
     let galleys: Vec<_> = options
         .iter()
-        .map(|(_, l)| ui.painter().layout_no_wrap(l.to_uppercase(), font.clone(), WHITE))
+        .map(|(_, l)| ui.painter().layout_no_wrap((*l).to_owned(), font.clone(), WHITE))
         .collect();
-    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 18.0).collect();
-    let size = vec2(widths.iter().sum::<f32>() + 6.0, 30.0);
+    let widths: Vec<f32> = galleys.iter().map(|g| (g.size().x + 18.0).max(36.0)).collect();
+    let size = vec2(widths.iter().sum::<f32>() + 6.0, CONTROL_H);
     let (outer, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(outer, RADIUS_SM, c([14, 14, 16]));
     ui.painter()
-        .rect_stroke(outer, 6.0, Stroke::new(1.0, CARD_LINE), egui::StrokeKind::Inside);
+        .rect_stroke(outer, RADIUS_SM, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
     let mut x = outer.left() + 3.0;
     let mut changed = false;
     for ((v, _), (g, w)) in options.iter().zip(galleys.into_iter().zip(widths)) {
@@ -630,11 +695,17 @@ pub fn seg<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T,
         let on = *value == *v;
         let p = ui.painter();
         if on {
-            p.rect_filled(r, 4.0, BRAND);
+            p.rect_filled(r, 4.0, WHITE);
         } else if resp.hovered() {
-            p.rect_filled(r, 4.0, veil(14));
+            p.rect_filled(r, 4.0, CONTROL_HOVER);
         }
-        let ink = if on || resp.hovered() { WHITE } else { MUTED };
+        let ink = if on {
+            INK
+        } else if resp.hovered() {
+            WHITE
+        } else {
+            MUTED
+        };
         p.galley_with_override_text_color(r.center() - g.size() / 2.0, g, ink);
         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
             *value = *v;

@@ -22,13 +22,6 @@ pub fn section(page: Page) -> &'static str {
     }
 }
 
-pub fn page_title(page: Page) -> &'static str {
-    match page {
-        Page::Picture => "Picture",
-        Page::Untested => "Untested",
-    }
-}
-
 /// The settings file of a data folder.
 pub fn settings_path(data: &Path) -> PathBuf {
     crate::gamedata::title_dir(data).join("settings.ini")
