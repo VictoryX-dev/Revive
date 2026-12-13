@@ -278,6 +278,49 @@ pub(crate) fn remake(handle: u64, by: host::By) {
     }
 }
 
+/// The view slots, as (title heap, index), that show a resource placed in
+/// one of `heaps`, by address those of replaced layouts of the title's alias
+/// pool (`crate::poolheap`), which their records do not name any more.
+/// Ported from `larpcity/larp#6271` (GPL-3.0-or-later).
+pub(crate) fn slots_placed_in(heaps: &[usize]) -> Vec<(usize, u32)> {
+    let live = SHADER_HEAPS.read();
+    let mut slots = Vec::new();
+    for &(start, _, at) in live.iter() {
+        // SAFETY: registered heaps are live (removed when dropped, which
+        // waits for the lock held here).
+        let heap = unsafe { &*(at as *const Heap) };
+        if let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) {
+            let there = host.slots_placed_in(heaps, |index| start + u64::from(index) * u64::from(step));
+            slots.extend(there.into_iter().map(|index| (at, index)));
+        }
+    }
+    slots
+}
+
+/// Makes each of `slots` ([`slots_placed_in`]) again from its record, as a
+/// submission's drain does a buffer view, left null for the draw that reads
+/// it; null too if the record names no view, one that has ended, or a
+/// texture, whose view is made by what reads the slot next.
+/// How many let go of a resource in each of `heaps`. No submission in flight
+/// may read the slots.
+pub(crate) fn remake_placed_in(slots: &[(usize, u32)], heaps: &[usize]) -> Vec<usize> {
+    let live = SHADER_HEAPS.read();
+    let mut let_go = vec![0; heaps.len()];
+    for &(at, index) in slots {
+        if !live.iter().any(|h| h.2 == at) {
+            continue;
+        }
+        // SAFETY: as in `slots_placed_in`.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let (Some(Some(host)), Some(handle)) = (heap.host.get(), heap.handle(index))
+            && let Some(which) = host.remake_placed_in(index, handle, heaps)
+        {
+            let_go[which] += 1;
+        }
+    }
+    let_go
+}
+
 /// The title address of the top level that the structure view at `handle`
 /// names, if a shader-visible heap holds one there.
 pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {

@@ -115,15 +115,47 @@ pub(super) fn generation() -> (u32, &'static str, bool, bool) {
 /// Swap chain presents so far, on either path (the title's frames, and
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+/// Latest DXGI `GetLastPresentCount()` while AMD's FSR proxy swap chain is
+/// armed (`(1 << 63) | count`, or `0` when inactive).
+static PROXY_PRESENTS: AtomicU64 = AtomicU64::new(0);
+const PROXY_PRESENT_TAG: u64 = 1 << 63;
+
+/// Present counter sampled either from the layer's own counter or directly from
+/// DXGI's `GetLastPresentCount()` when AMD's FSR proxy swap chain owns pacing.
+/// Ported from `larpcity/larp#3624` (GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PresentCount {
+    Layer(u64),
+    Proxy(u32),
+}
+
+impl PresentCount {
+    pub(super) fn since(self, previous: Self) -> Option<u64> {
+        match (self, previous) {
+            (Self::Layer(now), Self::Layer(before)) => now.checked_sub(before),
+            (Self::Proxy(now), Self::Proxy(before)) => {
+                let delta = now.wrapping_sub(before);
+                (delta <= i32::MAX as u32).then_some(u64::from(delta))
+            }
+            _ => None,
+        }
+    }
+}
 
 /// A swap chain present was made.
 pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Swap chain presents so far.
-pub(super) fn presents() -> u64 {
-    PRESENTS.load(Ordering::Relaxed)
+/// Swap chain presents so far (using DXGI's `GetLastPresentCount()` while AMD's
+/// FSR proxy swap chain is armed).
+pub(super) fn presents() -> PresentCount {
+    let tagged = PROXY_PRESENTS.load(Ordering::Relaxed);
+    if tagged & PROXY_PRESENT_TAG != 0 {
+        PresentCount::Proxy(tagged as u32)
+    } else {
+        PresentCount::Layer(PRESENTS.load(Ordering::Relaxed))
+    }
 }
 
 /// The frame line's figures of its last second, as f32 bits (NaN before
@@ -157,7 +189,17 @@ pub(super) fn seconds() -> (Option<f32>, Option<f32>, Option<f32>) {
 }
 
 /// One of the title's frames reached the host's present (on either path).
-pub(crate) fn frame() {
+pub(crate) fn frame(proxy_chain: Option<&windows::Win32::Graphics::Dxgi::IDXGISwapChain3>) {
+    if let Some(chain) = proxy_chain {
+        // SAFETY: the presenter holds the live swap chain.
+        if let Ok(count) = unsafe { chain.GetLastPresentCount() } {
+            PROXY_PRESENTS.store(PROXY_PRESENT_TAG | u64::from(count), Ordering::Relaxed);
+        } else {
+            PROXY_PRESENTS.store(0, Ordering::Relaxed);
+        }
+    } else if PROXY_PRESENTS.load(Ordering::Relaxed) != 0 {
+        PROXY_PRESENTS.store(0, Ordering::Relaxed);
+    }
     poll_key();
     if super::hud::shown() {
         super::hud::frame();
@@ -195,4 +237,15 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
         let mean = |k: usize| times[..k].iter().sum::<f32>() / k as f32;
         assert_eq!(got, Some([mean(n.div_ceil(100)), mean(n.div_ceil(1000)), times[0]]));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn present_count_handles_wrap_and_source_switch() {
+    assert_eq!(PresentCount::Layer(10).since(PresentCount::Layer(4)), Some(6));
+    assert_eq!(PresentCount::Layer(4).since(PresentCount::Layer(10)), None);
+    assert_eq!(PresentCount::Proxy(2).since(PresentCount::Proxy(u32::MAX - 1)), Some(4));
+    assert_eq!(PresentCount::Proxy(5).since(PresentCount::Proxy(10)), None);
+    assert_eq!(PresentCount::Proxy(5).since(PresentCount::Layer(5)), None);
+    assert_eq!(PresentCount::Layer(5).since(PresentCount::Proxy(5)), None);
 }

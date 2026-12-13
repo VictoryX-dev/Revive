@@ -4385,6 +4385,16 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     }
 }
 
+/// Whether `buffer` is the copy of a title buffer that holds `address`. Makes
+/// none. Ported from `larpcity/larp#6271` (GPL-3.0-or-later).
+pub(crate) fn copies(address: u64, buffer: &ID3D12Resource) -> bool {
+    buffers()
+        .range(..=(address, usize::MAX))
+        .rev()
+        .take(64)
+        .any(|(_, e)| e.end > address && e.shadow.as_ref().is_some_and(|s| s.buffer == *buffer))
+}
+
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
