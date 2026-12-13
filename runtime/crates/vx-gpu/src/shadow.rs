@@ -1851,10 +1851,17 @@ unsafe fn diff_copy_avx512(dst: *mut u8, src: &[u8]) -> usize {
 }
 
 /// Copies into `dst` only the bytes of `src` that differ from what `dst`
-/// already holds, and returns how many bytes it wrote. Unchanged bytes are
-/// never written, so a reader of the unchanged part of write-combined or
-/// in-flight GPU-visible memory never sees a torn value, and no store is
-/// spent on them. Picks AVX-512BW, AVX2 or scalar at run time.
+/// already holds, and returns how many bytes it wrote. Picks AVX-512BW, AVX2
+/// or scalar at run time. Ported from neon-agi/tequila `3b383a4`.
+///
+/// `dst` is read in full. Use it only on WRITE_BACK (CPU-cached) memory, never
+/// on WRITE_COMBINE or uncached mappings, where those reads are extremely slow.
+/// On WRITE_BACK/UMA memory the point is that unchanged bytes are never
+/// written: a GPU reader of the unchanged part of an in-flight buffer cannot
+/// see them torn, and no store is spent on them. Changed bytes inside a
+/// partial 32-byte block are written byte by byte (`store_diff_32`), so a
+/// concurrent GPU reader of a changed multi-byte value can still see it torn;
+/// only unchanged bytes are guaranteed untouched.
 ///
 /// # Safety
 /// `dst` must be valid for reads and writes of `src.len()` bytes, must not
@@ -5900,12 +5907,52 @@ mod tests {
         (a, b)
     }
 
+    /// Plain full-width temporal-store copy (no streaming stores, no compare).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn copy_storeu_avx2(dst: *mut u8, src: &[u8]) -> usize {
+        use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+        let n = src.len();
+        let mut i = 0;
+        while i + 32 <= n {
+            unsafe {
+                let v = _mm256_loadu_si256(src.as_ptr().add(i).cast::<__m256i>());
+                _mm256_storeu_si256(dst.add(i).cast::<__m256i>(), v);
+            }
+            i += 32;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr().add(i), dst.add(i), n - i) };
+        n
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw")]
+    unsafe fn copy_storeu_avx512(dst: *mut u8, src: &[u8]) -> usize {
+        use std::arch::x86_64::{_mm512_loadu_si512, _mm512_storeu_si512};
+        let n = src.len();
+        let mut i = 0;
+        while i + 64 <= n {
+            unsafe {
+                let v = _mm512_loadu_si512(src.as_ptr().add(i).cast());
+                _mm512_storeu_si512(dst.add(i).cast(), v);
+            }
+            i += 64;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr().add(i), dst.add(i), n - i) };
+        n
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[test]
     #[ignore = "benchmark"]
     fn diff_copy_vs_copy_bench() {
         use std::hint::black_box;
         use std::time::Instant;
+        // Diff-copy reads all of `dst`, so by design it is used only on WRITE_BACK
+        // (CPU-cached) memory; WC/GPU_UPLOAD paths blind-overwrite instead. This
+        // bench therefore measures ordinary memory only, never write-combined.
+        // `copy` is the CRT memcpy (may switch to non-temporal stores for large
+        // sizes); `copy_storeu` is a plain temporal-store SIMD loop as a fair baseline.
         // Each timed unit alternates `a` and `b` into one destination so every
         // call sees `pct` percent changed lines; one call's time is half a pair.
         let avx2 = std::arch::is_x86_feature_detected!("avx2");
@@ -5925,6 +5972,11 @@ mod tests {
                     unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), d, s.len()) };
                     s.len()
                 }));
+                if avx512 {
+                    variants.push(("copy_storeu", copy_storeu_avx512));
+                } else if avx2 {
+                    variants.push(("copy_storeu", copy_storeu_avx2));
+                }
                 if avx2 {
                     variants.push(("avx2", diff_copy_avx2));
                 }
