@@ -200,7 +200,7 @@ Task 0 builds the bench script on `uma/1-foundation`. Branches 5–7 copy it wit
   - `GpuInfo { …, pub uma: bool }` (serde default false)
   - `pub fn is_strix_halo(vendor: u32, device: u32, name: &str) -> bool`
   - `pub fn uma_in_scope(gpu: &GpuInfo) -> bool` (= `gpu.uma && gpu.vendor_id == VENDOR_AMD`; the launcher is Windows-native, so Wine is out by construction)
-  - `pub fn uma_budget_cap(dedicated: u64, shared: u64) -> u64` (same formula as runtime Task 1)
+  - `pub fn uma_budget_cap(dedicated: u64, shared: u64) -> u64` (same formula as runtime Task 2)
   - `pub fn sizing_memory(gpu: &GpuInfo) -> u64` (UMA in scope: cap; else `dedicated_vram`)
 
 - [ ] **Step 1: Failing tests:**
