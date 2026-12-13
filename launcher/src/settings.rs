@@ -30,30 +30,6 @@ pub enum ConsoleChoice {
 }
 
 impl ConsoleChoice {
-    pub const ALL: [ConsoleChoice; 3] = [Self::Auto, Self::SeriesX, Self::SeriesS];
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::SeriesX => "Series X",
-            Self::SeriesS => "Series S",
-        }
-    }
-    /// What the choice does, for the selector's hover text.
-    pub fn hint(self) -> &'static str {
-        match self {
-            Self::Auto => {
-                "The console chosen in the game menu (F10), else Series S on a card under 12 GB and Series X on a \
-                 larger one."
-            }
-            Self::SeriesX => {
-                "The title sees an Xbox Series X: its Series X output, textures and memory (--console series-x)."
-            }
-            Self::SeriesS => {
-                "The title sees an Xbox Series S: its smaller output, Series S textures and less memory. Less work for \
-                 the card (--console series-s)."
-            }
-        }
-    }
     /// `--console auto|series-x|series-s` on the command line.
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -76,25 +52,6 @@ pub enum BudgetChoice {
     Custom,
 }
 
-impl BudgetChoice {
-    pub const ALL: [BudgetChoice; 2] = [Self::Auto, Self::Custom];
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Custom => "custom",
-        }
-    }
-    pub fn hint(self) -> &'static str {
-        match self {
-            Self::Auto => {
-                "The stream budget set in the game menu (F10, start options) if there is one, else one from the \
-                 card's memory where it is below the console's own (none on a 16 GB card)."
-            }
-            Self::Custom => "This many MB, lower than the console's own (6236 on Series X, 3977 on Series S).",
-        }
-    }
-}
-
 /// A start option the launcher can fix for the run, or leave to the game menu.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -104,17 +61,6 @@ pub enum Pick {
     Game,
     On,
     Off,
-}
-
-impl Pick {
-    pub const ALL: [Pick; 3] = [Pick::Game, Pick::On, Pick::Off];
-    pub fn label(self) -> &'static str {
-        match self {
-            Pick::Game => "game menu",
-            Pick::On => "on",
-            Pick::Off => "off",
-        }
-    }
 }
 
 /// `VICTORYX_PROMPTS`: the button pictures the title shows.
@@ -132,15 +78,6 @@ pub enum PromptsChoice {
 
 impl PromptsChoice {
     pub const ALL: [PromptsChoice; 5] = [Self::Game, Self::Auto, Self::Xbox, Self::PlayStation, Self::Keys];
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Game => "game menu",
-            Self::Auto => "auto",
-            Self::Xbox => "Xbox",
-            Self::PlayStation => "PlayStation",
-            Self::Keys => "keys",
-        }
-    }
     /// The variable's value (none: left to the game menu).
     pub fn value(self) -> Option<&'static str> {
         match self {
@@ -166,14 +103,6 @@ pub enum DisplayChoice {
 
 impl DisplayChoice {
     pub const ALL: [DisplayChoice; 4] = [Self::Game, Self::Windowed, Self::Borderless, Self::Fullscreen];
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Game => "game menu",
-            Self::Windowed => "windowed",
-            Self::Borderless => "borderless",
-            Self::Fullscreen => "fullscreen",
-        }
-    }
     pub fn value(self) -> Option<&'static str> {
         match self {
             Self::Game => None,
@@ -231,6 +160,9 @@ pub struct UserSettings {
     pub import_offer_answered: bool,
     /// The fixes picked on the Fix problems page: a fix's key to its value (none: its default).
     pub fixes: BTreeMap<String, String>,
+    /// When "Set up for this PC" last applied the settings recommended for this PC (seconds since
+    /// 1970): the first-run steps on Play count that step as done.
+    pub detected_at: Option<u64>,
 }
 
 impl Default for UserSettings {
@@ -260,6 +192,7 @@ impl Default for UserSettings {
             walkthrough_seen: false,
             import_offer_answered: false,
             fixes: BTreeMap::new(),
+            detected_at: None,
         }
     }
 }

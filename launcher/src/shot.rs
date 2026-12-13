@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shot {
     pub path: PathBuf,
-    /// launch, settings, first-start, hardware or contact.
+    /// play, warmup, mods, settings (or hud), tools (or logs, saves, pc, advanced) or help.
     pub tab: String,
-    /// guide or import: that dialog open over the page; combo: a Game settings drop-down open;
+    /// guide or import: that dialog open over the page; combo: a Settings drop-down open;
+    /// search:<words>: those words in the search box;
     /// message: a long message in the foot.
     pub dialog: Option<String>,
     /// The window's inner size, if not the usual one.

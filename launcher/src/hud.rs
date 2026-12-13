@@ -417,9 +417,7 @@ fn row(
         widgets(ui, now, changes);
         ui.add_space(4.0);
     }
-    if divider {
-        theme::row_line(ui);
-    }
+    let _ = divider;
 }
 
 /// The accent: the theme's, a named colour, or `#RRGGBB` typed in.
