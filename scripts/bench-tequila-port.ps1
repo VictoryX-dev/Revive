@@ -1,0 +1,251 @@
+<#
+.SYNOPSIS
+  Scripted A/B harness for the TEQUILA port: micro-benchmarks and offline shader translation.
+
+.DESCRIPTION
+  -Suite micro      Runs `cargo test -p <crate> --lib <test> -- --ignored --nocapture` once per
+                    -Tests entry (`crate::test_name`), -Runs times each, and collects the
+                    `BENCH <label> <value> <unit>` lines the bench tests print. Reports median and
+                    p95 (nearest rank) per label.
+  -Suite translate  Builds `victory` in a base worktree (-BaseRef, at $env:TEMP\revive-bench-base)
+                    and in the current tree, then for VICTORYX_HOST_MAX_WAVE 32 and 64 runs
+                    `revive-runtime translate --jobs 8 <GamePath>` -Runs times. Reports wall-time
+                    median and total emitted DXIL bytes, base vs head. -CountOps adds a
+                    case-sensitive substring count per op name over all dumped files.
+
+  Numbers from this script are NOT gameplay numbers. Evidence classes:
+  "synthetic micro-benchmark" (micro) and "offline translate" (translate).
+  Only -Profile release (Fat LTO) numbers are definitive.
+
+.EXAMPLE
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench-tequila-port.ps1 `
+    -Suite micro -Tests "vx-gpu::changed_runs_avx2_vs_avx512_bench" -Runs 5
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][ValidateSet('micro', 'translate')][string]$Suite,
+    [string[]]$Tests = @(),
+    [int]$Runs = 5,
+    [string]$GamePath = '',
+    [string]$BaseRef = 'main',
+    [string]$Out = '',
+    [string]$Profile = 'release',
+    [string[]]$CountOps = @()
+)
+
+$ErrorActionPreference = 'Stop'
+if ($Runs -lt 1) { throw '-Runs must be at least 1.' }
+
+$repo = (& git -C $PSScriptRoot rev-parse --show-toplevel).Trim()
+$runtimeDir = Join-Path $repo 'runtime'
+$headSha = (& git -C $repo rev-parse --short HEAD).Trim()
+
+function Get-ProfileArgs {
+    if ($Profile -eq 'release') { return @('--release') }
+    return @('--profile', $Profile)
+}
+
+function Get-Median([double[]]$v) {
+    $s = @($v | Sort-Object)
+    $n = $s.Count
+    if ($n -eq 0) { return [double]::NaN }
+    if ($n % 2 -eq 1) { return $s[($n - 1) / 2] }
+    return ($s[$n / 2 - 1] + $s[$n / 2]) / 2
+}
+
+# Nearest rank: the smallest value with at least 95 % of the samples at or below it.
+function Get-P95([double[]]$v) {
+    $s = @($v | Sort-Object)
+    $n = $s.Count
+    if ($n -eq 0) { return [double]::NaN }
+    $rank = [int][math]::Ceiling(0.95 * $n)
+    if ($rank -lt 1) { $rank = 1 }
+    return $s[$rank - 1]
+}
+
+function Format-Num([double]$x) {
+    return $x.ToString('0.###', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Get-Header([string]$evidence) {
+    $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()
+    $gpu = (@(Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }) -join ', ')
+    $line = "Evidence class: $evidence | CPU: $cpu | GPU: $gpu | profile: $Profile | runs: $Runs | head: $headSha"
+    if ($Profile -ne 'release') {
+        $line += "`n`nWARNING: profile '$Profile' is not the release profile; these numbers are not definitive."
+    }
+    return $line
+}
+
+function Write-Report([string]$text) {
+    Write-Output $text
+    if ($Out -ne '') {
+        Set-Content -Path $Out -Value $text -Encoding UTF8
+        Write-Output "`n(written to $Out)"
+    }
+}
+
+# ---------------------------------------------------------------------------------------------
+function Invoke-Micro {
+    if ($Tests.Count -eq 0) { throw '-Suite micro needs -Tests "crate::test_name" [...]' }
+    $samples = [ordered]@{}   # label -> @{ unit; values }
+    foreach ($entry in $Tests) {
+        $idx = $entry.IndexOf('::')
+        if ($idx -lt 1 -or $idx -ge $entry.Length - 2) { throw "Bad -Tests entry '$entry' (want crate::test_name)." }
+        $crate = $entry.Substring(0, $idx)
+        $test = $entry.Substring($idx + 2)
+        Push-Location $runtimeDir
+        try {
+            for ($i = 1; $i -le $Runs; $i++) {
+                Write-Host "[micro] $entry run $i/$Runs"
+                $args2 = @('test') + (Get-ProfileArgs) + @('-p', $crate, '--lib', $test, '--', '--ignored', '--nocapture')
+                $prev = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                $lines = & cargo @args2 2>&1 | ForEach-Object { "$_" }
+                $code = $LASTEXITCODE
+                $ErrorActionPreference = $prev
+                if ($code -ne 0) {
+                    $lines | Select-Object -Last 40 | ForEach-Object { Write-Host $_ }
+                    throw "cargo test failed for $entry (exit $code)."
+                }
+                foreach ($l in $lines) {
+                    if ($l -match '^\s*BENCH\s+(\S+)\s+(\S+)\s+(\S+)\s*$') {
+                        $label = $Matches[1]; $val = 0.0
+                        if (-not [double]::TryParse($Matches[2], [System.Globalization.NumberStyles]::Float,
+                                [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val)) { continue }
+                        if (-not $samples.Contains($label)) { $samples[$label] = @{ unit = $Matches[3]; values = New-Object System.Collections.Generic.List[double] } }
+                        $samples[$label].values.Add($val)
+                    }
+                }
+            }
+        }
+        finally { Pop-Location }
+    }
+
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine((Get-Header 'synthetic micro-benchmark'))
+    [void]$sb.AppendLine()
+    if ($samples.Count -eq 0) {
+        [void]$sb.AppendLine('no BENCH lines')
+    }
+    else {
+        [void]$sb.AppendLine('| label | unit | samples | median | p95 |')
+        [void]$sb.AppendLine('|---|---|---|---|---|')
+        foreach ($label in $samples.Keys) {
+            $v = $samples[$label].values.ToArray()
+            [void]$sb.AppendLine("| $label | $($samples[$label].unit) | $($v.Count) | $(Format-Num (Get-Median $v)) | $(Format-Num (Get-P95 $v)) |")
+        }
+    }
+    Write-Report $sb.ToString().TrimEnd()
+}
+
+# ---------------------------------------------------------------------------------------------
+function Build-Victory([string]$tree) {
+    Write-Host "[translate] building victory ($Profile) in $tree"
+    Push-Location (Join-Path $tree 'runtime')
+    try {
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        & cargo build @(Get-ProfileArgs) -p victory 2>&1 | ForEach-Object { Write-Host "$_" }
+        $code = $LASTEXITCODE
+        $ErrorActionPreference = $prev
+        if ($code -ne 0) { throw "cargo build failed in $tree (exit $code)." }
+    }
+    finally { Pop-Location }
+    $dir = if ($Profile -eq 'release') { 'release' } else { $Profile }
+    $exe = Join-Path $tree "runtime\target\$dir\revive-runtime.exe"
+    if (-not (Test-Path $exe)) { throw "Built binary not found: $exe" }
+    return $exe
+}
+
+function Measure-Translate([string]$exe, [int]$wave, [string]$game) {
+    $env:VICTORYX_HOST_MAX_WAVE = "$wave"
+    $env:VICTORYX_EMIT_DUMP = $null
+    Remove-Item Env:VICTORYX_EMIT_DUMP -ErrorAction SilentlyContinue
+    $times = New-Object System.Collections.Generic.List[double]
+    for ($i = 1; $i -le $Runs; $i++) {
+        $t = Measure-Command { & $exe translate --jobs 8 $game 2>&1 | Out-Null }
+        $times.Add($t.TotalSeconds)
+    }
+    # One more run with the dump on, to count the emitted DXIL.
+    $dump = Join-Path ([System.IO.Path]::GetTempPath()) ("revive-bench-dump-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dump | Out-Null
+    try {
+        $env:VICTORYX_EMIT_DUMP = $dump
+        & $exe translate --jobs 8 --list $game 2>&1 | Out-Null
+        $files = @(Get-ChildItem -Path $dump -File -Filter '*.dxil')
+        $bytes = ($files | Measure-Object -Property Length -Sum).Sum
+        if ($null -eq $bytes) { $bytes = 0 }
+        $ops = @{}
+        foreach ($op in $CountOps) {
+            $n = 0
+            foreach ($f in $files) {
+                $text = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($f.FullName))
+                $pos = 0
+                while (($pos = $text.IndexOf($op, $pos, [System.StringComparison]::Ordinal)) -ge 0) { $n++; $pos += $op.Length }
+            }
+            $ops[$op] = $n
+        }
+    }
+    finally {
+        Remove-Item Env:VICTORYX_EMIT_DUMP -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force -LiteralPath $dump -ErrorAction SilentlyContinue
+    }
+    return @{ median = (Get-Median $times.ToArray()); bytes = [double]$bytes; files = $files.Count; ops = $ops }
+}
+
+function Format-Delta([double]$base, [double]$head) {
+    if ($base -eq 0) { return 'n/a' }
+    return ((($head - $base) / $base) * 100).ToString('+0.00;-0.00;0.00', [System.Globalization.CultureInfo]::InvariantCulture) + ' %'
+}
+
+function Invoke-Translate {
+    if ($GamePath -eq '') { throw '-Suite translate needs -GamePath <dir> (an explicit path to translate).' }
+    if (-not (Test-Path -LiteralPath $GamePath)) { throw "-GamePath '$GamePath' does not exist." }
+
+    $baseTree = Join-Path $env:TEMP 'revive-bench-base'
+    if (Test-Path -LiteralPath (Join-Path $baseTree '.git')) {
+        Write-Host "[translate] reusing base worktree $baseTree"
+        & git -C $baseTree checkout --detach $BaseRef
+        if ($LASTEXITCODE -ne 0) { throw "git checkout $BaseRef failed in $baseTree." }
+    }
+    elseif (Test-Path -LiteralPath $baseTree) {
+        throw "$baseTree exists but is not a git worktree; remove it yourself or move it."
+    }
+    else {
+        & git -C $repo worktree add --detach $baseTree $BaseRef
+        if ($LASTEXITCODE -ne 0) { throw "git worktree add failed for $BaseRef." }
+    }
+    $baseSha = (& git -C $baseTree rev-parse --short HEAD).Trim()
+
+    $baseExe = Build-Victory $baseTree
+    $headExe = Build-Victory $repo
+
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine((Get-Header 'offline translate'))
+    [void]$sb.AppendLine()
+    [void]$sb.AppendLine("Base: $BaseRef ($baseSha), head: $headSha. Wall time is the median of $Runs run(s) of translate --jobs 8; DXIL bytes are the summed size of the VICTORYX_EMIT_DUMP files from one --list run.")
+    [void]$sb.AppendLine()
+    [void]$sb.AppendLine('| wave | metric | base | head | delta |')
+    [void]$sb.AppendLine('|---|---|---|---|---|')
+    $saved = $env:VICTORYX_HOST_MAX_WAVE
+    try {
+        foreach ($wave in 32, 64) {
+            $b = Measure-Translate $baseExe $wave $GamePath
+            $h = Measure-Translate $headExe $wave $GamePath
+            [void]$sb.AppendLine("| $wave | wall time median (s) | $(Format-Num $b.median) | $(Format-Num $h.median) | $(Format-Delta $b.median $h.median) |")
+            [void]$sb.AppendLine("| $wave | DXIL bytes | $($b.bytes) | $($h.bytes) | $(Format-Delta $b.bytes $h.bytes) |")
+            [void]$sb.AppendLine("| $wave | DXIL files | $($b.files) | $($h.files) | $(Format-Delta $b.files $h.files) |")
+            foreach ($op in $CountOps) {
+                [void]$sb.AppendLine("| $wave | count of '$op' | $($b.ops[$op]) | $($h.ops[$op]) | $(Format-Delta $b.ops[$op] $h.ops[$op]) |")
+            }
+        }
+    }
+    finally {
+        if ($null -eq $saved) { Remove-Item Env:VICTORYX_HOST_MAX_WAVE -ErrorAction SilentlyContinue }
+        else { $env:VICTORYX_HOST_MAX_WAVE = $saved }
+    }
+    Write-Report $sb.ToString().TrimEnd()
+}
+
+if ($Suite -eq 'micro') { Invoke-Micro } else { Invoke-Translate }
