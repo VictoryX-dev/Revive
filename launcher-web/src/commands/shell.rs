@@ -16,6 +16,10 @@ pub fn shell(c: &mut Core) -> Value {
     let first = !c.cache_filled();
     let crashed = c.last_run_crashed();
     let mods_on = c.mods_list().iter().filter(|m| m.on).count();
+    let art_key = {
+        let i = c.game_info();
+        format!("{:?}|{:?}", i.splash, i.logo)
+    };
     let summary = c.launch_summary();
     let runtime = c
         .d
@@ -52,6 +56,8 @@ pub fn shell(c: &mut Core) -> Value {
         "plain_background": c.user.plain_background,
         "guide": c.guide_at_start,
         "import_offer": c.import_offer,
+        // Which game art the page shows (Play's game_art reads it); changes with the game picked.
+        "game_art_key": art_key,
     })
 }
 

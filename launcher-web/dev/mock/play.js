@@ -2,6 +2,7 @@
 const view = {
   title: 'Ready to play', running: false,
   game_line: 'Your game · E:\\Games\\MyGame',
+  game: { name: 'Your game', folder: 'E:\\Games\\MyGame', splash: true, logo: true, key: 'mock' },
   warnings: [],
   setup_done: true,
   steps: { found: true, ready: true, detected: true, played: true, next: 2, desc1: 'Found: the launcher knows where your game is.' },
@@ -24,7 +25,7 @@ const view = {
   output: { lines: 0, exit: null },
 };
 
-export default {
+const handlers = {
   play_view: () => structuredClone(view),
   pick_game_exe: () => structuredClone(view),
   detect_settings: (_, m) => { m.toast('Set up for this PC: already on the Quality profile.'); return structuredClone(view); },
@@ -32,3 +33,13 @@ export default {
   create_shortcut: (_, m) => { m.toast('Desktop shortcut created: C:\\Users\\u\\Desktop\\ReVIve Game.lnk'); return structuredClone(view); },
   game_output: () => ['> revive-runtime.exe run game.exe --execute', 'info: ready'],
 };
+
+// The game's art in the preview: neutral generated gradients, never a game's own pictures.
+const svg = (w, h, body) => `data:image/svg+xml;utf8,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">${body}</svg>`)}`;
+const art = {
+  splash: svg(1600, 900, '<defs><linearGradient id="a" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1b2533"/><stop offset="0.55" stop-color="#3a4a62"/><stop offset="1" stop-color="#6b3442"/></linearGradient><radialGradient id="b" cx="0.72" cy="0.35" r="0.5"><stop offset="0" stop-color="#9fb3cf" stop-opacity="0.45"/><stop offset="1" stop-color="#9fb3cf" stop-opacity="0"/></radialGradient></defs><rect width="1600" height="900" fill="url(#a)"/><rect width="1600" height="900" fill="url(#b)"/>'),
+  backdrop: svg(480, 270, '<defs><linearGradient id="a" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#111821"/><stop offset="0.6" stop-color="#202a3a"/><stop offset="1" stop-color="#3a1c25"/></linearGradient></defs><rect width="480" height="270" fill="url(#a)"/>'),
+  logo: svg(128, 128, '<defs><linearGradient id="a" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3a4a62"/><stop offset="1" stop-color="#6b3442"/></linearGradient></defs><rect width="128" height="128" rx="20" fill="url(#a)"/><circle cx="64" cy="64" r="26" fill="none" stroke="#f0f4fa" stroke-opacity="0.6" stroke-width="6"/>'),
+};
+Object.assign(handlers, { game_art: () => ({ ...art }) });
+export default handlers;
