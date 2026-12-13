@@ -89,7 +89,7 @@ pub fn explain(hw: &HardwareInfo) -> String {
         .join(", ");
     format!(
         "For {card}: {list}; the console and stream budget on auto, a 60 fps cap. Frame generation is left as it \
-         is. Game settings change on the Game settings page and are saved at the next Play (or Save there)."
+         is. The settings change as unsaved on the Settings page and are kept at the next Play (or Save there)."
     )
 }
 

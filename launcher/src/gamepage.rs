@@ -1,63 +1,20 @@
-//! The "Game settings" tab: every option of the runtime's settings file, page
-//! by page as its in-game menu (F10) shows them, and the menu's start options.
-//! Changes are kept until Save (or a launch), then written into the same
-//! files the menu writes, keeping their comments and unknown keys.
+//! The game's own settings as the Settings page shows them: every option of the runtime's
+//! settings file (`settings.ini`, as its in-game menu, F10, shows them) and the menu's start
+//! options and performance HUD (`menu_style.ini`). Changes are kept as unsaved until Save (or a
+//! launch), then written into the same files the menu writes, keeping their comments and unknown
+//! keys. The page itself (categories, search, profiles) is `app/settings_page.rs`; this module
+//! keeps the values and draws one row per option.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32};
 
 use crate::gamesettings::{
-    self, Ini, Page, SETTINGS, START_OPTIONS, Setting, StartOption, default_meaning, parse_value, section,
+    self, Ini, SETTINGS, START_OPTIONS, Setting, StartOption, When, default_meaning, parse_value, section,
 };
-use crate::theme::{self, BRAND, FAINT, GREEN, MUTED, ORANGE, RED, WHITE, YELLOW};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum View {
-    Picture,
-    Start,
-    Hud,
-}
-
-impl View {
-    const ALL: [View; 3] = [View::Picture, View::Start, View::Hud];
-    fn title(self) -> &'static str {
-        match self {
-            View::Picture => "Graphics & Upscaling",
-            View::Start => "Startup & Input",
-            View::Hud => "Performance HUD",
-        }
-    }
-}
-
-/// Core graphics & upscaling keys surfaced first for everyday players.
-const ESSENTIAL_PICTURE: &[&str] = &[
-    "resolution",
-    "frame_rate",
-    "upscaler",
-    "upscaler_mode",
-    "frame_generation",
-    "frame_generator",
-    "sharpening",
-    "reflex",
-    "antilag2",
-];
-
-/// Display & menu keys shown in the first Startup & Input card.
-const START_DISPLAY: &[&str] = &["display_mode", "stretch", "perf_overlay", "style", "see", "text"];
-
-/// Controller & DualSense keys shown in the second Startup & Input card.
-const START_INPUT: &[&str] = &[
-    "controls",
-    "prompts",
-    "ds_triggers",
-    "ds_trigger_strength",
-    "ds_lightbar",
-    "ds_haptics",
-    "haptics_gain",
-];
+use crate::theme::{self, MUTED, RowMarks, WHITE, YELLOW};
 
 fn modified(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
@@ -81,38 +38,85 @@ impl Fixed<'_> {
     }
 }
 
-/// Action returned by `GamePage::ui` to the parent launcher.
-pub enum Action {
-    Message((String, Color32)),
-    ApplyRecommended,
-    ApplyBest,
+/// A plain name for an option whose runtime label is technical.
+pub fn plain_label(key: &str) -> Option<&'static str> {
+    match key {
+        "upscaler_mode" => Some("Upscaling quality"),
+        "upscaler_sharpening" => Some("Sharpening"),
+        "frame_generator" => Some("Frame generation by"),
+        "nvapi_cvv" => Some("Faster texture uploads (NVIDIA)"),
+        "scaling_mode" => Some("Game's own render scale"),
+        "taa" => Some("Edge smoothing (TAA)"),
+        "sync_interval" => Some("Wait for the screen (V-Sync)"),
+        "exposure" => Some("Brightness (exposure)"),
+        "style" => Some("Menu look"),
+        "see" => Some("Menu see-through"),
+        "text" => Some("Menu text size"),
+        "controls" => Some("Input"),
+        "ds_trigger_strength" => Some("DualSense trigger strength"),
+        "ds_lightbar" => Some("DualSense light bar"),
+        "ds_haptics" => Some("DualSense haptics"),
+        "haptics_gain" => Some("DualSense haptics strength"),
+        "mfg_unlocker" => Some("Frame generation unlock (RTX 30)"),
+        "fg_backend" => Some("Frame pacing for DLSS frames"),
+        "perf_overlay" => Some("FPS overlay at start"),
+        "advisor" => Some("Check this PC at each start"),
+        "display_mode" => Some("Window"),
+        "stretch" => Some("Picture shape"),
+        "card_budget" => Some("Video memory budget"),
+        _ => None,
+    }
 }
 
-/// Plain-English one-line descriptions for everyday settings (full technical text stays in tooltips).
-fn friendly_copy(key: &str) -> Option<&'static str> {
+/// What an option does, and what it costs, in one plain line (the full text stays in the tooltip).
+pub fn plain_help(key: &str) -> Option<&'static str> {
     match key {
-        "resolution" => Some("Display resolution the game renders to."),
-        "frame_rate" => Some("Caps maximum FPS for smoother frame pacing."),
-        "upscaler" => Some("Boosts FPS by rendering lower and upscaling sharply."),
-        "upscaler_mode" => Some("Balances image sharpness vs. frame rate."),
-        "frame_generation" => Some("Inserts extra AI/interpolated frames for smoother motion."),
-        "frame_generator" => Some("Chooses which engine generates extra frames."),
-        "sharpening" => Some("Adds crispness after upscaling."),
-        "reflex" => Some("Reduces input delay on NVIDIA GPUs."),
-        "antilag2" => Some("Reduces input delay on AMD GPUs."),
-        "texture_detail" => Some("Reduces texture resolution to save VRAM on smaller GPUs."),
-        "hud_scale" => Some("Scales the in-game HUD elements up or down."),
-        "hud_placement" => Some("Positions the in-game HUD for standard or ultrawide screens."),
-        "exposure" => Some("Adjusts overall image brightness (EV)."),
-        "first_person" => Some("Enables first-person camera mode."),
-        "language" => Some("Language used for the in-game F10 menu and overlay."),
-        "nvapi_cvv" => Some("Enables Resizable BAR VRAM upload on supported NVIDIA cards."),
+        "resolution" => Some("The size the game draws at. Higher is sharper, but slower."),
+        "frame_rate" => Some("Highest frames per second. A steady cap feels smoother than a high one."),
+        "upscaler" => Some("Draws smaller, then scales up sharply: more FPS, slightly softer."),
+        "upscaler_mode" => Some("Quality is sharper; Balanced and Performance give more FPS."),
+        "upscaler_sharpening" => Some("Crispness after upscaling. Too much looks grainy."),
+        "frame_generation" => Some("Adds frames between real ones: smoother, a little more input delay."),
+        "frame_generator" => Some("Which technology makes the extra frames."),
+        "reflex" => Some("Lower input delay on NVIDIA cards. No downside."),
+        "antilag2" => Some("Lower input delay on AMD cards. No downside."),
+        "texture_detail" => Some("Lower saves video memory: useful on cards with 8 GB or less."),
+        "hud_scale" => Some("Size of the game's on-screen HUD."),
+        "hud_placement" => Some("Where the game's HUD sits: standard or ultrawide screens."),
+        "exposure" => Some("Makes the whole picture brighter or darker."),
+        "first_person" => Some("Plays from the character's eyes."),
+        "language" => Some("Language of the F10 menu and the overlay."),
+        "nvapi_cvv" => Some("Uses Resizable BAR on supported NVIDIA cards."),
+        "taa" => Some("Smooths jagged edges. Off is sharper but shimmers."),
+        "motion_blur" => Some("Blur on fast movement."),
+        "gamma" => Some("Brightness curve of dark and light areas."),
+        "sync_interval" => Some("Waits for the screen's refresh. Only used with no frame-rate cap."),
+        "scaling_mode" => Some("The game's own render scale, before upscaling."),
+        "style" => Some("ReVIve's look or the classic panel for the F10 menu."),
+        "see" => Some("How much of the game shows through the F10 menu."),
+        "text" => Some("Text size in the F10 menu."),
+        "controls" => Some("Gamepad, keyboard and mouse, or both together."),
+        "prompts" => Some("Which button pictures the game shows."),
+        "ds_triggers" => Some("Trigger resistance and rumble on a DualSense."),
+        "ds_trigger_strength" => Some("How hard the DualSense triggers push back."),
+        "ds_lightbar" => Some("The DualSense light bar's colour."),
+        "ds_haptics" => Some("Game haptics on the DualSense, over USB."),
+        "haptics_gain" => Some("Strength of the DualSense haptics."),
+        "mfg_unlocker" => Some("Unlocks DLSS frame generation on RTX 30 cards. NVIDIA only."),
+        "fg_backend" => Some("Who paces DLSS's extra frames. NVIDIA only."),
+        "perf_overlay" => Some("Show the FPS overlay (F9) from the start."),
+        "advisor" => Some("Warns about known problems with this PC when the game starts."),
+        "display_mode" => Some("A window, or borderless over the whole screen."),
+        "stretch" => Some("Stretch the picture to fill the window instead of keeping its shape."),
+        "stream_budget" => Some("Memory for streamed textures. Lower only if textures stall."),
+        "card_budget" => Some("Video memory the game plans with. Lower it if other programs share the card."),
+        "console" => Some("Which console the game thinks it runs on."),
         _ => None,
     }
 }
 
 /// Formats a raw choice token into a clean human label for pills and dropdowns.
-fn pretty_choice(text: &str) -> String {
+pub fn pretty_choice(text: &str) -> String {
     match text.to_ascii_lowercase().as_str() {
         "off" => "Off".into(),
         "on" => "On".into(),
@@ -122,7 +126,7 @@ fn pretty_choice(text: &str) -> String {
         "ditto" => "Ditto".into(),
         "boost" => "Boost".into(),
         "auto" => "Auto".into(),
-        "mnk" => "KB & Mouse".into(),
+        "mnk" => "Keyboard & mouse".into(),
         "pad" => "Gamepad".into(),
         "ngx" => "Built-in".into(),
         "streamline" => "Streamline".into(),
@@ -144,7 +148,7 @@ fn pretty_choice(text: &str) -> String {
 fn auto_label(s: &Setting) -> String {
     let meaning = default_meaning(s);
     if meaning == "the title's own" {
-        "Auto (Game default)".to_owned()
+        "Auto (game's own)".to_owned()
     } else if meaning.len() > 26 {
         "Auto".to_owned()
     } else {
@@ -152,45 +156,34 @@ fn auto_label(s: &Setting) -> String {
     }
 }
 
-const SLIDER_KEYS: &[&str] = &["sharpening", "exposure", "hud_scale"];
+/// Options shown as a stepped slider.
+const SLIDER_KEYS: &[&str] = &["upscaler_sharpening", "exposure", "hud_scale"];
 
+fn setting(key: &str) -> Option<&'static Setting> {
+    SETTINGS.iter().find(|s| s.key == key)
+}
+
+fn start_option(key: &str) -> Option<&'static StartOption> {
+    START_OPTIONS.iter().find(|o| o.key == key)
+}
+
+#[derive(Default)]
 pub struct GamePage {
     loaded: Option<(PathBuf, Option<SystemTime>, Option<SystemTime>)>,
     settings: Ini,
     menu: Ini,
     /// Unsaved: settings key -> its value text (`default` or a choice's text).
     pending: BTreeMap<&'static str, String>,
-    /// Unsaved: start option key -> its value.
+    /// Unsaved: start option (or HUD option) key -> its value.
     pending_start: BTreeMap<&'static str, String>,
-    view: View,
     /// `--screenshot --dialog combo`: this setting's drop-down opened, to see its list.
     pub shot_open: Option<&'static str>,
     /// The card's PCI vendor: the other makers' options are hidden.
     pub vendor: u32,
     /// Show every maker's options anyway.
-    all_cards: bool,
-    /// Live search query across Game Settings.
-    search: String,
+    pub all_cards: bool,
     /// A change that changed another option too: said in the foot.
-    note: Option<String>,
-}
-
-impl Default for GamePage {
-    fn default() -> Self {
-        Self {
-            loaded: None,
-            settings: Ini::default(),
-            menu: Ini::default(),
-            pending: BTreeMap::new(),
-            pending_start: BTreeMap::new(),
-            view: View::Picture,
-            shot_open: None,
-            vendor: 0,
-            all_cards: false,
-            search: String::new(),
-            note: None,
-        }
-    }
+    pub note: Option<String>,
 }
 
 /// Options and choices that only one maker's cards have: (setting key, choice text or "" for
@@ -201,6 +194,12 @@ const ONE_MAKER: &[(&str, &str, u32)] = &[
     ("upscaler", "dlss", crate::hw::VENDOR_NVIDIA),
     ("frame_generator", "dlss", crate::hw::VENDOR_NVIDIA),
     ("antilag2", "", crate::hw::VENDOR_AMD),
+];
+
+/// Start options only one maker's cards use.
+const ONE_MAKER_START: &[(&str, u32)] = &[
+    ("mfg_unlocker", crate::hw::VENDOR_NVIDIA),
+    ("fg_backend", crate::hw::VENDOR_NVIDIA),
 ];
 
 impl GamePage {
@@ -223,17 +222,36 @@ impl GamePage {
     /// anything changed.
     pub fn propose(&mut self, data: &Path, key: &str, value: &str) -> bool {
         self.refresh(data);
-        let Some(s) = SETTINGS.iter().find(|s| s.key == key) else {
+        let Some(s) = setting(key) else {
             return false;
         };
         let before = self.value(key);
-        let in_file = self.settings.get(key).unwrap_or("default").to_owned();
-        if parse_value(s, value) == parse_value(s, &in_file) {
-            self.pending.remove(s.key);
-        } else {
-            self.pending.insert(s.key, value.to_owned());
-        }
+        self.set_pending(s.key, value);
         self.value(key) != before.to_ascii_lowercase()
+    }
+
+    /// Sets a start option or HUD option to `value` as an unsaved change. Whether anything changed.
+    pub fn propose_start(&mut self, key: &str, value: &str) -> bool {
+        if let Some(o) = start_option(key) {
+            let before = self.start_now(o);
+            if gamesettings::start_value(&self.menu, o) == value {
+                self.pending_start.remove(o.key);
+            } else {
+                self.pending_start.insert(o.key, value.to_owned());
+            }
+            return self.start_now(o) != before;
+        }
+        let Some(h) = crate::hud::option(key) else {
+            return false;
+        };
+        let saved = crate::hud::from_ini(&self.menu).get(h.key);
+        let before = self.pending_start.get(h.key).cloned().or(saved.clone());
+        if saved.as_deref() == Some(value) {
+            self.pending_start.remove(h.key);
+        } else {
+            self.pending_start.insert(h.key, value.to_owned());
+        }
+        self.pending_start.get(h.key).cloned().or(saved) != before
     }
 
     /// Whether this card's maker has `key` (with `choice`, or "" for the option itself).
@@ -267,13 +285,16 @@ impl GamePage {
                 _ => "fsr",
             };
             self.set_pending("upscaler", pick);
-            return Some(format!("Upscaler set to {pick}: frame generation needs one."));
+            return Some(format!(
+                "Upscaler set to {}: frame generation needs one.",
+                pretty_choice(pick)
+            ));
         }
         None
     }
 
     fn set_pending(&mut self, key: &str, value: &str) {
-        if let Some(s) = SETTINGS.iter().find(|s| s.key == key) {
+        if let Some(s) = setting(key) {
             let in_file = self.settings.get(key).unwrap_or("default").to_owned();
             if parse_value(s, value) == parse_value(s, &in_file) {
                 self.pending.remove(s.key);
@@ -283,17 +304,23 @@ impl GamePage {
         }
     }
 
-    /// `--screenshot --dialog hud`: the Performance HUD view.
-    pub fn show_hud(&mut self) {
-        self.view = View::Hud;
-    }
-
     pub fn dirty(&self) -> bool {
         !self.pending.is_empty() || !self.pending_start.is_empty()
     }
 
+    /// How many changes are not saved yet.
+    pub fn unsaved(&self) -> usize {
+        self.pending.len() + self.pending_start.len()
+    }
+
+    /// Drops every unsaved change.
+    pub fn revert(&mut self) {
+        self.pending.clear();
+        self.pending_start.clear();
+    }
+
     /// The files read again when they changed on disk (the game's menu wrote them) and nothing is unsaved.
-    fn refresh(&mut self, data: &Path) {
+    pub fn refresh(&mut self, data: &Path) {
         let stamp = (
             data.to_path_buf(),
             modified(&gamesettings::settings_path(data)),
@@ -318,13 +345,13 @@ impl GamePage {
         // From the files as they are now, so that nothing the menu wrote meanwhile is lost.
         let mut settings = gamesettings::load_settings(data);
         for (key, value) in &self.pending {
-            if let Some(s) = SETTINGS.iter().find(|s| s.key == *key) {
+            if let Some(s) = setting(key) {
                 settings.set(key, value, Some(section(s.page)));
             }
         }
         let mut menu = Ini::load(&gamesettings::menu_path(data));
         for (key, value) in &self.pending_start {
-            if let Some(o) = START_OPTIONS.iter().find(|o| o.key == *key) {
+            if let Some(o) = start_option(key) {
                 gamesettings::set_start(&mut menu, o, value);
             } else if crate::hud::option(key).is_some() {
                 crate::hud::set_in(&mut menu, key, value);
@@ -345,335 +372,177 @@ impl GamePage {
         Ok(n)
     }
 
-    /// The page. Returns an optional action (status message or preset request).
-    pub fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        data: &Path,
-        fixed: &Fixed,
-        game_running: bool,
-    ) -> Option<Action> {
-        self.refresh(data);
-        let mut out: Option<Action> = None;
-        ui.horizontal(|ui| {
-            let tabs: Vec<(&str, Option<String>, Option<Color32>)> = View::ALL
-                .iter()
-                .map(|&v| {
-                    let dot = match v {
-                        View::Picture => (!self.pending.is_empty()).then_some(YELLOW),
-                        View::Start => self
-                            .pending_start
-                            .keys()
-                            .any(|k| !k.starts_with("hud_"))
-                            .then_some(YELLOW),
-                        View::Hud => self
-                            .pending_start
-                            .keys()
-                            .any(|k| k.starts_with("hud_"))
-                            .then_some(YELLOW),
-                    };
-                    (v.title(), None, dot)
-                })
-                .collect();
-            let active = View::ALL.iter().position(|&v| v == self.view).unwrap_or(0);
-            if let Some(i) = theme::tab_strip(ui, &tabs, active, 14.0, 34.0) {
-                self.view = View::ALL[i];
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let dirty = self.dirty();
-                let can_save = dirty && !game_running;
-                if ui
-                    .add_enabled(can_save, theme::primary("Save", 16.0).min_size(egui::vec2(78.0, 30.0)))
-                    .on_disabled_hover_text(if game_running {
-                        "Close the game first, or change settings in the in-game menu (F10)."
-                    } else {
-                        "No unsaved changes."
-                    })
-                    .clicked()
-                {
-                    out = Some(Action::Message(match self.save(data) {
-                        Ok(n) => (
-                            format!(
-                                "Game settings saved ({n} change{}): applies on next launch.",
-                                if n == 1 { "" } else { "s" }
-                            ),
-                            GREEN,
-                        ),
-                        Err(e) => (format!("Game settings not saved: {e}"), RED),
-                    }));
-                }
-                if dirty && ui.add(theme::button("Revert")).clicked() {
-                    self.pending.clear();
-                    self.pending_start.clear();
-                }
-                if ui
-                    .add(theme::ghost("Reset page"))
-                    .on_hover_text("Reset every option on this tab back to its default (Save writes it).")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.page_to_defaults();
-                }
-                if dirty {
-                    let n = self.pending.len() + self.pending_start.len();
-                    theme::badge(ui, &format!("{n} unsaved"), YELLOW);
-                }
-            });
-        });
-        theme::row_line(ui);
-        ui.add_space(12.0);
-
-        // Quick search + 1-click presets bar (on Graphics & Startup tabs).
-        if matches!(self.view, View::Picture | View::Start) {
-            ui.horizontal(|ui| {
-                let search_w = (ui.available_width() * 0.36).clamp(180.0, 280.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Search settings…")
-                        .desired_width(search_w)
-                        .margin(egui::Margin::symmetric(10, 6)),
-                );
-                if !self.search.is_empty()
-                    && ui
-                        .add(theme::small("Clear"))
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                {
-                    self.search.clear();
-                }
-                if self.view == View::Picture {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(!game_running, theme::ghost("Best: Looks + FPS"))
-                            .on_hover_text("Apply Ultra Quality upscaling, sharpening, low latency, and full textures.")
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            out = Some(Action::ApplyBest);
-                        }
-                        if ui
-                            .add_enabled(!game_running, theme::ghost("Recommended for PC"))
-                            .on_hover_text("Auto-tune graphics settings for your GPU and VRAM.")
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            out = Some(Action::ApplyRecommended);
-                        }
-                    });
-                }
-            });
-            ui.add_space(10.0);
+    /// Every option back to its default, as unsaved changes (Save writes them).
+    pub fn reset_to_defaults(&mut self) {
+        for s in SETTINGS.iter() {
+            self.set_pending(s.key, "default");
         }
-
-        egui::ScrollArea::vertical()
-            .id_salt("game-settings")
-            .auto_shrink([false, false])
-            .show(ui, |ui| match self.view {
-                View::Picture => self.picture_page(ui, fixed, data),
-                View::Start => self.start_page(ui, fixed, data),
-                View::Hud => {
-                    let path = gamesettings::menu_path(data).display().to_string();
-                    crate::hud::page(ui, &self.menu, &mut self.pending_start, &path);
-                }
-            });
-        if let Some(n) = self.note.take() {
-            out = Some(Action::Message((n, YELLOW)));
-        }
-        out
-    }
-
-    fn page_to_defaults(&mut self) {
-        match self.view {
-            View::Picture => {
-                for s in SETTINGS.iter() {
-                    if self
-                        .settings
-                        .get(s.key)
-                        .is_some_and(|v| !v.eq_ignore_ascii_case("default"))
-                    {
-                        self.pending.insert(s.key, "default".into());
-                    } else {
-                        self.pending.remove(s.key);
-                    }
-                }
-            }
-            View::Start => {
-                for o in START_OPTIONS.iter().filter(|o| !o.keep) {
-                    if gamesettings::start_value(&self.menu, o) != o.default {
-                        self.pending_start.insert(o.key, o.default.to_owned());
-                    } else {
-                        self.pending_start.remove(o.key);
-                    }
-                }
-            }
-            View::Hud => {
-                let saved = crate::hud::from_ini(&self.menu);
-                let default = crate::hud_config::Config::default();
-                for o in &crate::hud::OPTIONS {
-                    let d = default.get(o.key).unwrap_or_default();
-                    if saved.get(o.key).as_deref() != Some(d.as_str()) {
-                        self.pending_start.insert(o.key, d);
-                    } else {
-                        self.pending_start.remove(o.key);
-                    }
-                }
-            }
-        }
-    }
-
-    fn is_setting_visible(&self, s: &Setting) -> bool {
-        let set = self
-            .settings
-            .get(s.key)
-            .is_some_and(|v| !v.eq_ignore_ascii_case("default"));
-        self.offered(s.key, "") || set
-    }
-
-    fn matches_search(&self, label: &str, key: &str, about: &str) -> bool {
-        let q = self.search.trim().to_ascii_lowercase();
-        if q.is_empty() {
-            return true;
-        }
-        let friendly = friendly_copy(key).unwrap_or("");
-        label.to_ascii_lowercase().contains(&q)
-            || key.to_ascii_lowercase().contains(&q)
-            || friendly.to_ascii_lowercase().contains(&q)
-            || about.to_ascii_lowercase().contains(&q)
-    }
-
-    fn picture_page(&mut self, ui: &mut egui::Ui, fixed: &Fixed, data: &Path) {
-        let searching = !self.search.trim().is_empty();
-        let essentials: Vec<&'static Setting> = ESSENTIAL_PICTURE
-            .iter()
-            .filter_map(|k| SETTINGS.iter().find(|s| s.page == Page::Picture && s.key == *k))
-            .filter(|s| self.is_setting_visible(s) && self.matches_search(s.label, s.key, s.about))
-            .collect();
-        if !essentials.is_empty() {
-            theme::card(ui, |ui| {
-                theme::heading(ui, "Display & Upscaling");
-                ui.label(
-                    RichText::new(
-                        "Core resolution, upscaler, frame generation, and latency settings. Also editable in-game via F10.",
-                    )
-                    .size(12.5)
-                    .color(MUTED),
-                );
-                ui.add_space(10.0);
-                for (idx, s) in essentials.iter().enumerate() {
-                    self.setting_row(ui, s, fixed, idx + 1 < essentials.len());
-                }
-            });
-        }
-
-        let others: Vec<&'static Setting> = SETTINGS
-            .iter()
-            .filter(|s| s.page == Page::Picture && !ESSENTIAL_PICTURE.contains(&s.key))
-            .filter(|s| self.is_setting_visible(s) && self.matches_search(s.label, s.key, s.about))
-            .collect();
-        if !others.is_empty() {
-            theme::card(ui, |ui| {
-                theme::heading(ui, "Visuals & Camera");
-                ui.label(
-                    RichText::new(
-                        "Additional verified picture and in-game HUD options. Auto keeps the game's own value.",
-                    )
-                    .size(12.5)
-                    .color(MUTED),
-                );
-                ui.add_space(10.0);
-                for (idx, s) in others.iter().enumerate() {
-                    self.setting_row(ui, s, fixed, idx + 1 < others.len());
-                }
-            });
-        }
-
-        let untested: Vec<&'static Setting> = SETTINGS
-            .iter()
-            .filter(|s| s.page == Page::Untested)
-            .filter(|s| self.is_setting_visible(s) && self.matches_search(s.label, s.key, s.about))
-            .collect();
-        let active_untested = untested
-            .iter()
-            .filter(|s| {
-                self.pending.contains_key(s.key)
-                    || self
-                        .settings
-                        .get(s.key)
-                        .is_some_and(|v| !v.eq_ignore_ascii_case("default"))
-            })
-            .count();
-        if searching && essentials.is_empty() && others.is_empty() && untested.is_empty() {
-            theme::card(ui, |ui| {
-                ui.label(RichText::new("No settings match your search.").color(MUTED));
-            });
-            return;
-        }
-        if !searching || !untested.is_empty() {
-            let summary = if active_untested > 0 {
-                format!("{active_untested} experimental active")
+        for o in START_OPTIONS.iter().filter(|o| !o.keep) {
+            if gamesettings::start_value(&self.menu, o) != o.default {
+                self.pending_start.insert(o.key, o.default.to_owned());
             } else {
-                format!("{} experimental options", untested.len())
-            };
-            collapsible_card(
-                ui,
-                "game-settings-advanced",
-                "Advanced & Experimental",
-                &summary,
-                active_untested > 0 || searching,
-                |ui| {
-                    if self.vendor != 0 {
-                        ui.checkbox(
-                            &mut self.all_cards,
-                            "Show options for all GPU vendors (DLSS, Reflex, Anti-Lag 2)",
-                        );
-                        ui.add_space(6.0);
-                    }
-                    ui.label(
-                        RichText::new(format!(
-                            "Settings file: {}",
-                            gamesettings::settings_path(data).display()
-                        ))
-                        .small()
-                        .monospace()
-                        .color(FAINT),
-                    );
-                    ui.add_space(10.0);
-                    theme::section_eyebrow(ui, "Untested game options");
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "Options read by the game whose PC behaviour is not yet fully verified. Leave at Auto unless testing.",
-                            )
-                            .size(12.5)
-                            .color(ORANGE),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(8.0);
-                    for (idx, s) in untested.iter().enumerate() {
-                        self.setting_row(ui, s, fixed, idx + 1 < untested.len());
-                    }
-                },
-            );
+                self.pending_start.remove(o.key);
+            }
+        }
+        let saved = crate::hud::from_ini(&self.menu);
+        let default = crate::hud_config::Config::default();
+        for o in &crate::hud::OPTIONS {
+            let d = default.get(o.key).unwrap_or_default();
+            if saved.get(o.key).as_deref() != Some(d.as_str()) {
+                self.pending_start.insert(o.key, d);
+            } else {
+                self.pending_start.remove(o.key);
+            }
         }
     }
 
-    fn setting_row(&mut self, ui: &mut egui::Ui, s: &'static Setting, fixed: &Fixed, divider: bool) {
+    /// The options of an exported settings file as unsaved changes (an empty text: that file's
+    /// options left as they are). How many changed.
+    pub fn import(&mut self, data: &Path, settings_text: &str, menu_text: &str) -> usize {
+        self.refresh(data);
+        let mut n = 0;
+        if !settings_text.trim().is_empty() {
+            let ini = Ini::parse(settings_text);
+            for s in SETTINGS.iter() {
+                if self.propose(data, s.key, ini.get(s.key).unwrap_or("default")) {
+                    n += 1;
+                }
+            }
+        }
+        if !menu_text.trim().is_empty() {
+            let ini = Ini::parse(menu_text);
+            for o in START_OPTIONS.iter() {
+                let v = gamesettings::start_value(&ini, o).to_owned();
+                if self.propose_start(o.key, &v) {
+                    n += 1;
+                }
+            }
+            let hud = crate::hud::from_ini(&ini);
+            for o in &crate::hud::OPTIONS {
+                if let Some(v) = hud.get(o.key)
+                    && self.propose_start(o.key, &v)
+                {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Whether the setting is shown on this PC (offered for its card, or set already).
+    pub fn game_visible(&self, key: &str) -> bool {
+        setting(key).is_some()
+            && (self.offered(key, "")
+                || self
+                    .settings
+                    .get(key)
+                    .is_some_and(|v| !v.eq_ignore_ascii_case("default")))
+    }
+
+    /// Not at its default (unsaved changes counted).
+    pub fn game_changed(&self, key: &str) -> bool {
+        setting(key).is_some_and(|s| parse_value(s, &self.value(key)) != Some(None))
+    }
+
+    /// Whether the launcher sets the setting's variable for the run (so the file's value is not used).
+    pub fn game_overridden(key: &str, fixed: &Fixed) -> bool {
+        setting(key)
+            .and_then(|s| s.env)
+            .is_some_and(|v| fixed.first(v).is_some())
+    }
+
+    fn start_now(&self, o: &StartOption) -> String {
+        self.pending_start
+            .get(o.key)
+            .cloned()
+            .unwrap_or_else(|| gamesettings::start_value(&self.menu, o).to_owned())
+    }
+
+    /// A start option's value as it will start.
+    pub fn start_current(&mut self, data: &Path, key: &str) -> String {
+        self.refresh(data);
+        start_option(key).map(|o| self.start_now(o)).unwrap_or_default()
+    }
+
+    /// Whether the start option is shown on this PC (its maker's card, or set already).
+    pub fn start_visible(&self, key: &str) -> bool {
+        let Some(o) = start_option(key) else { return false };
+        self.all_cards
+            || self.vendor == 0
+            || !ONE_MAKER_START.iter().any(|(k, v)| *k == key && *v != self.vendor)
+            || self.start_now(o) != o.default
+    }
+
+    pub fn start_changed(&self, key: &str) -> bool {
+        start_option(key).is_some_and(|o| self.start_now(o) != o.default)
+    }
+
+    pub fn start_pending(&self, key: &str) -> bool {
+        self.pending_start.contains_key(key)
+    }
+
+    /// Whether the launcher sets what goes first for the start option (its variable or argument).
+    pub fn start_overridden(key: &str, fixed: &Fixed) -> bool {
+        start_option(key)
+            .and_then(|o| o.first)
+            .is_some_and(|f| fixed.first(f).is_some())
+    }
+
+    /// The performance HUD's options not at their defaults (unsaved changes counted).
+    pub fn hud_changes(&self) -> usize {
+        let mut now = crate::hud::from_ini(&self.menu);
+        for (k, v) in self.pending_start.iter().filter(|(k, _)| k.starts_with("hud_")) {
+            now.set(k, v);
+        }
+        let d = crate::hud_config::Config::default();
+        crate::hud::OPTIONS
+            .iter()
+            .filter(|o| now.get(o.key) != d.get(o.key))
+            .count()
+    }
+
+    /// The words a search looks in for an option (settings and start options).
+    pub fn search_text(key: &str) -> String {
+        let mut t = String::new();
+        if let Some(s) = setting(key) {
+            t = format!("{} {} {}", s.label, s.about, s.key);
+            for c in s.choices {
+                t.push(' ');
+                t.push_str(c.text);
+            }
+        } else if let Some(o) = start_option(key) {
+            t = format!("{} {} {}", o.label, o.help, o.key);
+            for (_, n) in o.values {
+                t.push(' ');
+                t.push_str(n);
+            }
+        }
+        t.push(' ');
+        t.push_str(plain_label(key).unwrap_or(""));
+        t.push(' ');
+        t.push_str(plain_help(key).unwrap_or(""));
+        t.to_lowercase()
+    }
+
+    /// The performance HUD's controls: live preview, preset, and its options.
+    pub fn hud_page(&mut self, ui: &mut egui::Ui, data: &Path) {
+        self.refresh(data);
+        let path = gamesettings::menu_path(data).display().to_string();
+        crate::hud::page(ui, &self.menu, &mut self.pending_start, &path);
+    }
+
+    /// One setting's row. `rec`: the value recommended for this PC (offered when the row's is
+    /// another). Whether it was shown (not when it is not offered for this card).
+    pub fn game_row(&mut self, ui: &mut egui::Ui, key: &str, rec: Option<&str>) -> bool {
+        let Some(s) = setting(key) else { return false };
+        if !self.game_visible(key) {
+            return false;
+        }
         let in_file = self.settings.get(s.key).unwrap_or("default").to_owned();
         let shown = self.pending.get(s.key).cloned().unwrap_or_else(|| in_file.clone());
         let pick = parse_value(s, &shown);
         let mut new: Option<String> = None;
         let pending = self.pending.contains_key(s.key);
-        let overridden = s.env.and_then(|v| fixed.first(v));
-        let badge = if pending {
-            Some(("Unsaved", YELLOW))
-        } else if overridden.is_some() {
-            Some(("Overridden", ORANGE))
-        } else if parse_value(s, &in_file) != Some(None) {
-            Some(("Custom", GREEN))
-        } else {
-            None
-        };
         let offered_choices: Vec<(usize, &'static str)> = s
             .choices
             .iter()
@@ -688,18 +557,30 @@ impl GamePage {
             && !use_slider
             && !offered_choices.is_empty()
             && offered_choices.len() <= 4
-            && total_pill_chars <= 28;
-        let help = friendly_copy(s.key).unwrap_or(s.about);
-        let id = ui.make_persistent_id(("setting-row", s.key));
-        let resp = menu_row(ui, id, s.label, help, badge, pending, |ui, _hot| {
+            && total_pill_chars <= 30;
+        let rec_text = rec.and_then(|r| {
+            let rp = parse_value(s, r)?;
+            (Some(rp) != pick).then(|| match rp {
+                None => auto_label(s),
+                Some(i) => pretty_choice(s.choices[i].text),
+            })
+        });
+        let marks = RowMarks {
+            changed: pick != Some(None),
+            unsaved: pending,
+            restart: matches!(s.when, When::Start(_)),
+            rec: rec_text.as_deref(),
+        };
+        let title = plain_label(s.key).unwrap_or(s.label);
+        let help = plain_help(s.key).unwrap_or(s.about);
+        let id = ui.make_persistent_id(("game-row", s.key));
+        let shot_open = self.shot_open;
+        let (resp, use_rec) = theme::pref_row(ui, id, title, help, marks, |ui| {
             if use_slider {
                 // Stepped slider: index 0 = Auto/default, 1..=N = choices.
                 let count = offered_choices.len() + 1;
                 let cur_idx = match pick {
-                    Some(Some(ci)) => offered_choices
-                        .iter()
-                        .position(|(i, _)| *i == ci)
-                        .map_or(0, |p| p + 1),
+                    Some(Some(ci)) => offered_choices.iter().position(|(i, _)| *i == ci).map_or(0, |p| p + 1),
                     _ => 0,
                 };
                 let label = if cur_idx == 0 {
@@ -707,16 +588,9 @@ impl GamePage {
                 } else {
                     pretty_choice(offered_choices[cur_idx - 1].1)
                 };
-                if cur_idx > 0 && ui.add(theme::small("Reset")).clicked() {
-                    new = Some("default".into());
-                }
-                if let Some(next) = theme::stepped_slider(
-                    ui,
-                    ui.make_persistent_id(("slider", s.key)),
-                    cur_idx,
-                    count,
-                    &label,
-                ) {
+                if let Some(next) =
+                    theme::stepped_slider(ui, ui.make_persistent_id(("slider", s.key)), cur_idx, count, &label)
+                {
                     new = Some(if next == 0 {
                         "default".into()
                     } else {
@@ -724,7 +598,6 @@ impl GamePage {
                     });
                 }
             } else if use_pills {
-                // One-click segmented pill bar: Auto + offered choices.
                 let mut labels = Vec::with_capacity(offered_choices.len() + 1);
                 labels.push("Auto".to_owned());
                 for (_, t) in &offered_choices {
@@ -735,7 +608,10 @@ impl GamePage {
                     Some(Some(ci)) => offered_choices.iter().position(|(i, _)| *i == ci).map(|p| p + 1),
                     None => None,
                 };
-                if let Some(next) = theme::seg_labels(ui, active, &labels) {
+                let auto_hint = format!("Auto: {}", default_meaning(s));
+                let mut hints: Vec<&str> = vec![auto_hint.as_str()];
+                hints.extend(std::iter::repeat_n("", offered_choices.len()));
+                if let Some(next) = theme::seg_hinted(ui, active, &labels, &hints) {
                     new = Some(if next == 0 {
                         "default".into()
                     } else {
@@ -743,188 +619,67 @@ impl GamePage {
                     });
                 }
             } else {
-                if self.shot_open == Some(s.key) {
+                if shot_open == Some(s.key) {
                     let combo = ui.make_persistent_id(egui::IdSalt::new(("setting", s.key)));
                     egui::Popup::open_id(ui.ctx(), combo.with("popup"));
                 }
                 let selected = match pick {
                     Some(None) => auto_label(s),
                     Some(Some(i)) => pretty_choice(s.choices[i].text),
-                    None => format!("{shown} (ignored)"),
+                    None => format!("{shown} (not used)"),
                 };
                 egui::ComboBox::from_id_salt(("setting", s.key))
                     .selected_text(selected)
-                    .width(210.0)
+                    .width(220.0)
                     .height(340.0)
                     .show_ui(ui, |ui| {
-                        if theme::option(ui, pick == Some(None), format!("Auto ({})", default_meaning(s))).clicked() {
+                        if theme::option(ui, pick == Some(None), auto_label(s)).clicked() {
                             new = Some("default".into());
                         }
-                        for (i, c) in s.choices.iter().enumerate() {
-                            if !self.offered(s.key, c.text) && pick != Some(Some(i)) {
-                                continue;
-                            }
-                            if theme::option(ui, pick == Some(Some(i)), pretty_choice(c.text)).clicked() {
-                                new = Some(c.text.to_owned());
+                        for (i, t) in &offered_choices {
+                            if theme::option(ui, pick == Some(Some(*i)), pretty_choice(t)).clicked() {
+                                new = Some((*t).to_owned());
                             }
                         }
                     });
             }
         });
-        let tip = match &overridden {
-            Some(f) => format!(
-                "{}\n{}\nOverridden by launcher: {f}\nKey: {} ({})",
-                s.about,
-                gamesettings::when(s.when),
-                s.key,
-                gamesettings::values(s)
-            ),
-            None => format!(
-                "{}\n{}\nKey: {} ({})",
-                s.about,
-                gamesettings::when(s.when),
-                s.key,
-                gamesettings::values(s)
-            ),
-        };
-        resp.on_hover_text(tip);
-        if divider {
-            theme::row_line(ui);
+        resp.on_hover_text(format!("{}\n{}", s.about, gamesettings::when(s.when)));
+        if use_rec {
+            new = rec.map(str::to_owned);
         }
         if let Some(v) = new {
-            if parse_value(s, &v) == parse_value(s, &in_file) {
-                self.pending.remove(s.key);
-            } else {
-                self.pending.insert(s.key, v);
-            }
+            self.set_pending(s.key, &v);
             if let Some(n) = self.agree(s.key) {
                 self.note = Some(n);
             }
         }
+        true
     }
 
-    fn start_page(&mut self, ui: &mut egui::Ui, fixed: &Fixed, data: &Path) {
-        let searching = !self.search.trim().is_empty();
-        let display_opts: Vec<&'static StartOption> = START_OPTIONS
-            .iter()
-            .filter(|o| START_DISPLAY.contains(&o.key) && self.matches_search(o.label, o.key, o.help))
-            .collect();
-        let input_opts: Vec<&'static StartOption> = START_OPTIONS
-            .iter()
-            .filter(|o| START_INPUT.contains(&o.key) && self.matches_search(o.label, o.key, o.help))
-            .collect();
-        let adv_opts: Vec<&'static StartOption> = START_OPTIONS
-            .iter()
-            .filter(|o| {
-                !START_DISPLAY.contains(&o.key)
-                    && !START_INPUT.contains(&o.key)
-                    && self.matches_search(o.label, o.key, o.help)
-            })
-            .collect();
-
-        if searching && display_opts.is_empty() && input_opts.is_empty() && adv_opts.is_empty() {
-            theme::card(ui, |ui| {
-                ui.label(RichText::new("No startup options match your search.").color(MUTED));
-            });
-            return;
+    /// One start option's row. Whether it was shown.
+    pub fn start_row(&mut self, ui: &mut egui::Ui, key: &str) -> bool {
+        let Some(o) = start_option(key) else { return false };
+        if !self.start_visible(key) {
+            return false;
         }
-
-        if !display_opts.is_empty() {
-            theme::card(ui, |ui| {
-                theme::heading(ui, "Display & In-Game Menu");
-                ui.label(
-                    RichText::new("Window startup behaviour, F9 performance HUD on launch, and F10 menu styling.")
-                        .size(12.5)
-                        .color(MUTED),
-                );
-                ui.add_space(10.0);
-                for (idx, o) in display_opts.iter().enumerate() {
-                    self.start_row(ui, o, fixed, idx + 1 < display_opts.len());
-                }
-            });
-        }
-
-        if !input_opts.is_empty() {
-            theme::card(ui, |ui| {
-                theme::heading(ui, "Controller & DualSense");
-                ui.label(
-                    RichText::new("Input device handling, button prompts, adaptive triggers, haptics, and light bar.")
-                        .size(12.5)
-                        .color(MUTED),
-                );
-                ui.add_space(10.0);
-                for (idx, o) in input_opts.iter().enumerate() {
-                    self.start_row(ui, o, fixed, idx + 1 < input_opts.len());
-                }
-            });
-        }
-
-        if !searching || !adv_opts.is_empty() {
-            let active_adv = adv_opts
-                .iter()
-                .filter(|o| {
-                    self.pending_start.contains_key(o.key)
-                        || self.menu.get(o.key).is_some_and(|v| v != o.default)
-                })
-                .count();
-            let summary = if active_adv > 0 {
-                format!("{active_adv} customized")
-            } else {
-                format!("{} options", adv_opts.len())
-            };
-            collapsible_card(
-                ui,
-                "start-options-advanced",
-                "Advanced Startup Options",
-                &summary,
-                active_adv > 0 || searching,
-                |ui| {
-                    ui.label(
-                        RichText::new(
-                            "Memory budgets, console profile overrides, frame-gen pacing backend, and advisor checks.",
-                        )
-                        .size(12.5)
-                        .color(MUTED),
-                    );
-                    ui.label(
-                        RichText::new(format!("Menu file: {}", gamesettings::menu_path(data).display()))
-                            .small()
-                            .monospace()
-                            .color(FAINT),
-                    );
-                    ui.add_space(10.0);
-                    for (idx, o) in adv_opts.iter().enumerate() {
-                        self.start_row(ui, o, fixed, idx + 1 < adv_opts.len());
-                    }
-                },
-            );
-        }
-    }
-
-    fn start_row(&mut self, ui: &mut egui::Ui, o: &'static StartOption, fixed: &Fixed, divider: bool) {
         let in_file = gamesettings::start_value(&self.menu, o).to_owned();
-        let shown = self
-            .pending_start
-            .get(o.key)
-            .cloned()
-            .unwrap_or_else(|| in_file.clone());
+        let shown = self.start_now(o);
         let mut new: Option<String> = None;
         let pending = self.pending_start.contains_key(o.key);
-        let overridden = o.first.and_then(|f| fixed.first(f));
-        let badge = if pending {
-            Some(("Unsaved", YELLOW))
-        } else if overridden.is_some() {
-            Some(("Overridden", ORANGE))
-        } else if self.menu.get(o.key).is_some() {
-            Some(("Custom", GREEN))
-        } else {
-            None
-        };
         let use_slider = o.key == "see";
         let total_chars: usize = o.values.iter().map(|(_, n)| n.len()).sum();
-        let use_pills = !use_slider && o.values.len() <= 4 && total_chars <= 32;
+        let use_pills = !use_slider && o.values.len() <= 4 && total_chars <= 34;
+        let marks = RowMarks {
+            changed: shown != o.default,
+            unsaved: pending,
+            restart: !matches!(o.key, "style" | "see" | "text"),
+            rec: None,
+        };
+        let title = plain_label(o.key).unwrap_or(o.label);
+        let help = plain_help(o.key).unwrap_or(o.help);
         let id = ui.make_persistent_id(("start-row", o.key));
-        let resp = menu_row(ui, id, o.label, o.help, badge, pending, |ui, _hot| {
+        let (resp, _) = theme::pref_row(ui, id, title, help, marks, |ui| {
             if use_slider {
                 let cur_idx = o.values.iter().position(|(v, _)| *v == shown).unwrap_or(0);
                 let label = o.values.get(cur_idx).map_or(shown.as_str(), |(_, n)| *n);
@@ -952,7 +707,7 @@ impl GamePage {
                 };
                 egui::ComboBox::from_id_salt(("start", o.key))
                     .selected_text(name(&shown))
-                    .width(210.0)
+                    .width(220.0)
                     .show_ui(ui, |ui| {
                         for (v, n) in o.values {
                             let label = if *v == o.default {
@@ -967,17 +722,7 @@ impl GamePage {
                     });
             }
         });
-        let tip = match &overridden {
-            Some(f) => format!(
-                "{}\nOverridden by launcher: {f}\nKey: {} in menu_style.ini",
-                o.help, o.key
-            ),
-            None => format!("{}\nKey: {} in menu_style.ini", o.help, o.key),
-        };
-        resp.on_hover_text(tip);
-        if divider {
-            theme::row_line(ui);
-        }
+        resp.on_hover_text(o.help);
         if let Some(v) = new {
             if v == in_file {
                 self.pending_start.remove(o.key);
@@ -985,11 +730,11 @@ impl GamePage {
                 self.pending_start.insert(o.key, v);
             }
         }
+        true
     }
 }
 
-/// Clean 2-column setting row: label + short plain-English description on the left,
-/// control right-aligned on the right, subtle rounded hover surface.
+/// A setting row for the HUD page (`hud.rs`): [`theme::pref_row`] with its unsaved mark.
 pub(crate) fn menu_row(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -999,50 +744,11 @@ pub(crate) fn menu_row(
     pending: bool,
     add: impl FnOnce(&mut egui::Ui, bool),
 ) -> egui::Response {
-    let last: Option<egui::Rect> = ui.ctx().data(|d| d.get_temp(id));
-    let hot = last.is_some_and(|r| ui.rect_contains_pointer(r));
-    let ground = ui.painter().add(egui::Shape::Noop);
-    let total_w = ui.available_width();
-    let left_w = (total_w * 0.48).clamp(200.0, 440.0);
-    let row = ui.horizontal(|ui| {
-        ui.set_min_height(50.0);
-        ui.add_space(6.0);
-        ui.allocate_ui_with_layout(
-            egui::vec2(left_w, 0.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.add_space(7.0);
-                ui.horizontal(|ui| {
-                    if pending {
-                        let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 3.0, BRAND);
-                    }
-                    ui.label(RichText::new(label).font(theme::semi(13.5)).color(WHITE));
-                    if let Some((text, color)) = badge {
-                        theme::badge(ui, text, color);
-                    }
-                });
-                if !help.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(help).size(12.0).color(MUTED)).wrap());
-                }
-                ui.add_space(7.0);
-            },
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(6.0);
-            add(ui, hot);
-        });
-    });
-    let r = row.response.rect;
-    let full = egui::Rect::from_min_max(
-        egui::pos2(r.left(), r.top()),
-        egui::pos2(ui.max_rect().right(), r.bottom()),
-    );
-    ui.ctx().data_mut(|d| d.insert_temp(id, full));
-    if hot {
-        ui.painter().set(ground, theme::picked_shape(full));
-    }
-    row.response
+    let marks = RowMarks {
+        unsaved: pending || badge.is_some_and(|(_, c)| c == YELLOW),
+        ..Default::default()
+    };
+    theme::pref_row(ui, id, label, help, marks, |ui| add(ui, false)).0
 }
 
 /// A clean collapsible card used for progressive disclosure in Game Settings and HUD.
@@ -1056,7 +762,7 @@ pub(crate) fn collapsible_card(
 ) {
     let id = ui.make_persistent_id(id_salt);
     let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, default_open);
-    theme::card_frame().show(ui, |ui| {
+    theme::panel(ui, egui::Margin::symmetric(22, 18), |ui| {
         ui.set_width(ui.available_width());
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
         if resp.clicked() {
