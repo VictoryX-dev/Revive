@@ -60,6 +60,21 @@ which licence. Nothing listed here is presented as ReVIve's own.
 - **Authors of the commits taken** (git authors and co-authors): larp-amd-fix,
   laranjeirajulianoo, oloStar1337, Yoshi-233 and the contributors named in each commit.
 
+## Optimisations from tequila
+
+- **Project:** tequila, a larp fork, https://github.com/neon-agi/tequila, by **neon-agi**;
+  commit 3b383a4.
+- **Licence:** GPL-3.0-or-later.
+- **What was taken** (ported, gated on AMD APUs and switched off with `VICTORYX_UMA=0`): the
+  unified-memory figures of the card's memory in `vx-gpu` (the budget cap from the carveout
+  and the shared memory, the budget as the card's own with half the shared one and the use
+  as both), a fixed 128 MiB reserve, the target as the limit for placing copies in the
+  card's memory, the alias pool's sharing only under a 10 GiB effective budget, host-copy
+  packing on any UMA budget, the unified-memory sizes of texture heap blocks, upload
+  buffers and arenas, host-copy heaps and their slack, warm upload spare heaps and spare
+  scratch chunks, write-back L0 heaps counted as card memory, and a 512 MiB ceiling on the
+  kept mip levels (the target-based limit is already at most 512 MiB, so it is an explicit
+  safety cap). Each ported function says so in its doc comment.
 
 ## Projects larp builds on (as larp credits them)
 

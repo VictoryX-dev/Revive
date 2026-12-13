@@ -50,7 +50,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 39] = [
+const RUNTIME_ONLY: [&str; 40] = [
     "VICTORYX_PRELOAD",
     "VICTORYX_KEEP_GRAPHICS_PIPELINES",
     "VICTORYX_KEEP_DRAWN_PIPELINES",
@@ -88,6 +88,7 @@ const RUNTIME_ONLY: [&str; 39] = [
     "VICTORYX_RT_FAST_TRACE",
     "VICTORYX_COPY_ENHANCED_BARRIER",
     "VICTORYX_ALIAS_SHARE",
+    "VICTORYX_UMA",
     "VICTORYX_FSR_PROXY",
     "VICTORYX_FSR_PROXY_UI",
 ];

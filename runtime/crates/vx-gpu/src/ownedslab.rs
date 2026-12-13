@@ -37,12 +37,30 @@ use windows::Win32::Graphics::Direct3D12::{
 
 /// The bytes of a heap.
 const HEAP: u64 = 16 << 20;
-/// The largest copy placed: one heap holds 16 of them at least.
+/// [`HEAP`] on a UMA host (the heap is system memory the PC also needs; ported
+/// from neon-agi/tequila `3b383a4`, GPL-3.0-or-later).
+const HEAP_UMA: u64 = 4 << 20;
+/// The largest copy placed: one heap holds 16 of them at least (4 on UMA,
+/// [`HEAP_UMA`]).
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
+/// [`SLACK`] on a UMA host. Ported from neon-agi/tequila `3b383a4`
+/// (GPL-3.0-or-later).
+const SLACK_UMA: u64 = 16 << 20;
+
+/// The bytes of a heap on a UMA host or not.
+fn heap_bytes(uma: bool) -> u64 {
+    if uma { HEAP_UMA } else { HEAP }
+}
+
+/// What the heaps kept may hold past twice the copies alive, on a UMA host or
+/// not.
+fn slack_bytes(uma: bool) -> u64 {
+    if uma { SLACK_UMA } else { SLACK }
+}
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -61,11 +79,14 @@ static COUNTS: Counts = Counts {
 /// and the heap's turn as the one placed in are over.
 struct Book {
     counts: &'static Counts,
+    /// The heap's bytes as counted into `Counts::kept`, so they are given
+    /// back as counted.
+    heap: u64,
 }
 
 impl Drop for Book {
     fn drop(&mut self) {
-        self.counts.kept.fetch_sub(HEAP, Relaxed);
+        self.counts.kept.fetch_sub(self.heap, Relaxed);
     }
 }
 
@@ -85,30 +106,32 @@ impl Drop for Placed {
 /// Where in a heap whose next free offset is `next` a buffer of `size`
 /// bytes goes with placement alignment `align` (the offset, and the next
 /// free one after it); `None` if it does not fit.
-fn fit_aligned(next: u64, size: u64, align: u64) -> Option<(u64, u64)> {
+fn fit_aligned(next: u64, size: u64, align: u64, heap: u64) -> Option<(u64, u64)> {
     let at = next.checked_next_multiple_of(align)?;
     let end = at.checked_add(size.checked_next_multiple_of(align)?)?;
-    (end <= HEAP).then_some((at, end))
+    (end <= heap).then_some((at, end))
 }
 
 #[cfg(test)]
 fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
-    fit_aligned(next, size, ALIGN)
+    fit_aligned(next, size, ALIGN, HEAP)
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
 /// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
-    kept.saturating_add(HEAP)
+fn may_grow(live: u64, kept: u64, size: u64, heap: u64, slack: u64) -> bool {
+    kept.saturating_add(heap)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
-            .saturating_add(SLACK)
+            .saturating_add(slack)
 }
 
 /// The heap placed in now, and its next free offset.
 struct Now<H> {
     heap: H,
+    /// The bytes of `heap`.
+    size: u64,
     next: u64,
     book: Arc<Book>,
 }
@@ -132,11 +155,15 @@ struct Placing<H> {
 impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes aligned to `align`, made by `make` if the last does not
-    /// hold it; no placement for a copy to commit on its own.
+    /// hold it; no placement for a copy to commit on its own. A heap is `heap`
+    /// bytes and the heaps kept may hold `slack` past twice the copies alive
+    /// (both from [`heap_bytes`] and [`slack_bytes`], read once by the caller).
     fn place_aligned(
         &mut self,
         size: u64,
         align: u64,
+        heap_size: u64,
+        slack: u64,
         make: impl FnOnce() -> Option<H>,
     ) -> Placing<H> {
         let mut out = Placing { placed: None, gone: None };
@@ -146,7 +173,7 @@ impl<H: Clone> Slabs<H> {
         let bytes = size.next_multiple_of(align);
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit_aligned(n.next, bytes, align)
+            && let Some((at, end)) = fit_aligned(n.next, bytes, align, n.size)
         {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
@@ -160,13 +187,13 @@ impl<H: Clone> Slabs<H> {
         // The last heap is let go here: the copies in it hold it. Its book
         // goes now (an atomic); the heap is dropped by the caller after unlock.
         out.gone = self.now.take().map(|n| n.heap);
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, heap_size, slack) {
             return out;
         }
         let Some(heap) = make() else { return out };
-        let Some((at, end)) = fit_aligned(0, bytes, align) else { return out };
-        counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
+        let Some((at, end)) = fit_aligned(0, bytes, align, heap_size) else { return out };
+        counts.kept.fetch_add(heap_size, Relaxed);
+        let book = Arc::new(Book { counts, heap: heap_size });
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -174,6 +201,7 @@ impl<H: Clone> Slabs<H> {
         };
         self.now = Some(Now {
             heap: heap.clone(),
+            size: heap_size,
             next: end,
             book,
         });
@@ -183,7 +211,7 @@ impl<H: Clone> Slabs<H> {
 
     #[cfg(test)]
     fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        let (h, at, p, _) = self.place_aligned(size, ALIGN, make).placed?;
+        let (h, at, p, _) = self.place_aligned(size, ALIGN, HEAP, SLACK, make).placed?;
         Some((h, at, p))
     }
 }
@@ -224,20 +252,24 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed, u64, bool)> {
         }
         None => (ALIGN, size, false),
     };
+    // The host exists here, so `uma_opt()` is settled for the run: the heap
+    // made, counted and freed is one size.
+    let uma = crate::host::uma_opt();
+    let (heap, slack) = (heap_bytes(uma), slack_bytes(uma));
     let p = SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place_aligned(alloc_size, align, make);
+        .place_aligned(alloc_size, align, heap, slack, || make(heap));
     // Drop any replaced ID3D12Heap outside SLABS so driver release never stalls placements.
     drop(p.gone);
     let (heap, at, placed, width) = p.placed?;
     Some((heap, at, placed, width, tight))
 }
 
-fn make() -> Option<ID3D12Heap> {
+fn make(heap_size: u64) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_size,
         Properties: D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -260,7 +292,7 @@ fn make() -> Option<ID3D12Heap> {
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     tracing::debug!(
         live_mb = COUNTS.live.load(Relaxed) >> 20,
-        kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
+        kept_mb = (COUNTS.kept.load(Relaxed) + heap_size) >> 20,
         "host copies: a heap made for copies of memory the GPU owns"
     );
     Some(heap)
@@ -396,7 +428,7 @@ mod tests {
         let mut heaps_made = 0u32;
         for _ in 0..4_000 {
             let (h, _, p, width) = slabs
-                .place_aligned(1024, 256, || {
+                .place_aligned(1024, 256, HEAP, SLACK, || {
                     heaps_made += 1;
                     Some(heaps_made)
                 })
@@ -415,13 +447,13 @@ mod tests {
     fn the_heap_let_go_is_handed_back_for_off_lock_drop() {
         let c = counts();
         let mut slabs = Slabs::<u32> { counts: c, now: None };
-        let first = slabs.place_aligned(LARGEST, ALIGN, || Some(1));
+        let first = slabs.place_aligned(LARGEST, ALIGN, HEAP, SLACK, || Some(1));
         assert!(first.gone.is_none());
         let mut alive = vec![first.placed.unwrap().2];
-        while slabs.now.as_ref().is_some_and(|n| fit_aligned(n.next, LARGEST, ALIGN).is_some()) {
-            alive.push(slabs.place_aligned(LARGEST, ALIGN, || unreachable!()).placed.unwrap().2);
+        while slabs.now.as_ref().is_some_and(|n| fit_aligned(n.next, LARGEST, ALIGN, HEAP).is_some()) {
+            alive.push(slabs.place_aligned(LARGEST, ALIGN, HEAP, SLACK, || unreachable!()).placed.unwrap().2);
         }
-        let second = slabs.place_aligned(LARGEST, ALIGN, || Some(2));
+        let second = slabs.place_aligned(LARGEST, ALIGN, HEAP, SLACK, || Some(2));
         assert_eq!(second.gone, Some(1));
         assert_eq!(second.placed.as_ref().map(|p| (p.0, p.1)), Some((2, 0)));
         drop(alive);
@@ -523,5 +555,19 @@ mod tests {
             vram_64k as f64 / vram_tight.max(1) as f64,
             (vram_64k - vram_tight) as f64 / (1024.0 * 1024.0),
         );
+    }
+}
+
+#[cfg(test)]
+mod uma_size_tests {
+    use super::*;
+
+    #[test]
+    fn heaps_and_slack_are_smaller_on_uma_only() {
+        assert_eq!((heap_bytes(true), slack_bytes(true)), (4 << 20, 16 << 20));
+        assert_eq!((heap_bytes(false), slack_bytes(false)), (16 << 20, 64 << 20));
+        // The largest copy still fits the small heap four times.
+        assert!(LARGEST <= heap_bytes(true) / 4);
+        assert!(LARGEST <= heap_bytes(false) / 16);
     }
 }
