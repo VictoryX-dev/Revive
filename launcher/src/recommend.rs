@@ -43,7 +43,7 @@ pub fn settings(hw: &HardwareInfo, series_s: bool) -> Vec<(&'static str, &'stati
         out.push(("reflex", "on"));
     }
     if amd {
-        out.push(("antilag2", "on"));
+        out.push(("antilag2", ANTI_LAG_2));
     }
     // The Series S profile's "low" global illumination flickers.
     if series_s {
@@ -56,7 +56,8 @@ pub fn settings(hw: &HardwareInfo, series_s: bool) -> Vec<(&'static str, &'stati
 /// an RX 9070 XT at 2560x1440 (2026-12-08, warm runs, the bench's seven windows): FSR Ultra
 /// Quality 48.3 fps, 1 % low 31.6 against Quality's 49.8 / 33.2 and Native's 41.3 / 26.3, with a
 /// light sharpening; frame generation lowered the 1 % lows (19 against 33) and stays off.
-/// Textures one level down only on a card with little memory; Reflex or Anti-Lag 2 by maker.
+/// Textures one level down only on a card with little memory; Reflex on NVIDIA, Anti-Lag 2 off on
+/// AMD ([`ANTI_LAG_2`]).
 pub fn best(hw: &HardwareInfo) -> Vec<(&'static str, &'static str)> {
     let vram = vram_gib(hw);
     let nvidia = vendor(hw) == VENDOR_NVIDIA;
@@ -72,10 +73,18 @@ pub fn best(hw: &HardwareInfo) -> Vec<(&'static str, &'static str)> {
         out.push(("reflex", "on"));
     }
     if amd {
-        out.push(("antilag2", "on"));
+        out.push(("antilag2", ANTI_LAG_2));
     }
     out
 }
+
+/// Anti-Lag 2 in both presets: off, and said, so a preset applied over an earlier one that
+/// turned it on turns it off again. On an RX 9070 XT it lowered the frame rate and made the
+/// streaming hitches bigger: it drains the GPU's queue, so a slow CPU frame has no queued frame
+/// in front of it, and the title's tick, submit and present run on three threads a tick or two
+/// apart, which its timing from `Update` to `Present` does not expect. It stays an option on the
+/// Game settings page for whoever wants the lower latency.
+const ANTI_LAG_2: &str = "off";
 
 /// The button's hover text: what it will set, for this PC.
 pub fn explain(hw: &HardwareInfo) -> String {
@@ -129,12 +138,13 @@ mod tests {
     use crate::hw::tests::{gpu, owner_pc};
 
     #[test]
-    fn amd_gets_fsr_and_anti_lag() {
+    fn amd_gets_fsr_and_anti_lag_off() {
         let hw = owner_pc();
-        let s = settings(&hw, false);
-        assert!(s.contains(&("upscaler", "fsr")));
-        assert!(s.contains(&("antilag2", "on")));
-        assert!(!s.iter().any(|(k, _)| *k == "reflex"));
+        for s in [settings(&hw, false), best(&hw)] {
+            assert!(s.contains(&("upscaler", "fsr")));
+            assert!(s.contains(&("antilag2", "off")));
+            assert!(!s.iter().any(|(k, _)| *k == "reflex"));
+        }
     }
 
     #[test]

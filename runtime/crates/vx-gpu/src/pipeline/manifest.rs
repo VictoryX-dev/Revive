@@ -50,7 +50,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 34] = [
+const RUNTIME_ONLY: [&str; 39] = [
     "VICTORYX_PRELOAD",
     "VICTORYX_KEEP_GRAPHICS_PIPELINES",
     "VICTORYX_KEEP_DRAWN_PIPELINES",
@@ -85,6 +85,11 @@ const RUNTIME_ONLY: [&str; 34] = [
     "VICTORYX_TEXEVENT_THREADS",
     "VICTORYX_STAGING_IDLE_MS",
     "VICTORYX_RELAY_PRIORITY",
+    "VICTORYX_RT_FAST_TRACE",
+    "VICTORYX_COPY_ENHANCED_BARRIER",
+    "VICTORYX_ALIAS_SHARE",
+    "VICTORYX_FSR_PROXY",
+    "VICTORYX_FSR_PROXY_UI",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["VICTORYX_PRELOAD_", "VICTORYX_LOG_"];
@@ -494,7 +499,11 @@ fn translation_settings() -> [u8; 32] {
     crate::descriptor::host::probe_view_limit();
     hash.update(&vx_shader::emit::view_heap_limit().to_le_bytes());
     hash.update(&vx_shader::emit::view_title_limit().to_le_bytes());
-    hash.update(&[u8::from(vx_shader::emit::host_uses_wave32())]);
+    hash.update(&[
+        u8::from(vx_shader::emit::host_uses_wave32()),
+        u8::from(vx_shader::emit::host_nvidia()),
+        u8::from(vx_shader::emit::host_uses_native_f16()),
+    ]);
     hash.update(&vx_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(vx_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in vx_shader::SWITCHES {

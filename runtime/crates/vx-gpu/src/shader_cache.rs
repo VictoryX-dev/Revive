@@ -29,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 use crossbeam_channel::{Sender, unbounded};
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
-use vx_shader::emit::{HostShader, StaticSampler, UserData};
+use vx_shader::emit::{DirectConstant, HostShader, StaticSampler, UserData};
 use vx_shader::resource::RootIndexedView;
 use vx_shader::{HwStage, ResourceType, RootType, UsedResource};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GetLastError, HANDLE};
@@ -70,6 +70,10 @@ impl Default for NativeMeta {
         }
     }
 }
+
+pub(crate) const VARIANT_NORMAL: u8 = 0;
+pub(crate) const VARIANT_QUAD_MASKED: u8 = 1;
+pub(crate) const VARIANT_LISTS: u8 = 2;
 
 const DATA_FILE: &str = "shaders.data";
 const INDEX_FILE: &str = "shaders.index";
@@ -233,7 +237,7 @@ impl PackedCache {
     fn put(&self, key: Key, entry: Arc<CachedEntry>, replace: bool) {
         let encoded = {
             let _zone = vx_tracy::zone!("shader cache: encode");
-            let raw = encode_v2(&entry.host, &entry.meta);
+            let raw = encode_v3(&entry.host, &entry.meta);
             Arc::<[u8]>::from(encode_record(&raw))
         };
         let Some(tx) = self.writer_tx() else {
@@ -269,7 +273,7 @@ impl PackedCache {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn get_or_translate(
         &self,
-        quad_masked: bool,
+        variant: u8,
         build: &[u8; 32],
         wave32: bool,
         diagnostics: bool,
@@ -277,7 +281,7 @@ impl PackedCache {
         full_hash: &[u8; 32],
         translate: impl FnOnce() -> Result<(HostShader, NativeMeta), String>,
     ) -> Result<(HostShader, NativeMeta), String> {
-        let key = entry_key(quad_masked, build, wave32, diagnostics, static_rules, full_hash);
+        let key = entry_key(variant, build, wave32, diagnostics, static_rules, full_hash);
         let mut stale_code_rule = false;
         if let Some((host, meta)) = self.read_key(&key) {
             if vx_shader::emit::code_rules_digest(meta.code_len as usize, meta.code_fnv)
@@ -688,7 +692,7 @@ fn decode_record(bytes: &[u8]) -> Option<(HostShader, NativeMeta)> {
             {
                 return None;
             }
-            decode_v2(payload)
+            decode_v3(payload)
         }
         tag if tag == REC_TAG_LZ4 => {
             let raw_len = usize::try_from(u64::from_le_bytes(bytes[8..16].try_into().ok()?)).ok()?;
@@ -705,14 +709,14 @@ fn decode_record(bytes: &[u8]) -> Option<(HostShader, NativeMeta)> {
             if raw.len() != raw_len {
                 return None;
             }
-            decode_v2(&raw)
+            decode_v3(&raw)
         }
         _ => None,
     }
 }
 
 fn entry_key(
-    quad_masked: bool,
+    variant: u8,
     build: &[u8; 32],
     wave32: bool,
     diagnostics: bool,
@@ -720,7 +724,7 @@ fn entry_key(
     full_hash: &[u8; 32],
 ) -> Key {
     let mut h = blake3::Hasher::new();
-    h.update(&[u8::from(quad_masked), u8::from(wave32), u8::from(diagnostics)]);
+    h.update(&[variant, u8::from(wave32), u8::from(diagnostics)]);
     h.update(build);
     h.update(static_rules);
     h.update(full_hash);
@@ -782,6 +786,8 @@ pub(crate) fn build() -> &'static [u8; 32] {
         hash.update(&vx_shader::emit::view_title_limit().to_le_bytes());
         hash.update(&[
             u8::from(vx_shader::emit::host_uses_wave32()),
+            u8::from(vx_shader::emit::host_nvidia()),
+            u8::from(vx_shader::emit::host_uses_native_f16()),
             u8::from(vx_shader::emit::host_is_amd()),
             u8::from(vx_shader::emit::host_native_amd()),
             u8::from(vx_shader::emit::on_wine()),
@@ -817,12 +823,12 @@ pub(crate) fn build() -> &'static [u8; 32] {
 pub(crate) fn host_shader_with_meta(
     container: &[u8],
     full_hash: &[u8; 32],
-    quad_masked: bool,
+    variant: u8,
     translate: impl FnOnce() -> Result<(HostShader, NativeMeta), String>,
 ) -> Result<(HostShader, NativeMeta), String> {
     match CACHE.get() {
         Some(cache) => cache.get_or_translate(
-            quad_masked,
+            variant,
             build(),
             vx_shader::emit::host_uses_wave32(),
             vx_shader::emit::differs_by_diagnostics(container),
@@ -834,7 +840,7 @@ pub(crate) fn host_shader_with_meta(
     }
 }
 
-const MAGIC_V2: &[u8; 4] = b"VSH2";
+const MAGIC_V3: &[u8; 4] = b"VSH3";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -891,9 +897,9 @@ fn res_type(code: u32) -> Option<ResourceType> {
 }
 
 /// Little-endian words and length-prefixed lists for `HostShader` + `NativeMeta`.
-fn encode_v2(s: &HostShader, meta: &NativeMeta) -> Vec<u8> {
+fn encode_v3(s: &HostShader, meta: &NativeMeta) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.dxil.len() + 256);
-    out.extend_from_slice(MAGIC_V2);
+    out.extend_from_slice(MAGIC_V3);
     let word = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
     word(&mut out, stage);
@@ -966,6 +972,12 @@ fn encode_v2(s: &HostShader, meta: &NativeMeta) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.direct_constants.len() as u32);
+    for d in &s.direct_constants {
+        for value in [u32::from(d.root_slot), u32::from(d.table_param), d.entry, d.end] {
+            word(&mut out, value);
+        }
+    }
     // NativeMeta tail:
     let flags = u32::from(meta.stores)
         | (u32::from(meta.stores_by_address) << 1)
@@ -999,7 +1011,7 @@ fn encode_v2(s: &HostShader, meta: &NativeMeta) -> Vec<u8> {
     out
 }
 
-fn decode_v2(bytes: &[u8]) -> Option<(HostShader, NativeMeta)> {
+fn decode_v3(bytes: &[u8]) -> Option<(HostShader, NativeMeta)> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -1019,7 +1031,7 @@ fn decode_v2(bytes: &[u8]) -> Option<(HostShader, NativeMeta)> {
         }
     }
     let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC_V2 {
+    if r.take(4)? != MAGIC_V3 {
         return None;
     }
     let stage = *STAGES.get(r.word()? as usize)?;
@@ -1084,6 +1096,17 @@ fn decode_v2(bytes: &[u8]) -> Option<(HostShader, NativeMeta)> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut direct_constants = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        direct_constants.push(DirectConstant {
+            root_slot: u8::try_from(r.word()?).ok().filter(|&s| vx_shader::emit::is_direct_constant_slot(s))?,
+            table_param: u8::try_from(r.word()?).ok()?,
+            entry: r.word()?,
+            // (The host keeps that many bytes readable: none read is no entry's.)
+            end: r.word().filter(|end| (1..=1 << 16).contains(end))?,
+        });
+    }
     let flags = r.word()?;
     let stores = flags & 1 != 0;
     let stores_by_address = flags & (1 << 1) != 0;
@@ -1128,6 +1151,7 @@ fn decode_v2(bytes: &[u8]) -> Option<(HostShader, NativeMeta)> {
             lds_meetings,
             constant_reads,
             slot_views,
+            direct_constants,
         },
         NativeMeta {
             used,
@@ -1175,6 +1199,12 @@ mod tests {
             lds_meetings: [1, 0],
             constant_reads: vec![(1, 0, 16, 0)],
             slot_views: vec![(1, 0)],
+            direct_constants: vec![DirectConstant {
+                root_slot: vx_shader::emit::SLOT_DIRECT_BASE,
+                table_param: 1,
+                entry: 2,
+                end: 64,
+            }],
         };
         let sample_meta = NativeMeta {
             used: vec![UsedResource {
@@ -1202,13 +1232,14 @@ mod tests {
 
         let mut called = 0usize;
         let (h1, m1) = cache
-            .get_or_translate(false, &build_id, false, false, &static_rules, &full_hash, || {
+            .get_or_translate(VARIANT_NORMAL, &build_id, false, false, &static_rules, &full_hash, || {
                 called += 1;
                 Ok((sample_host.clone(), sample_meta.clone()))
             })
             .expect("cold write");
         assert_eq!(called, 1);
         assert_eq!(h1.dxil, sample_host.dxil);
+        assert_eq!(h1.direct_constants, sample_host.direct_constants);
         assert_eq!(m1, sample_meta);
 
         cache.flush();
@@ -1216,11 +1247,12 @@ mod tests {
         // Reopen from disk to prove on-disk persistence and zero-translation warm hit.
         let reopened = PackedCache::open(dir.clone()).expect("reopen packed shader cache");
         let (h2, m2) = reopened
-            .get_or_translate(false, &build_id, false, false, &static_rules, &full_hash, || {
+            .get_or_translate(VARIANT_NORMAL, &build_id, false, false, &static_rules, &full_hash, || {
                 panic!("warm reopened cache must not re-translate")
             })
             .expect("warm read");
         assert_eq!(h2.dxil, sample_host.dxil);
+        assert_eq!(h2.direct_constants, sample_host.direct_constants);
         assert_eq!(m2, sample_meta);
 
         // Corrupting the cached code_rules_digest forces re-translation on hit.
@@ -1228,14 +1260,14 @@ mod tests {
         stale_meta.code_rules_digest[0] ^= 0xFF;
         let bad_hash = [9u8; 32];
         let _ = reopened
-            .get_or_translate(false, &build_id, false, false, &static_rules, &bad_hash, || {
+            .get_or_translate(VARIANT_NORMAL, &build_id, false, false, &static_rules, &bad_hash, || {
                 Ok((sample_host.clone(), stale_meta))
             })
             .expect("write stale digest");
         reopened.flush();
         let mut retranslated = false;
         let (_, m3) = reopened
-            .get_or_translate(false, &build_id, false, false, &static_rules, &bad_hash, || {
+            .get_or_translate(VARIANT_NORMAL, &build_id, false, false, &static_rules, &bad_hash, || {
                 retranslated = true;
                 Ok((sample_host.clone(), sample_meta.clone()))
             })
@@ -1244,6 +1276,26 @@ mod tests {
         assert_eq!(m3, sample_meta);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn direct_constants_read_back_as_written() {
+        use vx_shader::emit::SLOT_DIRECT_BASE;
+        let mut s = vx_shader::emit::host::stub_ps();
+        s.root_srvs = vec![SLOT_DIRECT_BASE, SLOT_DIRECT_BASE + 1];
+        s.direct_constants = vec![
+            DirectConstant { root_slot: SLOT_DIRECT_BASE, table_param: 3, entry: 7, end: 64 },
+            DirectConstant { root_slot: SLOT_DIRECT_BASE + 1, table_param: 0, entry: 0, end: 1 << 16 },
+        ];
+        let meta = NativeMeta::default();
+        let bytes = encode_v3(&s, &meta);
+        assert_eq!(decode_v3(&bytes), Some((s.clone(), meta.clone())));
+        assert_eq!(decode_v3(&bytes[..bytes.len() - 4]), None);
+        let mut other = s.clone();
+        other.direct_constants[0].root_slot = vx_shader::emit::SLOT_TABLES;
+        assert_eq!(decode_v3(&encode_v3(&other, &meta)), None);
+        s.direct_constants.clear();
+        assert_ne!(encode_v3(&s, &meta), bytes);
     }
 
     #[test]
@@ -1263,7 +1315,7 @@ mod tests {
             let full = blake3::hash(container);
             cache
                 .get_or_translate(
-                    false,
+                    VARIANT_NORMAL,
                     build_id,
                     emit::host_uses_wave32(),
                     emit::differs_by_diagnostics(container),

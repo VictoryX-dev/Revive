@@ -302,6 +302,14 @@ fn pick_heap_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a 
     Some(file)
 }
 
+/// Whether the folder has a replacement for program `hash` of `stage`, which
+/// [`apply`] may put in place of its translation: its code reads the
+/// translation's table constant views through the lists
+/// (`vx_shader::emit::translate_with_lists`).
+pub(crate) fn has(hash: &str, stage: &str) -> bool {
+    entry(hash, stage).is_some()
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     entry(hash, stage).and_then(|f| pick_heap_variant(hash, stage, f))
@@ -1222,6 +1230,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        direct_constants: Vec::new(),
     };
     for p in &native.layout {
         match p.root {

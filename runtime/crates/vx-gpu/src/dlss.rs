@@ -150,15 +150,32 @@ fn upscaler_of(taken: u64) -> u32 {
     (taken >> UPSCALER_SHIFT) as u32
 }
 
-/// The upscaler asked for, as it can answer: the default is DLSS where it
-/// is ready, else FSR where it is, else the title's own; one asked that is
-/// not ready leaves the title's own ([`status`] says why).
-fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
-        u if ready(u) => u,
-        _ => OWN,
+/// Resolves `asked` against `is_ready`: explicit `DLSS` falls back to `FSR`
+/// when DLSS is unavailable and FSR is ready (ported from `Androtim/MiniXS` #477,
+/// GPL-3.0-or-later), while explicit `OWN`, `FSR`, and `DITTO` stay untouched.
+fn resolve_upscaler(asked: u32, is_ready: impl Fn(u32) -> bool) -> (u32, bool) {
+    match asked {
+        DEFAULT => ([DLSS, FSR].into_iter().find(|&u| is_ready(u)).unwrap_or(OWN), false),
+        DLSS if !is_ready(DLSS) && is_ready(FSR) => (FSR, true),
+        u if is_ready(u) => (u, false),
+        _ => (OWN, false),
     }
+}
+
+/// The upscaler asked for, as it can answer: the default is DLSS where it
+/// is ready, else FSR where it is, else the title's own; explicit `DLSS`
+/// falls back to `FSR` when DLSS is unavailable on this GPU and FSR is ready;
+/// any other asked upscaler that is not ready leaves the title's own
+/// ([`status`] says why).
+fn asked_upscaler() -> u32 {
+    let (resolved, fell_back_to_fsr) = resolve_upscaler(ASKED_UPSCALER.load(Relaxed), ready);
+    if fell_back_to_fsr {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Relaxed) {
+            tracing::info!("DLSS unavailable on this GPU; falling back to FSR");
+        }
+    }
+    resolved
 }
 
 fn asked_for() -> u64 {
@@ -1783,6 +1800,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 &crate::dlssfg::Dispatched {
                     depth: title_depth,
                     vectors: title_vectors,
+                    depth_state: read(
+                        desc,
+                        0x48 + std::mem::offset_of!(crate::ffx::Resource, state),
+                    ),
+                    vectors_state: read(
+                        desc,
+                        0x78 + std::mem::offset_of!(crate::ffx::Resource, state),
+                    ),
                     render,
                     upscale,
                     vectors_scale: scale,
@@ -1816,7 +1841,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter};
+    use super::{DEFAULT, DITTO, DLSS, FSR, History, OWN, parse_negate_jitter, resolve_upscaler};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1873,6 +1898,17 @@ mod tests {
         assert!(history.skipped(3));
         history.evaluated(3, NGX_FAIL);
         assert!(!history.skipped(4));
+    }
+
+    #[test]
+    fn dlss_falls_back_to_fsr_when_dlss_unavailable_and_fsr_ready() {
+        assert_eq!(resolve_upscaler(DLSS, |u| matches!(u, FSR | OWN)), (FSR, true));
+        assert_eq!(resolve_upscaler(DLSS, |u| matches!(u, DLSS | FSR | OWN)), (DLSS, false));
+        assert_eq!(resolve_upscaler(DLSS, |u| u == OWN), (OWN, false));
+        assert_eq!(resolve_upscaler(OWN, |u| matches!(u, FSR | OWN)), (OWN, false));
+        assert_eq!(resolve_upscaler(FSR, |u| matches!(u, DLSS | OWN)), (OWN, false));
+        assert_eq!(resolve_upscaler(DITTO, |u| matches!(u, FSR | OWN)), (OWN, false));
+        assert_eq!(resolve_upscaler(DEFAULT, |u| matches!(u, FSR | OWN)), (FSR, false));
     }
 }
 

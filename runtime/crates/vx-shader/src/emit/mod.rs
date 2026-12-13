@@ -125,15 +125,20 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{
     bvh_fences_enabled, coherent_views_enabled, f16_carry_free, heap_first_lane_enabled,
-    host_is_amd, host_native_amd, host_uses_wave32, limit_exit, limit_exit_pixel,
-    repeated_tests_enabled, set_host_amd, set_host_max_wave,
+    host_is_amd, host_native_amd, host_native_f16_override, host_nvidia, host_uses_native_f16,
+    host_uses_wave32, limit_exit, limit_exit_pixel, parse_host_native_f16_env,
+    repeated_tests_enabled, resolve_host_native_f16, set_host_amd, set_host_max_wave,
+    set_host_nvidia, set_host_uses_native_f16,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
-    heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MAX_DIRECT_SLOTS, MEMORY_FAULTS,
+    MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_STRUCTURE, SLOT_DIRECT_BASE, SLOT_FAULTS,
+    SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE,
+    USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    USER_ZERO, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot,
+    is_direct_constant_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit,
+    view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -375,6 +380,26 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// The tables' constant views the program reads through a root SRV of
+    /// their own ([`SLOT_DIRECT_BASE`]), not through the lists.
+    /// Ported from `larpcity/larp#3458` (GPL-3.0-or-later).
+    pub direct_constants: Vec<DirectConstant>,
+}
+
+/// A table's constant view the shader reads only at offsets fixed in its
+/// code, from one fixed place in its table: as root SRV `t<root_slot>` in
+/// [`ROOT_CBV_SPACE`] (no bounds), which the host binds at the view's
+/// constants with at least `end` bytes readable there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectConstant {
+    /// [`SLOT_DIRECT_BASE`] + k.
+    pub root_slot: u8,
+    /// The table's root parameter.
+    pub table_param: u8,
+    /// The view's entry in the table (its byte offset over 32).
+    pub entry: u32,
+    /// The end of the bytes the shader reads (1..=65536).
+    pub end: u32,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -449,6 +474,14 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// [`translate`] with every table's constant view read through the lists
+/// ([`SLOT_TABLES`]), none through a root SRV of its own: no
+/// [`HostShader::direct_constants`]. The interface a replacement written for
+/// the translation's (`vx-gpu`'s `shader_replace`) reads its views by.
+pub fn translate_with_lists(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_lists(|| translate(container))
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels
@@ -489,6 +522,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        direct_constants: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -767,6 +801,32 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     let _zone = vx_tracy::zone!("shader: emit");
     ir::with_gone(by_hash::stripped_gone(c), || {
+        // Ported from `larpcity/larp#4114` (GPL-3.0-or-later): route both sides
+        // of a forward entry EXECZ through a single group barrier so inactive
+        // waves still participate in the barrier.
+        let rewritten = (native.stage == HwStage::Cs)
+            .then(|| ir::reconverge_entry_barrier(p))
+            .flatten()
+            .and_then(|program| {
+                // Splitting a scalar assignment and its use at the barrier hides
+                // the original join. Test the same EXEC wave-wide on both sides
+                // of the meeting, which every thread reaches unconditionally.
+                let structured = if lower::escaping_execz_branches(p, st).contains(&0) {
+                    let ir::Exit::Branch { taken: meeting, .. } = program.blocks[0].exit else {
+                        return None;
+                    };
+                    structure::structure_wide(&program, &[0, meeting].into_iter().collect()).ok()?
+                } else {
+                    structure::structure(&program).ok()?
+                };
+                let tracked = resource::track(&program, &native.layout, native.stage, Some(&structured)).ok()?;
+                let raised = io::raise(&program, native).ok()?;
+                Some((program, structured, raised, tracked))
+            });
+        let (p, st, io, res) = match rewritten.as_ref() {
+            Some((program, structured, raised, tracked)) => (program, structured, raised, tracked),
+            None => (p, st, io, res),
+        };
         match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
@@ -795,6 +855,42 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    // Ported from `larpcity/larp#4114` (GPL-3.0-or-later): preserve compute
+    // EXECZ scalar joins as whole-wave branches while refusing any widened
+    // branch that could bypass a group barrier.
+    if let crate::native::StageIo::Cs(compute) = native.io {
+        let mut wide = lower::escaping_execz_branches(p, st);
+        wide.extend(st.wide.iter().copied());
+        if !wide.is_empty() {
+            // A branch inherited from st.wide need not have the single-block
+            // arm of a scalar join. Check its entire region as in widen_with.
+            if compute.threads.iter().product::<u32>() > (if native.wave64 { 64 } else { 32 })
+                && (barrier_in_wide(p, st, &wide) || lower::unsafe_scalar_widening(p, &wide))
+            {
+                return Err(ShaderError::Unsupported {
+                    offset: 0,
+                    what: "a wave-wide EXECZ branch can bypass a group barrier",
+                });
+            }
+            if native.wave64
+                && host_uses_wave32()
+                && compute.threads.iter().product::<u32>() > 64
+                && wide.iter().any(|&block| block != 0)
+                && lower::branch_regions(st, true)
+                    .is_none_or(|regions| regions.iter().any(|(_, region)| wide.iter().any(|&block| region[block])))
+            {
+                return Err(ShaderError::Unsupported {
+                    offset: 0,
+                    what: "a split-wave scalar vote without group convergence",
+                });
+            }
+            let exact = structure::structure_wide(p, &wide)?;
+            let tracked = resource::track(p, &native.layout, native.stage, Some(&exact))?;
+            #[cfg(test)]
+            WIDENED.set(wide.len());
+            return emit_program(c, native, p, &exact, io, &tracked).map(|(shader, _)| shader);
+        }
+    }
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
@@ -1074,6 +1170,70 @@ thread_local! {
     pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether a group barrier (`s_barrier`) is in a widened branch's region or its loop header
+/// reached again from that region. With an indirect exit, any group barrier is considered guarded.
+/// Ported from `larpcity/larp#4114` (GPL-3.0-or-later).
+fn barrier_in_wide(
+    p: &ir::Program,
+    st: &structure::Structured,
+    wide: &rustc_hash::FxHashSet<usize>,
+) -> bool {
+    let barrier = |blk: &ir::Block| blk.insts.iter().any(|i| i.name() == "s_barrier");
+    if wide.is_empty() || !p.blocks.iter().any(barrier) {
+        return false;
+    }
+    let Some(regions) = lower::branch_regions(st, true) else {
+        return true;
+    };
+    let can_reach = |starts: &[usize], target: usize| -> bool {
+        let mut seen = vec![false; st.exits.len()];
+        let mut stack = Vec::new();
+        for &from in starts {
+            match st.exits.get(from) {
+                Some(&structure::LaneExit::Jump(t)) => stack.push(t),
+                Some(&structure::LaneExit::Branch { taken, not_taken, .. }) => {
+                    stack.push(taken);
+                    stack.push(not_taken);
+                }
+                Some(&structure::LaneExit::Indirect) => return true,
+                _ => {}
+            }
+        }
+        while let Some(u) = stack.pop() {
+            if u == target || u >= seen.len() {
+                return true;
+            }
+            if seen[u] {
+                continue;
+            }
+            seen[u] = true;
+            match st.exits[u] {
+                structure::LaneExit::Jump(t) => stack.push(t),
+                structure::LaneExit::Branch { taken, not_taken, .. } => {
+                    stack.push(taken);
+                    stack.push(not_taken);
+                }
+                structure::LaneExit::Indirect => return true,
+                _ => {}
+            }
+        }
+        false
+    };
+    regions.into_iter().filter(|(b, _)| wide.contains(b)).any(|(d, region)| {
+        region
+            .iter()
+            .enumerate()
+            .any(|(blk, &inside)| inside && p.blocks.get(blk).is_some_and(barrier))
+            || (p.blocks.get(d).is_some_and(barrier)
+                && (region.get(d).copied().unwrap_or(true) || {
+                    let starts: Vec<usize> = (0..st.exits.len())
+                        .filter(|&b| b == d || region.get(b).copied().unwrap_or(true))
+                        .collect();
+                    can_reach(&starts, d)
+                }))
+    })
+}
+
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
@@ -1347,6 +1507,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        direct_constants: l.direct_constants,
     };
     Ok((shader, wave_size))
 }

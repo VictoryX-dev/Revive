@@ -1344,10 +1344,12 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             }
             None => pool,
         };
+        list.note_rt_read();
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
     list.keep(&ready.empty);
+    list.note_rt_read();
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
 }
@@ -1965,6 +1967,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         return false;
     }
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
+    list.note_rt_read();
     // A slot the title wrote with another view since is let go of here.
     let entries: Vec<(u64, u64)> = heap_slots()
         .as_ref()
@@ -2318,8 +2321,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         if let Some(mut job) = job(dest, d + 8) {
             // Rehydrated prebuilt BLASes are never updated in-place from a rehydrate call
             // and never compacted by the title; strip both flags to avoid wasted post-build
-            // compacted-size passes and PCIe writes.
-            job.flags &= !(0x20 | ALLOW_COMPACTION);
+            // compacted-size passes and PCIe writes. On NVIDIA (where static BLAS fast-trace
+            // is enabled), also promote to PREFER_FAST_TRACE matching `header()` sizing.
+            job.flags = effective_blas_flags(job.top, job.flags & !(PERFORM_UPDATE | ALLOW_COMPACTION), static_blas_fast_trace());
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -2439,6 +2443,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
         // SAFETY: an open list; both structures (and the pool if copying positions) live while the list holds them.
+        l.note_rt_write();
         l.mark_work();
         let copy_positions = need_copy && from_range.is_some() && range.is_some();
         let (pre_targets, pre_len) = pre_copy_uav_targets(
@@ -2692,6 +2697,40 @@ fn tlas_fast_build() -> bool {
     })
 }
 
+/// Whether static and rehydrated BLASes use `PREFER_FAST_TRACE` (ported from
+/// `larpcity/larp` #5498, GPL-3.0-or-later). Defaults to `true` strictly on NVIDIA
+/// GPUs (where hardware RT cores benefit significantly) and `false` on AMD/Intel
+/// (where static BLAS fast-trace was measured neutral/worse). `VICTORYX_RT_FAST_TRACE=0|1`
+/// overrides the default.
+fn static_blas_fast_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("VICTORYX_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => true,
+            Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+            _ => vx_shader::emit::host_nvidia(),
+        };
+        tracing::info!(
+            on,
+            nvidia = vx_shader::emit::host_nvidia(),
+            "ray tracing: static BLAS PREFER_FAST_TRACE (auto on NVIDIA only; VICTORYX_RT_FAST_TRACE=0|1 overrides)"
+        );
+        on
+    })
+}
+
+/// Normalizes BLAS build flags when `fast_trace` is active: static / non-updating BLASes
+/// get `PREFER_FAST_TRACE` (clearing mutually exclusive `PREFER_FAST_BUILD`), while TLASes
+/// and dynamic (`ALLOW_UPDATE` / `PERFORM_UPDATE`) BLASes keep their flags untouched.
+fn effective_blas_flags(top: bool, flags: u32, fast_trace: bool) -> u32 {
+    let mut f = flags & 0x3F;
+    if fast_trace && !top && (f & (ALLOW_UPDATE | PERFORM_UPDATE)) == 0 {
+        f = (f & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE;
+        debug_assert!(f & (PREFER_FAST_TRACE | PREFER_FAST_BUILD) == PREFER_FAST_TRACE);
+    }
+    f
+}
+
 fn header(at: u64) -> Result<Header, Refusal> {
     let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
         (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
@@ -2702,11 +2741,11 @@ fn header(at: u64) -> Result<Header, Refusal> {
         return Err(Refusal::Layout);
     }
     let top = kind == 0;
-    let mut flags = flags & 0x3F;
+    let mut flags = effective_blas_flags(top, flags, static_blas_fast_trace());
     if top && tlas_fast_build() {
         // Per-frame TLAS is rebuilt from scratch every frame; `PREFER_FAST_BUILD` (0x08)
         // avoids expensive SAH/PLOC builds while keeping prebuild and build sizes matched.
-        flags = (flags & !(0x04 | ALLOW_COMPACTION | 0x10)) | 0x08;
+        flags = (flags & !(PREFER_FAST_TRACE | ALLOW_COMPACTION | 0x10)) | PREFER_FAST_BUILD;
     }
     Ok(Header { top, flags, count, descs })
 }
@@ -3681,6 +3720,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if !before.is_empty() {
         unsafe { l4.ResourceBarrier(&before) };
     }
+    l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3730,8 +3770,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     passes
 }
 
-/// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
+/// D3D12's (and the title's build descriptions') AS build flags.
+const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+const PREFER_FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+const PREFER_FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+const PERFORM_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
@@ -6144,5 +6188,36 @@ void main(uint3 id : SV_DispatchThreadID) {
                 );
             }
         }
+    }
+
+    #[test]
+    fn prefer_fast_trace_applies_only_to_static_blases_when_enabled() {
+        use super::{
+            ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, PREFER_FAST_BUILD, PREFER_FAST_TRACE,
+            effective_blas_flags,
+        };
+        // When disabled (AMD default), flags pass through masked to 0x3F unchanged.
+        for raw in 0u32..=0x3F {
+            assert_eq!(effective_blas_flags(false, raw | 0xFF00, false), raw);
+            assert_eq!(effective_blas_flags(true, raw | 0xFF00, false), raw);
+        }
+        // When enabled (NVIDIA default), static BLASes get PREFER_FAST_TRACE and clear PREFER_FAST_BUILD.
+        assert_eq!(effective_blas_flags(false, 0, true), PREFER_FAST_TRACE);
+        assert_eq!(effective_blas_flags(false, PREFER_FAST_BUILD, true), PREFER_FAST_TRACE);
+        assert_eq!(
+            effective_blas_flags(false, ALLOW_COMPACTION | PREFER_FAST_BUILD, true),
+            ALLOW_COMPACTION | PREFER_FAST_TRACE
+        );
+        // Dynamic BLASes and TLASes stay untouched.
+        assert_eq!(
+            effective_blas_flags(false, ALLOW_UPDATE | PREFER_FAST_BUILD, true),
+            ALLOW_UPDATE | PREFER_FAST_BUILD
+        );
+        assert_eq!(
+            effective_blas_flags(false, ALLOW_UPDATE | PERFORM_UPDATE | PREFER_FAST_BUILD, true),
+            ALLOW_UPDATE | PERFORM_UPDATE | PREFER_FAST_BUILD
+        );
+        assert_eq!(effective_blas_flags(true, PREFER_FAST_BUILD, true), PREFER_FAST_BUILD);
+        assert_eq!(effective_blas_flags(true, 0, true), 0);
     }
 }

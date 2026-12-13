@@ -336,6 +336,7 @@ mod tests {
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
+                direct_constants: l.direct_constants,
             }
         }
 
@@ -608,6 +609,7 @@ mod tests {
                         ud[u.index as usize] = match (u.root, u.slot) {
                             (RootType::Constants, 0) => case[u.dword as usize],
                             (RootType::Table, _) => 0,
+                            (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
                             other => return Err(format!("unexpected user data {other:?}")),
                         };
                     }
