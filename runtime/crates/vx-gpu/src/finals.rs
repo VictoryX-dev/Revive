@@ -1720,6 +1720,10 @@ mod tests {
         println!("BENCH finals_probe/new/per_class_seqlock {:.2} ns", new_dt.as_secs_f64() * 1e9 / probes_total);
     }
 
+    /// Serialises the tests that make and end ranges in the global finals map.
+    /// They own the address bases 0x5_0000_0000, 0x6_0000_0000, 0x7_0000_0000,
+    /// 0x7_8000_0000 and 0x7_c000_0000 (each with its span): no other test may
+    /// call `make`/`end` (or reach them through `written`) over those ranges.
     static REFRESH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     type HeldMap = BTreeMap<usize, (u64, Vec<(usize, usize)>)>;
@@ -1917,6 +1921,11 @@ mod tests {
         let mut rng = Xorshift(0x2545_f491_4f6c_dd1d);
         let mut refreshes = 0usize;
         let mut hits = 0usize;
+        // Branch coverage of what the new code does differently: a refresh
+        // that copies several parts (so `mark_batch` marks several), and one
+        // that drops several stale entries (`stale_first` and `stale_rest`).
+        let (mut max_copies, mut multi_copy) = (0usize, 0usize);
+        let (mut max_stale, mut multi_stale) = (0usize, 0usize);
 
         for case in 0..300 {
             end(base, span_end, Ended::Released);
@@ -1949,6 +1958,7 @@ mod tests {
                         let (mut calls_new, mut calls_old) = (Vec::new(), Vec::new());
                         // `copy` counts fewer bytes than asked now and then.
                         let skew = rng.next() % 3;
+                        let before = snapshot(&new_held);
                         let got = refresh(&new_held, from, to, Path::Refresh, |a, b| {
                             calls_new.push((a, b));
                             (b - a).saturating_sub(skew)
@@ -1962,6 +1972,12 @@ mod tests {
                         assert_eq!(snapshot(&new_held), snapshot(&old_held), "case {case}: held [{from:#x}, {to:#x})");
                         refreshes += 1;
                         hits += usize::from(got.is_some());
+                        max_copies = max_copies.max(calls_new.len());
+                        multi_copy += usize::from(calls_new.len() > 1);
+                        let after = snapshot(&new_held);
+                        let dropped = before.keys().filter(|k| !after.contains_key(k)).count();
+                        max_stale = max_stale.max(dropped);
+                        multi_stale += usize::from(dropped > 1);
                     }
                 }
             }
@@ -1975,6 +1991,15 @@ mod tests {
         }
         end(base, span_end, Ended::Released);
         assert!(refreshes > 1_000 && hits > 300, "the generator must exercise refreshes ({refreshes}, {hits} hits)");
+        assert!(
+            max_copies > 1 && multi_copy >= 5,
+            "mark_batch with several parts not exercised (max {max_copies}, {multi_copy} refreshes)"
+        );
+        assert!(
+            max_stale > 1 && multi_stale >= 5,
+            "stale_rest eviction not exercised (max {max_stale}, {multi_stale} refreshes)"
+        );
+        eprintln!("coverage: copies max {max_copies} ({multi_copy}x >1), stale max {max_stale} ({multi_stale}x >1)");
     }
 
     #[test]
