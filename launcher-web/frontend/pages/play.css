@@ -28,3 +28,27 @@
 .why-row .dot { margin-top: 5px; }
 .why-row .what { color: var(--text-secondary); font-family: var(--font-semi); font-weight: 600; }
 .why-row .found { color: var(--text-primary); }
+
+/* ---- The game's own art: the hero banner and the icon beside the name -------------------- */
+.page-play .hero { position: relative; height: 228px; overflow: hidden; border-radius: 12px; margin: 4px 0 20px; display: flex; align-items: flex-end; }
+.page-play .hero-art { position: absolute; inset: 0; z-index: 0; background: center 42% / cover no-repeat; opacity: 1; }
+.page-play .hero-art.in { animation: art-in 0.7s var(--ease); }
+.page-play .hero-shade {
+  position: absolute; inset: 0; z-index: 0;
+  background:
+    linear-gradient(90deg, rgba(var(--canvas-rgb), 0.92) 0%, rgba(var(--canvas-rgb), 0.78) 30%, rgba(var(--canvas-rgb), 0.25) 62%, rgba(var(--canvas-rgb), 0.1) 100%),
+    linear-gradient(0deg, rgba(var(--canvas-rgb), 0.85) 0%, rgba(var(--canvas-rgb), 0) 55%);
+}
+.page-play .hero-body { position: relative; z-index: 1; padding: 22px 26px; }
+.page-play .hero .h1 { text-shadow: 0 2px 18px rgba(var(--shade-rgb), 0.6); }
+.page-play .hero .info-line { margin-top: 10px; }
+.hero-game { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+.page-head .hero-game { margin-top: 8px; }
+.game-ic {
+  width: 52px; height: 52px; flex: none; border-radius: 12px; background: center / cover no-repeat;
+  border: 1px solid var(--border-default); box-shadow: 0 6px 20px rgba(var(--shade-rgb), 0.55);
+}
+.game-ic.in { animation: art-in 0.6s var(--ease); }
+.game-name { font: 600 15px var(--font-semi); color: var(--text-primary); }
+.game-path { font-size: 12.5px; color: var(--text-secondary); overflow-wrap: anywhere; }
+@keyframes art-in { from { opacity: 0; transform: scale(1.015); } }

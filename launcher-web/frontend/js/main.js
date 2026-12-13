@@ -56,7 +56,7 @@ export const api = {
 // ---- Shell markup -------------------------------------------------------------------------
 function frame() {
   document.body.insertAdjacentHTML('afterbegin', `
-  <div id="bg"><div class="img"></div></div>
+  <div id="bg"><div class="img"></div><div class="art"></div></div>
   <div id="app">
     <aside id="side">
       <div class="brand" data-tauri-drag-region>

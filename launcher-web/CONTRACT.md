@@ -35,6 +35,11 @@ black, no pure white for text, no `#FF0000`/`#FF1A27`):
 - The background is a still, matte wallpaper (`assets/background.jpg`); Plain background is the
   solid `--bg-canvas`. The sidebar's header is the emblem alone (`assets/emblem.png`); the splash
   and Help show the emblem with the text wordmark (`.wordmark`, its VI in `--accent`).
+- The game's own art: Play's hero banner and the icon beside the game's name, and a blurred,
+  darkened copy of its splash behind the page (`#bg .art`, made small in Rust: no live blur), are
+  read at run time from the user's game folder (`game_art`, gameinfo.rs) and kept in memory only.
+  No game's art ever goes into the repository, the mocks or the package: the preview uses
+  generated gradients.
 
 ## Layout
 

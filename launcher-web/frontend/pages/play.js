@@ -2,7 +2,57 @@
 // three figures from the run logs, why these settings, and the launch options.
 // Commands: src/commands/play.rs.
 
+
+// ---- The game's own art (read at run time from the user's game folder: game_art) -----------
+// The splash fills the hero banner and, as a small copy blurred beforehand, the page behind the
+// cards (#bg .art); the square icon sits beside the game's name. Kept per game: `key` changes
+// with the game picked (the shell view's game_art_key, play_view's game.key).
+let art = null;
+let artKey = null;
+let artLoading = null;
+let mounted = null;
+
+function loadArt(api, key) {
+  if (key == null || (key === artKey && (art || artLoading))) return;
+  artKey = key;
+  art = null;
+  backdrop();
+  artLoading = api.invoke('game_art')
+    .then((a) => { if (artKey === key) { art = a; backdrop(); if (mounted) showArt(mounted); } })
+    .catch(() => {})
+    .finally(() => { artLoading = null; });
+}
+
+/** The page's backdrop: the blurred copy when there is one (Plain background hides it in CSS). */
+function backdrop() {
+  const b = document.querySelector('#bg .art');
+  const on = !!art?.backdrop;
+  if (b && on) b.style.backgroundImage = `url("${art.backdrop}")`;
+  document.documentElement.classList.toggle('game-art', on);
+}
+
+/** Puts the loaded art into the banner and the icon (they keep it across re-renders: data-keep). */
+function showArt(el) {
+  if (!art) return;
+  const hero = el.querySelector('.hero-art');
+  if (hero && !hero.classList.contains('in')) {
+    if (art.splash) { hero.style.backgroundImage = `url("${art.splash}")`; hero.classList.remove('skel'); hero.classList.add('in'); }
+    else hero.classList.remove('skel');
+  }
+  const ic = el.querySelector('.game-ic');
+  if (ic && !ic.classList.contains('in')) {
+    if (art.logo) { ic.style.backgroundImage = `url("${art.logo}")`; ic.classList.remove('skel'); ic.classList.add('in'); }
+    else ic.remove();
+  }
+}
+
+/** The art follows the game picked from the start, on every page. */
+export function global(api) {
+  api.on('shell', (s) => loadArt(api, s?.game_art_key));
+}
+
 export function mount(el, api) {
+  mounted = el;
   const { ui, icon } = api;
   const { esc } = ui;
   let v = null;
@@ -76,16 +126,31 @@ export function mount(el, api) {
     return ui.card(`<div class="hstack">${ui.link(`${outputOpen ? '▾' : '▸'} Game output · ${v.output.lines} lines`, { act: 'output' })}${exit}<span class="spacer"></span>${ui.btn('Copy', { kind: 'sm', act: 'copy-output' })}</div>${log}`, { key: 'output' });
   };
 
+  /** The game's name and folder, its square icon beside them (filled in by showArt). */
+  const gameLine = () => {
+    const g = v.game;
+    if (!g.folder) return ui.infoLine('Your game was not found yet: step 1 below.', 'attn');
+    const ic = g.logo ? '<span class="game-ic skel" data-keep></span>' : '';
+    return `<div class="hero-game">${ic}<div><div class="game-name">${esc(g.name || 'Your game')}</div><div class="game-path selectable">${esc(g.folder)}</div></div></div>`;
+  };
+
+  /** The hero banner (the game's splash, a slate gradient over it), or the plain header. */
+  const header = (warn) => v.game.splash
+    ? `<section class="hero glass" data-key="hero"><div class="hero-art skel" data-keep></div><div class="hero-shade"></div>
+        <div class="hero-body"><h1 class="h1">${esc(v.title)}</h1>${gameLine()}${warn}</div></section>`
+    : `<div class="page-head" data-key="head"><div><h1 class="h1">${esc(v.title)}</h1>${v.game.folder ? gameLine() : ui.infoLine('Your game was not found yet: step 1 below.', 'attn')}${warn}</div></div>`;
+
   const draw = async () => {
     v = await api.invoke('play_view');
     const warn = v.warnings.map((w) => `<div title="${esc(w.full)}">${ui.infoLine(w.short, 'attn')}</div>`).join('');
+    loadArt(api, v.game.key);
     api.render(el, `
-      <div class="page-head" data-key="head"><div><h1 class="h1">${esc(v.title)}</h1>
-        ${v.game_line ? ui.infoLine(v.game_line) : ui.infoLine('Your game was not found yet: step 1 below.', 'attn')}${warn}</div></div>
+      ${header(warn)}
       ${v.setup_done ? allSet() : steps()}
       ${stats()}
       <div class="grid2 collapse" data-key="cards">${why()}${launch()}</div>
       ${output()}`);
+    showArt(el);
     const log = el.querySelector('.log[data-keep]');
     if (log && outputOpen) {
       lines = await api.invoke('game_output');
@@ -124,5 +189,5 @@ export function mount(el, api) {
   el.addEventListener('click', onClick);
   el.addEventListener('ui-change', onChange);
   draw();
-  return { refresh: draw };
+  return { refresh: draw, unmount() { if (mounted === el) mounted = null; } };
 }

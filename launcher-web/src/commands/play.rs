@@ -1,6 +1,11 @@
 //! Play (app/play.rs): the state at a glance, the first-run steps or "You're all set", three
 //! figures from the run logs, why these settings, and the launch options.
 
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
+
+use image::imageops::FilterType;
 use serde_json::{Value, json};
 use tauri::{AppHandle, State};
 
@@ -102,6 +107,14 @@ pub fn view(c: &mut Core) -> Value {
         "title": if running { "Game running" } else if !ready { "Almost ready" } else { "Ready to play" },
         "running": running,
         "game_line": game_line,
+        // The hero banner: the game's name and folder, and whether its art is there (game_art reads it).
+        "game": {
+            "name": info.name,
+            "folder": c.d.facts.paths.game_exe.as_ref().filter(|p| p.is_file()).and_then(|p| p.parent()).map(|p| p.display().to_string()),
+            "splash": info.splash.is_some(),
+            "logo": info.logo.is_some(),
+            "key": format!("{:?}|{:?}", info.splash, info.logo),
+        },
         "warnings": warnings,
         "setup_done": ready && detected && played_once,
         "steps": {
@@ -244,9 +257,120 @@ pub fn game_output(app: State<App>, h: AppHandle) -> Vec<String> {
     with(&app, &h, |c| c.game_log.clone())
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// The game's own art: its splash picture and square icon, read at run time from the user's game
+// folder (gameinfo.rs, MicrosoftGame.config). Nothing of it is in ReVIve: it is read, scaled
+// and handed to the page as data URLs, kept in memory only.
+
+/// A file and its modification time: the art is made again when either changes.
+type Stamp = Option<(PathBuf, Option<SystemTime>)>;
+
+/// The last art made, for (splash, logo).
+static ART: Mutex<Option<((Stamp, Stamp), Value)>> = Mutex::new(None);
+
+fn stamp(p: Option<&Path>) -> Stamp {
+    p.map(|p| (p.to_path_buf(), std::fs::metadata(p).and_then(|m| m.modified()).ok()))
+}
+
+/// Base64 (standard alphabet, padded).
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            out.push(if i <= chunk.len() { ABC[(n >> shift) as usize & 63] as char } else { '=' });
+        }
+    }
+    out
+}
+
+fn jpeg_url(img: &image::DynamicImage, quality: u8) -> Option<String> {
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+        .encode_image(&img.to_rgb8())
+        .ok()?;
+    Some(format!("data:image/jpeg;base64,{}", base64(&out)))
+}
+
+/// The splash for the banner (at most 1600 px wide, JPEG) and, from the same picture, the page's
+/// backdrop: 480 px wide, blurred and darkened beforehand, so the page needs no live blur.
+fn splash_urls(p: &Path) -> Option<(String, String)> {
+    let img = image::open(p).ok()?;
+    let banner = if img.width() > 1600 { img.resize(1600, u32::MAX, FilterType::Triangle) } else { img.clone() };
+    let small = img.resize(480, u32::MAX, FilterType::Triangle).blur(14.0).brighten(-38);
+    Some((jpeg_url(&banner, 85)?, jpeg_url(&small, 80)?))
+}
+
+/// The square icon, at most 128 px, PNG (it may be transparent).
+fn logo_url(p: &Path) -> Option<String> {
+    let img = image::open(p).ok()?;
+    let img = if img.width() > 128 || img.height() > 128 { img.resize(128, 128, FilterType::Lanczos3) } else { img };
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(format!("data:image/png;base64,{}", base64(&out.into_inner())))
+}
+
+/// The art of the game picked: `splash` (the banner), `backdrop` (the page's blurred copy) and
+/// `logo`, each a data URL or null (no game, no such file, or a file that does not decode).
+/// Made on a worker thread (an async command), kept for as long as the files do not change.
+#[tauri::command(async)]
+pub fn game_art(app: State<App>, h: AppHandle) -> Value {
+    let info = with(&app, &h, |c| c.game_info());
+    let key = (stamp(info.splash.as_deref()), stamp(info.logo.as_deref()));
+    if let Ok(art) = ART.lock()
+        && let Some((k, v)) = art.as_ref()
+        && *k == key
+    {
+        return v.clone();
+    }
+    let splash = info.splash.as_deref().and_then(splash_urls);
+    let v = json!({
+        "splash": splash.as_ref().map(|s| s.0.clone()),
+        "backdrop": splash.map(|s| s.1),
+        "logo": info.logo.as_deref().and_then(logo_url),
+    });
+    if let Ok(mut art) = ART.lock() {
+        *art = Some((key, v.clone()));
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_is_the_standard_padded_alphabet() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64(&[0xFB, 0xFF]), "+/8=");
+    }
+
+    #[test]
+    fn art_is_scaled_down_and_missing_art_is_none() {
+        let dir = std::env::temp_dir().join(format!("revive-art-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let splash = dir.join("splash.png");
+        image::RgbaImage::from_fn(2000, 1000, |x, y| image::Rgba([(x % 256) as u8, (y % 256) as u8, 90, 255]))
+            .save(&splash)
+            .unwrap();
+        let logo = dir.join("logo.png");
+        image::RgbaImage::from_pixel(480, 480, image::Rgba([200, 40, 60, 128])).save(&logo).unwrap();
+        let (banner, backdrop) = splash_urls(&splash).unwrap();
+        assert!(banner.starts_with("data:image/jpeg;base64,") && backdrop.starts_with("data:image/jpeg;base64,"));
+        assert!(backdrop.len() < banner.len(), "the backdrop is the small copy");
+        assert!(logo_url(&logo).unwrap().starts_with("data:image/png;base64,"));
+        assert!(splash_urls(&dir.join("missing.png")).is_none());
+        assert!(logo_url(&dir.join("missing.png")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn launch_option_words_round_trip_to_the_same_settings() {

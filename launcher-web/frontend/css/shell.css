@@ -5,8 +5,19 @@
 /* ---- The picture behind everything: a still, matte wallpaper ----------------------------- */
 #bg { position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; background: var(--bg-canvas); }
 #bg .img { position: absolute; inset: 0; background: url("../assets/background.jpg") center / cover no-repeat; }
+/* The game's own art (Play, js: play.js), when its folder has it: a small copy of its splash,
+   blurred and darkened beforehand in Rust (no live blur), over the wallpaper under a slate veil. */
+#bg .art { position: absolute; inset: 0; background: center / cover no-repeat; opacity: 0; transition: opacity 0.8s var(--ease); }
+#bg .art::after {
+  content: ""; position: absolute; inset: 0;
+  background:
+    radial-gradient(ellipse at 65% 15%, rgba(var(--canvas-rgb), 0.1), rgba(var(--canvas-rgb), 0.55) 75%),
+    linear-gradient(180deg, rgba(var(--canvas-rgb), 0.2), rgba(var(--canvas-rgb), 0.6));
+}
+html.game-art #bg .art { opacity: 1; }
 /* Plain background: the solid canvas only. */
 html.plain #bg .img { display: none; }
+html.plain #bg .art { display: none; }
 
 /* ---- Layout ----------------------------------------------------------------------------- */
 #app { position: relative; z-index: 1; height: 100vh; display: grid; grid-template-columns: 252px minmax(0, 1fr); }

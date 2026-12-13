@@ -62,7 +62,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         shell::import_set_folder, shell::import_pick_folder, shell::import_start, shell::import_close,
         // play
         play::play_view, play::pick_game_exe, play::detect_settings, play::set_launch_option, play::create_shortcut,
-        play::game_output,
+        play::game_output, play::game_art,
         // settings
         settings::settings_view, settings::set_setting, settings::apply_profile, settings::revert_settings,
         settings::reset_all_settings, settings::export_settings, settings::import_settings, settings::search_index,

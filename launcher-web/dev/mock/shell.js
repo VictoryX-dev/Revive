@@ -4,7 +4,7 @@ export const shellState = {
   summary: ['Series X (auto)', '1440P', 'FSR Native', 'frame generation 2x', '60 fps cap', 'fullscreen'],
   unsaved: 0, first_start: false, crashed: false, mods_on: 2, copying: false,
   runtime: '0.1.0', launcher: 'developer build', update: { state: 'available', tag: 'r9', full: '2026.12.09-r9' },
-  plain_background: false, guide: false, import_offer: false,
+  plain_background: false, guide: false, import_offer: false, game_art_key: 'mock',
 };
 
 export default {
