@@ -433,6 +433,13 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is neither write-watched nor
 /// view memory, which is guarded.
 pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_fresh(start, end).map(|(now, written, _)| (now, written))
+}
+
+/// [`writes`], and whether the answer is of an asking made now (`true`)
+/// rather than of the asking made ahead for the submission being prepared
+/// ([`ask_once`]), which does not see what was written after it.
+pub(crate) fn writes_fresh(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>, bool)> {
     let _zone = vx_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
@@ -442,14 +449,14 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     {
         let j = journal_read();
         if ahead_covers(&j.ahead, first, last) {
-            return Some((j.ahead_asked, j.written.collect_range(first, last)));
+            return Some((j.ahead_asked, j.written.collect_range(first, last), false));
         }
     }
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
     if ahead_covers(&j.ahead, first, last) {
-        return Some((j.ahead_asked, j.written.collect_range(first, last)));
+        return Some((j.ahead_asked, j.written.collect_range(first, last), false));
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -512,7 +519,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     for page in guarded {
         written.insert(page, now);
     }
-    Some((now, written.collect_range(first, last)))
+    Some((now, written.collect_range(first, last), true))
 }
 
 /// Guarded blocks of view memory.

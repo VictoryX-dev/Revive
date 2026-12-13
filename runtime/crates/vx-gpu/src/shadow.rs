@@ -2566,7 +2566,8 @@ impl Shadow {
             Some(buffer)
         };
         // A taken buffer with no readback object, not placed in the alias
-        // pool's heap, on a UMA host (`crate::host::wb_uploads`): a buffer
+        // pool's heap, of up to 512 KiB ([`direct_size_ok`]), on a UMA host
+        // (`crate::host::wb_uploads`): a buffer
         // the CPU maps for good, write-back `L0` memory else `GPU_UPLOAD`,
         // that its title memory is written into directly
         // ([`direct_taken_upload`]). Where neither is made, placed as
@@ -2575,6 +2576,7 @@ impl Shadow {
         let mut data = std::ptr::null_mut();
         let pooled = match pooled {
             None if !window
+                && direct_size_ok(len)
                 && crate::host::wb_uploads()
                 && crate::regions::in_taken(start as usize, len as usize)
                 && crate::copyback::readbacks::of(start as usize, len as usize).is_none() =>
@@ -2812,8 +2814,9 @@ impl Shadow {
     /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
     /// apart from the copies of memory the GPU owns.
     ///
-    /// On a UMA host (`crate::host::wb_uploads`) the buffer is in write-back
-    /// `L0` memory the CPU maps for good, and title memory's bytes are
+    /// On a UMA host (`crate::host::wb_uploads`), for an object of up to
+    /// 512 KiB ([`direct_size_ok`]), the buffer is in write-back `L0`
+    /// memory the CPU maps for good, and title memory's bytes are
     /// written into it directly, only the changed ones at a lock's close
     /// ([`direct_object_upload`]); placed as elsewhere where it cannot be
     /// made. Ported from neon-agi/tequila `3b383a4`.
@@ -2822,7 +2825,7 @@ impl Shadow {
         let size_64k = len.next_multiple_of(1 << 16);
         let mut actual_size = size_64k;
         let mut slab = None;
-        let direct = if crate::host::wb_uploads() {
+        let direct = if direct_size_ok(len) && crate::host::wb_uploads() {
             direct_buffer(size_64k, Direct::WbL0)
         } else {
             None
@@ -4425,14 +4428,36 @@ fn watch_pages_to_copy(
     out
 }
 
+/// How an update of a direct buffer object's copy of 256 KiB or more uses
+/// the write watch, given its watermark `since` (0: none) and whether the
+/// watch answered from an asking made now (`fresh`), not from the one made
+/// ahead for the submission being prepared (`crate::watch::ask_once`),
+/// which misses what was written after it: `(pages_only, may_mark)`, only
+/// the pages written after `since` are diffed, and the watermark may move
+/// to the answer's asking. A stale answer diffs the whole copy and leaves
+/// the watermark where it is, so no write after that asking is skipped
+/// later. Ported from neon-agi/tequila `3b383a4` (the stale case added).
+fn watch_plan(since: u64, fresh: bool) -> (bool, bool) {
+    (fresh && since != 0, fresh)
+}
+
+/// Whether a copy of `len` bytes may be direct ([`Shadow::direct`]): only
+/// one whose first upload is written directly too ([`DIRECT_FIRST_MOST`]).
+/// A bigger one's first upload would be staged for the next submission,
+/// and a lock close before it, written directly, would be overwritten by
+/// those older bytes when the submission's copy lands.
+fn direct_size_ok(len: u64) -> bool {
+    len <= DIRECT_FIRST_MOST
+}
+
 /// Writes into a direct buffer object's copy ([`Direct::WbL0`]) only the
 /// bytes of title memory that differ from it ([`diff_copy_wb`]): unchanged
 /// bytes are never touched, so shaders reading an earlier slice of an
 /// open-lock ring are not disturbed. With the object inside a heap kept
 /// committed (`crate::regions::in_committed_heap`), read in place, and for
 /// 256 KiB and more only the pages the write watch says were written since
-/// the last full update with no lock open; else read through a 16 KiB
-/// buffer on the stack. Ported from neon-agi/tequila `3b383a4`.
+/// the last update with no lock open ([`watch_plan`]); else read through a
+/// 16 KiB buffer on the stack. Ported from neon-agi/tequila `3b383a4`.
 fn direct_object_upload(shadow: &Shadow, object: &crate::bufobj::Object) {
     const CHUNK: usize = 16 << 10;
     const WATCH_MIN_BYTES: usize = 256 << 10;
@@ -4446,10 +4471,11 @@ fn direct_object_upload(shadow: &Shadow, object: &crate::bufobj::Object) {
         // read-write title memory for the rest of the run.
         let src = unsafe { std::slice::from_raw_parts(start as *const u8, n) };
         if n >= WATCH_MIN_BYTES
-            && let Some((now, dirty)) = crate::watch::writes(start, start + n)
+            && let Some((now, dirty, fresh)) = crate::watch::writes_fresh(start, start + n)
         {
             let since = shadow.direct_watch_since.load(Ordering::Relaxed);
-            if since == 0 {
+            let (pages_only, may_mark) = watch_plan(since, fresh);
+            if !pages_only {
                 // SAFETY: `dst` is the copy's write-back mapping of at least
                 // `n` bytes, written only under `direct_lock`.
                 unsafe { diff_copy_wb(dst, src) };
@@ -4466,7 +4492,7 @@ fn direct_object_upload(shadow: &Shadow, object: &crate::bufobj::Object) {
             }
             // Only with no write lock open: a write under an open lock is
             // looked at again when it closes.
-            if !object.lock_open() {
+            if may_mark && !object.lock_open() {
                 shadow.direct_watch_since.store(now, Ordering::Relaxed);
             }
         } else {
@@ -4552,6 +4578,7 @@ fn direct_taken_upload(shadow: &Shadow, why: Upload) {
 /// the next submission ([`owned_sends`]); before its first use nothing
 /// does (that use reads title memory). A direct copy ([`Direct::WbL0`]) is
 /// written now instead ([`direct_object_upload`]).
+/// Ported from neon-agi/tequila `3b383a4` (the direct copy).
 pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufobj::Closed {
     let start = object.start as u64;
     let shadow = {
@@ -4580,6 +4607,7 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
 /// yet. Some(true) if it went up now, Some(false) if it waits for the copy,
 /// None if no taken buffer is registered there. A direct copy is written
 /// now instead ([`direct_taken_upload`]).
+/// Ported from neon-agi/tequila `3b383a4` (the direct copy).
 pub(crate) fn taken_written(start: u64) -> Option<bool> {
     // Its copy made, as at most closes: found with the table left as it is.
     let made = buffers()
@@ -4608,6 +4636,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
 
 /// A taken buffer's copy brought up to date at a lock's close: written now
 /// if it is direct, else uploaded ahead of the next submission.
+/// Ported from neon-agi/tequila `3b383a4`.
 fn taken_upload(shadow: &Arc<Shadow>) {
     if shadow.direct != Direct::No && !shadow.data.is_null() {
         direct_taken_upload(shadow, Upload::Written);
@@ -5497,6 +5526,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // ([`first_sends`]). A direct copy ([`Shadow::direct`]) of up to
             // [`DIRECT_FIRST_MOST`] bytes is written now instead, under the
             // table's lock, so a close on another thread comes after it.
+            // Ported from neon-agi/tequila `3b383a4`.
             let direct_first = ((copy.uploaded.is_some() && copy.direct == Direct::WbL0)
                 || (entry.taken && entry.upload && copy.taken && copy.direct != Direct::No))
                 && !copy.data.is_null()
@@ -5904,6 +5934,36 @@ mod tests {
     use super::*;
 
     const P: usize = 64 << 10;
+
+    #[test]
+    fn watch_plan_skips_pages_only_on_a_fresh_answer_past_a_watermark() {
+        // (pages_only, may_mark)
+        assert_eq!(
+            watch_plan(0, true),
+            (false, true),
+            "no watermark: all, then mark"
+        );
+        assert_eq!(
+            watch_plan(7, true),
+            (true, true),
+            "fresh with a watermark: pages"
+        );
+        assert_eq!(
+            watch_plan(7, false),
+            (false, false),
+            "ask-ahead answer: all, no mark"
+        );
+        assert_eq!(watch_plan(0, false), (false, false));
+    }
+
+    #[test]
+    fn direct_copies_are_only_those_whose_first_upload_is_direct() {
+        assert!(direct_size_ok(0));
+        assert!(direct_size_ok(64 << 10));
+        assert!(direct_size_ok(DIRECT_FIRST_MOST));
+        assert!(!direct_size_ok(DIRECT_FIRST_MOST + 1));
+        assert!(!direct_size_ok(1 << 20));
+    }
 
     #[test]
     fn watch_pages_to_copy_with_no_dirty_page_copies_nothing() {
