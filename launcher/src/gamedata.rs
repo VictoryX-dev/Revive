@@ -82,6 +82,40 @@ pub fn cache_filled(cache: &Path) -> bool {
     std::fs::read_dir(cache.join("pipelines")).is_ok_and(|mut d| d.next().is_some())
 }
 
+/// What the cache holds: the files of its compiled pipelines and shader translations, and the
+/// size of the whole folder (the Warm-up page's figures).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    pub pipeline_files: u64,
+    pub shader_files: u64,
+    pub bytes: u64,
+}
+
+/// Counts the cache (walks every file: call it off the UI thread for a large cache).
+pub fn cache_stats(cache: &Path) -> CacheStats {
+    fn walk(dir: &Path, files: &mut u64, bytes: &mut u64) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => walk(&e.path(), files, bytes),
+                Ok(_) => {
+                    *files += 1;
+                    *bytes += e.metadata().map_or(0, |m| m.len());
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    let mut s = CacheStats::default();
+    let (mut total_files, mut total_bytes) = (0, 0);
+    walk(cache, &mut total_files, &mut total_bytes);
+    s.bytes = total_bytes;
+    let mut b = 0;
+    walk(&cache.join("pipelines"), &mut s.pipeline_files, &mut b);
+    walk(&cache.join("shaders"), &mut s.shader_files, &mut b);
+    s
+}
+
 /// `key = value` lines of an ini without sections (`;` and `#` start a
 /// comment), as the runtime reads `menu_style.ini`: keys and values trimmed,
 /// empty values left out.

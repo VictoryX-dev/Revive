@@ -4638,34 +4638,47 @@ fn give_back<T>(
 ) -> Vec<T> {
     use std::sync::atomic::Ordering::{Acquire, Release};
     let mut old = Vec::new();
-    let mut guard = next.lock();
-    let end = at.saturating_add(n).min(dynamic).min(guard.1.len);
-    if at < end {
-        let mut count = 0u32;
-        for slot_i in at..end {
-            if !guard.1.get(slot_i) {
-                continue;
-            }
-            count += 1;
-            let index = (base as usize).saturating_add(slot_i as usize);
-            let maybe_occupied = kept_raw
-                .and_then(|r| r.get(index))
-                .is_none_or(|a| a.load(Acquire) != 0);
-            if maybe_occupied
-                && let Some(slot) = kept.get(index)
-            {
-                let mut k = slot.lock();
-                if let Some(resource) = k.take() {
-                    old.push(resource);
-                }
-                if let Some(raw) = kept_raw.and_then(|r| r.get(index)) {
-                    raw.store(0, Release);
-                }
-            }
-            guard.1.set(slot_i, false);
-        }
-        given(count);
+    // First short hold: which of the slots are taken. They stay taken until
+    // the second hold, so no other taker is handed one and keeps something in
+    // it meanwhile; what they keep is taken with `next` free (the list threads
+    // ask for their tables under it). As skuza-oss/vodka's and
+    // JustNowaa/JustCity's `KEPT_APART` (the lock's wait -61 % there).
+    let taken: Vec<u32> = {
+        let guard = next.lock();
+        let end = at.saturating_add(n).min(dynamic).min(guard.1.len);
+        (at..end).filter(|&slot_i| guard.1.get(slot_i)).collect()
+    };
+    if taken.is_empty() {
+        return old;
     }
+    for &slot_i in &taken {
+        let index = (base as usize).saturating_add(slot_i as usize);
+        let maybe_occupied = kept_raw
+            .and_then(|r| r.get(index))
+            .is_none_or(|a| a.load(Acquire) != 0);
+        if maybe_occupied
+            && let Some(slot) = kept.get(index)
+        {
+            let mut k = slot.lock();
+            if let Some(resource) = k.take() {
+                old.push(resource);
+            }
+            if let Some(raw) = kept_raw.and_then(|r| r.get(index)) {
+                raw.store(0, Release);
+            }
+        }
+    }
+    // Second short hold: the slots go back. Only those still taken count
+    // (a range given back twice at once counts once, as under one hold).
+    let mut guard = next.lock();
+    let mut count = 0u32;
+    for &slot_i in &taken {
+        if guard.1.get(slot_i) {
+            guard.1.set(slot_i, false);
+            count += 1;
+        }
+    }
+    given(count);
     drop(guard);
     old
 }

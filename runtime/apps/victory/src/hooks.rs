@@ -1956,7 +1956,34 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     };
     let _ = VIEWPORTS.set((viewports, base, tls_index));
     vx_hle::dlssfg::set_camera_source(camera);
+    vx_hle::bench::set_camera_source(camera_direction);
     true
+}
+
+/// The title's camera heading and pitch in degrees, for the benchmark runner's camera
+/// alignment (`vx_hle::bench`), from any thread: the record of the threads that do not draw
+/// (the game's update), whose index needs no thread flags. Heading as the runner's
+/// `heading_from_forward` (0 north, 90 west), pitch up positive.
+fn camera_direction() -> Option<(f32, f32)> {
+    let (v, base, _) = VIEWPORTS.get()?;
+    // SAFETY: the title's globals in its mapped image, the index bounded so that the record
+    // read is inside the table.
+    let back = unsafe {
+        let index = ((base + v.index[0]) as *const i32).read_volatile();
+        if !(0..16).contains(&index) {
+            return None;
+        }
+        let record = base + v.table + index as usize * v.record;
+        ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile()[2]
+    };
+    // The camera looks along -back.
+    let (fx, fy, fz) = (-back[0], -back[1], -back[2]);
+    let flat = fx.hypot(fy);
+    if flat < 1e-4 && fz.abs() < 1e-4 {
+        return None;
+    }
+    let heading = if flat < 1e-4 { 0.0 } else { (-fx).atan2(fy).to_degrees().rem_euclid(360.0) };
+    Some((heading, fz.atan2(flat).to_degrees()))
 }
 
 /// The FidelityFX object's render size as it was.

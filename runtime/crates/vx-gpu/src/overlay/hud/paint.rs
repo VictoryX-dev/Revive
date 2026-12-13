@@ -1,18 +1,22 @@
-//! The HUD painted from a [`Snapshot`] as its [`Config`] asks, in the look of ReVIve's
-//! performance panel (r6's, the settings menu's faces): a near-black flat ground with a thin
-//! border and a red slash at its top left; the ReVIve emblem and REVIVE over a thin red rule, with
-//! the preset's name (or warning badges) at the right; the frame rate large in Impact with a red
-//! "fps" and the frame time at the right; under it a bar for each of the last frames, the ones
-//! past the target's frame time red and the hitches marked; then dense rows, grey labels at the
-//! left and their values (tabular figures) in one or two right-aligned columns; the card's memory
-//! with a stacked bar, the pools each with a bar under its name. White and grey, red for what is
-//! bad, amber for what is near it. The bar (minimal, compact) says the same in one line.
+//! The HUD painted from a [`Snapshot`] as its [`Config`] asks, in the look of ReVIve's launcher
+//! (its "liquid glass" cards): a see-through near-black ground with a faint sheen from its top, a
+//! thin light edge brightest along the top, a soft shadow and a short red bar on its top edge at
+//! the left; the ReVIve banner (emblem and wordmark) over a thin line, with the preset's name in
+//! small spaced capitals (or warning tags) at the right; the frame rate large in Segoe UI
+//! Semibold with a small "FPS" and a square of its state (green, amber, red), the frame time at the
+//! right; under it a bar for each of the last frames, the ones past the target's frame time red
+//! and the hitches marked; then rows, grey labels at the left and their values (tabular figures)
+//! in one or two right-aligned columns; the card's memory with a stacked bar, the pools each with
+//! a bar under its name. White and grey, green for what is good, amber for what is near the
+//! limit, red for what is past it. The bar (minimal, compact) says the same in one line.
 //!
-//! Laid out at a 1080-line reference and scaled; the other themes change its colours only.
+//! Laid out at a 1080-line reference and scaled; the other themes change its colours (the
+//! high-contrast one keeps a flat, solid ground). The glass ground is worked out once a size and
+//! kept ([`ground`]): a refresh copies it.
 
 use super::super::brand;
 use super::super::painted::canvas::{Align, Canvas, Face};
-use super::config::{Config, Orientation, Palette, Preset, Widget, rate_colour};
+use super::config::{Config, Orientation, Palette, Preset, Theme, Widget, rate_colour};
 use super::shapes::{Rect, Surface};
 use super::snapshot::{HITCH, Snapshot};
 
@@ -20,10 +24,10 @@ fn t(key: &'static str) -> &'static str {
     vx_core::i18n::lookup(key).unwrap_or(key)
 }
 
-/// The header's word at the right: PERFORMANCE for the standard preset, else the preset's name.
+/// The preset's name, for the header's chip.
 fn preset_word(p: Preset) -> &'static str {
     t(match p {
-        Preset::Standard => "hud.label.performance",
+        Preset::Standard => "hud.preset.standard",
         Preset::Minimal => "hud.preset.minimal",
         Preset::Compact => "hud.preset.compact",
         Preset::Detailed => "hud.preset.detailed",
@@ -84,13 +88,6 @@ pub(super) struct Font {
     size: f32,
 }
 
-const fn impact(size: f32) -> Font {
-    Font {
-        face: Face::Impact,
-        size,
-    }
-}
-
 const fn segoe(size: f32) -> Font {
     Font {
         face: Face::Segoe,
@@ -98,10 +95,23 @@ const fn segoe(size: f32) -> Font {
     }
 }
 
-const LABEL: Font = segoe(13.0);
-const VALUE: Font = segoe(13.0);
+const fn semi(size: f32) -> Font {
+    Font {
+        face: Face::SegoeSemibold,
+        size,
+    }
+}
+
+const VALUE: Font = semi(14.0);
 const UNIT: Font = segoe(11.0);
 const SMALL: Font = segoe(10.0);
+/// The frame rate, large, in the panel and in the bar.
+const HERO: Font = semi(44.0);
+const BAR_HERO: Font = semi(28.0);
+/// Small headings and tags: spaced capitals ([`Pen::tracked`]).
+const CAPS: Font = semi(9.5);
+/// The room between the letters of [`CAPS`], in the reference's pixels.
+const TRACK: f32 = 0.9;
 
 /// Pieces of text drawn one after another: (text, font, colour).
 type Cell = Vec<(String, Font, [u8; 3])>;
@@ -126,12 +136,14 @@ pub(super) enum Item {
     },
     /// The last frames' times as bars.
     Graph,
-    /// A label and its values: one, or two in columns (`a` left of `b`); a bar under it.
+    /// A label and its values: one, or two (`a` before `b`); a bar under it. In a panel a cell
+    /// of its grid, beside the next one of its `group` ([`group_of`]).
     Row {
         label: String,
         a: Option<Cell>,
         b: Cell,
         meter: Option<Meter>,
+        group: u8,
     },
     /// A pool of the card's memory: its name in its colour over a bar of its share, its size.
     Pool {
@@ -144,8 +156,21 @@ pub(super) enum Item {
     Rule,
 }
 
-/// A warning in the header: its word and colour.
-type Badge = (String, [u8; 3]);
+/// A badge: its word, its colour, and whether it warns (memory near full, a low rate: a panel
+/// says those on a line of their own under its header; the rest are chips in the header).
+type Badge = (String, [u8; 3], bool);
+
+/// The kind of a widget's cells, for the panel's grid: cells of one kind stand side by side
+/// (the lows, the loads, the memory, the pacing, the rest).
+fn group_of(w: Widget) -> u8 {
+    match w {
+        Widget::Low1 | Widget::Low01 | Widget::MinMaxAvg => 1,
+        Widget::Gpu | Widget::Cpu => 2,
+        Widget::Vram | Widget::VramPools | Widget::Ram => 3,
+        Widget::Hitches | Widget::Pacing => 4,
+        _ => 5,
+    }
+}
 
 /// A change of memory as a sign and size, red when it grows fast; none when small.
 fn delta(d: Option<i64>, p: &Palette) -> Option<(String, Font, [u8; 3])> {
@@ -177,6 +202,7 @@ pub(super) fn items(s: &Snapshot, c: &Config, p: &Palette, bar: bool) -> Vec<Ite
         a,
         b,
         meter: None,
+        group: 0,
     };
     let missing = || vec![(DASH.to_owned(), VALUE, p.label)];
     let fps_and_ms = |fps: Option<f32>, ms: Option<f32>, colour: [u8; 3]| -> (Option<Cell>, Cell) {
@@ -192,6 +218,7 @@ pub(super) fn items(s: &Snapshot, c: &Config, p: &Palette, bar: bool) -> Vec<Ite
     let merged_ms = !bar && widgets.contains(&Widget::Fps);
     let mut out = Vec::new();
     for &w in widgets {
+        let first = out.len();
         match w {
             Widget::Fps => {
                 let shown = (s.generation.0 > 1)
@@ -199,8 +226,8 @@ pub(super) fn items(s: &Snapshot, c: &Config, p: &Palette, bar: bool) -> Vec<Ite
                     .flatten()
                     .map(|v| {
                         vec![
-                            (t("hud.label.fg_short").to_owned(), UNIT, p.label),
                             num(whole(Some(v)), p.value),
+                            unit("fps"),
                         ]
                     });
                 let ms = r
@@ -211,8 +238,8 @@ pub(super) fn items(s: &Snapshot, c: &Config, p: &Palette, bar: bool) -> Vec<Ite
                     colour: rate(r.fps),
                     ms: ms.map(|ms| {
                         vec![
-                            (tenth(ms), segoe(15.0), rate(Some(1000.0 / ms.max(0.001)))),
-                            (" ms".into(), segoe(15.0), p.label),
+                            (tenth(ms), semi(15.0), rate(Some(1000.0 / ms.max(0.001)))),
+                            ("ms".into(), UNIT, p.label),
                         ]
                     }),
                     shown,
@@ -220,7 +247,7 @@ pub(super) fn items(s: &Snapshot, c: &Config, p: &Palette, bar: bool) -> Vec<Ite
             }
             Widget::FrameTime if merged_ms => {}
             Widget::FrameTime => out.push(row(
-                if bar { "" } else { t("hud.label.frametime") },
+                t("hud.label.frametime"),
                 None,
                 match r.frame_ms {
                     Some(ms) => vec![
@@ -272,7 +299,7 @@ pub(super) fn items(s: &Snapshot, c: &Config, p: &Palette, bar: bool) -> Vec<Ite
                 let colour = match r.hitches_per_min {
                     Some(h) if h >= 6.0 => p.bad,
                     Some(h) if h >= 1.0 => p.warn,
-                    _ => p.value,
+                    _ => p.good,
                 };
                 out.push(row(
                     t("hud.label.hitches"),
@@ -292,7 +319,7 @@ pub(super) fn items(s: &Snapshot, c: &Config, p: &Palette, bar: bool) -> Vec<Ite
                     } else if even < 0.8 {
                         p.warn
                     } else {
-                        p.value
+                        p.good
                     };
                     out.push(row(
                         t("hud.label.pacing"),
@@ -383,6 +410,7 @@ pub(super) fn items(s: &Snapshot, c: &Config, p: &Palette, bar: bool) -> Vec<Ite
                             parts,
                             mark: Some(budget as f32 / scale),
                         }),
+                        group: 0,
                     });
                 }
                 None => out.push(row(t("hud.label.vram"), None, missing())),
@@ -431,14 +459,20 @@ pub(super) fn items(s: &Snapshot, c: &Config, p: &Palette, bar: bool) -> Vec<Ite
                 });
                 out.push(row(t("hud.label.commit"), None, commit));
                 if let Some((used, total)) = s.ram.filter(|_| !bar) {
-                    out.push(row(
-                        t("hud.label.ram"),
-                        None,
-                        vec![
+                    // (With a slim bar of what is in use.)
+                    out.push(Item::Row {
+                        label: t("hud.label.ram").to_owned(),
+                        a: None,
+                        b: vec![
                             num(format!("{:.1}", gb(used)), p.value),
                             unit(&format!("/ {:.0} GB", gb(total))),
                         ],
-                    ));
+                        meter: Some(Meter {
+                            parts: vec![(used as f32 / total.max(1) as f32, [214, 214, 220])],
+                            mark: None,
+                        }),
+                        group: 0,
+                    });
                 }
             }
             Widget::Upscaler => {
@@ -500,6 +534,12 @@ pub(super) fn items(s: &Snapshot, c: &Config, p: &Palette, bar: bool) -> Vec<Ite
                 }),
             )),
         }
+        // The panel's grid pairs a widget's cells with others of its kind.
+        for item in &mut out[first..] {
+            if let Item::Row { group, .. } = item {
+                *group = group_of(w);
+            }
+        }
     }
     // A line between the frames (rate, graph) and the rest of the rows.
     if !bar
@@ -527,11 +567,13 @@ pub(super) fn badges(s: &Snapshot, c: &Config, p: &Palette) -> Vec<Badge> {
             out.push((
                 format!("{} {:.0}%", t("hud.badge.vram"), share * 100.0),
                 p.bad,
+                true,
             ));
         } else if share >= 0.9 {
             out.push((
                 format!("{} {:.0}%", t("hud.badge.vram"), share * 100.0),
                 p.warn,
+                true,
             ));
         }
     }
@@ -543,47 +585,73 @@ pub(super) fn badges(s: &Snapshot, c: &Config, p: &Palette) -> Vec<Badge> {
         out.push((
             format!("{} +{}", t("hud.badge.compiling"), making + queued),
             if light { p.warn } else { p.accent },
+            false,
         ));
     }
     if let Some(low) = s.rates.low1
         && c.colors
         && low + 0.5 < f32::from(c.warn_fps())
     {
-        out.push((t("hud.badge.low").to_owned(), p.bad));
+        out.push((format!("{} {low:.0} {}", t("hud.badge.low"), t("hud.label.fps")), p.bad, true));
     }
     out
 }
 
 /// Sizes of the reference (1080 lines, 100 %), in its pixels.
 mod px {
-    pub const PAD: f32 = 12.0;
-    pub const HEADER: f32 = 28.0;
-    pub const HERO: f32 = 46.0;
-    pub const GRAPH: f32 = 38.0;
-    pub const ROW: f32 = 19.0;
+    /// Between the panel's sides and what is in it.
+    pub const PAD: f32 = 16.0;
+    /// The rows of a panel, top to bottom: the header, the line of warnings, the frame rate,
+    /// the graph, a cell of the grid (a caption over a value), a row with a bar (its caption
+    /// and value over the bar), a pool of the card's memory, a thin line.
+    pub const TOP: f32 = 10.0;
+    pub const HEADER: f32 = 30.0;
+    pub const WARN: f32 = 22.0;
+    pub const HERO: f32 = 56.0;
+    pub const GRAPH: f32 = 50.0;
+    pub const CELL: f32 = 38.0;
+    pub const METER_ROW: f32 = 36.0;
     pub const METER: f32 = 4.0;
-    pub const POOL: f32 = 20.0;
-    pub const RULE: f32 = 7.0;
-    pub const MIN_W: f32 = 272.0;
-    pub const COLUMN_GAP: f32 = 14.0;
-    pub const BAR_H: f32 = 32.0;
-    pub const SPARK_W: f32 = 64.0;
+    pub const POOL: f32 = 25.0;
+    pub const RULE: f32 = 12.0;
+    pub const BOTTOM: f32 = 10.0;
+    pub const MIN_W: f32 = 300.0;
+    /// Between the grid's two columns; a value wider than `HALF_MAX` takes the whole width.
+    pub const COLUMN_GAP: f32 = 16.0;
+    pub const HALF_MAX: f32 = 132.0;
+    /// The bar's height, a cell's room on either side, the graph's width in it.
+    pub const BAR_H: f32 = 44.0;
+    pub const BAR_GAP: f32 = 16.0;
+    pub const SPARK_W: f32 = 76.0;
+    /// A chip's height.
+    pub const CHIP: f32 = 17.0;
+    /// The flat ground's red slash at a panel's top left (the high-contrast theme's).
     pub const SLASH_W: f32 = 67.0;
     pub const SLASH_H: f32 = 3.0;
+    /// The glass ground's red bar on its top edge: how far in from the left, how long (a
+    /// panel's, a bar's) and how thick.
+    pub const ACCENT_IN: f32 = 16.0;
+    pub const ACCENT_W: f32 = 46.0;
+    pub const BAR_ACCENT_W: f32 = 26.0;
+    pub const ACCENT_H: f32 = 2.5;
+    /// The room around a glass ground for its soft shadow.
+    pub const SHADOW: f32 = 8.0;
 }
 
-/// The emblem's height in the panel's header and in the bar, in the reference's pixels.
-const LOGO_H: f32 = 17.0;
-const BAR_LOGO_H: f32 = 18.0;
-/// How far below the text's middle the emblem's middle goes (Impact's capitals stand a little
-/// below the middle the pen gives them), in the panel's header and in the bar.
-const LOGO_DROP: f32 = 1.0;
+/// The banner's height in the panel's header, and the emblem's in the bar.
+const BANNER_H: f32 = 14.0;
+const BAR_LOGO_H: f32 = 20.0;
+/// How far below the text's middle the emblem's middle goes in the bar.
 const BAR_LOGO_DROP: f32 = 0.5;
 
 /// Text laid out on one canvas: measured with it, then drawn with its middle at a height.
 struct Pen<'a> {
     c: &'a mut Canvas,
     k: f32,
+    /// Where the panel's top left is on the picture (the room of its shadow).
+    o: (f32, f32),
+    /// The ground is glass: its lines and tracks are white and see-through.
+    glass: bool,
 }
 
 impl Pen<'_> {
@@ -605,31 +673,41 @@ impl Pen<'_> {
         self.c.face = f.face;
         let size = f.size * self.k;
         let top = mid - size * if f.face == Face::Impact { 0.66 } else { 0.72 };
-        (self
-            .c
-            .text(x, top, size, 400, colour, 1.0, Align::Left, text)
-            - 3.0)
+        (self.c.text(
+            x + self.o.0,
+            top + self.o.1,
+            size,
+            400,
+            colour,
+            1.0,
+            Align::Left,
+            text,
+        ) - 3.0)
             .max(0.0)
     }
 
-    /// The REVIVE wordmark with its left edge at `x`, its middle at `mid`: its V and I in the
-    /// brand red, the rest in `white`. Its width.
-    fn wordmark(&mut self, x: f32, mid: f32, f: Font, white: [u8; 3]) -> f32 {
+    /// `text` in spaced letters (the small capitals of headings and tags): each letter drawn
+    /// on its own, [`TRACK`] apart. Its width.
+    fn tracked(&mut self, x: f32, mid: f32, text: &str, f: Font, colour: [u8; 3]) -> f32 {
         let mut at = x;
-        for (text, red) in brand::WORDMARK {
-            // (Each piece's width counts a pixel of room after it: the next one starts there.)
-            at += self.draw(at, mid, text, f, if red { brand::RED } else { white }) - 1.0;
+        let mut one = [0u8; 4];
+        for (i, ch) in text.chars().enumerate() {
+            if i > 0 {
+                at += TRACK * self.k;
+            }
+            at += self.draw(at, mid, ch.encode_utf8(&mut one), f, colour);
         }
-        at - x + 1.0
+        at - x
     }
 
-    /// The width [`Pen::wordmark`] takes.
-    fn wordmark_width(&mut self, f: Font) -> f32 {
-        brand::WORDMARK
-            .iter()
-            .map(|(text, _)| self.width(text, f) - 1.0)
+    /// The width [`Pen::tracked`] takes.
+    fn tracked_width(&mut self, text: &str, f: Font) -> f32 {
+        let mut one = [0u8; 4];
+        let gaps = text.chars().count().saturating_sub(1) as f32 * TRACK * self.k;
+        gaps + text
+            .chars()
+            .map(|ch| self.width(ch.encode_utf8(&mut one), f))
             .sum::<f32>()
-            + 1.0
     }
 
     fn cell_width(&mut self, cell: &[(String, Font, [u8; 3])]) -> f32 {
@@ -658,11 +736,31 @@ impl Pen<'_> {
         self.draw_cell(right - w, mid, cell);
     }
 
+    /// The colour and opacity of a track (a meter's, the graph's baseline).
+    fn track(&self, p: &Palette) -> ([u8; 3], f32) {
+        if self.glass {
+            ([255, 255, 255], 0.13)
+        } else {
+            (p.track, 1.0)
+        }
+    }
+
+    /// The colour and opacity of a thin line between parts.
+    fn hair(&self, p: &Palette) -> ([u8; 3], f32) {
+        if self.glass {
+            ([255, 255, 255], 0.10)
+        } else {
+            (p.track, 1.0)
+        }
+    }
+
     fn surface(&mut self) -> Surface<'_> {
         Surface {
             w: self.c.w,
             h: self.c.h,
             px: &mut self.c.px,
+            o: self.o,
+            halo: self.c.halo,
         }
     }
 }
@@ -677,10 +775,17 @@ pub(super) fn scale_for(height: u32, scale: u16) -> f32 {
 struct Layout {
     w: f32,
     h: f32,
-    at: Vec<(f32, f32)>,
-    /// The right edge of the left value column, and the badges that fit in the header.
-    column_a: f32,
-    badges: usize,
+    /// Each item's place. In a panel: its column (0 the grid's left, 1 its right, 2 the whole
+    /// width), its top and its height; in a bar: 2, its left and its width.
+    at: Vec<(u8, f32, f32)>,
+    /// A panel's line of warnings: its top, if it has one.
+    warn_at: Option<f32>,
+}
+
+/// Whether the HUD's ground is ReVIve's glass (see-through, with a sheen, a light edge and a
+/// shadow): every theme's with a ground but the high-contrast one, which stays flat and solid.
+fn glass(c: &Config, p: &Palette) -> bool {
+    p.ground.is_some() && c.theme != Theme::Contrast
 }
 
 /// The HUD for an output `output`: its size and straight-alpha RGBA pixels, or none when it shows
@@ -697,36 +802,53 @@ pub(super) fn paint(
         return None;
     }
     let badges = badges(s, c, &p);
+    let glass = glass(c, &p);
     let lay = |k: f32| {
         let mut measure = Canvas::new(1, 1);
         measure.k = k;
-        let mut pen = Pen { c: &mut measure, k };
+        let mut pen = Pen {
+            c: &mut measure,
+            k,
+            o: (0.0, 0.0),
+            glass,
+        };
         if bar {
             lay_bar(&mut pen, &items, &badges, c)
         } else {
-            lay_panel(&mut pen, &items, &badges, c)
+            lay_panel(&mut pen, &items, &badges, c, &p)
         }
     };
+    // The room of the shadow on each side, whole pixels.
+    let shadow = |k: f32| if glass { (px::SHADOW * k).ceil() } else { 0.0 };
     let mut k = scale_for(output.1, c.scale);
     let mut layout = lay(k);
     // Kept on the output (the overlay draws nothing that does not fit): made smaller as needed.
     let room = (output.0 as f32 * 0.96, output.1 as f32 * 0.96);
     // (Text does not shrink quite in step with the scale: a few tries.)
     for _ in 0..4 {
-        if layout.w <= room.0 && layout.h <= room.1 {
+        let (tw, th) = (layout.w + 2.0 * shadow(k), layout.h + 2.0 * shadow(k));
+        if tw <= room.0 && th <= room.1 {
             break;
         }
-        k *= (room.0 / layout.w).min(room.1 / layout.h) * 0.98;
+        k *= (room.0 / tw).min(room.1 / th) * 0.98;
         layout = lay(k);
     }
-    let (w, h) = (
+    let sh = shadow(k);
+    let (pw, ph) = (
         (layout.w.ceil() as u32).clamp(8, 4096),
         (layout.h.ceil() as u32).clamp(8, 4096),
     );
+    let (w, h) = (pw + 2 * sh as u32, ph + 2 * sh as u32);
     let mut canvas = Canvas::new(w, h);
     canvas.k = k;
-    let mut pen = Pen { c: &mut canvas, k };
-    ground(&mut pen, c, &p, bar);
+    canvas.halo = p.ground.is_none();
+    ground(&mut canvas, (pw as f32, ph as f32), sh, c, &p, bar, glass);
+    let mut pen = Pen {
+        c: &mut canvas,
+        k,
+        o: (sh, sh),
+        glass,
+    };
     if bar {
         draw_bar(&mut pen, &items, &layout, &badges, s, c, &p);
     } else {
@@ -736,16 +858,70 @@ pub(super) fn paint(
     Some((w, h, surface.straight()))
 }
 
-/// The ground, its border and the red slash (a panel's top left, a bar's left edge).
-fn ground(pen: &mut Pen, c: &Config, p: &Palette, bar: bool) {
-    let k = pen.k;
-    let (w, h) = (pen.c.w as f32, pen.c.h as f32);
-    let shape = Rect::new(0.0, 0.0, w, h, f32::from(c.radius) * k);
-    let mut s = pen.surface();
+/// What a glass ground's pixels are made from: the picture's size, the scale, the corners, the
+/// opacity, the ground's colours, the accent's bar (and whether it is a bar's) and the shadow.
+type GroundKey = (u32, u32, u32, u32, u32, [u8; 3], [u8; 3], Option<[u8; 3]>, bool, u32);
+
+thread_local! {
+    /// The last glass ground painted on this thread (the HUD's painting thread paints one size
+    /// over and over): its pixels are copied, not painted again.
+    static GROUND: std::cell::RefCell<Option<(GroundKey, Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The ground under the panel `(pw, ph)` placed `sh` in from the picture's top left. Glass: a
+/// see-through dark ground (its colours from the theme, as opaque as the option asks) with a
+/// faint sheen down from its top, a thin light edge brightest along the top, a soft shadow
+/// around it and the accent's short bar (with a little glow under it) on its top edge at the
+/// left. Flat (the high-contrast theme): a solid ground, its border and a red slash (a panel's
+/// top left) or stripe (a bar's left edge).
+fn ground(
+    canvas: &mut Canvas,
+    (pw, ph): (f32, f32),
+    sh: f32,
+    c: &Config,
+    p: &Palette,
+    bar: bool,
+    glass: bool,
+) {
+    let k = canvas.k;
+    let (w, h) = (canvas.w, canvas.h);
     let Some((top, bottom)) = p.ground else {
         return;
     };
     let alpha = c.ground_opacity();
+    let shape = Rect::new(sh, sh, sh + pw, sh + ph, f32::from(c.radius) * k);
+    if glass {
+        let key: GroundKey = (
+            w,
+            h,
+            k.to_bits(),
+            shape.radius.to_bits(),
+            alpha.to_bits(),
+            top,
+            bottom,
+            c.accent_bar.then_some(p.accent),
+            bar,
+            sh.to_bits(),
+        );
+        GROUND.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            match kept.as_ref() {
+                Some((at, px)) if *at == key => canvas.px.copy_from_slice(px),
+                _ => {
+                    glass_ground(canvas, shape, sh, (top, bottom), alpha, key.7, bar);
+                    *kept = Some((key, canvas.px.clone()));
+                }
+            }
+        });
+        return;
+    }
+    let mut s = Surface {
+        px: &mut canvas.px,
+        w,
+        h,
+        o: (0.0, 0.0),
+        halo: false,
+    };
     if alpha > 0.0 {
         s.fill(shape, top, bottom, alpha, None);
     }
@@ -755,16 +931,16 @@ fn ground(pen: &mut Pen, c: &Config, p: &Palette, bar: bool) {
     if c.accent_bar {
         if bar {
             s.fill(
-                Rect::new(0.0, 0.0, 3.0 * k, h, 0.0),
+                Rect::new(0.0, 0.0, 3.0 * k, h as f32, 0.0),
                 p.accent,
                 p.accent,
                 1.0,
                 Some(shape),
             );
         } else {
-            let (sw, sh) = (px::SLASH_W * k, (px::SLASH_H * k).max(2.0));
+            let (sw, sth) = (px::SLASH_W * k, (px::SLASH_H * k).max(2.0));
             s.polygon(
-                &[(0.0, 0.0), (sw, 0.0), (sw - sh, sh), (0.0, sh)],
+                &[(0.0, 0.0), (sw, 0.0), (sw - sth, sth), (0.0, sth)],
                 p.accent,
                 1.0,
             );
@@ -772,103 +948,335 @@ fn ground(pen: &mut Pen, c: &Config, p: &Palette, bar: bool) {
     }
 }
 
-fn badge_width(pen: &mut Pen, text: &str) -> f32 {
-    pen.width(text, impact(11.0)) + 8.0 * pen.k
+/// [`ground`]'s glass, painted into `canvas` (cleared): each pixel worked out once, premultiplied.
+fn glass_ground(
+    canvas: &mut Canvas,
+    shape: Rect,
+    sh: f32,
+    (top, bottom): ([u8; 3], [u8; 3]),
+    alpha: f32,
+    accent: Option<[u8; 3]>,
+    bar: bool,
+) {
+    let k = canvas.k;
+    let (w, h) = (canvas.w, canvas.h);
+    let ph = (shape.y1 - shape.y0).max(1.0);
+    // The shadow: a little below the ground, fading out over its room.
+    let drop = 1.5 * k;
+    let shade = Rect::new(shape.x0, shape.y0 + drop, shape.x1, shape.y1 + drop, shape.radius);
+    let blur = sh.max(1.0);
+    let edge_w = k.max(1.0);
+    let accent = accent.map(|rgb| {
+        let long = if bar { px::BAR_ACCENT_W } else { px::ACCENT_W } * k;
+        let thick = (px::ACCENT_H * k).max(2.0);
+        let x0 = shape.x0 + px::ACCENT_IN * k;
+        (
+            Rect::new(x0, shape.y0, x0 + long, shape.y0 + thick, thick / 2.0),
+            rgb.map(|v| f32::from(v) / 255.0),
+            thick,
+        )
+    });
+    let glow = 7.0 * k;
+    // `rgb` at `a` over the premultiplied `under`.
+    let over = |rgb: [f32; 3], a: f32, under: [f32; 4]| -> [f32; 4] {
+        let keep = 1.0 - a;
+        [
+            rgb[0] * a + under[0] * keep,
+            rgb[1] * a + under[1] * keep,
+            rgb[2] * a + under[2] * keep,
+            a + under[3] * keep,
+        ]
+    };
+    const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
+    for y in 0..h {
+        let fy = y as f32 + 0.5;
+        let t = ((fy - shape.y0) / ph).clamp(0.0, 1.0);
+        let base: [f32; 3] =
+            std::array::from_fn(|n| (f32::from(top[n]) + (f32::from(bottom[n]) - f32::from(top[n])) * t) / 255.0);
+        // A faint sheen down from the top, and the edge: brightest along the top, dimmer down
+        // the sides and along the bottom.
+        let sheen = 0.05 * (1.0 - t / 0.5).max(0.0).powi(2);
+        let edge = 0.08 + 0.22 * (1.0 - t / 0.3).max(0.0).powi(2);
+        let row = (y * w) as usize * 4;
+        for x in 0..w {
+            let fx = x as f32 + 0.5;
+            let d = shape.distance(fx, fy);
+            let cover = (0.5 - d).clamp(0.0, 1.0);
+            let mut px = [0.0f32; 4];
+            if cover > 0.0 {
+                px = [base[0] * alpha, base[1] * alpha, base[2] * alpha, alpha];
+                if sheen > 0.0 {
+                    px = over(WHITE, sheen, px);
+                }
+                // The edge: the part of the pixel within `edge_w` of the outline.
+                let band = 1.0 - (0.5 - (d + edge_w)).clamp(0.0, 1.0);
+                if band > 0.0 {
+                    px = over(WHITE, edge * band, px);
+                }
+                if let Some((bar_rect, rgb, thick)) = accent {
+                    let on = bar_rect.cover(fx, fy);
+                    if on > 0.0 {
+                        px = over(rgb, on, px);
+                    }
+                    // Its glow, under it and fading at its ends.
+                    let below = fy - (bar_rect.y0 + thick);
+                    if below > 0.0 && below < glow {
+                        let beyond = (bar_rect.x0 - fx).max(fx - bar_rect.x1).max(0.0);
+                        let g = 0.16 * (1.0 - below / glow).powi(2) * (1.0 - beyond / glow).max(0.0);
+                        if g > 0.0 {
+                            px = over(rgb, g, px);
+                        }
+                    }
+                }
+                px = px.map(|v| v * cover);
+            }
+            if cover < 1.0 && sh > 0.0 {
+                let s = shade.distance(fx, fy);
+                let a = 0.34 * (1.0 - (s / blur).clamp(0.0, 1.0)).powi(2) * (1.0 - cover);
+                px[3] += a * (1.0 - px[3]);
+            }
+            let i = row + x as usize * 4;
+            for n in 0..4 {
+                canvas.px[i + n] = (px[n] * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
 }
 
-/// Draws a badge with its right edge at `right`, its middle at `mid`; its width.
-fn draw_badge(pen: &mut Pen, right: f32, mid: f32, (text, colour): &Badge) -> f32 {
+/// The text of a chip: its words in capitals.
+fn chip_text(text: &str) -> String {
+    text.to_uppercase()
+}
+
+fn chip_width(pen: &mut Pen, text: &str) -> f32 {
+    pen.tracked_width(&chip_text(text), CAPS) + 14.0 * pen.k
+}
+
+/// A chip (the preset's, a badge's) with its right edge at `right`, its middle at `mid`; its
+/// width. A small rounded tag: see-through white with a light edge and grey capitals; one with
+/// a colour of its own has its ground, edge and letters tinted with it. On a flat ground, solid.
+fn draw_chip(pen: &mut Pen, right: f32, mid: f32, text: &str, colour: Option<[u8; 3]>) -> f32 {
     let k = pen.k;
-    let w = badge_width(pen, text);
-    let r = Rect::new(right - w, mid - 7.5 * k, right, mid + 7.5 * k, 1.5 * k);
-    pen.surface().fill(r, *colour, *colour, 1.0, None);
-    // Dark text on amber and white, white on red.
-    let ink = if colour[1] > 140 {
-        [16, 16, 18]
-    } else {
-        [255, 255, 255]
+    let w = chip_width(pen, text);
+    let half = px::CHIP * k / 2.0;
+    let r = Rect::new(right - w, mid - half, right, mid + half, 4.0 * k);
+    let glass = pen.glass;
+    let ink = {
+        let mut s = pen.surface();
+        match colour {
+            Some(colour) if glass => {
+                s.fill(r, colour, colour, 0.18, None);
+                s.outline(r, k.max(1.0), colour, 0.7);
+                colour.map(|v| (f32::from(v) + (255.0 - f32::from(v)) * 0.35) as u8)
+            }
+            Some(colour) => {
+                s.fill(r, colour, colour, 1.0, None);
+                // Dark text on amber and white, white on red.
+                if colour[1] > 140 { [16, 16, 18] } else { [255, 255, 255] }
+            }
+            None => {
+                s.fill(r, [255, 255, 255], [255, 255, 255], if glass { 0.06 } else { 0.12 }, None);
+                s.outline(r, k.max(1.0), [255, 255, 255], 0.16);
+                [196, 196, 204]
+            }
+        }
     };
-    pen.draw(right - w + 4.0 * k, mid, text, impact(11.0), ink);
+    pen.tracked(right - w + 7.0 * k, mid, &chip_text(text), CAPS, ink);
     w
 }
 
-fn item_height(item: &Item) -> f32 {
-    match item {
-        Item::Hero { .. } => px::HERO,
-        Item::Graph => px::GRAPH + 4.0,
-        Item::Row { meter: Some(_), .. } => px::ROW + px::METER + 4.0,
-        Item::Row { .. } => px::ROW,
-        Item::Pool { .. } => px::POOL,
-        Item::Rule => px::RULE,
+/// The chip of the preset and the key that shows and hides the HUD ("STANDARD · F9").
+fn mode_chip(c: &Config) -> String {
+    format!("{} \u{b7} F9", preset_word(c.preset))
+}
+
+/// The state a rate's colour tells, as a colour of its own: green where it is good.
+fn state_colour(colour: [u8; 3], p: &Palette) -> [u8; 3] {
+    if colour == p.bad || colour == p.warn {
+        colour
+    } else {
+        p.good
     }
 }
 
-fn lay_panel(pen: &mut Pen, items: &[Item], badges: &[Badge], c: &Config) -> Layout {
+/// The width of the frame rate's "FPS" (with the square of its state before it).
+fn fps_tag_width(pen: &mut Pen, c: &Config) -> f32 {
+    let square = if c.colors { 9.0 * pen.k } else { 0.0 };
+    square + pen.tracked_width(t("hud.label.fps"), CAPS)
+}
+
+/// The frame rate's "FPS" in spaced capitals with its middle at `mid`, after a small square in
+/// the colour of the rate's state (as the launcher marks a state); its width.
+fn fps_tag(pen: &mut Pen, x: f32, mid: f32, colour: [u8; 3], c: &Config, p: &Palette) -> f32 {
     let k = pen.k;
-    let top = (if c.accent_bar { 6.0 } else { 4.0 }) * k;
-    let header = if c.header { px::HEADER * k } else { 0.0 };
-    let mut y = top + header + 2.0 * k;
-    // The right column: as wide as its widest value, so that the left one lines up.
-    let column_b = items
-        .iter()
-        .filter_map(|i| match i {
-            Item::Row { a: Some(_), b, .. } => Some(pen.cell_width(b)),
-            _ => None,
-        })
-        .fold(0.0f32, f32::max);
+    let mut at = x;
+    if c.colors {
+        let q = 5.0 * k;
+        let state = state_colour(colour, p);
+        pen.surface().fill(
+            Rect::new(at, mid - q / 2.0, at + q, mid + q / 2.0, 1.0 * k),
+            state,
+            state,
+            1.0,
+            None,
+        );
+        at += 9.0 * k;
+    }
+    at += pen.tracked(at, mid, t("hud.label.fps"), CAPS, p.label);
+    at - x
+}
+
+/// A caption: a label in small spaced capitals.
+fn caption(text: &str) -> String {
+    text.to_uppercase()
+}
+
+/// The width of a row's values: `a`, then `b` a little apart.
+fn values_width(pen: &mut Pen, a: &Option<Cell>, b: &Cell) -> f32 {
+    let k = pen.k;
+    match a {
+        Some(a) => pen.cell_width(a) + 9.0 * k + pen.cell_width(b),
+        None => pen.cell_width(b),
+    }
+}
+
+/// A row's values from `x` with their middle at `mid`.
+fn draw_values(pen: &mut Pen, x: f32, mid: f32, a: &Option<Cell>, b: &Cell) {
+    let k = pen.k;
+    let mut at = x;
+    if let Some(a) = a {
+        at += pen.draw_cell(at, mid, a) + 9.0 * k;
+    }
+    pen.draw_cell(at, mid, b);
+}
+
+/// A stat: its caption over its value, held at `x` (its left, or its right when `right`).
+#[allow(clippy::too_many_arguments)]
+fn draw_stat(pen: &mut Pen, x: f32, top: f32, label: &str, a: &Option<Cell>, b: &Cell, right: bool, p: &Palette) {
+    let k = pen.k;
+    let label = caption(label);
+    let (lw, vw) = (pen.tracked_width(&label, CAPS), values_width(pen, a, b));
+    let (lx, vx) = if right { (x - lw, x - vw) } else { (x, x) };
+    pen.tracked(lx, top + 6.0 * k, &label, CAPS, p.label);
+    draw_values(pen, vx, top + 22.0 * k, a, b);
+}
+
+/// The width [`draw_stat`] takes.
+fn stat_width(pen: &mut Pen, label: &str, a: &Option<Cell>, b: &Cell) -> f32 {
+    let label = caption(label);
+    pen.tracked_width(&label, CAPS).max(values_width(pen, a, b))
+}
+
+/// The panel's warnings (memory near full, a low rate) as one line, and its colour: red if one
+/// of them is past its limit, else amber.
+fn warning_line(badges: &[Badge], p: &Palette) -> Option<(String, [u8; 3])> {
+    let warns: Vec<&Badge> = badges.iter().filter(|b| b.2).collect();
+    if warns.is_empty() {
+        return None;
+    }
+    let colour = if warns.iter().any(|b| b.1 == p.bad) { p.bad } else { p.warn };
+    Some((warns.iter().map(|b| b.0.as_str()).collect::<Vec<_>>().join("  \u{b7}  "), colour))
+}
+
+/// A small warning sign (a triangle with an exclamation mark) with its middle at (`x`, `mid`),
+/// `h` high.
+fn warn_icon(pen: &mut Pen, x: f32, mid: f32, h: f32, colour: [u8; 3]) {
+    let k = pen.k;
+    let mut s = pen.surface();
+    let half = h * 0.58;
+    s.polygon(&[(x, mid - h / 2.0), (x + half, mid + h / 2.0), (x - half, mid + h / 2.0)], colour, 1.0);
+    let ink = [14, 14, 16];
+    let t = (1.3 * k).max(1.0);
+    s.fill(Rect::new(x - t / 2.0, mid - h * 0.18, x + t / 2.0, mid + h * 0.2, t / 2.0), ink, ink, 1.0, None);
+    s.fill(Rect::new(x - t / 2.0, mid + h * 0.28, x + t / 2.0, mid + h * 0.28 + t, t / 2.0), ink, ink, 1.0, None);
+}
+
+fn lay_panel(pen: &mut Pen, items: &[Item], badges: &[Badge], c: &Config, p: &Palette) -> Layout {
+    let k = pen.k;
+    let mut y = px::TOP * k;
     let mut width = px::MIN_W * k;
-    let mut at = Vec::new();
-    for item in items {
-        let h = item_height(item) * k;
-        at.push((y, h));
-        y += h;
-        let need = match item {
-            Item::Hero { fps, ms, shown, .. } => {
-                let mut w = pen.width(fps, impact(40.0)) + 6.0 * k + pen.width("fps", impact(18.0));
-                let right = ms
-                    .as_ref()
-                    .map_or(0.0, |m| pen.cell_width(m))
-                    .max(shown.as_ref().map_or(0.0, |m| pen.cell_width(m)));
-                w += 24.0 * k + right;
-                w
-            }
-            Item::Row { label, a, b, .. } => {
-                let values = match a {
-                    Some(a) => pen.cell_width(a) + px::COLUMN_GAP * k + column_b,
-                    None => pen.cell_width(b),
-                };
-                pen.width(label, LABEL) + 16.0 * k + values
-            }
-            Item::Pool { name, size, .. } => {
-                pen.width(name, segoe(12.0)) + 16.0 * k + pen.cell_width(size)
-            }
-            Item::Graph | Item::Rule => 0.0,
-        };
-        width = width.max(need + 2.0 * px::PAD * k);
-    }
-    // The header: mark and name, then as many badges as fit, then the preset's word if it does.
-    let mut badges_fit = 0;
+    let pad2 = 2.0 * px::PAD * k;
+    // The header: the banner, then the chips at the right (the badges' that do not warn, then
+    // the preset's).
     if c.header {
-        let head = brand::logo_width(LOGO_H * k) + 7.0 * k + pen.wordmark_width(impact(19.0));
-        let mut used = head + 2.0 * px::PAD * k;
-        for b in badges {
-            let bw = badge_width(pen, &b.0) + 5.0 * k;
-            if used + bw > width {
-                break;
-            }
-            used += bw;
-            badges_fit += 1;
+        let mut need = brand::banner_width(BANNER_H * k) + 16.0 * k + chip_width(pen, &mode_chip(c));
+        for b in badges.iter().filter(|b| !b.2) {
+            need += 6.0 * k + chip_width(pen, &b.0);
         }
-        if badges.is_empty() {
-            width = width.max(used + 12.0 * k + pen.width(preset_word(c.preset), impact(13.0)));
-        }
+        width = width.max(need + pad2);
+        y += px::HEADER * k;
     }
+    let warn_at = warning_line(badges, p).map(|(text, _)| {
+        let need = 18.0 * k + pen.width(&text, semi(12.0));
+        width = width.max(need + pad2);
+        let at = y;
+        y += px::WARN * k;
+        at
+    });
+    // The grid: a cell's caption over its value, two cells a line where both are of a kind and
+    // narrow enough; the half's width is that of the widest half cell.
+    let mut half = 0.0f32;
+    let mut at = Vec::with_capacity(items.len());
+    let mut open: Option<u8> = None;
+    for item in items {
+        let (column, h) = match item {
+            Item::Row { label, a, b, group, meter: None } => {
+                let w = stat_width(pen, label, a, b);
+                if w > px::HALF_MAX * k {
+                    width = width.max(w + pad2);
+                    open = None;
+                    (2, px::CELL)
+                } else {
+                    half = half.max(w);
+                    if open == Some(*group) {
+                        open = None;
+                        // (Beside the cell before it, at its top.)
+                        let (_, top, h) = at.last().copied().unwrap_or((0, y, px::CELL * k));
+                        at.push((1, top, h));
+                        continue;
+                    }
+                    open = Some(*group);
+                    (0, px::CELL)
+                }
+            }
+            other => {
+                open = None;
+                match other {
+                    Item::Hero { fps, ms, shown, .. } => {
+                        let mut w = pen.width(fps, HERO) + 8.0 * k + fps_tag_width(pen, c);
+                        if let Some(ms) = ms {
+                            w += 20.0 * k + stat_width(pen, t("hud.label.frametime"), &None, ms);
+                        }
+                        if let Some(shown) = shown {
+                            w += 20.0 * k + stat_width(pen, t("hud.label.fg_short"), &None, shown);
+                        }
+                        width = width.max(w + pad2);
+                        (2, px::HERO)
+                    }
+                    Item::Row { label, a, b, .. } => {
+                        let w = pen.tracked_width(&caption(label), CAPS) + 16.0 * k + values_width(pen, a, b);
+                        width = width.max(w + pad2);
+                        (2, px::METER_ROW)
+                    }
+                    Item::Pool { name, size, .. } => {
+                        let w = pen.width(name, segoe(12.0)) + 16.0 * k + pen.cell_width(size);
+                        width = width.max(w + pad2);
+                        (2, px::POOL)
+                    }
+                    Item::Graph => (2, px::GRAPH),
+                    Item::Rule => (2, px::RULE),
+                }
+            }
+        };
+        at.push((column, y, h * k));
+        y += h * k;
+    }
+    width = width.max(2.0 * half + px::COLUMN_GAP * k + pad2);
     Layout {
         w: width,
-        h: y + 6.0 * k,
+        h: y + px::BOTTOM * k,
         at,
-        column_a: width - px::PAD * k - column_b - px::COLUMN_GAP * k,
-        badges: badges_fit,
+        warn_at,
     }
 }
 
@@ -885,136 +1293,99 @@ fn draw_panel(
     let k = pen.k;
     let width = layout.w;
     let (left, right) = (px::PAD * k, width - px::PAD * k);
+    let column = left + (right - left + px::COLUMN_GAP * k) / 2.0;
     if c.header {
-        let top = (if c.accent_bar { 6.0 } else { 4.0 }) * k;
-        let mid = top + px::HEADER * k / 2.0 - 1.0 * k;
-        let logo = pen.surface().logo(left, mid + LOGO_DROP * k, LOGO_H * k);
-        pen.wordmark(left + logo + 7.0 * k, mid, impact(19.0), p.value);
-        if layout.badges > 0 {
-            let mut at = right;
-            for b in badges.iter().take(layout.badges) {
-                at -= draw_badge(pen, at, mid, b) + 5.0 * k;
-            }
-        } else {
-            let word = preset_word(c.preset).to_uppercase();
-            let ww = pen.width(&word, impact(13.0));
-            pen.draw(right - ww, mid + 1.0 * k, &word, impact(13.0), p.label);
+        let mid = px::TOP * k + px::HEADER * k / 2.0 - 2.0 * k;
+        pen.surface().banner(left, mid, BANNER_H * k);
+        let mut at = right;
+        at -= draw_chip(pen, at, mid, &mode_chip(c), None) + 6.0 * k;
+        for b in badges.iter().filter(|b| !b.2) {
+            at -= draw_chip(pen, at, mid, &b.0, Some(b.1)) + 6.0 * k;
         }
-        let rule = top + px::HEADER * k - 1.5 * k;
-        pen.surface().fill(
-            Rect::new(left, rule, right, rule + (1.5 * k).max(1.0), 0.0),
-            p.accent,
-            p.accent,
-            0.9,
-            None,
-        );
     }
-    for (item, &(top, height)) in items.iter().zip(&layout.at) {
+    if let (Some(top), Some((text, colour))) = (layout.warn_at, warning_line(badges, p)) {
+        let mid = top + px::WARN * k / 2.0 - 2.0 * k;
+        warn_icon(pen, left + 6.0 * k, mid, 10.0 * k, colour);
+        pen.draw(left + 18.0 * k, mid, &text, semi(12.0), colour);
+    }
+    for (item, &(col, top, height)) in items.iter().zip(&layout.at) {
+        let x = if col == 1 { column } else { left };
         match item {
-            Item::Hero {
-                fps,
-                colour,
-                ms,
-                shown,
-            } => {
+            Item::Hero { fps, colour, ms, shown } => {
                 let mid = top + height / 2.0;
-                let x = left + pen.draw(left, mid, fps, impact(40.0), *colour) + 5.0 * k;
-                pen.draw(x, mid + 7.0 * k, "fps", impact(18.0), p.accent);
+                let at = left + pen.draw(left, mid, fps, HERO, *colour) + 8.0 * k;
+                fps_tag(pen, at, mid + 10.0 * k, *colour, c, p);
+                // The stats at the right: the frame time, and the rate shown with frame generation.
+                let stat_top = mid - 15.0 * k;
+                let mut edge = right;
                 if let Some(ms) = ms {
-                    pen.right_cell(right, mid + 7.0 * k, ms);
+                    let w = stat_width(pen, t("hud.label.frametime"), &None, ms);
+                    draw_stat(pen, edge, stat_top, t("hud.label.frametime"), &None, ms, true, p);
+                    edge -= w + 20.0 * k;
                 }
                 if let Some(shown) = shown {
-                    pen.right_cell(right, mid - 10.0 * k, shown);
+                    draw_stat(pen, edge, stat_top, t("hud.label.fg_short"), &None, shown, true, p);
                 }
             }
-            Item::Graph => graph(
-                pen,
-                s,
-                c,
-                p,
-                (left, top + 2.0 * k, right, top + height - 2.0 * k),
-                true,
-            ),
-            Item::Row { label, a, b, meter } => {
-                let mid = top + px::ROW * k / 2.0;
-                pen.draw(left, mid, label, LABEL, p.label);
-                pen.right_cell(right, mid, b);
-                if let Some(a) = a {
-                    pen.right_cell(layout.column_a, mid, a);
-                }
-                if let Some(m) = meter {
-                    let y = top + (px::ROW + 1.0) * k;
-                    meter_bar(pen, m, (left, y, right, y + px::METER * k), p);
-                }
+            Item::Graph => graph(pen, s, c, p, (left, top + 4.0 * k, right, top + height - 6.0 * k), true),
+            Item::Row { label, a, b, meter: None, .. } => draw_stat(pen, x, top + 4.0 * k, label, a, b, false, p),
+            Item::Row { label, a, b, meter: Some(m), .. } => {
+                // The caption and the value over a slim bar.
+                let mid = top + 10.0 * k;
+                pen.tracked(left, mid, &caption(label), CAPS, p.label);
+                let vw = values_width(pen, a, b);
+                draw_values(pen, right - vw, mid, a, b);
+                let y = top + 21.0 * k;
+                meter_bar(pen, m, (left, y, right, y + px::METER * k), p);
             }
-            Item::Pool {
-                name,
-                colour,
-                size,
-                share,
-            } => {
-                let mid = top + 7.5 * k;
+            Item::Pool { name, colour, size, share } => {
+                let mid = top + 8.0 * k;
                 pen.draw(left, mid, name, segoe(12.0), *colour);
                 pen.right_cell(right, mid, size);
-                let y = top + 16.5 * k;
+                let y = top + 19.0 * k;
                 let end = left + share.clamp(0.0, 1.0) * (right - left);
+                let (track, ta) = pen.track(p);
+                let thick = (2.0 * k).max(1.0);
+                let round = if pen.glass { thick / 2.0 } else { 0.0 };
+                let whole = Rect::new(left, y, right, y + thick, round);
                 let mut sf = pen.surface();
-                sf.fill(
-                    Rect::new(left, y, right, y + (1.5 * k).max(1.0), 0.0),
-                    p.track,
-                    p.track,
-                    0.8,
-                    None,
-                );
+                sf.fill(whole, track, track, ta * 0.8, None);
                 if end > left {
-                    sf.fill(
-                        Rect::new(left, y, end.max(left + 1.0), y + (1.5 * k).max(1.0), 0.0),
-                        *colour,
-                        *colour,
-                        1.0,
-                        None,
-                    );
+                    sf.fill(Rect::new(left, y, end.max(left + 1.0), y + thick, round), *colour, *colour, 1.0, None);
                 }
             }
             Item::Rule => {
                 let mid = top + height / 2.0;
-                pen.surface().fill(
-                    Rect::new(left, mid, right, mid + k.max(1.0), 0.0),
-                    p.track,
-                    p.track,
-                    1.0,
-                    None,
-                );
+                let (rgb, a) = pen.hair(p);
+                pen.surface().fill(Rect::new(left, mid, right, mid + k.max(1.0), 0.0), rgb, rgb, a, None);
             }
         }
     }
 }
 
-/// A meter's track, its parts and its mark in `(x0, y0, x1, y1)`.
+/// A meter's track, its parts and its mark in `(x0, y0, x1, y1)`: on glass a rounded
+/// see-through track with the parts laid in it.
 fn meter_bar(pen: &mut Pen, m: &Meter, (x0, y0, x1, y1): (f32, f32, f32, f32), p: &Palette) {
     let k = pen.k;
+    let (track, ta) = pen.track(p);
+    let glass = pen.glass;
+    let whole = Rect::new(x0, y0, x1, y1, if glass { (y1 - y0) / 2.0 } else { 0.0 });
     let mut s = pen.surface();
-    s.fill(Rect::new(x0, y0, x1, y1, 0.0), p.track, p.track, 1.0, None);
+    s.fill(whole, track, track, ta, None);
     let mut at = x0;
     for &(share, colour) in &m.parts {
         let end = (at + share.clamp(0.0, 1.0) * (x1 - x0)).min(x1);
         if end > at {
             // (A hairline of the ground between parts: segments.)
             let gap = if end - at > 3.0 * k { k.max(1.0) } else { 0.0 };
-            s.fill(
-                Rect::new(at, y0, end - gap, y1, 0.0),
-                colour,
-                colour,
-                1.0,
-                None,
-            );
+            s.fill(Rect::new(at, y0, end - gap, y1, 0.0), colour, colour, 1.0, glass.then_some(whole));
         }
         at = end;
     }
     if let Some(mark) = m.mark {
         let x = (x0 + mark.clamp(0.0, 1.0) * (x1 - x0)).min(x1 - k.max(1.0));
         s.fill(
-            Rect::new(x, y0 - 2.0 * k, x + (1.5 * k).max(1.0), y1 + 2.0 * k, 0.0),
+            Rect::new(x, y0 - 2.0 * k, x + (1.5 * k).max(1.0), y1 + 2.0 * k, 0.75 * k),
             p.value,
             p.value,
             1.0,
@@ -1023,13 +1394,14 @@ fn meter_bar(pen: &mut Pen, m: &Meter, (x0, y0, x1, y1): (f32, f32, f32, f32), p
     }
 }
 
-/// A frame this much longer than the target's frame time is drawn red in the graph.
+/// A frame this much longer than the target's frame time is drawn amber in the graph.
 const SLOW: f32 = 1.15;
 
-/// The frame-time graph in `(x0, y0, x1, y1)`: a thin bar for each of the last frames standing on
-/// a baseline, light grey, red past the target's frame time; a hitch (more than twice the median)
-/// red to the top with a mark over it; the target's frame time a faint dashed line. Its top is half
-/// again the slowest tenth's time (at least the target's and a half).
+/// The frame-time graph in `(x0, y0, x1, y1)`: a thin smooth line through the last frames'
+/// times over a faint baseline and the target's frame time as a dashed line, a faint fill under
+/// it; where it passes the target's frame time it is amber, at a hitch (more than twice the
+/// median) red, up to the top; the newest frame a red dot. Its top is half again the slowest
+/// tenth's time (at least the target's and a half).
 fn graph(
     pen: &mut Pen,
     s: &Snapshot,
@@ -1040,120 +1412,95 @@ fn graph(
 ) {
     let k = pen.k;
     let target = 1000.0 / f32::from(c.fps_target.max(1));
-    let times: &[f32] = if dense {
-        &s.graph
-    } else {
-        &s.graph[s.graph.len().saturating_sub(48)..]
-    };
+    let times: &[f32] = if dense { &s.graph } else { &s.graph[s.graph.len().saturating_sub(48)..] };
     let mut sorted = times.to_vec();
     sorted.sort_by(f32::total_cmp);
-    let at = |q: f32| {
-        sorted
-            .get(((sorted.len() as f32 - 1.0) * q) as usize)
-            .copied()
-            .unwrap_or(0.0)
-    };
+    let at = |q: f32| sorted.get(((sorted.len() as f32 - 1.0) * q) as usize).copied().unwrap_or(0.0);
     let median = s.rates.median_ms.unwrap_or_else(|| at(0.5));
     let top = (at(0.9) * 1.5).max(target * 1.5).max(4.0);
     let base = y1 - k.max(1.0);
-    let y_of = |ms: f32| base - (ms / top).clamp(0.0, 1.0) * (base - y0);
-    let light = [206, 206, 210];
-    let light = if p.ground.is_some() && p.value != [246, 246, 246] {
-        p.label
-    } else {
-        light
-    };
+    let line_w = (1.5 * k).max(1.0);
+    let y_of = |ms: f32| base - (ms / top).clamp(0.0, 1.0) * (base - y0 - line_w);
+    let light = if p.ground.is_some() && p.value != [246, 246, 246] { p.label } else { [222, 222, 228] };
+    let (track, ta) = pen.track(p);
     let mut sf = pen.surface();
-    sf.fill(
-        Rect::new(x0, base, x1, y1, 0.0),
-        p.track,
-        p.track,
-        1.0,
-        None,
-    );
-    let fits = ((x1 - x0) / (2.5 * k).max(2.0)) as usize;
-    let times = &times[times.len().saturating_sub(fits)..];
+    sf.fill(Rect::new(x0, base, x1, y1, 0.0), track, track, ta, None);
+    sf.dashes(x0, x1, y_of(target), k.max(1.0), (3.0 * k, 3.0 * k), p.label, 0.4);
     let n = times.len();
-    if n > 0 {
-        let slot = (x1 - x0) / n as f32;
-        let thick = (slot * 0.66).max(1.0);
-        for (i, &ms) in times.iter().enumerate() {
-            let x = x0 + i as f32 * slot;
-            let hitch = median > 0.0 && ms > HITCH * median;
-            let slow = ms > target * SLOW;
-            let colour = if hitch || slow { p.accent } else { light };
-            let y = if hitch { y0 + 3.0 * k } else { y_of(ms) };
-            sf.fill(
-                Rect::new(x, y, x + thick, base, 0.0),
-                colour,
-                colour,
-                if slow { 1.0 } else { 0.92 },
-                None,
-            );
-            if hitch {
-                let (cx, r) = (x + thick / 2.0, (2.0 * k).max(1.5));
-                sf.polygon(
-                    &[(cx - r, y0), (cx + r, y0), (cx, y0 + 2.0 * r)],
-                    p.bad,
-                    1.0,
-                );
-            }
-        }
+    if n < 2 {
+        return;
     }
-    sf.dashes(
-        x0,
-        x1,
-        y_of(target),
-        k.max(1.0),
-        (3.0 * k, 3.0 * k),
-        p.label,
-        0.45,
-    );
+    let step = (x1 - x0) / (n - 1) as f32;
+    let pts: Vec<(f32, f32, [u8; 3])> = times
+        .iter()
+        .enumerate()
+        .map(|(i, &ms)| {
+            let hitch = median > 0.0 && ms > HITCH * median;
+            let colour = if hitch {
+                p.bad
+            } else if ms > target * SLOW {
+                p.warn
+            } else {
+                light
+            };
+            (x0 + i as f32 * step, if hitch { y0 + line_w } else { y_of(ms) }, colour)
+        })
+        .collect();
+    // The fill under the line, fading down to the baseline.
+    sf.under(&pts.iter().map(|p| (p.0, p.1)).collect::<Vec<_>>(), base, light, 0.12, 0.0);
+    for pair in pts.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        // (A part touching a slow frame takes its colour: the worse of its two ends.)
+        let colour = if a.2 == p.bad || b.2 == p.bad {
+            p.bad
+        } else if a.2 == p.warn || b.2 == p.warn {
+            p.warn
+        } else {
+            light
+        };
+        sf.line((a.0, a.1), (b.0, b.1), line_w, colour, 1.0);
+    }
+    if let Some(&(x, y, _)) = pts.last() {
+        let r = (2.2 * k).max(1.5);
+        sf.fill(Rect::new(x - r, y - r, x + r, y + r, r), p.accent, p.accent, 1.0, None);
+    }
 }
 
-/// Where a bar's cells go: each cell's left and width.
+/// Where a bar's first cell can start: after its stripe (a flat ground's).
+fn bar_start(pen: &Pen, c: &Config) -> f32 {
+    let stripe = c.accent_bar && !pen.glass;
+    (px::PAD - 2.0 + if stripe { 3.0 } else { 0.0 }) * pen.k
+}
+
+/// Where a bar's cells go: each cell's left and width. Each cell is a caption over a value,
+/// the frame rate large, the graph a short line.
 fn lay_bar(pen: &mut Pen, items: &[Item], badges: &[Badge], c: &Config) -> Layout {
     let k = pen.k;
-    let mut x = (px::PAD - 1.0 + if c.accent_bar { 3.0 } else { 0.0 }) * k;
+    let mut x = bar_start(pen, c);
     // The emblem first.
-    x += brand::logo_width(BAR_LOGO_H * k) + 9.0 * k;
-    let gap = 15.0 * k;
+    x += brand::logo_width(BAR_LOGO_H * k) + 4.0 * k;
     let mut at = Vec::new();
-    for (i, item) in items.iter().enumerate() {
-        if i > 0 {
-            x += gap;
-        }
+    for item in items {
+        x += px::BAR_GAP * k;
         let w = match item {
             Item::Hero { fps, shown, .. } => {
-                let mut w = pen.width(fps, impact(24.0)) + 4.0 * k + pen.width("fps", impact(13.0));
+                let mut w = pen.width(fps, BAR_HERO) + 6.0 * k + fps_tag_width(pen, c);
                 if let Some(shown) = shown {
-                    w += 9.0 * k + pen.cell_width(shown);
+                    w += 14.0 * k + stat_width(pen, t("hud.label.fg_short"), &None, shown);
                 }
                 w
             }
-            Item::Row { label, a, b, .. } => {
-                let mut w = pen.width(label, UNIT) + 5.0 * k + pen.cell_width(b);
-                if let Some(a) = a {
-                    w += 6.0 * k + pen.cell_width(a);
-                }
-                w
-            }
+            Item::Row { label, a, b, .. } => stat_width(pen, label, a, b),
             Item::Graph => px::SPARK_W * k,
             Item::Pool { .. } | Item::Rule => 0.0,
         };
-        at.push((x, w));
+        at.push((2, x, w));
         x += w;
     }
     for b in badges {
-        x += 8.0 * k + badge_width(pen, &b.0);
+        x += 8.0 * k + chip_width(pen, &b.0);
     }
-    Layout {
-        w: x + (px::PAD - 1.0) * k,
-        h: px::BAR_H * k,
-        at,
-        column_a: 0.0,
-        badges: badges.len(),
-    }
+    Layout { w: x + px::PAD * k, h: px::BAR_H * k, at, warn_at: None }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1168,57 +1515,37 @@ fn draw_bar(
 ) {
     let k = pen.k;
     let mid = layout.h / 2.0;
-    let left = (px::PAD - 1.0 + if c.accent_bar { 3.0 } else { 0.0 }) * k;
-    pen.surface()
-        .logo(left, mid + BAR_LOGO_DROP * k, BAR_LOGO_H * k);
+    let left = bar_start(pen, c);
+    pen.surface().logo(left, mid + BAR_LOGO_DROP * k, BAR_LOGO_H * k);
     let mut end = 0.0f32;
-    for (i, (item, &(x, w))) in items.iter().zip(&layout.at).enumerate() {
+    for (i, (item, &(_, x, w))) in items.iter().zip(&layout.at).enumerate() {
         if w <= 0.0 {
             continue;
         }
         if i > 0 {
-            let at = x - 8.0 * k;
-            pen.surface().fill(
-                Rect::new(at, mid - 8.0 * k, at + k.max(1.0), mid + 8.0 * k, 0.0),
-                p.track,
-                p.track,
-                1.0,
-                None,
-            );
+            let at = x - px::BAR_GAP * k / 2.0;
+            let (rgb, a) = pen.hair(p);
+            pen.surface().fill(Rect::new(at, mid - 12.0 * k, at + k.max(1.0), mid + 12.0 * k, 0.0), rgb, rgb, a, None);
         }
+        let stat_top = mid - 15.0 * k;
         match item {
-            Item::Hero {
-                fps, colour, shown, ..
-            } => {
-                let mut at = x + pen.draw(x, mid, fps, impact(24.0), *colour) + 4.0 * k;
-                at += pen.draw(at, mid + 4.0 * k, "fps", impact(13.0), p.accent);
+            Item::Hero { fps, colour, shown, .. } => {
+                let mut at = x + pen.draw(x, mid, fps, BAR_HERO, *colour) + 6.0 * k;
+                at += fps_tag(pen, at, mid + 6.0 * k, *colour, c, p);
                 if let Some(shown) = shown {
-                    pen.draw_cell(at + 9.0 * k, mid + 1.0 * k, shown);
+                    draw_stat(pen, at + 14.0 * k, stat_top, t("hud.label.fg_short"), &None, shown, false, p);
                 }
             }
-            Item::Row { label, a, b, .. } => {
-                let mut at = x + pen.draw(x, mid + 1.0 * k, label, UNIT, p.label) + 5.0 * k;
-                if let Some(a) = a {
-                    at += pen.draw_cell(at, mid, a) + 6.0 * k;
-                }
-                pen.draw_cell(at, mid, b);
-            }
-            Item::Graph => graph(
-                pen,
-                s,
-                c,
-                p,
-                (x, mid - 9.0 * k, x + w, mid + 9.0 * k),
-                false,
-            ),
+            Item::Row { label, a, b, .. } => draw_stat(pen, x, stat_top, label, a, b, false, p),
+            Item::Graph => graph(pen, s, c, p, (x, mid - 12.0 * k, x + w, mid + 12.0 * k), false),
             Item::Pool { .. } | Item::Rule => {}
         }
         end = x + w;
     }
     let mut at = end + 8.0 * k;
     for b in badges {
-        let bw = badge_width(pen, &b.0);
-        draw_badge(pen, at + bw, mid, b);
+        let bw = chip_width(pen, &b.0);
+        draw_chip(pen, at + bw, mid, &b.0, Some(b.1));
         at += bw + 8.0 * k;
     }
 }

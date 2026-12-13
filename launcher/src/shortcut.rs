@@ -433,9 +433,65 @@ pub fn read_lnk(_lnk_path: &Path) -> Result<ShortcutSpec> {
     anyhow::bail!("desktop shortcuts are supported on Windows only")
 }
 
+/// A `victoryx.exe` an older VictoryX package left beside this launcher still starts the old
+/// launcher, and players who open it by habit end up there. It is replaced with a copy of this
+/// launcher, so either name opens ReVIve's. Nothing happens when there is no `victoryx.exe`, when
+/// it is already the same file, or when this launcher is itself running as `victoryx.exe`.
+pub fn refresh_old_exe() {
+    if let Ok(me) = std::env::current_exe() {
+        refresh_old_exe_in(&me);
+    }
+}
+
+/// [`refresh_old_exe`] for the launcher at `me`. Returns whether `victoryx.exe` was replaced.
+fn refresh_old_exe_in(me: &Path) -> bool {
+    if me.file_name().is_some_and(|n| n.eq_ignore_ascii_case(OLD_EXE)) {
+        return false;
+    }
+    let Some(dir) = me.parent() else { return false };
+    let old = dir.join(OLD_EXE);
+    let (Ok(mine), Ok(theirs)) = (std::fs::metadata(me), std::fs::metadata(&old)) else {
+        return false;
+    };
+    if mine.len() == theirs.len() && std::fs::read(me).ok() == std::fs::read(&old).ok() {
+        return false;
+    }
+    // Copied beside it first, then moved over it in one step. An old launcher still running
+    // keeps its file locked: then the move fails and it is replaced at a later start.
+    let next = dir.join("victoryx.exe.new");
+    let done = std::fs::copy(me, &next).is_ok() && std::fs::rename(&next, &old).is_ok();
+    if !done {
+        let _ = std::fs::remove_file(&next);
+    }
+    done
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_victoryx_exe_beside_the_launcher_becomes_a_copy_of_it() {
+        let dir = std::env::temp_dir().join(format!("revive-oldexe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = dir.join("revive.exe");
+        std::fs::write(&me, b"new launcher").unwrap();
+        // No victoryx.exe: nothing to do.
+        assert!(!refresh_old_exe_in(&me));
+        assert!(!dir.join(OLD_EXE).exists());
+        // An old one: replaced, then left alone once it is the same.
+        std::fs::write(dir.join(OLD_EXE), b"old").unwrap();
+        assert!(refresh_old_exe_in(&me));
+        assert_eq!(std::fs::read(dir.join(OLD_EXE)).unwrap(), b"new launcher");
+        assert!(!refresh_old_exe_in(&me));
+        assert!(!dir.join("victoryx.exe.new").exists());
+        // Running as victoryx.exe itself: never touches its own file.
+        std::fs::write(dir.join(OLD_EXE), b"old").unwrap();
+        assert!(!refresh_old_exe_in(&dir.join(OLD_EXE)));
+        assert_eq!(std::fs::read(dir.join(OLD_EXE)).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn shortcut_stem_sanitizes_and_avoids_collisions() {

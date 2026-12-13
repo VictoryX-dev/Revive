@@ -202,6 +202,14 @@ impl Staging {
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
+    /// Another copy out of the piece cut from arena `arena` (a [`Piece`]'s) waits: each is
+    /// [`Staging::taken`] in turn (a close's changed pages, `crate::shadow`).
+    pub(crate) fn shared(&mut self, arena: Option<usize>) {
+        if let Some(i) = arena {
+            self.arenas[i].as_mut().unwrap().usage.waiting += 1;
+        }
+    }
+
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.

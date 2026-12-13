@@ -1,0 +1,30 @@
+/* Play. */
+.page-play .grid3 { margin: 18px 0; }
+.page-play .grid2 { align-items: start; }
+.all-set { display: flex; align-items: center; gap: 12px; padding: 12px 16px; color: var(--green); }
+.all-set b { color: #fff; }
+.steps { margin-top: 12px; display: flex; flex-direction: column; }
+.step { display: flex; align-items: center; gap: 14px; padding: 10px 0; border-bottom: 1px solid var(--line-soft); }
+.step:last-child { border-bottom: 0; }
+.step .grow { flex: 1; min-width: 0; }
+.step .num {
+  width: 34px; height: 34px; flex: none; display: grid; place-items: center; font: 600 15px var(--font-semi);
+  clip-path: polygon(5px 0, 100% 0, calc(100% - 5px) 100%, 0 100%); background: rgba(255, 255, 255, 0.07); color: var(--muted);
+}
+.step.next .num { background: var(--white); color: var(--ink); box-shadow: 0 0 20px rgba(255, 255, 255, 0.3); }
+.step.done .num { clip-path: none; border-radius: 5px; background: rgba(61, 220, 132, 0.12); border: 1px solid rgba(61, 220, 132, 0.5); color: var(--green); }
+.step:not(.done):not(.next) .h3 { color: var(--muted); }
+.tile { min-height: 92px; }
+.tile-label { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12.5px; }
+.tile-value { display: flex; align-items: baseline; gap: 10px; margin-top: 10px; font: 600 23px/1.1 var(--font-semi); color: #fff; font-variant-numeric: tabular-nums; }
+.tile-value .dot { width: 11px; height: 11px; align-self: center; }
+.tile-note { font: 400 12.5px var(--font); color: var(--muted); }
+.dot.ok { color: var(--green); box-shadow: 0 0 10px rgba(61, 220, 132, 0.6); }
+.dot.warn { color: var(--yellow); box-shadow: 0 0 10px rgba(255, 201, 64, 0.5); }
+.dot.err { color: var(--red); box-shadow: 0 0 10px var(--red-glow); }
+.dot.attn { color: var(--orange); }
+.why-row { display: grid; grid-template-columns: 14px 84px 1fr; gap: 10px; align-items: start; padding: 9px 0; border-bottom: 1px solid var(--line-soft); font-size: 12.8px; }
+.why-row:last-child { border-bottom: 0; }
+.why-row .dot { margin-top: 5px; }
+.why-row .what { color: var(--muted); font-family: var(--font-semi); font-weight: 600; }
+.why-row .found { color: #fff; }

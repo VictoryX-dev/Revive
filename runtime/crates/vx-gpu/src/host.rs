@@ -1276,11 +1276,8 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             Vec::new()
         } else {
-            let (done, keep) = std::mem::take(&mut *retired)
-                .into_iter()
-                .partition(|(at, _)| *at <= finished);
-            *retired = keep;
-            done
+            // In place: the kept entries keep their order and the vector its capacity.
+            retired.extract_if(.., |(at, _)| *at <= finished).collect()
         }
     };
     drop(done);
@@ -1289,11 +1286,7 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, ..)| *at <= finished);
-        *retired = keep;
-        done
+        retired.extract_if(.., |(at, ..)| *at <= finished).collect()
     };
     if release_done.is_empty() {
         return;
@@ -2907,6 +2900,15 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+/// Places of a list's `used_lately` ([`HostList::uses`]).
+const USED_LATELY: usize = 8;
+
+/// The place of host copy `copy` in a list's `used_lately`.
+#[inline(always)]
+fn used_lately_slot(copy: usize) -> usize {
+    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 61) as usize
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -2923,6 +2925,12 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// The last use of a texture [`HostList::uses`] noted, by the texture's place: its host copy
+    /// (0 while written) and the state wanted. The same use again changes nothing a
+    /// [`Named`] holds and answers false, so it is answered here with no lock and no
+    /// lookup (skuza-oss/vodka 6ccc959). Emptied with `named` ([`HostList::clear`]).
+    used_lately_copy: [std::sync::atomic::AtomicUsize; USED_LATELY],
+    used_lately_wanted: [std::sync::atomic::AtomicU32; USED_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -7589,6 +7597,8 @@ impl Host {
                 alloc_kind: kind,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
+                used_lately_copy: Default::default(),
+                used_lately_wanted: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -7798,7 +7808,7 @@ impl Host {
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
-                    at: 0,
+                    at: send.at,
                     len: send.len,
                 });
             }
@@ -7862,7 +7872,7 @@ impl Host {
             (|| -> windows::core::Result<()> {
                 uav_barriers_for(&list, owned.iter().map(|s| &s.copy.buffer));
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.at, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -7908,7 +7918,7 @@ impl Host {
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
                     offset: send.offset,
-                    at: 0,
+                    at: send.at,
                     len: send.len,
                 })
                 .collect();
@@ -7940,7 +7950,7 @@ impl Host {
                 uav_barriers_for(&list, owned.iter().map(|s| &s.copy.buffer));
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.at, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -8236,13 +8246,29 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64) {
         let _zone = vx_tracy::zone!("texture_send");
+        #[cfg(feature = "diagnostics")]
+        let t0 = std::time::Instant::now();
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number);
+        #[cfg(feature = "diagnostics")]
+        let t1 = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let mut drain_counts = (0usize, 0usize, 0usize);
         if let Some(drained) = crate::texevents::take() {
+            #[cfg(feature = "diagnostics")]
+            {
+                drain_counts = (drained.uploads.len(), drained.mirrors.len(), drained.unbind.len());
+            }
             self.texture_drain(number, drained);
         }
+        #[cfg(feature = "diagnostics")]
+        let t2 = std::time::Instant::now();
         let due = crate::texevents::due();
+        #[cfg(feature = "diagnostics")]
+        let due_n = due.len();
+        #[cfg(feature = "diagnostics")]
+        let _report = TextureSendReport { t0, t1, t2, t3: std::cell::Cell::new(None), drain_counts, due_n };
         if !due.is_empty() {
             let began = std::time::Instant::now();
             for handle in due {
@@ -8251,6 +8277,8 @@ impl Host {
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
+        #[cfg(feature = "diagnostics")]
+        _report.t3.set(Some(std::time::Instant::now()));
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
         for (handle, hosted) in crate::texevents::lingered(finished()) {
@@ -8271,6 +8299,10 @@ impl Host {
 
     /// [`Host::texture_send`]'s drain of what the events queued.
     fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
+        #[cfg(feature = "diagnostics")]
+        let m0 = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let mut make_ns = 0u64;
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
         for (handle, hosted) in drained.unbind {
@@ -8288,6 +8320,8 @@ impl Host {
             // Each texture moves once to the copy state and once out of it,
             // however many uploads of it the drain has.
             let mut seen = std::collections::BTreeSet::new();
+            #[cfg(feature = "diagnostics")]
+            let made_at = std::time::Instant::now();
             // (Each with its texture, made here if neither the texture
             // thread nor a slot needed it yet; one the host had no memory
             // for has no copy and no state.)
@@ -8298,6 +8332,10 @@ impl Host {
                 .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
                 .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
                 .collect();
+            #[cfg(feature = "diagnostics")]
+            {
+                make_ns = made_at.elapsed().as_nanos() as u64;
+            }
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
                 .iter()
                 .filter(|(h, _)| h.ready())
@@ -8351,6 +8389,8 @@ impl Host {
             keep_small(number, (lease, list), Vec::new());
             self.card_sent(crate::queues::GRAPHICS);
         }
+        #[cfg(feature = "diagnostics")]
+        let m1 = std::time::Instant::now();
         // Until this submission has finished (it is counted started).
         let mut seen_buffers = FastSet::default();
         let mut retired_buffers = Vec::new();
@@ -8367,8 +8407,18 @@ impl Host {
         if !retired_buffers.is_empty() {
             retire_release(retired_bytes, retired_buffers);
         }
+        #[cfg(feature = "diagnostics")]
+        let m2 = std::time::Instant::now();
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let m3 = std::time::Instant::now();
+            let send_ns = ((m1 - m0).as_nanos() as u64).saturating_sub(make_ns);
+            DRAIN_NS.with(|d| {
+                d.set([make_ns, send_ns, (m2 - m1).as_nanos() as u64, (m3 - m2).as_nanos() as u64]);
+            });
         }
     }
 
@@ -8411,7 +8461,19 @@ impl Host {
             if let Some(&i) = seen_idx.get(&key) {
                 return Some(i);
             }
+            #[cfg(feature = "diagnostics")]
+            let made_at = (hosted.made().is_none()).then(std::time::Instant::now);
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+            #[cfg(feature = "diagnostics")]
+            if let Some(at) = made_at {
+                let ns = at.elapsed().as_nanos() as u64;
+                MIPS_NS.with(|m| {
+                    let mut v = m.get();
+                    v[0] += ns;
+                    v[1] += 1;
+                    m.set(v);
+                });
+            }
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             let i = seen.len();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
@@ -8438,6 +8500,8 @@ impl Host {
             }
             Op::Shows { .. } => false,
         });
+        #[cfg(feature = "diagnostics")]
+        let wait_at = std::time::Instant::now();
         if needs_compute_wait {
             self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
         } else {
@@ -8446,6 +8510,13 @@ impl Host {
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
+        #[cfg(feature = "diagnostics")]
+        MIPS_NS.with(|m| {
+            let mut v = m.get();
+            v[2] += wait_at.elapsed().as_nanos() as u64;
+            v[3] += ops.len() as u64;
+            m.set(v);
+        });
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
@@ -10362,19 +10433,22 @@ impl Host {
     /// 1047, a suspect of post-load device removals on RDNA 4). No cycle: a
     /// host queue waits only for copy signals sent before this. Under the
     /// submission lock, as the sends are.
-    /// `VICTORYX_PIECES_COPY_UNORDERED=1`: not done.
+    /// Off by default since the fed graphics heap is written straight into a GPU upload heap
+    /// (`FEED_DIRECT`): with it, ordering the remaining uploads behind the host queues cost
+    /// 8 to 12% of the frame rate on the fixed route and its waits made most of the hitches
+    /// ("too many in flight": hitch time 3.6 s ordered against 0.6 s not, 2 runs each on a
+    /// 7800X3D + RX 9070 XT). `VICTORYX_PIECES_COPY_UNORDERED=0` orders them.
     /// Ported from MrEikka/jaxe (`251ce4f5`, GPL-3.0-or-later).
     fn copies_behind_queues(&self) {
         static STATE: Mutex<Option<([ID3D12Fence; 2], [u64; 2])>> = Mutex::new(None);
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let off = *OFF.get_or_init(|| {
-            let off = std::env::var("VICTORYX_PIECES_COPY_UNORDERED")
-                .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
-            if off {
-                tracing::info!(
-                    "VICTORYX_PIECES_COPY_UNORDERED: the pieces' uploads are not put behind the host queues' work"
-                );
-            }
+            let off = !std::env::var("VICTORYX_PIECES_COPY_UNORDERED")
+                .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+            tracing::info!(
+                ordered = !off,
+                "copy queue: uploads put behind the host queues' work only with VICTORYX_PIECES_COPY_UNORDERED=0"
+            );
             off
         });
         if off {
@@ -11983,6 +12057,9 @@ impl HostList {
         crate::query::reset(self);
         self.zones.reset();
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        for copy in &self.used_lately_copy {
+            copy.store(0, Ordering::Release);
+        }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
@@ -12043,6 +12120,36 @@ impl HostList {
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let legal = legal_for(copy.flags(), wanted);
+        // The same use as the list's last one of this texture: nothing to note, not another
+        // use ([`HostList::used_lately_copy`]). Not for the layer's own textures, writes the
+        // copy back follows, or diagnostics builds (they look at every use).
+        let copy_at = std::sync::Arc::as_ptr(copy) as usize;
+        let cacheable = !cfg!(feature = "diagnostics") && copy.rest().is_none() && !crate::copyback::writes(legal);
+        let place = used_lately_slot(copy_at);
+        if cacheable && self.used_lately(place, copy_at, wanted) {
+            return false;
+        }
+        let changed = self.uses_noted(resource, copy, wanted, legal);
+        if cacheable {
+            // The copy is cleared first, so a reader never pairs it with another's state.
+            self.used_lately_copy[place].store(0, Ordering::Release);
+            self.used_lately_wanted[place].store(wanted, Ordering::Release);
+            self.used_lately_copy[place].store(copy_at, Ordering::Release);
+        }
+        changed
+    }
+
+    /// Whether `used_lately`'s place `place` holds host copy `copy_at` with state `wanted`.
+    #[inline]
+    fn used_lately(&self, place: usize, copy_at: usize, wanted: u32) -> bool {
+        self.used_lately_copy[place].load(Ordering::Acquire) == copy_at
+            && self.used_lately_wanted[place].load(Ordering::Acquire) == wanted
+            && self.used_lately_copy[place].load(Ordering::Acquire) == copy_at
+    }
+
+    /// [`HostList::uses`], noted: `legal` is the use's legal state for the copy.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
+    fn uses_noted(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32, legal: u32) -> bool {
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
         }
@@ -18701,6 +18808,8 @@ pub(crate) mod pix_test_support {
             alloc_kind: crate::allocators::DIRECT,
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            used_lately_copy: Default::default(),
+            used_lately_wanted: Default::default(),
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
@@ -19189,6 +19298,66 @@ mod elision_tests {
         // Late title lists (`!own && late`) elide only when untouched.
         assert!(should_elide_untouched(false, true, true));
         assert!(!should_elide_untouched(false, true, false));
+    }
+}
+
+/// Diagnostics builds: [`Host::texture_send`]'s parts timed, logged when they took 8 ms or
+/// more (`slow texture_send`), with [`Host::texture_drain`]'s own parts (`DRAIN_NS`).
+#[cfg(feature = "diagnostics")]
+struct TextureSendReport {
+    t0: std::time::Instant,
+    t1: std::time::Instant,
+    t2: std::time::Instant,
+    t3: std::cell::Cell<Option<std::time::Instant>>,
+    /// The drain's uploads, mirrors and unbinds.
+    drain_counts: (usize, usize, usize),
+    due_n: usize,
+}
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// [`Host::texture_drain`]'s last parts: making the textures, recording and sending
+    /// the uploads, retiring the buffers, the mirrors (nanoseconds).
+    static DRAIN_NS: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+    /// [`Host::mips_send`]: textures made there (ns, count), the wait for the graphics queue and
+    /// the list (ns), the ops.
+    static MIPS_NS: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for TextureSendReport {
+    fn drop(&mut self) {
+        let end = std::time::Instant::now();
+        let total = end - self.t0;
+        let drain = DRAIN_NS.with(|d| d.replace([0; 4]));
+        let mips = MIPS_NS.with(|m| m.replace([0; 4]));
+        if total.as_micros() < 8000 {
+            return;
+        }
+        let t3 = self.t3.get().unwrap_or(end);
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+        let ns = |n: u64| n as f64 / 1e6;
+        tracing::info!(
+            "slow texture_send: {:.1} ms; mips {:.1} (made {} in {:.1}, wait+list {:.1}, ops {}), drain {:.1} (make {:.1}, record+send {:.1}, retire {:.1}, mirrors {:.1}; \
+             uploads {}, mirrors {}, unbinds {}), due flips {:.1} ({}), lingered {:.1}",
+            ms(total),
+            ms(self.t1 - self.t0),
+            mips[1],
+            ns(mips[0]),
+            ns(mips[2]),
+            mips[3],
+            ms(self.t2 - self.t1),
+            ns(drain[0]),
+            ns(drain[1]),
+            ns(drain[2]),
+            ns(drain[3]),
+            self.drain_counts.0,
+            self.drain_counts.1,
+            self.drain_counts.2,
+            ms(t3 - self.t2),
+            self.due_n,
+            ms(end - t3),
+        );
     }
 }
 

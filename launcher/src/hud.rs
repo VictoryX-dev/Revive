@@ -6,14 +6,19 @@
 //! The keys, values, defaults, presets and placement are the runtime's own: its
 //! `vx-gpu/src/overlay/hud/config.rs` is compiled here as it is (`crate::hud_config`).
 
+// The web launcher (launcher-web) compiles this file without its egui view (`--cfg revive_web`).
+#![cfg_attr(revive_web, allow(dead_code, unused_imports))]
+
 use std::collections::BTreeMap;
 
+#[cfg(not(revive_web))]
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, pos2, vec2};
 
 use crate::gamesettings::Ini;
 use crate::hud_config::{
     ACCENTS, Accent, Anchor, Config, Orientation, Preset, RANGES, Theme, Widget, legacy_key, place, widgets_text,
 };
+#[cfg(not(revive_web))]
 use crate::theme::{self, FAINT, GREEN, MUTED, WHITE, YELLOW};
 
 /// How an option is edited.
@@ -228,9 +233,10 @@ pub fn set_in(ini: &mut Ini, key: &str, value: &str) {
 }
 
 /// Core HUD keys shown directly in the main card.
-const HUD_CORE: &[&str] = &["hud_preset", "hud_layout", "hud_anchor", "hud_scale", "hud_theme"];
+pub(crate) const HUD_CORE: &[&str] = &["hud_preset", "hud_layout", "hud_anchor", "hud_scale", "hud_theme"];
 
 /// The view: live preview + core HUD controls, with appearance & metrics fine-tuning folded cleanly.
+#[cfg(not(revive_web))]
 pub fn page(ui: &mut egui::Ui, menu: &Ini, pending: &mut BTreeMap<&'static str, String>, path: &str) {
     let saved = from_ini(menu);
     let mut now = saved.clone();
@@ -314,6 +320,7 @@ pub fn page(ui: &mut egui::Ui, menu: &Ini, pending: &mut BTreeMap<&'static str, 
     }
 }
 
+#[cfg(not(revive_web))]
 fn row(
     ui: &mut egui::Ui,
     o: &'static HudOption,
@@ -417,12 +424,11 @@ fn row(
         widgets(ui, now, changes);
         ui.add_space(4.0);
     }
-    if divider {
-        theme::row_line(ui);
-    }
+    let _ = divider;
 }
 
 /// The accent: the theme's, a named colour, or `#RRGGBB` typed in.
+#[cfg(not(revive_web))]
 fn accent(ui: &mut egui::Ui, key: &'static str, now: &Config, changes: &mut Vec<(&'static str, String)>) {
     let current = now.accent.key();
     egui::ComboBox::from_id_salt(("hud", key))
@@ -462,6 +468,7 @@ fn accent(ui: &mut egui::Ui, key: &'static str, now: &Config, changes: &mut Vec<
 }
 
 /// The custom list: the widgets shown in their order (up, down, out), then the others to add.
+#[cfg(not(revive_web))]
 fn widgets(ui: &mut egui::Ui, now: &Config, changes: &mut Vec<(&'static str, String)>) {
     let mut list = now.widgets.clone();
     let mut changed = false;
@@ -533,12 +540,13 @@ fn widgets(ui: &mut egui::Ui, now: &Config, changes: &mut Vec<(&'static str, Str
     }
 }
 
+#[cfg(not(revive_web))]
 fn rgb(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
 
 /// The HUD's size on a 1080-line screen at 100 %, about (the runtime measures its text).
-fn size_at_1080(c: &Config) -> (f32, f32) {
+pub(crate) fn size_at_1080(c: &Config) -> (f32, f32) {
     let widgets = c.widgets_now();
     if c.orientation_now() == Orientation::Horizontal {
         let cell = |w: &Widget| match w {
@@ -576,6 +584,7 @@ fn size_at_1080(c: &Config) -> (f32, f32) {
 
 /// A picture of a 16:9 screen with the HUD where it goes, roughly as it looks; dragging it moves
 /// it, and dropped it is held at the nearest of the nine places.
+#[cfg(not(revive_web))]
 fn preview(ui: &mut egui::Ui, c: &Config, changes: &mut Vec<(&'static str, String)>) {
     let w = ui.available_width().min(560.0);
     let h = w * 9.0 / 16.0;

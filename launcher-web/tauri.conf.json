@@ -1,0 +1,18 @@
+{
+  "productName": "Project ReVIve",
+  "version": "0.1.0",
+  "identifier": "dev.revive.launcher",
+  "build": {
+    "frontendDist": "frontend"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src ipc: http://ipc.localhost; font-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": false
+  }
+}

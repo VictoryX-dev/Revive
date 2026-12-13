@@ -1,0 +1,7 @@
+/* Each page's own stylesheet: ONE line per page (see CONTRACT.md). */
+@import url("play.css");
+@import url("warmup.css");
+@import url("mods.css");
+@import url("settings.css");
+@import url("tools.css");
+@import url("help.css");
