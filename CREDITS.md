@@ -60,6 +60,16 @@ which licence. Nothing listed here is presented as ReVIve's own.
 - **Authors of the commits taken** (git authors and co-authors): larp-amd-fix,
   laranjeirajulianoo, oloStar1337, Yoshi-233 and the contributors named in each commit.
 
+## Optimisations from tequila
+
+- **Project:** tequila, a larp fork, https://github.com/neon-agi/tequila, by **neon-agi**;
+  commit 3b383a4.
+- **Licence:** GPL-3.0-or-later.
+- **What was taken** (ported to the launcher, AMD APUs on native Windows only): the budget
+  formula of unified memory (`uma_budget_cap`, as the runtime's), from which the console
+  profile and the stream budget are sized on such a PC instead of from the BIOS carveout,
+  and Strix Halo's device id and names. `uma_budget_cap` and `is_strix_halo` say so in
+  their doc comments.
 
 ## Projects larp builds on (as larp credits them)
 

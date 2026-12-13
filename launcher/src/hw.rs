@@ -103,7 +103,8 @@ impl GpuFamily {
 pub const VENDOR_AMD: u32 = 0x1002;
 
 /// Strix Halo (Ryzen AI Max, Radeon 8050S/8060S): the one APU class whose
-/// unified memory is big and fast enough to size as a Series X.
+/// unified memory is big and fast enough to size as a Series X. Its device id
+/// and names as neon-agi/tequila `3b383a4` gives them (`amdgen.rs`).
 pub fn is_strix_halo(vendor: u32, device: u32, name: &str) -> bool {
     vendor == VENDOR_AMD && (device == 0x1586 || name.contains("8060S") || name.contains("8050S"))
 }
@@ -138,16 +139,18 @@ pub fn uma_in_scope_on(gpu: &GpuInfo, wine: bool) -> bool {
 }
 
 /// The memory a unified-memory GPU can use, from its BIOS carveout (`dedicated`)
-/// and the shared system memory (`shared`): at least 12 GiB, at most the
-/// carveout plus half the shared pool. 0 when `shared` is unknown.
+/// and the shared system memory (`shared`): the larger of the carveout and
+/// 12 GiB, bounded by the carveout plus half the shared pool (so below 12 GiB
+/// where that is less). 0 (no cap) when `shared` is unknown.
 ///
 /// Must stay identical to `uma_budget_cap` in `runtime/crates/vx-gpu/src/cardmem.rs`
 /// (the launcher cannot depend on vx-gpu): both sides size from the same figure.
+/// Ported from neon-agi/tequila `3b383a4` (GPL-3.0-or-later).
 pub fn uma_budget_cap(dedicated: u64, shared: u64) -> u64 {
     if shared == 0 {
         return 0;
     }
-    dedicated.max(12 * GIB).min(dedicated + shared / 2)
+    dedicated.max(12 * GIB).min(dedicated.saturating_add(shared / 2))
 }
 
 /// The memory the console and stream budget are sized from.
@@ -177,12 +180,14 @@ pub fn gpu_family(vendor: u32, device: u32, name: &str) -> GpuFamily {
             // Navi 2x (RX 6000): 0x73A0-0x73FF; below it in 0x73xx are Navi 1x (RX 5000,
             // RDNA 1: 0x7310-0x731F Navi 10, 0x7340-0x734F Navi 14, 0x7360-0x736F Navi 12),
             // which have no mesh shaders. Integrated RDNA 2/3 parts (0x15xx, 0x16xx) are
-            // classified by name further down.
+            // classified by name further down; Strix Halo (0x1586) as RDNA 3.
             match device {
                 0x7500..=0x75FF => GpuFamily::AmdRdna4,
                 0x7440..=0x74FF => GpuFamily::AmdRdna3,
                 0x73A0..=0x73FF => GpuFamily::AmdRdna2,
                 0x7310..=0x739F => GpuFamily::AmdOther,
+                // Strix Halo (Radeon 8050S/8060S) is RDNA 3.5, with mesh shaders.
+                _ if is_strix_halo(vendor, device, name) => GpuFamily::AmdRdna3,
                 _ if n.contains("rx 5") => GpuFamily::AmdOther,
                 _ if n.contains("rx 9") => GpuFamily::AmdRdna4,
                 _ if n.contains("rx 7") => GpuFamily::AmdRdna3,
@@ -390,7 +395,7 @@ pub fn summary(hw: &HardwareInfo) -> Vec<(String, String)> {
         ));
     }
     if hw.gpu().is_some_and(|g| g.uma) {
-        rows.push(("Memory type".into(), "Unified memory (APU)".into()));
+        rows.push(("  Memory".into(), "Unified memory (APU)".into()));
     }
     let c = &hw.cpu;
     rows.push((
@@ -447,8 +452,9 @@ pub fn summary(hw: &HardwareInfo) -> Vec<(String, String)> {
 pub fn detect() -> HardwareInfo {
     let mut gpus = win::gpus();
     let selected_gpu = select_gpu(&gpus);
-    // The UMA probe creates a D3D12 device (~85 ms), so it runs once, for the picked adapter only.
-    // A user who later picks another GPU by hand gets `uma = false`: today's behaviour.
+    // The UMA probe creates a D3D12 device (~85 ms), so it runs once, for the adapter
+    // `select_gpu` picks only (the launcher has no manual GPU pick); every other adapter
+    // keeps `uma = false`: today's behaviour.
     if let Some(i) = probe_target(&gpus, selected_gpu) {
         gpus[i].uma = win::probe_uma_at(gpus[i].dxgi_index);
     }
@@ -944,6 +950,23 @@ pub mod tests {
         assert_eq!(uma_budget_cap(4096 * MB, 6144 * MB), 7168 * MB);
         // No shared figure: no answer, the caller keeps the dedicated size.
         assert_eq!(uma_budget_cap(512 * MB, 0), 0);
+        assert_eq!(uma_budget_cap(0, 0), 0);
+        // Saturates as the runtime's does.
+        assert_eq!(uma_budget_cap(u64::MAX, 2), u64::MAX);
+    }
+
+    #[test]
+    fn strix_halo_is_rdna_3_and_other_families_are_unchanged() {
+        assert_eq!(gpu_family(VENDOR_AMD, 0x1586, "AMD Radeon(TM) 8060S Graphics"), GpuFamily::AmdRdna3);
+        assert_eq!(gpu_family(VENDOR_AMD, 0x1586, "AMD Radeon(TM) Graphics"), GpuFamily::AmdRdna3);
+        assert_eq!(gpu_family(VENDOR_AMD, 0x0000, "AMD Radeon(TM) 8050S Graphics"), GpuFamily::AmdRdna3);
+        // Not Strix Halo: as before.
+        assert_eq!(gpu_family(VENDOR_AMD, 0x15BF, "AMD Radeon(TM) 780M Graphics"), GpuFamily::AmdOther);
+        assert_eq!(gpu_family(VENDOR_AMD, 0x164E, "AMD Radeon(TM) Graphics"), GpuFamily::AmdRdna2);
+        assert_eq!(gpu_family(VENDOR_AMD, 0x731F, "AMD Radeon RX 5700 XT"), GpuFamily::AmdOther);
+        assert_eq!(gpu_family(VENDOR_AMD, 0x747E, "AMD Radeon RX 7800 XT"), GpuFamily::AmdRdna3);
+        assert_eq!(gpu_family(VENDOR_AMD, 0x7550, "AMD Radeon RX 9070 XT"), GpuFamily::AmdRdna4);
+        assert_eq!(gpu_family(VENDOR_NVIDIA, 0x1586, "NVIDIA GeForce RTX 4070"), GpuFamily::NvidiaAda);
     }
 
     #[test]
@@ -983,8 +1006,10 @@ pub mod tests {
     #[test]
     fn summary_shows_memory_type_only_for_uma() {
         let mut hw = owner_pc();
-        assert!(!summary(&hw).iter().any(|(k, _)| k.contains("Memory type")));
+        assert!(!summary(&hw).iter().any(|(k, _)| k == "  Memory"));
         hw.gpus[0].uma = true;
-        assert!(summary(&hw).iter().any(|(k, v)| k == "Memory type" && v == "Unified memory (APU)"));
+        assert!(summary(&hw).iter().any(|(k, v)| k == "  Memory" && v == "Unified memory (APU)"));
+        // Fits `--print-profile`'s key column (`{k:<10}`).
+        assert!(summary(&hw).iter().all(|(k, _)| k.len() <= 10));
     }
 }
