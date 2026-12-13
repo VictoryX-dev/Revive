@@ -15,6 +15,86 @@
 use std::cell::RefCell;
 use vx_tracy::Zone;
 
+/// Diagnostics builds: each submission's stages timed on the CPU, and a submission whose
+/// stages took `VICTORYX_SLOW_SUBMIT_MS` (15 by default) or more logged with them, the
+/// longest first (`slow submission stages`).
+#[cfg(feature = "diagnostics")]
+mod timed {
+    use super::Place;
+    use std::cell::RefCell;
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    const STAGES: usize = 32;
+
+    struct Clock {
+        start: Instant,
+        mark: Instant,
+        stage: usize,
+        ns: [u64; STAGES],
+    }
+
+    thread_local! {
+        static CLOCK: RefCell<Option<Clock>> = const { RefCell::new(None) };
+    }
+
+    fn threshold_ns() -> u64 {
+        static MS: OnceLock<u64> = OnceLock::new();
+        *MS.get_or_init(|| {
+            std::env::var("VICTORYX_SLOW_SUBMIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15)
+        }) * 1_000_000
+    }
+
+    /// Starts timing this thread's submission; false if one is timed already (nested).
+    pub(super) fn start() -> bool {
+        CLOCK.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.is_some() {
+                return false;
+            }
+            let now = Instant::now();
+            *c = Some(Clock { start: now, mark: now, stage: Place::Lock as usize, ns: [0; STAGES] });
+            true
+        })
+    }
+
+    pub(super) fn to(place: Place) {
+        CLOCK.with(|c| {
+            if let Some(c) = c.borrow_mut().as_mut() {
+                let now = Instant::now();
+                c.ns[c.stage] += (now - c.mark).as_nanos() as u64;
+                c.mark = now;
+                c.stage = (place as usize).min(STAGES - 1);
+            }
+        });
+    }
+
+    pub(super) fn end() {
+        let Some(mut c) = CLOCK.with(|c| c.borrow_mut().take()) else { return };
+        let now = Instant::now();
+        c.ns[c.stage] += (now - c.mark).as_nanos() as u64;
+        let total = (now - c.start).as_nanos() as u64;
+        if total < threshold_ns() {
+            return;
+        }
+        let mut stages: Vec<(u64, usize)> = c.ns.iter().copied().zip(0..).filter(|&(ns, _)| ns >= 200_000).collect();
+        stages.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let text: Vec<String> =
+            stages.iter().map(|&(ns, s)| format!("{} {:.1}", super::short(s), ns as f64 / 1e6)).collect();
+        tracing::info!("slow submission stages: {:.1} ms in all; {}", total as f64 / 1e6, text.join(", "));
+    }
+}
+
+/// A stage's short name, by its place's number (diagnostics reports).
+#[cfg(feature = "diagnostics")]
+fn short(stage: usize) -> &'static str {
+    const NAMES: [&str; 17] = [
+        "lock", "plan", "blocked", "sweep", "begin", "ask_once", "steps", "preludes", "flush", "snapshots",
+        "pieces_send", "texture_send", "small_send", "card_before", "execute", "after", "sync",
+    ];
+    NAMES.get(stage).copied().unwrap_or("other")
+}
+
 /// A place or stage that has a zone.
 #[derive(Clone, Copy)]
 pub(crate) enum Place {
@@ -129,30 +209,41 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// Diagnostics builds: this guard's submission is timed stage by stage.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    timed: bool,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !vx_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed: false };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed: false }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    #[cfg(feature = "diagnostics")]
+    let timed = timed::start();
+    #[cfg(not(feature = "diagnostics"))]
+    let timed = false;
     if !vx_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed };
     }
     let zone = vx_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        if self.timed {
+            timed::end();
+        }
         if !vx_tracy::ON {
             return;
         }
@@ -167,6 +258,8 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    #[cfg(feature = "diagnostics")]
+    timed::to(place);
     if !vx_tracy::ON {
         return;
     }

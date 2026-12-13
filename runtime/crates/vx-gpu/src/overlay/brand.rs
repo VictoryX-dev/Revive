@@ -1,7 +1,8 @@
 //! Project ReVIve's emblem and wordmark, for every picture that carries the brand (the F9 HUD's
 //! header, the F10 menu's, the pipelines' progress panel): the emblem (the red and white V with
 //! the white palm in it, `assets/revive-logo.png`) from its raw bitmaps, scaled to any height, and
-//! the "REVIVE" wordmark with its middle V and I in the brand red.
+//! the "REVIVE" wordmark with its middle V and I in the brand red; and the banner (emblem and
+//! wordmark in one picture, `assets/raw/revive-banner-96.rgba`) that heads the HUD and the menu.
 
 /// The brand red, #FF1A27 (taken from the emblem).
 pub const RED: [u8; 3] = [255, 26, 39];
@@ -128,7 +129,7 @@ pub fn logo_width(h: f32) -> f32 {
 /// covers, with its straight colour and coverage, to be blended over what is there. Each pixel
 /// is the mean of bilinear samples spread over it (as many as the bitmap's pixels it spans), so
 /// that the emblem is neither blocky nor ragged at any size. Its width.
-pub fn paint_logo(x: f32, y: f32, h: f32, mut put: impl FnMut(i32, i32, [u8; 3], f32)) -> f32 {
+pub fn paint_logo(x: f32, y: f32, h: f32, put: impl FnMut(i32, i32, [u8; 3], f32)) -> f32 {
     let width = logo_width(h);
     if !(h >= 1.0) {
         return width.max(0.0);
@@ -136,7 +137,73 @@ pub fn paint_logo(x: f32, y: f32, h: f32, mut put: impl FnMut(i32, i32, [u8; 3],
     let (small, large) = *bitmaps();
     // The smallest bitmap at least as tall as the emblem is drawn (no bitmap is enlarged).
     let bitmap = if h <= small.h as f32 { small } else { large };
-    let (left, top) = (x.round(), (y - h / 2.0).round());
+    paint_bitmap(bitmap, x, y, h, width, put);
+    width
+}
+
+/// The banner (`assets/raw/revive-banner-96.rgba`, from the brand's `revive-banner.png`): the
+/// emblem, a thin red divider and the REVIVE wordmark with its glowing red VI, trimmed to what
+/// it draws and brought down to 96 lines. The settings menu's and the HUD's header.
+static BANNER: &[u8] = include_bytes!("../../../../../assets/raw/revive-banner-96.rgba");
+
+fn banner() -> Bitmap {
+    static B: std::sync::OnceLock<Bitmap> = std::sync::OnceLock::new();
+    *B.get_or_init(|| Bitmap::of(BANNER))
+}
+
+/// The banner's width when it is `h` high.
+pub fn banner_width(h: f32) -> f32 {
+    let b = banner();
+    h * b.w as f32 / b.h as f32
+}
+
+/// Paints the banner as [`paint_logo`] paints the emblem: its left edge at `x`, its middle at
+/// `y`, `h` high (up to the bitmap's 96 lines it is brought down, past them drawn larger,
+/// smoothly). Its width.
+pub fn paint_banner(x: f32, y: f32, h: f32, put: impl FnMut(i32, i32, [u8; 3], f32)) -> f32 {
+    let width = banner_width(h);
+    if h.is_nan() || h < 1.0 {
+        return width.max(0.0);
+    }
+    paint_bitmap(banner(), x, y, h, width, put);
+    width
+}
+
+/// A bitmap brought to a size: each pixel it covers from its top left, with its straight colour
+/// and coverage.
+type Scaled = Vec<(i32, i32, [u8; 3], f32)>;
+
+/// `bitmap` painted `width` x `h` with its left edge at `x`, its middle at `y`. The pixels of a
+/// size are kept (the HUD paints its header a few times a second, at one size): the last few
+/// sizes asked.
+fn paint_bitmap(bitmap: Bitmap, x: f32, y: f32, h: f32, width: f32, mut put: impl FnMut(i32, i32, [u8; 3], f32)) {
+    type Key = (usize, u32, u32);
+    static KEPT: std::sync::Mutex<Vec<(Key, std::sync::Arc<Scaled>)>> = std::sync::Mutex::new(Vec::new());
+    let key = (bitmap.px.as_ptr() as usize, h.to_bits(), width.to_bits());
+    let found = {
+        let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        kept.iter().find(|k| k.0 == key).map(|k| k.1.clone())
+    };
+    let scaled = found.unwrap_or_else(|| {
+        let made = std::sync::Arc::new(scale(bitmap, h, width));
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() >= 8 {
+            kept.remove(0);
+        }
+        kept.push((key, made.clone()));
+        made
+    });
+    let (left, top) = (x.round() as i32, (y - h / 2.0).round() as i32);
+    for &(px, py, rgb, a) in scaled.iter() {
+        put(left + px, top + py, rgb, a);
+    }
+}
+
+/// [`paint_bitmap`]'s pixels of `bitmap` at `width` x `h`, from (0, 0).
+fn scale(bitmap: Bitmap, h: f32, width: f32) -> Scaled {
+    let mut out = Vec::new();
+    let mut put = |x: i32, y: i32, rgb: [u8; 3], a: f32| out.push((x, y, rgb, a));
+    let (left, top) = (0.0f32, 0.0f32);
     let (sx, sy) = (bitmap.w as f32 / width, bitmap.h as f32 / h);
     // Samples a pixel each way: one per bitmap pixel it spans, at least two.
     let n = (sx.max(sy).ceil() as u32).clamp(2, 8);
@@ -166,7 +233,7 @@ pub fn paint_logo(x: f32, y: f32, h: f32, mut put: impl FnMut(i32, i32, [u8; 3],
             put(left as i32 + px, top as i32 + py, rgb, a.min(1.0));
         }
     }
-    width
+    out
 }
 
 #[cfg(test)]
@@ -224,6 +291,20 @@ mod tests {
                 .iter()
                 .any(|p| p[0] > 230.0 && p[1] > 230.0 && p[2] > 230.0)
         );
+        // The banner: wide, red and white, inside its box, the same when asked again (kept).
+        let b = banner();
+        assert_eq!((b.w, b.h), (628, 96));
+        let mut first = Vec::new();
+        let bw = paint_banner(10.0, 20.0, 24.0, |x, y, rgb, a| {
+            assert!(x >= 10 && (x as f32) < 10.0 + banner_width(24.0) + 1.0 && (8..32).contains(&y), "({x}, {y})");
+            first.push((x, y, rgb, a));
+        });
+        assert!(bw > 140.0 && bw < 170.0, "{bw}");
+        assert!(first.iter().any(|p| p.3 > 0.9 && p.2[0] > 220 && p.2[1] < 80));
+        assert!(first.iter().any(|p| p.3 > 0.9 && p.2[1] > 220 && p.2[2] > 220));
+        let mut again = Vec::new();
+        paint_banner(10.0, 20.0, 24.0, |x, y, rgb, a| again.push((x, y, rgb, a)));
+        assert_eq!(first, again);
         // Nothing is drawn for a size too small.
         assert_eq!(
             paint_logo(0.0, 0.0, 0.5, |_, _, _, _| panic!("drawn")),

@@ -11,7 +11,9 @@
 //! - [`FOLD`]: integer arithmetic on constants is done here, and identities
 //!   (`x + 0`, `x & -1`, a select between a value and itself, a cast there
 //!   and back, a join of one value) give their operand. Float arithmetic is
-//!   left alone: `x + 0.0` and `x * 1.0` are not `x` for every `x`.
+//!   left alone: `x + 0.0` and `x * 1.0` are not `x` for every `x`. An
+//!   `i32` join that only carries float bits becomes an `f32` join
+//!   ([`Module::retype_float_phis`]), without the bitcasts on its edges.
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
 //!   result (a descriptor handle made again in each block, an index clamped
@@ -430,6 +432,39 @@ fn signed(bits: u32, x: u64) -> i64 {
     }
 }
 
+/// Whether the float predicate `p` (0-15) holds between the f32s `x` and `y`, given as bits;
+/// with `flush`, as a compare that reads denormals as zeros (of either sign: ±0 compare the
+/// same) answers.
+fn float_cmp_holds(p: u8, x: u32, y: u32, flush: bool) -> bool {
+    let read = |b: u32| {
+        let f = f32::from_bits(b);
+        if flush && f.is_subnormal() { 0.0 } else { f }
+    };
+    let (x, y) = (read(x), read(y));
+    // Bits 0-2 of a predicate: equal, greater, less; bit 3: or unordered.
+    if x.is_nan() || y.is_nan() {
+        p & 8 != 0
+    } else {
+        (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
+    }
+}
+
+/// Whether the f32 bits `b` are a signalling NaN (either sign, any payload): a host or driver
+/// may quiet one written as a float constant, so the bits are kept as an integer bitcast.
+fn is_snan_f32(b: u32) -> bool {
+    b & 0x7fc0_0000 == 0x7f80_0000 && b & 0x003f_ffff != 0
+}
+
+/// Which zero tests a `legacy_mul` select needs ([`Module::legacy_mul_guard`]).
+enum LegacyGuard {
+    /// Every test it has.
+    Keep,
+    /// None: the select is the product.
+    Product,
+    /// Only this one (a test of one factor).
+    Only(V),
+}
+
 /// What `v` stands for after the replacements so far.
 fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
@@ -520,6 +555,7 @@ impl Module {
                     changed |= self.thread();
                 }
                 if passes & FOLD != 0 {
+                    changed |= self.retype_float_phis();
                     changed |= self.prune();
                     changed |= self.fold_uniform_wave_reads();
                 }
@@ -1034,6 +1070,73 @@ impl Module {
         self.int_const(ty, signed(bits, x & mask(bits)))
     }
 
+    /// The value `fcmp a, b` compares with ±0.0, where the other operand is that constant.
+    fn zero_tested(&self, a: V, b: V) -> Option<V> {
+        if self.float_k(b).is_some_and(|k| k == 0.0) {
+            Some(a)
+        } else if self.float_k(a).is_some_and(|k| k == 0.0) {
+            Some(b)
+        } else {
+            None
+        }
+    }
+
+    /// The zero tests `legacy_mul` (`emit::lower`) needs, for its `select(c, +0.0, x * y)`
+    /// with `c` either `x == 0 || y == 0` or (one test folded away) a test of `x` or `y`.
+    /// Below, "normal" is [`Module::is_provably_nonzero_finite_f32`] (never ±0, a denormal,
+    /// ±Inf or NaN) and "non-negative" is [`Module::is_provably_nonneg_f32`] with
+    /// [`Module::is_provably_finite_f32`] (+0 or a finite positive normal). Each case is
+    /// exact for every input whether the compare and the multiply flush denormals or not:
+    ///
+    /// - A tested factor that is normal: its test is false, so a lone test leaves the product
+    ///   (NaN and ±Inf in the other factor included: they come from the same `fmul`), and in
+    ///   `a || b` only the other test is left.
+    /// - Both factors non-negative: a test is true only for +0 (no denormals, no -0), and
+    ///   +0 × a finite non-negative is +0, the select's value; otherwise both are positive
+    ///   normals and the select is the product.
+    ///
+    /// Not taken (exact only under TEQUILA's `host_fast` setting): finite × finite
+    /// (-1 × +0 is -0, `legacy_mul` gives +0); one normal factor dropping both tests (the
+    /// other can be ±0 or ±Inf); a finite factor dropping its own test (+0 × negative).
+    ///
+    /// Ported from neon-agi/tequila `3b383a4`.
+    fn legacy_mul_guard(&self, c: V, x: V, y: V) -> LegacyGuard {
+        let tested = |v: V| {
+            let V::Inst(ci) = v else { return None };
+            let Op::Cmp(pred::OEQ, p, q) = self.insts[ci as usize].op else {
+                return None;
+            };
+            self.zero_tested(p, q)
+        };
+        let normal = |v: V| self.is_provably_nonzero_finite_f32(v);
+        let nonneg = |v: V| self.is_provably_nonneg_f32(v) && self.is_provably_finite_f32(v);
+        if let Some(z) = tested(c)
+            && (z == x || z == y)
+        {
+            if normal(z) || (nonneg(x) && nonneg(y)) {
+                return LegacyGuard::Product;
+            }
+            return LegacyGuard::Keep;
+        }
+        if let V::Inst(oi) = c
+            && let Op::Bin(Bin::Or, c1, c2, _) = self.insts[oi as usize].op
+            && let (Some(z1), Some(z2)) = (tested(c1), tested(c2))
+            && ((z1 == x && z2 == y) || (z1 == y && z2 == x))
+        {
+            let (n1, n2) = (normal(z1), normal(z2));
+            return if (n1 && n2) || (nonneg(x) && nonneg(y)) {
+                LegacyGuard::Product
+            } else if n1 {
+                LegacyGuard::Only(c2)
+            } else if n2 {
+                LegacyGuard::Only(c1)
+            } else {
+                LegacyGuard::Keep
+            };
+        }
+        LegacyGuard::Keep
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -1181,24 +1284,30 @@ impl Module {
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
                 // Two float constants compare one way (`v_mul_legacy` asks
                 // whether its constant factor is zero).
-                let (V::Const(x), V::Const(y)) = (a, b) else {
-                    return None;
-                };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
-                    return None;
-                };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
-                let unordered = x.is_nan() || y.is_nan();
-                // Bits 0-2 of a predicate: equal, greater, less; bit 3:
-                // or unordered.
-                let holds = if unordered {
-                    p & 8 != 0
-                } else {
-                    (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
-                };
-                Some(self.bool(holds))
+                if let (V::Const(x), V::Const(y)) = (a, b)
+                    && let (Const::Float(x), Const::Float(y)) =
+                        (&self.consts[x as usize].1, &self.consts[y as usize].1)
+                {
+                    // The module declares no f32 denormal mode, so the host may
+                    // read a denormal as kept or as zero: folded only where both
+                    // give one answer (`denormal == 0` does not).
+                    let (x, y) = (*x, *y);
+                    let holds = float_cmp_holds(p, x, y, false);
+                    if holds != float_cmp_holds(p, x, y, true) {
+                        return None;
+                    }
+                    return Some(self.bool(holds));
+                }
+                // `x == ±0` is false where `x` is never ±0, a denormal, ±Inf or NaN: no
+                // denormal mode makes such an `x` equal zero. Ported from neon-agi/tequila
+                // `3b383a4`.
+                if p == pred::OEQ
+                    && let Some(x) = self.zero_tested(a, b)
+                    && self.is_provably_nonzero_finite_f32(x)
+                {
+                    return Some(self.bool(false));
+                }
+                None
             }
             Op::Cmp(p, a, b) => {
                 if !(pred::EQ..=pred::SLE).contains(&p) {
@@ -1279,6 +1388,20 @@ impl Module {
                 {
                     return Some(c);
                 }
+                // `legacy_mul`'s `select(c, +0.0, x * y)`, without the zero tests that cannot
+                // change its value.
+                if self.types[ty.0 as usize] == TypeDef::Float
+                    && self.float_k(t).is_some_and(|k| k.to_bits() == 0)
+                    && let V::Inst(m) = f
+                    && self.insts[m as usize].ty == ty
+                    && let Op::Bin(Bin::Mul, x, y, _) = self.insts[m as usize].op
+                {
+                    match self.legacy_mul_guard(c, x, y) {
+                        LegacyGuard::Product => return Some(f),
+                        LegacyGuard::Only(z) => (c, inner) = (z, true),
+                        LegacyGuard::Keep => {}
+                    }
+                }
                 if inner {
                     self.insts[i as usize].op = Op::Select(c, t, f);
                     *changed = true;
@@ -1311,7 +1434,11 @@ impl Module {
                         let to_half = matches!(to_ty, TypeDef::Half);
                         match self.consts[c as usize].1 {
                             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
-                                Some(self.f32(bits as u32))
+                                let b32 = bits as u32;
+                                if is_snan_f32(b32) {
+                                    return None;
+                                }
+                                Some(self.f32(b32))
                             }
                             Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
                                 let b16 = bits as u16;
@@ -1490,7 +1617,7 @@ impl Module {
     /// Used by `UMin(v, k)` elision to drop redundant `rawBufferLoad` bounds clamps on
     /// values already bounded by shifts, masks, or earlier `UMin` clamps (such as
     /// `t252`/`t253`/`t255` host-table byte offsets).
-    fn max_u32(&self, v: V, depth: u8) -> u32 {
+    pub(super) fn max_u32(&self, v: V, depth: u8) -> u32 {
         if let Some((_, x)) = self.int_k(v) {
             return x as u32;
         }
@@ -2453,6 +2580,245 @@ impl Module {
                 if let Op::Phi(incoming) = &mut insts[p as usize].op {
                     incoming.retain(|&(_, from)| reached[from]);
                 }
+            }
+        }
+        true
+    }
+
+    /// [`FOLD`]: an `i32` join that only carries float bits is an `f32` join. A join is
+    /// retyped when everything it takes is `bitcast` of an `f32`, a constant other than a
+    /// signalling NaN (the `f32` constant of the same bits), `undef`, or another such join,
+    /// and everything that reads it is `bitcast` to `f32` or another such join; joins that
+    /// read each other are retyped together or not at all, and only where one of them is
+    /// read as a float. The bitcasts on the loop's edges go: every value is the same bits.
+    /// Returns whether a join changed.
+    ///
+    /// Ported from neon-agi/tequila `3b383a4`.
+    fn retype_float_phis(&mut self) -> bool {
+        let Some(i32t) = self
+            .types
+            .iter()
+            .position(|t| *t == TypeDef::Int(32))
+            .map(|i| Ty(i as u32))
+        else {
+            return false;
+        };
+        let Some(f32t) = self
+            .types
+            .iter()
+            .position(|t| *t == TypeDef::Float)
+            .map(|i| Ty(i as u32))
+        else {
+            return false;
+        };
+
+        let n_insts = self.insts.len();
+        let mut is_cand = vec![false; n_insts];
+        let mut init_cands: Vec<u32> = Vec::new();
+        for blk in &self.blocks {
+            for &p in &blk.phis {
+                if self.insts[p as usize].ty == i32t
+                    && matches!(&self.insts[p as usize].op, Op::Phi(inc) if !inc.is_empty())
+                {
+                    is_cand[p as usize] = true;
+                    init_cands.push(p);
+                }
+            }
+        }
+        if init_cands.is_empty() {
+            return false;
+        }
+
+        // Who reads each candidate: instructions, and joins (with the joins' own inputs).
+        let mut non_phi_users: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut phi_consumers: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut phi_inputs: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        for blk in &self.blocks {
+            for &p in &blk.phis {
+                if let Op::Phi(inc) = &self.insts[p as usize].op {
+                    for &(v, _) in inc {
+                        if let V::Inst(src) = v
+                            && is_cand[src as usize]
+                        {
+                            phi_consumers.entry(src).or_default().push(p);
+                            if is_cand[p as usize] {
+                                phi_inputs.entry(p).or_default().push(src);
+                            }
+                        }
+                    }
+                }
+            }
+            for &id in &blk.body {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v
+                        && is_cand[src as usize]
+                    {
+                        non_phi_users.entry(src).or_default().push(id);
+                    }
+                });
+            }
+        }
+
+        let is_bitcast_f32_to_i32 = |m: &Self, v: V| -> Option<V> {
+            let V::Inst(src) = v else { return None };
+            match m.insts[src as usize].op {
+                Op::Cast(Cast::Bitcast, f_val) if m.type_of(f_val) == f32t => Some(f_val),
+                _ => None,
+            }
+        };
+        let is_bitcast_i32_to_f32 = |m: &Self, uid: u32, pid: u32| -> bool {
+            matches!(
+                m.insts[uid as usize].op,
+                Op::Cast(Cast::Bitcast, V::Inst(src)) if src == pid && m.insts[uid as usize].ty == f32t
+            )
+        };
+
+        // Read by anything but a bitcast to `f32` (or a join): the bits are an integer.
+        for &p in &init_cands {
+            let ok = non_phi_users
+                .get(&p)
+                .is_none_or(|us| us.iter().all(|&u| is_bitcast_i32_to_f32(self, u, p)));
+            if !ok {
+                is_cand[p as usize] = false;
+            }
+        }
+
+        // Down to the joins whose every input and every reading join is a candidate.
+        let prune = |m: &Self, is_cand: &mut [bool]| {
+            let mut work = std::collections::VecDeque::new();
+            let mut in_q = vec![false; n_insts];
+            for &p in &init_cands {
+                if is_cand[p as usize] {
+                    work.push_back(p);
+                    in_q[p as usize] = true;
+                }
+            }
+            while let Some(p) = work.pop_front() {
+                in_q[p as usize] = false;
+                if !is_cand[p as usize] {
+                    continue;
+                }
+                let consumers_ok = phi_consumers
+                    .get(&p)
+                    .is_none_or(|qs| qs.iter().all(|&q| is_cand[q as usize]));
+                let inputs_ok = consumers_ok
+                    && match &m.insts[p as usize].op {
+                        Op::Phi(inc) => inc.iter().all(|&(v, _)| match v {
+                            V::Inst(src) => {
+                                is_cand[src as usize] || is_bitcast_f32_to_i32(m, v).is_some()
+                            }
+                            // Not a signalling NaN: a host may quiet one written as a float.
+                            V::Const(c) => match m.consts[c as usize].1 {
+                                Const::Int(bits) => {
+                                    let b32 = bits as u32;
+                                    !((b32 & 0x7fc0_0000) == 0x7f80_0000
+                                        && (b32 & 0x003f_ffff) != 0)
+                                }
+                                Const::Undef => true,
+                                _ => false,
+                            },
+                            _ => false,
+                        }),
+                        _ => false,
+                    };
+                if !inputs_ok {
+                    is_cand[p as usize] = false;
+                    for &q in phi_consumers.get(&p).into_iter().flatten() {
+                        if is_cand[q as usize] && !in_q[q as usize] {
+                            in_q[q as usize] = true;
+                            work.push_back(q);
+                        }
+                    }
+                    for &src in phi_inputs.get(&p).into_iter().flatten() {
+                        if is_cand[src as usize] && !in_q[src as usize] {
+                            in_q[src as usize] = true;
+                            work.push_back(src);
+                        }
+                    }
+                }
+            }
+        };
+        prune(self, &mut is_cand);
+
+        // Only joins that lead to a float read: nothing to gain elsewhere.
+        let mut reaches_bitcast = vec![false; n_insts];
+        let mut rq = std::collections::VecDeque::new();
+        for &p in &init_cands {
+            if is_cand[p as usize] && !non_phi_users.get(&p).is_none_or(Vec::is_empty) {
+                reaches_bitcast[p as usize] = true;
+                rq.push_back(p);
+            }
+        }
+        while let Some(q) = rq.pop_front() {
+            for &src in phi_inputs.get(&q).into_iter().flatten() {
+                if is_cand[src as usize] && !reaches_bitcast[src as usize] {
+                    reaches_bitcast[src as usize] = true;
+                    rq.push_back(src);
+                }
+            }
+        }
+        for &p in &init_cands {
+            is_cand[p as usize] &= reaches_bitcast[p as usize];
+        }
+        prune(self, &mut is_cand);
+
+        let mut cand_list: Vec<u32> = init_cands
+            .iter()
+            .copied()
+            .filter(|&p| is_cand[p as usize])
+            .collect();
+        if cand_list.is_empty() {
+            return false;
+        }
+        cand_list.sort_unstable();
+
+        // Each bitcast of a retyped join to `f32` is the join.
+        let mut repl: Vec<Option<V>> = vec![None; n_insts];
+        for &p in &cand_list {
+            if let Some(users) = non_phi_users.get(&p) {
+                for &u in users {
+                    repl[u as usize] = Some(V::Inst(p));
+                }
+            }
+        }
+        let mut new_phis: Vec<(u32, Vec<(V, usize)>)> = Vec::with_capacity(cand_list.len());
+        for &p in &cand_list {
+            let Op::Phi(inc) = self.insts[p as usize].op.clone() else {
+                continue;
+            };
+            let mut next_inc = Vec::with_capacity(inc.len());
+            for (v, pred_blk) in inc {
+                let mapped = match v {
+                    V::Inst(src) if is_cand[src as usize] => V::Inst(src),
+                    V::Inst(src) => match self.insts[src as usize].op {
+                        Op::Cast(Cast::Bitcast, f_val) => resolve(&repl, f_val),
+                        _ => unreachable!("a retyped join takes a bitcast"),
+                    },
+                    V::Const(c) => match self.consts[c as usize].1 {
+                        Const::Int(bits) => self.f32(bits as u32),
+                        Const::Undef => self.undef(f32t),
+                        _ => unreachable!("a retyped join takes an integer constant"),
+                    },
+                    _ => unreachable!("a retyped join takes an instruction or a constant"),
+                };
+                next_inc.push((mapped, pred_blk));
+            }
+            new_phis.push((p, next_inc));
+        }
+        for (p, next_inc) in new_phis {
+            self.insts[p as usize].ty = f32t;
+            self.insts[p as usize].op = Op::Phi(next_inc);
+        }
+        for blk in &mut self.blocks {
+            blk.body.retain(|&id| repl[id as usize].is_none());
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
             }
         }
         true
@@ -4993,5 +5359,1647 @@ mod wave_and_f16_tests {
             })
             .expect("store present");
         assert_eq!(m.int_k(store_args[6]), Some((32, 0x3C00)));
+    }
+}
+
+#[cfg(test)]
+mod finite_tests {
+    //! The f32 value-range analyses and the bit-exact `legacy_mul` / `fcmp oeq x, 0`
+    //! folds they allow. Ported from neon-agi/tequila `3b383a4`, keeping only the
+    //! cases whose fold is exact for every input.
+    use super::*;
+
+    struct F {
+        m: Module,
+        b: usize,
+        f32t: Ty,
+        i32t: Ty,
+        unknowns: u32,
+    }
+
+    fn fkit() -> F {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let (f32t, i32t) = (m.float(), m.int(32));
+        F {
+            m,
+            b,
+            f32t,
+            i32t,
+            unknowns: 0,
+        }
+    }
+
+    impl F {
+        fn op(&mut self, b: usize, name: &str, attr: Attr, ret: Ty, code: u32, args: &[V]) -> V {
+            let mut params = vec![self.i32t];
+            params.extend(args.iter().map(|&a| self.m.type_of(a)));
+            let fty = self.m.func_ty(ret, params);
+            self.m.ptr(fty);
+            let f = self
+                .m
+                .function(&format!("dx.op.{name}"), fty, Some(attr), false);
+            let mut call = vec![self.m.i32(code)];
+            call.extend_from_slice(args);
+            self.m.call(b, f, call)
+        }
+
+        /// An `i32` the analyses know nothing about (a thread or group id).
+        fn unk_i32(&mut self) -> V {
+            let n = self.unknowns;
+            self.unknowns += 1;
+            let comp = self.m.i32(n % 3);
+            let (name, code) = if n < 3 {
+                ("threadId.i32", 93)
+            } else {
+                ("groupId.i32", 94)
+            };
+            let (b, i32t) = (self.b, self.i32t);
+            self.op(b, name, Attr::ReadNone, i32t, code, &[comp])
+        }
+
+        /// An `f32` the analyses know nothing about: any bits (NaN, ±Inf, ±0, denormals).
+        fn unk_f32(&mut self) -> V {
+            let x = self.unk_i32();
+            self.m.cast(self.b, Cast::Bitcast, x, self.f32t)
+        }
+
+        fn k(&mut self, x: f32) -> V {
+            self.m.f32(x.to_bits())
+        }
+
+        fn unary(&mut self, code: u32, x: V) -> V {
+            let (b, f32t) = (self.b, self.f32t);
+            self.op(b, "unary.f32", Attr::ReadNone, f32t, code, &[x])
+        }
+
+        fn binary(&mut self, code: u32, x: V, y: V) -> V {
+            let (b, f32t) = (self.b, self.f32t);
+            self.op(b, "binary.f32", Attr::ReadNone, f32t, code, &[x, y])
+        }
+
+        /// `min(max(x, lo), hi)`.
+        fn clamp(&mut self, x: V, lo: f32, hi: f32) -> V {
+            let (lo, hi) = (self.k(lo), self.k(hi));
+            let l = self.binary(35, x, lo);
+            self.binary(36, l, hi)
+        }
+
+        /// Lane `lane` of a `sampleCmpLevelZero`, whose lanes the analyses do not trust.
+        fn sample_cmp(&mut self, lane: u32) -> V {
+            let (f32t, i32t) = (self.f32t, self.i32t);
+            let ret = self
+                .m
+                .named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+            let x = self.unk_f32();
+            let b = self.b;
+            let r = self.op(b, "sampleCmpLevelZero.f32", Attr::ReadOnly, ret, 65, &[x]);
+            self.m.extract(b, r, lane)
+        }
+
+        /// The lowering's `legacy_mul` (`emit::lower`): `0 × anything = +0`.
+        fn legacy_mul_in(&mut self, b: usize, x: V, y: V) -> V {
+            let m = self.m.bin(b, Bin::Mul, x, y);
+            let zero = self.k(0.0);
+            let xz = self.m.cmp(b, pred::OEQ, x, zero);
+            let yz = self.m.cmp(b, pred::OEQ, y, zero);
+            let z = self.m.bin(b, Bin::Or, xz, yz);
+            self.m.select(b, z, zero, m)
+        }
+
+        fn legacy_mul(&mut self, x: V, y: V) -> V {
+            self.legacy_mul_in(self.b, x, y)
+        }
+
+        fn keep_in(&mut self, b: usize, v: V) {
+            let v = if self.m.type_of(v) == self.f32t {
+                self.m.cast(b, Cast::Bitcast, v, self.i32t)
+            } else if self.m.type_of(v) != self.i32t {
+                self.m.cast(b, Cast::ZExt, v, self.i32t)
+            } else {
+                v
+            };
+            let z = self.m.i32(0);
+            let void = self.m.void();
+            self.op(b, "bufferStore.i32", Attr::NoUnwind, void, 69, &[z, v]);
+        }
+
+        fn keep(&mut self, v: V) {
+            self.keep_in(self.b, v);
+        }
+
+        /// Ends the entry block, optimises, and checks the module still writes.
+        fn finish(&mut self) {
+            self.m.terminate(self.b, Term::Ret);
+            self.m.optimise(ALL);
+            self.m.write();
+        }
+
+        /// How many `legacy_mul` selects (float, true value +0.0), `fcmp oeq`s and float
+        /// multiplies block `b` has.
+        fn shape(&self, b: usize) -> (usize, usize, usize) {
+            let (mut sel, mut oeq, mut mul) = (0, 0, 0);
+            for &i in &self.m.blocks[b].body {
+                let inst = &self.m.insts[i as usize];
+                let float = self.m.types[inst.ty.0 as usize] == TypeDef::Float;
+                match inst.op {
+                    Op::Select(_, t, _)
+                        if float && self.m.float_k(t).is_some_and(|k| k.to_bits() == 0) =>
+                    {
+                        sel += 1
+                    }
+                    Op::Cmp(pred::OEQ, ..) => oeq += 1,
+                    Op::Bin(Bin::Mul, ..) if float => mul += 1,
+                    _ => {}
+                }
+            }
+            (sel, oeq, mul)
+        }
+
+        /// The operand `fcmp oeq x, 0.0` in block `b` tests, if there is exactly one.
+        fn tested(&self, b: usize) -> Option<V> {
+            let mut it =
+                self.m.blocks[b]
+                    .body
+                    .iter()
+                    .filter_map(|&i| match self.m.insts[i as usize].op {
+                        Op::Cmp(pred::OEQ, x, _) => Some(x),
+                        _ => None,
+                    });
+            let x = it.next()?;
+            it.next().is_none().then_some(x)
+        }
+    }
+
+    #[test]
+    fn finite_analyses_bound_values() {
+        let mut k = fkit();
+        let (b, f32t) = (k.b, k.f32t);
+        let (f0, fm0, f1, f1_5, fn2) = (k.k(0.0), k.k(-0.0), k.k(1.0), k.k(1.5), k.k(-2.0));
+        let f_sub = k.m.f32(1); // the least denormal
+        let (f_huge, feps, f10) = (k.k(1.0e20), k.k(1e-6), k.k(10.0));
+        let (f_inf, f_nan) = (k.k(f32::INFINITY), k.k(f32::NAN));
+        let f_unk = k.unk_f32();
+        let x = k.unk_i32();
+        let y = k.unk_i32();
+        let zero_i = k.m.i32(0);
+        let cond = k.m.cmp(b, pred::NE, x, zero_i);
+
+        // Non-zero, normal and finite.
+        let nz_sel_ok = k.m.select(b, cond, f1_5, fn2);
+        let nz_sel_bad = k.m.select(b, cond, f1_5, f0);
+        let nz_neg = k.m.bin(b, Bin::Sub, f0, f1_5);
+        let nz_fabs = k.unary(6, fn2);
+        let nz_fabs_zero = k.unary(6, f0);
+        assert!(k.m.is_provably_nonzero_finite_f32(f1_5));
+        assert!(!k.m.is_provably_nonzero_finite_f32(f0));
+        assert!(
+            !k.m.is_provably_nonzero_finite_f32(f_sub),
+            "a denormal flushes to zero"
+        );
+        assert!(!k.m.is_provably_nonzero_finite_f32(f_inf));
+        assert!(!k.m.is_provably_nonzero_finite_f32(f_nan));
+        assert!(k.m.is_provably_nonzero_finite_f32(nz_sel_ok));
+        assert!(!k.m.is_provably_nonzero_finite_f32(nz_sel_bad));
+        assert!(k.m.is_provably_nonzero_finite_f32(nz_neg));
+        assert!(k.m.is_provably_nonzero_finite_f32(nz_fabs));
+        assert!(!k.m.is_provably_nonzero_finite_f32(nz_fabs_zero));
+
+        // Finite.
+        let f_ui = k.m.cast(b, Cast::UiToFp, x, f32t);
+        let f_si = k.m.cast(b, Cast::SiToFp, x, f32t);
+        let f_sat = k.unary(7, f_unk);
+        let f_sin_ok = k.unary(13, f_sat);
+        let f_sin_bad = k.unary(13, f_unk);
+        let f_add = k.m.bin(b, Bin::Add, f_sat, f1_5);
+        let f_mul_ok = k.m.bin(b, Bin::Mul, f_sat, fn2);
+        let f_mul_ovf = k.m.bin(b, Bin::Mul, f_huge, f_huge);
+        let f_mad_ok = k.op(
+            b,
+            "tertiary.f32",
+            Attr::ReadNone,
+            f32t,
+            46,
+            &[f_sat, fn2, f1_5],
+        );
+        let f_clamp = k.clamp(f_unk, 0.0, 1.0);
+        let f_clamp_pos = k.clamp(f_unk, 1e-6, 1.0);
+        let f_fmax_eps = k.binary(35, f_unk, feps);
+        let f_fmax_zero = k.binary(35, f_unk, f0);
+        let f_rsqrt_ok = k.unary(25, f_fmax_eps);
+        let f_rsqrt_bad = k.unary(25, f_fmax_zero);
+        let f_div_ok = k.m.bin(b, Bin::SDiv, f_sat, f_clamp_pos);
+        let f_div_unbounded = k.m.bin(b, Bin::SDiv, f_sat, f_fmax_eps);
+        let f_sqrt_ok = k.unary(24, f_clamp_pos);
+        let f_sqrt_bad = k.unary(24, f_unk);
+        let f_fmin10 = k.binary(36, f_unk, f10);
+        let f_exp_ok = k.unary(21, f_fmin10);
+        let f_exp_bad = k.unary(21, f_unk);
+        let f_log_ok = k.unary(23, f_clamp_pos);
+        let f_dot3 = k.op(
+            b,
+            "dot3.f32",
+            Attr::ReadNone,
+            f32t,
+            55,
+            &[f_sat, f_sat, f_sat, f1, f1, f1],
+        );
+        let f_scmp = k.sample_cmp(1);
+        let k255 = k.m.i32(255);
+        let u8_v = k.m.bin(b, Bin::And, x, k255);
+        let f_ui_tight = k.m.cast(b, Cast::UiToFp, u8_v, f32t);
+        let f_one_plus_sat = k.m.bin(b, Bin::Add, f1, f_sat);
+
+        // An acyclic diamond phi and a loop phi.
+        let (b_l, b_r, b_j, b_loop) = (
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+        );
+        k.m.terminate(b, Term::CondBr(cond, b_l, b_r));
+        k.m.terminate(b_l, Term::Br(b_j));
+        k.m.terminate(b_r, Term::Br(b_j));
+        let phi_acyc = k.m.phi(b_j, f32t);
+        k.m.set_phi(phi_acyc, vec![(f_sat, b_l), (f1_5, b_r)]);
+        k.m.terminate(b_j, Term::Br(b_loop));
+        let phi_cyc = k.m.phi(b_loop, f32t);
+        let cyc_next = k.m.bin(b_loop, Bin::Add, phi_cyc, f1);
+        k.m.set_phi(phi_cyc, vec![(f0, b_j), (cyc_next, b_loop)]);
+        k.m.terminate(b_loop, Term::Ret);
+
+        let fin = |k: &F, v: V| k.m.is_provably_finite_f32(v);
+        assert!(fin(&k, f_ui) && fin(&k, f_si));
+        assert!(fin(&k, f_sat));
+        assert!(fin(&k, f_sin_ok));
+        assert!(!fin(&k, f_sin_bad));
+        assert!(fin(&k, f_add));
+        assert!(fin(&k, f_mul_ok));
+        assert!(!fin(&k, f_mul_ovf), "1e20 * 1e20 exceeds the finite bound");
+        assert!(fin(&k, f_mad_ok));
+        assert!(fin(&k, f_clamp));
+        assert!(
+            fin(&k, phi_acyc),
+            "an acyclic phi of finite values is finite"
+        );
+        assert!(!fin(&k, phi_cyc), "a loop phi is not trusted");
+        assert!(fin(&k, f_rsqrt_ok));
+        assert!(!fin(&k, f_rsqrt_bad), "rsqrt(+0) is +Inf");
+        assert!(fin(&k, f_div_ok));
+        assert!(
+            !fin(&k, f_div_unbounded),
+            "D3D bounds a division's error only for divisors up to 2^126"
+        );
+        assert!(fin(&k, f_sqrt_ok));
+        assert!(!fin(&k, f_sqrt_bad));
+        assert!(fin(&k, f_exp_ok));
+        assert!(!fin(&k, f_exp_bad));
+        assert!(fin(&k, f_log_ok));
+        assert!(fin(&k, f_dot3));
+        assert!(!fin(&k, f_scmp), "sampleCmp's lanes are not trusted");
+        assert!(!fin(&k, f_inf) && !fin(&k, f_nan) && !fin(&k, f_unk));
+        assert_eq!(k.m.max_abs_f32(f_ui_tight), Some(255.0));
+        assert_eq!(k.m.max_abs_f32(f_sat), Some(1.0));
+        assert_eq!(k.m.max_abs_f32(f_unk), None);
+        // The bound as an `f32` is rounded up but never past `f32::MAX` (never +Inf).
+        let f_max = k.k(f32::MAX);
+        let f_round_max = k.unary(26, f_max);
+        assert!(fin(&k, f_round_max));
+        assert_eq!(k.m.max_abs_f32(f_round_max), Some(f32::MAX));
+        use crate::emit::bitcode::f32_bound;
+        assert_eq!(f32_bound(1e39), f32::MAX);
+        assert_eq!(f32_bound(f64::from(f32::MAX) * (1.0 + 1e-9)), f32::MAX);
+        assert_eq!(f32_bound(255.0), 255.0);
+        assert_eq!(f32_bound(0.1), 0.1f32, "0.1f32 is just above 0.1");
+        assert_eq!(
+            f32_bound(1.0 + 1e-12),
+            1.0f32.next_up(),
+            "rounded up, not to nearest"
+        );
+        assert!(k.m.is_provably_nonzero_finite_f32(f_clamp_pos));
+        assert!(k.m.is_provably_nonzero_finite_f32(f_one_plus_sat));
+        assert!(
+            !k.m.is_provably_nonzero_finite_f32(f_fmax_eps),
+            "an unbounded fmax(x, eps) can be +Inf"
+        );
+
+        // Non-negative (never -0, NaN or a denormal).
+        let f_fabs_unk = k.unary(6, f_unk);
+        let nn = |k: &F, v: V| k.m.is_provably_nonneg_f32(v);
+        assert!(nn(&k, f_ui) && nn(&k, f_ui_tight) && nn(&k, f0) && nn(&k, f1_5));
+        assert!(nn(&k, nz_fabs));
+        assert!(!nn(&k, fm0), "-0 has the sign bit");
+        assert!(!nn(&k, fn2) && !nn(&k, f_si) && !nn(&k, f_nan));
+        assert!(
+            !nn(&k, f_sub),
+            "a denormal is +0 to one instruction and not to another"
+        );
+        assert!(!nn(&k, f_fabs_unk), "fabs of any bits can be a denormal");
+        assert!(!nn(&k, f_sat), "saturate(-0) may be -0");
+
+        let _ = y;
+    }
+
+    /// A lower bound in the denormal range is not one where denormals flush: `fmax(x, d)` with
+    /// `d` a denormal is +0 for a negative `x`, and stays +0 scaled.
+    #[test]
+    fn finite_lower_bounds_ignore_denormals() {
+        let mut k = fkit();
+        let x = k.unk_f32();
+        let c = k.clamp(x, f32::from_bits(0x0000_1000), 1.0);
+        let big = k.k(1e20);
+        let scaled = k.m.bin(k.b, Bin::Mul, c, big);
+        assert!(k.m.is_provably_finite_f32(scaled));
+        assert!(!k.m.is_provably_nonzero_finite_f32(scaled));
+        let zero = k.k(0.0);
+        let t = k.m.cmp(k.b, pred::OEQ, scaled, zero);
+        k.keep(t);
+        k.finish();
+        assert_eq!(
+            k.shape(k.b).1,
+            1,
+            "fcmp oeq on a value that can flush to zero stays"
+        );
+    }
+
+    #[test]
+    fn finite_fcmp_oeq_zero_folds_for_nonzero_normal_values() {
+        let mut k = fkit();
+        let x = k.unk_f32();
+        let c = k.clamp(x, 1e-6, 1.0);
+        let zero = k.k(0.0);
+        let mzero = k.k(-0.0);
+        let t1 = k.m.cmp(k.b, pred::OEQ, c, zero);
+        let t2 = k.m.cmp(k.b, pred::OEQ, mzero, c);
+        k.keep(t1);
+        k.keep(t2);
+        k.finish();
+        assert_eq!(k.shape(k.b).1, 0, "clamp(x, 1e-6, 1) is never ±0");
+    }
+
+    #[test]
+    fn finite_fcmp_oeq_zero_stays_for_untrusted_values() {
+        // `1 + sampleCmp`: sampleCmp's lanes are not trusted to lie in [0, 1].
+        let mut k = fkit();
+        let s = k.sample_cmp(1);
+        let one = k.k(1.0);
+        let v = k.m.bin(k.b, Bin::Add, one, s);
+        let zero = k.k(0.0);
+        let t = k.m.cmp(k.b, pred::OEQ, v, zero);
+        k.keep(t);
+        k.finish();
+        assert_eq!(k.shape(k.b).1, 1);
+
+        // A loop phi that halves toward zero.
+        let mut k = fkit();
+        let entry = k.b;
+        let (lp, exit) = (k.m.new_block(), k.m.new_block());
+        k.m.terminate(entry, Term::Br(lp));
+        let f32t = k.f32t;
+        let phi = k.m.phi(lp, f32t);
+        let half = k.k(0.5);
+        let next = k.m.bin(lp, Bin::Mul, phi, half);
+        let one = k.k(1.0);
+        k.m.set_phi(phi, vec![(one, entry), (next, lp)]);
+        let tiny = k.k(1e-3);
+        let more = k.m.cmp(lp, pred::OGT, next, tiny);
+        k.m.terminate(lp, Term::CondBr(more, lp, exit));
+        let zero = k.k(0.0);
+        let t = k.m.cmp(exit, pred::OEQ, phi, zero);
+        k.keep_in(exit, t);
+        k.m.terminate(exit, Term::Ret);
+        k.m.optimise(ALL);
+        k.m.write();
+        assert_eq!(k.shape(exit).1, 1, "a loop phi is not trusted");
+    }
+
+    #[test]
+    fn finite_legacy_mul_folds_exact_cases() {
+        // Half form (one factor's test folded away): `select(z == 0, +0, z * y)` with `z`
+        // never ±0 or a denormal is the product.
+        let mut k = fkit();
+        let x = k.unk_f32();
+        let y = k.unk_f32();
+        let nz = k.clamp(x, 1e-6, 1.0);
+        let m = k.m.bin(k.b, Bin::Mul, nz, y);
+        let zero = k.k(0.0);
+        let z = k.m.cmp(k.b, pred::OEQ, nz, zero);
+        let r = k.m.select(k.b, z, zero, m);
+        k.keep(r);
+        k.finish();
+        assert_eq!(k.shape(k.b), (0, 0, 1), "half form, non-zero factor");
+
+        // Full form, both factors never ±0 or denormal.
+        let mut k = fkit();
+        let (x, y) = (k.unk_f32(), k.unk_f32());
+        let a = k.clamp(x, 1e-6, 1.0);
+        let pos = k.clamp(y, 0.5, 4.0);
+        let zero = k.k(0.0);
+        let bb = k.m.bin(k.b, Bin::Sub, zero, pos);
+        let r = k.legacy_mul(a, bb);
+        k.keep(r);
+        k.finish();
+        assert_eq!(k.shape(k.b), (0, 0, 1), "full form, both non-zero");
+
+        // Full form, one factor non-zero: only the other's test is left.
+        let mut k = fkit();
+        let (x, y) = (k.unk_f32(), k.unk_f32());
+        let a = k.clamp(x, 1e-6, 1.0);
+        let r = k.legacy_mul(a, y);
+        k.keep(r);
+        k.finish();
+        assert_eq!(k.shape(k.b), (1, 1, 1), "full form, one non-zero factor");
+        assert_eq!(k.tested(k.b), Some(y));
+
+        // NaN times a non-zero factor: neither is == 0, so the product (NaN) either way.
+        let mut k = fkit();
+        let x = k.unk_f32();
+        let a = k.clamp(x, 1e-6, 1.0);
+        let nan = k.k(f32::NAN);
+        let r = k.legacy_mul(nan, a);
+        k.keep(r);
+        k.finish();
+        assert_eq!(k.shape(k.b), (0, 0, 1), "NaN × non-zero");
+
+        // Both finite and non-negative (never -0 or a denormal): a zero factor gives +0 × y = +0.
+        let mut k = fkit();
+        let (x, y) = (k.unk_i32(), k.unk_i32());
+        let mask = k.m.i32(255);
+        let xm = k.m.bin(k.b, Bin::And, x, mask);
+        let a = k.m.cast(k.b, Cast::UiToFp, xm, k.f32t);
+        let bb = k.m.cast(k.b, Cast::UiToFp, y, k.f32t);
+        let r = k.legacy_mul(a, bb);
+        k.keep(r);
+        k.finish();
+        assert_eq!(k.shape(k.b), (0, 0, 1), "non-negative finite factors");
+    }
+
+    #[test]
+    fn finite_legacy_mul_keeps_guard_when_not_exact() {
+        let cases: [(&str, fn(&mut F) -> (V, V)); 6] = [
+            // ±0 × negative: legacy +0, product -0 (the sign of zero).
+            ("+0 x negative", |k| {
+                let (x, y) = (k.unk_i32(), k.unk_i32());
+                let a = k.m.cast(k.b, Cast::UiToFp, x, k.f32t);
+                let b = k.m.cast(k.b, Cast::SiToFp, y, k.f32t);
+                (a, b)
+            }),
+            // Finite but possibly ±0 and negative, both sides.
+            ("finite x finite", |k| {
+                let (x, y) = (k.unk_f32(), k.unk_f32());
+                (k.clamp(x, -1.0, 1.0), k.clamp(y, -1.0, 1.0))
+            }),
+            // fabs of any bits: +Inf, NaN or a denormal.
+            ("fabs x unsigned", |k| {
+                let (x, y) = (k.unk_f32(), k.unk_i32());
+                let a = k.unary(6, x);
+                let b = k.m.cast(k.b, Cast::UiToFp, y, k.f32t);
+                (a, b)
+            }),
+            // +Inf × a factor that can be +0: legacy +0, product NaN.
+            ("inf x unsigned", |k| {
+                let y = k.unk_i32();
+                let b = k.m.cast(k.b, Cast::UiToFp, y, k.f32t);
+                (k.k(f32::INFINITY), b)
+            }),
+            // sampleCmp's lanes are not trusted to lie in [0, 1].
+            ("1 + sampleCmp", |k| {
+                let s = k.sample_cmp(2);
+                let one = k.k(1.0);
+                let a = k.m.bin(k.b, Bin::Add, one, s);
+                let y = k.unk_f32();
+                (a, y)
+            }),
+            // A factor that can be a denormal: zero to a flushing compare, not to a multiply
+            // that keeps it. Not a bare denormal constant: the constant-compare fold in
+            // `simplify` (`fcmp` of two float constants) folds `denormal == 0` to false
+            // with a compare that keeps denormals, which is not exact where the compare
+            // flushes. That fold predates this one and is left to its own change.
+            ("denormal x unsigned", |k| {
+                let (x, y) = (k.unk_i32(), k.unk_i32());
+                let zero = k.m.i32(0);
+                let pick = k.m.cmp(k.b, pred::NE, x, zero);
+                let (d, one) = (k.m.f32(0x0000_0010), k.k(1.0));
+                let a = k.m.select(k.b, pick, d, one);
+                let b = k.m.cast(k.b, Cast::UiToFp, y, k.f32t);
+                (a, b)
+            }),
+        ];
+        for (name, make) in cases {
+            let mut k = fkit();
+            let (a, b) = make(&mut k);
+            let r = k.legacy_mul(a, b);
+            k.keep(r);
+            k.finish();
+            let (sel, oeq, mul) = k.shape(k.b);
+            assert_eq!((sel, mul), (1, 1), "{name}: the guard must stay");
+            // A constant factor's test is folded by the constant-compare fold (here only
+            // +Inf, which no denormal mode makes zero); every other test must stay.
+            let consts = [a, b].iter().filter(|v| matches!(v, V::Const(_))).count();
+            assert!(
+                [a, b]
+                    .iter()
+                    .all(|&v| k.m.float_k(v).is_none_or(|c| !c.is_subnormal())),
+                "{name}: a denormal constant would lean on the constant-compare fold"
+            );
+            assert_eq!(oeq, 2 - consts, "{name}: both tests must stay");
+        }
+    }
+
+    /// The scalar meaning of the folds, checked over special values in every denormal mode:
+    /// a compare and a multiply each flushing denormals or not (DXIL's default `fp32` mode
+    /// lets the implementation choose).
+    #[test]
+    fn finite_folds_are_bit_exact_over_special_values() {
+        #[derive(Clone, Copy, Debug)]
+        struct Mode {
+            cmp_ftz: bool,
+            mul_ftz: bool,
+        }
+        fn flush(x: f32) -> f32 {
+            if x.is_subnormal() {
+                0.0f32.copysign(x)
+            } else {
+                x
+            }
+        }
+        fn is_zero(m: Mode, x: f32) -> bool {
+            (if m.cmp_ftz { flush(x) } else { x }) == 0.0
+        }
+        fn fmul(m: Mode, a: f32, b: f32) -> f32 {
+            if m.mul_ftz {
+                flush(flush(a) * flush(b))
+            } else {
+                a * b
+            }
+        }
+        /// `select(a == 0 || b == 0, +0, a * b)`, as the lowering emits it.
+        fn legacy(m: Mode, a: f32, b: f32) -> f32 {
+            if is_zero(m, a) || is_zero(m, b) {
+                0.0
+            } else {
+                fmul(m, a, b)
+            }
+        }
+        /// `select(z == 0, +0, a * b)`.
+        fn half(m: Mode, z: f32, a: f32, b: f32) -> f32 {
+            if is_zero(m, z) { 0.0 } else { fmul(m, a, b) }
+        }
+        let same = |x: f32, y: f32| x.to_bits() == y.to_bits();
+
+        let values: Vec<f32> = [
+            0x0000_0000u32,
+            0x8000_0000, // ±0
+            0x0000_0001,
+            0x8000_0001,
+            0x007f_ffff,
+            0x807f_ffff, // ±denormals
+            0x0080_0000,
+            0x8080_0000, // ±least normal
+            0x3f80_0000,
+            0xbf80_0000,
+            0x3fc0_0000,
+            0xc000_0000, // ±1, 1.5, -2
+            0x358637bd,
+            0x437f_0000,
+            0x60ad_78ec,
+            0xe0ad_78ec, // 1e-6, 255, ±1e20
+            0x7f7f_ffff,
+            0xff7f_ffff, // ±max
+            0x7f80_0000,
+            0xff80_0000, // ±Inf
+            0x7fc0_0000,
+            0x7fc0_1234,
+            0xffc0_0001,
+            0x7f80_0001, // NaNs
+        ]
+        .iter()
+        .map(|&b| f32::from_bits(b))
+        .collect();
+        let modes = [(false, false), (true, true), (true, false), (false, true)]
+            .map(|(cmp_ftz, mul_ftz)| Mode { cmp_ftz, mul_ftz });
+
+        // What the analyses claim of a constant is what the scalar rules below assume.
+        let mut m = Module::default();
+        let nzf = |x: f32| x.is_normal();
+        let nonneg = |x: f32| !x.is_nan() && x.is_sign_positive() && !x.is_subnormal();
+        for &x in &values {
+            let v = m.f32(x.to_bits());
+            assert_eq!(m.is_provably_nonzero_finite_f32(v), nzf(x), "{x:e}");
+            assert_eq!(m.is_provably_finite_f32(v), x.is_finite(), "{x:e}");
+            assert_eq!(m.is_provably_nonneg_f32(v), nonneg(x), "{x:e}");
+        }
+        let nnf = |x: f32| nonneg(x) && x.is_finite();
+
+        let (mut checked, mut sign_of_zero, mut host_fast, mut loose_nonneg) =
+            (0, false, false, false);
+        for &mode in &modes {
+            for &a in &values {
+                // `fcmp oeq a, 0` is false.
+                if nzf(a) {
+                    assert!(!is_zero(mode, a), "{mode:?} {a:e}");
+                }
+                for &b in &values {
+                    let (l, p) = (legacy(mode, a, b), fmul(mode, a, b));
+                    // Both never ±0 or denormal, or both finite and non-negative: the product.
+                    if (nzf(a) && nzf(b)) || (nnf(a) && nnf(b)) {
+                        assert!(same(l, p), "{mode:?} {a:e} × {b:e}: {l:e} vs {p:e}");
+                        assert!(same(half(mode, a, a, b), p), "{mode:?} half {a:e} × {b:e}");
+                        checked += 1;
+                    }
+                    // `a` never ±0 or denormal: only `b`'s test is needed.
+                    if nzf(a) {
+                        assert!(same(l, half(mode, b, a, b)), "{mode:?} {a:e} × {b:e}");
+                        assert!(same(half(mode, a, a, b), p), "{mode:?} half {a:e} × {b:e}");
+                        checked += 1;
+                    }
+                    // Not folded: the counter-examples exist.
+                    if !same(l, p) {
+                        sign_of_zero |=
+                            a == 0.0 && a.is_sign_positive() && b < 0.0 && !mode.cmp_ftz;
+                        host_fast |= a.is_finite() && b.is_finite();
+                        let loose = |x: f32| !x.is_nan() && x.is_sign_positive() && x.is_finite();
+                        loose_nonneg |= loose(a) && loose(b);
+                    }
+                }
+            }
+        }
+        assert!(checked > 100);
+        assert!(sign_of_zero, "+0 × negative is -0, legacy_mul gives +0");
+        assert!(host_fast, "finite × finite is not exact");
+        assert!(
+            loose_nonneg,
+            "a denormal factor is not exact when only the compare flushes"
+        );
+    }
+}
+
+#[cfg(test)]
+mod retype_tests {
+    //! [`Module::retype_float_phis`]. The first seven are ported from neon-agi/tequila
+    //! `3b383a4`; the rest check the joins that must be left alone and the bits of a
+    //! retyped constant.
+    use super::*;
+
+    struct Kit {
+        m: Module,
+        b: usize,
+        reads: V,
+        writes: V,
+    }
+
+    fn kit() -> Kit {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty);
+        let reads = m.function("dx.op.bufferLoad.i32", fty, Some(Attr::ReadOnly), false);
+        let writes = m.function("dx.op.bufferStore.i32", fty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        Kit {
+            m,
+            b,
+            reads,
+            writes,
+        }
+    }
+
+    fn k_mask(m: &mut Module) -> V {
+        m.i8(1)
+    }
+
+    fn incoming(m: &Module, phi: V) -> Vec<(V, usize)> {
+        let V::Inst(id) = phi else { unreachable!() };
+        let Op::Phi(inc) = &m.insts[id as usize].op else {
+            panic!("not a phi")
+        };
+        inc.clone()
+    }
+
+    /// Every join's incoming values have the join's type.
+    fn joins_typed(m: &Module) {
+        for blk in &m.blocks {
+            for &p in &blk.phis {
+                let ty = m.insts[p as usize].ty;
+                for (v, _) in incoming(m, V::Inst(p)) {
+                    assert_eq!(m.type_of(v), ty, "phi {p} incoming {v:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retype_float_phis_eliminates_loop_bitcasts_preserves_bits_and_validates() {
+        // 1. Unit IR: i32 PHI carrying Bitcast(f32 -> i32), -0.0, denormal, and qNaN retypes to f32.
+        let mut k = kit();
+        let (i32t, f32t) = (k.m.int(32), k.m.float());
+        let (k0, k1, k_nzero, k_denorm, k_nan) = (
+            k.m.i32(0),
+            k.m.i32(1),
+            k.m.i32(0x8000_0000),
+            k.m.i32(0x0000_0001),
+            k.m.i32(0x7fc0_0001),
+        );
+        let init_bits = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let pick_nan = k.m.cmp(k.b, pred::EQ, init_bits, k0);
+        let pick_denorm = k.m.cmp(k.b, pred::EQ, init_bits, k1);
+        let br_nan = k.m.new_block();
+        let br_other = k.m.new_block();
+        let br_denorm = k.m.new_block();
+        let br_nzero = k.m.new_block();
+        let head = k.m.new_block();
+        let exit = k.m.new_block();
+        k.m.terminate(k.b, Term::CondBr(pick_nan, br_nan, br_other));
+        k.m.terminate(br_other, Term::CondBr(pick_denorm, br_denorm, br_nzero));
+        k.m.terminate(br_nan, Term::Br(head));
+        k.m.terminate(br_denorm, Term::Br(head));
+        k.m.terminate(br_nzero, Term::Br(head));
+
+        let idx = k.m.phi(head, i32t);
+        let f_phi = k.m.phi(head, i32t);
+        let f_val = k.m.cast(head, Cast::Bitcast, f_phi, f32t);
+        let one_f = k.m.f32(1.0f32.to_bits());
+        let f_next = k.m.bin(head, Bin::Add, f_val, one_f);
+        let f_next_i = k.m.cast(head, Cast::Bitcast, f_next, i32t);
+        let next_idx = k.m.bin(head, Bin::Add, idx, k1);
+        let more = k.m.cmp(head, pred::IULT, next_idx, k1);
+        k.m.terminate(head, Term::CondBr(more, head, exit));
+        k.m.set_phi(
+            idx,
+            vec![
+                (k0, br_nan),
+                (k0, br_denorm),
+                (k0, br_nzero),
+                (next_idx, head),
+            ],
+        );
+        k.m.set_phi(
+            f_phi,
+            vec![
+                (k_nan, br_nan),
+                (k_denorm, br_denorm),
+                (k_nzero, br_nzero),
+                (f_next_i, head),
+            ],
+        );
+
+        let f_exit = k.m.cast(exit, Cast::Bitcast, f_phi, f32t);
+        let f_exit_scaled = k.m.bin(exit, Bin::Add, f_exit, one_f);
+        let f_exit_int = k.m.cast(exit, Cast::FpToSi, f_exit_scaled, i32t);
+        let out_mix = k.m.bin(exit, Bin::Add, f_exit_int, idx);
+        k.m.call(exit, k.writes, vec![k0, out_mix]);
+        k.m.terminate(exit, Term::Ret);
+
+        k.m.optimise(FOLD | DEAD);
+        let V::Inst(idx_id) = idx else { unreachable!() };
+        let V::Inst(f_phi_id) = f_phi else {
+            unreachable!()
+        };
+        assert_eq!(
+            k.m.insts[idx_id as usize].ty, i32t,
+            "integer induction phi stays i32"
+        );
+        assert_eq!(
+            k.m.insts[f_phi_id as usize].ty, f32t,
+            "float loop phi must retype to f32"
+        );
+        let inc = incoming(&k.m, f_phi);
+        let has_bits = |bits: u32| {
+            inc.iter().any(|&(v, _)| match v {
+                V::Const(c) => matches!(k.m.consts[c as usize].1, Const::Float(b) if b == bits),
+                _ => false,
+            })
+        };
+        assert!(
+            has_bits(0x7fc0_0001),
+            "qNaN payload bit pattern must be preserved"
+        );
+        assert!(
+            has_bits(0x0000_0001),
+            "denormal bit pattern must be preserved"
+        );
+        assert!(has_bits(0x8000_0000), "-0.0 bit pattern must be preserved");
+        assert!(
+            inc.iter().any(|&(v, _)| v == f_next),
+            "backedge must take f_next directly"
+        );
+        joins_typed(&k.m);
+
+        // 2. Real Shader container validated by dxil.dll.
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        s.user_data = 1;
+        let ud = s.user_data_handle();
+        let (e, si32, sf32) = (s.entry, s.t.i32, s.t.f32);
+        let cbuf_ret = s.m.named_struct("dx.types.CBufRet.f32", vec![sf32; 4]);
+        let (sk0, sk1, sk4) = (s.m.i32(0), s.m.i32(1), s.m.i32(4));
+        let seed_cb = s.op(
+            e,
+            "cbufferLoadLegacy.f32",
+            Attr::ReadOnly,
+            cbuf_ret,
+            59,
+            &[ud, sk0],
+        );
+        let seed_f = s.m.extract(e, seed_cb, 0);
+        let seed_f_i = s.m.cast(e, Cast::Bitcast, seed_f, si32);
+        let head_b = s.m.new_block();
+        let exit_b = s.m.new_block();
+        s.m.terminate(e, Term::Br(head_b));
+        let i_phi = s.m.phi(head_b, si32);
+        let acc_i_phi = s.m.phi(head_b, si32);
+        let acc_f = s.m.cast(head_b, Cast::Bitcast, acc_i_phi, sf32);
+        let half_f = s.m.f32(0.5f32.to_bits());
+        let acc_next_f = s.m.bin(head_b, Bin::Add, acc_f, half_f);
+        let acc_next_i = s.m.cast(head_b, Cast::Bitcast, acc_next_f, si32);
+        let i_next = s.m.bin(head_b, Bin::Add, i_phi, sk1);
+        let cont = s.m.cmp(head_b, pred::IULT, i_next, sk4);
+        s.m.terminate(head_b, Term::CondBr(cont, head_b, exit_b));
+        s.m.set_phi(i_phi, vec![(sk0, e), (i_next, head_b)]);
+        s.m.set_phi(acc_i_phi, vec![(seed_f_i, e), (acc_next_i, head_b)]);
+        let final_f = s.m.cast(exit_b, Cast::Bitcast, acc_i_phi, sf32);
+        let uav = s.heap_handle(exit_b, sk0, false, false, (11 | 0x1000, 0));
+        let undef_f = s.m.undef(sf32);
+        let undef = s.m.undef(si32);
+        let mask1 = k_mask(&mut s.m);
+        s.op(
+            exit_b,
+            "rawBufferStore.f32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[
+                uav, sk0, undef, final_f, undef_f, undef_f, undef_f, mask1, sk4,
+            ],
+        );
+        s.m.terminate(exit_b, Term::Ret);
+
+        let V::Inst(acc_phi_id) = acc_i_phi else {
+            unreachable!()
+        };
+        s.m.optimise(ALL);
+        assert_eq!(s.m.insts[acc_phi_id as usize].ty, sf32);
+        let mut dxil = s.finish();
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut dxil).expect("DXIL validation failed");
+        }
+    }
+
+    #[test]
+    fn retype_float_phis_rejects_signaling_nan_bits() {
+        let mut k = kit();
+        let (i32t, f32t) = (k.m.int(32), k.m.float());
+        let (k0, k1, k_snan, k_inf) = (
+            k.m.i32(0),
+            k.m.i32(1),
+            k.m.i32(0x7f80_0001),
+            k.m.i32(0x7f80_0000),
+        );
+        let sel_in = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let cond = k.m.cmp(k.b, pred::EQ, sel_in, k0);
+        let (br_a, br_b, head, exit) = (
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+        );
+        k.m.terminate(k.b, Term::CondBr(cond, br_a, br_b));
+        k.m.terminate(br_a, Term::Br(head));
+        k.m.terminate(br_b, Term::Br(head));
+
+        let idx = k.m.phi(head, i32t);
+        let snan_phi = k.m.phi(head, i32t);
+        let inf_phi = k.m.phi(head, i32t);
+        let one_f = k.m.f32(1.0f32.to_bits());
+        let snan_f = k.m.cast(head, Cast::Bitcast, snan_phi, f32t);
+        let snan_next = k.m.bin(head, Bin::Add, snan_f, one_f);
+        let snan_next_i = k.m.cast(head, Cast::Bitcast, snan_next, i32t);
+        let inf_f = k.m.cast(head, Cast::Bitcast, inf_phi, f32t);
+        let inf_next = k.m.bin(head, Bin::Add, inf_f, one_f);
+        let inf_next_i = k.m.cast(head, Cast::Bitcast, inf_next, i32t);
+        let next_idx = k.m.bin(head, Bin::Add, idx, k1);
+        let more = k.m.cmp(head, pred::IULT, next_idx, k1);
+        k.m.terminate(head, Term::CondBr(more, head, exit));
+        k.m.set_phi(idx, vec![(k0, br_a), (k0, br_b), (next_idx, head)]);
+        k.m.set_phi(
+            snan_phi,
+            vec![(k_snan, br_a), (k_inf, br_b), (snan_next_i, head)],
+        );
+        k.m.set_phi(
+            inf_phi,
+            vec![(k_inf, br_a), (k_inf, br_b), (inf_next_i, head)],
+        );
+
+        let snan_out = k.m.cast(exit, Cast::Bitcast, snan_phi, f32t);
+        let inf_out = k.m.cast(exit, Cast::Bitcast, inf_phi, f32t);
+        let sum_f = k.m.bin(exit, Bin::Add, snan_out, inf_out);
+        let sum_i = k.m.cast(exit, Cast::FpToUi, sum_f, i32t);
+        k.m.call(exit, k.writes, vec![k0, sum_i]);
+        k.m.terminate(exit, Term::Ret);
+
+        k.m.optimise(FOLD | DEAD);
+        let V::Inst(snan_id) = snan_phi else {
+            unreachable!()
+        };
+        let V::Inst(inf_id) = inf_phi else {
+            unreachable!()
+        };
+        assert_eq!(
+            k.m.insts[snan_id as usize].ty, i32t,
+            "sNaN incoming phi must remain i32"
+        );
+        assert_eq!(
+            k.m.insts[inf_id as usize].ty, f32t,
+            "Inf incoming phi may retype to f32"
+        );
+        joins_typed(&k.m);
+        k.m.write();
+    }
+
+    #[test]
+    fn retype_float_phis_prunes_candidates_feeding_unretyped_cyclic_i32_phi() {
+        let mut k = kit();
+        let (i32t, f32t) = (k.m.int(32), k.m.float());
+        let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+        let init_bits = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let init_f = k.m.cast(k.b, Cast::Bitcast, init_bits, f32t);
+        let init_i = k.m.cast(k.b, Cast::Bitcast, init_f, i32t);
+
+        let loop1 = k.m.new_block();
+        let loop2 = k.m.new_block();
+        let exit = k.m.new_block();
+        k.m.terminate(k.b, Term::Br(loop1));
+
+        let idx = k.m.phi(loop1, i32t);
+        let p = k.m.phi(loop1, i32t);
+        let s = k.m.phi(loop1, i32t);
+        let p_f = k.m.cast(loop1, Cast::Bitcast, p, f32t);
+        let one_f = k.m.f32(1.0f32.to_bits());
+        let p_next_f = k.m.bin(loop1, Bin::Add, p_f, one_f);
+        let p_next_i = k.m.cast(loop1, Cast::Bitcast, p_next_f, i32t);
+        let next_idx = k.m.bin(loop1, Bin::Add, idx, k1);
+        let more1 = k.m.cmp(loop1, pred::IULT, next_idx, k1);
+        k.m.terminate(loop1, Term::CondBr(more1, loop1, loop2));
+        k.m.set_phi(idx, vec![(k0, k.b), (next_idx, loop1)]);
+        k.m.set_phi(p, vec![(init_i, k.b), (p_next_i, loop1)]);
+        k.m.set_phi(s, vec![(init_i, k.b), (p, loop1)]);
+
+        // Cyclic `i32` consumer PHI `q` never reaches a bitcast user, so it stays `i32`.
+        // `p` feeds `q`, and `s` consumes `p`; both must be pruned so no dangling `f32`
+        // edge enters `q` and no unresolved `s` input remains.
+        let q = k.m.phi(loop2, i32t);
+        let more2 = k.m.cmp(loop2, pred::IULT, init_bits, k1);
+        k.m.set_phi(q, vec![(p, loop1), (q, loop2)]);
+        k.m.terminate(loop2, Term::CondBr(more2, loop2, exit));
+
+        let p_out = k.m.cast(exit, Cast::Bitcast, p, f32t);
+        let s_out = k.m.cast(exit, Cast::Bitcast, s, f32t);
+        let sum_f = k.m.bin(exit, Bin::Add, p_out, s_out);
+        let sum_i = k.m.cast(exit, Cast::FpToSi, sum_f, i32t);
+        k.m.call(exit, k.writes, vec![k0, sum_i]);
+        k.m.terminate(exit, Term::Ret);
+
+        assert!(!k.m.retype_float_phis());
+        for phi_v in [p, s, q] {
+            let V::Inst(id) = phi_v else { unreachable!() };
+            assert_eq!(k.m.insts[id as usize].ty, i32t, "PHI {id} must stay i32");
+        }
+        joins_typed(&k.m);
+        k.m.write();
+    }
+
+    #[test]
+    fn retype_float_phis_rejects_negative_and_max_payload_snan() {
+        let mut k = kit();
+        let (i32t, f32t) = (k.m.int(32), k.m.float());
+        let (k0, k1, one_f) = (k.m.i32(0), k.m.i32(1), k.m.f32(1.0f32.to_bits()));
+        let (k_nsnan, k_msnan, k_qnan, k_ninf, k_ndenorm) = (
+            k.m.i32(0xff80_0001),
+            k.m.i32(0x7fbf_ffff),
+            k.m.i32(0xffc0_0001),
+            k.m.i32(0xff80_0000),
+            k.m.i32(0x8000_0001),
+        );
+        let sel = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let c1 = k.m.cmp(k.b, pred::EQ, sel, k0);
+        let b1 = k.m.new_block();
+        let b2 = k.m.new_block();
+        let head = k.m.new_block();
+        let exit = k.m.new_block();
+        k.m.terminate(k.b, Term::CondBr(c1, b1, b2));
+        k.m.terminate(b1, Term::Br(head));
+        k.m.terminate(b2, Term::Br(head));
+
+        let idx = k.m.phi(head, i32t);
+        let next_idx = k.m.bin(head, Bin::Add, idx, k1);
+        let more = k.m.cmp(head, pred::IULT, next_idx, k1);
+        k.m.set_phi(idx, vec![(k0, b1), (k0, b2), (next_idx, head)]);
+
+        let make_loop_phi = |m: &mut Module, init_a: V, init_b: V| {
+            let p = m.phi(head, i32t);
+            let pf = m.cast(head, Cast::Bitcast, p, f32t);
+            let next_f = m.bin(head, Bin::Add, pf, one_f);
+            let next_i = m.cast(head, Cast::Bitcast, next_f, i32t);
+            m.set_phi(p, vec![(init_a, b1), (init_b, b2), (next_i, head)]);
+            (p, m.cast(exit, Cast::Bitcast, p, f32t))
+        };
+
+        let (p_nsnan, u_nsnan) = make_loop_phi(&mut k.m, k_nsnan, k_ninf);
+        let (p_msnan, u_msnan) = make_loop_phi(&mut k.m, k_msnan, k_ninf);
+        let (p_ok, u_ok) = make_loop_phi(&mut k.m, k_qnan, k_ninf);
+        let (p_nd, u_nd) = make_loop_phi(&mut k.m, k_ndenorm, k_qnan);
+        k.m.terminate(head, Term::CondBr(more, head, exit));
+
+        let s1 = k.m.bin(exit, Bin::Add, u_nsnan, u_msnan);
+        let s2 = k.m.bin(exit, Bin::Add, u_ok, u_nd);
+        let sum = k.m.bin(exit, Bin::Add, s1, s2);
+        let out_i = k.m.cast(exit, Cast::Bitcast, sum, i32t);
+        k.m.call(exit, k.writes, vec![k0, out_i]);
+        k.m.terminate(exit, Term::Ret);
+
+        assert!(k.m.retype_float_phis());
+        let ty_of = |v: V| -> Ty { k.m.type_of(v) };
+        assert_eq!(
+            ty_of(p_nsnan),
+            i32t,
+            "negative sNaN 0xff80_0001 must stay i32"
+        );
+        assert_eq!(
+            ty_of(p_msnan),
+            i32t,
+            "max-payload sNaN 0x7fbf_ffff must stay i32"
+        );
+        assert_eq!(
+            ty_of(p_ok),
+            f32t,
+            "0xffc0_0001 / 0xff80_0000 must retype to f32"
+        );
+        assert_eq!(
+            ty_of(p_nd),
+            f32t,
+            "0x8000_0001 / 0xffc0_0001 must retype to f32"
+        );
+
+        let float_bits_in_phi = |phi: V| -> Vec<u32> {
+            incoming(&k.m, phi)
+                .iter()
+                .filter_map(|&(v, _)| match v {
+                    V::Const(c) => match k.m.consts[c as usize].1 {
+                        Const::Float(b) => Some(b),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(float_bits_in_phi(p_ok), vec![0xffc0_0001, 0xff80_0000]);
+        assert_eq!(float_bits_in_phi(p_nd), vec![0x8000_0001, 0xffc0_0001]);
+        joins_typed(&k.m);
+        k.m.write();
+    }
+
+    #[test]
+    fn retype_float_phis_swapped_header_phis() {
+        let mut results: Vec<[bool; 2]> = Vec::new();
+        for p_first in [true, false] {
+            let mut k = kit();
+            let (i32t, f32t) = (k.m.int(32), k.m.float());
+            let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+            let ra = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let rb = k.m.call(k.b, k.reads, vec![k0, k1]);
+            let fa = k.m.cast(k.b, Cast::SiToFp, ra, f32t);
+            let fb = k.m.cast(k.b, Cast::SiToFp, rb, f32t);
+            let ba = k.m.cast(k.b, Cast::Bitcast, fa, i32t);
+            let bb = k.m.cast(k.b, Cast::Bitcast, fb, i32t);
+            let l = k.m.new_block();
+            let exit = k.m.new_block();
+            k.m.terminate(k.b, Term::Br(l));
+
+            let (p, q) = if p_first {
+                (k.m.phi(l, i32t), k.m.phi(l, i32t))
+            } else {
+                let q = k.m.phi(l, i32t);
+                let p = k.m.phi(l, i32t);
+                (p, q)
+            };
+            k.m.set_phi(p, vec![(ba, k.b), (q, l)]);
+            k.m.set_phi(q, vec![(bb, k.b), (p, l)]);
+            let pf = k.m.cast(l, Cast::Bitcast, p, f32t);
+            let qf = k.m.cast(l, Cast::Bitcast, q, f32t);
+            let cnt = k.m.call(l, k.reads, vec![k1, k0]);
+            let cont = k.m.cmp(l, pred::NE, cnt, k0);
+            k.m.terminate(l, Term::CondBr(cont, l, exit));
+            let sum = k.m.bin(exit, Bin::Add, pf, qf);
+            let sum_i = k.m.cast(exit, Cast::Bitcast, sum, i32t);
+            k.m.call(exit, k.writes, vec![k0, sum_i]);
+            k.m.terminate(exit, Term::Ret);
+
+            assert!(k.m.retype_float_phis());
+            for phi in [p, q] {
+                assert_eq!(k.m.type_of(phi), f32t);
+            }
+            joins_typed(&k.m);
+            k.m.write();
+            results.push([k.m.type_of(p) == f32t, k.m.type_of(q) == f32t]);
+        }
+        assert_eq!(results[0], [true, true]);
+        assert_eq!(results[0], results[1]);
+    }
+
+    #[test]
+    fn retype_float_phis_duplicate_pred_entries_stay_identical() {
+        let mut k = kit();
+        let (i32t, f32t) = (k.m.int(32), k.m.float());
+        let (k0, k_const, k_undef) = (k.m.i32(0), k.m.i32(0x3f80_0000), k.m.undef(i32t));
+        let r = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let cond = k.m.cmp(k.b, pred::NE, r, k0);
+        let h = k.m.new_block();
+        k.m.terminate(k.b, Term::CondBr(cond, h, h));
+
+        let p_const = k.m.phi(h, i32t);
+        let p_undef = k.m.phi(h, i32t);
+        k.m.set_phi(p_const, vec![(k_const, k.b), (k_const, k.b)]);
+        k.m.set_phi(p_undef, vec![(k_undef, k.b), (k_undef, k.b)]);
+        let f1 = k.m.cast(h, Cast::Bitcast, p_const, f32t);
+        let f2 = k.m.cast(h, Cast::Bitcast, p_undef, f32t);
+        let sum = k.m.bin(h, Bin::Add, f1, f2);
+        let sum_i = k.m.cast(h, Cast::Bitcast, sum, i32t);
+        k.m.call(h, k.writes, vec![k0, sum_i]);
+        k.m.terminate(h, Term::Ret);
+
+        assert!(k.m.retype_float_phis());
+        for phi in [p_const, p_undef] {
+            assert_eq!(k.m.type_of(phi), f32t);
+            let inc = incoming(&k.m, phi);
+            assert_eq!(inc.len(), 2);
+            assert_eq!(
+                inc[0], inc[1],
+                "duplicate pred entries must stay identical V"
+            );
+        }
+        joins_typed(&k.m);
+        k.m.write();
+    }
+
+    #[test]
+    fn retype_float_phis_idempotent_and_no_f32_type() {
+        // 1. i32-only module (no float type registered) returns false cleanly.
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let k0 = k.m.i32(0);
+        let r = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let h = k.m.new_block();
+        k.m.terminate(k.b, Term::Br(h));
+        let p = k.m.phi(h, i32t);
+        k.m.set_phi(p, vec![(r, k.b)]);
+        k.m.call(h, k.writes, vec![k0, p]);
+        k.m.terminate(h, Term::Ret);
+        assert!(!k.m.retype_float_phis());
+        k.m.write();
+
+        // 2. Second call after retype returns false.
+        let mut k2 = kit();
+        let (i32t, f32t) = (k2.m.int(32), k2.m.float());
+        let (k0, kf) = (k2.m.i32(0), k2.m.f32(1.0f32.to_bits()));
+        let r = k2.m.call(k2.b, k2.reads, vec![k0, k0]);
+        let rf = k2.m.cast(k2.b, Cast::SiToFp, r, f32t);
+        let rbi = k2.m.cast(k2.b, Cast::Bitcast, rf, i32t);
+        let br_f = k2.m.cmp(k2.b, pred::NE, r, k0);
+        let (b1, b2, j) = (k2.m.new_block(), k2.m.new_block(), k2.m.new_block());
+        k2.m.terminate(k2.b, Term::CondBr(br_f, b1, b2));
+        k2.m.terminate(b1, Term::Br(j));
+        k2.m.terminate(b2, Term::Br(j));
+        let phi = k2.m.phi(j, i32t);
+        let one_bits = k2.m.i32(0x3f80_0000);
+        k2.m.set_phi(phi, vec![(rbi, b1), (one_bits, b2)]);
+        let used = k2.m.cast(j, Cast::Bitcast, phi, f32t);
+        let sum = k2.m.bin(j, Bin::Add, used, kf);
+        let sum_i = k2.m.cast(j, Cast::Bitcast, sum, i32t);
+        k2.m.call(j, k2.writes, vec![k0, sum_i]);
+        k2.m.terminate(j, Term::Ret);
+        assert!(k2.m.retype_float_phis());
+        assert!(
+            !k2.m.retype_float_phis(),
+            "second retype call must return false"
+        );
+        joins_typed(&k2.m);
+        k2.m.write();
+    }
+
+    /// A join in block `j` of the float bits of a read (from `b1`) and of `second(b2)` (from
+    /// `b2`), and the join read as a float in `j`: `(join, float read, j)`.
+    fn diamond(k: &mut Kit, second: impl FnOnce(&mut Kit, usize) -> V) -> (V, V, usize) {
+        let (i32t, f32t) = (k.m.int(32), k.m.float());
+        let k0 = k.m.i32(0);
+        let r = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let fa = k.m.cast(k.b, Cast::SiToFp, r, f32t);
+        let ba = k.m.cast(k.b, Cast::Bitcast, fa, i32t);
+        let c = k.m.cmp(k.b, pred::NE, r, k0);
+        let (b1, b2, j) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::CondBr(c, b1, b2));
+        k.m.terminate(b1, Term::Br(j));
+        let other = second(k, b2);
+        k.m.terminate(b2, Term::Br(j));
+        let p = k.m.phi(j, i32t);
+        k.m.set_phi(p, vec![(ba, b1), (other, b2)]);
+        let pf = k.m.cast(j, Cast::Bitcast, p, f32t);
+        (p, pf, j)
+    }
+
+    /// The float bits of an `i32` read in block `b`.
+    fn float_bits_of_read(k: &mut Kit, b: usize) -> V {
+        let (i32t, f32t) = (k.m.int(32), k.m.float());
+        let k1 = k.m.i32(1);
+        let r = k.m.call(b, k.reads, vec![k1, k1]);
+        let f = k.m.cast(b, Cast::UiToFp, r, f32t);
+        k.m.cast(b, Cast::Bitcast, f, i32t)
+    }
+
+    /// The bitcasts in the module's blocks.
+    fn bitcasts(m: &Module) -> usize {
+        m.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Cast(Cast::Bitcast, _)))
+            .count()
+    }
+
+    #[test]
+    fn retype_float_phis_leaves_a_phi_with_an_integer_use() {
+        // An `and`, a shift, an integer compare and a call argument each read the bits as an
+        // integer: the join stays `i32` with its incoming values and bitcasts.
+        for use_kind in 0..4 {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let (p, pf, j) = diamond(&mut k, float_bits_of_read);
+            let (k0, k_abs) = (k.m.i32(0), k.m.i32(0x7fff_ffff));
+            let int_read = match use_kind {
+                0 => k.m.bin(j, Bin::And, p, k_abs),
+                1 => k.m.bin(j, Bin::Shl, p, k0),
+                2 => {
+                    let c = k.m.cmp(j, pred::EQ, p, k0);
+                    k.m.select(j, c, k0, k_abs)
+                }
+                _ => p,
+            };
+            let fi = k.m.cast(j, Cast::FpToSi, pf, i32t);
+            k.m.call(j, k.writes, vec![int_read, fi]);
+            k.m.terminate(j, Term::Ret);
+            let before = bitcasts(&k.m);
+            let inc_before = incoming(&k.m, p);
+
+            assert!(!k.m.retype_float_phis(), "use {use_kind}");
+            assert_eq!(k.m.type_of(p), i32t, "use {use_kind}");
+            assert_eq!(incoming(&k.m, p), inc_before, "use {use_kind}");
+            assert_eq!(bitcasts(&k.m), before, "use {use_kind}");
+            joins_typed(&k.m);
+            k.m.write();
+        }
+    }
+
+    #[test]
+    fn retype_float_phis_leaves_a_phi_with_a_non_bitcast_integer_incoming() {
+        // An integer read, and a float converted to an integer (its value, not its bits).
+        for kind in 0..2 {
+            let mut k = kit();
+            let (i32t, f32t) = (k.m.int(32), k.m.float());
+            let (p, pf, j) = diamond(&mut k, |k, b2| {
+                let k1 = k.m.i32(1);
+                let r = k.m.call(b2, k.reads, vec![k1, k1]);
+                if kind == 0 {
+                    r
+                } else {
+                    let f = k.m.cast(b2, Cast::UiToFp, r, f32t);
+                    k.m.cast(b2, Cast::FpToSi, f, i32t)
+                }
+            });
+            let k0 = k.m.i32(0);
+            let fi = k.m.cast(j, Cast::FpToSi, pf, i32t);
+            k.m.call(j, k.writes, vec![k0, fi]);
+            k.m.terminate(j, Term::Ret);
+            let inc_before = incoming(&k.m, p);
+
+            assert!(!k.m.retype_float_phis(), "kind {kind}");
+            assert_eq!(k.m.type_of(p), i32t, "kind {kind}");
+            assert_eq!(incoming(&k.m, p), inc_before, "kind {kind}");
+            joins_typed(&k.m);
+            k.m.write();
+        }
+    }
+
+    #[test]
+    fn retype_float_phis_treats_a_cycle_of_joins_as_one() {
+        // Two loop joins feeding each other are retyped both or neither: neither when one of
+        // them has an integer use (case 1) or takes an integer that is not float bits on
+        // entry (case 2), both otherwise (case 0).
+        for case in 0..3 {
+            let mut k = kit();
+            let (i32t, f32t) = (k.m.int(32), k.m.float());
+            let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+            let ra = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let rb = k.m.call(k.b, k.reads, vec![k0, k1]);
+            let fa = k.m.cast(k.b, Cast::SiToFp, ra, f32t);
+            let ba = k.m.cast(k.b, Cast::Bitcast, fa, i32t);
+            let q_entry = if case == 2 {
+                rb
+            } else {
+                let fb = k.m.cast(k.b, Cast::SiToFp, rb, f32t);
+                k.m.cast(k.b, Cast::Bitcast, fb, i32t)
+            };
+            let l = k.m.new_block();
+            let exit = k.m.new_block();
+            k.m.terminate(k.b, Term::Br(l));
+            let p = k.m.phi(l, i32t);
+            let q = k.m.phi(l, i32t);
+            k.m.set_phi(p, vec![(ba, k.b), (q, l)]);
+            k.m.set_phi(q, vec![(q_entry, k.b), (p, l)]);
+            let pf = k.m.cast(l, Cast::Bitcast, p, f32t);
+            let cnt = k.m.call(l, k.reads, vec![k1, k0]);
+            let cont = k.m.cmp(l, pred::NE, cnt, k0);
+            k.m.terminate(l, Term::CondBr(cont, l, exit));
+            let q_read = if case == 1 {
+                k.m.bin(exit, Bin::LShr, q, k1)
+            } else {
+                let qf = k.m.cast(exit, Cast::Bitcast, q, f32t);
+                k.m.cast(exit, Cast::FpToSi, qf, i32t)
+            };
+            let pi = k.m.cast(exit, Cast::FpToSi, pf, i32t);
+            k.m.call(exit, k.writes, vec![pi, q_read]);
+            k.m.terminate(exit, Term::Ret);
+
+            let changed = k.m.retype_float_phis();
+            let want = if case == 0 { f32t } else { i32t };
+            assert_eq!(changed, case == 0, "case {case}");
+            assert_eq!(k.m.type_of(p), want, "case {case}");
+            assert_eq!(k.m.type_of(q), want, "case {case}");
+            joins_typed(&k.m);
+            k.m.write();
+        }
+    }
+
+    #[test]
+    fn retype_float_phis_leaves_a_join_feeding_a_join_with_an_integer_use() {
+        // `p` (float bits only) feeds `q` further down, which is read as an integer: `p`
+        // stays `i32`, so `q` takes an `i32`.
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (p, pf, j) = diamond(&mut k, float_bits_of_read);
+        let k0 = k.m.i32(0);
+        let r = k.m.call(j, k.reads, vec![k0, k0]);
+        let c = k.m.cmp(j, pred::NE, r, k0);
+        let (j2, j3) = (k.m.new_block(), k.m.new_block());
+        k.m.terminate(j, Term::CondBr(c, j2, j3));
+        k.m.terminate(j2, Term::Br(j3));
+        let q = k.m.phi(j3, i32t);
+        let kq = k.m.i32(0x3f80_0000);
+        k.m.set_phi(q, vec![(p, j), (kq, j2)]);
+        let fi = k.m.cast(j3, Cast::FpToSi, pf, i32t);
+        let qx = k.m.bin(j3, Bin::Xor, q, r);
+        k.m.call(j3, k.writes, vec![qx, fi]);
+        k.m.terminate(j3, Term::Ret);
+
+        assert!(!k.m.retype_float_phis());
+        assert_eq!(k.m.type_of(p), i32t);
+        assert_eq!(k.m.type_of(q), i32t);
+        joins_typed(&k.m);
+        k.m.write();
+    }
+
+    #[test]
+    fn retype_float_phis_keeps_the_bits_of_every_constant() {
+        // A constant other than a signalling NaN becomes the `f32` constant of the same bits;
+        // a signalling NaN (either sign, least and greatest payload) leaves the join `i32`.
+        let kept = [
+            0x0000_0000u32,
+            0x8000_0000, // ±0
+            0x0000_0001,
+            0x8000_0001,
+            0x007f_ffff,
+            0x807f_ffff, // ±denormals
+            0x0080_0000,
+            0x8080_0000, // ±least normal
+            0x3f80_0000,
+            0xbf80_0000,
+            0x7f7f_ffff,
+            0xff7f_ffff, // ±1, ±max
+            0x7f80_0000,
+            0xff80_0000, // ±Inf
+            0x7fc0_0000,
+            0x7fc0_0001,
+            0x7fc0_1234,
+            0x7fff_ffff,
+            0xffc0_0000,
+            0xffc0_0001,
+            0xffff_ffff, // quiet NaNs with payloads
+        ];
+        let signalling = [0x7f80_0001u32, 0x7fbf_ffff, 0xff80_0001, 0xffbf_ffff];
+        for bits in kept.into_iter().chain(signalling) {
+            let mut k = kit();
+            let (i32t, f32t) = (k.m.int(32), k.m.float());
+            let kc = k.m.i32(bits);
+            let (p, pf, j) = diamond(&mut k, |_, _| kc);
+            let k0 = k.m.i32(0);
+            let back = k.m.cast(j, Cast::Bitcast, pf, i32t);
+            k.m.call(j, k.writes, vec![k0, back]);
+            k.m.terminate(j, Term::Ret);
+
+            let quiet = kept.contains(&bits);
+            assert_eq!(k.m.retype_float_phis(), quiet, "{bits:#010x}");
+            joins_typed(&k.m);
+            let consts: Vec<(Ty, Const)> = incoming(&k.m, p)
+                .iter()
+                .filter_map(|&(v, _)| match v {
+                    V::Const(c) => Some(k.m.consts[c as usize].clone()),
+                    _ => None,
+                })
+                .collect();
+            if quiet {
+                assert_eq!(k.m.type_of(p), f32t, "{bits:#010x}");
+                assert_eq!(consts, vec![(f32t, Const::Float(bits))], "{bits:#010x}");
+            } else {
+                assert_eq!(k.m.type_of(p), i32t, "{bits:#010x}");
+                assert_eq!(
+                    consts,
+                    vec![(i32t, Const::Int(i64::from(bits as i32)))],
+                    "{bits:#010x}"
+                );
+            }
+            k.m.write();
+        }
+    }
+}
+
+#[cfg(test)]
+mod exact_const_fold_tests {
+    use super::*;
+
+    const POS_ZERO: u32 = 0x0000_0000;
+    const NEG_ZERO: u32 = 0x8000_0000;
+    const MIN_DENORM: u32 = 0x0000_0001;
+    const NEG_MIN_DENORM: u32 = 0x8000_0001;
+    const MAX_DENORM: u32 = 0x007f_ffff;
+    const ONE: u32 = 0x3f80_0000;
+    const TWO: u32 = 0x4000_0000;
+    const INF: u32 = 0x7f80_0000;
+    const QNAN: u32 = 0x7fc0_0000;
+
+    fn kit() -> (Module, usize) {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        (m, b)
+    }
+
+    /// What the constant compare `p x, y` simplifies to: `Some(answer)` when folded.
+    fn fold_cmp(p: u8, x: u32, y: u32) -> Option<bool> {
+        let (mut m, b) = kit();
+        let (x, y) = (m.f32(x), m.f32(y));
+        let V::Inst(i) = m.cmp(b, p, x, y) else {
+            unreachable!()
+        };
+        let mut changed = false;
+        let v = m.simplify(i, &mut changed)?;
+        Some(m.int_k(v).expect("a constant").1 != 0)
+    }
+
+    #[test]
+    fn a_denormal_against_zero_answers_differently_under_flush() {
+        for (x, z) in [
+            (MIN_DENORM, POS_ZERO),
+            (MIN_DENORM, NEG_ZERO),
+            (NEG_MIN_DENORM, POS_ZERO),
+            (MAX_DENORM, NEG_ZERO),
+        ] {
+            assert!(
+                !float_cmp_holds(pred::OEQ, x, z, false),
+                "{x:#x} == {z:#x} kept"
+            );
+            assert!(
+                float_cmp_holds(pred::OEQ, x, z, true),
+                "{x:#x} == {z:#x} flushed"
+            );
+            assert!(float_cmp_holds(pred::UNE, x, z, false));
+            assert!(!float_cmp_holds(pred::UNE, x, z, true));
+            assert!(float_cmp_holds(pred::OEQ, z, z, false));
+        }
+        assert!(float_cmp_holds(pred::OGT, MIN_DENORM, POS_ZERO, false));
+        assert!(!float_cmp_holds(pred::OGT, MIN_DENORM, POS_ZERO, true));
+        assert!(float_cmp_holds(pred::OLT, NEG_MIN_DENORM, NEG_ZERO, false));
+        assert!(!float_cmp_holds(pred::OLT, NEG_MIN_DENORM, NEG_ZERO, true));
+    }
+
+    #[test]
+    fn a_compare_whose_answer_depends_on_the_denormal_mode_is_not_folded() {
+        for (x, z) in [
+            (MIN_DENORM, POS_ZERO),
+            (MIN_DENORM, NEG_ZERO),
+            (NEG_MIN_DENORM, POS_ZERO),
+            (MAX_DENORM, NEG_ZERO),
+        ] {
+            for p in [
+                pred::OEQ,
+                pred::UEQ,
+                pred::UNE,
+                pred::OGT,
+                pred::OGE,
+                pred::OLE,
+                pred::OLT,
+                pred::UGT,
+                pred::ULT,
+            ] {
+                for (a, b) in [(x, z), (z, x)] {
+                    let (kept, flushed) = (
+                        float_cmp_holds(p, a, b, false),
+                        float_cmp_holds(p, a, b, true),
+                    );
+                    let want = (kept == flushed).then_some(kept);
+                    assert_eq!(fold_cmp(p, a, b), want, "pred {p}: {a:#x} vs {b:#x}");
+                }
+            }
+        }
+        // Two denormals that order apart but flush to the same zero.
+        assert_eq!(fold_cmp(pred::OGT, MAX_DENORM, MIN_DENORM), None);
+        assert_eq!(fold_cmp(pred::OEQ, MAX_DENORM, MIN_DENORM), None);
+    }
+
+    #[test]
+    fn a_compare_with_the_same_answer_either_way_still_folds() {
+        // Denormals against numbers outside their range, NaNs, and themselves.
+        assert_eq!(fold_cmp(pred::OLT, MIN_DENORM, ONE), Some(true));
+        assert_eq!(fold_cmp(pred::OEQ, MIN_DENORM, ONE), Some(false));
+        assert_eq!(fold_cmp(pred::OGT, NEG_MIN_DENORM, INF), Some(false));
+        assert_eq!(fold_cmp(pred::UNO, MIN_DENORM, QNAN), Some(true));
+        assert_eq!(fold_cmp(pred::OEQ, MIN_DENORM, QNAN), Some(false));
+        assert_eq!(fold_cmp(pred::OEQ, MIN_DENORM, MIN_DENORM), Some(true));
+        // Normals, zeros, infinities and NaNs as before.
+        assert_eq!(fold_cmp(pred::OEQ, POS_ZERO, NEG_ZERO), Some(true));
+        assert_eq!(fold_cmp(pred::OLT, NEG_ZERO, POS_ZERO), Some(false));
+        assert_eq!(fold_cmp(pred::OLT, ONE, TWO), Some(true));
+        assert_eq!(fold_cmp(pred::UGE, ONE, TWO), Some(false));
+        assert_eq!(fold_cmp(pred::OGT, INF, TWO), Some(true));
+        assert_eq!(fold_cmp(pred::UNE, QNAN, QNAN), Some(true));
+        assert_eq!(fold_cmp(pred::ORD, QNAN, ONE), Some(false));
+        assert_eq!(fold_cmp(pred::FALSE, ONE, ONE), Some(false));
+        assert_eq!(fold_cmp(pred::TRUE, ONE, TWO), Some(true));
+    }
+
+    /// What `bitcast i32 bits to float` simplifies to: `Some(float bits)` when folded.
+    fn fold_bitcast(bits: u32) -> Option<u32> {
+        let (mut m, b) = kit();
+        let f32t = m.float();
+        let k = m.i32(bits);
+        let V::Inst(i) = m.cast(b, Cast::Bitcast, k, f32t) else {
+            unreachable!()
+        };
+        let mut changed = false;
+        let V::Const(c) = m.simplify(i, &mut changed)? else {
+            panic!("folded to a non-constant")
+        };
+        match m.consts[c as usize].1 {
+            Const::Float(f) => Some(f),
+            ref other => panic!("folded to {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_signalling_nan_pattern_stays_a_bitcast() {
+        for bits in [
+            0x7f80_0001, // least payload
+            0x7fbf_ffff, // largest payload
+            0x7fa0_0000,
+            0xff80_0001, // negative
+            0xffbf_ffff,
+        ] {
+            assert_eq!(fold_bitcast(bits), None, "{bits:#010x}");
+        }
+    }
+
+    #[test]
+    fn quiet_nans_infinities_and_numbers_still_fold() {
+        for bits in [
+            0x7fc0_0000, // quiet NaN
+            0x7fff_ffff, // quiet NaN, largest payload
+            0xffc0_0001, // negative quiet NaN
+            0x7f80_0000, // +inf
+            0xff80_0000, // -inf
+            0x3f80_0000, // 1.0
+            0x8000_0000, // -0
+            0x0000_0001, // least denormal
+        ] {
+            assert_eq!(fold_bitcast(bits), Some(bits), "{bits:#010x}");
+        }
     }
 }

@@ -490,19 +490,20 @@ impl Theme {
             })
     }
 
-    /// The theme's colours. Every theme is a variation of ReVIve's: a flat ground with a thin
-    /// border, grey labels, white figures and one accent; red marks only what is bad, amber what
-    /// is near it.
+    /// The theme's colours. Every theme is a variation of ReVIve's: a dark ground (the overlay
+    /// paints it as the launcher's see-through glass, the high-contrast theme's flat) with a thin
+    /// border, grey labels, white figures and one accent; green marks what is good, amber what is
+    /// near the limit, red what is past it.
     pub fn palette(self) -> Palette {
         let base = Palette {
-            ground: Some(([11, 11, 12], [11, 11, 12])),
+            ground: Some(([13, 13, 16], [6, 6, 8])),
             border: Some([44, 44, 48]),
             least_opacity: 0,
             value: [246, 246, 246],
-            label: [150, 150, 155],
+            label: [158, 158, 166],
             accent: BRAND,
-            track: [40, 40, 44],
-            good: [206, 206, 210],
+            track: [48, 48, 54],
+            good: [74, 214, 128],
             warn: [240, 168, 48],
             bad: [255, 56, 72],
         };
@@ -612,7 +613,8 @@ pub struct Config {
     pub layout: Orientation,
     pub theme: Theme,
     pub accent: Accent,
-    /// The ground's opacity in percent.
+    /// The ground's opacity in percent (85 by default: dark glass that stays readable over a
+    /// bright scene and still lets the game show through).
     pub opacity: u8,
     /// The corners' radius in pixels at 1080 lines and 100 %.
     pub radius: u8,
@@ -641,8 +643,8 @@ impl Default for Config {
             layout: Orientation::Auto,
             theme: Theme::Revive,
             accent: Accent::Theme,
-            opacity: 90,
-            radius: 2,
+            opacity: 85,
+            radius: 10,
             accent_bar: true,
             header: true,
             colors: true,

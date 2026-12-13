@@ -601,6 +601,9 @@ mod tests {
                 ..Config::default()
             },
         ));
+        for scale in [100, 150] {
+            shots.push((format!("warnings-standard-{scale}"), Config { scale, ..Config::default() }));
+        }
         shots.push((
             "custom-amber-noheader".into(),
             Config {
@@ -620,25 +623,20 @@ mod tests {
         ));
         let mut s = sample();
         s.output = (w, h);
-        for (name, c) in shots {
+        let backdrops = [("bright", backdrop(true, w, h)), ("dark", backdrop(false, w, h))];
+        for ((name, c), (bg, base)) in shots
+            .into_iter()
+            .flat_map(|shot| backdrops.iter().map(move |b| (shot.clone(), b)))
+        {
+            let name = format!("{name}-{bg}");
+            // (A shot named for warnings: the card's memory near full, a low 1 % rate.)
+            let mut s = s.clone();
+            if name.starts_with("warnings") {
+                s.vram = Some((11_100 << 20, 11_800 << 20));
+                s.rates.low1 = Some(24.0);
+            }
             let (pw, ph, px) = paint::paint(&s, &c, (w, h)).expect("painted");
-            // A made-up frame: a sky, a horizon and some bright and busy ground.
-            let mut frame: Vec<[u8; 3]> = (0..w * h)
-                .map(|i| {
-                    let (x, y) = (i % w, i / w);
-                    if y < h / 2 {
-                        let t = y as f32 / (h / 2) as f32;
-                        [
-                            (90.0 + 120.0 * t) as u8,
-                            (140.0 + 80.0 * t) as u8,
-                            (200.0 + 40.0 * t) as u8,
-                        ]
-                    } else {
-                        let n = ((x * 7 + y * 13) % 23) as u8;
-                        [70 + n * 3, 90 + n * 2, 50 + n]
-                    }
-                })
-                .collect();
+            let mut frame = base.clone();
             let (x0, y0) =
                 config::place(c.anchor, c.offset, (pw, ph), (w, h), (14 * h).div_ceil(941));
             for y in 0..ph.min(h - y0) {
@@ -697,6 +695,80 @@ mod tests {
                 .map(|c| [c[0], c[1], c[2]])
                 .collect();
             std::fs::write(path.with_extension("png"), png(pw, ph, &pixels)).expect("written");
+        }
+    }
+
+    /// A made-up game frame to preview over: a bright one (a hazy midday sky over sunlit sand,
+    /// the hardest case for white text) or a dark one (a night street with a few neon lights).
+    pub(crate) fn backdrop(bright: bool, w: u32, h: u32) -> Vec<[u8; 3]> {
+        (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+                let n = ((x * 7 + y * 13) % 23) as f32;
+                let rgb: [f32; 3] = if bright {
+                    if fy < 0.55 {
+                        let haze = (1.0 - ((fx - 0.2).powi(2) + (fy - 0.08).powi(2)).sqrt() * 1.5)
+                            .max(0.0);
+                        let sky = [196.0 + 36.0 * fy, 218.0 + 24.0 * fy, 246.0];
+                        sky.map(|v| v + (255.0 - v) * haze)
+                    } else {
+                        [214.0 + n, 198.0 + n, 164.0 + n * 0.5]
+                    }
+                } else if fy < 0.5 {
+                    [10.0 + 14.0 * fy, 12.0 + 10.0 * fy, 26.0 + 30.0 * fy]
+                } else if (x / 41 + y / 29) % 17 == 0 && n > 15.0 {
+                    if x % 2 == 0 { [255.0, 40.0, 160.0] } else { [40.0, 220.0, 255.0] }
+                } else {
+                    [16.0 + n * 0.5, 16.0 + n * 0.5, 20.0 + n * 0.5]
+                };
+                rgb.map(|v| v.clamp(0.0, 255.0) as u8)
+            })
+            .collect()
+    }
+
+    /// How long a picture of the HUD takes to paint, for each preset at two outputs: the figures
+    /// change every time (as they do a few times a second in a game), so new texts are drawn.
+    #[test]
+    #[ignore = "a timing; run with --ignored --nocapture in an optimised build"]
+    fn raster_cost() {
+        let mut s = sample();
+        for out in [(1920u32, 1080u32), (2560, 1440)] {
+            s.output = out;
+            for preset in Preset::ALL {
+                let c = Config {
+                    preset,
+                    ..Config::default()
+                };
+                let mut size = (0, 0);
+                let mut run = |i: u32, s: &mut Snapshot| {
+                    s.rates.fps = Some(40.0 + (i % 97) as f32);
+                    s.rates.frame_ms = Some(1000.0 / (40.0 + (i % 97) as f32));
+                    s.gpu_busy = Some((i % 100) as f32);
+                    s.cpu_load = Some((i * 7 % 100) as f32);
+                    let (w, h, px) = paint::paint(s, &c, out).expect("painted");
+                    size = (w, h);
+                    std::hint::black_box(px);
+                };
+                for i in 0..10 {
+                    run(i, &mut s);
+                }
+                let n = 200;
+                let t = Instant::now();
+                for i in 0..n {
+                    run(10 + i, &mut s);
+                }
+                let us = t.elapsed().as_secs_f64() * 1e6 / f64::from(n);
+                println!(
+                    "hud raster {}x{} {:<10} {:>7.0} us  ({}x{} px)",
+                    out.0,
+                    out.1,
+                    preset.key(),
+                    us,
+                    size.0,
+                    size.1
+                );
+            }
         }
     }
 

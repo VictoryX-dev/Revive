@@ -133,6 +133,115 @@ fn clear_pad_state() {
     set_pad_state(BenchPad::default());
 }
 
+/// The title's camera now: its heading (degrees, as [`heading_from_forward`]) and pitch
+/// (degrees, up positive), from its viewport record (`apps/victory` `hooks.rs`).
+static CAMERA_SOURCE: OnceLock<fn() -> Option<(f32, f32)>> = OnceLock::new();
+
+/// Gives the runner the title's camera ([`align_camera`]).
+pub fn set_camera_source(source: fn() -> Option<(f32, f32)>) {
+    let _ = CAMERA_SOURCE.set(source);
+}
+
+/// The pitch the camera is brought to at each spot: a little below the horizon.
+const CAMERA_PITCH: f32 = -5.0;
+
+/// `a - b` in degrees, in `(-180, 180]`.
+fn angle_diff(a: f32, b: f32) -> f32 {
+    let d = (a - b).rem_euclid(360.0);
+    if d > 180.0 { d - 360.0 } else { d }
+}
+
+/// The stick value that turns an error of `error` degrees towards 0, given which way a
+/// positive stick turns (`sign`): proportional, at least enough to move, at most full.
+fn stick_for(error: f32, sign: f32) -> f32 {
+    if error.abs() < 1.5 {
+        return 0.0;
+    }
+    let v = (error / 60.0).clamp(-0.7, 0.7);
+    let v = if v.abs() < 0.1 { 0.1 * v.signum() } else { v };
+    v * sign
+}
+
+/// Turns the camera to look along `heading` at [`CAMERA_PITCH`], with the right stick, so
+/// every run sees each stretch the same way whatever the camera did before (a teleport or a
+/// glide moves the player, not the camera). Which way the stick turns is found by a short
+/// push first. Nothing without a camera source; gives up after a few seconds.
+fn align_camera(spot: &str, heading: f32) {
+    let Some(&source) = CAMERA_SOURCE.get() else {
+        return;
+    };
+    let read = || -> Option<(f32, f32)> {
+        for _ in 0..30 {
+            if let Some(c) = source().filter(|c| c.0.is_finite() && c.1.is_finite()) {
+                return Some(c);
+            }
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        None
+    };
+    let Some(before) = read() else {
+        tracing::warn!(spot, "BENCH_CAMERA: no camera to align");
+        return;
+    };
+    // Which way a positive stick turns each axis.
+    let probe = |pad: BenchPad| -> Option<(f32, f32)> {
+        let from = read()?;
+        set_pad_state(pad);
+        std::thread::sleep(Duration::from_millis(180));
+        clear_pad_state();
+        // The camera coasts on after the stick is let go: measured once it stopped.
+        std::thread::sleep(Duration::from_millis(400));
+        let to = read()?;
+        Some((angle_diff(to.0, from.0), to.1 - from.1))
+    };
+    let sign_x = match probe(BenchPad { right_x: 0.6, ..BenchPad::default() }) {
+        Some((d, _)) if d.abs() > 0.3 => d.signum(),
+        _ => {
+            tracing::warn!(spot, "BENCH_CAMERA: the camera did not turn with the stick; left as it is");
+            return;
+        }
+    };
+    let sign_y = match probe(BenchPad { right_y: 0.6, ..BenchPad::default() }) {
+        Some((_, d)) if d.abs() > 0.3 => d.signum(),
+        _ => 0.0,
+    };
+    let began = Instant::now();
+    let mut now = before;
+    // Steered until near, then let go and looked at again once the camera stopped: done
+    // only when it stands within the target.
+    'settle: while began.elapsed() < Duration::from_secs(7) {
+        loop {
+            let Some(c) = read() else { break 'settle };
+            now = c;
+            let (ex, ey) = (angle_diff(heading, c.0), CAMERA_PITCH - c.1);
+            // The pitch only once the heading is near: a turn moves both at first.
+            let ey = if ex.abs() < 20.0 { ey } else { 0.0 };
+            if ex.abs() < 2.5 && (sign_y == 0.0 || ey.abs() < 2.5) || began.elapsed() > Duration::from_secs(7) {
+                break;
+            }
+            set_pad_state(BenchPad { right_x: stick_for(ex, sign_x), right_y: stick_for(ey, sign_y), ..BenchPad::default() });
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        clear_pad_state();
+        std::thread::sleep(Duration::from_millis(400));
+        let Some(c) = read() else { break };
+        now = c;
+        if angle_diff(heading, c.0).abs() < 3.0 && (sign_y == 0.0 || (CAMERA_PITCH - c.1).abs() < 3.0) {
+            break;
+        }
+    }
+    clear_pad_state();
+    let after = read().unwrap_or(now);
+    tracing::info!(
+        spot,
+        target = format_args!("{heading:.0}"),
+        before = format_args!("{:.0}/{:.0}", before.0, before.1),
+        after = format_args!("{:.0}/{:.0}", after.0, after.1),
+        error = format_args!("{:.1}", angle_diff(heading, after.0)),
+        "BENCH_CAMERA: aligned along the stretch"
+    );
+}
+
 /// Maps a human button name (case-insensitive) to its GameInput bit.
 pub fn parse_button(name: &str) -> Option<u32> {
     match name.trim().to_ascii_uppercase().as_str() {
@@ -408,8 +517,11 @@ fn step_label(step: &Step) -> String {
 /// players stood in this title's own crash reports there).
 const KEY_LENTO_A: (f32, f32, f32) = (-2316.7, -5518.8, 12.0);
 const KEY_LENTO_B: (f32, f32, f32) = (-3187.5, -6603.5, 12.0);
-/// A city street north of the keys (from this title's own crash report there).
-const VICE_CITY: (f32, f32, f32) = (-2467.0, -3878.3, 8.0);
+/// Downtown Vice City (read from the player standing there, 2026-12-12; the earlier point
+/// from a crash report was on the road north of the keys, short of the city).
+const VICE_CITY: (f32, f32, f32) = (-690.6, -423.1, 3.0);
+/// The height the flight to the city ends at: above its towers.
+const CITY_FLIGHT_Z: f32 = 260.0;
 /// The flight height over the keys and on to the city.
 const FLIGHT_Z: f32 = 120.0;
 
@@ -462,7 +574,7 @@ pub fn builtin_spikes_config() -> BenchConfig {
             glide("keys_back", b, a, 35.0),
             glide("fly_out", high(a), high(b), 60.0),
             glide("fly_back", high(b), high(a), 60.0),
-            glide("to_vice_city", high(a), high(v), 60.0),
+            glide("to_vice_city", high(a), (v.0, v.1, CITY_FLIGHT_Z), 90.0),
             Step::Teleport {
                 name: "vice_city".to_owned(),
                 x: v.0,
@@ -1079,6 +1191,113 @@ mod title {
             minute: u32,
             weather: Option<u32>,
         },
+        /// The player invincible and its position frozen (physics off: no fall between
+        /// the runner's moves, which are matrix sets), or unfrozen.
+        Protect { freeze: bool },
+    }
+
+    /// A script native of build 1.0.2.1: its 64-bit id and its handler's offset in the
+    /// image (as lobomfz/VIctory-xmem's `bench_route`, after ViceHook).
+    #[derive(Clone, Copy)]
+    struct Native {
+        name: &'static str,
+        id: u64,
+        rva: usize,
+    }
+    const PLAYER_PED_ID: Native = Native { name: "PLAYER_PED_ID", id: 0x6471_F11F_F69D_8A77, rva: 0x450_4480 };
+    const SET_ENTITY_INVINCIBLE: Native =
+        Native { name: "SET_ENTITY_INVINCIBLE", id: 0x3BD9_0347_5A3C_78C9, rva: 0x3C1_4370 };
+    const FREEZE_ENTITY_POSITION: Native =
+        Native { name: "FREEZE_ENTITY_POSITION", id: 0x294E_68AB_8261_0485, rva: 0x3C0_8A00 };
+
+    /// What a native handler is given: argument and result cells of 8 bytes.
+    #[repr(C)]
+    struct NativeContext {
+        args: *mut u64,
+        ret: *mut u64,
+        argc: i32,
+        retc: i32,
+    }
+
+    /// The id the handler at `at` writes in its cold block, if it has the usual shape: it
+    /// opens with `cmp dword [rcx+10h], 0` (the argument count) and a `js` to a block that
+    /// loads the native's id with `mov r64, imm64`.
+    fn handler_id(base: usize, at: usize) -> Option<u64> {
+        if at < base || at + 0x50 > base + MAX_IMAGE_SPAN {
+            return None;
+        }
+        let code = read_mem(at, 0x50)?;
+        let o = code.windows(4).position(|w| w == [0x83, 0x79, 0x10, 0x00])?;
+        let mut cold = None;
+        for k in o + 4..(o + 16).min(code.len() - 6) {
+            if code[k] == 0x78 {
+                cold = Some(at as isize + k as isize + 2 + code[k + 1] as i8 as isize);
+                break;
+            }
+            if code[k] == 0x0f && code[k + 1] == 0x88 {
+                let rel = i32::from_le_bytes([code[k + 2], code[k + 3], code[k + 4], code[k + 5]]);
+                cold = Some(at as isize + k as isize + 6 + rel as isize);
+                break;
+            }
+        }
+        let cold = usize::try_from(cold?).ok()?;
+        if cold < base || cold + 24 > base + MAX_IMAGE_SPAN {
+            return None;
+        }
+        let block = read_mem(cold, 24)?;
+        (0..14).find(|&k| matches!(block[k], 0x48 | 0x49) && (0xb8..=0xbf).contains(&block[k + 1])).map(|k| {
+            let mut id = [0u8; 8];
+            id.copy_from_slice(&block[k + 2..k + 10]);
+            u64::from_le_bytes(id)
+        })
+    }
+
+    /// Whether every native [`run_protect`] calls is the one expected (checked once).
+    fn natives_ok(base: usize) -> bool {
+        static OK: OnceLock<bool> = OnceLock::new();
+        *OK.get_or_init(|| {
+            let mut all = true;
+            for n in [PLAYER_PED_ID, SET_ENTITY_INVINCIBLE, FREEZE_ENTITY_POSITION] {
+                let found = handler_id(base, base + n.rva);
+                if found != Some(n.id) {
+                    tracing::warn!(native = n.name, found = ?found.map(|v| format!("{v:#x}")), "bench: native handler is not the one expected; protection off");
+                    all = false;
+                }
+            }
+            all
+        })
+    }
+
+    /// Calls the native `n` with `args`; its first result cells back.
+    ///
+    /// # Safety
+    /// [`natives_ok`] said the handler is this native's; on the game's update phase.
+    unsafe fn call_native(base: usize, n: Native, args: &[u64]) -> [u64; 4] {
+        let mut cells = [0u64; 16];
+        cells[..args.len()].copy_from_slice(args);
+        let mut ret = [0u64; 8];
+        let mut ctx = NativeContext { args: cells.as_mut_ptr(), ret: ret.as_mut_ptr(), argc: args.len() as i32, retc: 4 };
+        type Handler = unsafe extern "system" fn(*mut NativeContext);
+        // SAFETY: as the caller promises; the context and its cells live across the call.
+        unsafe { std::mem::transmute::<usize, Handler>(base + n.rva)(&mut ctx) };
+        [ret[0], ret[1], ret[2], ret[3]]
+    }
+
+    fn run_protect(base: usize, freeze: bool) -> Result<String, String> {
+        if base == 0 || !natives_ok(base) {
+            return Err("natives not verified".to_owned());
+        }
+        // SAFETY: verified handlers, called on the game's update phase (the runner's ops).
+        unsafe {
+            let r = call_native(base, PLAYER_PED_ID, &[]);
+            let ped = [r[0], r[1]];
+            if ped == [0, 0] {
+                return Err("no player ped".to_owned());
+            }
+            call_native(base, SET_ENTITY_INVINCIBLE, &[ped[0], ped[1], 1]);
+            call_native(base, FREEZE_ENTITY_POSITION, &[ped[0], ped[1], u64::from(freeze)]);
+        }
+        Ok(format!("invincible, position {}", if freeze { "frozen" } else { "free" }))
     }
 
     struct PendingOp {
@@ -1313,6 +1532,7 @@ mod title {
         let result = match pending.op {
             GameOp::Teleport { name, x, y, z, heading } => run_teleport(base, &name, x, y, z, heading),
             GameOp::Env { hour, minute, weather } => run_env(base, hour, minute, weather),
+            GameOp::Protect { freeze } => run_protect(base, freeze),
         };
         let _ = pending.done.send(result);
     }
@@ -1381,6 +1601,16 @@ mod title {
             parts.push(format!("weather={w} (locked)"));
         }
         Ok(parts.join(", "))
+    }
+
+    /// The player invincible with its position frozen at each spot ([`GameOp::Protect`]): the
+    /// runner moves it by matrix sets, and between them it fell (from the flights' height
+    /// it died at the next landing, the next stretch measured from a respawn).
+    fn protect(spot: &str) {
+        match run_on_game_thread(GameOp::Protect { freeze: true }, Duration::from_secs(5)) {
+            Ok(msg) => tracing::info!(spot, result = %msg, "BENCH_PROTECT"),
+            Err(why) => tracing::warn!(spot, why = %why, "BENCH_PROTECT_FAILED"),
+        }
     }
 
     fn run_on_game_thread(op: GameOp, timeout: Duration) -> Result<String, String> {
@@ -1753,6 +1983,11 @@ mod title {
                         }
                         Err(why) => tracing::warn!(spot = %name, why = %why, "BENCH_TELEPORT_FAILED"),
                     }
+                    protect(name);
+                    // The camera along the spot's heading, or the player's where none is given.
+                    if let Some(h) = heading.or_else(|| read_player_pose(base).map(|(p, _)| p.heading_deg)) {
+                        align_camera(name, h);
+                    }
                 }
                 Step::Glide {
                     name,
@@ -1822,8 +2057,12 @@ mod title {
                         },
                         Duration::from_secs(10),
                     );
+                    protect(name);
                     if *settle_s > 0.0 {
                         std::thread::sleep(Duration::from_secs_f64(*settle_s));
+                    }
+                    if let Some(h) = glide_heading {
+                        align_camera(name, h);
                     }
                     let duration = Duration::from_secs_f64(dur_s);
                     let started_at = Instant::now();
@@ -2013,6 +2252,17 @@ pub(crate) fn queue_point() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_alignment_turns_the_short_way_and_stops_near_the_target() {
+        assert_eq!(angle_diff(10.0, 350.0), 20.0);
+        assert_eq!(angle_diff(350.0, 10.0), -20.0);
+        assert_eq!(angle_diff(180.0, 0.0), 180.0);
+        assert_eq!(stick_for(1.0, 1.0), 0.0, "close enough: no input");
+        assert!(stick_for(90.0, 1.0) == 0.7 && stick_for(90.0, -1.0) == -0.7, "far: at most 0.7, by the stick's sign");
+        assert!((stick_for(3.0, 1.0) - 0.1).abs() < 1e-6, "near: at least enough to move");
+        assert!(stick_for(-10.0, 1.0) < 0.0);
+    }
 
     #[test]
     fn the_spike_route_glides_between_fixed_points_only() {
