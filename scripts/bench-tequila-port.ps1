@@ -11,7 +11,12 @@
                     and in the current tree, then for VICTORYX_HOST_MAX_WAVE 32 and 64 runs
                     `revive-runtime translate --jobs 8 <GamePath>` -Runs times. Reports wall-time
                     median and total emitted DXIL bytes, base vs head. -CountOps adds a
-                    case-sensitive substring count per op name over all dumped files.
+                    case-sensitive substring count per op name over all dumped files (of the
+                    binary containers: it counts declarations, not calls).
+                    -Disasm <dxc.exe> disassembles (`dxc -dumpbin`) a sample of -DisasmSample
+                    dumped files per wave, the same file names in base and head (the names both
+                    trees dumped, sorted, every k-th), and counts the lines that call
+                    `@dx.op.rawBufferLoad` and the dwords those calls load (their masks' bits).
 
   Numbers from this script are NOT gameplay numbers. Evidence classes:
   "synthetic micro-benchmark" (micro) and "offline translate" (translate).
@@ -30,11 +35,15 @@ param(
     [string]$BaseRef = 'main',
     [string]$Out = '',
     [string]$Profile = 'release',
-    [string[]]$CountOps = @()
+    [string[]]$CountOps = @(),
+    [string]$Disasm = '',
+    [int]$DisasmSample = 200
 )
 
 $ErrorActionPreference = 'Stop'
 if ($Runs -lt 1) { throw '-Runs must be at least 1.' }
+if ($Disasm -ne '' -and -not (Test-Path -LiteralPath $Disasm)) { throw "-Disasm '$Disasm' does not exist." }
+if ($DisasmSample -lt 1) { throw '-DisasmSample must be at least 1.' }
 
 $repo = (& git -C $PSScriptRoot rev-parse --show-toplevel).Trim()
 $runtimeDir = Join-Path $repo 'runtime'
@@ -170,6 +179,49 @@ function Invoke-Quiet([string]$exe, [string[]]$exeArgs) {
     finally { $ErrorActionPreference = $prev }
 }
 
+# The file names both dump directories hold, sorted (ordinal), every k-th: at most $count.
+function Get-DisasmSample([string]$baseDump, [string]$headDump, [int]$count) {
+    $headNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    foreach ($f in @(Get-ChildItem -LiteralPath $headDump -File -Filter '*.dxil')) { [void]$headNames.Add($f.Name) }
+    $both = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($f in @(Get-ChildItem -LiteralPath $baseDump -File -Filter '*.dxil')) {
+        if ($headNames.Contains($f.Name)) { $both.Add($f.Name) }
+    }
+    $names = $both.ToArray()
+    [Array]::Sort($names, [StringComparer]::Ordinal)
+    $step = [math]::Max(1, [math]::Floor($names.Count / $count))
+    $out = New-Object 'System.Collections.Generic.List[string]'
+    for ($i = 0; $i -lt $names.Count -and $out.Count -lt $count; $i += $step) { $out.Add($names[$i]) }
+    return , $out.ToArray()
+}
+
+# `dxc -dumpbin` of each sampled file: the lines that call `@dx.op.rawBufferLoad`, the dwords
+# they load (the bits of each call's mask, its `i8` argument) and the files dxc could not read.
+function Measure-RawLoads([string]$dump, [string[]]$names) {
+    $calls = 0; $dwords = 0; $failed = 0
+    foreach ($name in $names) {
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $lines = & $Disasm -dumpbin (Join-Path $dump $name) 2>$null
+            $code = $LASTEXITCODE
+        }
+        finally { $ErrorActionPreference = $prev }
+        if ($code -ne 0) { $failed++; continue }
+        foreach ($l in $lines) {
+            $t = "$l"
+            if ($t.Contains('call ') -and $t.Contains('@dx.op.rawBufferLoad')) {
+                $calls++
+                if ($t -match ',\s*i8\s+(-?\d+),\s*i32\s+-?\d+\)') {
+                    $mask = [int]$Matches[1] -band 0xF
+                    for ($b = 0; $b -lt 4; $b++) { if (($mask -shr $b) -band 1) { $dwords++ } }
+                }
+            }
+        }
+    }
+    return @{ calls = $calls; dwords = $dwords; failed = $failed; files = $names.Count }
+}
+
 function Measure-Translate([string]$exe, [int]$wave, [string]$game, [string]$tree) {
     $env:VICTORYX_HOST_MAX_WAVE = "$wave"
     $env:VICTORYX_EMIT_DUMP = $null
@@ -184,6 +236,7 @@ function Measure-Translate([string]$exe, [int]$wave, [string]$game, [string]$tre
     # One more run with the dump on, to count the emitted DXIL.
     $dump = Join-Path ([System.IO.Path]::GetTempPath()) ("revive-bench-dump-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $dump | Out-Null
+    $keep = $false
     try {
         $env:VICTORYX_EMIT_DUMP = $dump
         $code = Invoke-Quiet $exe @('translate', '--jobs', '8', '--list', $game)
@@ -201,12 +254,15 @@ function Measure-Translate([string]$exe, [int]$wave, [string]$game, [string]$tre
             }
             $ops[$op] = $n
         }
+        # (-Disasm: the caller samples both trees' dumps, then removes them.)
+        $keep = $Disasm -ne ''
     }
     finally {
         Remove-Item Env:VICTORYX_EMIT_DUMP -ErrorAction SilentlyContinue
-        Remove-Item -Recurse -Force -LiteralPath $dump -ErrorAction SilentlyContinue
+        if (-not $keep) { Remove-Item -Recurse -Force -LiteralPath $dump -ErrorAction SilentlyContinue }
     }
-    return @{ median = (Get-Median $times.ToArray()); bytes = [double]$bytes; files = $files.Count; ops = $ops }
+    $kept = if ($keep) { $dump } else { '' }
+    return @{ median = (Get-Median $times.ToArray()); bytes = [double]$bytes; files = $files.Count; ops = $ops; dump = $kept }
 }
 
 function Format-Delta([double]$base, [double]$head) {
@@ -247,12 +303,32 @@ function Invoke-Translate {
     try {
         foreach ($wave in 32, 64) {
             $b = Measure-Translate $baseExe $wave $GamePath "base"
-            $h = Measure-Translate $headExe $wave $GamePath "head"
+            $h = $null
+            try {
+                $h = Measure-Translate $headExe $wave $GamePath "head"
+                if ($Disasm -ne '') {
+                    $names = Get-DisasmSample $b.dump $h.dump $DisasmSample
+                    Write-Host "[translate] disassembling $($names.Count) file(s) per tree, wave $wave"
+                    $rb = Measure-RawLoads $b.dump $names
+                    $rh = Measure-RawLoads $h.dump $names
+                }
+            }
+            finally {
+                foreach ($d in @($b.dump, $(if ($null -ne $h) { $h.dump } else { '' }))) {
+                    if ($d -ne '') { Remove-Item -Recurse -Force -LiteralPath $d -ErrorAction SilentlyContinue }
+                }
+            }
             [void]$sb.AppendLine("| $wave | wall time median (s) | $(Format-Num $b.median) | $(Format-Num $h.median) | $(Format-Delta $b.median $h.median) |")
             [void]$sb.AppendLine("| $wave | DXIL bytes | $($b.bytes) | $($h.bytes) | $(Format-Delta $b.bytes $h.bytes) |")
             [void]$sb.AppendLine("| $wave | DXIL files | $($b.files) | $($h.files) | $(Format-Delta $b.files $h.files) |")
             foreach ($op in $CountOps) {
                 [void]$sb.AppendLine("| $wave | count of '$op' | $($b.ops[$op]) | $($h.ops[$op]) | $(Format-Delta $b.ops[$op] $h.ops[$op]) |")
+            }
+            if ($Disasm -ne '') {
+                $sample = "sample of $($rb.files) file(s)"
+                [void]$sb.AppendLine("| $wave | rawBufferLoad calls ($sample) | $($rb.calls) | $($rh.calls) | $(Format-Delta $rb.calls $rh.calls) |")
+                [void]$sb.AppendLine("| $wave | rawBufferLoad dwords ($sample) | $($rb.dwords) | $($rh.dwords) | $(Format-Delta $rb.dwords $rh.dwords) |")
+                [void]$sb.AppendLine("| $wave | files dxc could not read ($sample) | $($rb.failed) | $($rh.failed) | |")
             }
         }
     }
