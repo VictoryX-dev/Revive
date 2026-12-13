@@ -1819,16 +1819,46 @@ fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
 }
 
 /// `VICTORYX_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
+/// On a UMA host (`crate::host::uma_opt`) the default is [`DEFAULT_UMA_KEPT_MIPS_MB`]
+/// (shared memory the PC needs too); `none`, `off` or `unlimited` remove the
+/// cap there. Ported from neon-agi/tequila `3b383a4` (GPL-3.0-or-later).
+///
+/// Before the host exists `uma_opt()` cannot say, so nothing is decided or
+/// cached until it does.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(&cap) = CAP.get() {
+        return cap;
+    }
+    if crate::host::host_if_initialized().is_none() {
+        return effective_kept_cap(std::env::var("VICTORYX_KEPT_MIPS_MB").ok().as_deref(), false);
+    }
     *CAP.get_or_init(|| {
-        let cap = parse_kept_cap(std::env::var("VICTORYX_KEPT_MIPS_MB").ok().as_deref());
+        let uma = crate::host::uma_opt();
+        let cap = effective_kept_cap(std::env::var("VICTORYX_KEPT_MIPS_MB").ok().as_deref(), uma);
         if let Some(bytes) = cap {
-            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (VICTORYX_KEPT_MIPS_MB)");
+            tracing::info!(mb = bytes >> 20, uma, "kept mip levels: no more than this kept (VICTORYX_KEPT_MIPS_MB)");
         }
         cap
     })
 }
+
+/// The kept-mips cap for `value` (`VICTORYX_KEPT_MIPS_MB`): its megabytes,
+/// none for `none` / `off` / `unlimited`, else on UMA the default.
+fn effective_kept_cap(value: Option<&str>, uma: bool) -> Option<u64> {
+    if let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("unlimited") {
+            return None;
+        }
+        if let Some(cap) = parse_kept_cap(Some(raw)) {
+            return Some(cap);
+        }
+    }
+    uma.then_some(DEFAULT_UMA_KEPT_MIPS_MB << 20)
+}
+
+/// The kept-mips cap on a UMA host, in MiB.
+const DEFAULT_UMA_KEPT_MIPS_MB: u64 = 512;
 
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     let mb: u64 = value?.trim().parse().ok()?;
@@ -1837,7 +1867,7 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{effective_kept_cap, kept_limit, parse_kept_cap};
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -1866,6 +1896,20 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("0")), Some(0));
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+
+    #[test]
+    fn uma_defaults_to_512_mib_and_keywords_lift_it() {
+        assert_eq!(effective_kept_cap(None, true), Some(512 << 20));
+        assert_eq!(effective_kept_cap(None, false), None);
+        assert_eq!(effective_kept_cap(Some(""), true), Some(512 << 20));
+        assert_eq!(effective_kept_cap(Some("lots"), true), Some(512 << 20));
+        assert_eq!(effective_kept_cap(Some("none"), true), None);
+        assert_eq!(effective_kept_cap(Some(" Off "), true), None);
+        assert_eq!(effective_kept_cap(Some("UNLIMITED"), true), None);
+        assert_eq!(effective_kept_cap(Some("256"), true), Some(256 << 20));
+        assert_eq!(effective_kept_cap(Some("256"), false), Some(256 << 20));
+        assert_eq!(effective_kept_cap(Some("0"), true), Some(0));
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the

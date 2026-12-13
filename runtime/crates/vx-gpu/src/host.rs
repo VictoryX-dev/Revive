@@ -3723,6 +3723,14 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+/// [`SPARE_MOST`] on a UMA host (ported from neon-agi/tequila `3b383a4`,
+/// GPL-3.0-or-later).
+const SPARE_MOST_UMA: u64 = 64 << 20;
+
+/// The most bytes of spare chunks kept, on a UMA host or not.
+fn spare_most(uma: bool) -> u64 {
+    if uma { SPARE_MOST_UMA } else { SPARE_MOST }
+}
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -3833,7 +3841,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, spare_most(crate::host::uma_opt())) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -19260,5 +19268,16 @@ mod uma_tests {
         if super::host_if_initialized().is_none() {
             assert!(!uma_opt());
         }
+    }
+}
+
+#[cfg(test)]
+mod uma_size_tests {
+    use super::*;
+
+    #[test]
+    fn fewer_spare_scratch_bytes_on_uma_only() {
+        assert_eq!(spare_most(true), 64 << 20);
+        assert_eq!(spare_most(false), 128 << 20);
     }
 }

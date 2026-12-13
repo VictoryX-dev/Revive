@@ -313,13 +313,23 @@ fn query_alloc_info(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option
 pub(crate) const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
+/// The block on a UMA host, where the card's heaps are system memory the PC
+/// also needs (ported from neon-agi/tequila `3b383a4`, GPL-3.0-or-later).
+const BLOCK_UMA: u64 = 16 << 20;
 
-fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
+fn select_block_size(
+    override_mb: Option<&str>,
+    figures: Option<crate::cardmem::Figures>,
+    uma: bool,
+) -> u64 {
     if let Some(raw) = override_mb
         && let Ok(mb) = raw.trim().parse::<u64>()
         && (8..=256).contains(&mb)
     {
         return mb << 20;
+    }
+    if uma {
+        return BLOCK_UMA;
     }
     match figures {
         Some(f) if f.budget >= 6 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => {
@@ -361,7 +371,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     // Query budget before entering `OnceLock::get_or_init` to avoid any
     // re-entrancy through `cardmem::look() -> texheap::bytes()`.
     let override_mb = std::env::var("VICTORYX_TEX_BLOCK_MB").ok();
-    let block = select_block_size(override_mb.as_deref(), crate::cardmem::figures());
+    let block = select_block_size(override_mb.as_deref(), crate::cardmem::figures(), crate::host::uma_opt());
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -542,15 +552,20 @@ mod tests {
         let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 8 << 30 });
         let small = card(5 << 30, 0);
         let roomy = card(7 << 30, 1 << 30);
-        assert_eq!(select_block_size(None, None), BLOCK);
-        assert_eq!(select_block_size(None, small), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, roomy), BLOCK_STREAMING);
-        assert_eq!(select_block_size(None, card(7 << 30, 3 << 30)), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, card(6 << 30, 8 << 30)), BLOCK_COMPACT);
-        assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);
-        assert_eq!(select_block_size(Some("256"), small), 256 << 20);
-        assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
-        assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, None, false), BLOCK);
+        assert_eq!(select_block_size(None, small, false), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, roomy, false), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, card(7 << 30, 3 << 30), false), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, card(6 << 30, 8 << 30), false), BLOCK_COMPACT);
+        assert_eq!(select_block_size(Some(" 8 "), roomy, false), 8 << 20);
+        assert_eq!(select_block_size(Some("256"), small, false), 256 << 20);
+        assert_eq!(select_block_size(Some("7"), small, false), BLOCK_COMPACT);
+        assert_eq!(select_block_size(Some("257"), roomy, false), BLOCK_STREAMING);
+        // UMA: shared memory is the system's too, so blocks are small; an override still wins.
+        let big = Some(crate::cardmem::Figures { budget: 16 << 30, system: 16 << 30, used: 2 << 30 });
+        assert_eq!(select_block_size(None, big, true), 16 << 20);
+        assert_eq!(select_block_size(Some("64"), big, true), 64 << 20);
+        assert_eq!(select_block_size(None, big, false), BLOCK_STREAMING);
     }
 
     #[test]
