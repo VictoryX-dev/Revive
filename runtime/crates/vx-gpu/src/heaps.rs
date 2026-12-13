@@ -69,6 +69,14 @@ const STEP: u64 = 64 << 10;
 /// recreated between waves. Spares beyond the permanent 1 are released after
 /// [`UPLOAD_IDLE_RELEASE`] of inactivity.
 const UPLOAD_BURST_SPARES: usize = 3;
+/// [`UPLOAD_BURST_SPARES`] on a UMA host, where a warm heap is system memory
+/// (ported from neon-agi/tequila `3b383a4`, GPL-3.0-or-later).
+const UPLOAD_BURST_SPARES_UMA: usize = 1;
+
+/// The warm upload spares on a UMA host or not.
+fn upload_burst_spares(uma: bool) -> usize {
+    if uma { UPLOAD_BURST_SPARES_UMA } else { UPLOAD_BURST_SPARES }
+}
 const UPLOAD_IDLE_RELEASE: Duration = Duration::from_secs(5);
 
 /// Where a buffer's memory is and how it is reached.
@@ -154,7 +162,7 @@ fn release_heaps(kind: usize, released: Vec<Heap>, defer: bool) {
 /// keeps up to [`UPLOAD_BURST_SPARES`] while active, drops any excess beyond
 /// that immediately (oldest idle first), and drops extra spares beyond the
 /// permanent 1 once idle for at least [`UPLOAD_IDLE_RELEASE`].
-fn choose_upload_spares_to_release(mut empty: Vec<(usize, Instant)>, now: Instant) -> Vec<usize> {
+fn choose_upload_spares_to_release(mut empty: Vec<(usize, Instant)>, now: Instant, spares: usize) -> Vec<usize> {
     if empty.len() <= 1 {
         return Vec::new();
     }
@@ -167,7 +175,7 @@ fn choose_upload_spares_to_release(mut empty: Vec<(usize, Instant)>, now: Instan
         if remaining <= 1 {
             break;
         }
-        if remaining > UPLOAD_BURST_SPARES || now.saturating_duration_since(since) >= UPLOAD_IDLE_RELEASE {
+        if remaining > spares || now.saturating_duration_since(since) >= UPLOAD_IDLE_RELEASE {
             to_release.push(i);
             remaining -= 1;
         }
@@ -188,7 +196,7 @@ fn collect_expired_upload_spares(pool: &mut Pool, now: Instant) -> Vec<Heap> {
             h.empty().then(|| (i, h.idle_since.unwrap_or(now)))
         })
         .collect();
-    choose_upload_spares_to_release(empty, now)
+    choose_upload_spares_to_release(empty, now, upload_burst_spares(crate::host::uma_opt()))
         .into_iter()
         .filter_map(|i| pool.heaps[i].take())
         .collect()
@@ -621,16 +629,32 @@ mod tests {
         let t3 = t0 + Duration::from_secs(3);
 
         // Up to UPLOAD_BURST_SPARES (3) recent empties stay warm.
-        assert!(choose_upload_spares_to_release(vec![(0, t0), (1, t1), (2, t2)], t2).is_empty());
+        assert!(choose_upload_spares_to_release(vec![(0, t0), (1, t1), (2, t2)], t2, UPLOAD_BURST_SPARES).is_empty());
 
         // A 4th empty immediately trims the oldest idle spare (index 0).
-        assert_eq!(choose_upload_spares_to_release(vec![(2, t2), (0, t0), (3, t3), (1, t1)], t3), vec![0]);
+        assert_eq!(choose_upload_spares_to_release(vec![(2, t2), (0, t0), (3, t3), (1, t1)], t3, UPLOAD_BURST_SPARES), vec![0]);
 
         // After UPLOAD_IDLE_RELEASE, extra spares are released, keeping 1 permanent spare (the newest).
         let later = t2 + UPLOAD_IDLE_RELEASE;
-        assert_eq!(choose_upload_spares_to_release(vec![(0, t0), (1, t1), (2, t2)], later), vec![0, 1]);
+        assert_eq!(choose_upload_spares_to_release(vec![(0, t0), (1, t1), (2, t2)], later, UPLOAD_BURST_SPARES), vec![0, 1]);
 
         // A single empty spare is never released even after long idle.
-        assert!(choose_upload_spares_to_release(vec![(2, t2)], later + Duration::from_secs(60)).is_empty());
+        assert!(choose_upload_spares_to_release(vec![(2, t2)], later + Duration::from_secs(60), UPLOAD_BURST_SPARES).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod uma_size_tests {
+    use super::*;
+
+    #[test]
+    fn fewer_warm_upload_spares_on_uma_only() {
+        assert_eq!(upload_burst_spares(true), 1);
+        assert_eq!(upload_burst_spares(false), 3);
+        // With one warm spare, a second empty is released at once.
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(choose_upload_spares_to_release(vec![(0, t0), (1, t1)], t1, upload_burst_spares(true)), vec![0]);
+        assert!(choose_upload_spares_to_release(vec![(0, t0), (1, t1)], t1, upload_burst_spares(false)).is_empty());
     }
 }

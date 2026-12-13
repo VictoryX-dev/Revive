@@ -137,6 +137,14 @@ const CHUNK: u64 = 4 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
+/// [`UPLOAD`] on a UMA host (ported from neon-agi/tequila `3b383a4`,
+/// GPL-3.0-or-later).
+const UPLOAD_UMA: u64 = 16 << 20;
+
+/// The bytes of an upload buffer on a UMA host or not.
+fn upload_bytes(uma: bool) -> u64 {
+    if uma { UPLOAD_UMA } else { UPLOAD }
+}
 const OWN_UPLOAD: u64 = 8 << 20;
 /// The most upload bytes that wait for a submission before a making waits.
 const MOST: u64 = 256 << 20;
@@ -550,7 +558,7 @@ impl State {
             };
         }
         let len16 = len.next_multiple_of(16);
-        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > UPLOAD) {
+        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > upload_bytes(crate::host::uma_opt())) {
             match made {
                 Some(Made::Upload(a)) => self.upload.replace(a).map(Made::Upload),
                 _ => return Err(Want::Upload),
@@ -561,7 +569,7 @@ impl State {
         let a = self.upload.as_mut().ok_or(Want::Upload)?;
         let at = a.used;
         a.used += len16;
-        // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
+        // SAFETY: inside the upload buffer's mapping ([`upload_bytes`]).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
 }
@@ -593,7 +601,7 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Upload => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, upload_bytes(crate::host::uma_opt()))?;
             crate::host::name(&buffer, || "the pieces' upload memory".into());
             Made::Upload(Upload { buffer, data, used: 0 })
         }
@@ -1548,5 +1556,17 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod uma_size_tests {
+    use super::*;
+
+    #[test]
+    fn the_upload_buffer_is_smaller_on_uma_only() {
+        assert_eq!(upload_bytes(true), 16 << 20);
+        assert_eq!(upload_bytes(false), 32 << 20);
+        assert!(OWN_UPLOAD <= upload_bytes(true) / 2);
     }
 }

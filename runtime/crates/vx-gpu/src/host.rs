@@ -2228,6 +2228,50 @@ pub(crate) fn host_if_initialized() -> Option<&'static Host> {
     initialized(&HOST)
 }
 
+/// Whether UMA optimisations apply: a UMA adapter that is AMD, on native
+/// Windows, and not switched off with `VICTORYX_UMA=0`. Intel iGPUs and
+/// Proton/Steam Deck keep today's behaviour.
+pub(crate) fn uma_scope(uma: bool, amd: bool, wine: bool, off: bool) -> bool {
+    uma && amd && !wine && !off
+}
+
+/// Whether `VICTORYX_UMA` says off (`0`, `off`, `false`, `no`; trimmed, any
+/// case). There is no force-on value.
+pub(crate) fn parse_uma_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        ["0", "off", "false", "no"]
+            .iter()
+            .any(|w| v.eq_ignore_ascii_case(w))
+    })
+}
+
+/// Whether UMA optimisations are on for this run. False while no host
+/// exists (not cached then, so it never creates the D3D12 device); cached
+/// once it does. Ported from neon-agi/tequila 3b383a4 (GPL-3.0-or-later).
+pub(crate) fn uma_opt() -> bool {
+    static OPT: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = OPT.get() {
+        return on;
+    }
+    let Some(host) = host_if_initialized() else {
+        return false;
+    };
+    *OPT.get_or_init(|| {
+        let off = parse_uma_off(std::env::var("VICTORYX_UMA").ok().as_deref());
+        let on = uma_scope(host.is_uma(), host.is_amd(), on_wine(), off);
+        if on {
+            tracing::info!(
+                "UMA host: dedicated {} MB, shared {} MB, effective {} MB; UMA optimisations on (VICTORYX_UMA=0 turns them off)",
+                host.adapter_memory() >> 20,
+                host.adapter_shared_memory() >> 20,
+                host.effective_gpu_memory() >> 20
+            );
+        }
+        on
+    })
+}
+
 /// Whether the host adapter is a unified memory architecture (UMA / APU),
 /// queried without initializing the host if it is not yet created.
 pub(crate) fn is_uma_if_ready() -> bool {
@@ -3679,6 +3723,14 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+/// [`SPARE_MOST`] on a UMA host (ported from neon-agi/tequila `3b383a4`,
+/// GPL-3.0-or-later).
+const SPARE_MOST_UMA: u64 = 64 << 20;
+
+/// The most bytes of spare chunks kept, on a UMA host or not.
+fn spare_most(uma: bool) -> u64 {
+    if uma { SPARE_MOST_UMA } else { SPARE_MOST }
+}
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -3789,7 +3841,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, spare_most(crate::host::uma_opt())) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -16811,6 +16863,31 @@ impl Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
+    /// Whether the host adapter is a unified memory architecture (cached).
+    pub(crate) fn is_uma(&self) -> bool {
+        is_uma_if_ready()
+    }
+
+    /// The host adapter's shared system memory in bytes
+    /// (`SharedSystemMemory`), or 0 where it cannot be asked.
+    pub(crate) fn adapter_shared_memory(&self) -> u64 {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map_or(0, |d| d.SharedSystemMemory as u64)
+    }
+
+    /// Memory the GPU can use: dedicated plus half the shared memory on a
+    /// UMA host, otherwise dedicated. Ported from neon-agi/tequila 3b383a4.
+    pub(crate) fn effective_gpu_memory(&self) -> u64 {
+        let dedicated = self.adapter_memory();
+        if self.is_uma() {
+            dedicated + self.adapter_shared_memory() / 2
+        } else {
+            dedicated
+        }
+    }
+
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
@@ -19159,5 +19236,48 @@ mod pack2_runtime_tests {
                 ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
             ],
         );
+    }
+}
+
+#[cfg(test)]
+mod uma_tests {
+    use super::{parse_uma_off, uma_opt, uma_scope};
+
+    #[test]
+    fn scope_needs_uma_amd_native_and_not_switched_off() {
+        assert!(uma_scope(true, true, false, false));
+        assert!(!uma_scope(false, true, false, false)); // discrete AMD
+        assert!(!uma_scope(true, false, false, false)); // Intel iGPU
+        assert!(!uma_scope(true, true, true, false)); // APU under Wine
+        assert!(!uma_scope(true, true, false, true)); // VICTORYX_UMA=0
+    }
+
+    #[test]
+    fn off_words() {
+        assert!(parse_uma_off(Some("0")));
+        assert!(parse_uma_off(Some(" off ")));
+        assert!(parse_uma_off(Some("FALSE")));
+        assert!(parse_uma_off(Some("No")));
+        assert!(!parse_uma_off(Some("1")));
+        assert!(!parse_uma_off(Some("")));
+        assert!(!parse_uma_off(None));
+    }
+
+    #[test]
+    fn false_while_no_host_exists() {
+        if super::host_if_initialized().is_none() {
+            assert!(!uma_opt());
+        }
+    }
+}
+
+#[cfg(test)]
+mod uma_size_tests {
+    use super::*;
+
+    #[test]
+    fn fewer_spare_scratch_bytes_on_uma_only() {
+        assert_eq!(spare_most(true), 64 << 20);
+        assert_eq!(spare_most(false), 128 << 20);
     }
 }
