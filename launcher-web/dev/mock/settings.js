@@ -1,0 +1,92 @@
+// Mock data for the Settings page's commands (src/commands/settings.rs): the same shape as the
+// Rust view, a few rows per category.
+import { shellState } from './shell.js';
+
+const o = (v, label) => ({ v, label });
+const marks = (changed = false, unsaved = false, restart = true) => ({ changed, unsaved, restart });
+const r = (key, title, help, control, extra = {}) => ({ key, title, help, tip: help, marks: marks(), control, rec: null, ...extra });
+
+const cats = [
+  { name: 'Display', icon: 'monitor', about: 'The window, the size the game draws at, and the frame-rate cap.', main: [
+    r('o:window', 'Window at the start', 'A window, borderless or fullscreen. Alt+Enter switches it in the game.', { type: 'select', value: 'fullscreen', options: [o('game', 'Game menu (F10)'), o('windowed', 'Windowed'), o('borderless', 'Borderless'), o('fullscreen', 'Fullscreen')] }, { marks: marks(true) }),
+    r('g:resolution', 'Resolution', 'The size the game draws at. Higher is sharper, but slower.', { type: 'select', value: 'default', options: [o('default', 'Auto (screen)'), o('1920x1080', '1920x1080'), o('2560x1440', '2560x1440'), o('3840x2160', '3840x2160')] }),
+    r('o:frame_rate', 'Frame-rate cap', 'Highest frames per second. A steady cap feels smoother than a high one.', { type: 'select', value: '60', options: [o('0', 'Game menu (F10)'), o('30', '30 fps'), o('60', '60 fps (recommended)'), o('120', '120 fps')] }),
+    r('s:stretch', 'Picture shape', 'Stretch the picture to fill the window instead of keeping its shape.', { type: 'seg', value: '0', options: [o('0', 'Keep'), o('1', 'Stretch')] }),
+  ], more: [
+    r('g:exposure', 'Brightness (exposure)', 'Makes the whole picture brighter or darker.', { type: 'slider', value: 'default', options: [o('default', 'Auto'), o('-1', '-1'), o('-0.5', '-0.5'), o('0.5', '+0.5'), o('1', '+1')] }),
+    r('g:sync_interval', 'Wait for the screen (V-Sync)', 'Waits for the screen\'s refresh. Only used with no frame-rate cap.', { type: 'seg', value: 'default', options: [o('default', 'Auto'), o('0', 'Off'), o('1', 'On')] }),
+  ], more_changed: 0 },
+  { name: 'Upscaling & frames', icon: 'spark', about: 'How the picture is drawn and scaled up, and frames made between real ones.', main: [
+    r('g:upscaler', 'Upscaler', 'Draws smaller, then scales up sharply: more FPS, slightly softer.', { type: 'seg', value: 'fsr', options: [o('default', 'Auto'), o('off', 'Off'), o('fsr', 'FSR'), o('dittosr', 'DittoSR')] }, { marks: marks(true, true) }),
+    r('g:upscaler_mode', 'Upscaling quality', 'Quality is sharper; Balanced and Performance give more FPS.', { type: 'select', value: 'native', options: [o('default', 'Auto (quality)'), o('native', 'Native'), o('quality', 'Quality'), o('balanced', 'Balanced'), o('performance', 'Performance')] }, { marks: marks(true), rec: { label: 'Quality', value: 'quality' } }),
+    r('g:upscaler_sharpening', 'Sharpening', 'Crispness after upscaling. Too much looks grainy.', { type: 'slider', value: '0.2', options: [o('default', 'Auto'), o('0', '0'), o('0.2', '0.2'), o('0.4', '0.4'), o('0.6', '0.6')] }),
+    r('g:frame_generation', 'Frame generation', 'Adds frames between real ones: smoother, a little more input delay.', { type: 'seg', value: '2x', options: [o('default', 'Auto'), o('off', 'Off'), o('2x', '2x')] }, { marks: marks(true) }),
+  ], more: [], more_changed: 0 },
+  { name: 'World & detail', icon: 'layers', about: 'What the game draws: the console it targets and its textures.', main: [
+    r('o:console', 'Console', 'Which console the game thinks it runs on. Auto picks by your card\'s memory.', { type: 'seg', value: 'series-x', options: [o('auto', 'Auto'), o('series-x', 'Series X'), o('series-s', 'Series S')] }, { marks: marks(true), rec: { label: 'Auto', value: 'auto' } }),
+  ], more: [], more_changed: 0, untested: true },
+  { name: 'Performance', icon: 'gauge', about: 'Memory budgets and the checks at the start.', main: [
+    r('o:stream_budget', 'Stream budget', 'Memory for streamed textures. Auto suits your card; lower only if textures stall.', { type: 'budget', value: 'auto', mb: 2000, min: 500, max: 6236, options: [o('auto', 'Auto'), o('custom', 'Custom')] }),
+  ], more: [], more_changed: 0 },
+  { name: 'Performance overlay', icon: 'chart', about: 'The FPS and frame-time overlay (F9 in the game).', main: [
+    r('o:perf_overlay', 'FPS overlay at start', 'Shows FPS and frame times from the start. F9 shows or hides it in the game.', { type: 'seg', value: 'game', options: [o('game', 'Game menu'), o('on', 'On'), o('off', 'Off')] }),
+  ], more: [], more_changed: 0, hud: true },
+  { name: 'Controls', icon: 'pad', about: 'Pads, button pictures and the DualSense\'s extras.', main: [
+    r('o:ds_triggers', 'DualSense triggers', 'Trigger resistance and rumble on a DualSense, over USB and Bluetooth.', { type: 'seg', value: 'on', options: [o('game', 'Game menu'), o('on', 'On'), o('off', 'Off')] }),
+  ], more: [], more_changed: 0 },
+  { name: 'In-game menu', icon: 'menu', about: 'The menu over the game (F10): its look and language.', main: [
+    r('s:style', 'Menu look', 'ReVIve\'s look or the classic panel for the F10 menu.', { type: 'seg', value: 'new', options: [o('new', 'ReVIve'), o('classic', 'Classic')] }, { marks: marks(false, false, false) }),
+  ], more: [], more_changed: 0 },
+  { name: 'Launcher & look', icon: 'window', about: 'What this launcher does at the start of the game, and how it looks.', main: [
+    r('o:intro', 'Play the intro video', 'Off goes straight to the game.', { type: 'toggle', value: false }),
+    r('o:trainer', 'Controller in mod menus', 'Mod menus get controller support. On by default.', { type: 'toggle', value: true }),
+    r('o:all_cards', 'Show every card maker\'s options', 'Also shows options only other makers\' cards use (DLSS, Reflex, Anti-Lag 2).', { type: 'toggle', value: false }, { marks: marks(false, false, false) }),
+    r('o:plain_background', 'Plain background', 'A plain dark window instead of the picture and the glass panels.', { type: 'toggle', value: false }, { marks: marks(false, false, false) }),
+  ], more: [], more_changed: 0 },
+];
+cats.forEach((c) => { c.changes = [...c.main, ...c.more].filter((x) => x.marks.changed).length; });
+
+const hud = {
+  path: 'C:\\Users\\you\\AppData\\Local\\VictoryX\\game\\data\\7952987A\\menu_style.ini',
+  custom: false,
+  preview: { x: 15, y: 15, w: 272, h: 230, accent: '#ff1a27', opacity: 0.9, bar: false, anchor: 'top-left', header: true, accent_bar: true, widgets: ['FPS', 'Frame time', '1% low', 'Graph', 'VRAM'] },
+  rows: [
+    { key: 'h:hud_preset', title: 'Preset', help: 'What the HUD shows. Shift+F9 goes through the presets while playing.', marks: {}, core: true, kind: 'choice', value: 'standard', default: 'standard', options: [o('minimal', 'Minimal: FPS only, small'), o('standard', 'Standard: key metrics and the frame-time graph (default)'), o('detailed', 'Detailed: everything'), o('custom', 'Custom: your own list')] },
+    { key: 'h:hud_scale', title: 'Size', help: 'How large the HUD and its letters are.', marks: {}, core: true, kind: 'number', value: '100', default: '100', unit: '%', min: 50, max: 200 },
+    { key: 'h:hud_accent', title: 'Accent colour', help: 'The accent bar, the header and the graph\'s target line.', marks: {}, core: false, kind: 'accent', value: 'auto', color: '#ff1a27', options: [o('auto', 'the theme\'s own (default)'), o('red', 'red'), o('amber', 'amber'), o('cyan', 'cyan')] },
+    { key: 'h:hud_header', title: 'Header', help: 'The REVIVE header with the preset\'s name over the panel.', marks: {}, core: false, kind: 'switch', value: '1', default: '1' },
+  ],
+};
+
+const view = () => ({
+  dirty: shellState.unsaved > 0, running: shellState.running,
+  profiles: { recommended: 'Quality', matching: null, base: 'Quality', differ: 2, items: [
+    { name: 'Quality', desc: 'The best picture with a good frame rate: Ultra Quality upscaling, light sharpening, no frame generation.' },
+    { name: 'Performance', desc: 'More frames per second: upscaling quality by your card and screen, console and memory on auto, 60 fps.' }] },
+  categories: cats, total_changes: cats.reduce((n, c) => n + c.changes, 0), hud,
+});
+
+function find(key) {
+  for (const c of cats) for (const x of [...c.main, ...c.more]) if (x.key === key) return x;
+  return null;
+}
+
+export default {
+  settings_view: view,
+  search_index: () => cats.flatMap((c, i) => [...c.main.map((x) => [x, false]), ...c.more.map((x) => [x, true])].map(([x, more]) => ({ key: x.key, cat: i, where: c.name, more, title: x.title, help: x.help, words: x.help }))),
+  set_setting: ({ key, value }) => {
+    const x = find(key);
+    if (x) {
+      if (x.control.type === 'toggle') x.control.value = value === 'true';
+      else x.control.value = value;
+      if (key === 'o:plain_background') shellState.plain_background = value === 'true';
+      if (key.startsWith('g:') || key.startsWith('s:')) { x.marks.unsaved = true; shellState.unsaved += 1; }
+    }
+    return view();
+  },
+  apply_profile: ({ name }, m) => { m.toast(`Recommended for this PC: 3 game settings changed (see Game settings); saved at the next Play. (${name})`); shellState.unsaved = 3; return view(); },
+  revert_settings: () => { shellState.unsaved = 0; return view(); },
+  reset_all_settings: (_, m) => { m.toast('Every setting is back to its default. Press Save to write the game settings.'); return view(); },
+  export_settings: (_, m) => { m.toast('Settings exported to C:\\Users\\you\\revive-settings.toml.'); return view(); },
+  import_settings: () => view(),
+};

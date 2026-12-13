@@ -5,15 +5,20 @@
 //! keys. The page itself (categories, search, profiles) is `app/settings_page.rs`; this module
 //! keeps the values and draws one row per option.
 
+// The web launcher (launcher-web) compiles this file without its egui rows (`--cfg revive_web`).
+#![cfg_attr(revive_web, allow(dead_code, unused_imports))]
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+#[cfg(not(revive_web))]
 use eframe::egui::{self, Color32};
 
 use crate::gamesettings::{
     self, Ini, SETTINGS, START_OPTIONS, Setting, StartOption, When, default_meaning, parse_value, section,
 };
+#[cfg(not(revive_web))]
 use crate::theme::{self, MUTED, RowMarks, WHITE, YELLOW};
 
 fn modified(p: &Path) -> Option<SystemTime> {
@@ -145,7 +150,7 @@ pub fn pretty_choice(text: &str) -> String {
 }
 
 /// Friendly "Auto (...)" label when a setting is left at default.
-fn auto_label(s: &Setting) -> String {
+pub(crate) fn auto_label(s: &Setting) -> String {
     let meaning = default_meaning(s);
     if meaning == "the title's own" {
         "Auto (game's own)".to_owned()
@@ -157,25 +162,25 @@ fn auto_label(s: &Setting) -> String {
 }
 
 /// Options shown as a stepped slider.
-const SLIDER_KEYS: &[&str] = &["upscaler_sharpening", "exposure", "hud_scale"];
+pub(crate) const SLIDER_KEYS: &[&str] = &["upscaler_sharpening", "exposure", "hud_scale"];
 
-fn setting(key: &str) -> Option<&'static Setting> {
+pub(crate) fn setting(key: &str) -> Option<&'static Setting> {
     SETTINGS.iter().find(|s| s.key == key)
 }
 
-fn start_option(key: &str) -> Option<&'static StartOption> {
+pub(crate) fn start_option(key: &str) -> Option<&'static StartOption> {
     START_OPTIONS.iter().find(|o| o.key == key)
 }
 
 #[derive(Default)]
 pub struct GamePage {
     loaded: Option<(PathBuf, Option<SystemTime>, Option<SystemTime>)>,
-    settings: Ini,
-    menu: Ini,
+    pub(crate) settings: Ini,
+    pub(crate) menu: Ini,
     /// Unsaved: settings key -> its value text (`default` or a choice's text).
-    pending: BTreeMap<&'static str, String>,
+    pub(crate) pending: BTreeMap<&'static str, String>,
     /// Unsaved: start option (or HUD option) key -> its value.
-    pending_start: BTreeMap<&'static str, String>,
+    pub(crate) pending_start: BTreeMap<&'static str, String>,
     /// `--screenshot --dialog combo`: this setting's drop-down opened, to see its list.
     pub shot_open: Option<&'static str>,
     /// The card's PCI vendor: the other makers' options are hidden.
@@ -209,7 +214,7 @@ impl GamePage {
         self.value(key)
     }
 
-    fn value(&self, key: &str) -> String {
+    pub(crate) fn value(&self, key: &str) -> String {
         self.pending
             .get(key)
             .cloned()
@@ -255,7 +260,7 @@ impl GamePage {
     }
 
     /// Whether this card's maker has `key` (with `choice`, or "" for the option itself).
-    fn offered(&self, key: &str, choice: &str) -> bool {
+    pub(crate) fn offered(&self, key: &str, choice: &str) -> bool {
         self.all_cards
             || self.vendor == 0
             || !ONE_MAKER
@@ -266,7 +271,7 @@ impl GamePage {
     /// Keeps the upscaler and frame generation agreeing after `key` changed: no frame generation
     /// without an upscaler; frame generation turns the upscaler on (its own maker's for DLSS or
     /// FSR, else the card's). The note for the foot, when something else changed.
-    fn agree(&mut self, key: &str) -> Option<String> {
+    pub(crate) fn agree(&mut self, key: &str) -> Option<String> {
         let up = self.value("upscaler");
         let fg = self.value("frame_generation");
         let up_off = up == "off" || up == "default";
@@ -293,7 +298,7 @@ impl GamePage {
         None
     }
 
-    fn set_pending(&mut self, key: &str, value: &str) {
+    pub(crate) fn set_pending(&mut self, key: &str, value: &str) {
         if let Some(s) = setting(key) {
             let in_file = self.settings.get(key).unwrap_or("default").to_owned();
             if parse_value(s, value) == parse_value(s, &in_file) {
@@ -451,7 +456,7 @@ impl GamePage {
             .is_some_and(|v| fixed.first(v).is_some())
     }
 
-    fn start_now(&self, o: &StartOption) -> String {
+    pub(crate) fn start_now(&self, o: &StartOption) -> String {
         self.pending_start
             .get(o.key)
             .cloned()
@@ -525,6 +530,7 @@ impl GamePage {
     }
 
     /// The performance HUD's controls: live preview, preset, and its options.
+    #[cfg(not(revive_web))]
     pub fn hud_page(&mut self, ui: &mut egui::Ui, data: &Path) {
         self.refresh(data);
         let path = gamesettings::menu_path(data).display().to_string();
@@ -533,6 +539,7 @@ impl GamePage {
 
     /// One setting's row. `rec`: the value recommended for this PC (offered when the row's is
     /// another). Whether it was shown (not when it is not offered for this card).
+    #[cfg(not(revive_web))]
     pub fn game_row(&mut self, ui: &mut egui::Ui, key: &str, rec: Option<&str>) -> bool {
         let Some(s) = setting(key) else { return false };
         if !self.game_visible(key) {
@@ -658,6 +665,7 @@ impl GamePage {
     }
 
     /// One start option's row. Whether it was shown.
+    #[cfg(not(revive_web))]
     pub fn start_row(&mut self, ui: &mut egui::Ui, key: &str) -> bool {
         let Some(o) = start_option(key) else { return false };
         if !self.start_visible(key) {
@@ -735,6 +743,7 @@ impl GamePage {
 }
 
 /// A setting row for the HUD page (`hud.rs`): [`theme::pref_row`] with its unsaved mark.
+#[cfg(not(revive_web))]
 pub(crate) fn menu_row(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -752,6 +761,7 @@ pub(crate) fn menu_row(
 }
 
 /// A clean collapsible card used for progressive disclosure in Game Settings and HUD.
+#[cfg(not(revive_web))]
 pub(crate) fn collapsible_card(
     ui: &mut egui::Ui,
     id_salt: &str,

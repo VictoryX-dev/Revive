@@ -51,3 +51,7 @@ opt-level = 3
 lto = "thin"
 codegen-units = 4
 strip = true
+
+# launcher-web compiles gamepage.rs and hud.rs with `--cfg revive_web` (without their egui view).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(revive_web)"] }

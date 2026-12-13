@@ -1,0 +1,329 @@
+/* Project ReVIve launcher: the tokens and the shared components (glass cards, rows, buttons,
+   toggles, segmented controls, selects, badges, toasts, skeletons). Pages use these classes;
+   their own look goes in pages/<page>.css. See CONTRACT.md for the list. */
+
+:root {
+  color-scheme: dark;
+  --bg: #0b0b0c;
+  --ink: #0b0b0c;
+  --red: #ff1a27;
+  --red-deep: #b3101a;
+  --red-glow: rgba(255, 26, 39, 0.55);
+  --white: #f5f5f7;
+  --text: #e9e9ee;
+  --muted: #a6a6b0;
+  --faint: #6c6c76;
+  --lilac: #cfcbe0;
+  --green: #3ddc84;
+  --yellow: #ffc940;
+  --orange: #ff8c42;
+  --line: rgba(255, 255, 255, 0.09);
+  --line-soft: rgba(255, 255, 255, 0.055);
+  --glass: rgba(16, 16, 20, 0.46);
+  --glass-strong: rgba(12, 12, 15, 0.66);
+  --blur: 22px;
+  --sat: 165%;
+  --radius: 8px;
+  --radius-sm: 5px;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-semi: "Segoe UI Variable Text Semibold", "Segoe UI Semibold", "Segoe UI", system-ui, sans-serif;
+  --font-brand: "Bahnschrift", "Segoe UI", sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", monospace;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); overflow: hidden; }
+body { font: 13.5px/1.45 var(--font); -webkit-font-smoothing: antialiased; user-select: none; cursor: default; }
+input, textarea, select, button { font: inherit; color: inherit; }
+::selection { background: rgba(255, 26, 39, 0.45); }
+.selectable, input, textarea, .log { user-select: text; }
+b, strong, .semi { font-family: var(--font-semi); font-weight: 600; }
+a { color: inherit; }
+[hidden] { display: none !important; }
+
+/* Scrollbars: thin, light handle in a gutter of its own. */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.16); border: 3px solid transparent; background-clip: padding-box; border-radius: 6px; }
+::-webkit-scrollbar-thumb:hover { background-color: rgba(255, 255, 255, 0.3); }
+
+/* ---- Type ------------------------------------------------------------------------------- */
+.h1 { font: 600 30px/1.15 var(--font-semi); color: var(--white); margin: 0; letter-spacing: -0.01em; }
+.h2 { font: 600 17px/1.3 var(--font-semi); color: var(--white); margin: 0; }
+.h3 { font: 600 14.5px/1.3 var(--font-semi); color: var(--white); margin: 0; }
+.sub { color: var(--muted); font-size: 12.8px; margin: 2px 0 0; }
+.muted { color: var(--muted); }
+.faint { color: var(--faint); }
+.lilac { color: var(--lilac); }
+.ok { color: var(--green); } .warn { color: var(--yellow); } .attn { color: var(--orange); } .err { color: var(--red); }
+.mono { font-family: var(--font-mono); font-size: 12px; }
+.eyebrow { font: 600 10.5px/1 var(--font-semi); letter-spacing: 0.16em; text-transform: uppercase; color: var(--faint); }
+.info-line { display: flex; gap: 8px; align-items: flex-start; color: var(--lilac); margin: 6px 0 0; font-size: 13px; }
+.info-line svg { flex: none; margin-top: 2px; opacity: 0.85; }
+.info-line.attn { color: var(--orange); }
+
+/* ---- Glass ------------------------------------------------------------------------------ */
+/* .glass: a liquid-glass panel over the picture: backdrop blur and saturation, a thin light edge
+   (brighter at the top), an inner sheen, a soft shadow, and a cursor-following highlight
+   (--mx/--my set by fx.js). */
+.glass {
+  position: relative;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.075) 0%, rgba(255, 255, 255, 0.018) 38%, rgba(255, 255, 255, 0) 100%),
+    var(--glass);
+  -webkit-backdrop-filter: blur(var(--blur)) saturate(var(--sat));
+  backdrop-filter: blur(var(--blur)) saturate(var(--sat));
+  border: 1px solid var(--line);
+  border-top-color: rgba(255, 255, 255, 0.2);
+  border-radius: var(--radius);
+  box-shadow:
+    0 24px 60px -28px rgba(0, 0, 0, 0.85),
+    0 2px 10px -4px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.015);
+  isolation: isolate;
+}
+.glass::after {
+  content: "";
+  position: absolute; inset: -1px;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(380px circle at var(--mx, -999px) var(--my, -999px), rgba(255, 255, 255, 0.085), transparent 42%);
+  opacity: 0;
+  transition: opacity 0.35s var(--ease);
+  z-index: 0;
+}
+.glass.lit::after { opacity: 1; }
+.glass > * { position: relative; z-index: 1; }
+
+/* A card: a glass panel with padding; .accent puts the red bar on its top edge. */
+.card { padding: 20px 22px; }
+.card.tight { padding: 14px 16px; }
+.card.accent::before {
+  content: "";
+  position: absolute; left: 14px; top: -1px;
+  width: 68px; height: 2px;
+  background: var(--red);
+  box-shadow: 0 0 12px 1px var(--red-glow);
+  border-radius: 2px;
+  z-index: 2;
+}
+.card-head { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.card-head .grow { flex: 1; min-width: 0; }
+.icon-tile {
+  width: 38px; height: 38px; flex: none; display: grid; place-items: center;
+  background: rgba(255, 26, 39, 0.12); border: 1px solid rgba(255, 26, 39, 0.38);
+  border-radius: var(--radius-sm); color: var(--red);
+}
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+@media (max-width: 1180px) { .grid2.collapse { grid-template-columns: 1fr; } }
+.stack { display: flex; flex-direction: column; gap: 16px; }
+.hstack { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.spacer { flex: 1; }
+.divider { height: 1px; background: var(--line-soft); margin: 12px 0; border: 0; }
+
+/* ---- Rows (one setting: title, one line of what it does, marks, its control) ------------- */
+.row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 18px; align-items: center;
+  padding: 13px 10px; margin: 0 -10px; border-bottom: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm); transition: background 0.2s;
+}
+.row:last-child { border-bottom: 0; }
+.row:hover { background: rgba(255, 255, 255, 0.025); }
+.row-title { font: 600 14px/1.3 var(--font-semi); color: var(--white); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.row-help { color: var(--muted); font-size: 12.6px; margin-top: 2px; }
+.row-ctl { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.row-rec { grid-column: 2; justify-self: end; font-size: 12px; color: var(--muted); }
+.row-rec b { color: var(--white); }
+.row-rec button { margin-left: 6px; }
+.row.flash { animation: flash 2.2s var(--ease); }
+@keyframes flash { 0%, 30% { box-shadow: inset 0 0 0 1.5px var(--red), 0 0 24px -6px var(--red-glow); background: rgba(255, 26, 39, 0.07); } 100% { box-shadow: inset 0 0 0 1.5px transparent; } }
+/* Marks: changed from the default (red square), unsaved (yellow), applies at the next start. */
+.mark { display: inline-flex; align-items: center; gap: 4px; font: 600 10.5px/1 var(--font-semi); letter-spacing: 0.04em; padding: 3px 6px; border-radius: 3px; }
+.mark.changed { width: 7px; height: 7px; padding: 0; background: var(--red); border-radius: 1px; box-shadow: 0 0 8px var(--red-glow); }
+.mark.unsaved { color: var(--yellow); background: rgba(255, 201, 64, 0.1); border: 1px solid rgba(255, 201, 64, 0.35); }
+.mark.restart { color: var(--faint); border: 1px solid var(--line); }
+
+/* ---- Buttons ---------------------------------------------------------------------------- */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  height: 34px; padding: 0 15px; border-radius: var(--radius-sm);
+  font: 600 13px/1 var(--font-semi); color: var(--white); white-space: nowrap;
+  background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.12); border-top-color: rgba(255, 255, 255, 0.2);
+  cursor: pointer; transition: background 0.18s, border-color 0.18s, transform 0.12s, box-shadow 0.25s, color 0.18s;
+  position: relative; overflow: hidden;
+}
+.btn:hover { background: rgba(255, 255, 255, 0.11); border-color: rgba(255, 255, 255, 0.22); }
+.btn:active { transform: translateY(1px) scale(0.985); }
+.btn:disabled, .btn.disabled { opacity: 0.42; cursor: not-allowed; transform: none; }
+.btn.sm { height: 27px; padding: 0 10px; font-size: 12px; }
+/* Primary: white, red under the pointer, with a glow. */
+.btn.primary { background: var(--white); color: var(--ink); border-color: transparent; }
+.btn.primary:hover:not(:disabled) { background: var(--red); color: #fff; box-shadow: 0 6px 26px -6px var(--red-glow); }
+/* Slant: the brand's leaning accent (primary actions). */
+.btn.slant { clip-path: polygon(9px 0, 100% 0, calc(100% - 9px) 100%, 0 100%); padding: 0 22px; border: 0; background: var(--white); color: var(--ink); border-radius: 0; }
+.btn.slant:hover:not(:disabled) { background: var(--red); color: #fff; }
+.btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
+.btn.ghost:hover { color: var(--white); background: rgba(255, 255, 255, 0.06); }
+.btn.danger { color: #ff6b73; border-color: rgba(255, 26, 39, 0.4); background: rgba(255, 26, 39, 0.08); }
+.btn.danger:hover { background: rgba(255, 26, 39, 0.18); color: #fff; }
+.link { background: none; border: 0; padding: 0; color: var(--muted); font: 600 12.5px var(--font-semi); cursor: pointer; transition: color 0.15s; }
+.link:hover { color: var(--white); }
+.link.red { color: var(--red); }
+.link.red:hover { color: #ff5b64; text-shadow: 0 0 12px var(--red-glow); }
+.ripple { position: absolute; border-radius: 50%; pointer-events: none; background: rgba(255, 255, 255, 0.45); transform: scale(0); animation: ripple 0.6s var(--ease) forwards; }
+@keyframes ripple { to { transform: scale(1); opacity: 0; } }
+
+/* ---- Toggle (animated switch) ----------------------------------------------------------- */
+.toggle {
+  width: 42px; height: 24px; flex: none; position: relative; border-radius: 12px; border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08); cursor: pointer; padding: 0; transition: background 0.3s var(--ease), border-color 0.3s, box-shadow 0.3s;
+}
+.toggle::after {
+  content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%;
+  background: #d8d8de; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5); transition: transform 0.35s var(--ease), background 0.3s, width 0.2s;
+}
+.toggle:active::after { width: 20px; }
+.toggle[aria-checked="true"] { background: var(--red); border-color: rgba(255, 120, 126, 0.6); box-shadow: 0 0 16px -3px var(--red-glow); }
+.toggle[aria-checked="true"]::after { transform: translateX(18px); background: #fff; }
+.toggle[aria-checked="true"]:active::after { transform: translateX(14px); }
+.toggle:disabled { opacity: 0.35; cursor: not-allowed; }
+
+/* ---- Segmented control (the active choice slides) ---------------------------------------- */
+.seg {
+  display: inline-flex; position: relative; padding: 3px; gap: 2px; border-radius: 7px;
+  background: rgba(0, 0, 0, 0.32); border: 1px solid rgba(255, 255, 255, 0.09);
+}
+.seg button {
+  position: relative; z-index: 1; height: 28px; padding: 0 13px; border: 0; background: none; border-radius: 5px;
+  color: var(--muted); font: 600 12.5px/1 var(--font-semi); cursor: pointer; transition: color 0.25s; white-space: nowrap;
+}
+.seg button:hover { color: var(--white); }
+.seg button[aria-pressed="true"] { color: var(--ink); }
+.seg-ind {
+  position: absolute; z-index: 0; top: 3px; bottom: 3px; left: 0; width: 0; border-radius: 5px;
+  background: linear-gradient(180deg, #ffffff, #e4e4ea); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+  transition: transform 0.38s var(--ease), width 0.38s var(--ease); pointer-events: none;
+}
+.seg.no-anim .seg-ind { transition: none; }
+.seg:disabled, .seg.disabled { opacity: 0.45; pointer-events: none; }
+
+/* ---- Select (a glass drop-down) ---------------------------------------------------------- */
+.select { position: relative; display: inline-block; min-width: 200px; }
+.select > button {
+  width: 100%; height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 34px 0 12px; text-align: left;
+  border-radius: var(--radius-sm); background: rgba(0, 0, 0, 0.3); border: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--white); font: 600 13px var(--font-semi); cursor: pointer; transition: border-color 0.2s, background 0.2s;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.select > button:hover, .select.open > button { border-color: rgba(255, 255, 255, 0.28); background: rgba(255, 255, 255, 0.05); }
+.select > button::after {
+  content: ""; position: absolute; right: 13px; top: 50%; width: 7px; height: 7px; margin-top: -5px;
+  border-right: 1.6px solid var(--muted); border-bottom: 1.6px solid var(--muted); transform: rotate(45deg); transition: transform 0.3s var(--ease);
+}
+.select.open > button::after { transform: translateY(3px) rotate(225deg); }
+.select-menu {
+  position: fixed; z-index: 1000; min-width: 200px; max-height: 340px; overflow: auto; padding: 5px;
+  background: rgba(20, 20, 24, 0.82); -webkit-backdrop-filter: blur(26px) saturate(160%); backdrop-filter: blur(26px) saturate(160%);
+  border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 8px; box-shadow: 0 24px 60px -12px rgba(0, 0, 0, 0.9);
+  animation: pop 0.2s var(--ease);
+}
+.select-menu button {
+  display: flex; width: 100%; align-items: center; gap: 8px; padding: 8px 10px; border: 0; background: none; border-radius: 5px;
+  text-align: left; color: var(--text); font-size: 13px; cursor: pointer;
+}
+.select-menu button:hover, .select-menu button.hi { background: rgba(255, 255, 255, 0.08); }
+.select-menu button[aria-selected="true"] { color: #fff; font-family: var(--font-semi); font-weight: 600; }
+.select-menu button[aria-selected="true"]::before { content: ""; width: 3px; height: 14px; background: var(--red); border-radius: 2px; margin-left: -4px; box-shadow: 0 0 8px var(--red-glow); }
+@keyframes pop { from { opacity: 0; transform: translateY(-4px) scale(0.98); } }
+
+/* Text fields. */
+.field {
+  height: 34px; padding: 0 11px; border-radius: var(--radius-sm); background: rgba(0, 0, 0, 0.3);
+  border: 1px solid rgba(255, 255, 255, 0.12); color: var(--white); outline: none; transition: border-color 0.2s, box-shadow 0.2s;
+}
+.field:focus { border-color: rgba(255, 255, 255, 0.4); box-shadow: 0 0 0 3px rgba(255, 26, 39, 0.18); }
+textarea.field { height: auto; padding: 8px 11px; resize: vertical; font-family: var(--font-mono); font-size: 12.5px; }
+
+/* ---- Badges, keys ----------------------------------------------------------------------- */
+.badge {
+  display: inline-flex; align-items: center; height: 19px; padding: 0 9px; font: 600 10.5px/1 var(--font-semi); letter-spacing: 0.03em;
+  clip-path: polygon(4px 0, 100% 0, calc(100% - 4px) 100%, 0 100%); white-space: nowrap;
+  color: var(--muted); background: rgba(255, 255, 255, 0.08);
+}
+.badge.green, .badge.rec { color: var(--green); background: rgba(61, 220, 132, 0.13); }
+.badge.yellow { color: var(--yellow); background: rgba(255, 201, 64, 0.13); }
+.badge.red { color: #ff5d66; background: rgba(255, 26, 39, 0.16); }
+.badge.white { color: var(--ink); background: var(--white); }
+.kbd {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 6px; border-radius: 4px; font: 600 11px/1 var(--font-mono);
+  color: var(--muted); border: 1px solid rgba(255, 255, 255, 0.16); border-bottom-width: 2px; background: rgba(255, 255, 255, 0.04);
+}
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 1px; background: currentColor; }
+
+/* ---- Folds ("More options", collapsible cards) ------------------------------------------- */
+.fold-head { display: flex; align-items: center; gap: 10px; width: 100%; background: none; border: 0; padding: 4px 0; cursor: pointer; color: var(--white); text-align: left; }
+.fold-head .chev { width: 8px; height: 8px; border-right: 1.6px solid var(--muted); border-bottom: 1.6px solid var(--muted); transform: rotate(-45deg); transition: transform 0.3s var(--ease); margin: 0 4px; }
+.fold.open > .fold-head .chev { transform: rotate(45deg); }
+.fold-body { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 0.4s var(--ease), opacity 0.3s; opacity: 0; }
+.fold.open > .fold-body { grid-template-rows: 1fr; opacity: 1; }
+.fold-body > div { overflow: hidden; min-height: 0; }
+
+/* ---- Log view --------------------------------------------------------------------------- */
+.log {
+  font: 12px/1.55 var(--font-mono); background: rgba(0, 0, 0, 0.45); border: 1px solid var(--line); border-radius: var(--radius-sm);
+  padding: 8px 10px; overflow: auto; max-height: 300px; white-space: pre; color: #c8cad4;
+}
+.log .e { color: #ff6b73; } .log .w { color: var(--yellow); } .log .c { color: #fff; }
+
+/* ---- Skeleton (while data loads) --------------------------------------------------------- */
+.skel {
+  border-radius: 5px; background: linear-gradient(100deg, rgba(255, 255, 255, 0.05) 30%, rgba(255, 255, 255, 0.13) 50%, rgba(255, 255, 255, 0.05) 70%);
+  background-size: 300% 100%; animation: shimmer 1.4s linear infinite; min-height: 12px;
+}
+.skel.line { height: 12px; margin: 8px 0; }
+.skel.title { height: 26px; width: 40%; margin-bottom: 14px; }
+.skel.block { height: 110px; }
+@keyframes shimmer { from { background-position: 100% 0; } to { background-position: -50% 0; } }
+
+/* ---- Toasts ----------------------------------------------------------------------------- */
+#toasts { position: fixed; right: 26px; bottom: 116px; z-index: 900; display: flex; flex-direction: column-reverse; gap: 10px; width: min(460px, 60vw); pointer-events: none; }
+.toast {
+  pointer-events: auto; display: grid; grid-template-columns: auto 1fr auto; gap: 12px; align-items: start; padding: 12px 14px 14px;
+  overflow: hidden; animation: toast-in 0.45s var(--ease);
+}
+.toast.out { animation: toast-out 0.35s var(--ease) forwards; }
+.toast .t-icon { width: 22px; height: 22px; display: grid; place-items: center; clip-path: polygon(4px 0, 100% 0, calc(100% - 4px) 100%, 0 100%); color: var(--ink); }
+.toast.ok .t-icon { background: var(--green); } .toast.info .t-icon { background: var(--white); }
+.toast.warn .t-icon { background: var(--yellow); } .toast.attn .t-icon { background: var(--orange); } .toast.err .t-icon { background: var(--red); color: #fff; }
+.toast .t-text { font: 600 13px/1.45 var(--font-semi); color: var(--white); }
+.toast .t-x { background: none; border: 0; color: var(--faint); cursor: pointer; font-size: 14px; padding: 0 2px; }
+.toast .t-x:hover { color: #fff; }
+.toast .t-life { position: absolute; left: 0; bottom: 0; height: 2px; background: rgba(255, 255, 255, 0.35); animation: life var(--life, 8s) linear forwards; z-index: 2; }
+.toast.err .t-life { display: none; }
+@keyframes toast-in { from { opacity: 0; transform: translateX(30px) scale(0.97); } }
+@keyframes toast-out { to { opacity: 0; transform: translateX(24px); height: 0; padding-top: 0; padding-bottom: 0; margin-top: -10px; } }
+@keyframes life { from { width: 100%; } to { width: 0; } }
+
+/* ---- Dialogs ---------------------------------------------------------------------------- */
+.scrim { position: fixed; inset: 0; z-index: 950; background: rgba(0, 0, 0, 0.55); display: grid; place-items: center; animation: fade 0.25s; }
+.dialog { width: min(560px, 90vw); padding: 24px 26px 20px; animation: rise 0.4s var(--ease); --glass: rgba(18, 18, 22, 0.78); }
+.dialog .h2 { margin-bottom: 8px; }
+.dialog-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
+@keyframes fade { from { opacity: 0; } }
+@keyframes rise { from { opacity: 0; transform: translateY(14px) scale(0.985); } }
+
+/* ---- Effects off: reduced motion, "Reduce effects", paused (game running, minimised, unfocused) */
+html.reduce *, html.reduce *::before, html.reduce *::after { animation-duration: 0.001s !important; animation-iteration-count: 1 !important; transition-duration: 0.001s !important; }
+html.reduce .glass::after { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.001s !important; animation-iteration-count: 1 !important; transition-duration: 0.001s !important; }
+}
+/* Only the endless (ambient) animations pause; short entrances always finish. Pages: add .ambient to their own endless animations. */
+html.paused #bg .glow, html.paused .play::before, html.paused .skel, html.paused .bar-indet::after,
+html.paused #splash img, html.paused #splash .load::after, html.paused .ambient, html.paused .ambient::before, html.paused .ambient::after { animation-play-state: paused !important; }
+
+/* Plain background: no picture, solid panels instead of glass. */
+html.plain .glass { -webkit-backdrop-filter: none; backdrop-filter: none; background: #141416; border-color: #28282b; box-shadow: none; }

@@ -1,0 +1,57 @@
+[package]
+name = "revive-launcher-web"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Project ReVIve launcher, web UI (Tauri 2 + WebView2) over the egui launcher's logic"
+publish = false
+build = "build.rs"
+
+# Its own workspace, as launcher/ is: its dependencies stay out of runtime/'s.
+[workspace]
+
+# The same executable name as the egui launcher: revive.exe.
+[[bin]]
+name = "revive"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# custom-protocol: the page is served from the files built into the exe (no dev server).
+tauri = { version = "2", features = ["custom-protocol"] }
+rfd = "0.18"
+arboard = { version = "3", default-features = false }
+# The launcher's own modules (shared with launcher/ through #[path]) need these.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+blake3 = "1"
+anyhow = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Security",
+    "Win32_Networking_WinHttp",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
