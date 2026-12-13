@@ -2063,8 +2063,8 @@ impl LauncherApp {
                 best_flash.map(|(t, _)| t),
             )
             .on_hover_text(
-                "FSR Ultra Quality (DLSS on NVIDIA), sharpening 0.3, no frame generation, Anti-Lag 2 or Reflex, \
-                 full textures. Saved on next launch.",
+                "FSR Ultra Quality (DLSS on NVIDIA), sharpening 0.3, no frame generation, Reflex on NVIDIA \
+                 (Anti-Lag 2 off on AMD: it lowers the frame rate here), full textures. Saved on next launch.",
             )
             .clicked()
             {
