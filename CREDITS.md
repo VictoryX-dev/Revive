@@ -85,6 +85,10 @@ which licence. Nothing listed here is presented as ReVIve's own.
     (`uma_budget_cap`, as the runtime's), from which the console profile and the stream
     budget are sized on such a PC instead of from the BIOS carveout, and Strix Halo's device
     id and names.
+  - On every machine, behaviour unchanged: the scoped refresh of a host copy's final ranges
+    in `vx-gpu` (`finals::refresh`): only the entries inside the asked range are checked for
+    ranges no longer final, the one-range case allocates nothing, missing parts are found
+    without allocating, and the copied parts are marked under one lock.
 
 ## Projects larp builds on (as larp credits them)
 
