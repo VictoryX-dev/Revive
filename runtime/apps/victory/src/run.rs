@@ -270,6 +270,10 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vx_hle::vehicle::install(&hash, image.base()) };
+    // Waking the title's job workers at its main thread's task-graph joins
+    // (`VICTORYX_JOIN_WAKE`, auto-on at 12+ logical threads; 0 disables).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { vx_hle::joinwake::install(&hash, image.base()) };
     // The benchmark harness (`VICTORYX_BENCH`, `VICTORYX_BENCH_COORDS`; nothing of
     // it without them): the title's task-queue function calls ours first,
     // after every hook of ReVIve's (it compares the function's first bytes

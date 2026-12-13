@@ -136,7 +136,7 @@ pub(crate) fn buffer(size: u64, make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID
 
 /// Copies placed, heaps made and places refused, since the start (for the
 /// copies' lines).
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn counts() -> [u64; 3] {
     [PLACED.load(Relaxed), HEAPS.load(Relaxed), REFUSED.load(Relaxed)]
 }

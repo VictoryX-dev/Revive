@@ -51,8 +51,8 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -786,9 +786,12 @@ fn no_upload_memory() {
 /// what was made is dropped with the lock let go. False if no upload memory
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
-pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+pub(crate) fn fill(shadow: &Arc<Shadow>, mapped: Option<Mapped>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    if let Some(mapped) = mapped.filter(|m| m.len >= end - start) {
+        return fill_direct(shadow, start, end, mapped);
+    }
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -1006,6 +1009,12 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // Direct feed writes straight into the mapped GPU_UPLOAD buffer without
+    // taking the global feed lock or queuing copy-queue work.
+    if let Some(base) = direct() {
+        written_direct(address, end, event, base);
+        return;
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -1015,6 +1024,12 @@ pub fn written(address: usize, len: usize, event: Event) {
     let unlocked = copy_unlocked();
     loop {
         let mut feed = feed_counted();
+        if let Some(base) = direct() {
+            drop(feed);
+            drop(made);
+            written_direct(at, end, event, base);
+            return;
+        }
         let held = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let checked = feed.model.is_some();
@@ -1117,6 +1132,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
+    CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()).clone_from(&joined);
     feed().cards_own = joined;
 }
 
@@ -2769,4 +2785,321 @@ mod tests {
             old_outside_ms / new_outside_ms
         );
     }
+
+    #[test]
+    fn direct_switch_is_machine_adaptive_with_env_overrides() {
+        // Unset: auto-enabled when GPU_UPLOAD is supported, off otherwise.
+        assert!(direct_switch(None, true));
+        assert!(!direct_switch(None, false));
+        // Explicit off disables even on GPU_UPLOAD hosts.
+        for off in ["0", "off", "OFF", "false", "no"] {
+            assert!(!direct_switch(Some(off), true), "{off}");
+            assert!(!direct_switch(Some(off), false), "{off}");
+        }
+        // Explicit on requests direct feed (still gated by gpu_upload_supported in direct_wanted).
+        for on in ["1", "on", "ON", "true", "yes"] {
+            assert!(direct_switch(Some(on), true), "{on}");
+            assert!(!direct_switch(Some(on), false), "{on}");
+        }
+    }
+
+    #[test]
+    fn direct_stripes_cover_range_in_ascending_order_without_duplicates() {
+        let s = stripes(0, 1);
+        let order: Vec<usize> = stripe_order(s).collect();
+        assert_eq!(order, vec![0]);
+
+        let s = stripes(0x0001_FFF0, 0x0003_0010);
+        let order: Vec<usize> = stripe_order(s).collect();
+        assert_eq!(order, vec![1, 2, 3]);
+
+        // Wrapping across the 256-stripe boundary stays strictly ascending.
+        let s = stripes(255 << STRIPE_SHIFT, 258 << STRIPE_SHIFT);
+        let order: Vec<usize> = stripe_order(s).collect();
+        assert_eq!(order, vec![0, 1, 255]);
+
+        // Full-heap write saturates to all 256 stripes.
+        let s = stripes(0, STRIPE_COUNT << STRIPE_SHIFT);
+        assert_eq!(stripe_order(s).count(), STRIPE_COUNT);
+    }
+
+    #[test]
+    fn mapped_unmaps_on_drop_unless_kept() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let unmapped = Arc::new(AtomicUsize::new(0));
+        let mut buf = [0u8; 64];
+
+        let u1 = unmapped.clone();
+        let m = Mapped::new(buf.as_mut_ptr(), buf.len(), Box::new(move || {
+            u1.fetch_add(1, Ordering::SeqCst);
+        }))
+        .expect("non-null");
+        drop(m);
+        assert_eq!(unmapped.load(Ordering::SeqCst), 1);
+
+        let u2 = unmapped.clone();
+        let m = Mapped::new(buf.as_mut_ptr(), buf.len(), Box::new(move || {
+            u2.fetch_add(1, Ordering::SeqCst);
+        }))
+        .expect("non-null");
+        assert_eq!(m.keep(), buf.as_mut_ptr() as usize);
+        assert_eq!(unmapped.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    #[ignore = "real GPU validation of GPU_UPLOAD fed-heap allocation, LEAD aliasing, and direct_write"]
+    fn hardware_gpu_upload_fed_heap_maps_and_aliases_cleanly() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RANGE};
+        let host = crate::host::host().expect("host device");
+        if !host.gpu_upload_supported() {
+            eprintln!("skipping: host GPU does not advertise D3D12_HEAP_TYPE_GPU_UPLOAD");
+            return;
+        }
+        const LEAD: u64 = 3 * (64 << 10);
+        const SIZE: u64 = 4 * (64 << 10);
+        let (buffer, heap) = host
+            .uav_buffer_in_heap_of(crate::hostmem::Pool::FedHeap, SIZE, LEAD, D3D12_HEAP_TYPE_GPU_UPLOAD)
+            .expect("GPU_UPLOAD heap + placed UAV buffer at LEAD");
+        // Verify Shadow::on_element alias placement at offset 0 of the same GPU_UPLOAD heap succeeds.
+        let alias = host
+            .uav_buffer_from(&heap, 0, LEAD + SIZE)
+            .expect("aliased UAV buffer at offset 0 of GPU_UPLOAD heap");
+        assert_ne!(unsafe { buffer.GetGPUVirtualAddress() }, 0);
+        assert_ne!(unsafe { alias.GetGPUVirtualAddress() }, 0);
+        let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+        unsafe {
+            buffer
+                .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut at))
+                .expect("Map GPU_UPLOAD UAV buffer");
+        }
+        assert!(!at.is_null());
+        let pattern = [0xA5u8; 4096];
+        direct_write(at as usize, 64 << 10, (64 << 10) + pattern.len(), |dst| unsafe {
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), dst, pattern.len());
+        });
+        unsafe { buffer.Unmap(0, None) };
+    }
+}
+
+/// Parses `VICTORYX_FEED_DIRECT`: auto-on when `gpu_upload_supported` is true
+/// (Resizable BAR / Smart Access Memory), off when unsupported; explicit `0`/`1`
+/// overrides. Ported from MrEikka/jaxe (GPL-3.0-or-later).
+fn direct_switch(value: Option<&str>, gpu_upload_supported: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => gpu_upload_supported,
+        _ => gpu_upload_supported,
+    }
+}
+
+/// Explicit `VICTORYX_FEED_DIRECT` value from the environment, read once.
+fn direct_env() -> Option<&'static str> {
+    static RAW: OnceLock<Option<String>> = OnceLock::new();
+    RAW.get_or_init(|| std::env::var("VICTORYX_FEED_DIRECT").ok()).as_deref()
+}
+
+/// Whether the fed heap should be placed in a `GPU_UPLOAD` heap and mapped
+/// directly (`crate::shadow::Shadow::fed_copy`). Auto-enabled on devices that
+/// advertise `D3D12_HEAP_TYPE_GPU_UPLOAD`; `VICTORYX_FEED_DIRECT=0` disables.
+/// Ported from MrEikka/jaxe (GPL-3.0-or-later).
+pub(crate) fn direct_wanted(gpu_upload_supported: bool) -> bool {
+    let raw = direct_env();
+    let explicitly_on = raw
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "on" | "true" | "yes"));
+    let explicitly_off = raw
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no"));
+    let chosen = direct_switch(raw, gpu_upload_supported);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if explicitly_off {
+            tracing::info!("the fed graphics heap: VICTORYX_FEED_DIRECT=0; fed through staged copies");
+        } else if explicitly_on && !chosen {
+            tracing::info!(
+                "the fed graphics heap: VICTORYX_FEED_DIRECT asked for, but the host has no D3D12 GPU upload heaps; fed through copies"
+            );
+        }
+    });
+    chosen
+}
+
+/// Persistently mapped `GPU_UPLOAD` card buffer owned by the direct feed.
+/// Unmaps automatically on drop if not adopted via [`Mapped::keep`].
+/// Ported from MrEikka/jaxe (GPL-3.0-or-later).
+pub(crate) struct Mapped {
+    at: usize,
+    len: usize,
+    unmap: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Mapped {
+    pub(crate) fn new(at: *mut u8, len: usize, unmap: Box<dyn FnOnce() + Send>) -> Option<Mapped> {
+        if at.is_null() {
+            unmap();
+            return None;
+        }
+        Some(Mapped { at: at as usize, len, unmap: Some(unmap) })
+    }
+
+    fn keep(mut self) -> usize {
+        self.unmap = None;
+        self.at
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        if let Some(unmap) = self.unmap.take() {
+            unmap();
+        }
+    }
+}
+
+/// Base address of the persistently mapped card buffer once [`fill_direct`]
+/// completes, or 0 when using staged copy-queue uploads.
+static DIRECT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn direct() -> Option<usize> {
+    match DIRECT.load(Ordering::Acquire) {
+        0 => None,
+        at => Some(at),
+    }
+}
+
+/// Read-mostly copy of `Feed::cards_own` held across direct-feed writes so
+/// frame flips cannot transfer a range to the card while a write is active.
+static CARDS_OWN: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+/// Striped locks over 64 KiB heap segments, acquired in ascending order so
+/// concurrent overlapping announcements never interleave.
+const STRIPE_COUNT: usize = 256;
+const STRIPE_SHIFT: u32 = 16;
+static STRIPES: [Mutex<()>; STRIPE_COUNT] = [const { Mutex::new(()) }; STRIPE_COUNT];
+
+fn stripes(a: usize, b: usize) -> [u64; STRIPE_COUNT / 64] {
+    let (first, last) = (a >> STRIPE_SHIFT, (b - 1) >> STRIPE_SHIFT);
+    if last - first + 1 >= STRIPE_COUNT {
+        return [!0; STRIPE_COUNT / 64];
+    }
+    let mut set = [0u64; STRIPE_COUNT / 64];
+    for g in first..=last {
+        let i = g % STRIPE_COUNT;
+        set[i / 64] |= 1 << (i % 64);
+    }
+    set
+}
+
+fn stripe_order(set: [u64; STRIPE_COUNT / 64]) -> impl Iterator<Item = usize> {
+    set.into_iter().enumerate().flat_map(|(w, mut bits)| {
+        std::iter::from_fn(move || {
+            (bits != 0).then(|| {
+                let i = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                w * 64 + i
+            })
+        })
+    })
+}
+
+/// Flushes write-combined CPU stores before releasing stripe locks so later
+/// writers and subsequent GPU submissions see complete bytes in order.
+#[inline]
+fn store_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is guaranteed on x86-64.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
+    let set = stripes(a, b);
+    let mut guards = Vec::with_capacity(set.iter().map(|w| w.count_ones() as usize).sum());
+    for i in stripe_order(set) {
+        guards.push(STRIPES[i].lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    write((base + a) as *mut u8);
+    store_fence();
+    drop(guards);
+}
+
+fn fill_direct(shadow: &Arc<Shadow>, start: usize, end: usize, mapped: Mapped) -> bool {
+    let mut feed = feed();
+    if feed.heap.is_some() {
+        return false;
+    }
+    let dst = mapped.at as *mut u8;
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        let mut model = vec![0; end - start];
+        take(start, model.as_mut_ptr(), end - start);
+        // SAFETY: `dst` covers `[start, end)` and is disjoint from `model`.
+        unsafe { std::ptr::copy_nonoverlapping(model.as_ptr(), dst, end - start) };
+        feed.model = Some(model);
+    }
+    #[cfg(feature = "diagnostics")]
+    let modelled = feed.model.is_some();
+    #[cfg(not(feature = "diagnostics"))]
+    let modelled = false;
+    if !modelled {
+        take(start, dst, end - start);
+    }
+    store_fence();
+    feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+    let _ = FED.set(shadow.clone());
+    RANGE[0].store(start as u64, Ordering::Release);
+    RANGE[1].store(end as u64, Ordering::Release);
+    let megabytes = mapped.len >> 20;
+    DIRECT.store(mapped.keep(), Ordering::Release);
+    drop(feed);
+    tracing::info!(
+        "the title's graphics heap {start:#x}+{:#x}: one buffer in a GPU upload heap, {} MB, written straight from title \
+         memory at the title's announcements (VICTORYX_FEED_DIRECT; 0 disables); nothing queued, nothing copied at submissions",
+        end - start,
+        megabytes
+    );
+    true
+}
+
+fn written_direct(address: usize, end: usize, event: Event, base: usize) {
+    let (hs, he) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let (from, to) = (address.max(hs), end.min(he));
+    if from >= to {
+        return;
+    }
+    let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    let mut checked = if check_on() { Some(feed()) } else { None };
+    let mut kept = 0;
+    for (a, b) in outside(from, to, &own) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(Feed { model: Some(model), follow, .. }) = checked.as_deref_mut() {
+            let beside = &mut model[a - hs..b - hs];
+            take(a, beside.as_mut_ptr(), b - a);
+            // SAFETY: `[a, b)` lies inside `[hs, he)` and is disjoint from `model`.
+            direct_write(base, a - hs, b - hs, |dst| unsafe {
+                std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, b - a)
+            });
+            follow.stated(a, b, event, model, hs);
+            kept += b - a;
+            count(2 * event as usize, 1);
+            count(2 * event as usize + 1, (b - a) as u64);
+            continue;
+        }
+        direct_write(base, a - hs, b - hs, |dst| take(a, dst, b - a));
+        kept += b - a;
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, (b - a) as u64);
+    }
+    if kept < to - from {
+        count(REFUSED, 1);
+        count(REFUSED + 1, (to - from - kept) as u64);
+    }
+    #[cfg(feature = "diagnostics")]
+    drop(checked);
+    drop(own);
 }
