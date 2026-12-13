@@ -147,7 +147,8 @@ fn reserve_for(budget: u64, uma: bool) -> u64 {
 /// the dedicated memory, so the pools stay inside it. Ported from
 /// neon-agi/tequila 3b383a4 (GPL-3.0-or-later).
 pub(crate) fn uma_budget_cap(dedicated: u64, shared: u64) -> u64 {
-    if dedicated == 0 && shared == 0 {
+    // No shared figure: no cap (a small carve-out would otherwise become the budget).
+    if shared == 0 {
         return 0;
     }
     dedicated
@@ -665,6 +666,9 @@ mod tests {
         // 4 GB BIOS carveout on 16 GB APU (4,096 MB L1 + 6,144 MB shared L0) -> bounded to 7,168 MB
         assert_eq!(uma_budget_cap(4096 * MB, 6144 * MB), 7168 * MB);
         assert_eq!(uma_budget_cap(0, 0), 0);
+        // no shared figure: no cap, so a small carve-out is not the budget
+        assert_eq!(uma_budget_cap(512 * MB, 0), 0);
+        assert_eq!(uma_figures(true, 8 * GB, GB, 0, 0, uma_budget_cap(512 * MB, 0)), (8 * GB, GB));
     }
 
     #[test]
