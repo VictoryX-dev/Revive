@@ -1348,10 +1348,74 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
+    // A top level inside the title's structure memory that the host has not built yet:
+    // drop the dispatch instead of binding the empty TLAS, preventing AMD GPU hangs
+    // (0x887A0006) on early world frames before the first build lands.
+    // Adapted from `iceboerg00/larp-amd` (GPL-3.0-or-later); `VICTORYX_DROP_UNBUILT_RT=0`
+    // binds the empty TLAS as before.
+    if drop_unbuilt()
+        && let Some(t) = title.filter(|&t| t != 0 && in_structure_memory(t))
+    {
+        count(hash, P_DROPPED);
+        dropped_unbuilt(hash, t, "a top level in the title's structure memory not built yet");
+        return None;
+    }
     list.keep(&ready.empty);
     list.note_rt_read();
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
+}
+
+/// Whether `at` lies in a block of the title's structure memory ([`Block`], named by its card
+/// address): a top level the title allocated, built or not.
+fn in_structure_memory(at: u64) -> bool {
+    let b = blocks();
+    b.by_gpu.range(..=at).next_back().is_some_and(|(&gpu, block)| at < gpu + block.width)
+}
+
+/// Whether a dispatch that would run over structures nothing has built is dropped: a top level
+/// of the title's structure memory not built yet ([`structure`]), or a program walking the
+/// console's structures ([`walks_unbuilt`]). On unless `VICTORYX_DROP_UNBUILT_RT` is `0`, `off`,
+/// or `false` (adapted from `iceboerg00/larp-amd`, GPL-3.0-or-later).
+fn drop_unbuilt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORYX_DROP_UNBUILT_RT")
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
+/// A dispatch of the program `hash` dropped by [`drop_unbuilt`]'s rule: said once per program.
+fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
+    static SAID: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+    if !SAID.read().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash) {
+        let mut said = SAID.write().unwrap_or_else(|e| e.into_inner());
+        if !said.iter().any(|h| h == hash) {
+            said.push(hash.to_owned());
+            tracing::warn!(
+                hash,
+                title = format_args!("{title:#x}"),
+                why,
+                "host ray tracing: a dispatch over structures nothing has built is dropped (VICTORYX_DROP_UNBUILT_RT=0 runs it)"
+            );
+        }
+    }
+}
+
+/// Whether in-place AS updates drop `ALLOW_COMPACTION` to avoid NVIDIA Xid 109 / `CardWait`
+/// hangs on updated/compacted BLASes while leaving AMD builds untouched.
+/// Adapted from `iceboerg00/larp-amd` (GPL-3.0-or-later).
+fn updates_drop_compaction() -> bool {
+    static DROP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DROP.get_or_init(|| crate::host::host().is_some_and(|h| h.is_discrete_nvidia()))
+}
+
+/// Whether a structure stays eligible for `COMPACT` copies after a build or in-place update.
+/// An NVIDIA in-place update's D3D12 call has `ALLOW_COMPACTION` stripped (no post-build query
+/// on an update), but the structure keeps the compactability and compacted size record of the
+/// full build it stands on so later compaction copies are not refused as unflagged.
+fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -> bool {
+    flags & ALLOW_COMPACTION != 0 || (updating && prev_compactable)
 }
 
 // ---- the prebuilt structures' buffers ----
@@ -2084,8 +2148,14 @@ pub(crate) fn walks_bound(hash: &str) {
 /// nor replaced, whose walks read title memory where nothing
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
-pub(crate) fn walks_unbuilt(hash: &str) {
-    {
+///
+/// Returns `false` when the dispatch is dropped ([`drop_unbuilt`]): walking unbuilt console
+/// node memory can hang AMD GPUs (`0x887A0006`).
+pub(crate) fn walks_unbuilt(hash: &str) -> bool {
+    let run = !drop_unbuilt();
+    if !run {
+        dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
+    } else {
         static SAID: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
         if !SAID.read().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash) {
             let mut said = SAID.write().unwrap_or_else(|e| e.into_inner());
@@ -2106,6 +2176,7 @@ pub(crate) fn walks_unbuilt(hash: &str) {
             None => u.push((hash.to_owned(), 1)),
         }
     }
+    run
 }
 
 /// [`walks_unbuilt`]'s dispatches since the last report: program, count.
@@ -3437,19 +3508,26 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let mapped = map_read()
                 .as_ref()
                 .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.compactable));
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
             if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
+            let updating = flags & 0x20 != 0;
+            if updating && updates_drop_compaction() {
+                // In-place AS updates must not re-flag ALLOW_COMPACTION or emit post-build
+                // compacted-size queries on NVIDIA, avoiding Xid 109 / CardWait hangs on
+                // updated/compacted BLASes. AMD keeps its title flags untouched.
+                flags &= !ALLOW_COMPACTION;
+            }
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.0.GetGPUVirtualAddress() });
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
-            let updating = flags & 0x20 != 0;
-            let compactable = flags & ALLOW_COMPACTION != 0;
+            let prev_compactable = mapped.as_ref().is_some_and(|s| s.6);
+            let compactable = compactable_after_build(flags, updating, prev_compactable);
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
@@ -3556,8 +3634,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 range
             };
             // Its compacted size's qword: skip on updates without explicit `posts` in release
-            // builds (the structure keeps its full build's `compacted` qword).
-            let need_post = compactable
+            // builds (or when ALLOW_COMPACTION was stripped on an NVIDIA in-place update; the
+            // structure keeps its full build's `compacted` qword).
+            let need_post = (flags & ALLOW_COMPACTION != 0)
                 && (!updating || !job.posts.is_empty() || cfg!(feature = "diagnostics"))
                 && u64::from(slots) < post_cap;
             let slot = post.as_ref().filter(|_| need_post).map(|p| {
@@ -6219,5 +6298,20 @@ void main(uint3 id : SV_DispatchThreadID) {
         );
         assert_eq!(effective_blas_flags(true, PREFER_FAST_BUILD, true), PREFER_FAST_BUILD);
         assert_eq!(effective_blas_flags(true, 0, true), 0);
+    }
+
+    #[test]
+    fn in_place_update_preserves_prior_compactability() {
+        use super::{ALLOW_COMPACTION, compactable_after_build};
+
+        // A full build with ALLOW_COMPACTION is compactable.
+        assert!(compactable_after_build(ALLOW_COMPACTION, false, false));
+        // An NVIDIA in-place update strips ALLOW_COMPACTION from D3D12 flags, but the
+        // structure stays as compactable as the full build it stands on.
+        assert!(compactable_after_build(0, true, true));
+        // An update of a structure that was never compactable stays not compactable.
+        assert!(!compactable_after_build(0, true, false));
+        // A fresh full build without the flag is not compactable, whatever stood there before.
+        assert!(!compactable_after_build(0, false, true));
     }
 }

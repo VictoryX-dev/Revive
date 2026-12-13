@@ -64,6 +64,8 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     /// Full 32-byte BLAKE3 digest of `container` (cached for zero-rehash lookups).
     pub(crate) full_hash: [u8; 32],
+    /// Builds or consumes data in the title's culling chain (`crate::cullfirst`).
+    pub(crate) cull: bool,
     container: Arc<[u8]>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
@@ -118,6 +120,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 full_hash: full_bytes,
+                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
@@ -386,6 +389,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         full_hash: [0; 32],
+        cull: false,
         container: Arc::from([]),
         translated,
         quad: OnceLock::new(),
@@ -696,7 +700,7 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         let value = std::env::var("VICTORYX_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
-    if hashes.is_empty() {
+    if hashes.is_empty() || shaders.iter().any(|shader| shader.cull) {
         return None;
     }
     shaders

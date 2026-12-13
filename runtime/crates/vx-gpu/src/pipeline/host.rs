@@ -1871,6 +1871,7 @@ mod direct_tests {
                 stage,
                 hash: stage.to_owned(),
                 full_hash: [0; 32],
+                cull: false,
                 container: Arc::from([]),
                 translated: translated(host),
                 quad: std::sync::OnceLock::new(),

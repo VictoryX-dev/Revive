@@ -491,7 +491,33 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is neither write-watched nor
 /// view memory, which is guarded.
 pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
-    writes_fresh(start, end).map(|(now, written, _)| (now, written))
+    writes_fresh_marked(start, end, None).map(|(now, written, _)| (now, written))
+}
+
+/// [`writes`], and when `marks` is `Some`, appends per-2 MiB chunk write marks
+/// collected under the same journal lock (`VICTORYX_COLD_SKIP`,
+/// `crate::shadow::cold_skip`).
+pub(crate) fn writes_marked(
+    start: usize,
+    end: usize,
+    marks: Option<&mut Vec<(usize, u64)>>,
+) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_fresh_marked(start, end, marks).map(|(now, written, _)| (now, written))
+}
+
+/// Fast read-only probe for `VICTORYX_COLD_SKIP`: if `[start, end)` is already
+/// covered by the submission's `ask_ahead` snapshot, appends only its per-2 MiB
+/// chunk write marks (skipping `PageU64::collect_range` completely) and returns
+/// `true`.
+pub(crate) fn ahead_chunk_marks(start: usize, end: usize, marks: &mut Vec<(usize, u64)>) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let j = journal_read();
+    if ahead_covers(&j.ahead, first, last) {
+        j.written.collect_chunk_marks(first, last, marks);
+        true
+    } else {
+        false
+    }
 }
 
 /// [`writes`], and whether the answer is of an asking made now (`true`)
@@ -500,6 +526,14 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
 /// made now while an [`ask_once`] is in flight is not fresh either
 /// ([`fresh_answer`]).
 pub(crate) fn writes_fresh(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>, bool)> {
+    writes_fresh_marked(start, end, None)
+}
+
+fn writes_fresh_marked(
+    start: usize,
+    end: usize,
+    mut marks: Option<&mut Vec<(usize, u64)>>,
+) -> Option<(u64, Vec<(usize, u64)>, bool)> {
     let _zone = vx_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
@@ -509,6 +543,9 @@ pub(crate) fn writes_fresh(start: usize, end: usize) -> Option<(u64, Vec<(usize,
     {
         let j = journal_read();
         if ahead_covers(&j.ahead, first, last) {
+            if let Some(m) = marks.as_deref_mut() {
+                j.written.collect_chunk_marks(first, last, m);
+            }
             return Some((j.ahead_asked, j.written.collect_range(first, last), false));
         }
     }
@@ -516,6 +553,9 @@ pub(crate) fn writes_fresh(start: usize, end: usize) -> Option<(u64, Vec<(usize,
     let j = &mut *j;
     // Re-check after acquiring the write lock.
     if ahead_covers(&j.ahead, first, last) {
+        if let Some(m) = marks.as_deref_mut() {
+            j.written.collect_chunk_marks(first, last, m);
+        }
         return Some((j.ahead_asked, j.written.collect_range(first, last), false));
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -579,6 +619,9 @@ pub(crate) fn writes_fresh(start: usize, end: usize) -> Option<(u64, Vec<(usize,
     }
     for page in guarded {
         written.insert(page, now);
+    }
+    if let Some(m) = marks.as_deref_mut() {
+        written.collect_chunk_marks(first, last, m);
     }
     Some((now, written.collect_range(first, last), fresh))
 }
