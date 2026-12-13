@@ -293,8 +293,12 @@ impl LauncherApp {
         let updater = crate::update::Updater::default();
         if shot.is_none() {
             updater.check(wake.clone());
-            // Desktop shortcuts a VictoryX launcher made, whose victoryx.exe the update removed.
-            std::thread::spawn(crate::shortcut::migrate_old_shortcuts);
+            // Desktop shortcuts a VictoryX launcher made, whose victoryx.exe the update removed, and a
+            // victoryx.exe left beside this launcher made a copy of it.
+            std::thread::spawn(|| {
+                crate::shortcut::migrate_old_shortcuts();
+                crate::shortcut::refresh_old_exe();
+            });
         } else if shot.as_ref().and_then(|s| s.dialog.as_deref()) == Some("update") {
             updater.preview(crate::update::Release {
                 tag: "2026.12.09-r9".into(),

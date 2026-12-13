@@ -125,7 +125,10 @@ impl Core {
         // The newest release on GitHub, asked once at the start (not for a screenshot).
         if !shot {
             updater.check(wake.clone());
-            std::thread::spawn(crate::shortcut::migrate_old_shortcuts);
+            std::thread::spawn(|| {
+                crate::shortcut::migrate_old_shortcuts();
+                crate::shortcut::refresh_old_exe();
+            });
         }
         let import_offer = !shot && !user.import_offer_answered && !crate::gamedata::has_saves(&d.facts.paths.data_dir);
         let mut game_page = crate::gamepage::GamePage::default();
