@@ -60,6 +60,17 @@ which licence. Nothing listed here is presented as ReVIve's own.
 - **Authors of the commits taken** (git authors and co-authors): larp-amd-fix,
   laranjeirajulianoo, oloStar1337, Yoshi-233 and the contributors named in each commit.
 
+## Optimisations from tequila
+
+- **Project:** tequila, a larp fork, https://github.com/neon-agi/tequila, by **neon-agi**;
+  commit 3b383a4.
+- **Licence:** GPL-3.0-or-later.
+- **What was taken** (ported, behaviour unchanged): the scoped refresh of a host copy's
+  final ranges in `vx-gpu` (`finals::refresh`): only the entries inside the asked range
+  are checked for ranges no longer final, the one-range case allocates nothing, missing
+  parts are found without allocating, and the copied parts are marked under one lock.
+  Each ported function says so in its doc comment.
+
 
 ## Projects larp builds on (as larp credits them)
 
