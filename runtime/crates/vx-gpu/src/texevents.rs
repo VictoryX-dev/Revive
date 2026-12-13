@@ -108,6 +108,14 @@ const BOUND: u64 = 256 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const ARENA: u64 = 32 << 20;
+/// [`ARENA`] on a UMA host (ported from neon-agi/tequila `3b383a4`,
+/// GPL-3.0-or-later).
+const ARENA_UMA: u64 = 16 << 20;
+
+/// The bytes of an upload arena on a UMA host or not.
+fn arena_bytes(uma: bool) -> u64 {
+    if uma { ARENA_UMA } else { ARENA }
+}
 const OWN_UPLOAD: u64 = 8 << 20;
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
@@ -1136,7 +1144,7 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, arena_bytes(crate::host::uma_opt()))?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
             Made::Arena(Arena { buffer, data, used: 0 })
         }
@@ -1182,7 +1190,7 @@ impl Queue {
             };
         }
         let len = len.next_multiple_of(PLACEMENT);
-        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
+        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > arena_bytes(crate::host::uma_opt())) {
             match made {
                 Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
                 _ => return Err(Want::Arena),
@@ -1193,7 +1201,7 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
-        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        // SAFETY: inside the arena's mapping ([`arena_bytes`]).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
 }
@@ -5135,5 +5143,17 @@ mod release_accounting_tests {
         assert_eq!(drop_for_release(&state, &settled), Some(0));
         assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
         assert_eq!(drop_for_release(&state, &settled), None);
+    }
+}
+
+#[cfg(test)]
+mod uma_size_tests {
+    use super::*;
+
+    #[test]
+    fn the_arena_is_smaller_on_uma_only() {
+        assert_eq!(arena_bytes(true), 16 << 20);
+        assert_eq!(arena_bytes(false), 32 << 20);
+        assert!(OWN_UPLOAD <= arena_bytes(true) / 2);
     }
 }

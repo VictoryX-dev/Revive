@@ -65,12 +65,23 @@ which licence. Nothing listed here is presented as ReVIve's own.
 - **Project:** tequila, a larp fork, https://github.com/neon-agi/tequila, by **neon-agi**;
   commit 3b383a4.
 - **Licence:** GPL-3.0-or-later.
-- **What was taken** (ported, output bit-identical for every input): the f32 value-range
-  analyses of the bitcode optimiser in `vx-shader` (whether a value is finite, non-negative
-  or never zero, and a bound on its size) and the folds they allow: `fcmp oeq x, 0` where
-  `x` is never zero, and the zero tests of `legacy_mul` where they cannot change its value.
-  Only the cases exact under every denormal mode were taken; tequila's `host_fast` cases
-  were left out. Each ported function says so in its doc comment.
+- **What was taken** (each ported function says so in its doc comment):
+  - On AMD APUs only, switched off with `VICTORYX_UMA=0`: the unified-memory figures of
+    the card's memory in `vx-gpu` (the budget cap from the carveout and the shared memory,
+    the budget as the card's own with half the shared one and the use as both), a fixed
+    128 MiB reserve, the target as the limit for placing copies in the card's memory, the
+    alias pool's sharing only under a 10 GiB effective budget, host-copy packing on any UMA
+    budget, the unified-memory sizes of texture heap blocks, upload buffers and arenas,
+    host-copy heaps and their slack, warm upload spare heaps and spare scratch chunks,
+    write-back L0 heaps counted as card memory, and a 512 MiB ceiling on the kept mip
+    levels (the target-based limit is already at most 512 MiB, so it is an explicit safety
+    cap).
+  - In shader translation, output bit-identical for every input: the f32 value-range
+    analyses of the bitcode optimiser in `vx-shader` (whether a value is finite,
+    non-negative or never zero, and a bound on its size) and the folds they allow:
+    `fcmp oeq x, 0` where `x` is never zero, and the zero tests of `legacy_mul` where they
+    cannot change its value. Only the cases exact under every denormal mode were taken;
+    tequila's `host_fast` cases were left out.
 
 ## Projects larp builds on (as larp credits them)
 
