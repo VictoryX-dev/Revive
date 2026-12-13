@@ -63,8 +63,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   (after vodka-rdna), pipeline hold stall watchdog, buffer-view heap pass echo suppression
   (after larp-amd-refined), bucketed watch index and cached span snapshots, lock-free descriptor
   slot ready key (after skuza-oss/vodka), RT unbuilt-structure dispatch drop and compaction
-  preservation across updates, decoded zlib RAM working-set cache, and transient Windows
-  DirectStorage read retries.
+  preservation across updates, decoded zlib RAM working-set cache, transient Windows
+  DirectStorage read retries, per-2 MiB chunk cold-skip in shadow copy refreshes, and
+  culling-chain pipeline wait/non-skip protection (after DILIH `cullwatch`).
 - **Authors of the commits taken** (git authors and co-authors): larp-amd-fix,
   laranjeirajulianoo, oloStar1337, Yoshi-233 and the contributors named in each commit.
 
