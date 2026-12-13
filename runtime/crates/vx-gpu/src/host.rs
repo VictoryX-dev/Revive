@@ -2815,6 +2815,21 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                             // SAFETY: live D3D12 device.
                             crate::mfg::set_device_adapter(unsafe { dev.GetAdapterLuid() });
                         }
+                        if vendor == 0x1002 {
+                            let device_id = desc.as_ref().map_or(0, |d| d.DeviceId);
+                            let amd_gen = crate::amdgen::generation(device_id);
+                            crate::pipeline::set_glass_safe(matches!(
+                                amd_gen,
+                                Some(crate::amdgen::AmdGen::Rdna2 | crate::amdgen::AmdGen::Rdna3)
+                            ));
+                            if let Some(amd_kind) = amd_gen {
+                                tracing::info!(
+                                    generation = amd_kind.name(),
+                                    device_id = format_args!("{device_id:#06x}"),
+                                    "host device: identified AMD GPU generation"
+                                );
+                            }
+                        }
                         tracing::info!(
                             adapter = %name,
                             vendor = format_args!("{vendor:#06x}"),
@@ -16638,6 +16653,7 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        keep_display_on();
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -18263,6 +18279,41 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             None,
         )
     }
+}
+
+/// Tells Windows the display and PC are in use for the rest of the run:
+/// controller input via GameInput/XInput does not reset Windows' display idle
+/// timer, so playing on a pad alone could sleep the monitor mid-game. The state
+/// is per-thread, so a dedicated thread sets it once and parks for the run.
+/// `VICTORYX_KEEP_DISPLAY_ON=0` leaves Windows' timers untouched.
+/// Ported from `iceboerg00/larp-amd` (`3b762b79`, GPL-3.0-or-later).
+fn keep_display_on() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetThreadExecutionState(flags: u32) -> u32;
+    }
+    const ES_SYSTEM_REQUIRED: u32 = 0x1;
+    const ES_DISPLAY_REQUIRED: u32 = 0x2;
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(|| {
+        if std::env::var("VICTORYX_KEEP_DISPLAY_ON")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        {
+            return;
+        }
+        let made = std::thread::Builder::new().name("vx-awake".into()).spawn(|| {
+            // SAFETY: plain Win32 call setting execution state for this thread.
+            let before = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+            tracing::info!(set = before != 0, "window: Windows keeps the display on for the rest of the run");
+            loop {
+                std::thread::park();
+            }
+        });
+        if made.is_err() {
+            tracing::warn!("window: no thread to keep the display on; Windows keeps its timers");
+        }
+    });
 }
 
 fn pump() {
