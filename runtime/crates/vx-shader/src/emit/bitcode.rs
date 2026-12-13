@@ -233,6 +233,13 @@ pub(crate) struct Module {
     /// `waveReadLaneFirst` instruction ids emitted for AMD `heap_first_lane` that
     /// `fold_uniform_wave_reads` must preserve for the driver (guard from `Androtim/MiniXS` #660).
     pub(crate) pinned_wave_reads: std::collections::HashSet<u32>,
+    /// Keep `dx.op.waveReadLaneFirst` calls intact on AMD pixel shaders even when
+    /// `wave_uniform` proves every lane holds the same value (ported from
+    /// `iceboerg00/larp-amd` `9fc9808c`, GPL-3.0-or-later).
+    pub(crate) keep_first_lane: bool,
+    /// Keep the non-uniform flag on `dx.op.createHandleFromHeap` intact on AMD hosts
+    /// (`iceboerg00/larp-amd` `9fc9808c`, GPL-3.0-or-later).
+    pub(crate) keep_non_uniform: bool,
     consts: Vec<(Ty, Const)>,
     const_ids: FxHashMap<(Ty, Const), u32>,
     globals: Vec<Global>,
@@ -277,6 +284,18 @@ fn f32_bound(m: f64) -> f32 {
 }
 
 impl Module {
+    /// Preserves `dx.op.waveReadLaneFirst` calls during optimisation on AMD pixel
+    /// shaders (`iceboerg00/larp-amd` `9fc9808c`, GPL-3.0-or-later).
+    pub(crate) fn set_keep_first_lane(&mut self, on: bool) {
+        self.keep_first_lane = on;
+    }
+
+    /// Preserves the non-uniform mark on `dx.op.createHandleFromHeap` during
+    /// optimisation on AMD hosts (`iceboerg00/larp-amd` `9fc9808c`, GPL-3.0-or-later).
+    pub(crate) fn set_keep_non_uniform(&mut self, on: bool) {
+        self.keep_non_uniform = on;
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);

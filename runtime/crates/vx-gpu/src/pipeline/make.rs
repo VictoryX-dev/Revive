@@ -1812,6 +1812,15 @@ const HOLD_EMPTY_WARM: Duration = Duration::from_millis(500);
 /// its creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 
+/// With pipelines waiting and none made for this long, the title is held for
+/// them no more ([`progress`], [`wait_until_all_made`]): prevents an infinite
+/// hang at the menu if a worker stalls.
+/// Ported from `iceboerg00/larp-amd` (`3b762b79`, GPL-3.0-or-later).
+const HOLD_STUCK: Duration = Duration::from_secs(180);
+
+/// None was made for [`HOLD_STUCK`] with some waiting, and none has been since.
+static STUCK: AtomicBool = AtomicBool::new(false);
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
@@ -1821,10 +1830,19 @@ pub fn wait_until_all_made() {
     let waiting = HOLD_WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while HOLD_WAITING.load(Ordering::Relaxed) > 0 {
+    while HOLD_WAITING.load(Ordering::Relaxed) > 0 && !STUCK.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    let still_waiting = HOLD_WAITING.load(Ordering::Relaxed);
+    if still_waiting > 0 {
+        tracing::warn!(
+            still_waiting,
+            ms = began.elapsed().as_millis() as u64,
+            "pipelines: the title's render phases are built with pipelines still waiting that are not being made; \
+             the title goes on without them"
+        );
+    }
     PHASES_DONE.store(true, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
@@ -1872,8 +1890,41 @@ fn progress() {
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        let mut still = (FINISHED.load(Ordering::Relaxed), Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            let finished_now = FINISHED.load(Ordering::Relaxed);
+            let all_waiting = WAITING.load(Ordering::Relaxed);
+            if finished_now != still.0 || all_waiting == 0 {
+                still = (finished_now, Instant::now());
+                STUCK.store(false, Ordering::Relaxed);
+            } else if !STUCK.load(Ordering::Relaxed) && still.1.elapsed() >= HOLD_STUCK {
+                let lanes = {
+                    let q = QUEUE.lock();
+                    [q.requested.len(), q.compute_queued.len(), q.queued.len(), q.background_queued.len()]
+                };
+                tracing::warn!(
+                    waiting = all_waiting,
+                    hold_waiting = HOLD_WAITING.load(Ordering::Relaxed),
+                    s = HOLD_STUCK.as_secs(),
+                    workers_busy = BUSY.load(Ordering::Relaxed),
+                    title_threads_making = HERE_NOW.load(Ordering::Relaxed),
+                    queued_requested_compute_graphics_bg = ?lanes,
+                    held = HOLD.load(Ordering::Relaxed),
+                    "pipelines: none was made for this long with these still waiting; the title is held for them no \
+                     more (a draw with one of them is left out until it is made)"
+                );
+                STUCK.store(true, Ordering::Relaxed);
+                if HOLD.swap(false, Ordering::Relaxed) {
+                    note_hold_ended();
+                }
+                if shown.take().is_some() {
+                    crate::overlay::hide_top();
+                }
+            }
+            if STUCK.load(Ordering::Relaxed) {
+                continue;
+            }
             if last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL {
                 last_commit_sample = Instant::now();
                 if let Some(commit) = SystemCommit::sample() {
@@ -2766,9 +2817,36 @@ fn say_drained() {
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `VICTORYX_AMD_GLASS_PREPASS=1`.
+/// shader compiler on RX 9060 XT / 9070 XT (RDNA 4). Left out on RX 9000 and
+/// unknown AMD cards, while RX 6000 (RDNA 2) and RX 7000 (RDNA 3) cards
+/// ([`GLASS_SAFE`]) compile and run it cleanly (fixing black/flickering car
+/// glass; `vodka-rdna` `b1a7f0e2` & `iceboerg00/larp-amd` `amd-4.7`, GPL-3.0-or-later).
+/// `VICTORYX_AMD_GLASS_PREPASS=1` forces it on everywhere; `=0` leaves it out
+/// on all AMD cards.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
+
+/// Whether the AMD host is an RX 6000 or RX 7000 card (`crate::amdgen`),
+/// which compiles the glass prepass without crashing `amdxc64`.
+static GLASS_SAFE: AtomicBool = AtomicBool::new(false);
+
+/// Records whether the AMD host safely compiles the breakable-glass prepass.
+pub(crate) fn set_glass_safe(safe: bool) {
+    GLASS_SAFE.store(safe, Ordering::Relaxed);
+}
+
+fn amd_glass_out_for(asked: Option<bool>, glass_safe: bool) -> bool {
+    !asked.unwrap_or(glass_safe)
+}
+
+fn amd_glass_out() -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("VICTORYX_AMD_GLASS_PREPASS").ok().as_deref().map(str::trim) {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    });
+    amd_glass_out_for(asked, GLASS_SAFE.load(Ordering::Relaxed))
+}
 
 /// Parses `VICTORYX_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
 fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
@@ -2813,8 +2891,7 @@ fn leave_out() -> &'static [String] {
 }
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("VICTORYX_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
+    if !amd_glass_out() {
         return false;
     }
     static IS_AMD: OnceLock<bool> = OnceLock::new();
@@ -4323,5 +4400,16 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn amd_glass_out_respects_override_and_rdna2_3_safety() {
+        use super::amd_glass_out_for;
+        // Default: RX 6000/7000 (`glass_safe = true`) keeps the glass prepass; RX 9000 / unknown skips it.
+        assert!(!amd_glass_out_for(None, true));
+        assert!(amd_glass_out_for(None, false));
+        // Explicit overrides always win.
+        assert!(!amd_glass_out_for(Some(true), false));
+        assert!(amd_glass_out_for(Some(false), true));
     }
 }

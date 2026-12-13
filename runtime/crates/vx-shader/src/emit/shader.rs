@@ -907,6 +907,12 @@ impl Shader {
             ((compute && super::limit_exit()) || (self.pixel && super::limit_exit_pixel()))
                 && !super::loop_report()
         });
+        // On an AMD host the first-lane reads ahead of heap handles and the handles'
+        // non-uniform marks are a driver workaround: keep them intact during
+        // optimisation (`iceboerg00/larp-amd` `9fc9808c`, GPL-3.0-or-later).
+        let amd_heap_forms = super::lower::heap_first_lane_enabled();
+        self.m.set_keep_first_lane(amd_heap_forms && self.pixel);
+        self.m.set_keep_non_uniform(amd_heap_forms);
         // On native Windows AMD D3D12, pixel shaders with no whole-quad ops never run
         // helper lanes (`Module::helpers_never_run`, Edynu/larp-amd-rdna `171fe5e0`).
         let helpers = self.pixel && super::host_native_amd() && self.m.helpers_never_run() > 0;

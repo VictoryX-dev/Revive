@@ -557,6 +557,7 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.retype_float_phis();
                     changed |= self.prune();
+                    changed |= self.branch_on_plain_conditions();
                     changed |= self.fold_uniform_wave_reads();
                 }
                 if passes & LICM != 0 {
@@ -1024,12 +1025,14 @@ impl Module {
                 if b == usize::MAX {
                     continue;
                 }
-                if let Some(x) = self.first_lane_of(V::Inst(i as u32))
+                if !self.keep_first_lane
+                    && let Some(x) = self.first_lane_of(V::Inst(i as u32))
                     && !self.pinned_wave_reads.contains(&(i as u32))
                     && u.is_u(x, b)
                 {
                     repl[i] = Some(x);
-                } else if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                } else if !self.keep_non_uniform
+                    && self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
                     && !size_handles[i]
                     && let &[_, index, _, per_lane] = &args[..]
                     && self.int_k(per_lane) == Some((1, 1))
@@ -1062,6 +1065,49 @@ impl Module {
             }
         }
         true
+    }
+
+    /// If `v` is `xor x, true` (boolean negation), returns `Some(x)`.
+    fn bool_not(&self, v: V) -> Option<V> {
+        let V::Inst(xi) = v else { return None };
+        let Op::Bin(Bin::Xor, x, y, _) = self.insts[xi as usize].op else {
+            return None;
+        };
+        if self.int_k(y) == Some((1, 1)) {
+            Some(x)
+        } else if self.int_k(x) == Some((1, 1)) {
+            Some(y)
+        } else {
+            None
+        }
+    }
+
+    /// Rewrites `br (xor c, true), a, b` to `br c, b, a`, eliminating the
+    /// negation when dead and working around an AMD `amdxc64` compiler bug on
+    /// the shadow tile classifier (`9991e29feaa26e3e`) where branching on
+    /// `xor (icmp ne 0, phi), true` dropped direct sunlight.
+    /// Ported from `iceboerg00/larp-amd` (`amd-4.7`, GPL-3.0-or-later).
+    fn branch_on_plain_conditions(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
+                continue;
+            };
+            if t == f {
+                continue;
+            }
+            let mut plain = false;
+            while let Some(x) = self.bool_not(c) {
+                c = x;
+                std::mem::swap(&mut t, &mut f);
+                plain = true;
+            }
+            if plain {
+                self.blocks[b].term = Some(Term::CondBr(c, t, f));
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// The constant `x` of the integer type `ty`, kept sign-extended as
@@ -5359,6 +5405,111 @@ mod wave_and_f16_tests {
             })
             .expect("store present");
         assert_eq!(m.int_k(store_args[6]), Some((32, 0x3C00)));
+    }
+
+    /// AMD host guards (`iceboerg00/larp-amd` `9fc9808c`): `keep_first_lane`
+    /// keeps uniform `waveReadLaneFirst` calls and `keep_non_uniform` keeps the
+    /// non-uniform flag on `createHandleFromHeap`.
+    #[test]
+    fn amd_keep_first_lane_and_non_uniform_guards_preserve_driver_workarounds() {
+        let mut m = Module::default();
+        m.set_keep_first_lane(true);
+        m.set_keep_non_uniform(true);
+        let void = m.void();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i8p = m.ptr(i8t);
+        let i32t = m.int(32);
+        let h_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+        let fty = m.func_ty(void, vec![]);
+        m.ptr(fty);
+        let _main = m.function("main", fty, None, true);
+        let f_gid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(f_gid_ty);
+        let f_gid = m.function("dx.op.groupId.i32", f_gid_ty, Some(Attr::ReadNone), false);
+        let f_wave_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(f_wave_ty);
+        let f_wave = m.function("dx.op.waveReadLaneFirst.i32", f_wave_ty, Some(Attr::NoUnwind), false);
+        let f_heap_ty = m.func_ty(h_ty, vec![i32t, i32t, i1t, i1t]);
+        m.ptr(f_heap_ty);
+        let f_heap = m.function("dx.op.createHandleFromHeap", f_heap_ty, Some(Attr::ReadNone), false);
+        let f_use_ty = m.func_ty(void, vec![h_ty]);
+        m.ptr(f_use_ty);
+        let f_use = m.function("test.use", f_use_ty, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let c0 = m.i32(0);
+        let op_gid = m.i32(94);
+        let op_wave = m.i32(118);
+        let op_heap = m.i32(218);
+        let b_false = m.bool(false);
+        let b_true = m.bool(true);
+        let gid = m.call(b, f_gid, vec![op_gid, c0]);
+        let rd = m.call(b, f_wave, vec![op_wave, gid]);
+        let h = m.call(b, f_heap, vec![op_heap, rd, b_false, b_true]);
+        m.call(b, f_use, vec![h]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(ALL);
+        assert!(
+            m.blocks[b].body.iter().any(|&id| {
+                matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32")
+            }),
+            "keep_first_lane must preserve uniform waveReadLaneFirst"
+        );
+        let heap_nu = m.blocks[b].body.iter().find_map(|&id| match &m.insts[id as usize].op {
+            Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap" => m.int_k(args[3]),
+            _ => None,
+        });
+        assert_eq!(heap_nu, Some((1, 1)), "keep_non_uniform must preserve non_uniform=true");
+    }
+
+    /// `branch_on_plain_conditions` (`iceboerg00/larp-amd` `amd-4.7`): flips
+    /// `br (xor c, true), t, f` to `br c, f, t` and eliminates the dead `xor`.
+    #[test]
+    fn branch_on_plain_conditions_flips_negated_branch() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let fty = m.func_ty(void, vec![]);
+        m.ptr(fty);
+        let _main = m.function("main", fty, None, true);
+        let f_in_ty = m.func_ty(i32t, vec![]);
+        m.ptr(f_in_ty);
+        let f_in = m.function("test.in", f_in_ty, Some(Attr::NoUnwind), false);
+        let f_side_ty = m.func_ty(void, vec![i32t]);
+        m.ptr(f_side_ty);
+        let f_side = m.function("test.side", f_side_ty, Some(Attr::NoUnwind), false);
+
+        let entry = m.new_block();
+        let bt = m.new_block();
+        let bf = m.new_block();
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c2 = m.i32(2);
+        let v = m.call(entry, f_in, vec![]);
+        let cond = m.cmp(entry, pred::NE, v, c0);
+        let b_true = m.bool(true);
+        let neg = m.bin(entry, Bin::Xor, cond, b_true);
+        m.terminate(entry, Term::CondBr(neg, bt, bf));
+        m.call(bt, f_side, vec![c1]);
+        m.terminate(bt, Term::Ret);
+        m.call(bf, f_side, vec![c2]);
+        m.terminate(bf, Term::Ret);
+
+        m.optimise(ALL);
+        assert!(
+            matches!(m.blocks[entry].term, Some(Term::CondBr(c, t, f)) if c == cond && t == bf && f == bt),
+            "expected flipped CondBr(cond, bf, bt), got {:?}",
+            m.blocks[entry].term
+        );
+        assert!(
+            !m.blocks[entry]
+                .body
+                .iter()
+                .any(|&id| matches!(m.insts[id as usize].op, Op::Bin(Bin::Xor, _, _, _))),
+            "dead negation xor should be dropped"
+        );
     }
 }
 
