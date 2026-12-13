@@ -3,8 +3,8 @@
 //! polls sleep where its render thread ends a frame and where one of its
 //! pools has run out, and only the place tells those apart.
 //!
-//! The optional `VICTORYX_WAIT_SPIN_US` setting lets all title-imported non-alertable single-object waits poll briefly
-//! before blocking; it has no caller-RVA filter. It is off by default; see the FAQ before enabling it.
+//! The `VICTORYX_WAIT_SPIN_US` setting lets title-imported non-alertable single-object waits poll briefly
+//! before blocking; it auto-enables at 50 µs on CPUs with 12+ logical threads (0 below), and `0` disables it.
 #![allow(non_snake_case)]
 
 use std::hint::spin_loop;
@@ -43,25 +43,46 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
 /// have already shown diminishing returns and can steal time from workers.
 const MAX_WAIT_SPIN_US: u32 = 200;
 
+/// Logical-thread floor above which wait polling auto-enables at [`AUTO_WAIT_SPIN_US`].
+const AUTO_WAIT_SPIN_THREADS: usize = 12;
+const AUTO_WAIT_SPIN_US: u32 = 50;
+
 /// Poll cadence while the title's wait is in its short spin window.
 const WAIT_POLL_INTERVAL: Duration = Duration::from_micros(1);
 
-/// Parse the opt-in spin window, keeping malformed values and unset values off.
-fn parse_wait_spin_us(raw: Option<&str>) -> u32 {
-    raw.and_then(|value| value.trim().parse::<u32>().ok())
-        .unwrap_or(0)
-        .min(MAX_WAIT_SPIN_US)
+/// Default spin window for a host with `logical_threads` hardware threads.
+fn default_wait_spin_us(logical_threads: usize) -> u32 {
+    if logical_threads >= AUTO_WAIT_SPIN_THREADS {
+        AUTO_WAIT_SPIN_US
+    } else {
+        0
+    }
+}
+
+/// Parse the spin window, falling back to `default_us` when unset and 0 on malformed values.
+fn parse_wait_spin_us(raw: Option<&str>, default_us: u32) -> u32 {
+    match raw {
+        None => default_us.min(MAX_WAIT_SPIN_US),
+        Some(value) if value.trim().is_empty() => default_us.min(MAX_WAIT_SPIN_US),
+        Some(value) => value
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(0)
+            .min(MAX_WAIT_SPIN_US),
+    }
 }
 
 /// The spin window is fixed at module initialization, before title imports are resolved.
 fn wait_spin_us() -> u32 {
     static SPIN_US: OnceLock<u32> = OnceLock::new();
     *SPIN_US.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let default_us = default_wait_spin_us(logical);
         let raw = std::env::var("VICTORYX_WAIT_SPIN_US").ok();
         let requested = raw
             .as_deref()
             .and_then(|value| value.trim().parse::<u32>().ok());
-        let spin_us = parse_wait_spin_us(raw.as_deref());
+        let spin_us = parse_wait_spin_us(raw.as_deref(), default_us);
 
         if let Some(requested) = requested {
             if requested > MAX_WAIT_SPIN_US {
@@ -71,14 +92,16 @@ fn wait_spin_us() -> u32 {
                     "VICTORYX_WAIT_SPIN_US was clamped"
                 );
             }
-        } else if raw.is_some() {
+        } else if raw.as_deref().is_some_and(|v| !v.trim().is_empty()) {
             tracing::warn!("invalid VICTORYX_WAIT_SPIN_US; wait polling remains disabled");
         }
 
         if spin_us != 0 {
             tracing::info!(
                 spin_us,
-                "opt-in title wait polling enabled (non-alertable single-object waits)"
+                logical,
+                auto = raw.is_none(),
+                "title wait polling enabled (non-alertable single-object waits; VICTORYX_WAIT_SPIN_US=0 disables)"
             );
         }
         spin_us
@@ -188,13 +211,20 @@ mod tests {
     };
 
     #[test]
-    fn spin_setting_is_off_by_default_and_bounded() {
-        assert_eq!(parse_wait_spin_us(None), 0);
-        assert_eq!(parse_wait_spin_us(Some("0")), 0);
-        assert_eq!(parse_wait_spin_us(Some(" 50 ")), 50);
-        assert_eq!(parse_wait_spin_us(Some("200")), 200);
-        assert_eq!(parse_wait_spin_us(Some("201")), MAX_WAIT_SPIN_US);
-        assert_eq!(parse_wait_spin_us(Some("not-a-number")), 0);
+    fn spin_setting_is_adaptive_and_bounded() {
+        assert_eq!(default_wait_spin_us(8), 0);
+        assert_eq!(default_wait_spin_us(11), 0);
+        assert_eq!(default_wait_spin_us(12), 50);
+        assert_eq!(default_wait_spin_us(32), 50);
+
+        assert_eq!(parse_wait_spin_us(None, 0), 0);
+        assert_eq!(parse_wait_spin_us(None, 50), 50);
+        assert_eq!(parse_wait_spin_us(Some(""), 50), 50);
+        assert_eq!(parse_wait_spin_us(Some("0"), 50), 0);
+        assert_eq!(parse_wait_spin_us(Some(" 50 "), 0), 50);
+        assert_eq!(parse_wait_spin_us(Some("200"), 0), 200);
+        assert_eq!(parse_wait_spin_us(Some("201"), 0), MAX_WAIT_SPIN_US);
+        assert_eq!(parse_wait_spin_us(Some("not-a-number"), 50), 0);
     }
 
     #[test]
