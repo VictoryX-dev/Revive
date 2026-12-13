@@ -89,6 +89,12 @@ which licence. Nothing listed here is presented as ReVIve's own.
     in `vx-gpu` (`finals::refresh`): only the entries inside the asked range are checked for
     ranges no longer final, the one-range case allocates nothing, missing parts are found
     without allocating, and the copied parts are marked under one lock.
+  - In shader translation, output bit-identical for every input: the f32 value-range
+    analyses of the bitcode optimiser in `vx-shader` (whether a value is finite,
+    non-negative or never zero, and a bound on its size) and the folds they allow:
+    `fcmp oeq x, 0` where `x` is never zero, and the zero tests of `legacy_mul` where they
+    cannot change its value. Only the cases exact under every denormal mode were taken;
+    tequila's `host_fast` cases were left out.
 
 ## Projects larp builds on (as larp credits them)
 
