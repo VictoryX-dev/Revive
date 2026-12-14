@@ -492,6 +492,127 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     ]
 }
 
+/// Whether a barrier subresource range `sub` covers flattened `subresource`
+/// of a texture with `shape = [mips, slices, planes]` (ported from
+/// `larpcity/larp#2259`, GPL-3.0-or-later).
+pub(crate) fn subresource_in_range(shape: [u32; 3], sub: [u32; 6], subresource: u32) -> bool {
+    let [mips, slices, planes] = shape;
+    let Some(total) = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes)) else {
+        return false;
+    };
+    if subresource >= total {
+        return false;
+    }
+    if sub[1] == 0 {
+        return sub[0] == ALL_SUBRESOURCES || sub[0] == subresource;
+    }
+    let plane_stride = mips * slices;
+    let plane = subresource / plane_stride;
+    let rem = subresource % plane_stride;
+    let slice = rem / mips;
+    let mip = rem % mips;
+    let mip_end = sub[0].saturating_add(sub[1]).min(mips);
+    let slice_end = sub[2].saturating_add(sub[3].max(1)).min(slices);
+    let plane_end = sub[4].saturating_add(sub[5].max(1)).min(planes);
+    mip >= sub[0] && mip < mip_end && slice >= sub[2] && slice < slice_end && plane >= sub[4] && plane < plane_end
+}
+
+/// Resolves the host layout of flattened `subresource` from `initial` (the
+/// submitted layout) plus `entries` recorded in the current command list in
+/// order, returning `Some((layout, from_in_list))` or `None` if `subresource`
+/// is out of range for `shape`.
+pub(crate) fn resolve_subresource_layout_sourced(
+    shape: [u32; 3],
+    initial: u32,
+    entries: impl IntoIterator<Item = ([u32; 6], u32)>,
+    subresource: u32,
+) -> Option<(u32, bool)> {
+    let [mips, slices, planes] = shape;
+    let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+    if subresource >= total {
+        return None;
+    }
+    let mut layout = initial;
+    let mut from_in_list = false;
+    for (sub, stated) in entries {
+        if subresource_in_range(shape, sub, subresource) {
+            layout = stated;
+            from_in_list = true;
+        }
+    }
+    Some((layout, from_in_list))
+}
+
+/// Resolves the host layout of flattened `subresource` (`None` if out of range).
+#[cfg(test)]
+pub(crate) fn resolve_subresource_layout(
+    shape: [u32; 3],
+    initial: u32,
+    entries: impl IntoIterator<Item = ([u32; 6], u32)>,
+    subresource: u32,
+) -> Option<u32> {
+    resolve_subresource_layout_sourced(shape, initial, entries, subresource).map(|(layout, _)| layout)
+}
+
+/// Whether a title-issued GPU copy (`CopyResource` / `CopyTextureRegion` /
+/// `read_back`) reading a title-managed texture in `layout` needs a temporary
+/// `layout -> LAYOUT_COPY_SOURCE -> layout` bracket.
+///
+/// PR #110 kept `LAYOUT_SHADER_RESOURCE` intact (preserving RDNA 4 DCC/HTILE
+/// instead of promoting it to `LAYOUT_GENERIC_READ | ACCESS_COPY_SOURCE`), so
+/// any title copy out of `LAYOUT_SHADER_RESOURCE` (or any non-copy-source
+/// layout explicitly entered earlier in the same command list) must bracket to
+/// `LAYOUT_COPY_SOURCE` to guarantee D3D12 legality and DCC decompression.
+/// Copies whose source is already in `COPY_SOURCE` / `GENERIC_READ` / `COMMON`
+/// take zero barriers.
+pub(crate) fn needs_title_copy_bracket(layout: u32, from_in_list: bool) -> bool {
+    layout != LAYOUT_UNDEFINED
+        && !holds(layout, ACCESS_COPY_SOURCE)
+        && (layout == LAYOUT_SHADER_RESOURCE || layout == 21 || from_in_list)
+}
+
+/// Brackets a title-issued GPU copy reading `texture` (`subresource = Some(i)`
+/// for `CopyTextureRegion` / `read_back`, `None` for whole-texture
+/// `CopyResource`) to `LAYOUT_COPY_SOURCE` and back whenever the source layout
+/// does not hold `ACCESS_COPY_SOURCE` (e.g. `LAYOUT_SHADER_RESOURCE` after DCC
+/// preservation or an in-list write layout). Returns empty vectors for
+/// layer-owned textures (`rest().is_some()`) and for textures already in a
+/// copy-source-compatible layout.
+pub(crate) fn bracket_title_copy(
+    list: &HostList,
+    texture: &crate::resource::HostTexture,
+    subresource: Option<u32>,
+) -> (smallvec::SmallVec<[Texture; 4]>, smallvec::SmallVec<[Texture; 4]>) {
+    if texture.rest().is_some() {
+        return (smallvec::SmallVec::new(), smallvec::SmallVec::new());
+    }
+    let mut there = smallvec::SmallVec::new();
+    let mut back = smallvec::SmallVec::new();
+    match subresource {
+        Some(sub) => {
+            if let Some((layout, from_in_list)) = list.layout_of_now_sourced(texture, sub)
+                && needs_title_copy_bracket(layout, from_in_list)
+            {
+                let [to, from] = around(&texture.texture, [sub, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE);
+                there.push(to);
+                back.push(from);
+            }
+        }
+        None => {
+            for (sub, layout, from_in_list) in list.layouts_now_sourced(texture) {
+                if needs_title_copy_bracket(layout, from_in_list) {
+                    let [to, from] = around(&texture.texture, sub, layout, ACCESS_COPY_SOURCE);
+                    there.push(to);
+                    back.push(from);
+                }
+            }
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    stats::add(stats::BRACKETS, there.len() as u64);
+    (there, back)
+}
+
 /// The texture barriers that bracket an in-list layer read/copy on `texture`
 /// inside a title command list `list` (`dlssfg::dispatched` or `texture::alias`)
 /// while preserving `LAYOUT_SHADER_RESOURCE` (`larpcity/larp` #5502, GPL-3.0-or-later).
@@ -1957,6 +2078,308 @@ mod tests {
             LAYOUT_UNDEFINED,
         ] {
             assert!(!holds(layout, ACCESS_COPY_SOURCE), "layout {layout} must be bracketed before COPY_SOURCE");
+        }
+    }
+
+    #[test]
+    fn multi_subresource_nonzero_mip_and_slice_layouts_require_copy_source_bracket() {
+        // 3 mips * 2 array slices * 1 plane = 6 subresources.
+        let shape = [3, 2, 1];
+        // Subresource index = mip + slice * mips.
+        // Start in LAYOUT_COMMON, then transition mip 2 slice 0 (idx 2) to RENDER_TARGET,
+        // and slice 1 all mips (idx 3..=5) via range barrier to SHADER_RESOURCE.
+        let entries = [
+            ([2, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET),
+            ([0, 3, 1, 1, 0, 1], LAYOUT_SHADER_RESOURCE),
+            ([1, 1, 1, 1, 0, 1], LAYOUT_UNORDERED_ACCESS),
+        ];
+        assert_eq!(resolve_subresource_layout_sourced(shape, LAYOUT_COMMON, entries, 0), Some((LAYOUT_COMMON, false)));
+        assert_eq!(resolve_subresource_layout_sourced(shape, LAYOUT_COMMON, entries, 2), Some((LAYOUT_RENDER_TARGET, true)));
+        assert_eq!(resolve_subresource_layout_sourced(shape, LAYOUT_COMMON, entries, 3), Some((LAYOUT_SHADER_RESOURCE, true)));
+        assert_eq!(resolve_subresource_layout_sourced(shape, LAYOUT_COMMON, entries, 4), Some((LAYOUT_UNORDERED_ACCESS, true)));
+        assert_eq!(resolve_subresource_layout_sourced(shape, LAYOUT_COMMON, entries, 5), Some((LAYOUT_SHADER_RESOURCE, true)));
+        assert_eq!(resolve_subresource_layout_sourced(shape, LAYOUT_COMMON, entries, 6), None);
+        assert_eq!(resolve_subresource_layout_sourced(shape, LAYOUT_COMMON, entries, u32::MAX), None);
+    }
+
+    #[test]
+    fn title_copy_brackets_shader_resource_and_in_list_write_layouts_only() {
+        // Layouts already compatible with COPY_SOURCE never emit brackets.
+        for layout in [LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_COPY_SOURCE, LAYOUT_DIRECT_GENERIC_READ] {
+            assert!(!needs_title_copy_bracket(layout, false));
+            assert!(!needs_title_copy_bracket(layout, true));
+        }
+        // SHADER_RESOURCE (and DIRECT_SHADER_RESOURCE = 21) always bracket even from submitted state
+        // because PR #110 preserves DCC instead of promoting SHADER_RESOURCE to GENERIC_READ.
+        for layout in [LAYOUT_SHADER_RESOURCE, 21] {
+            assert!(needs_title_copy_bracket(layout, false));
+            assert!(needs_title_copy_bracket(layout, true));
+        }
+        // Write layouts bracket when explicitly entered in the current command list,
+        // but do not guess from stale submitted state when in_list has no barrier.
+        for layout in [LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS, LAYOUT_COPY_DEST] {
+            assert!(!needs_title_copy_bracket(layout, false));
+            assert!(needs_title_copy_bracket(layout, true));
+        }
+        // UNDEFINED is never guessed as a title copy bracket.
+        assert!(!needs_title_copy_bracket(LAYOUT_UNDEFINED, false));
+        assert!(!needs_title_copy_bracket(LAYOUT_UNDEFINED, true));
+    }
+
+    #[test]
+    #[ignore = "hardware D3D12 Debug Layer validation"]
+    fn copy_dcc_barriers_validate_on_hardware_with_debug_layer() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::core::Interface;
+
+        // Enable the D3D12 Debug Layer before creating the test device.
+        let mut debug: Option<ID3D12Debug> = None;
+        // SAFETY: standard D3D12 debug interface query.
+        if unsafe { D3D12GetDebugInterface(&mut debug) }.is_err() {
+            eprintln!("D3D12 Debug Layer unavailable on this machine; skipping");
+            return;
+        }
+        if let Some(d) = debug {
+            unsafe { d.EnableDebugLayer() };
+        }
+
+        let mut device: Option<ID3D12Device10> = None;
+        // SAFETY: create default hardware D3D12Device10 for Enhanced Barriers validation.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+        let info_queue: Option<ID3D12InfoQueue> = device.cast().ok();
+        if let Some(iq) = &info_queue {
+            unsafe { iq.ClearStoredMessages() };
+        }
+
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList7 = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .unwrap();
+
+            // Multi-mip, multi-slice RGBA8 render target + UAV texture (3 mips x 2 slices = 6 subresources).
+            let tex_desc = D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 2,
+                MipLevels: 3,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let clear = [64.0 / 255.0, 128.0 / 255.0, 192.0 / 255.0, 1.0];
+            let opt_clear = D3D12_CLEAR_VALUE {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Anonymous: D3D12_CLEAR_VALUE_0 { Color: clear },
+            };
+            let default_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut src_tex: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource3(
+                    &default_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &tex_desc,
+                    D3D12_BARRIER_LAYOUT_COMMON,
+                    Some(&opt_clear),
+                    None,
+                    None,
+                    &mut src_tex,
+                )
+                .unwrap();
+            let src_tex = src_tex.unwrap();
+
+            let mut dst_tex: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource3(
+                    &default_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &tex_desc,
+                    D3D12_BARRIER_LAYOUT_COPY_DEST,
+                    Some(&opt_clear),
+                    None,
+                    None,
+                    &mut dst_tex,
+                )
+                .unwrap();
+            let dst_tex = dst_tex.unwrap();
+
+            // Readback buffer big enough for mip 0 (64x64x4 = 16 KiB, row pitch 256).
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut total_bytes = 0u64;
+            device.GetCopyableFootprints1(&tex_desc, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut total_bytes));
+            let rb_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let rb_desc = D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: total_bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut rb_buf: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource3(
+                    &rb_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &rb_desc,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    None,
+                    None,
+                    None,
+                    &mut rb_buf,
+                )
+                .unwrap();
+            let rb_buf = rb_buf.unwrap();
+
+            // RTV heap to clear mip 0 slice 0 and mip 2 slice 0 (subresource 2) — triggers RDNA4 fast-clear/DCC.
+            let rtv_heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 2,
+                    ..Default::default()
+                })
+                .unwrap();
+            let rtv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            let rtv0 = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            let rtv2 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv0.ptr + rtv_step };
+            for (mip, handle) in [(0u32, rtv0), (2u32, rtv2)] {
+                let rtv = D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
+                            MipSlice: mip,
+                            FirstArraySlice: 0,
+                            ArraySize: 1,
+                            PlaneSlice: 0,
+                        },
+                    },
+                };
+                device.CreateRenderTargetView(&src_tex, Some(&rtv), handle);
+            }
+
+            // Transition whole texture COMMON -> RENDER_TARGET and clear with a distinct non-black color.
+            let to_rt = Texture {
+                sync: [SYNC_NONE, SYNC_RENDER_TARGET],
+                access: [ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET],
+                layout: [LAYOUT_COMMON, LAYOUT_RENDER_TARGET],
+                resource: src_tex.as_raw(),
+                sub: WHOLE,
+                flags: 0,
+            };
+            record_textures7(&list, &[to_rt]);
+            list.ClearRenderTargetView(rtv0, &clear, None);
+            list.ClearRenderTargetView(rtv2, &clear, None);
+
+            // 1) Copy subresource 2 directly from RENDER_TARGET using our `around` bracket (like copy_into_block).
+            let [to_copy2, back_rt2] = around(&src_tex, [2, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET, ACCESS_COPY_SOURCE);
+            record_textures7(&list, &[to_copy2]);
+            let dst_sub2 = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&dst_tex),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 2 },
+            };
+            let src_sub2 = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&src_tex),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 2 },
+            };
+            list.CopyTextureRegion(&dst_sub2, 0, 0, 0, &src_sub2, None);
+            record_textures7(&list, &[back_rt2]);
+
+            // 2) Transition whole texture RENDER_TARGET -> SHADER_RESOURCE (DCC stays compressed on RDNA4!),
+            // then copy subresource 0 into readback buffer using our `around` bracket (like bracket_title_copy).
+            let to_sr = Texture {
+                sync: [SYNC_RENDER_TARGET, SYNC_ALL_SHADING],
+                access: [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                layout: [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                resource: src_tex.as_raw(),
+                sub: WHOLE,
+                flags: 0,
+            };
+            record_textures7(&list, &[to_sr]);
+            let [to_copy0, back_sr0] = around(&src_tex, [0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE, ACCESS_COPY_SOURCE);
+            record_textures7(&list, &[to_copy0]);
+            let dst_rb = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&rb_buf),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            };
+            let src_sub0 = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&src_tex),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&dst_rb, 0, 0, 0, &src_sub0, None);
+            record_textures7(&list, &[back_sr0]);
+
+            // 3) CopyResource across whole texture from SHADER_RESOURCE using `around(..., WHOLE, ...)`.
+            let [to_copy_all, back_sr_all] = around(&src_tex, WHOLE, LAYOUT_SHADER_RESOURCE, ACCESS_COPY_SOURCE);
+            record_textures7(&list, &[to_copy_all]);
+            list.CopyResource(&dst_tex, &src_tex);
+            record_textures7(&list, &[back_sr_all]);
+
+            list.Close().unwrap();
+            let base: ID3D12CommandList = list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(base)]);
+            queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::hint::spin_loop();
+            }
+
+            // Verify every single readback pixel in mip 0 matches the exact clear color (no DCC black tiles!).
+            let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            rb_buf.Map(0, None, Some(&mut ptr)).unwrap();
+            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), total_bytes as usize);
+            let pitch = footprint.Footprint.RowPitch as usize;
+            for y in 0..64usize {
+                for x in 0..64usize {
+                    let off = y * pitch + x * 4;
+                    let px = &bytes[off..off + 4];
+                    assert_eq!(px, &[64, 128, 192, 255], "DCC/copy mismatch at ({x}, {y}): got {px:?}");
+                }
+            }
+            rb_buf.Unmap(0, None);
+
+            assert!(device.GetDeviceRemovedReason().is_ok(), "device removed during copy barrier test");
+            if let Some(iq) = &info_queue {
+                let count = iq.GetNumStoredMessages();
+                let mut errors = Vec::new();
+                for i in 0..count {
+                    let mut len = 0usize;
+                    let _ = iq.GetMessage(i, None, &mut len);
+                    let mut buf = vec![0u8; len];
+                    if iq.GetMessage(i, Some(buf.as_mut_ptr().cast()), &mut len).is_ok() {
+                        let msg = &*(buf.as_ptr().cast::<D3D12_MESSAGE>());
+                        if matches!(
+                            msg.Severity,
+                            D3D12_MESSAGE_SEVERITY_CORRUPTION
+                                | D3D12_MESSAGE_SEVERITY_ERROR
+                                | D3D12_MESSAGE_SEVERITY_WARNING
+                        ) {
+                            let text = std::ffi::CStr::from_ptr(msg.pDescription.cast()).to_string_lossy().into_owned();
+                            errors.push(format!("[{:?} id={}] {text}", msg.Severity, msg.ID.0));
+                        }
+                    }
+                }
+                assert!(errors.is_empty(), "D3D12 Debug Layer reported issues:\n{}", errors.join("\n"));
+            }
         }
     }
 

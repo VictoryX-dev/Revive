@@ -1378,11 +1378,16 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         uses(list, dst, COPY_DEST);
         uses(list, src, COPY_SOURCE);
         crate::texture::host_written(dst);
+        let (to_copy, back_from_copy) = crate::resource::host_copy(src)
+            .map(|copy| crate::barriers::bracket_title_copy(list, &copy, None))
+            .unwrap_or_default();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         // SAFETY: an open list and live textures.
         list.mark_work();
+        crate::barriers::record_textures7(&list.list7, &to_copy);
         unsafe { list.list.CopyResource(to, from) };
+        crate::barriers::record_textures7(&list.list7, &back_from_copy);
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
@@ -1466,6 +1471,7 @@ extern "system" fn copy_texture_region(
     }
     let mut from = src;
     let _upload; // keeps the source alive while this call records it
+    let mut copy_bracket = (smallvec::SmallVec::new(), smallvec::SmallVec::new());
     #[cfg(feature = "diagnostics")]
     let mut read = None;
     if src.kind == FOOTPRINT {
@@ -1507,6 +1513,9 @@ extern "system" fn copy_texture_region(
             crate::texture::used(src.resource);
         }
         uses(list, src.resource, COPY_SOURCE);
+        if let Some(src_copy) = crate::resource::host_copy(src.resource) {
+            copy_bracket = crate::barriers::bracket_title_copy(list, &src_copy, Some(src.footprint.offset as u32));
+        }
         from.resource = texture.as_raw().cast_const().cast();
     }
     uses(list, dst.resource, COPY_DEST);
@@ -1540,6 +1549,7 @@ extern "system" fn copy_texture_region(
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     list.mark_work();
+    crate::barriers::record_textures7(&list.list7, &copy_bracket.0);
     unsafe {
         list.list.CopyTextureRegion(
             (&raw const to_location).cast(),
@@ -1550,6 +1560,7 @@ extern "system" fn copy_texture_region(
             host_box,
         )
     };
+    crate::barriers::record_textures7(&list.list7, &copy_bracket.1);
 }
 
 /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
@@ -1656,6 +1667,9 @@ fn read_back(
             crate::texture::used(src.resource);
         }
         uses(list, src.resource, COPY_SOURCE);
+        let (to_copy, back_from_copy) = crate::resource::host_copy(src.resource)
+            .map(|copy| crate::barriers::bracket_title_copy(list, &copy, Some(src.footprint.offset as u32)))
+            .unwrap_or_default();
         let mut from = src;
         from.resource = texture.as_raw().cast_const().cast();
         let mut to = dst;
@@ -1668,10 +1682,12 @@ fn read_back(
         // footprint lies in the copy (checked above); the box is the
         // title's.
         list.mark_work();
+        crate::barriers::record_textures7(&list.list7, &to_copy);
         unsafe {
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
+        crate::barriers::record_textures7(&list.list7, &back_from_copy);
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
         return Ok(());
     }
@@ -1681,6 +1697,9 @@ fn read_back(
         crate::texture::used(src.resource);
     }
     uses(list, src.resource, COPY_SOURCE);
+    let (to_copy, back_from_copy) = crate::resource::host_copy(src.resource)
+        .map(|copy| crate::barriers::bracket_title_copy(list, &copy, Some(src.footprint.offset as u32)))
+        .unwrap_or_default();
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
     let mut to = dst;
@@ -1698,12 +1717,32 @@ fn read_back(
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
     list.mark_work();
+    crate::barriers::record_textures7(&list.list7, &to_copy);
     unsafe {
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
+    crate::barriers::record_textures7(&list.list7, &back_from_copy);
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
+}
+
+/// Bracket decision for [`copy_into_block`] (ported from `larpcity/larp#2259`,
+/// GPL-3.0-or-later): fail closed on out-of-range subresources instead of
+/// falling through to the unbracketed path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyBracket {
+    Invalid,
+    Unbracketed,
+    Around(u32),
+}
+
+fn copy_bracket(layout: Option<u32>) -> CopyBracket {
+    match layout {
+        None => CopyBracket::Invalid,
+        Some(l) if crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE) => CopyBracket::Unbracketed,
+        Some(l) => CopyBracket::Around(l),
+    }
 }
 
 /// The title's copy of a readback item's level, where it states it
@@ -1726,16 +1765,20 @@ pub(crate) fn copy_into_block(
     let texture = &copy.texture;
     // The title's `gctx_copy_from_texture_memory_q` uses `CopyMemoryToMemoryX`
     // on the console and may not transition the texture into a copy-source
-    // layout first. For title-managed textures (`rest().is_none()`), bracket
-    // with a layout transition to `COPY_SOURCE` (and back) when the texture's
-    // current layout does not allow copy reads, or emit a copy-before barrier
-    // otherwise so prior GPU writes (and DCC on AMD) are visible to
-    // `CopyTextureRegion`. Layer-owned textures (`rest().is_some()`) are
-    // transitioned by `uses` via `own_use`.
+    // layout first. For title-managed textures (`rest().is_none()`), resolve
+    // the exact subresource's layout (including multi-mip/multi-slice textures)
+    // and bracket with a layout transition to `COPY_SOURCE` (and back) when it
+    // does not allow copy reads, failing closed on out-of-range subresources.
+    // Layer-owned textures (`rest().is_some()`) are transitioned by `uses` via
+    // `own_use`.
     let bracket = if copy.rest().is_none() {
-        list.layout_now(&copy)
-            .filter(|&l| !crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE))
-            .map(|l| crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE))
+        match copy_bracket(list.layout_of_now(&copy, subresource)) {
+            CopyBracket::Invalid => return false,
+            CopyBracket::Unbracketed => None,
+            CopyBracket::Around(l) => {
+                Some(crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE))
+            }
+        }
     } else {
         None
     };
@@ -1769,6 +1812,8 @@ pub(crate) fn copy_into_block(
     }
     if let Some([_, from_barrier]) = bracket {
         crate::barriers::record_textures7(&list.list7, &[from_barrier]);
+    } else if copy.rest().is_none() {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     }
     list.keep(buffer);
     true
@@ -3120,6 +3165,46 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+/// A copy of a subresource past the texture's last must not be recorded:
+/// the layout lookup finds none, which is not the no-bracket path
+/// (ported from `larpcity/larp#2259`, GPL-3.0-or-later).
+#[cfg(test)]
+mod copy_bracket_tests {
+    use super::{CopyBracket, copy_bracket};
+    use crate::barriers::{
+        ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE, LAYOUT_SHADER_RESOURCE,
+        LAYOUT_UNORDERED_ACCESS, WHOLE, holds, resolve_subresource_layout,
+    };
+
+    #[test]
+    fn out_of_range_subresource_fails_closed() {
+        let shape = [2, 3, 2];
+        let total = shape[0] * shape[1] * shape[2];
+        let entries = [(WHOLE, LAYOUT_COPY_SOURCE)];
+
+        let last = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, total - 1).unwrap();
+        assert_eq!(copy_bracket(Some(last)), CopyBracket::Unbracketed);
+
+        for subresource in [total, total + 1, u32::MAX] {
+            assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, subresource), None);
+            assert_eq!(copy_bracket(None), CopyBracket::Invalid);
+        }
+    }
+
+    #[test]
+    fn copy_bracket_separates_held_and_unheld_layouts_from_invalid() {
+        assert_eq!(copy_bracket(None), CopyBracket::Invalid);
+        for layout in [LAYOUT_COPY_SOURCE, LAYOUT_COMMON] {
+            assert!(holds(layout, ACCESS_COPY_SOURCE));
+            assert_eq!(copy_bracket(Some(layout)), CopyBracket::Unbracketed);
+        }
+        for layout in [LAYOUT_COPY_DEST, LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE] {
+            assert!(!holds(layout, ACCESS_COPY_SOURCE));
+            assert_eq!(copy_bracket(Some(layout)), CopyBracket::Around(layout));
+        }
+    }
+}
 
 #[cfg(test)]
 mod pix_table_tests {

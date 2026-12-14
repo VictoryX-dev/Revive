@@ -12358,6 +12358,60 @@ impl HostList {
         Some(layout)
     }
 
+    /// The host layout of flattened subresource `subresource` of `copy` at this
+    /// point of the list's recording, together with whether a barrier inside
+    /// this command list explicitly set it (`from_in_list`). Returns `None` if
+    /// `subresource` is out of range for `copy.shape()`.
+    pub(crate) fn layout_of_now_sourced(
+        &self,
+        copy: &crate::resource::HostTexture,
+        subresource: u32,
+    ) -> Option<(u32, bool)> {
+        let initial = copy.layout_of(subresource)?;
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        crate::barriers::resolve_subresource_layout_sourced(
+            copy.shape(),
+            initial,
+            entries
+                .iter()
+                .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
+                .map(|(_, sub, stated)| (*sub, *stated)),
+            subresource,
+        )
+    }
+
+    /// The host layout of flattened subresource `subresource` of `copy` at this
+    /// point of the list's recording (`None` if out of range; ported from
+    /// `larpcity/larp#2259`, GPL-3.0-or-later).
+    pub(crate) fn layout_of_now(
+        &self,
+        copy: &crate::resource::HostTexture,
+        subresource: u32,
+    ) -> Option<u32> {
+        self.layout_of_now_sourced(copy, subresource).map(|(layout, _)| layout)
+    }
+
+    /// Current per-subresource (or `WHOLE`) host layouts of `copy` at this
+    /// point of the list's recording, each tagged with `from_in_list` (whether
+    /// a barrier in this list set it). Used by `barriers::bracket_title_copy`
+    /// for whole-texture `CopyResource`.
+    pub(crate) fn layouts_now_sourced(
+        &self,
+        copy: &crate::resource::HostTexture,
+    ) -> smallvec::SmallVec<[([u32; 6], u32, bool); 4]> {
+        let in_list: smallvec::SmallVec<[([u32; 6], u32); 4]> = {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries
+                .iter()
+                .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
+                .map(|(_, sub, stated)| (*sub, *stated))
+                .collect()
+        };
+        let needs_submitted = in_list.is_empty() || !(in_list[0].0[1] == 0 && in_list[0].0[0] == u32::MAX);
+        let submitted = if needs_submitted { copy.layouts() } else { Vec::new() };
+        resolve_layouts_now_sourced(copy.shape(), &submitted, &in_list)
+    }
+
     /// Per-subresource host layouts of `copy` inside a title command list, for
     /// bracketing an in-list layer copy read while keeping `LAYOUT_SHADER_RESOURCE`
     /// intact (ported from `larpcity/larp` #5502, GPL-3.0-or-later).
@@ -19593,6 +19647,74 @@ fn copy_enhanced_barrier_enabled(is_amd: bool) -> bool {
         })
     });
     copy_enhanced_barrier_enabled_for(asked, is_amd)
+}
+
+/// Pure resolver backing [`HostList::layouts_now_sourced`]: applies `in_list`
+/// barriers over `submitted` layouts, preserving `WHOLE` when uniform and
+/// tracking per-subresource `from_in_list`.
+fn resolve_layouts_now_sourced(
+    shape: [u32; 3],
+    submitted: &[([u32; 6], u32)],
+    in_list: &[([u32; 6], u32)],
+) -> smallvec::SmallVec<[([u32; 6], u32, bool); 4]> {
+    if in_list.is_empty() {
+        return submitted.iter().map(|&(sub, l)| (sub, l, false)).collect();
+    }
+    let [mips, slices, planes] = shape;
+    let total = (mips * slices * planes) as usize;
+    let mut all: Option<(u32, bool)> = None;
+    let mut each: Vec<(u32, bool)> = Vec::new();
+    let starts_whole = in_list[0].0[1] == 0 && in_list[0].0[0] == u32::MAX;
+    if !starts_whole {
+        if submitted.len() == 1 && submitted[0].0 == crate::barriers::WHOLE {
+            all = Some((submitted[0].1, false));
+        } else {
+            each = vec![(crate::barriers::LAYOUT_COMMON, false); total];
+            for &(sub, l) in submitted {
+                if sub[1] == 0 && (sub[0] as usize) < each.len() {
+                    each[sub[0] as usize] = (l, false);
+                }
+            }
+        }
+    }
+    for &(sub, layout) in in_list {
+        if sub[1] == 0 && sub[0] == u32::MAX {
+            all = Some((layout, true));
+            each.clear();
+            continue;
+        }
+        if each.is_empty() {
+            let base = all.unwrap_or((crate::barriers::LAYOUT_COMMON, false));
+            if base == (layout, true) {
+                continue;
+            }
+            each = vec![base; total];
+            all = None;
+        }
+        if sub[1] == 0 {
+            if let Some(slot) = each.get_mut(sub[0] as usize) {
+                *slot = (layout, true);
+            }
+        } else {
+            for plane in sub[4]..(sub[4] + sub[5].max(1)).min(planes) {
+                for slice in sub[2]..(sub[2] + sub[3].max(1)).min(slices) {
+                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                        let idx = (mip + slice * mips + plane * mips * slices) as usize;
+                        if let Some(slot) = each.get_mut(idx) {
+                            *slot = (layout, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !each.is_empty() {
+        each.into_iter().enumerate().map(|(i, (l, s))| ([i as u32, 0, 0, 0, 0, 0], l, s)).collect()
+    } else if let Some((l, s)) = all {
+        smallvec::smallvec![(crate::barriers::WHOLE, l, s)]
+    } else {
+        smallvec::SmallVec::new()
+    }
 }
 
 /// Pure subresource-layout resolver backing [`HostList::layouts_for_read_copy`]
