@@ -263,11 +263,16 @@ const ITEMS: usize = FIRST_COPIES + 5;
 const ITEM_COPIES: usize = FIRST_COPIES + 6;
 const ITEM_NOT_COPIED: usize = FIRST_COPIES + 7;
 const ITEMS_FREED: usize = FIRST_COPIES + 8;
+/// Textures written by an earlier part of a split submission, held for its
+/// last part (`VICTORYX_READBACKS_WHOLE`), and held textures taken at the last
+/// part that its own lists did not write.
+const HELD_FOR_LAST: usize = FIRST_COPIES + 9;
+const TAKEN_AT_LAST: usize = FIRST_COPIES + 10;
 /// The check's reads (diagnostics): judged (once a frame per buffer), by
 /// case; before any copy had run; with a copy sent two frames ago or more
 /// not yet run; at an address of no buffer.
 #[cfg(feature = "diagnostics")]
-const READS_BY: usize = FIRST_COPIES + 9; // + Case
+const READS_BY: usize = FIRST_COPIES + 11; // + Case
 #[cfg(feature = "diagnostics")]
 const READ_BEFORE_ANY: usize = READS_BY + CASES; // + Case
 #[cfg(feature = "diagnostics")]
@@ -277,7 +282,87 @@ const READ_NO_BUFFER: usize = READ_LATE + CASES;
 #[cfg(feature = "diagnostics")]
 const N: usize = READ_NO_BUFFER + 1;
 #[cfg(not(feature = "diagnostics"))]
-const N: usize = FIRST_COPIES + 9;
+const N: usize = FIRST_COPIES + 11;
+
+/// `VICTORYX_READBACKS_WHOLE=0` (or `off`/`false`/`no`) copies readback
+/// textures behind each split part of a cut submission instead of deferring
+/// them to the submission's last part; on by default (ported from
+/// `iamsandakelum/ravana` `f8b8c145`, GPL-3.0-or-later).
+pub(crate) fn whole_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_whole_enabled(std::env::var("VICTORYX_READBACKS_WHOLE").ok().as_deref()))
+}
+
+fn parse_whole_enabled(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Readback textures written by earlier parts of a title submission split at
+/// waits, held until the submission's last part runs so readback targets
+/// (such as exposure or water targets) are never copied back half-written
+/// (ported from `iamsandakelum/ravana` `f8b8c145`, GPL-3.0-or-later).
+pub(crate) struct HoldBox<K, T> {
+    pending: Mutex<Vec<(Arc<K>, T)>>,
+}
+
+impl<K, T> Default for HoldBox<K, T> {
+    fn default() -> Self {
+        Self { pending: Mutex::new(Vec::new()) }
+    }
+}
+
+pub(crate) type Held = HoldBox<Kept, Arc<HostTexture>>;
+
+/// Filters `work` across the split-submission parts in `runs`: earlier parts
+/// stash their readback textures into `Held` and return empty; the last part
+/// merges and returns all stashed textures alongside its own. Unsplit
+/// submissions (`parts` empty) return `work` untouched with zero overhead.
+pub(super) fn through(
+    runs: &[&HostList],
+    mut work: Vec<(Arc<Kept>, Arc<HostTexture>)>,
+) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
+    let mut parts: Vec<(Arc<Held>, bool)> = Vec::new();
+    for run in runs {
+        if let Some((held, last)) = run.readbacks_held() {
+            match parts.iter_mut().find(|(known, _)| Arc::ptr_eq(known, &held)) {
+                Some((_, known_last)) => *known_last |= last,
+                None => parts.push((held, last)),
+            }
+        }
+    }
+    if parts.is_empty() {
+        return work;
+    }
+    through_parts(&parts, &mut work)
+}
+
+fn through_parts<K, T>(parts: &[(Arc<HoldBox<K, T>>, bool)], work: &mut Vec<(Arc<K>, T)>) -> Vec<(Arc<K>, T)> {
+    let mut textures = std::mem::take(work);
+    for (held, _) in parts.iter().filter(|(_, last)| *last) {
+        let taken = std::mem::take(&mut *held.pending.lock().unwrap_or_else(|e| e.into_inner()));
+        for item in taken {
+            if !textures.iter().any(|(own, _)| Arc::ptr_eq(own, &item.0)) {
+                add(TAKEN_AT_LAST, 1);
+                textures.push(item);
+            }
+        }
+    }
+    let later = parts.iter().find(|(held, last)| {
+        !*last && !parts.iter().any(|(other, done)| *done && Arc::ptr_eq(other, held))
+    });
+    let Some((held, _)) = later else {
+        return textures;
+    };
+    let mut kept = held.pending.lock().unwrap_or_else(|e| e.into_inner());
+    for item in textures {
+        add(HELD_FOR_LAST, 1);
+        match kept.iter().position(|(known, _)| Arc::ptr_eq(known, &item.0)) {
+            Some(at) => kept[at] = item,
+            None => kept.push(item),
+        }
+    }
+    Vec::new()
+}
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -467,7 +552,7 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
         add(FIRST_COPIES, first.len() as u64);
         work.extend(first);
     }
-    work
+    through(runs, work)
 }
 
 /// Records the copies of `work` ([`written`]) into `list`: each host
@@ -717,7 +802,7 @@ pub(super) fn report(frames: f64) {
     tracing::debug!(
         "  readback buffers' copies per frame: region maps {:.1} ({:.2} MB), query targets {:.1} ({:.2} MB), water \
          set targets {:.1} ({:.2} MB), read-Mapped textures {:.1} ({:.3} MB), item blocks in the title's lists {:.2} \
-         ({:.2} MB); of them first copies at an ask {:.2}; not recorded (no list behind) {:.2}; run {:.1}, frames from \
+         ({:.2} MB); of them first copies at an ask {:.2}; held for last part {:.2}, taken at last part {:.2}; not recorded (no list behind) {:.2}; run {:.1}, frames from \
          send to run mean {:.2} (most since the start {}); items given a block since the start {}, their copies {}, \
          not recorded {}, freed {}",
         per(COPIES_BY),
@@ -731,6 +816,8 @@ pub(super) fn report(frames: f64) {
         per(COPIES_BY + 3),
         mb(COPY_BYTES_BY + 3),
         per(FIRST_COPIES),
+        per(HELD_FOR_LAST),
+        per(TAKEN_AT_LAST),
         per(NOT_RECORDED),
         per(RAN),
         if ran > 0 { d[LATENCY_FRAMES] as f64 / ran as f64 } else { 0.0 },
@@ -768,4 +855,38 @@ pub(super) fn report(frames: f64) {
         ever[READ_LATE + 1],
         ever[READ_LATE + 4],
     );
+}
+
+#[cfg(test)]
+mod whole_tests {
+    use std::sync::Arc;
+
+    use super::{HoldBox, parse_whole_enabled, through_parts};
+
+    #[test]
+    fn split_submission_holds_readbacks_for_last_part_and_deduplicates() {
+        assert!(parse_whole_enabled(None));
+        assert!(parse_whole_enabled(Some("1")));
+        assert!(!parse_whole_enabled(Some("0")));
+        assert!(!parse_whole_enabled(Some("off")));
+
+        let tex_a = Arc::new(1u32);
+        let tex_b = Arc::new(2u32);
+        let held = Arc::new(HoldBox::<u32, u32>::default());
+
+        let mut p1 = vec![(Arc::clone(&tex_a), 10), (Arc::clone(&tex_b), 20)];
+        let out1 = through_parts(&[(Arc::clone(&held), false)], &mut p1);
+        assert!(out1.is_empty());
+
+        let mut p2 = vec![(Arc::clone(&tex_a), 11)];
+        let out2 = through_parts(&[(Arc::clone(&held), false)], &mut p2);
+        assert!(out2.is_empty());
+
+        let mut p3 = vec![(Arc::clone(&tex_a), 12)];
+        let out3 = through_parts(&[(Arc::clone(&held), true)], &mut p3);
+        assert_eq!(out3.len(), 2);
+        assert!(out3.iter().any(|(k, v)| Arc::ptr_eq(k, &tex_a) && *v == 12));
+        assert!(out3.iter().any(|(k, v)| Arc::ptr_eq(k, &tex_b) && *v == 20));
+        assert!(held.pending.lock().unwrap().is_empty());
+    }
 }

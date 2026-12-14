@@ -57,6 +57,7 @@
 //! was stored first) leaves nothing behind.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::{Mutex, MutexGuard};
@@ -517,6 +518,173 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     }
 }
 
+/// `VICTORYX_POOL_OVERLAP_LIMIT=0` (or `off`/`false`/`no`) lets alias-pool
+/// members sharing any physical page overlap without bound, as before; on by
+/// default (ported from `iamsandakelum/ravana` `354cb4b2`, GPL-3.0-or-later).
+fn overlap_limit_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_on_unless_zero(std::env::var("VICTORYX_POOL_OVERLAP_LIMIT").ok().as_deref()))
+}
+
+/// `VICTORYX_POOL_PACKED_APART=0` (or `off`/`false`/`no`) allows packed float
+/// (`R11G11B10_FLOAT`) alias-pool textures to share heap memory with other
+/// members; on by default when VRAM budget has room (ported from
+/// `iamsandakelum/ravana` `74e3ae83`, GPL-3.0-or-later).
+fn packed_apart_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_on_unless_zero(std::env::var("VICTORYX_POOL_PACKED_APART").ok().as_deref()))
+}
+
+fn parse_on_unless_zero(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// What a layout knows of each member to bound how far two overlap.
+#[derive(Clone, Copy)]
+struct PackItem {
+    address: usize,
+    bytes: u64,
+    size: u64,
+    alignment: u64,
+    heap: usize,
+    apart: bool,
+}
+
+/// `common` of a member's `bytes` of title memory scaled to its `size` on the
+/// host (ported from `iamsandakelum/ravana` `354cb4b2`, GPL-3.0-or-later).
+fn scaled(common: u64, bytes: u64, size: u64) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    ((u128::from(common.min(bytes)) * u128::from(size)) / u128::from(bytes)) as u64
+}
+
+/// Whether `desc` is a packed float texture (`DXGI_FORMAT_R11G11B10_FLOAT`),
+/// which shares no heap memory with other members under `VICTORYX_POOL_PACKED_APART`
+/// while VRAM budget has room.
+fn is_packed_float(desc: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+    desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && desc.Format == DXGI_FORMAT_R11G11B10_FLOAT
+}
+
+/// Maximum bytes two alias-pool members `a` and `b` may overlap in a shared heap.
+fn allowed_overlap(
+    a: &PackItem,
+    desc_a: &D3D12_RESOURCE_DESC,
+    b: &PackItem,
+    desc_b: &D3D12_RESOURCE_DESC,
+    common: u64,
+    limit: bool,
+) -> u64 {
+    if common == 0 || a.apart || b.apart {
+        return 0;
+    }
+    if is_shoreline_float_pair(desc_a, desc_b)
+        && incompatible_float_alias((desc_a, a.bytes), (desc_b, b.bytes), common)
+    {
+        return 0;
+    }
+    if !limit {
+        return u64::MAX;
+    }
+    scaled(common, a.bytes, a.size).min(scaled(common, b.bytes, b.size))
+}
+
+/// Packs `items` into `heaps_n` heaps, largest first, placing each member at the
+/// lowest aligned offset where it overlaps no already-placed member by more than
+/// `allowed(i, j)` bytes (ported from `iamsandakelum/ravana` `354cb4b2`, GPL-3.0-or-later).
+fn pack_items(
+    items: &[PackItem],
+    heaps_n: usize,
+    allowed: impl Fn(usize, usize) -> u64,
+) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>) {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(items[i].size), items[i].address));
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+    let mut offsets = vec![0u64; items.len()];
+    let mut blocking: Vec<(u64, u64)> = Vec::new();
+    for &i in &order {
+        let one = &items[i];
+        let there = &mut placed[one.heap];
+        blocking.clear();
+        for &(from, to, j) in there.iter() {
+            let other_size = to - from;
+            let allowance = allowed(i, j);
+            if allowance < one.size.min(other_size) {
+                blocking.push((
+                    from.saturating_add(allowance).saturating_add(1).saturating_sub(one.size),
+                    to.saturating_sub(allowance),
+                ));
+            }
+        }
+        blocking.sort_unstable();
+        let mut offset = 0u64;
+        for &(first, free) in &blocking {
+            if free <= offset {
+                continue;
+            }
+            if first > offset {
+                break;
+            }
+            offset = free.next_multiple_of(one.alignment);
+        }
+        offsets[i] = offset;
+        there.push((offset, offset + one.size, i));
+    }
+    (offsets, placed)
+}
+
+/// Total heap bytes taken by `placed` (each heap's top rounded to PAGE and max member alignment).
+fn placed_heap_bytes(items: &[PackItem], placed: &[Vec<(u64, u64, usize)>]) -> u64 {
+    placed
+        .iter()
+        .map(|there| {
+            let top = there
+                .iter()
+                .map(|p| p.1)
+                .max()
+                .unwrap_or(0)
+                .max(PAGE as u64)
+                .next_multiple_of(PAGE as u64);
+            let alignment = there.iter().map(|p| items[p.2].alignment).max().unwrap_or(PAGE as u64);
+            top.next_multiple_of(alignment)
+        })
+        .sum()
+}
+
+/// Packs `items`, keeping `apart` members isolated when `room` exceeds the extra
+/// heap bytes isolation takes; otherwise falls back to packing them together
+/// (ported from `iamsandakelum/ravana` `74e3ae83`, GPL-3.0-or-later).
+fn pack_with_room(
+    room: Option<u64>,
+    items: &[PackItem],
+    descs: &[D3D12_RESOURCE_DESC],
+    shared_pages: &[Vec<u64>],
+    heaps_n: usize,
+    limit: bool,
+) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>, usize, u64, bool) {
+    let apart_count = items.iter().filter(|it| it.apart).count();
+    let run = |list: &[PackItem]| {
+        pack_items(list, heaps_n, |i, j| {
+            let common = shared_pages[i][j].saturating_mul(PAGE as u64);
+            allowed_overlap(&list[i], &descs[i], &list[j], &descs[j], common, limit)
+        })
+    };
+    let (offsets, placed) = run(items);
+    if apart_count == 0 {
+        return (offsets, placed, 0, 0, false);
+    }
+    let together_items: Vec<PackItem> = items.iter().map(|&it| PackItem { apart: false, ..it }).collect();
+    let (together_offsets, together_placed) = run(&together_items);
+    let extra = placed_heap_bytes(items, &placed).saturating_sub(placed_heap_bytes(&together_items, &together_placed));
+    let refused = room.is_none_or(|r| r <= extra);
+    if refused {
+        (together_offsets, together_placed, apart_count, extra, true)
+    } else {
+        (offsets, placed, apart_count, extra, false)
+    }
+}
+
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
@@ -597,60 +765,34 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         tracing::info!("{said}: not shared, the card has room for it");
         return Err(Why::Room);
     };
-    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     let mut shared_pages: Vec<Vec<u64>> = vec![vec![0; ones.len()]; ones.len()];
     for there in by_page.values() {
         for &i in there {
             for &j in there {
                 if i != j {
-                    shares[i][j] = true;
                     shared_pages[i][j] += 1;
                 }
             }
         }
     }
-    // PR #443 (rison1337 / LarpCity / VODKA Wave 7): prevent incompatible partial
-    // aliasing between the shoreline RGBA32F UAV and packed-float R11G11B10_FLOAT
-    // RT+UAV (eliminates water-edge blue/colored fringes).
-    for i in 0..ones.len() {
-        for j in (i + 1)..ones.len() {
-            if !shares[i][j] {
-                continue;
-            }
-            if is_shoreline_float_pair(&ones[i].desc, &ones[j].desc) {
-                let common = shared_pages[i][j] * PAGE as u64;
-                if incompatible_float_alias((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common) {
-                    shares[i][j] = false;
-                    shares[j][i] = false;
-                }
-            }
-        }
-    }
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
+    let limit = overlap_limit_on();
+    let keep_packed_apart = packed_apart_on();
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
-        }
-    }
+    let items: Vec<PackItem> = ones
+        .iter()
+        .map(|o| PackItem {
+            address: o.address,
+            bytes: o.bytes,
+            size: o.size,
+            alignment: o.alignment,
+            heap: o.heap,
+            apart: keep_packed_apart && is_packed_float(&o.desc),
+        })
+        .collect();
+    let descs: Vec<D3D12_RESOURCE_DESC> = ones.iter().map(|o| o.desc).collect();
+    let room = crate::cardmem::figures().map(|f| f.budget.saturating_sub(f.used));
+    let (offsets, placed, packed_apart_members, packed_apart_bytes, packed_apart_refused) =
+        pack_with_room(room, &items, &descs, &shared_pages, heaps_n, limit);
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
@@ -688,7 +830,15 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
-    tracing::info!("{said}: shared in {} MB of {} heap(s), {why}", held >> 20, heaps.len());
+    tracing::info!(
+        overlap_limit = limit,
+        packed_apart = packed_apart_members,
+        packed_apart_mib = packed_apart_bytes >> 20,
+        packed_apart_refused,
+        "{said}: shared in {} MB of {} heap(s), {why}",
+        held >> 20,
+        heaps.len(),
+    );
     let places = ones
         .iter()
         .enumerate()
@@ -790,6 +940,60 @@ mod shoreline_alias_tests {
         assert!(!incompatible_float_alias((&storage, full), (&mask, part), part));
         let sampled = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..target };
         assert!(!incompatible_float_alias((&storage, full), (&sampled, part), part));
+    }
+
+    #[test]
+    fn overlap_limit_bounds_partial_sharing_and_packed_apart_respects_room() {
+        use super::{
+            PAGE, PackItem, allowed_overlap, is_packed_float, pack_items, pack_with_room, parse_on_unless_zero, scaled,
+        };
+
+        const MIB: u64 = 1 << 20;
+        assert!(parse_on_unless_zero(None));
+        assert!(parse_on_unless_zero(Some("1")));
+        assert!(!parse_on_unless_zero(Some("0")));
+        assert!(!parse_on_unless_zero(Some("off")));
+
+        assert_eq!(scaled(MIB, 4 * MIB, 4 * MIB), MIB);
+        assert_eq!(scaled(MIB, 2 * MIB, 4 * MIB), 2 * MIB);
+        assert_eq!(scaled(8 * MIB, 4 * MIB, 4 * MIB), 4 * MIB);
+        assert_eq!(scaled(MIB, 0, 4 * MIB), 0);
+
+        let r8 = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let packed = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R11G11B10_FLOAT, ..r8 };
+        assert!(is_packed_float(&packed));
+        assert!(!is_packed_float(&r8));
+
+        // Partial sharing: 1 MiB shared out of 4 MiB each -> overlap capped at 1 MiB.
+        let a = PackItem { address: 0, bytes: 4 * MIB, size: 4 * MIB, alignment: PAGE as u64, heap: 0, apart: false };
+        let b = PackItem { address: 1, bytes: 4 * MIB, size: 4 * MIB, alignment: PAGE as u64, heap: 0, apart: false };
+        assert_eq!(allowed_overlap(&a, &r8, &b, &r8, MIB, true), MIB);
+        assert_eq!(allowed_overlap(&a, &r8, &b, &r8, MIB, false), u64::MAX);
+        let (offsets, _) = pack_items(&[a, b], 1, |i, j| {
+            if i == j { 0 } else { allowed_overlap(&a, &r8, &b, &r8, MIB, true) }
+        });
+        assert_eq!(offsets, [0, 3 * MIB]);
+
+        // Packed float member kept apart when room > extra, packed together when room <= extra or None.
+        let c = PackItem { address: 0, bytes: 2 * MIB, size: 2 * MIB, alignment: PAGE as u64, heap: 0, apart: false };
+        let d = PackItem { address: 1, bytes: 2 * MIB, size: 2 * MIB, alignment: PAGE as u64, heap: 0, apart: true };
+        let pages = (2 * MIB) / PAGE as u64;
+        let shared = vec![vec![0, pages], vec![pages, 0]];
+        let descs = [r8, packed];
+        let (off_room, _, members, extra, refused) = pack_with_room(Some(64 * MIB), &[c, d], &descs, &shared, 1, true);
+        assert_eq!(off_room, [0, 2 * MIB]);
+        assert_eq!((members, extra, refused), (1, 2 * MIB, false));
+
+        for tight in [Some(2 * MIB), None] {
+            let (off_tight, _, members, extra, refused) = pack_with_room(tight, &[c, d], &descs, &shared, 1, true);
+            assert_eq!(off_tight, [0, 0]);
+            assert_eq!((members, extra, refused), (1, 2 * MIB, true));
+        }
     }
 }
 
