@@ -161,6 +161,16 @@ pub use host::{
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
+
+#[doc(hidden)]
+pub fn manifest_pipeline_sources() -> &'static [(&'static str, &'static str)] {
+    pipeline::PIPELINE_SOURCES
+}
+
+#[doc(hidden)]
+pub fn manifest_shader_data_sources() -> &'static [(&'static str, &'static str)] {
+    pipeline::SHADER_DATA_SOURCES
+}
 /// For the runtime's changes of mapping (`vx-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.

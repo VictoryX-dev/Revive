@@ -263,9 +263,9 @@ fn state_write(loaded: &Loaded) -> parking_lot::RwLockWriteGuard<'_, State> {
     loaded.state.write()
 }
 
-/// Reads the manifest of this build, if it is on (`make::listed`, before
-/// the listed pipelines are queued; until then every pipeline is made as
-/// without one). Hashes the executable, on the calling thread.
+/// Reads the manifest of this build beside the blobs, when on (`make::listed`,
+/// before the listed pipelines are queued; until then every pipeline is made as
+/// without one).
 pub(crate) fn load() {
     if MANIFEST.get().is_some() {
         return;
@@ -280,7 +280,7 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
+    let identity = identity_now(dir);
     let path = dir.join(FILE);
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
@@ -486,16 +486,79 @@ fn to_hex(bytes: &[u8; 16]) -> String {
     })
 }
 
+/// The `vx-gpu` source files that determine pipeline descriptions, root
+/// signatures, descriptor/sampler heap limits, shader replacement/caching, and
+/// blob names. Tested in `tests/pipeline_sources.rs` against `pipeline/` and
+/// `descriptor/` files and transitive `crate::`/`super::` imports.
+/// Ported from `larpcity/larp#5928` (GPL-3.0-or-later).
+pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
+    ("bvh.rs", include_str!("../bvh.rs")),
+    ("byteviews.rs", include_str!("../byteviews.rs")),
+    ("descriptor.rs", include_str!("../descriptor.rs")),
+    ("descriptor/host.rs", include_str!("../descriptor/host.rs")),
+    ("descriptor/host/stripes.rs", include_str!("../descriptor/host/stripes.rs")),
+    ("descriptor/stage.rs", include_str!("../descriptor/stage.rs")),
+    ("draw.rs", include_str!("../draw.rs")),
+    ("formatviews.rs", include_str!("../formatviews.rs")),
+    ("halves.rs", include_str!("../halves.rs")),
+    ("indirect.rs", include_str!("../indirect.rs")),
+    ("nullviews.rs", include_str!("../nullviews.rs")),
+    ("pipeline.rs", include_str!("../pipeline.rs")),
+    ("pipeline/blobs.rs", include_str!("blobs.rs")),
+    ("pipeline/blobs/pack.rs", include_str!("blobs/pack.rs")),
+    ("pipeline/created.rs", include_str!("created.rs")),
+    ("pipeline/host.rs", include_str!("host.rs")),
+    ("pipeline/make.rs", include_str!("make.rs")),
+    ("pipeline/manifest.rs", include_str!("manifest.rs")),
+    ("pipeline/samplers.rs", include_str!("samplers.rs")),
+    ("primitive.rs", include_str!("../primitive.rs")),
+    ("resource.rs", include_str!("../resource.rs")),
+    ("root.rs", include_str!("../root.rs")),
+    ("rootsize.rs", include_str!("../rootsize.rs")),
+    ("rt.rs", include_str!("../rt.rs")),
+    ("sampler.rs", include_str!("../sampler.rs")),
+    ("shader_cache.rs", include_str!("../shader_cache.rs")),
+    ("shader_replace.rs", include_str!("../shader_replace.rs")),
+    ("signature.rs", include_str!("../signature.rs")),
+];
+
+/// The `vx-shader` per-hash rule and RT site data files that live outside
+/// `vx_shader::sources()` (since individual shader cache entries key on
+/// `rules_for`), included in the warm-manifest source digest so editing any
+/// rule or site table invalidates stale warm manifests automatically.
+/// Verified complete by `tests/pipeline_sources.rs`.
+pub(crate) const SHADER_DATA_SOURCES: &[(&str, &str)] = &[
+    ("emit/by_hash/alike.rs", include_str!("../../../vx-shader/src/emit/by_hash/alike.rs")),
+    ("emit/by_hash/batched_lane_reads.rs", include_str!("../../../vx-shader/src/emit/by_hash/batched_lane_reads.rs")),
+    ("emit/by_hash/bounded_scalar_reads.rs", include_str!("../../../vx-shader/src/emit/by_hash/bounded_scalar_reads.rs")),
+    ("emit/by_hash/chosen_samplers.rs", include_str!("../../../vx-shader/src/emit/by_hash/chosen_samplers.rs")),
+    ("emit/by_hash/code.rs", include_str!("../../../vx-shader/src/emit/by_hash/code.rs")),
+    ("emit/by_hash/counted_views.rs", include_str!("../../../vx-shader/src/emit/by_hash/counted_views.rs")),
+    ("emit/by_hash/defrag_scan.rs", include_str!("../../../vx-shader/src/emit/by_hash/defrag_scan.rs")),
+    ("emit/by_hash/exchanged_adds.rs", include_str!("../../../vx-shader/src/emit/by_hash/exchanged_adds.rs")),
+    ("emit/by_hash/half_wave_lds.rs", include_str!("../../../vx-shader/src/emit/by_hash/half_wave_lds.rs")),
+    ("emit/by_hash/idle_lds_reads.rs", include_str!("../../../vx-shader/src/emit/by_hash/idle_lds_reads.rs")),
+    ("emit/by_hash/ordered_views.rs", include_str!("../../../vx-shader/src/emit/by_hash/ordered_views.rs")),
+    ("emit/by_hash/own_barriers.rs", include_str!("../../../vx-shader/src/emit/by_hash/own_barriers.rs")),
+    ("emit/by_hash/rules.rs", include_str!("../../../vx-shader/src/emit/by_hash/rules.rs")),
+    ("emit/by_hash/stripped_gone.rs", include_str!("../../../vx-shader/src/emit/by_hash/stripped_gone.rs")),
+    ("emit/by_hash/whole.rs", include_str!("../../../vx-shader/src/emit/by_hash/whole.rs")),
+    ("emit/sites/table.rs", include_str!("../../../vx-shader/src/emit/sites/table.rs")),
+];
+
 /// What a blob's name follows from, beyond the title pipeline's key.
 #[derive(Clone)]
 struct Parts {
     /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
     dir: Vec<u8>,
-    /// The executable's hash: the translator, the host's description of a
-    /// pipeline and every other compiled part.
-    exe: [u8; 32],
+    /// Digest of `vx-shader` translator/data sources, `PIPELINE_SOURCES`,
+    /// `Cargo.lock`, the package version, and the `rustc` version.
+    sources: [u8; 32],
+    /// Build configuration (`VICTORYX_BUILD_CONFIG`, from `build.rs`): active
+    /// features, target/target-features, profile, opt-level, and rustflags digest.
+    build_config: &'static str,
     /// The translation's settings ([`translation_settings`]); its sources
-    /// and the package version are in [`Parts::exe`].
+    /// and the package version are in [`Parts::sources`].
     translation: [u8; 32],
     diagnostics: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
@@ -504,6 +567,10 @@ struct Parts {
     /// (they choose a replacement's variant).
     driver: Option<u32>,
     blackwell: bool,
+    /// Host GPU capabilities read by pipeline creation that alter PSO descriptions.
+    mesh_shaders: bool,
+    depth_bounds: bool,
+    is_amd: bool,
     /// What the static samplers' places in a name are this run
     /// (`super::samplers::identity`): the list's, none, or this run's own.
     samplers: &'static [u8],
@@ -522,7 +589,8 @@ impl Parts {
         };
         part(VERSION);
         part(&self.dir);
-        part(&self.exe);
+        part(&self.sources);
+        part(self.build_config.as_bytes());
         part(&self.translation);
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
@@ -530,6 +598,9 @@ impl Parts {
         driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
         driver.push(u8::from(self.blackwell));
         part(&driver);
+        part(&[u8::from(self.mesh_shaders)]);
+        part(&[u8::from(self.depth_bounds)]);
+        part(&[u8::from(self.is_amd)]);
         part(self.samplers);
         for module in &self.modules {
             part(module);
@@ -543,45 +614,36 @@ impl Parts {
     }
 }
 
-/// This run's identity, `None` (no manifest) if the executable cannot be read.
-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
-        Ok(exe) => exe,
-        Err(e) => {
-            tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
-            return None;
-        }
-    };
+/// This run's identity.
+fn identity_now(dir: &Path) -> [u8; IDENTITY] {
     let host = crate::host::host();
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
-        exe,
+        sources: *source_digest(),
+        build_config: env!("VICTORYX_BUILD_CONFIG"),
         translation: translation_settings(),
         diagnostics: cfg!(feature = "diagnostics"),
         replacements: crate::shader_replace::identity(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
+        mesh_shaders: host.is_some_and(|h| h.mesh_shaders()),
+        depth_bounds: host.is_some_and(|h| h.depth_bounds()),
+        is_amd: host.is_some_and(|h| h.is_amd()),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
     };
-    Some(parts.identity())
+    parts.identity()
 }
 
 /// The settings a translation runs with, as the shader cache's identity
-/// takes them in: `build` in `crate::shader_cache` hashes the translator's
-/// sources (`vx_shader::sources`), its own source, the package version,
-/// the loop limit (`vx_shader::emit::loop_limit`), the view heap's null
-/// slot (`view_heap_limit`) and the end of the title's slots there
-/// (`view_title_limit`), whether the host runs waves of 32
-/// (`host_uses_wave32`), every switch a translation reads
-/// (`vx_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
-/// hashes the same settings, by the same accessors, the switches by name
-/// whatever their prefix, so none is left to [`blob_env`]; the sources, that
-/// file and the package version are in the executable's hash
-/// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
-/// An input added to `build` is to be added here.
+/// takes them in: the loop limit (`vx_shader::emit::loop_limit`), the view
+/// heap's null slot (`view_heap_limit`) and the end of the title's slots
+/// (`view_title_limit`), host wave/vendor/feature settings, resolved
+/// translation toggles, every switch a translation reads (`vx_shader::SWITCHES`),
+/// and the clean-up passes (`shader_opt`). The shader and pipeline sources plus
+/// package version live in [`Parts::sources`].
 fn translation_settings() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&vx_shader::emit::loop_limit().to_le_bytes());
@@ -593,9 +655,18 @@ fn translation_settings() -> [u8; 32] {
     hash.update(&[
         u8::from(vx_shader::emit::host_uses_wave32()),
         u8::from(vx_shader::emit::host_nvidia()),
+        u8::from(vx_shader::emit::host_is_amd()),
         u8::from(vx_shader::emit::host_point_loads()),
         u8::from(vx_shader::emit::host_uses_native_f16()),
+        u8::from(vx_shader::emit::bvh_fences_enabled()),
+        u8::from(vx_shader::emit::heap_first_lane_enabled()),
+        u8::from(vx_shader::emit::coherent_views_enabled()),
+        u8::from(vx_shader::emit::loop_exit()),
+        u8::from(vx_shader::emit::join_edges()),
+        u8::from(vx_shader::emit::defer_pixel_discards()),
     ]);
+    let quads = vx_shader::emit::no_live_quads_key();
+    feed_bytes(&mut hash, quads.as_deref().unwrap_or_default().as_bytes());
     hash.update(&vx_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(vx_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in vx_shader::SWITCHES {
@@ -616,26 +687,72 @@ fn translation_settings() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-/// Source-based digest of the translator and pipeline-description code that
-/// determines a blob's name, replacing a 25 MB `current_exe()` hash so
-/// unrelated runtime changes keep the warm manifest valid across rebuilds.
-fn exe_hash() -> io::Result<[u8; 32]> {
-    static HASH: OnceLock<[u8; 32]> = OnceLock::new();
-    Ok(*HASH.get_or_init(|| {
-        let mut hash = blake3::Hasher::new();
-        for source in vx_shader::sources().iter().copied().chain([
-            include_str!("../pipeline.rs"),
-            include_str!("host.rs"),
-            include_str!("blobs.rs"),
-            include_str!("samplers.rs"),
-            include_str!("../shader_replace.rs"),
-        ]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
+fn feed_bytes(hash: &mut blake3::Hasher, bytes: &[u8]) {
+    hash.update(&(bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
+fn feed_normalized_lf(hash: &mut blake3::Hasher, bytes: &[u8]) {
+    let crlf = bytes.windows(2).filter(|w| w == b"\r\n").count();
+    hash.update(&((bytes.len() - crlf) as u64).to_le_bytes());
+    let mut i = 0;
+    let mut seg_start = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\r' && bytes[i + 1] == b'\n' {
+            if i > seg_start {
+                hash.update(&bytes[seg_start..i]);
+            }
+            seg_start = i + 1;
         }
-        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-        *hash.finalize().as_bytes()
-    }))
+        i += 1;
+    }
+    if seg_start < bytes.len() {
+        hash.update(&bytes[seg_start..]);
+    }
+}
+
+fn source_digest_from(
+    pkg_version: &str,
+    rustc_version: &str,
+    cargo_lock: &[u8],
+    shader_sources: &[&str],
+    shader_data_sources: &[(&str, &str)],
+    pipeline_sources: &[(&str, &str)],
+) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    feed_bytes(&mut hash, b"victoryx-warm-manifest-sources-v1");
+    feed_bytes(&mut hash, pkg_version.as_bytes());
+    feed_bytes(&mut hash, rustc_version.as_bytes());
+    feed_normalized_lf(&mut hash, cargo_lock);
+    hash.update(&(shader_sources.len() as u64).to_le_bytes());
+    for src in shader_sources {
+        feed_normalized_lf(&mut hash, src.as_bytes());
+    }
+    hash.update(&(shader_data_sources.len() as u64).to_le_bytes());
+    for (path, text) in shader_data_sources {
+        feed_bytes(&mut hash, path.as_bytes());
+        feed_normalized_lf(&mut hash, text.as_bytes());
+    }
+    hash.update(&(pipeline_sources.len() as u64).to_le_bytes());
+    for (path, text) in pipeline_sources {
+        feed_bytes(&mut hash, path.as_bytes());
+        feed_normalized_lf(&mut hash, text.as_bytes());
+    }
+    *hash.finalize().as_bytes()
+}
+
+fn source_digest() -> &'static [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    DIGEST.get_or_init(|| {
+        source_digest_from(
+            env!("CARGO_PKG_VERSION"),
+            env!("VICTORYX_RUSTC_VERSION"),
+            include_bytes!("../../../../Cargo.lock"),
+            vx_shader::sources(),
+            SHADER_DATA_SOURCES,
+            PIPELINE_SOURCES,
+        )
+    })
 }
 
 /// The loaded module `name`: its path, size and modification time, or that
@@ -699,12 +816,16 @@ mod tests {
     fn parts() -> Parts {
         Parts {
             dir: b"C:/cache/pipelines/blobs-windows-v1-x".to_vec(),
-            exe: [1; 32],
+            sources: [1; 32],
+            build_config: "features=;target=x86_64-pc-windows-msvc;profile=release",
             translation: [2; 32],
             diagnostics: false,
             replacements: [3; 32],
             driver: Some(61664),
             blackwell: false,
+            mesh_shaders: false,
+            depth_bounds: false,
+            is_amd: false,
             samplers: b"title places",
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"VICTORYX_X".to_vec(), b"1".to_vec())],
@@ -714,15 +835,19 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 15] = [
+        let flips: [(&str, Flip); 19] = [
             ("dir", |p| p.dir.push(b'2')),
-            ("exe", |p| p.exe[31] ^= 1),
+            ("sources", |p| p.sources[31] ^= 1),
+            ("build config", |p| p.build_config = "features=diagnostics;profile=release"),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("diagnostics", |p| p.diagnostics = true),
             ("replacements", |p| p.replacements[5] ^= 1),
             ("driver version", |p| p.driver = Some(61665)),
             ("driver unknown", |p| p.driver = None),
             ("blackwell", |p| p.blackwell = true),
+            ("mesh shaders", |p| p.mesh_shaders = true),
+            ("depth bounds", |p| p.depth_bounds = true),
+            ("is amd", |p| p.is_amd = true),
             // The static samplers' places: a refused list, or no order kept.
             ("samplers refused", |p| p.samplers = b"this run's places"),
             ("samplers unordered", |p| p.samplers = b"unordered"),
@@ -943,6 +1068,60 @@ mod tests {
         // Switches that DO change host pipeline descriptions must still invalidate it.
         for key in ["VICTORYX_RT", "VICTORYX_PIX", "VICTORYX_D3D12_DEBUG", "VICTORYX_AMD_GLASS_PREPASS"] {
             assert!(affects_blobs(OsStr::new(key)), "{key} must stay part of the manifest identity");
+        }
+    }
+
+    #[test]
+    fn source_digest_is_deterministic_crlf_normalized_and_sensitive_to_inputs() {
+        let live = source_digest_from(
+            env!("CARGO_PKG_VERSION"),
+            env!("VICTORYX_RUSTC_VERSION"),
+            include_bytes!("../../../../Cargo.lock"),
+            vx_shader::sources(),
+            SHADER_DATA_SOURCES,
+            PIPELINE_SOURCES,
+        );
+        assert_eq!(live, *source_digest());
+        assert_ne!(live, [0; 32]);
+
+        let mut h_lf = blake3::Hasher::new();
+        let mut h_crlf = blake3::Hasher::new();
+        feed_normalized_lf(&mut h_lf, b"fn f() {\n    let x = 1;\n}\n");
+        feed_normalized_lf(&mut h_crlf, b"fn f() {\r\n    let x = 1;\r\n}\r\n");
+        assert_eq!(h_lf.finalize().as_bytes(), h_crlf.finalize().as_bytes());
+
+        let own = env!("VICTORYX_BUILD_CONFIG");
+        for key in ["features=", ";target=", ";profile=", ";opt-level=", ";target-features=", ";rustflags="] {
+            assert!(own.contains(key), "`VICTORYX_BUILD_CONFIG` lacks {key}: {own}");
+        }
+        assert_ne!(env!("VICTORYX_RUSTC_VERSION"), "unknown");
+
+        // Mutating any included input invalidates an encoded manifest, while
+        // keeping all inputs identical (unrelated crate edits) preserves it.
+        let base_digest = source_digest_from(
+            "0.1.0",
+            "rustc 1.90.0",
+            b"version = 4\n",
+            &["fn emit() {}\n"],
+            &[("emit/by_hash/code.rs", "const X: u32 = 1;\n")],
+            &[("pipeline/host.rs", "fn host() {}\n")],
+        );
+        let mut base = parts();
+        base.sources = base_digest;
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        assert_eq!(decode(&bytes, &base.identity()).unwrap().get(&name(1)), Some(&name(2)));
+
+        for (label, changed) in [
+            ("pkg_version", source_digest_from("0.1.1", "rustc 1.90.0", b"version = 4\n", &["fn emit() {}\n"], &[("emit/by_hash/code.rs", "const X: u32 = 1;\n")], &[("pipeline/host.rs", "fn host() {}\n")])),
+            ("rustc_version", source_digest_from("0.1.0", "rustc 1.91.0", b"version = 4\n", &["fn emit() {}\n"], &[("emit/by_hash/code.rs", "const X: u32 = 1;\n")], &[("pipeline/host.rs", "fn host() {}\n")])),
+            ("cargo_lock", source_digest_from("0.1.0", "rustc 1.90.0", b"version = 5\n", &["fn emit() {}\n"], &[("emit/by_hash/code.rs", "const X: u32 = 1;\n")], &[("pipeline/host.rs", "fn host() {}\n")])),
+            ("shader_sources", source_digest_from("0.1.0", "rustc 1.90.0", b"version = 4\n", &["fn emit() { let _ = 1; }\n"], &[("emit/by_hash/code.rs", "const X: u32 = 1;\n")], &[("pipeline/host.rs", "fn host() {}\n")])),
+            ("shader_data_sources", source_digest_from("0.1.0", "rustc 1.90.0", b"version = 4\n", &["fn emit() {}\n"], &[("emit/by_hash/code.rs", "const X: u32 = 2;\n")], &[("pipeline/host.rs", "fn host() {}\n")])),
+            ("pipeline_sources", source_digest_from("0.1.0", "rustc 1.90.0", b"version = 4\n", &["fn emit() {}\n"], &[("emit/by_hash/code.rs", "const X: u32 = 1;\n")], &[("pipeline/host.rs", "fn host() { let _ = 1; }\n")])),
+        ] {
+            let mut p = base.clone();
+            p.sources = changed;
+            assert!(decode(&bytes, &p.identity()).is_none(), "{label} failed to invalidate manifest");
         }
     }
 }
