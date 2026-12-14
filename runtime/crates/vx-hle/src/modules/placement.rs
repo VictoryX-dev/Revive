@@ -271,6 +271,73 @@ fn better_with_one_domain(one_domain: bool) -> Option<u64> {
     Some(if under & fast != 0 { under & fast } else { fast })
 }
 
+// Only asymmetric two-domain L3 layouts (dual-CCD X3D). During native NVIDIA
+// startup warmup the title is waiting on pipeline compilation, so nvgpucomp64
+// workers benefit from the larger L3 (3D V-Cache) physical cores first and
+// restore their affinity mask immediately after each compile.
+// Ported from `larpcity/larp#6307` (GPL-3.0-or-later).
+fn preload_cores(cores: &[(u8, u64)], caches: &[(u64, u64)]) -> Option<(u64, u64)> {
+    let &[(a, first), (b, second)] = caches else { return None };
+    if a == b || a == 0 || b == 0 || first & second != 0 || first == 0 || second == 0 {
+        return None;
+    }
+    let (large, small) = if a > b { (first, second) } else { (second, first) };
+    let mut seen = 0;
+    let mut large_cpus = 0;
+    let mut small_cpus = 0;
+    for &(_, core) in cores {
+        let in_large = core & large != 0;
+        let in_small = core & small != 0;
+        if core == 0
+            || core & seen != 0
+            || (in_large && core & large != core)
+            || (in_small && core & small != core)
+            || (in_large && in_small)
+        {
+            return None;
+        }
+        seen |= core;
+        let first_sibling = core & core.wrapping_neg();
+        if in_large {
+            large_cpus |= first_sibling;
+        } else if in_small {
+            small_cpus |= first_sibling;
+        }
+    }
+    (seen == (first | second) && large_cpus != 0).then_some((large_cpus, small_cpus))
+}
+
+// GroupCount occupies two formerly reserved bytes. The older layout
+// has one GroupMask at the same offset and reports zero in those bytes.
+fn single_group_cache(entry: &[u8]) -> bool {
+    word(entry, 16, 4) == 0 && word(entry, 38, 2) <= 1
+}
+
+/// Reads single-group L3 topology for temporary native NVIDIA warmup preload
+/// placement ([`vx_gpu::set_preload_cores`]). Returns `(large_l3_phys, small_l3_phys)`
+/// only for complete asymmetric two-domain L3 layouts covering `system`.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn preload_domains(system: u64) -> Option<(u64, u64)> {
+    let cores = classed_cores().ok()?;
+    if cores.iter().fold(0, |all, core| all | core.1) != system {
+        return None;
+    }
+    let entries = described(CACHE)?;
+    let mut caches = Vec::new();
+    for entry in entries {
+        if entry.len() < 56 || entry[8] > 3 {
+            return None;
+        }
+        if entry[8] == 3 {
+            if word(&entry, 48, 2) != 0 || !single_group_cache(&entry) {
+                return None;
+            }
+            caches.push((word(&entry, 12, 4), word(&entry, 40, 8)));
+        }
+    }
+    preload_cores(&cores, &caches)
+}
+
 /// What `VICTORYX_CORES` asks for (the module's text).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
@@ -752,6 +819,16 @@ fn binding() -> Option<&'static Binding> {
 
             if let Mode::Split(rest) = m {
                 return allowed_g0.and_then(|a| split(rest, a)).map(Binding::AffinityMask);
+            }
+
+            // Register asymmetric two-domain L3 physical cores for native NVIDIA
+            // startup warmup preload (`larpcity/larp#6307`); AMD/Intel/Wine ignore it.
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if allowed != 0
+                && allowed == system
+                && let Some((preload_large, preload_small)) = preload_domains(system as u64)
+            {
+                vx_gpu::set_preload_cores(system, preload_large as usize, preload_small as usize);
             }
 
             if let Some((get_sets, set_sets)) = cpu_set_apis()
@@ -1470,5 +1547,64 @@ mod tests {
             let live = super::query_cpu_sets(get_sets).expect("live host GetSystemCpuSetInformation");
             assert!(!live.is_empty());
         }
+    }
+
+    #[test]
+    fn legacy_and_current_single_group_cache_records_are_usable() {
+        let mut entry = [0u8; 56];
+        entry[8] = 3;
+        entry[40..48].copy_from_slice(&FIRST.to_le_bytes());
+        for groups in [1u16, 2, 0] {
+            entry[38..40].copy_from_slice(&groups.to_le_bytes());
+            assert_eq!(super::single_group_cache(&entry), groups < 2, "{groups}");
+        }
+        entry[16] = 1;
+        assert!(!super::single_group_cache(&entry));
+    }
+
+    #[test]
+    fn both_cache_orders_and_both_chiplet_layouts_pick_large_l3_first_with_one_sibling_per_core() {
+        let cores: Vec<_> = (0..16).rev().map(|i| (0, 3 << (2 * i))).collect();
+        for (big, small, large_cpus, small_cpus) in [
+            (FIRST, SECOND, 0x5555, 0x5555_0000),
+            (SECOND, FIRST, 0x5555_0000, 0x5555),
+        ] {
+            let a = (96 << 20, big);
+            let b = (32 << 20, small);
+            for caches in [[a, b], [b, a]] {
+                assert_eq!(super::preload_cores(&cores, &caches), Some((large_cpus, small_cpus)));
+            }
+        }
+    }
+
+    #[test]
+    fn preload_still_prefers_larger_l3_domain_when_fastest_class_is_on_smaller_cache() {
+        let caches = [(96 << 20, FIRST), (32 << 20, SECOND)];
+        let mut cores: Vec<_> = (0..8)
+            .flat_map(|i| [(0, 0x101 << i), (0, 0x101_0000 << i)])
+            .collect();
+        cores[1].0 = 1;
+        assert_eq!(super::preload_cores(&cores, &caches), Some((0xff, 0xff_0000)));
+    }
+
+    #[test]
+    fn incomplete_overlapping_or_uniform_topology_has_no_preload_processors() {
+        let cores = [(0, FIRST), (0, SECOND)];
+        let a = (96 << 20, FIRST);
+        let b = (32 << 20, SECOND);
+        assert_eq!(super::preload_cores(&cores, &[a, b]), Some((1, 1 << 16)));
+        for caches in [
+            &[a][..],
+            &[a, b, b],
+            &[a, (a.0, SECOND)],
+            &[a, (0, SECOND)],
+            &[a, (b.0, SECOND | 1)],
+            &[a, (b.0, SECOND & !(1 << 16))],
+        ] {
+            assert_eq!(super::preload_cores(&cores, caches), None);
+        }
+        assert_eq!(super::preload_cores(&cores[..1], &[a, b]), None);
+        assert_eq!(super::preload_cores(&[(0, FIRST | SECOND)], &[a, b]), None);
+        assert_eq!(super::preload_cores(&[(0, FIRST), (0, SECOND), (0, 1)], &[a, b]), None);
     }
 }
