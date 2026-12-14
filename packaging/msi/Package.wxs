@@ -29,6 +29,15 @@
     <Property Id="ARPHELPLINK" Value="https://github.com/VictoryX-dev/Revive/issues" />
     <Property Id="ARPCOMMENTS" Value="Project ReVIve $(var.DisplayVersion)" />
 
+    <!-- Per-user updates installed on secondary NTFS drives (e.g. D:\, E:\) can fail with
+         Windows Installer Error 1926 / Win32 Error 5 (ACCESS_DENIED) when a non-elevated
+         msiexec tries to set ACLs on rollback backups in <Drive>:\Config.Msi\*.rbf because
+         default secondary-drive root ACLs grant Authenticated Users Modify without WRITE_DAC.
+         ReVIve is a self-contained per-user payload that can always be re-installed cleanly,
+         so disable rollback .rbf backups and System Restore points. -->
+    <Property Id="DISABLEROLLBACK" Value="1" />
+    <Property Id="MSIFASTINSTALL" Value="7" />
+
     <!-- Remember the user's chosen install folder across upgrades unless overridden via INSTALLFOLDER=... -->
     <Property Id="SAVED_INSTALLFOLDER">
       <RegistrySearch Id="FindSavedInstallFolder"
