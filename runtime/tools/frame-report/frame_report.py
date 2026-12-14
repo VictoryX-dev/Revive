@@ -45,7 +45,7 @@ def timestamp(text):
         raise ValueError(f"invalid timestamp {text!r}") from exc
 
 
-def windows(lines, start=None, end=None):
+def windows(lines, start=None, end=None, *, details=False):
     row = None
     for lineno, raw in enumerate(lines, 1):
         line = re.sub(r"\x1b\[[0-9;]*m", "", raw)
@@ -70,6 +70,11 @@ def windows(lines, start=None, end=None):
                 p95=number(line, r"95th percentile ([\d.]+)"),
                 worst=number(line, r"longest ([\d.]+)"),
             )
+            if details:
+                # The first 95th percentile is for intervals, the second for absolute changes.
+                row["d95"] = number(line, r"change from one to the next: median [\d.]+ ms, 95th percentile ([\d.]+)")
+        elif details and row and "card memory, the system's count:" in line:
+            row["local_mib"] = number(line, r"the card's own in use (\d+) MB")
         elif row and "dropped per frame:" in line and "ms" not in row:
             row.update({k: number(line, p) for k, p in HOST.items()})
         elif row and "card's time by what ran" in line:

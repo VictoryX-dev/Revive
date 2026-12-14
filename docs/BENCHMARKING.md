@@ -73,6 +73,48 @@ The pre-r4 legacy core ran the same scenes at 7–19 FPS with ray tracing and 13
 3. Report averages and 1% lows per scene; standing and traversal scenes behave very differently ([KNOWN_ISSUES.md](KNOWN_ISSUES.md) §2), so never merge them into one number without the per-scene table.
 4. Label anything else, such as a micro-benchmark or a `#[ignore = "benchmark"]` test, as **Synthetic fixtures**.
 
+### Compare two run logs offline
+
+From the repository root, with Python 3.9 or newer:
+
+    python runtime/tools/frame-report/compare.py run-before.log run-after.log
+
+The tool prints a Markdown table. Use one log per matched scene. It includes **all**
+complete reporting windows, including startup if present. For a specific time range
+use [frame_report.py](../runtime/tools/frame-report/README.md). Neither tool measures
+generated frames or replaces the harness's per-scene lows.
+
+**Synthetic fixture.** All values below are invented. Each event occupies one line.
+The first four illustrate optional settings and recording. Only the last four
+contribute to the table.
+
+```log
+2026-01-01T00:00:01.000000Z  INFO vx_gpu::cardmem: card memory: budget 8192 MB (--card-budget); the lower of it and the system's holds
+2026-01-01T00:00:02.000000Z  INFO vx_gpu::mips: kept mip levels: no more than this kept (VICTORYX_KEPT_MIPS_MB) mb=256
+2026-01-01T00:00:03.000000Z  INFO vx_gpu::heapfeed: the fed graphics heap: VICTORYX_FEED_DIRECT=0; fed through staged copies
+2026-01-01T00:00:05.000000Z  INFO vx_gpu::framerec: BENCH_RECORD_START: recording every frame (VICTORYX_BENCH_CSV) first_segment="wait"
+2026-01-01T00:00:10.000000Z  INFO vx_gpu::host: times between presents over 200 frames: shortest 19.0 ms, median 24.5, 95th percentile 32.0, 99th 36.0, longest 41.0; change from one to the next: median 1.5 ms, 95th percentile 4.5, largest 14.0
+2026-01-01T00:00:10.000010Z  INFO vx_gpu::host: 40.0 fps, 25.0 ms/frame (5.0 ms preparing: copies 0.4 ms 2.0 MB; 6.0 ms on the GPU; 0.2 ms copying back 1.0 MB), 8200 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about 75% busy
+2026-01-01T00:00:10.000020Z  INFO vx_gpu::host:   card memory, the system's count: the card's own in use 6144 MB of a budget of 10240 MB, the PC's shared with the card in use 256 MB of 16384 MB
+2026-01-01T00:00:10.000030Z  INFO vx_gpu::cardzones: the card's time by what ran (VICTORYX_CARD_TIMES), per frame over 200 frames: graphics queue 18.25 ms in 1 kinds, compute queue 0.00 ms in 0 kinds, 0.0 marks not taken (list full); the heaviest as ms a frame (stretches a frame, the longest stretch in ms): draws: vertex 0000000000000001 + pixel 0000000000000002 18.250 (8200.0, 0.030); the draws of all pipelines by their last stage's program (the pixel program where there is one), the heaviest thirty of 1 as ms a frame: pixel 0000000000000002 18.250
+```
+
+- `cardmem` requests an 8192 MiB limit, `mips` caps kept mip textures at 256 MiB,
+  `heapfeed` reports staged copies and `framerec` starts per-frame CSV recording.
+  None of these is a measurement of memory use.
+- `host` shows 32 ms for the 95th percentile of present intervals. **d95** is the
+  *second* 95th percentile, 4.5 ms here, for the absolute change between consecutive
+  intervals. The table takes the median of window d95s, not a pooled percentile.
+- FPS comes from frame-weighted ms/frame. This window counts toward both overall
+  and heavy FPS (8200 ≥ 8000 draws/frame). The threshold applies to the printed
+  window average. Draw count alone does not tell you whether the camera moved.
+- CPU preparation is 5 ms/frame. The 6 ms labelled `on the GPU` measures a host wait.
+  GPU time here is the graphics queue's 18.25 ms/frame from `cardzones`, available
+  with `VICTORYX_CARD_TIMES=1` when the frame counts match. Do not add these timings.
+- Peak local memory uses the largest reported local usage (6144 MiB here), excluding
+  shared memory. Peaks between reports can be missed. Partial coverage and the heavy
+  subset show (matching windows/total windows). No samples means `n/a`.
+
 ---
 
 ## 5. In-game observation
