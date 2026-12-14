@@ -129,6 +129,26 @@ pub struct Spec<'a> {
     pub log_file: Option<PathBuf>,
 }
 
+#[cfg(windows)]
+fn creation_flags_for(kill_on_close: bool) -> u32 {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // The game runs at high priority: measured through this launcher on the benchmark
+    // scenes (Ryzen 7 7800X3D, RX 9070 XT, 4K FSR Quality, two runs each), 3-4 % more
+    // frames a second on average with ray tracing on and off, and no worse 1 % lows.
+    // The runtime automatically drops all background pipeline/cache worker threads to
+    // THREAD_PRIORITY_IDLE inside HIGH_PRIORITY_CLASS so the desktop stays responsive.
+    // Pre-build runs (`kill_on_close`) have no active gameplay and run at below-normal
+    // process priority so they never compete with the user's desktop apps.
+    const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+    let priority = if kill_on_close {
+        BELOW_NORMAL_PRIORITY_CLASS
+    } else {
+        HIGH_PRIORITY_CLASS
+    };
+    CREATE_NO_WINDOW | priority
+}
+
 fn build_command(spec: &Spec) -> (Command, Vec<String>) {
     let mut cmd = Command::new(spec.program);
     cmd.args(spec.args).stdin(Stdio::null());
@@ -146,12 +166,7 @@ fn build_command(spec: &Spec) -> (Command, Vec<String>) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        // The game runs at high priority: measured through this launcher on the benchmark
-        // scenes (Ryzen 7 7800X3D, RX 9070 XT, 4K FSR Quality, two runs each), 3-4 % more
-        // frames a second on average with ray tracing on and off, and no worse 1 % lows.
-        const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
-        cmd.creation_flags(CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS);
+        cmd.creation_flags(creation_flags_for(spec.kill_on_close));
     }
     (cmd, discarded)
 }
@@ -490,6 +505,16 @@ mod tests {
         assert!(logged.contains("detached-ok"), "{logged}");
         assert!(logged.contains("in=[]"), "{logged}");
         assert!(logged.contains("set=[1]"), "{logged}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn creation_flags_lower_priority_for_prebuild_only() {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        assert_eq!(creation_flags_for(false), CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS);
+        assert_eq!(creation_flags_for(true), CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     }
 
     #[test]
