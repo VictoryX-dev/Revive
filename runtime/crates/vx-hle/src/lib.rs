@@ -74,6 +74,7 @@ pub use vx_gpu::rootsize;
 pub use vx_gpu::pager;
 pub use vx_gpu::pieces;
 pub use vx_gpu::streamed;
+pub use vx_gpu::list::thin_drain;
 pub use vx_gpu::tablefill;
 pub use vx_gpu::texevents;
 pub use vx_gpu::wcheap;

@@ -15259,6 +15259,7 @@ impl Meter {
     fn frame_at_with(&mut self, hwnd: HWND, now: std::time::Instant, proxy_chain: Option<&IDXGISwapChain3>) {
         // Before the per-second counters below are set back (`crate::framerec`).
         crate::framerec::frame(now);
+        crate::list::thin_frame(now);
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
         }

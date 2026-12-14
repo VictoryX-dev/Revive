@@ -68,8 +68,10 @@ which licence. Nothing listed here is presented as ReVIve's own.
   culling-chain pipeline wait/non-skip protection (after DILIH `cullwatch`), exact per-meshlet
   output counts in `setMeshOutputCounts` (`meshexact` / `meshcounts`), `v_interp_p2_f16`
   high-half destination / clamp / output-modifier lowering (`interphigh`), dependency-closed
-  submission splitting (`sendprep`), and opt-in dedicated-thread submit-ahead offload
-  (`submitahead` and `FenceRef` lifetime guard, after LarpCity PR #5706 / #3033).
+  submission splitting (`sendprep`), opt-in dedicated-thread submit-ahead offload
+  (`submitahead` and `FenceRef` lifetime guard, after LarpCity PR #5706 / #3033), and opt-in
+  parallel deferred command-list translation with adaptive A/B controller (`list/thin` and
+  `list/thin/adapt`, after ReVictory, VODKA Wave 8, and tequila).
 - **Authors of the commits taken** (git authors and co-authors): larp-amd-fix,
   laranjeirajulianoo, oloStar1337, Yoshi-233 and the contributors named in each commit.
 
