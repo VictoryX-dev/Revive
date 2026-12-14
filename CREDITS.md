@@ -24,7 +24,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   barriers in per-lane-exit loops, #6391 NVIDIA+Wine point-sample texel loads,
   #6324 zero-buffer fallback for unset root views & heap tables and VB/IB view
   clamping, #6307 native NVIDIA dual-CCD X3D preload worker affinity, #5655
-  NVIDIA+Wine scratch-preview view-age gating against too-young texture views)
+  NVIDIA+Wine scratch-preview view-age gating against too-young texture views,
+  #2259 multi-subresource `copy_into_block` layout resolution & fail-closed
+  copy bracketing)
   and `lysergia25/larp` (`test-main-f1c798505a0d`: hardened `VICTORYX_LOOP_EXIT`
   per-lane stuck flag and LICM mutable private-global protection):
   the loader, the runtime services, the Direct3D 12
