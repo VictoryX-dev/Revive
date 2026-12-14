@@ -115,6 +115,7 @@ mod lower;
 mod loop_exit_tests;
 mod made;
 mod meshexact;
+mod origins;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -138,7 +139,7 @@ pub use lower::{
     host_native_f16_override, host_nvidia, host_point_loads, host_uses_native_f16,
     host_uses_wave32, limit_exit, limit_exit_pixel, parse_host_native_f16_env, point_loads_from,
     repeated_tests_enabled, resolve_host_native_f16, set_host_amd, set_host_max_wave,
-    set_host_nvidia, set_host_point_loads, set_host_uses_native_f16,
+    set_host_nvidia, set_host_point_loads, set_host_uses_native_f16, skipped_scalars_enabled,
 };
 pub use rect::rect_list_gs;
 pub use shader::{

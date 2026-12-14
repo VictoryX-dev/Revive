@@ -71,6 +71,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/meshcounts.rs"),
         include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),
+        include_str!("emit/origins.rs"),
         include_str!("emit/own_bits.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/rayquery.rs"),
@@ -115,4 +116,5 @@ pub const SWITCHES: &[&str] = &[
     "VICTORYX_REPEATED_TESTS",
     "VICTORYX_SHADER_LOOP_LIMIT",
     "VICTORYX_SHADER_OPT",
+    "VICTORYX_SKIPPED_SCALARS",
 ];
