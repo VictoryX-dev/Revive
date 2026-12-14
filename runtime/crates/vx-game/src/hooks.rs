@@ -1300,6 +1300,9 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    /// The title's large-object `CLZERO` clearing routine (`VICTORYX_NATIVE_CLEARING`;
+    /// ported from `iamsandakelum/ravana` `cf162094`, GPL-3.0-or-later).
+    pub zeroing: Option<Zeroing>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2037,7 +2040,40 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    zeroing: Some(Zeroing {
+        clear: Function {
+            rva: 0x4E8_AA10,
+            entry: &[
+                0x48, 0x8D, 0x41, 0x40, 0x4C, 0x8D, 0x91, 0xC0, 0x39, 0x00, 0x00, 0x4C, 0x8D, 0x89, 0x40, 0x55, 0x00,
+                0x00,
+            ],
+            rip_relative: &[],
+        },
+        loops: [0x4E8_AA70, 0x4E8_AA90, 0x4E8_AAB0, 0x4E8_AAD0, 0x4E8_AAF0],
+        tail: 0x4E8_AAFC,
+        tail_bytes: &[
+            0xC5, 0xF8, 0x57, 0xC0, 0x48, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0xC5, 0xFC, 0x29, 0x81,
+            0x40, 0xDA, 0x00, 0x00, 0xC5, 0xFC, 0x29, 0x81, 0xC0, 0xDA, 0x00, 0x00, 0x0F, 0xAE, 0xF8, 0x48, 0x89, 0x41,
+            0x20, 0xC5, 0xF8, 0x77, 0xC3,
+        ],
+    }),
 }];
+
+/// The title's clearing of a large object by five `CLZERO` loops from `+0x40`
+/// to `+0x7440`, two 32-byte zero stores at `+0xDA40` and `+0xDAC0`, `sfence`,
+/// and mask `0xFF_FFFF_FFFF` at `+0x20` (ported from `iamsandakelum/ravana`
+/// `cf162094`, GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub struct Zeroing {
+    /// `clear(object)`, a leaf of the title's own.
+    pub clear: Function,
+    /// Each loop's `CLZERO` (`0F 01 FC`) offset in the image.
+    pub loops: [usize; 5],
+    /// The stores after the loops, as an offset in the image.
+    pub tail: usize,
+    /// Their expected bytes.
+    pub tail_bytes: &'static [u8],
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`vx_hle::firstperson`). Seen working in this build on foot and in a
