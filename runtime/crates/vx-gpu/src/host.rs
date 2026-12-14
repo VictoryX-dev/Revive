@@ -4614,6 +4614,10 @@ struct Deferred {
     /// For `crate::copyback`: the textures the list moved into a write
     /// state, by resource, with their host copies.
     wrote: FastMap<usize, std::sync::Arc<crate::resource::HostTexture>>,
+    /// For `crate::copyback` (`VICTORYX_READBACKS_WHOLE`): when this list is
+    /// part of a split title submission, the shared hold for texture readbacks
+    /// and whether this part is the submission's last.
+    readbacks_held: Option<(std::sync::Arc<crate::copyback::buffers::Held>, bool)>,
     /// For `crate::copyback`: the copies into textures' readback buffers
     /// recorded behind the list's submission, counted once it has run.
     texture_backs: Vec<crate::copyback::Back>,
@@ -4680,6 +4684,7 @@ impl Deferred {
             writes,
             backs,
             wrote,
+            readbacks_held,
             texture_backs,
             readbacks,
             readback_backs,
@@ -4708,6 +4713,7 @@ impl Deferred {
         writes.reuse();
         backs.reuse();
         wrote.reuse();
+        *readbacks_held = None;
         texture_backs.reuse();
         readbacks.reuse();
         readback_backs.reuse();
@@ -13130,6 +13136,18 @@ impl HostList {
     /// state since its reset, by resource, with their host copies.
     pub(crate) fn wrote(&self) -> Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> {
         self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
+    }
+
+    /// Marks this list as part of a split title submission whose texture
+    /// readbacks are deferred to its last part (`VICTORYX_READBACKS_WHOLE`).
+    pub(crate) fn hold_readbacks(&self, held: std::sync::Arc<crate::copyback::buffers::Held>, last: bool) {
+        self.deferred().readbacks_held = Some((held, last));
+    }
+
+    /// Shared readback hold for a split submission part, and whether this list
+    /// belongs to the submission's last part.
+    pub(crate) fn readbacks_held(&self) -> Option<(std::sync::Arc<crate::copyback::buffers::Held>, bool)> {
+        self.deferred().readbacks_held.clone()
     }
 
     /// For `crate::copyback`: records the list that runs behind the

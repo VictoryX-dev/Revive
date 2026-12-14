@@ -333,6 +333,24 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
+    let split_held = if first < lists.len() && crate::copyback::buffers::whole_enabled() {
+        let head_has_lists =
+            first > 0 && lists[..first].iter().any(|&l| !crate::list::host_lists_of(l).is_empty());
+        let tail_has_lists = lists[first..].iter().any(|&l| !crate::list::host_lists_of(l).is_empty());
+        if head_has_lists && tail_has_lists {
+            let held = std::sync::Arc::new(crate::copyback::buffers::Held::default());
+            for &l in &lists[..first] {
+                for h in crate::list::host_lists_of(l) {
+                    h.hold_readbacks(std::sync::Arc::clone(&held), false);
+                }
+            }
+            Some(held)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let late = first > 0 && crate::host::late();
     // Keep `queue(this).held` across split groups so a concurrent signal or
     // wait on this title queue stays ordered behind every group (`q.held ->
@@ -365,6 +383,20 @@ fn submit_cut(this: This, lists: &[This]) {
     crate::dlssfg::submitted(lists);
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
+        if crate::copyback::buffers::whole_enabled() {
+            let last_nonempty = parts.iter().rposition(|(_, taken, _)| !taken.is_empty());
+            let nonempty_parts = parts.iter().filter(|(_, taken, _)| !taken.is_empty()).count();
+            let held = split_held.or_else(|| {
+                (nonempty_parts >= 2).then(|| std::sync::Arc::new(crate::copyback::buffers::Held::default()))
+            });
+            if let (Some(held), Some(last_idx)) = (held, last_nonempty) {
+                for (idx, (_, taken, _)) in parts.iter().enumerate() {
+                    for d in taken {
+                        d.host().hold_readbacks(std::sync::Arc::clone(&held), idx == last_idx);
+                    }
+                }
+            }
+        }
         static SEEN: AtomicU64 = AtomicU64::new(0);
         if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
             tracing::debug!(
@@ -413,6 +445,34 @@ impl Ahead {
         let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
         let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
         let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
+        if crate::copyback::buffers::whole_enabled() {
+            let total_nonempty = head.iter().filter(|(t, _)| !t.is_empty()).count()
+                + tail.iter().filter(|(_, t, _)| !t.is_empty()).count();
+            if total_nonempty >= 2 {
+                let held = std::sync::Arc::new(crate::copyback::buffers::Held::default());
+                let mut seen = 0usize;
+                for (taken, _) in &head {
+                    if taken.is_empty() {
+                        continue;
+                    }
+                    seen += 1;
+                    let is_last = seen == total_nonempty;
+                    for d in taken {
+                        d.host().hold_readbacks(std::sync::Arc::clone(&held), is_last);
+                    }
+                }
+                for (_, taken, _) in &tail {
+                    if taken.is_empty() {
+                        continue;
+                    }
+                    seen += 1;
+                    let is_last = seen == total_nonempty;
+                    for d in taken {
+                        d.host().hold_readbacks(std::sync::Arc::clone(&held), is_last);
+                    }
+                }
+            }
+        }
         Ahead {
             queue: this as usize,
             to: crate::queues::for_kind(queue(this).kind),
