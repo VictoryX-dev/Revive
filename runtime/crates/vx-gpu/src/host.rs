@@ -15454,6 +15454,7 @@ impl Meter {
             crate::pager::line(frames);
             crate::mips::line(frames);
             crate::slotfree::line(frames);
+            crate::texevents::view_age_line();
             #[cfg(feature = "diagnostics")]
             crate::shows::line();
             #[cfg(feature = "diagnostics")]
@@ -17130,6 +17131,14 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x1002)
+    }
+
+    /// Whether the host GPU adapter is an NVIDIA GPU (`VendorId == 0x10de`).
+    pub(crate) fn is_nvidia(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.VendorId == 0x10de)
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).

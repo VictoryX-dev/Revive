@@ -50,7 +50,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 57] = [
+const RUNTIME_ONLY: [&str; 58] = [
     "VICTORYX_PRELOAD",
     "VICTORYX_KEEP_GRAPHICS_PIPELINES",
     "VICTORYX_KEEP_DRAWN_PIPELINES",
@@ -108,6 +108,11 @@ const RUNTIME_ONLY: [&str; 57] = [
     "VICTORYX_THIN_THREADS",
     "VICTORYX_THIN_PRIORITY",
     "VICTORYX_THIN_CORES",
+    // The view-age switch (`texevents`, larpcity/larp#5655): whether a streamed
+    // texture's view is made ahead and its slot held, or young ones only
+    // counted. Read at record time and reaches no pipeline description, so an
+    // A/B of it keeps the warm manifest.
+    "VICTORYX_VIEW_AGE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["VICTORYX_PRELOAD_", "VICTORYX_LOG_"];
@@ -827,6 +832,27 @@ mod tests {
         // Not one of the words: warned of, and on.
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
+        }
+    }
+
+    /// The view-age switch is read only where lists are recorded (`texevents`),
+    /// so an A/B of it — every word it takes, in either spelling of the name,
+    /// set or cleared — keeps the warm manifest and leaves the identity's bytes
+    /// as they were.
+    #[test]
+    fn the_view_age_switch_keeps_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in ["VICTORYX_VIEW_AGE", "VictoryX_View_Age"] {
+            assert!(!affects_blobs(OsStr::new(key)), "{key}");
+            for value in ["0", "1", "off", "on", ""] {
+                let mut switched = base.clone();
+                switched.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(switched.identity(), base.identity(), "{key}={value:?} changed the identity");
+                let entries = decode(&bytes, &switched.identity())
+                    .unwrap_or_else(|| panic!("{key}={value:?} invalidated the manifest"));
+                assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            }
         }
     }
 }
