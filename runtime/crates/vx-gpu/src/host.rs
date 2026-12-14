@@ -8526,14 +8526,23 @@ impl Host {
             texture: ID3D12Resource,
             state: D3D12_RESOURCE_STATES,
         }
+        // Linear scan beats hash-map allocation/hashing on small steady-state
+        // batches (< 96 unique textures); promote lazily to a FastMap on large
+        // streaming/spawn bursts (ported from `larpcity/larp` #4404,
+        // GPL-3.0-or-later).
+        const SEEN_MAP_THRESHOLD: usize = 96;
         // (A texture the host had no memory for has no copy and no state.)
         fn find(
             seen: &mut Vec<Seen>,
-            seen_idx: &mut FastMap<usize, usize>,
+            seen_idx: &mut Option<FastMap<usize, usize>>,
             hosted: &std::sync::Arc<Hosted>,
         ) -> Option<usize> {
             let key = std::sync::Arc::as_ptr(hosted) as usize;
-            if let Some(&i) = seen_idx.get(&key) {
+            if let Some(map) = seen_idx.as_ref() {
+                if let Some(&i) = map.get(&key) {
+                    return Some(i);
+                }
+            } else if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
                 return Some(i);
             }
             #[cfg(feature = "diagnostics")]
@@ -8552,14 +8561,16 @@ impl Host {
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             let i = seen.len();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
-            seen_idx.insert(key, i);
-            Some(i)
-        }
-        fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
-            if seen[i].state != state {
-                barriers.push(transition(&seen[i].texture, seen[i].state, state));
-                seen[i].state = state;
+            if let Some(map) = seen_idx.as_mut() {
+                map.insert(key, i);
+            } else if seen.len() >= SEEN_MAP_THRESHOLD {
+                let mut map = FastMap::with_capacity_and_hasher(seen.len() * 2, Default::default());
+                for (idx, s) in seen.iter().enumerate() {
+                    map.insert(std::sync::Arc::as_ptr(&s.hosted) as usize, idx);
+                }
+                *seen_idx = Some(map);
             }
+            Some(i)
         }
         // Only wait behind in-flight compute work if an op writes to a texture
         // already published to descriptors/objects, or needs to transition a
@@ -8594,120 +8605,147 @@ impl Host {
         });
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
-        let mut seen_idx: FastMap<usize, usize> = FastMap::default();
+        let mut seen_idx: Option<FastMap<usize, usize>> = None;
         let mut shows = Vec::new();
         let mut seen_buffers = FastSet::default();
         let mut buffers = Vec::new();
         let mut seen_gpu_outputs = FastSet::default();
         let mut gpu_holds = Vec::new();
         let mut retired_bytes: usize = 0;
+        let mut steps: Vec<MipsStep> = Vec::new();
+        let mut step_ops: Vec<usize> = Vec::new();
+        for (op_idx, op) in ops.iter().enumerate() {
+            match op {
+                Op::Upload { into, buffer, .. } => {
+                    if seen_buffers.insert(buffer.as_raw() as usize) {
+                        // SAFETY: live D3D12 upload buffer.
+                        retired_bytes = retired_bytes.saturating_add(unsafe { buffer.GetDesc().Width as usize });
+                        buffers.push(buffer.clone());
+                    }
+                    let Some(i) = find(&mut seen, &mut seen_idx, into) else { continue };
+                    steps.push(MipsStep::Upload(i));
+                    step_ops.push(op_idx);
+                }
+                Op::GpuUpload { into, prepared, .. } => {
+                    if seen_buffers.insert(prepared.raw.as_raw() as usize) {
+                        // SAFETY: live D3D12 upload buffer.
+                        retired_bytes = retired_bytes.saturating_add(unsafe { prepared.raw.GetDesc().Width as usize });
+                        buffers.push(prepared.raw.clone());
+                    }
+                    if seen_gpu_outputs.insert(prepared.output.as_raw() as usize) {
+                        gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
+                    }
+                    let Some(i) = find(&mut seen, &mut seen_idx, into) else { continue };
+                    steps.push(MipsStep::Upload(i));
+                    step_ops.push(op_idx);
+                }
+                Op::Copy { from, into, .. } => {
+                    let (Some(f), Some(i)) = (find(&mut seen, &mut seen_idx, from), find(&mut seen, &mut seen_idx, into)) else {
+                        continue;
+                    };
+                    if f == i {
+                        static SAID_SELF_COPY: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !SAID_SELF_COPY.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            tracing::error!("mips_send: skipping invalid same-resource Op::Copy (said once)");
+                        }
+                        debug_assert_ne!(f, i, "mips_send: Op::Copy from and into must be distinct Hosted textures");
+                        continue;
+                    }
+                    steps.push(MipsStep::Copy { from: f, into: i });
+                    step_ops.push(op_idx);
+                }
+                Op::Shows { handle, hosted } => {
+                    let _ = find(&mut seen, &mut seen_idx, hosted);
+                    shows.push((*handle, hosted.clone()));
+                }
+            }
+        }
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                let mut barriers = Vec::new();
-                for op in &ops {
-                    match op {
-                        Op::Upload { into, buffer, copies } => {
-                            if seen_buffers.insert(buffer.as_raw() as usize) {
-                                retired_bytes = retired_bytes.saturating_add(buffer.GetDesc().Width as usize);
-                                buffers.push(buffer.clone());
-                            }
-                            let Some(i) = find(&mut seen, &mut seen_idx, into) else { continue };
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                list.ResourceBarrier(&barriers);
-                                barriers.clear();
-                            }
-                            for &(subresource, footprint) in copies {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(buffer),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                let mut d3d_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                if !steps.is_empty() {
+                    let mut states: Vec<D3D12_RESOURCE_STATES> = seen.iter().map(|s| s.state).collect();
+                    emit_mips_waves(&mut states, &steps, |wave_barriers, wave_step_indices| {
+                        if !wave_barriers.is_empty() {
+                            d3d_barriers.clear();
+                            d3d_barriers.extend(
+                                wave_barriers.iter().map(|&(idx, from, to)| transition(&seen[idx].texture, from, to)),
+                            );
+                            list.ResourceBarrier(&d3d_barriers);
+                        }
+                        for &step_i in wave_step_indices {
+                            match (&steps[step_i], &ops[step_ops[step_i]]) {
+                                (&MipsStep::Upload(into), Op::Upload { buffer, copies, .. }) => {
+                                    for &(subresource, footprint) in copies {
+                                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                                            pResource: std::mem::transmute_copy(&seen[into].texture),
+                                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                        };
+                                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                                            pResource: std::mem::transmute_copy(buffer),
+                                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                        };
+                                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                    }
+                                }
+                                (&MipsStep::Upload(into), Op::GpuUpload { subresource, prepared, .. }) => {
+                                    crate::detile_gpu::record(&list, prepared);
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[into].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&prepared.output),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                    list.ResourceBarrier(&[transition(
+                                        &prepared.output,
+                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                        D3D12_RESOURCE_STATE_COMMON,
+                                    )]);
+                                }
+                                (&MipsStep::Copy { from: f, into }, Op::Copy { subresources, .. }) => {
+                                    for &(source, destination) in subresources {
+                                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                                            pResource: std::mem::transmute_copy(&seen[into].texture),
+                                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
+                                        };
+                                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                                            pResource: std::mem::transmute_copy(&seen[f].texture),
+                                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
+                                        };
+                                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                    }
+                                }
+                                _ => unreachable!(),
                             }
                         }
-                        Op::GpuUpload { into, subresource, prepared } => {
-                            if seen_buffers.insert(prepared.raw.as_raw() as usize) {
-                                retired_bytes = retired_bytes.saturating_add(prepared.raw.GetDesc().Width as usize);
-                                buffers.push(prepared.raw.clone());
-                            }
-                            if seen_gpu_outputs.insert(prepared.output.as_raw() as usize) {
-                                gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
-                            }
-                            let Some(i) = find(&mut seen, &mut seen_idx, into) else { continue };
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                list.ResourceBarrier(&barriers);
-                                barriers.clear();
-                            }
-                            // SAFETY: the list is open and `buffers`/`gpu_holds` retain
-                            // `prepared`'s resources through submission completion.
-                            crate::detile_gpu::record(&list, prepared);
-                            let to = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(&seen[i].texture),
-                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
-                            };
-                            let from = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(&prepared.output),
-                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
-                            };
-                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                            // The arena can hold another mip in this list or a
-                            // later submission; each segment starts in COMMON.
-                            list.ResourceBarrier(&[transition(
-                                &prepared.output,
-                                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                D3D12_RESOURCE_STATE_COMMON,
-                            )]);
-                        }
-                        Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, &mut seen_idx, from), find(&mut seen, &mut seen_idx, into)) else {
-                                continue;
-                            };
-                            if (seen[f].state.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) == 0 {
-                                move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
-                            }
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                list.ResourceBarrier(&barriers);
-                                barriers.clear();
-                            }
-                            for &(source, destination) in subresources {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[f].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                            }
-                        }
-                        Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, &mut seen_idx, hosted);
-                            shows.push((*handle, hosted.clone()));
-                        }
+                    });
+                    for (s, state) in seen.iter_mut().zip(states) {
+                        s.state = state;
+                    }
+                    d3d_barriers.clear();
+                }
+                for s in &mut seen {
+                    let rest = s.hosted.rest();
+                    if s.state != rest {
+                        d3d_barriers.push(transition(&s.texture, s.state, rest));
+                        s.state = rest;
                     }
                 }
-                for i in 0..seen.len() {
-                    let rest = seen[i].hosted.rest();
-                    move_to(&mut seen, i, rest, &mut barriers);
-                }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
+                if !d3d_barriers.is_empty() {
+                    list.ResourceBarrier(&d3d_barriers);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -19956,5 +19994,297 @@ mod uma_size_tests {
     fn fewer_spare_scratch_bytes_on_uma_only() {
         assert_eq!(spare_most(true), 64 << 20);
         assert_eq!(spare_most(false), 128 << 20);
+    }
+}
+
+/// Copy/upload operation index resolved to indices in [`Host::mips_send`]'s `seen` table
+/// (ported from `larpcity/larp` #4404, GPL-3.0-or-later).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MipsStep {
+    Upload(usize),
+    Copy { from: usize, into: usize },
+}
+
+/// Per-texture wave usage tracker for [`emit_mips_waves`].
+#[derive(Clone, Copy)]
+struct MipsWaveSlot {
+    wave: u32,
+    state: D3D12_RESOURCE_STATES,
+}
+
+impl MipsWaveSlot {
+    fn new(state: D3D12_RESOURCE_STATES) -> Self {
+        Self { wave: 0, state }
+    }
+
+    #[inline]
+    fn conflicts(&self, wave_gen: u32, needed: D3D12_RESOURCE_STATES) -> bool {
+        self.wave == wave_gen && self.state != needed
+    }
+
+    #[inline]
+    fn mark(&mut self, wave_gen: u32, state: D3D12_RESOURCE_STATES) {
+        self.wave = wave_gen;
+        self.state = state;
+    }
+}
+
+/// Wave-batching scheduler shared by [`Host::mips_send`] and unit tests.
+/// Batches disjoint `MipsStep::Upload` / `MipsStep::Copy` transitions into a
+/// single `ResourceBarrier` wave while avoiding redundant transitions for
+/// sources already containing `COPY_SOURCE`.
+fn emit_mips_waves(
+    states: &mut [D3D12_RESOURCE_STATES],
+    steps: &[MipsStep],
+    mut on_wave: impl FnMut(&[(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)], &[usize]),
+) {
+    if steps.is_empty() {
+        return;
+    }
+    let mut slots: Vec<MipsWaveSlot> = states.iter().copied().map(MipsWaveSlot::new).collect();
+    let mut barriers: Vec<(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> = Vec::new();
+    let mut wave_steps: Vec<usize> = Vec::new();
+    let mut wave_gen: u32 = 1;
+
+    let move_to = |states: &mut [D3D12_RESOURCE_STATES],
+                   barriers: &mut Vec<(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
+                   i: usize,
+                   to: D3D12_RESOURCE_STATES| {
+        if states[i] != to {
+            barriers.push((i, states[i], to));
+            states[i] = to;
+        }
+    };
+
+    for (step_idx, &step) in steps.iter().enumerate() {
+        match step {
+            MipsStep::Upload(i) => {
+                if slots[i].conflicts(wave_gen, D3D12_RESOURCE_STATE_COPY_DEST) {
+                    on_wave(&barriers, &wave_steps);
+                    barriers.clear();
+                    wave_steps.clear();
+                    wave_gen += 1;
+                }
+                move_to(states, &mut barriers, i, D3D12_RESOURCE_STATE_COPY_DEST);
+                slots[i].mark(wave_gen, D3D12_RESOURCE_STATE_COPY_DEST);
+                wave_steps.push(step_idx);
+            }
+            MipsStep::Copy { from, into } => {
+                if from == into {
+                    continue;
+                }
+                if slots[from].conflicts(wave_gen, D3D12_RESOURCE_STATE_COPY_SOURCE)
+                    || slots[into].conflicts(wave_gen, D3D12_RESOURCE_STATE_COPY_DEST)
+                {
+                    on_wave(&barriers, &wave_steps);
+                    barriers.clear();
+                    wave_steps.clear();
+                    wave_gen += 1;
+                }
+                if (states[from].0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) == 0 {
+                    move_to(states, &mut barriers, from, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                }
+                move_to(states, &mut barriers, into, D3D12_RESOURCE_STATE_COPY_DEST);
+                slots[from].mark(wave_gen, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                slots[into].mark(wave_gen, D3D12_RESOURCE_STATE_COPY_DEST);
+                wave_steps.push(step_idx);
+            }
+        }
+    }
+    if !barriers.is_empty() || !wave_steps.is_empty() {
+        on_wave(&barriers, &wave_steps);
+    }
+}
+
+#[cfg(test)]
+mod mips_send_wave_tests {
+    use super::*;
+
+    type RecordedWave = (Vec<(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>, Vec<usize>);
+
+    fn collect_waves(
+        initial: &[D3D12_RESOURCE_STATES],
+        steps: &[MipsStep],
+    ) -> (Vec<RecordedWave>, Vec<D3D12_RESOURCE_STATES>) {
+        let mut states = initial.to_vec();
+        let mut waves = Vec::new();
+        emit_mips_waves(&mut states, steps, |barriers, step_indices| {
+            waves.push((barriers.to_vec(), step_indices.to_vec()));
+        });
+        (waves, states)
+    }
+
+    #[test]
+    fn disjoint_copies_and_uploads_batch_into_one_barrier_wave() {
+        let srv = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+        let dst = D3D12_RESOURCE_STATE_COPY_DEST;
+        let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let initial = [srv, dst, srv, dst, srv, dst, srv];
+        let (waves, final_states) = collect_waves(
+            &initial,
+            &[
+                MipsStep::Copy { from: 0, into: 1 },
+                MipsStep::Copy { from: 2, into: 3 },
+                MipsStep::Copy { from: 4, into: 5 },
+                MipsStep::Upload(6),
+            ],
+        );
+        assert_eq!(waves.len(), 1, "disjoint ops must coalesce into 1 wave");
+        assert_eq!(waves[0].0, vec![(0, srv, src), (2, srv, src), (4, srv, src), (6, srv, dst)]);
+        assert_eq!(waves[0].1, vec![0, 1, 2, 3]);
+        assert_eq!(final_states, vec![src, dst, src, dst, src, dst, dst]);
+    }
+
+    #[test]
+    fn source_already_copy_source_skips_redundant_transition_but_still_splits_write_after_read() {
+        let srv_src = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let dst = D3D12_RESOURCE_STATE_COPY_DEST;
+        let (waves, final_states) = collect_waves(
+            &[srv_src, dst],
+            &[MipsStep::Copy { from: 0, into: 1 }, MipsStep::Upload(0)],
+        );
+        assert_eq!(waves.len(), 2);
+        assert_eq!(waves[0], (vec![], vec![0]));
+        assert_eq!(waves[1], (vec![(0, srv_src, dst)], vec![1]));
+        assert_eq!(final_states, vec![dst, dst]);
+    }
+
+    #[test]
+    fn chained_upload_then_copy_splits_into_two_ordered_waves() {
+        let dst = D3D12_RESOURCE_STATE_COPY_DEST;
+        let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let (waves, final_states) =
+            collect_waves(&[dst, dst], &[MipsStep::Upload(0), MipsStep::Copy { from: 0, into: 1 }]);
+        assert_eq!(waves.len(), 2);
+        assert_eq!(waves[0], (vec![], vec![0]));
+        assert_eq!(waves[1], (vec![(0, dst, src)], vec![1]));
+        assert_eq!(final_states, vec![src, dst]);
+    }
+
+    #[test]
+    fn aliased_same_resource_copy_is_skipped_without_self_transition() {
+        let srv = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+        let dst = D3D12_RESOURCE_STATE_COPY_DEST;
+        let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let (waves, final_states) = collect_waves(
+            &[srv, dst],
+            &[
+                MipsStep::Upload(1),
+                MipsStep::Copy { from: 0, into: 0 },
+                MipsStep::Copy { from: 1, into: 0 },
+            ],
+        );
+        assert_eq!(waves.len(), 2);
+        assert_eq!(waves[0], (vec![], vec![0]));
+        assert_eq!(waves[1], (vec![(1, dst, src), (0, srv, dst)], vec![2]));
+        assert_eq!(final_states, vec![dst, src]);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: D3D12 ResourceBarrier per-op vs wave-batched recording on RX 9070 XT"]
+    fn bench_mips_send_waves_d3d12() {
+        use std::time::Instant;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+            D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12CreateDevice, ID3D12CommandAllocator, ID3D12Device,
+            ID3D12GraphicsCommandList,
+        };
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap() };
+        let device = device.unwrap();
+        let alloc: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap() };
+        let list: ID3D12GraphicsCommandList =
+            unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap() };
+        unsafe { list.Close().unwrap() };
+
+        let n_pairs = 64usize;
+        let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        };
+        let mut tex: Vec<ID3D12Resource> = Vec::with_capacity(n_pairs * 2);
+        for _ in 0..n_pairs * 2 {
+            let mut r: Option<ID3D12Resource> = None;
+            unsafe {
+                device
+                    .CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, None, &mut r)
+                    .unwrap();
+            }
+            tex.push(r.unwrap());
+        }
+        let steps: Vec<MipsStep> = (0..n_pairs).map(|i| MipsStep::Copy { from: i * 2, into: i * 2 + 1 }).collect();
+        let init: Vec<D3D12_RESOURCE_STATES> = (0..n_pairs * 2)
+            .map(|i| if i % 2 == 0 { D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE } else { D3D12_RESOURCE_STATE_COPY_DEST })
+            .collect();
+
+        let mut old_us = Vec::new();
+        let mut new_us = Vec::new();
+        let mut old_calls = 0usize;
+        let mut new_calls = 0usize;
+        for round in 0..60 {
+            let batched = round % 2 == 1;
+            unsafe {
+                alloc.Reset().unwrap();
+                list.Reset(&alloc, None).unwrap();
+            }
+            let t0 = Instant::now();
+            if !batched {
+                let mut states = init.clone();
+                let mut barriers = Vec::new();
+                let mut calls = 0usize;
+                for &step in &steps {
+                    if let MipsStep::Copy { from, into } = step {
+                        if states[from] != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                            barriers.push(transition(&tex[from], states[from], D3D12_RESOURCE_STATE_COPY_SOURCE));
+                            states[from] = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                        }
+                        if states[into] != D3D12_RESOURCE_STATE_COPY_DEST {
+                            barriers.push(transition(&tex[into], states[into], D3D12_RESOURCE_STATE_COPY_DEST));
+                            states[into] = D3D12_RESOURCE_STATE_COPY_DEST;
+                        }
+                        if !barriers.is_empty() {
+                            unsafe { list.ResourceBarrier(&barriers) };
+                            barriers.clear();
+                            calls += 1;
+                        }
+                    }
+                }
+                old_calls = calls;
+                old_us.push(t0.elapsed().as_secs_f64() * 1e6);
+            } else {
+                let mut states = init.clone();
+                let mut d3d_barriers = Vec::new();
+                let mut calls = 0usize;
+                emit_mips_waves(&mut states, &steps, |wave_barriers, _| {
+                    if !wave_barriers.is_empty() {
+                        d3d_barriers.clear();
+                        d3d_barriers.extend(wave_barriers.iter().map(|&(idx, from, to)| transition(&tex[idx], from, to)));
+                        unsafe { list.ResourceBarrier(&d3d_barriers) };
+                        calls += 1;
+                    }
+                });
+                new_calls = calls;
+                new_us.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+            unsafe { list.Close().unwrap() };
+        }
+        old_us.sort_by(|a, b| a.total_cmp(b));
+        new_us.sort_by(|a, b| a.total_cmp(b));
+        let om = old_us[old_us.len() / 2];
+        let nm = new_us[new_us.len() / 2];
+        println!(
+            "mips_send 64 copies: per-op={om:.2} us ({old_calls} ResourceBarrier calls) | wave-batched={nm:.2} us ({new_calls} call) | speedup={:.2}x",
+            om / nm
+        );
     }
 }

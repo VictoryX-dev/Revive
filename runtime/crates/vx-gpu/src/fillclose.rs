@@ -89,14 +89,13 @@ impl AtClose {
         }
         let _zone = vx_tracy::zone!("list: fills of table constant views at the close");
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
-        for &(dst, src, len) in &self.fills {
-            // Its source in place where views the runtime mapped show it
-            // (`crate::safecopy::read`), as the step at submission reads it.
-            let read = crate::safecopy::step();
-            // With the check, the bytes are kept for [`Self::check`].
-            #[cfg(feature = "diagnostics")]
-            {
+        {
+            let started = std::time::Instant::now();
+            for &(dst, src, len) in &self.fills {
+                // Its source in place where views the runtime mapped show it
+                // (`crate::safecopy::read`), as the step at submission reads it.
+                let read = crate::safecopy::step();
+                // With the check, the bytes are kept for [`Self::check`].
                 let offset = self.kept.len();
                 self.kept.resize(offset + len, 0);
                 crate::host::copy_mapped(self.kept[offset..].as_mut_ptr(), src as *const u8, len, false);
@@ -104,17 +103,10 @@ impl AtClose {
                 // which it holds until its reset; `kept` is ours.
                 unsafe { std::ptr::copy_nonoverlapping(self.kept[offset..].as_ptr(), dst as *mut u8, len) };
                 self.copied.push((src, len, offset));
+                crate::safecopy::count_step(crate::host::StepFrom::FillTable, read.how(), len);
+                drop(read);
+                add(if closed { at::DONE_BYTES } else { at::LEFT_BYTES }, len as u64);
             }
-            #[cfg(not(feature = "diagnostics"))]
-            crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
-            #[cfg(feature = "diagnostics")]
-            crate::safecopy::count_step(crate::host::StepFrom::FillTable, read.how(), len);
-            drop(read);
-            #[cfg(feature = "diagnostics")]
-            add(if closed { at::DONE_BYTES } else { at::LEFT_BYTES }, len as u64);
-        }
-        #[cfg(feature = "diagnostics")]
-        {
             let n = self.fills.len() as u64;
             if closed {
                 add(at::DONE, n);
@@ -126,7 +118,55 @@ impl AtClose {
             }
         }
         #[cfg(not(feature = "diagnostics"))]
-        let _ = closed;
+        {
+            let _ = closed;
+            // Batch the global lock checks (OWNED, COMMITTED, SPANS, VIEWS) once
+            // across the bounding source span instead of acquiring 5 global locks
+            // per 256 B–4 KB fill across all recording threads (ported from
+            // `larpcity/larp` #5409, GPL-3.0-or-later).
+            let mut failed: Vec<usize> = Vec::new();
+            let batched = if let Some((min_src, span)) = source_bounds(&self.fills) {
+                if !crate::regions::touches_taken(min_src, span) {
+                    if crate::regions::in_committed_heap(min_src, span) {
+                        for (i, &(dst, src, len)) in self.fills.iter().enumerate() {
+                            if len > 0 && !crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len) {
+                                failed.push(i);
+                            }
+                        }
+                        true
+                    } else if let Some(_held) = crate::watch::title_memory_reading_now(min_src, span) {
+                        if crate::titleviews::shown(min_src, span) {
+                            for (i, &(dst, src, len)) in self.fills.iter().enumerate() {
+                                if len > 0 && !crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len) {
+                                    failed.push(i);
+                                }
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            // `_held` (title_memory_reading_now) is dropped above before any
+            // `copy_mapped` fallback, preserving watch.rs's non-reentrant rule.
+            if !batched {
+                for &(dst, src, len) in &self.fills {
+                    crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                }
+            } else if !failed.is_empty() {
+                for i in failed {
+                    let (dst, src, len) = self.fills[i];
+                    crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                }
+            }
+        }
         self.fills.clear();
     }
 
@@ -211,4 +251,116 @@ pub(crate) fn line(frames: f64) {
         f(at::LEFT_ELSEWHERE),
         f(at::UNCLOSED),
     );
+}
+
+/// The span of title memory the sources of `fills` (`(dst, src, len)`)
+/// lie in: its start and length, from the first byte of the lowest to the
+/// end of the highest, empty fills left out. None when every fill is
+/// empty. The batched checks at the close look at it once for all the
+/// fills: a span that touches what they refuse (gaps included) sends every
+/// fill the per-fill way, as before.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn source_bounds(fills: &[(usize, usize, usize)]) -> Option<(usize, usize)> {
+    let mut min_src = usize::MAX;
+    let mut max_end = 0usize;
+    for &(_, src, len) in fills {
+        if len > 0 {
+            min_src = min_src.min(src);
+            max_end = max_end.max(src.saturating_add(len));
+        }
+    }
+    (max_end > min_src).then(|| (min_src, max_end - min_src))
+}
+
+#[cfg(test)]
+mod source_bounds_tests {
+    use super::source_bounds;
+
+    #[test]
+    fn the_span_runs_from_the_lowest_source_to_the_highest_end() {
+        assert_eq!(source_bounds(&[]), None);
+        assert_eq!(source_bounds(&[(1, 0x5000, 0), (2, 0x9000, 0)]), None);
+        assert_eq!(source_bounds(&[(1, 0x5000, 0x100)]), Some((0x5000, 0x100)));
+        // Out of order, with a gap and an empty fill outside the others.
+        assert_eq!(
+            source_bounds(&[(1, 0x8000, 0x40), (2, 0x5000, 0x100), (3, 0x1000, 0), (4, 0x6000, 0x1000)]),
+            Some((0x5000, 0x3040))
+        );
+        // A source at the top of memory does not wrap.
+        assert_eq!(source_bounds(&[(1, usize::MAX - 4, 16)]), Some((usize::MAX - 4, 4)));
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: 8-thread AtClose batched vs per-fill copy_mapped"]
+    fn bench_fillclose_batched_vs_per_fill() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Instant;
+
+        let threads = 8usize;
+        let fills_per_list = 160usize;
+        let rounds = 400usize;
+        let buf_len = fills_per_list * 1024;
+        // Register as a mapped title view (matching the transient pool that `AtClose::hold`
+        // captures) so both paths take the real `watch::title_memory_reading_now` + `titleviews::shown`
+        // in-place copy path rather than falling back to kernel `ReadProcessMemory`.
+        let src_buf = vec![0x5Au8; buf_len * threads];
+        let src_base = src_buf.as_ptr() as usize;
+        crate::titleviews::title_memory_view(src_base, src_buf.len(), 1, 0);
+
+        let run_mode = |batched: bool| -> f64 {
+            let barrier = Arc::new(Barrier::new(threads));
+            let mut handles = Vec::with_capacity(threads);
+            for t in 0..threads {
+                let b = barrier.clone();
+                let t_src = src_base + t * buf_len;
+                handles.push(std::thread::spawn(move || {
+                    let mut dst_buf = vec![0u8; buf_len];
+                    let t_dst = dst_buf.as_mut_ptr() as usize;
+                    let fills: Vec<(usize, usize, usize)> = (0..fills_per_list)
+                        .map(|i| {
+                            let len = [256usize, 512, 1024, 256][i & 3];
+                            (t_dst + i * 1024, t_src + i * 1024, len)
+                        })
+                        .collect();
+                    b.wait();
+                    let t0 = Instant::now();
+                    for _ in 0..rounds {
+                        if batched {
+                            let mut ac = super::AtClose { fills: fills.clone(), ..Default::default() };
+                            ac.run(true);
+                        } else {
+                            for &(dst, src, len) in &fills {
+                                crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                            }
+                        }
+                    }
+                    std::hint::black_box(&dst_buf);
+                    t0.elapsed().as_secs_f64() * 1e6 / rounds as f64
+                }));
+            }
+            let mut per_thread: Vec<f64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            per_thread.sort_by(|a, b| a.total_cmp(b));
+            per_thread[per_thread.len() / 2]
+        };
+
+        let mut old_us = Vec::new();
+        let mut new_us = Vec::new();
+        for i in 0..10 {
+            if i % 2 == 0 {
+                old_us.push(run_mode(false));
+                new_us.push(run_mode(true));
+            } else {
+                new_us.push(run_mode(true));
+                old_us.push(run_mode(false));
+            }
+        }
+        old_us.sort_by(|a, b| a.total_cmp(b));
+        new_us.sort_by(|a, b| a.total_cmp(b));
+        let om = old_us[old_us.len() / 2];
+        let nm = new_us[new_us.len() / 2];
+        println!(
+            "fillclose 8-thread (160 fills/list): per-fill={om:.2} us/list | batched={nm:.2} us/list | speedup={:.2}x",
+            om / nm
+        );
+    }
 }
