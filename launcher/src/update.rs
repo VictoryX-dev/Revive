@@ -187,6 +187,36 @@ impl Updater {
     }
 }
 
+/// PowerShell snippet executed by the detached updater helper: waits for this
+/// launcher to exit, runs `msiexec /i <msi> /qb` with rollback disabled (to
+/// avoid Windows Installer Error 1926 / Error 5 on secondary NTFS drives'
+/// `<Drive>:\Config.Msi\*.rbf`), retries elevated via UAC if a non-admin run
+/// still hits a `Config.Msi` / Error 1926 / Error 1925 permission failure, and
+/// relaunches the updated launcher on success.
+const UPDATE_HELPER_SCRIPT: &str = concat!(
+    "$pid_ = [int]$env:VICTORYX_UPDATE_PID; ",
+    "$msi = $env:VICTORYX_UPDATE_MSI; ",
+    "$dir = $env:VICTORYX_UPDATE_DIR.TrimEnd('\\'); ",
+    "try { Wait-Process -Id $pid_ -Timeout 60 -ErrorAction SilentlyContinue } catch {}; ",
+    "$logDir = Split-Path -Parent $msi; ",
+    "$log = Join-Path $logDir 'msi-install.log'; ",
+    "$baseArgs = '/i \"' + $msi + '\" /qb INSTALLFOLDER=\"' + $dir + '\" DISABLEROLLBACK=1 MSIFASTINSTALL=7'; ",
+    "$p = Start-Process -FilePath msiexec.exe -ArgumentList ($baseArgs + ' /l*v \"' + $log + '\"') -Wait -PassThru; ",
+    "if ($p.ExitCode -eq 1603) { ",
+    "$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); ",
+    "$permErr = (Test-Path -LiteralPath $log) -and (Select-String -LiteralPath $log -Pattern 'Config\\.Msi|Error 1926|Error 1925|1926:' -Quiet); ",
+    "if (-not $isAdmin -and $permErr) { ",
+    "$elevLog = Join-Path $logDir 'msi-install-elevated.log'; ",
+    "try { $p = Start-Process -FilePath msiexec.exe -ArgumentList ($baseArgs + ' /l*v \"' + $elevLog + '\"') -Verb RunAs -Wait -PassThru } catch {} ",
+    "} ",
+    "} ",
+    "if ($p.ExitCode -eq 0) { ",
+    "$exe = Join-Path $dir 'revive.exe'; ",
+    "if (-not (Test-Path -LiteralPath $exe)) { $exe = Join-Path $dir 'victoryx.exe' }; ",
+    "if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -WorkingDirectory $dir } ",
+    "}"
+);
+
 /// Starts a detached helper that waits for this launcher to exit, runs `msiexec /i <msi> /qb`
 /// into this launcher's folder, and starts the updated launcher when the install succeeds
 /// (`revive.exe`, or `victoryx.exe` if the Setup was an older one).
@@ -201,19 +231,7 @@ fn start_setup(msi: &Path) -> Result<()> {
         "-ExecutionPolicy",
         "Bypass",
         "-Command",
-        concat!(
-            "$pid_ = [int]$env:VICTORYX_UPDATE_PID; ",
-            "$msi = $env:VICTORYX_UPDATE_MSI; ",
-            "$dir = $env:VICTORYX_UPDATE_DIR.TrimEnd('\\'); ",
-            "try { Wait-Process -Id $pid_ -Timeout 60 -ErrorAction SilentlyContinue } catch {}; ",
-            "$msiArgs = '/i \"' + $msi + '\" /qb INSTALLFOLDER=\"' + $dir + '\"'; ",
-            "$p = Start-Process -FilePath msiexec.exe -ArgumentList $msiArgs -Wait -PassThru; ",
-            "if ($p.ExitCode -eq 0) { ",
-            "$exe = Join-Path $dir 'revive.exe'; ",
-            "if (-not (Test-Path -LiteralPath $exe)) { $exe = Join-Path $dir 'victoryx.exe' }; ",
-            "if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -WorkingDirectory $dir } ",
-            "}"
-        ),
+        UPDATE_HELPER_SCRIPT,
     ])
     .env("VICTORYX_UPDATE_PID", std::process::id().to_string())
     .env("VICTORYX_UPDATE_MSI", msi)
@@ -418,5 +436,14 @@ mod tests {
     fn no_installer_anywhere_is_nothing_to_offer() {
         let only_zips = serde_json::json!([{ "tag_name": "x", "assets": [{ "name": "a.zip" }] }]);
         assert!(newest(&only_zips).is_none());
+    }
+
+    #[test]
+    fn update_helper_disables_rollback_and_retries_elevated_on_config_msi_error() {
+        assert!(UPDATE_HELPER_SCRIPT.contains("DISABLEROLLBACK=1"));
+        assert!(UPDATE_HELPER_SCRIPT.contains("MSIFASTINSTALL=7"));
+        assert!(UPDATE_HELPER_SCRIPT.contains("Config\\.Msi"));
+        assert!(UPDATE_HELPER_SCRIPT.contains("Error 1926"));
+        assert!(UPDATE_HELPER_SCRIPT.contains("-Verb RunAs"));
     }
 }
