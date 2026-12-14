@@ -66,8 +66,10 @@ which licence. Nothing listed here is presented as ReVIve's own.
   preservation across updates, decoded zlib RAM working-set cache, transient Windows
   DirectStorage read retries, per-2 MiB chunk cold-skip in shadow copy refreshes,
   culling-chain pipeline wait/non-skip protection (after DILIH `cullwatch`), exact per-meshlet
-  output counts in `setMeshOutputCounts` (`meshexact` / `meshcounts`), and `v_interp_p2_f16`
-  high-half destination / clamp / output-modifier lowering (`interphigh`).
+  output counts in `setMeshOutputCounts` (`meshexact` / `meshcounts`), `v_interp_p2_f16`
+  high-half destination / clamp / output-modifier lowering (`interphigh`), dependency-closed
+  submission splitting (`sendprep`), and opt-in dedicated-thread submit-ahead offload
+  (`submitahead` and `FenceRef` lifetime guard, after LarpCity PR #5706 / #3033).
 - **Authors of the commits taken** (git authors and co-authors): larp-amd-fix,
   laranjeirajulianoo, oloStar1337, Yoshi-233 and the contributors named in each commit.
 
