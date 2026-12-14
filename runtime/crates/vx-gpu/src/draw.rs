@@ -4528,6 +4528,14 @@ impl State {
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         let _pass_walk = crate::descriptor::host::HeapPassWalk::enter();
         for (n, &index) in slots.iter().enumerate() {
+            // A buffer view slot the title freed keeps what it reads until
+            // the title's pool has it back (`HostHeap::buffer_slot_freeing`),
+            // for lists in flight that pick it: so does its entry here, and
+            // the slot is looked at when the hold ends, which names it
+            // (ported from `larpcity/larp#6652`, GPL-3.0-or-later).
+            if host.buffer_slot_held(index) {
+                continue;
+            }
             #[cfg(feature = "diagnostics")]
             let _before = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
@@ -4538,6 +4546,10 @@ impl State {
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
             let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            // (Freed and held since the look above: the making left it.)
+            if view.is_none() && host.buffer_slot_held(index) {
+                continue;
+            }
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).

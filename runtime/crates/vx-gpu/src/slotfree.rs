@@ -184,6 +184,14 @@ pub fn placed(push: usize) {
     PUSH.store(push, Relaxed);
 }
 
+/// Whether frees are held back from the title's pool: the detour is
+/// placed. Until then no free is held, and no host slot is kept for one
+/// (`crate::descriptor::view_slot_freeing`).
+/// Ported from `larpcity/larp#6652` (GPL-3.0-or-later).
+pub(crate) fn active() -> bool {
+    PUSH.load(Relaxed) != 0
+}
+
 /// The title freed the view slot at `slot` (its record's address), and the
 /// layer has been told: the record reads as no view from here on, and the
 /// slot goes back to the title's pool when no list in flight can name it
@@ -349,7 +357,7 @@ pub(crate) fn line(frames: f64) {
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
                  on average), {:.2} given back early for the limit of {LIMIT} waiting (expected 0); host slots made \
                  null while their slot was held back: of texture and other views {:.2} (expected 0), of buffer views \
-                 {:.2}; now {waiting} wait, the most since the start {}",
+                 {:.2} (expected 0 but after a replaced alias pool); now {waiting} wait, the most since the start {}",
                 c[DEFERRED] / frames,
                 c[PUSHED] / frames,
                 if c[PUSHED] > 0.0 { c[WAITED_FRAMES] / c[PUSHED] } else { 0.0 },
