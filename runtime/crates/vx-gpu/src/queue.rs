@@ -97,8 +97,8 @@ enum PixOp {
 
 /// One thing a waiting queue holds back.
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence to reach the value.
+    Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -108,7 +108,7 @@ enum Held {
     /// it ([`value_met`]; 0: none).
     Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
     /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    Signal(crate::fence::FenceRef, u64),
     /// A PIX marker/event operation ordered behind held waits/submissions.
     Pix(PixOp),
 }
@@ -300,7 +300,17 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let first = if lock(&queue(this).held).is_empty() {
+    // `VICTORYX_SUBMIT_AHEAD=1`: detach host lists on the title thread and
+    // prepare/submit on the dedicated layer thread.
+    if crate::submitahead::on() {
+        let began = std::time::Instant::now();
+        let ahead = Ahead::take(this, lists);
+        crate::dlssfg::submitted(lists);
+        crate::submitahead::push_lists(ahead, began);
+        return;
+    }
+    let held = lock(&queue(this).held);
+    let first = if held.is_empty() {
         lists
             .iter()
             .position(|&l| crate::list::cut_list(l))
@@ -323,13 +333,20 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
-    if first > 0 && crate::host::late() {
+    let late = first > 0 && crate::host::late();
+    // Keep `queue(this).held` across split groups so a concurrent signal or
+    // wait on this title queue stays ordered behind every group (`q.held ->
+    // host.submitted`, matching `drain_held`).
+    let sent = late
+        && crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
+    drop(held);
+    if late && !sent {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
         host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
-    } else if first > 0 {
+    } else if first > 0 && !late {
         let now: Vec<_> = lists[..first]
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
@@ -376,6 +393,75 @@ fn submit_cut(this: This, lists: &[This]) {
     release_held(false, Releaser::Queue);
 }
 
+/// `VICTORYX_SUBMIT_AHEAD` (`crate::submitahead`): detached title submission
+/// sent on the dedicated layer thread (ported from `iceboerg00/larp-amd`,
+/// GPL-3.0-or-later).
+pub(crate) struct Ahead {
+    queue: usize,
+    to: usize,
+    head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    tail: crate::list::Parts,
+    lists: usize,
+}
+
+// SAFETY: detached host command lists are Send, and the queue stays live until
+// `release`, which drains `submitahead` first.
+unsafe impl Send for Ahead {}
+
+impl Ahead {
+    fn take(this: This, lists: &[This]) -> Ahead {
+        let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
+        let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
+        let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
+        Ahead {
+            queue: this as usize,
+            to: crate::queues::for_kind(queue(this).kind),
+            head,
+            tail,
+            lists: lists.len(),
+        }
+    }
+
+    pub(crate) fn lists(&self) -> usize {
+        self.lists
+    }
+
+    pub(crate) fn run(self) {
+        let this = self.queue as This;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let (now, behind) = if lock(&queue(this).held).is_empty() {
+            (self.head, Vec::new())
+        } else {
+            (Vec::new(), self.head)
+        };
+        for (taken, order) in now {
+            host.execute_late(taken, order, self.to, [0; 2]);
+        }
+        let mut pushed = false;
+        {
+            let mut held = lock(&queue(this).held);
+            for (taken, order) in behind {
+                held.push(Held::Run(taken, order, [0; 2]));
+                pushed = true;
+            }
+            for (waits, taken, order) in self.tail {
+                held.extend(waits.into_iter().map(Held::Value));
+                held.push(Held::Run(taken, order, [0; 2]));
+                pushed = true;
+            }
+        }
+        if pushed {
+            let mut waiting = lock(&WAITING);
+            if !waiting.contains(&(this as usize)) {
+                waiting.push(this as usize);
+            }
+        }
+        release_held(false, Releaser::Queue);
+    }
+}
+
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
 /// for a fence): whether it was added.
 fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
@@ -411,8 +497,8 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
             loop {
                 let met = match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence as This) < value =>
+                    Some(Held::Wait(fence, value))
+                        if !all && crate::fence::value(fence.as_this()) < *value =>
                     {
                         break;
                     }
@@ -553,8 +639,8 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        if !crate::host::late_signal(fence.as_usize(), value) {
+                            crate::fence::set(fence.as_this(), value);
                         }
                     }
                     Held::Pix(op) => {
@@ -656,12 +742,18 @@ pub(crate) fn held_report() -> Vec<String> {
         };
         let stands = match held.first() {
             None => "nothing".to_string(),
-            Some(&Held::Wait(fence, value)) => {
-                format!("a wait for the fence {fence:#x} to reach {value} (now {})", crate::fence::value(fence as This))
+            Some(Held::Wait(fence, value)) => {
+                format!(
+                    "a wait for the fence {:#x} to reach {value} (now {})",
+                    fence.as_usize(),
+                    crate::fence::value(fence.as_this())
+                )
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
             Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
-            Some(&Held::Signal(fence, value)) => format!("a signal of the fence {fence:#x} to {value}"),
+            Some(Held::Signal(fence, value)) => {
+                format!("a signal of the fence {:#x} to {value}", fence.as_usize())
+            }
             Some(Held::Pix(op)) => match op {
                 PixOp::SetMarker(name) => format!("a PIX marker ({name})"),
                 PixOp::BeginEvent(name) => format!("a PIX event ({name})"),
@@ -672,9 +764,11 @@ pub(crate) fn held_report() -> Vec<String> {
         let signals: Vec<String> = held
             .iter()
             .filter_map(|h| match h {
-                &Held::Signal(fence, value) => {
-                    Some(format!("{fence:#x} to {value} (now {})", crate::fence::value(fence as This)))
-                }
+                Held::Signal(fence, value) => Some(format!(
+                    "{:#x} to {value} (now {})",
+                    fence.as_usize(),
+                    crate::fence::value(fence.as_this())
+                )),
                 _ => None,
             })
             .take(4)
@@ -787,6 +881,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     let mut held_releasing = false;
     let count = object::release_boxed_held::<Queue, _>(this, || {
+        crate::submitahead::drain(crate::submitahead::Drain::Release);
         let one = releasing(Releaser::Queue);
         held_releasing = true;
         let mut waiting = lock(&WAITING);
@@ -823,6 +918,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             submit_cut(this, lists);
             return;
         }
+        crate::submitahead::drain(crate::submitahead::Drain::Other);
         let kept = hold(this, || {
             let (taken, order) = crate::list::detach(lists);
             Held::Run(taken, order, [0; 2])
@@ -922,6 +1018,13 @@ fn emit_pix_op(q: &Queue, op: PixOp) {
 }
 
 fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
+    if !this.is_null() && crate::pix::forward_enabled() && crate::submitahead::busy() {
+        let q = this as usize;
+        crate::submitahead::push_call(move || {
+            apply_pix_marker_with(q as This, marker, true, emit_pix_op);
+        });
+        return;
+    }
     apply_pix_marker_with(this, marker, crate::pix::forward_enabled(), emit_pix_op);
 }
 
@@ -1004,8 +1107,19 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
+    if !this.is_null() && crate::submitahead::busy() {
+        let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
+        crate::submitahead::push_call(move || {
+            let _ = signal_now(queue as This, fence.as_this(), value);
+        });
+        return S_OK;
+    }
+    signal_now(this, fence, value)
+}
+
+fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
     // A queue that waits signals after what it holds.
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
@@ -1029,6 +1143,16 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
+    if !this.is_null() && crate::submitahead::busy() {
+        let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
+        crate::submitahead::push_call(move || wait_now(queue as This, fence.as_this(), value));
+        return S_OK;
+    }
+    wait_now(this, fence, value);
+    S_OK
+}
+
+fn wait_now(this: This, fence: This, value: u64) {
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
@@ -1044,7 +1168,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind {
-                held.push(Held::Wait(fence as usize, value));
+                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
             }
             behind
         };
@@ -1071,7 +1195,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
     }
     let _ = (this, value);
-    S_OK
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
 extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
@@ -1222,6 +1345,7 @@ extern "system" fn present(
     vx_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    crate::submitahead::drain(crate::submitahead::Drain::Present);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
@@ -1375,6 +1499,7 @@ fn blinks(frame: u64, resource: This, shown: Option<bool>) {
 /// warning on every exit. The submissions sent to the card are settled so
 /// the queue is idle, as a suspended one is; arguments are not read.
 extern "system" fn suspend(_: This) -> HRESULT {
+    crate::submitahead::drain(crate::submitahead::Drain::Other);
     crate::host::settle_for_suspend();
     S_OK
 }

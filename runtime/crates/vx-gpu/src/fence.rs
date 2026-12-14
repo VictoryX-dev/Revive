@@ -75,6 +75,32 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+
+/// Owned COM reference to a [`Fence`], preventing use-after-free when a queue
+/// or `submitahead` holds a `Wait` or `Signal` after the title releases its
+/// own reference (ported from `iceboerg00/larp-amd`, GPL-3.0-or-later).
+pub(crate) struct FenceRef(usize);
+
+impl FenceRef {
+    pub(crate) fn retain(this: This) -> Self {
+        object::add_ref(this);
+        Self(this as usize)
+    }
+
+    pub(crate) fn as_this(&self) -> This {
+        self.0 as This
+    }
+
+    pub(crate) fn as_usize(&self) -> usize {
+        self.0
+    }
+}
+
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        release(self.as_this());
+    }
+}
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
     let _zone = vx_tracy::zone_fine!("fence: completed value");
@@ -130,6 +156,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             // (`crate::host::late`) the signal may be behind them: settle
             // them without holding `fence.waiters` before blocking.
             if crate::host::late() {
+                crate::submitahead::drain(crate::submitahead::Drain::Fence);
                 crate::host::settle_for_fence();
             }
         });
@@ -363,5 +390,17 @@ mod tests {
             CloseHandle(ev_already);
             CloseHandle(ev_later);
         }
+    }
+
+    #[test]
+    fn fence_ref_keeps_fence_alive_past_title_release() {
+        let mut out: This = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 10, 0, &FENCE_IIDS[0], &mut out), S_OK);
+        let retained = FenceRef::retain(out);
+        // Title releases its reference; `FenceRef` still holds refcount 1.
+        assert_eq!(release(out), 1);
+        set(retained.as_this(), 42);
+        assert_eq!(value(retained.as_this()), 42);
+        drop(retained);
     }
 }

@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod submitahead;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -151,7 +152,7 @@ mod writers;
 pub use host::{
     alt_enter, on_alt_enter, on_background_thread, on_clear_background_thread,
     on_clear_background_thread_handle, on_every_report, on_failure, on_frame_thread, on_report,
-    set_borderless,
+    set_borderless, set_frame_threads,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
