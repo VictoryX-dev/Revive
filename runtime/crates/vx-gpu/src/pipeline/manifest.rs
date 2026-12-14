@@ -49,8 +49,8 @@ const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 58] = [
+/// runtime knobs, launcher/UI/input settings, logging, and this switch itself.
+const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_PRELOAD",
     "VICTORYX_KEEP_GRAPHICS_PIPELINES",
     "VICTORYX_KEEP_DRAWN_PIPELINES",
@@ -60,11 +60,17 @@ const RUNTIME_ONLY: [&str; 58] = [
     "VICTORYX_PIPELINE_WAIT_MS",
     "VICTORYX_PIPELINE_HOLD_PRIORITY",
     "VICTORYX_PIPELINE_BLOBS_MEMORY_MB",
+    "VICTORYX_PIPELINE_CACHE_DIR",
     "VICTORYX_WORKER_STACK_MB",
     "VICTORYX_LOG",
     "VICTORYX_CARD_TIMES",
     "VICTORYX_WARM_MANIFEST",
     "VICTORYX_WARM_FROM_BLOBS",
+    "VICTORYX_WARM_BACKGROUND",
+    "VICTORYX_WARM_BAD",
+    "VICTORYX_COMPILER_GUARD",
+    "VICTORYX_SKIP_PIPELINES",
+    "VICTORYX_LEAVE_OUT",
     "VICTORYX_DEFER_CACHED_COMPUTE",
     "VICTORYX_HOLD_ALL_PIPELINES",
     "VICTORYX_BG_PROCESSING",
@@ -77,6 +83,8 @@ const RUNTIME_ONLY: [&str; 58] = [
     "VICTORYX_FEED_DIRECT",
     "VICTORYX_JOIN_WAKE",
     "VICTORYX_WAIT_SPIN_US",
+    "VICTORYX_DSTORAGE_WORKERS",
+    "VICTORYX_DSTORAGE_STAGING_MB",
     "VICTORYX_DSTORAGE_RANDOM_ACCESS",
     "VICTORYX_DSTORAGE_CHARGE_PLAIN",
     "VICTORYX_DSTORAGE_BOOST",
@@ -91,6 +99,14 @@ const RUNTIME_ONLY: [&str; 58] = [
     "VICTORYX_UMA",
     "VICTORYX_FSR_PROXY",
     "VICTORYX_FSR_PROXY_UI",
+    "VICTORYX_FSR_PATH",
+    "VICTORYX_FSR_FG_VERSION",
+    "VICTORYX_FSR_AUTO_EXPOSURE",
+    "VICTORYX_FSR_PRE_EXPOSURE",
+    "VICTORYX_DLSS_PATH",
+    "VICTORYX_FG_HUDLESS",
+    "VICTORYX_ANTILAG2",
+    "VICTORYX_EVEN_PACING",
     "VICTORYX_SECONDARY_BIAS",
     "VICTORYX_ANISOTROPY",
     "VICTORYX_KEEP_DISPLAY_ON",
@@ -108,6 +124,59 @@ const RUNTIME_ONLY: [&str; 58] = [
     "VICTORYX_THIN_THREADS",
     "VICTORYX_THIN_PRIORITY",
     "VICTORYX_THIN_CORES",
+    "VICTORYX_CACHE_DIR",
+    "VICTORYX_DATA_DIR",
+    "VICTORYX_GAME_DIR",
+    "VICTORYX_HOST_NAME",
+    "VICTORYX_FRAME_RATE",
+    "VICTORYX_DISPLAY_MODE",
+    "VICTORYX_CORES",
+    "VICTORYX_LANGUAGE",
+    "VICTORYX_NO_MODS",
+    "VICTORYX_NO_ADVISOR",
+    "VICTORYX_SKIP_BINK",
+    "VICTORYX_SKIP_INTRO",
+    "VICTORYX_TITLE_WATCHDOG",
+    "VICTORYX_STACKS_AT_KILL",
+    "VICTORYX_TITLE_MEMORY",
+    "VICTORYX_HOST_RAM_FLOOR_MB",
+    "VICTORYX_MEMORY_ORPHANS",
+    "VICTORYX_DS_TRIGGERS",
+    "VICTORYX_DS_HAPTICS",
+    "VICTORYX_PROMPTS",
+    "VICTORYX_TRAINER",
+    "VICTORYX_PERF_OVERLAY",
+    "VICTORYX_HUD",
+    "VICTORYX_CONTROLS_INI",
+    "VICTORYX_MOUSE_CAMERA",
+    "VICTORYX_PRESENT_QUEUE",
+    "VICTORYX_ASYNC_COMPUTE_QUEUE",
+    "VICTORYX_AUDIO_LOCK",
+    "VICTORYX_OWNERLESS_VIEWS",
+    "VICTORYX_KEPT_MIPS_MB",
+    "VICTORYX_FAST_HEAP_TABLES",
+    "VICTORYX_OPT_COPY_BATCH",
+    "VICTORYX_OPT_VIEW_MIRROR",
+    "VICTORYX_OPT_LIST_REUSE",
+    "VICTORYX_OPT_RELEASE_HELD",
+    "VICTORYX_DESCRIPTOR_STRIPES",
+    "VICTORYX_RESIDENCY_PRIORITY",
+    "VICTORYX_TEXTURE_AT_CACHE",
+    "VICTORYX_COPY_MEMO",
+    "VICTORYX_D3D12_DRED",
+    "VICTORYX_NAME_OBJECTS",
+    "VICTORYX_GUARD_HOT",
+    "VICTORYX_WINE_NO_SPARSE",
+    "VICTORYX_RT_WHOLE",
+    "VICTORYX_PIX_MARKERS",
+    "VICTORYX_CAPTURE",
+    "VICTORYX_CAPTURE_WORLD",
+    "VICTORYX_CAPTURE_WORLD_EVERY",
+    "VICTORYX_CAPTURE_FRAMES",
+    "VICTORYX_DUMP_TARGETS",
+    "VICTORYX_GPU_TIMING",
+    "VICTORYX_BENCH",
+    "VICTORYX_BENCH_COORDS",
     // The view-age switch (`texevents`, larpcity/larp#5655): whether a streamed
     // texture's view is made ahead and its slot held, or young ones only
     // counted. Read at record time and reaches no pipeline description, so an
@@ -377,14 +446,13 @@ fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> 
 }
 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
-/// whole: the file under `path` is always a whole one.
+/// whole: the file under `path` is always a whole one. Because the manifest is
+/// a derived cache that self-heals on missing or torn records, we skip
+/// `FlushFileBuffers` (`sync_data`) to avoid stalling SSD I/O during warmup.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
     let written = File::create(&tmp)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_data()
-        })
+        .and_then(|mut file| file.write_all(bytes))
         .and_then(|()| std::fs::rename(&tmp, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -853,6 +921,28 @@ mod tests {
                     .unwrap_or_else(|| panic!("{key}={value:?} invalidated the manifest"));
                 assert_eq!(entries.get(&name(1)), Some(&name(2)));
             }
+        }
+    }
+
+    #[test]
+    fn launcher_and_ui_runtime_knobs_keep_the_warm_manifest() {
+        for key in [
+            "VICTORYX_FRAME_RATE",
+            "VICTORYX_DISPLAY_MODE",
+            "VICTORYX_HUD",
+            "VICTORYX_PERF_OVERLAY",
+            "VICTORYX_CORES",
+            "VICTORYX_CACHE_DIR",
+            "VICTORYX_DATA_DIR",
+            "VICTORYX_DSTORAGE_WORKERS",
+            "VICTORYX_WARM_BACKGROUND",
+            "VICTORYX_TRAINER",
+        ] {
+            assert!(!affects_blobs(OsStr::new(key)), "{key} should not invalidate warm-manifest-v1.bin");
+        }
+        // Switches that DO change host pipeline descriptions must still invalidate it.
+        for key in ["VICTORYX_RT", "VICTORYX_PIX", "VICTORYX_D3D12_DEBUG", "VICTORYX_AMD_GLASS_PREPASS"] {
+            assert!(affects_blobs(OsStr::new(key)), "{key} must stay part of the manifest identity");
         }
     }
 }

@@ -648,7 +648,9 @@ enum Found {
 
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(store: &Store, name: &str) -> Found {
-    if let Some(blob) = store.pending.lock().get(name) {
+    if (store.pack.is_none() || COUNTS.queue.load(std::sync::atomic::Ordering::Acquire) > 0)
+        && let Some(blob) = store.pending.lock().get(name)
+    {
         return Found::Blob(blob.clone());
     }
     let Some(pack) = &store.pack else { return Found::Absent };
@@ -939,11 +941,14 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     // Offload LZ4 compression + BLAKE3 hashing onto the calling compiler worker
     // thread outside `store.pending` lock so the single writer thread stays I/O bound.
     let encoded = encode_full(&blob);
+    // Increment `COUNTS.queue` before inserting into `store.pending` so
+    // `read()`'s lock-free `COUNTS.queue > 0` check never misses a pending blob.
+    let queued = COUNTS.queue.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    COUNTS.queue_peak.fetch_max(queued, Relaxed);
     {
         let mut pending = store.pending.lock();
         pending.insert(name.to_owned(), blob.clone());
     }
-    COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
         pack: pack.clone(),
         pending: store.pending.clone(),
@@ -953,7 +958,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         replace,
     }) {
         store.pending.lock().remove(name);
-        COUNTS.queue.fetch_sub(1, Relaxed);
+        COUNTS.queue.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -997,18 +1002,15 @@ fn send(job: Job) -> bool {
     let writer = WRITER.get_or_init(|| {
         let (sender, jobs) = unbounded::<Job>();
         let spawned = std::thread::Builder::new().name("vx-pipeline-blobs".into()).spawn(move || {
-            let mut lowered_for_play = false;
+            // Keep the cache writer below normal desktop priority from startup
+            // (including during menu hold) so disk/pack I/O never competes with the OS.
+            super::make::lower_background_thread_priority();
+            let mut pinned_for_play = false;
             let mut bufs = pack::WriteBuffers::new();
             let mut next_job = jobs.recv().ok();
             while let Some(job) = next_job.take() {
-                if !lowered_for_play && !super::make::holding_input() {
-                    lowered_for_play = true;
-                    // Below the title's threads and pinned to complementary cores once play begins.
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                    }
+                if !pinned_for_play && !super::make::holding_input() {
+                    pinned_for_play = true;
                     crate::host::background_thread();
                 }
                 match job {
@@ -1112,23 +1114,40 @@ fn write_loose(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     }
 }
 
-/// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
-/// entries were written since the last time, the writer appends to the
-/// list and says the counts.
+static LAST_SAVE_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_SAVE_WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Queues a single flush of the created-pipelines lists and warm manifest
+/// immediately after the startup menu hold ends, so newly compiled hold-tier
+/// entries are persisted without rewriting the full manifest mid-compile.
+pub(crate) fn save_after_hold() {
+    let written = COUNTS.written.load(Relaxed);
+    if !super::created::waiting() && LAST_SAVE_WRITTEN.load(Relaxed) == written {
+        return;
+    }
+    LAST_SAVE_MS.store(crate::host::now_ms(), Relaxed);
+    LAST_SAVE_WRITTEN.store(written, Relaxed);
+    send(Job::Created);
+}
+
+/// Called once a second by the host's sweep: skipped while the startup menu
+/// hold is actively compiling (flushed once via [`save_after_hold`]), and
+/// otherwise at most every 60 s when the title created pipelines the list
+/// lacks or entries were written since the last time.
 pub(crate) fn save_soon() {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    if super::make::holding_input() {
+        return;
+    }
     let now = crate::host::now_ms();
-    if now < LAST.load(Relaxed) + 20_000 {
+    if now < LAST_SAVE_MS.load(Relaxed) + 60_000 {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && LAST_SAVE_WRITTEN.load(Relaxed) == written {
         return;
     }
-    LAST.store(now, Relaxed);
-    WRITTEN.store(written, Relaxed);
+    LAST_SAVE_MS.store(now, Relaxed);
+    LAST_SAVE_WRITTEN.store(written, Relaxed);
     send(Job::Created);
 }
 

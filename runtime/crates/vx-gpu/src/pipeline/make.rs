@@ -92,8 +92,11 @@ unsafe impl Sync for Pending {}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
-        let described = graphics.as_deref().map(GraphicsState::describe);
-        Self::new_described(shaders, graphics, described.as_deref().unwrap_or(""))
+        let key = {
+            let described = graphics.as_deref().map_or("", GraphicsState::describe_cached);
+            key_of_described(shaders.iter().map(|s| (s.stage, s.hash.as_str())), described)
+        };
+        Self::with_key(shaders, graphics, key)
     }
 
     pub(crate) fn new_described(
@@ -102,6 +105,10 @@ impl Pending {
         described: &str,
     ) -> Pending {
         let key = key_of_described(shaders.iter().map(|s| (s.stage, s.hash.as_str())), described);
+        Self::with_key(shaders, graphics, key)
+    }
+
+    fn with_key(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>, key: String) -> Pending {
         Pending {
             shaders,
             graphics,
@@ -229,11 +236,14 @@ impl Pending {
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
-        // (`super::manifest`): no translation, no root signature.
-        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        // (`super::manifest`): no translation, no root signature. When
+        // `VICTORYX_WARM_FROM_BLOBS=1` asks to load existing blobs into the
+        // driver's cache, do not skip via the manifest either.
+        let skip_manifest = warming && !super::blobs::warm_from_blobs();
+        let expected = if skip_manifest { super::manifest::expected(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
-            warming,
+            skip_manifest,
             expected.is_some(),
             expected.as_deref().is_some_and(super::blobs::on_disk),
         );
@@ -388,8 +398,8 @@ pub(crate) fn key_of_described<'a>(
 /// container hash, and all its graphics state holds.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
-    let described = graphics.map(GraphicsState::describe);
-    key_of_described(shaders, described.as_deref().unwrap_or(""))
+    let described = graphics.map_or("", GraphicsState::describe_cached);
+    key_of_described(shaders, described)
 }
 
 /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
@@ -753,6 +763,31 @@ fn hold_all_pipelines() -> bool {
         preload_asked(std::env::var("VICTORYX_PRELOAD").ok().as_deref())
             || std::env::var("VICTORYX_HOLD_ALL_PIPELINES")
                 .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// Parses `VICTORYX_WARM_BACKGROUND`: opt-in (`1`, `on`, `true`, `yes`) to
+/// eagerly warm non-drawn `background_tier` graphics pipelines after hold.
+fn parse_warm_background(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Whether non-drawn `background_tier` graphics pipelines are eagerly queued
+/// for background warming (`VICTORYX_WARM_BACKGROUND=1`). Off by default once a
+/// `drawn-pipelines.txt` history exists: ~90% of listed graphics pipelines are
+/// never drawn in play, so leaving them lazy cuts cold/update builds 5-10x and
+/// stops minutes of background compiling during gameplay; any unseen pipeline
+/// needed later compiles on demand via [`ready`] and is recorded for the next run.
+fn warm_background() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_warm_background(std::env::var("VICTORYX_WARM_BACKGROUND").ok().as_deref());
+        if on {
+            tracing::info!(
+                "pipelines (VICTORYX_WARM_BACKGROUND): non-drawn background-tier pipelines are eagerly warmed in the background"
+            );
+        }
+        on
     })
 }
 
@@ -1508,7 +1543,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
-    queue(&p);
+    if warm_background() || !is_background_tier(&p, QUEUED) {
+        queue(&p);
+    }
     // `VICTORYX_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
     // that the hold and the load make both, and keep it (`keeps_quad_variant`,
@@ -1597,6 +1634,7 @@ fn note_hold_ended() {
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
     crate::host::disable_background_processing();
+    super::blobs::save_after_hold();
 }
 
 /// Called when the detour of the title's render-phase build is placed.
@@ -1625,14 +1663,30 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// variant is handled by [`ready`], including its usual cache lookup.
 /// `VICTORYX_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
-/// Pre-translates the deduplicated shaders of hold-tier pipelines in parallel
-/// across available CPU threads before/alongside driver PSO creation so workers
-/// never thundering-herd on `Shader::translated` `OnceLock`s.
-fn pretranslate_unique_shaders(pipelines: &[Arc<Pending>]) {
-    if pipelines.is_empty() {
-        return;
+/// How many threads [`pretranslate_chunk_shaders`] uses for parallel shader
+/// translation: one per physical core (assuming 2-way SMT), capped at 12 so
+/// overlapping shader translation with D3D12 PSO compilation never starves the
+/// OS desktop or title splash.
+fn pretranslate_threads_for(logical: usize) -> usize {
+    if logical >= 4 {
+        (logical / 2).clamp(2, 12)
+    } else {
+        logical.max(1)
     }
-    let mut seen: FxHashSet<usize> = FxHashSet::default();
+}
+
+/// Pre-translates the unseen unique shaders of a chunk of hold-tier pipelines
+/// in parallel at low background priority so workers never thundering-herd on
+/// `Shader::translated` `OnceLock`s, while letting [`listed`] stream chunks to
+/// D3D12 PSO workers immediately instead of blocking for the whole batch.
+fn pretranslate_chunk_shaders(
+    pipelines: &[Arc<Pending>],
+    seen: &mut FxHashSet<usize>,
+    max_threads: usize,
+) -> usize {
+    if pipelines.is_empty() {
+        return 0;
+    }
     let mut shaders: Vec<(Arc<Shader>, bool)> = Vec::new();
     for p in pipelines {
         let is_quad = p.base.is_some();
@@ -1643,18 +1697,28 @@ fn pretranslate_unique_shaders(pipelines: &[Arc<Pending>]) {
             }
         }
     }
-    if shaders.is_empty() {
-        return;
+    let count = shaders.len();
+    if count == 0 {
+        return 0;
     }
-    let began = Instant::now();
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let threads = if logical > 2 { logical - 1 } else { logical }.clamp(1, BOOSTABLE).min(shaders.len());
+    let threads = max_threads.clamp(1, BOOSTABLE).min(count);
+    if threads <= 1 {
+        for (shader, quad) in &shaders {
+            if *quad {
+                let _ = shader.quad_translated();
+            } else {
+                let _ = shader.translated();
+            }
+        }
+        return count;
+    }
     let next_idx = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..threads {
             let shaders = &shaders;
             let next_idx = &next_idx;
             scope.spawn(move || {
+                lower_background_thread_priority();
                 loop {
                     let i = next_idx.fetch_add(1, Ordering::Relaxed);
                     let Some((shader, quad)) = shaders.get(i) else { break };
@@ -1667,27 +1731,25 @@ fn pretranslate_unique_shaders(pipelines: &[Arc<Pending>]) {
             });
         }
     });
-    tracing::info!(
-        unique_shaders = shaders.len(),
-        threads,
-        ms = began.elapsed().as_millis() as u64,
-        "pipelines: pre-translated unique shaders for hold-tier pipelines"
-    );
+    count
 }
 
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("vx-pipelines-listed".into()).spawn(|| {
+        lower_background_thread_priority();
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
         let with_variant = super::created::quads();
-        let [mut queued, mut variants, mut fast_skipped] = [0u64; 3];
+        let [mut queued, mut variants, mut fast_skipped, mut bg_deferred] = [0u64; 4];
         let can_fast_skip = super::manifest::mode() == super::manifest::Mode::On
             && !super::blobs::warm_from_blobs()
             && !keep_graphics_pipelines();
-        let mut hold_batch: Vec<Arc<Pending>> = Vec::new();
+        let eager_bg = warm_background();
+        let mut hold_compute: Vec<Arc<Pending>> = Vec::new();
+        let mut hold_graphics: Vec<Arc<Pending>> = Vec::new();
         let mut bg_batch: Vec<Arc<Pending>> = Vec::new();
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
@@ -1711,26 +1773,54 @@ fn listed() {
                 super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
                 fast_skipped += 1;
             } else if is_background_tier(&p, QUEUED) {
-                bg_batch.push(Arc::clone(&p));
-                queued += 1;
+                if eager_bg {
+                    bg_batch.push(Arc::clone(&p));
+                    queued += 1;
+                } else {
+                    bg_deferred += 1;
+                }
             } else {
-                hold_batch.push(Arc::clone(&p));
+                if p.computes() {
+                    hold_compute.push(Arc::clone(&p));
+                } else {
+                    hold_graphics.push(Arc::clone(&p));
+                }
                 queued += 1;
             }
             if let Some(g) = p.graphics.as_deref()
                 && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
             {
                 let q = shared(Pending::quad_of(&p));
-                hold_batch.push(q);
+                hold_graphics.push(q);
                 variants += 1;
             }
             p
         }));
-        // Pre-translate deduplicated shaders of the hold-tier pipelines across
-        // all host threads before queuing them to D3D12 PSO workers.
-        pretranslate_unique_shaders(&hold_batch);
-        for p in &hold_batch {
-            queue(p);
+        // Stream hold-tier pipelines (compute first, since compute PSOs take the
+        // longest to compile) in chunks so D3D12 PSO workers start compiling after
+        // ~1-2 s while shader translation overlaps on remaining chunks.
+        const PRETRANSLATE_CHUNK: usize = 256;
+        let hold_tier = hold_compute.len() + hold_graphics.len();
+        hold_compute.extend(hold_graphics);
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let pretranslate_threads = pretranslate_threads_for(logical);
+        let pretranslate_began = Instant::now();
+        let mut seen_shaders: FxHashSet<usize> = FxHashSet::default();
+        let mut pretranslated = 0usize;
+        for chunk in hold_compute.chunks(PRETRANSLATE_CHUNK) {
+            pretranslated += pretranslate_chunk_shaders(chunk, &mut seen_shaders, pretranslate_threads);
+            for p in chunk {
+                queue(p);
+            }
+        }
+        if pretranslated > 0 {
+            tracing::info!(
+                unique_shaders = pretranslated,
+                threads = pretranslate_threads,
+                chunk_size = PRETRANSLATE_CHUNK,
+                ms = pretranslate_began.elapsed().as_millis() as u64,
+                "pipelines: pre-translated unique shaders for hold-tier pipelines"
+            );
         }
         for p in &bg_batch {
             queue(p);
@@ -1747,14 +1837,15 @@ fn listed() {
             }
             None => 0,
         };
-        let total_listed = queued + fast_skipped + without_shader;
+        let total_listed = queued + fast_skipped + bg_deferred + without_shader;
         LISTED_COUNT.store(total_listed, Ordering::Relaxed);
         tracing::info!(
             listed = total_listed,
             queued,
             fast_skipped,
-            hold_tier = hold_batch.len(),
+            hold_tier,
             background_tier = bg_batch.len(),
+            background_deferred = bg_deferred,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
@@ -2310,26 +2401,27 @@ fn worker_count() -> (usize, usize) {
         None => (default, hold_workers_for(logical, ram_gib)),
     };
     if asked.is_none() && amd_host() {
-        workers = workers.min(8);
-        while_held = while_held.max(workers);
+        let play_cap = if logical <= 16 { 6 } else { 8 };
+        workers = workers.min(play_cap);
+        while_held = while_held.min(12).max(workers);
         tracing::info!(
             workers,
             while_held,
             logical,
-            "host pipeline workers: AMD default capped at 8 in play (amdxc64 compiler crashes, issue #208), not while the title is held; VICTORYX_PRELOAD_THREADS wins"
+            "host pipeline workers: AMD default capped at {play_cap} in play and <= 12 while held (amdxc64 contention/crashes, issue #208); VICTORYX_PRELOAD_THREADS wins"
         );
     } else if asked.is_none() && nvidia_host() {
         // NVIDIA's compiler (`nvwgf2umx.dll` / `ptxas`) has a larger per-thread
         // memory footprint; keep hold-phase workers within the steady RAM cap
-        // (and <= 16) by default to avoid commit exhaustion / driver hangs.
-        let cap = memory_cap(ram_gib).min(16);
+        // (and <= 12) by default to avoid commit exhaustion / driver hangs.
+        let cap = memory_cap(ram_gib).min(12);
         workers = workers.min(cap);
         while_held = while_held.min(cap).max(workers);
         tracing::info!(
             workers,
             while_held,
             logical,
-            "host pipeline workers: NVIDIA default capped within steady RAM limit (<= 16); VICTORYX_PRELOAD_THREADS wins"
+            "host pipeline workers: NVIDIA default capped within steady RAM limit (<= 12); VICTORYX_PRELOAD_THREADS wins"
         );
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
@@ -2351,12 +2443,11 @@ fn total_ram_gib() -> Option<u64> {
     }
 }
 
-/// Default steady-state pipeline compiler worker count: derived dynamically
-/// from the host's logical CPU count and physical RAM (no fixed machine-size
-/// step tables or arbitrary 24-thread ceiling), reserving memory headroom for
-/// the title and OS.
+/// Default steady-state pipeline compiler worker count: one per physical core
+/// (assuming 2-way SMT) up to 8, bounded by physical RAM so in-play background
+/// compiles never starve the title or OS.
 fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    let cpu_target = (logical * 3 / 4).clamp(2, BOOSTABLE);
+    let cpu_target = (logical / 2).clamp(2, 8);
     cpu_target.min(memory_cap(ram_gib)).max(2)
 }
 
@@ -2370,11 +2461,16 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 }
 
 /// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): derived dynamically from the host's logical processors
-/// (leaving 2 hardware threads for OS/menu on >4-thread CPUs) and available
-/// physical RAM ([`hold_memory_cap`]), up to [`BOOSTABLE`].
+/// ([`holding_input`]): one compiler worker per physical core (assuming 2-way
+/// SMT), capped at 16 and by [`hold_memory_cap`]. Past physical-core count,
+/// driver LLVM/PTX compilers contend on shared execution ports, L3 cache, and
+/// CRT heap locks while multiplying transient RAM commit and stalling the OS.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    let cpu_hold = if logical > 4 { logical - 2 } else { logical }.clamp(2, BOOSTABLE);
+    let cpu_hold = if logical > 4 {
+        (logical / 2).clamp(2, 16)
+    } else {
+        logical.saturating_sub(1).clamp(2, 4)
+    };
     cpu_hold.min(hold_memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
@@ -2447,7 +2543,7 @@ fn parse_raise_in_hold(value: Option<&str>) -> bool {
     }
 }
 
-const RAISE_IN_HOLD_DEFAULT: bool = true;
+const RAISE_IN_HOLD_DEFAULT: bool = false;
 
 /// Whether a worker runs at normal priority for the pipeline it makes next.
 fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
@@ -2494,13 +2590,46 @@ fn worker_id(i: usize) -> u32 {
     u32::try_from(i + 1).unwrap_or(u32::MAX)
 }
 
-/// Sets the calling worker's own priority: normal, or below normal.
-/// Whether it was set.
-fn set_own_thread_priority(normal: bool) -> bool {
+/// Background thread priority to use for a given Windows process priority class
+/// so pipeline compiler/writer threads always yield cleanly to normal desktop
+/// apps (base priority 8). Inside `HIGH_PRIORITY_CLASS` (base 13), `BELOW_NORMAL`
+/// is 12 and `LOWEST` is 11 — both still above Explorer/browsers/Discord — so
+/// `THREAD_PRIORITY_IDLE` (priority 1) is the only level that yields to them.
+fn low_thread_priority_for_class(priority_class: u32) -> i32 {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, REALTIME_PRIORITY_CLASS, THREAD_PRIORITY_BELOW_NORMAL,
+        THREAD_PRIORITY_IDLE, THREAD_PRIORITY_LOWEST,
     };
-    let priority = if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+    match priority_class {
+        HIGH_PRIORITY_CLASS | REALTIME_PRIORITY_CLASS => THREAD_PRIORITY_IDLE,
+        ABOVE_NORMAL_PRIORITY_CLASS => THREAD_PRIORITY_LOWEST,
+        _ => THREAD_PRIORITY_BELOW_NORMAL,
+    }
+}
+
+/// Cached low priority for background pipeline compilation and cache writer
+/// threads, adapted to this process's Windows priority class.
+fn low_background_priority() -> i32 {
+    static PRIORITY: OnceLock<i32> = OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetPriorityClass};
+        // SAFETY: plain query on our own process pseudo-handle.
+        let class = unsafe { GetPriorityClass(GetCurrentProcess()) };
+        low_thread_priority_for_class(class)
+    })
+}
+
+/// Lowers the calling background thread (pipeline pre-translation, listing,
+/// blob/shader cache writers) below normal desktop priority.
+pub(crate) fn lower_background_thread_priority() -> bool {
+    set_own_thread_priority(false)
+}
+
+/// Sets the calling worker's own priority: normal, or low background priority
+/// ([`low_background_priority`]). Whether it was set.
+fn set_own_thread_priority(normal: bool) -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+    let priority = if normal { THREAD_PRIORITY_NORMAL } else { low_background_priority() };
     // SAFETY: a plain call on our own thread's pseudo handle.
     unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
 }
@@ -2958,6 +3087,10 @@ static GUARD_CAUGHT: AtomicU64 = AtomicU64::new(0);
 /// The keys of the pipelines the driver's compiler crashed or hung on.
 /// Loaded on first use; `VICTORYX_WARM_BAD=0` leaves the file unread.
 static BAD_KEYS: Mutex<Option<FxHashSet<String>>> = Mutex::new(None);
+/// Lock-free fast path for [`is_bad_key`]: once `BAD_KEYS` has been loaded and
+/// is empty (the common case), skip locking `BAD_KEYS` on every PSO compile.
+static BAD_KEYS_LOADED: AtomicBool = AtomicBool::new(false);
+static HAS_BAD_KEYS: AtomicBool = AtomicBool::new(false);
 
 /// Whether `warm-bad.txt` is ignored (`VICTORYX_WARM_BAD=0`).
 fn warm_bad_disabled() -> bool {
@@ -3097,10 +3230,16 @@ fn bad_keys<R>(f: impl FnOnce(&mut FxHashSet<String>) -> R) -> R {
         }
         parse_bad_keys(&listed, &warm_fingerprint())
     });
-    f(keys)
+    let res = f(keys);
+    HAS_BAD_KEYS.store(!keys.is_empty(), Ordering::Release);
+    BAD_KEYS_LOADED.store(true, Ordering::Release);
+    res
 }
 
 fn is_bad_key(key: &str) -> bool {
+    if BAD_KEYS_LOADED.load(Ordering::Acquire) && !HAS_BAD_KEYS.load(Ordering::Acquire) {
+        return false;
+    }
     bad_keys(|keys| keys.contains(key))
 }
 
@@ -3137,7 +3276,7 @@ struct Compile {
 
 impl Compile {
     fn begin(slot: usize, p: &Arc<Pending>) -> Compile {
-        if slot < MAX_SLOTS && guard_on() {
+        if slot < MAX_SLOTS && guard_on() && AMDXC_END.load(Ordering::Acquire) != 0 {
             let mut jobs = ACTIVE_JOBS.lock();
             if jobs.len() < MAX_SLOTS {
                 jobs.resize(MAX_SLOTS, None);
@@ -3593,21 +3732,20 @@ mod tests {
 
     #[test]
     fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() {
-        // Dynamically derived from logical CPUs (3/4) and physical RAM ((ram - 6) / 2).
-        assert_eq!(default_workers_for(12, Some(31)), 9);
-        assert_eq!(default_workers_for(12, Some(32)), 9);
-        assert_eq!(default_workers_for(24, Some(31)), 12);
+        // One steady worker per physical core (logical / 2), capped at 8 and RAM ((ram - 6) / 2).
+        assert_eq!(default_workers_for(12, Some(31)), 6);
+        assert_eq!(default_workers_for(12, Some(32)), 6);
+        assert_eq!(default_workers_for(24, Some(31)), 8);
         assert_eq!(default_workers_for(12, Some(15)), 4);
-        assert_eq!(default_workers_for(12, Some(23)), 8);
-        assert_eq!(default_workers_for(12, Some(63)), 9);
-        assert_eq!(default_workers_for(12, None), 8);
-        // Large machines scale continuously without a hardcoded 24-thread ceiling.
-        assert_eq!(default_workers_for(32, Some(63)), 24);
-        assert_eq!(default_workers_for(32, Some(127)), 24);
-        assert_eq!(default_workers_for(64, Some(255)), 48);
+        assert_eq!(default_workers_for(12, Some(23)), 6);
+        assert_eq!(default_workers_for(12, Some(63)), 6);
+        assert_eq!(default_workers_for(12, None), 6);
+        assert_eq!(default_workers_for(32, Some(63)), 8);
+        assert_eq!(default_workers_for(32, Some(127)), 8);
+        assert_eq!(default_workers_for(64, Some(255)), 8);
         // Never fewer than 2, and memory never raises the count past CPU target.
         assert_eq!(default_workers_for(1, Some(7)), 2);
-        assert_eq!(default_workers_for(4, Some(127)), 3);
+        assert_eq!(default_workers_for(4, Some(127)), 2);
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
@@ -3660,36 +3798,75 @@ mod tests {
     }
 
     #[test]
-    fn hold_priority_switch_parses() {
+    fn hold_priority_switch_parses_and_defaults_below() {
         assert!(parse_raise_in_hold(Some("normal")));
         assert!(parse_raise_in_hold(Some(" 1 ")));
-        assert_eq!(parse_raise_in_hold(Some("other")), RAISE_IN_HOLD_DEFAULT);
+        assert!(!parse_raise_in_hold(Some("other")));
         assert!(!parse_raise_in_hold(Some("Below")));
-        assert_eq!(parse_raise_in_hold(None), RAISE_IN_HOLD_DEFAULT);
+        assert!(!parse_raise_in_hold(None));
     }
 
     #[test]
-    fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
-        // Dynamically scaled from logical CPUs (logical - 2 for > 4) and physical RAM.
-        assert_eq!(hold_workers_for(12, Some(31)), 10);
-        assert_eq!(hold_workers_for(12, Some(15)), 8);
-        assert_eq!(hold_workers_for(12, Some(23)), 10);
-        assert_eq!(hold_workers_for(16, Some(31)), 14);
-        assert_eq!(hold_workers_for(24, Some(31)), 20);
-        assert_eq!(hold_workers_for(32, Some(31)), 20);
-        assert_eq!(hold_workers_for(32, Some(63)), 30);
-        assert_eq!(hold_workers_for(64, Some(255)), 62);
+    fn low_thread_priority_adapts_to_process_priority_class() {
+        use windows_sys::Win32::System::Threading::{
+            ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, REALTIME_PRIORITY_CLASS,
+            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_LOWEST,
+        };
+        assert_eq!(low_thread_priority_for_class(NORMAL_PRIORITY_CLASS), THREAD_PRIORITY_BELOW_NORMAL);
+        assert_eq!(low_thread_priority_for_class(0), THREAD_PRIORITY_BELOW_NORMAL);
+        assert_eq!(low_thread_priority_for_class(ABOVE_NORMAL_PRIORITY_CLASS), THREAD_PRIORITY_LOWEST);
+        assert_eq!(low_thread_priority_for_class(HIGH_PRIORITY_CLASS), THREAD_PRIORITY_IDLE);
+        assert_eq!(low_thread_priority_for_class(REALTIME_PRIORITY_CLASS), THREAD_PRIORITY_IDLE);
+    }
+
+    #[test]
+    fn warm_background_switch_is_opt_in() {
+        assert!(!parse_warm_background(None));
+        for off in ["", " ", "0", "off", "false", "no", "invalid"] {
+            assert!(!parse_warm_background(Some(off)), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "TRUE", "yes"] {
+            assert!(parse_warm_background(Some(on)), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn pretranslate_threads_scale_with_physical_cores_and_cap_at_twelve() {
+        assert_eq!(pretranslate_threads_for(1), 1);
+        assert_eq!(pretranslate_threads_for(2), 2);
+        assert_eq!(pretranslate_threads_for(4), 2);
+        assert_eq!(pretranslate_threads_for(8), 4);
+        assert_eq!(pretranslate_threads_for(12), 6);
+        assert_eq!(pretranslate_threads_for(16), 8);
+        assert_eq!(pretranslate_threads_for(24), 12);
+        assert_eq!(pretranslate_threads_for(32), 12);
+        assert_eq!(pretranslate_threads_for(64), 12);
+    }
+
+    #[test]
+    fn the_hold_has_a_worker_for_each_physical_core_within_the_memory_and_the_extra_leave_after() {
+        // Physical-core-aware scaling (logical / 2, capped at 16) bounded by RAM.
+        assert_eq!(hold_workers_for(4, Some(15)), 3);
+        assert_eq!(hold_workers_for(8, Some(15)), 4);
+        assert_eq!(hold_workers_for(12, Some(31)), 6);
+        assert_eq!(hold_workers_for(12, Some(15)), 6);
+        assert_eq!(hold_workers_for(12, Some(23)), 6);
+        assert_eq!(hold_workers_for(16, Some(31)), 8);
+        assert_eq!(hold_workers_for(24, Some(31)), 12);
+        assert_eq!(hold_workers_for(32, Some(31)), 16);
+        assert_eq!(hold_workers_for(32, Some(63)), 16);
+        assert_eq!(hold_workers_for(64, Some(255)), 16);
         assert_eq!(hold_workers_for(1, None), 2);
         for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(31)), (32, Some(127)), (128, Some(15))] {
             let steady = default_workers_for(logical, ram);
             let held = hold_workers_for(logical, ram);
             assert!(held >= steady && held <= BOOSTABLE, "logical={logical} ram={ram:?} steady={steady} held={held}");
         }
-        // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
-        assert!(!leaves(8, 9, false));
-        assert!(!leaves(9, 9, true));
-        assert!(leaves(9, 9, false));
-        assert!(leaves(11, 9, false));
+        // Workers 0..6 stay; 6..12 leave once the hold is over, not before.
+        assert!(!leaves(5, 6, false));
+        assert!(!leaves(6, 6, true));
+        assert!(leaves(6, 6, false));
+        assert!(leaves(11, 6, false));
     }
 
     #[test]

@@ -312,6 +312,7 @@ fn writer_loop(
     initial_ends: Arc<Mutex<Option<(u64, u64)>>>,
     rx: crossbeam_channel::Receiver<WriteJob>,
 ) {
+    crate::pipeline::lower_background_thread_priority();
     const MAX_BATCH_ENTRIES: usize = 64;
     const MAX_BATCH_BYTES: usize = 4 << 20;
 
