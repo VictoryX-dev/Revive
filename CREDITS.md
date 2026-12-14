@@ -21,7 +21,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   v1.2.4-amd (commit 15c6efc), with the fixes from larp-amd below, plus
   cherry-picked shader/runtime fixes from LarpCity `main` (PRs #6313 cascade
   shadow tile list `RWBuffer<uint>`, #6131 one-wave lane pairs for group
-  barriers in per-lane-exit loops, #6391 NVIDIA+Wine point-sample texel loads)
+  barriers in per-lane-exit loops, #6391 NVIDIA+Wine point-sample texel loads,
+  #6324 zero-buffer fallback for unset root views & heap tables and VB/IB view
+  clamping, #6307 native NVIDIA dual-CCD X3D preload worker affinity)
   and `lysergia25/larp` (`test-main-f1c798505a0d`: hardened `VICTORYX_LOOP_EXIT`
   per-lane stuck flag and LICM mutable private-global protection):
   the loader, the runtime services, the Direct3D 12
