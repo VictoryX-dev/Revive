@@ -6,9 +6,7 @@
 //! `VICTORYX_FRAME_RATE`, `VICTORYX_DLSS_PATH`, `VICTORYX_FSR_PATH`, `VICTORYX_DS_TRIGGERS=1`,
 //! `VICTORYX_PROMPTS=auto` and `VICTORYX_TRAINER=1`, and
 //! `run <game> --execute [--console series-s] [--stream-budget N] -- -skipToIIS`
-//! from the package's folder. The defaults here give exactly that, plus
-//! `VICTORYX_WARM_FROM_BLOBS=1` (every pipeline made while input is held: the
-//! driver's shader cache is empty for the runtime in a new folder).
+//! from the package's folder. The defaults here give exactly that.
 //!
 //! Everything here is pure. [`decide`] makes the choices that depend on the
 //! hardware and on the game menu's start options (console, stream budget);
@@ -401,16 +399,6 @@ pub static SWITCHES: &[Switch] = &[
         c.user.trainer,
         "1"
     )),
-    // ReVIve: every pipeline made while input is held, blobs included. The driver's shader
-    // cache is per program, so the runtime in a new folder finds it empty; pipelines the runtime
-    // would leave to their first draw were then compiled in the world and the game stalled
-    // for seconds a frame until its watchdog stopped it (runtime/crates/vx-gpu/src/pipeline/blobs.rs).
-    row!(
-        "VICTORYX_WARM_FROM_BLOBS",
-        Paths,
-        "every pipeline made at the menu, so none is compiled in play",
-        |_c| { Some("1".to_owned()) }
-    ),
     row!(
         "VICTORYX_PERF_OVERLAY",
         Overlay,
@@ -623,8 +611,7 @@ mod tests {
                 "VICTORYX_FSR_PATH",
                 "VICTORYX_DS_TRIGGERS",
                 "VICTORYX_PROMPTS",
-                "VICTORYX_TRAINER",
-                "VICTORYX_WARM_FROM_BLOBS"
+                "VICTORYX_TRAINER"
             ]
         );
         assert_eq!(

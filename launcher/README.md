@@ -64,7 +64,6 @@ Every inherited `VICTORYX_*` environment variable is cleared before applying the
 | Variable | Default / behaviour |
 | :--- | :--- |
 | `VICTORYX_CACHE_DIR`, `VICTORYX_DATA_DIR` | `%LOCALAPPDATA%\VictoryX\game\{cache,data}` (or custom folder) |
-| `VICTORYX_WARM_FROM_BLOBS` | Always `1` (warms all pipelines at the menu so none compile in play) |
 | `VICTORYX_FRAME_RATE` | `60` by default (`30`, `40`, `120`, `240`, or unset to leave to F10) |
 | `VICTORYX_FSR_PATH` / `VICTORYX_DLSS_PATH` | `fidelityfx\` / `dlss\` beside `revive-runtime.exe` when present |
 | `VICTORYX_DS_TRIGGERS` | `1` by default (`0` or left to F10) |
