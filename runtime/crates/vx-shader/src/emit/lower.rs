@@ -3740,7 +3740,18 @@ impl<'a> Lower<'a> {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            // A compute shader with a non-waterfall `v_readfirstlane_b32` must
+            // run at the console's wave width on Wave64-capable hosts (AMD) so
+            // a Wave32 8x8 tile pass cannot widen to 64 lanes (broadcasting
+            // across two console waves) and a Wave64 pass cannot narrow to 32.
+            // Kept off for Wave64-on-Wave32 hosts (NVIDIA) where Wave64 cannot
+            // be declared and `console_lanes` handles cross-half exchange.
+            let needs_first_lane_wave = (!host_uses_wave32() || wave == 32)
+                && insts().any(|i| {
+                    i.name() == "v_readfirstlane_b32"
+                        && !i.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+                });
+            if console_lanes || one_wave && s.lds_dwords > 0 || needs_first_lane_wave {
                 s.wave_size = Some(wave);
             }
         }
@@ -5934,6 +5945,15 @@ impl<'a> Lower<'a> {
                         return Err("a lane mask exchanged where not every lane runs");
                     }
                     xy = self.exchange_halves(at, xy.0);
+                } else if self.mask_data == MaskData::Host && !self.x.native.wave64 && !host_uses_wave32() {
+                    // A Wave32 pixel/vertex program cannot declare `[WaveSize(32)]`
+                    // in DXIL SM 6.6, so a 64-lane host (AMD) runs two independent
+                    // 32-lane console waves per hardware wave: lanes 0..31 read
+                    // ballot dword 0 (`x`) and lanes 32..63 read ballot dword 1 (`y`).
+                    let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+                    let k32 = self.s.m.i32(32);
+                    let in_hi = self.s.m.cmp(at, pred::IUGE, lane, k32);
+                    xy.0 = self.s.m.select(at, in_hi, xy.1, xy.0);
                 }
                 self.ballots.insert(lo, xy);
                 xy
@@ -12389,6 +12409,19 @@ impl<'a> Lower<'a> {
                     self.group_sync(c2);
                     return int(self, r);
                 }
+                let lane = if self.mask_data == MaskData::Host && !self.x.native.wave64 && !host_uses_wave32() {
+                    // In a Wave32 pixel/vertex program running as Wave64 on AMD,
+                    // `lane` (0..31, from `s_ff1` / `v_mbcnt` on this half-wave's
+                    // 32-bit ballot) is relative to this 32-lane half-wave; OR
+                    // with bit 5 of `WaveGetLaneIndex()` to address lanes 32..63
+                    // (preserving `-1` when no bit was set).
+                    let me = self.s.op(self.cur, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[]);
+                    let k32 = self.s.m.i32(32);
+                    let base = self.s.m.bin(self.cur, Bin::And, me, k32);
+                    self.s.m.bin(self.cur, Bin::Or, lane, base)
+                } else {
+                    lane
+                };
                 let r = self.read_lane(a, lane);
                 int(self, r)
             }
@@ -13688,19 +13721,16 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let mut lane = self.console_lane();
-                if every_lane && !self.x.native.wave64 {
+                if !self.x.native.wave64
+                    && (every_lane || (self.mask_data == MaskData::Host && !host_uses_wave32()))
+                {
                     // The lane's own number in a wave32 program is 0 to 31, and a
                     // host wave of 64 is two of its waves: lanes 32 to 63 are 0 to
                     // 31 of the second. Left as the host's lane, the count below
-                    // stopped at 32 in the whole upper half of a host wave. A pixel
-                    // program dithers with the number (the glass program
-                    // `b37565055f2f7d3b` adds a frame counter to it at 0x574c and
-                    // takes the sum's low three bits as the corner of the light
-                    // grid's cell it reads): on RADV, whose pixel waves are 64
-                    // lanes, the upper half of each wave, 4 rows of every 8, read
-                    // one corner in every pixel, another each frame, and windows
-                    // showed bands that flickered. Nothing changes in a host wave
-                    // of 32.
+                    // stopped at 32 in the whole upper half of a host wave (both for
+                    // all-ones lane-index dithering like glass program `b37565055f2f7d3b`
+                    // and for real 32-bit half-wave ballots from `mask_dword`).
+                    // Nothing changes in a host wave of 32.
                     lane = m31(self, lane);
                 }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
@@ -13715,7 +13745,7 @@ impl<'a> Lower<'a> {
                 // ones is `min(below, 32)` (or `below` directly when `lane < 32`).
                 if self.s.m.int_k(a).is_some_and(|(_, v)| v as u32 == u32::MAX) {
                     let lane_under_32 = !self.x.native.wave64
-                        && (every_lane || self.mask_data != MaskData::Host);
+                        && (every_lane || self.mask_data != MaskData::Host || !host_uses_wave32());
                     let n = if lane_under_32 {
                         if name == "v_mbcnt_lo_u32_b32" {
                             below
@@ -17675,6 +17705,91 @@ mod int_image_load_tests {
         // `and` more for the two of them.
         let (wave32, wave64) = (ands(false, true, true), ands(true, true, true));
         assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
+    }
+
+    #[test]
+    fn wave32_pixel_ballot_mbcnt_and_readlane_split_halves_on_wave64_only() {
+        // Wave32 pixel shader using a real ballot (`vcc_lo`), `s_bcnt1_i32_b32`,
+        // `s_ff1_i32_b32` + `v_readlane_b32`, and `v_mbcnt_lo_u32_b32(vcc_lo, 0)`.
+        // On a Wave64 host (AMD), lanes 32..63 form a second 32-lane console wave
+        // and must select ballot dword 1 (`y`), mask `lane & 31` in `v_mbcnt`,
+        // and OR bit 5 (`& 32`) into the `v_readlane` lane index. On a Wave32 host
+        // (NVIDIA), no half-wave split ops are emitted.
+        let mut words = Vec::new();
+        words.extend_from_slice(&vop3(0x365, 4, 193, 128, 128)); // v_mbcnt_lo_u32_b32 v4, -1, 0
+        words.push(0x7C00_0000 | (0xC1 << 17) | (4 << 9) | 128); // v_cmp_lt_u32 vcc_lo, 0, v4
+        words.push(0xBE80_0000 | (4 << 16) | (0x0F << 8) | 106); // s_bcnt1_i32_b32 s4, vcc_lo
+        words.push(0xBE80_0000 | (5 << 16) | (0x13 << 8) | 106); // s_ff1_i32_b32 s5, vcc_lo
+        words.extend_from_slice(&vop3(0x360, 6, 256 + 4, 5, 128)); // v_readlane_b32 s6, v4, s5
+        words.extend_from_slice(&vop3(0x365, 5, 106, 128, 128)); // v_mbcnt_lo_u32_b32 v5, vcc_lo, 0
+        words.push(vop1(0x006, 4, 4)); // v_cvt_f32_u32 v4, s4
+        words.push(vop1(0x006, 5, 256 + 5)); // v_cvt_f32_u32 v5, v5
+        words.push(vop1(0x006, 6, 6)); // v_cvt_f32_u32 v6, s6
+        words.extend_from_slice(&[0xF800_180F, 0x0606_0504, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                cb_shader_mask: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let lower_for = |host_wave32: bool| {
+            let was = super::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let lowered = super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: vec![target.clone()],
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            super::TEST_HOST_WAVE32.set(was);
+            lowered.dxil
+        };
+        let mut dxil_w64 = lower_for(false);
+        let mut dxil_w32 = lower_for(true);
+        assert!(
+            dxil_ands(&dxil_w64) > dxil_ands(&dxil_w32),
+            "wave64 host should emit half-wave masks (w64={}, w32={})",
+            dxil_ands(&dxil_w64),
+            dxil_ands(&dxil_w32)
+        );
+        assert_ne!(dxil_w64, dxil_w32);
+        #[cfg(windows)]
+        if let Ok(mut v) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut dxil_w64).expect("DXIL validation failed (wave64 host)");
+            v.validate(&mut dxil_w32).expect("DXIL validation failed (wave32 host)");
+        }
     }
 
     #[test]

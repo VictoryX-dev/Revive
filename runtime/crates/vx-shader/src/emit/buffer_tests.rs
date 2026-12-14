@@ -2391,4 +2391,50 @@ pub(super) mod gpu {
             0x3610_10BF, // v_and_b32 v8, 63, v8
         ]);
     }
+
+    #[test]
+    fn wave32_compute_readfirstlane_declares_wave32_and_runs_exact_on_gpu() {
+        // Console Wave32 compute shader with 64 threads (two 32-lane console waves)
+        // using only `v_readfirstlane_b32 s16, v0` (no other cross-lane ops).
+        // On a Wave64-capable host (AMD RX 9070 XT), it must declare WaveSize(32)
+        // so lanes 0..31 receive 0 and lanes 32..63 receive 32 instead of all 64
+        // lanes widening to Wave64 and receiving 0.
+        let mut words = vec![
+            vop1(0x002, 16, vgpr(0)), // v_readfirstlane_b32 s16, v0
+            vop1(0x001, 5, sgpr(16)), // v_mov_b32 v5, s16
+            0x340C_0082,              // v_lshlrev_b32 v6, 2, v0
+        ];
+        let mut store = mubuf(0x1C, 5, 6, 8, false, 4);
+        store[0] |= 1 << 12; // offen
+        words.extend(store);
+
+        let was = lower::TEST_HOST_WAVE32.replace(Some(false));
+        let shader = build_cs_full(&words, false, test_cs_io([64, 1, 1]), false, true, None, 0, |l| {
+            assert_eq!(l.wave_size, Some(32), "Wave32 CS with v_readfirstlane_b32 must declare WaveSize(32)");
+        });
+        lower::TEST_HOST_WAVE32.set(was);
+
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ran = 0usize;
+        for (label, warp) in [("GPU", false), ("WARP", true)] {
+            let Ok(host) = device(warp) else { continue };
+            if !takes_waves_of(&host, 32) {
+                continue;
+            }
+            let result = run_words(&host, &shader, &[[0; 4]], None, 65)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            for lane in 0..64usize {
+                let expected = if lane < 32 { 0 } else { 32 };
+                assert_eq!(result[lane + 1], expected, "{label}: lane {lane} got {}", result[lane + 1]);
+            }
+            ran += 1;
+        }
+        if ran == 0 {
+            eprintln!("skipped: no backend ran waves of 32");
+        }
+    }
 }
