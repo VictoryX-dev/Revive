@@ -18,7 +18,12 @@ which licence. Nothing listed here is presented as ReVIve's own.
   (commit 1c2a608, kept as the fork's `stock-original` branch).
 - **Licence:** GPL-3.0-or-later.
 - **What was taken:** the whole runtime, `runtime/`, at tag
-  v1.2.4-amd (commit 15c6efc), with the fixes from larp-amd below:
+  v1.2.4-amd (commit 15c6efc), with the fixes from larp-amd below, plus
+  cherry-picked shader/runtime fixes from LarpCity `main` (PRs #6313 cascade
+  shadow tile list `RWBuffer<uint>`, #6131 one-wave lane pairs for group
+  barriers in per-lane-exit loops, #6391 NVIDIA+Wine point-sample texel loads)
+  and `lysergia25/larp` (`test-main-f1c798505a0d`: hardened `VICTORYX_LOOP_EXIT`
+  per-lane stuck flag and LICM mutable private-global protection):
   the loader, the runtime services, the Direct3D 12
   back end with its event-driven memory model, the shader recompiler and its
   replacement shaders, the settings menu, input, FSR/DLSS and frame generation.

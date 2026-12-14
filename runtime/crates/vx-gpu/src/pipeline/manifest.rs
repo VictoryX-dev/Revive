@@ -520,6 +520,7 @@ fn translation_settings() -> [u8; 32] {
     hash.update(&[
         u8::from(vx_shader::emit::host_uses_wave32()),
         u8::from(vx_shader::emit::host_nvidia()),
+        u8::from(vx_shader::emit::host_point_loads()),
         u8::from(vx_shader::emit::host_uses_native_f16()),
     ]);
     hash.update(&vx_shader::emit::shader_opt().to_le_bytes());
