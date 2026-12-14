@@ -1436,9 +1436,13 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    // Lists written down (`VICTORYX_DEFER_LISTS`): keep rewritten persistent
+    // tables from draws being translated until this rewrite finishes.
+    let drained = vx_hle::thin_drain();
     GLOBAL_TABLE_INSIDE.set(true);
     let result = original(context, block);
     GLOBAL_TABLE_INSIDE.set(false);
+    drop(drained);
     drop(held);
     result
 }
