@@ -921,6 +921,12 @@ struct Lower<'a> {
     /// counted header) whose one predecessor counted the iteration and folded the limit into
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
     latch_next: HashMap<usize, V>,
+    /// `VICTORYX_LOOP_EXIT`: the thread's own variable (i32, 0 at the start) that says a folded
+    /// loop stopped it at the iteration limit. From then on every folded loop leaves at its
+    /// next latch, so the work after a limit stays bounded: a stuck inner loop no longer
+    /// starts over, to its limit again, on each pass of the loop around it (limit x limit per
+    /// lane, which is a likely cause of a GPU hang seen with the switch on).
+    stuck: Option<V>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
     /// IR blocks in which the lowering put a group barrier.
@@ -1289,6 +1295,23 @@ pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
     Some(tests)
 }
 
+/// Per IR block: the test of a loop each lane leaves on its own ([`own_loop_tests`]), or a block
+/// of its region, which only the lanes still going around run (the loop's other blocks). The
+/// threads of a group pass through each of them a different number of times. None with an
+/// indirect exit.
+pub(super) fn own_loop_blocks(st: &Structured) -> Option<Vec<bool>> {
+    let tests = own_loop_tests(st)?;
+    let mut blocks = tests.clone();
+    for (d, region) in lane_regions(st)? {
+        if tests[d] {
+            for (b, &inside) in region.iter().enumerate() {
+                blocks[b] |= inside;
+            }
+        }
+    }
+    Some(blocks)
+}
+
 /// Per IR block: the lanes of a quad are in it together, all of them or none, so quad reads
 /// there see the whole quad. No per-lane branch whose lanes can differ within a quad
 /// separates the block from the entry: branches on uniform conditions, those the wave takes
@@ -1577,6 +1600,33 @@ thread_local! {
 /// those whose lanes all go on (the kill sits where a quad's lanes may be apart).
 pub(super) fn take_live_quads() -> [u32; 2] {
     LIVE_QUADS.take()
+}
+
+thread_local! {
+    /// [`take_loop_barriers`].
+    static LOOP_BARRIERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the last lowering on this thread ran a console wave as two host waves and put a group
+/// barrier in a loop each lane leaves on its own, in its test or another of its blocks
+/// ([`own_loop_blocks`]): one before an LDS access, one of an exchange between the halves (a lane
+/// mask, a lane read, a total over the wave), a meeting, or the program's own. The call forgets
+/// it. The group's threads pass such a barrier a different number of times, and then the group's
+/// barriers no longer line up. One host wave reads the
+/// other's exchange dwords before they are written, or it waits at a barrier the other never
+/// reaches.
+///
+/// CS_Emit_Dynamic_Model_Skinned (ae0deeafe219c15c) has such a loop at 0x1c00-0x1c5c. Each lane
+/// takes a slot of a ring in LDS, and it walks back to the slot before when that one is full. In
+/// CS_UpdateProjDecalTrailMeshIndices (f38f83439083b9ef), the halves exchange a lane mask in the
+/// test of such a loop.
+///
+/// The lowering does not see whether the lanes in fact leave a loop in the same round, so a loop
+/// that every lane leaves together counts too. CS_IrradianceCache_IntegrateIrradianceSH
+/// (0a5d4f9047b3dce4) leaves one after six rounds, or sooner once a minimum over the console wave,
+/// which the halves exchange in its test, is no longer negative.
+pub(super) fn take_loop_barriers() -> bool {
+    LOOP_BARRIERS.take()
 }
 
 fn need(block: usize) {
@@ -2822,6 +2872,79 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The switch that says whether point samples are read as texel loads whatever the host
+/// (`0` or `1`; see [`set_host_point_loads`]), read where the host is made and by `translate`.
+/// Ported from `larpcity/larp#6391` (GPL-3.0-or-later).
+pub const POINT_LOADS_SWITCH: &str = "VICTORYX_SHADER_POINT_LOADS";
+
+/// The words [`POINT_LOADS_SWITCH`] takes (`vx_core::switch::word`): `0` and `1`.
+pub const POINT_LOADS_WORDS: &[&str] = &["0", "1"];
+
+/// Whether point samples are read as texel loads, from what [`POINT_LOADS_SWITCH`] `said`
+/// (one of [`POINT_LOADS_WORDS`], or none) and the reader's `default` when it said nothing.
+pub fn point_loads_from(said: Option<&str>, default: bool) -> bool {
+    match said {
+        Some("1") => true,
+        Some("0") => false,
+        _ => default,
+    }
+}
+
+/// Whether level-0 samples through a point, clamp immediate sampler are read as texel loads
+/// (see [`set_host_point_loads`]).
+static HOST_POINT_LOADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_point_loads`] as if the host had said so
+    /// (`Some(on)`), whatever [`set_host_point_loads`] said.
+    pub(super) static TEST_HOST_POINT_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host reads a 2D sample at level 0 through a point, clamp immediate sampler as
+/// the texel load it amounts to ([`point_load_sampler`]). The Linux/Proton path on NVIDIA
+/// does: there, under vkd3d-proton's descriptor heap path, such a sample can return a wrong
+/// red channel where the same texel loaded does not. Known once the host is made.
+/// [`POINT_LOADS_SWITCH`] `=0` turns the loads off, `=1` on for any host.
+///
+/// Not read as loads: samples in texel coordinates (`unrm`), whose divide and multiply by the
+/// size could land a whole-number coordinate a texel short. Not the same read as the sample:
+/// a view's lower level clamp (`ResourceMinLODClamp`), which the sample obeys and the load
+/// may not, and a coordinate within rounding of a texel's edge.
+pub fn set_host_point_loads(on: bool) {
+    HOST_POINT_LOADS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_host_point_loads`].
+pub fn host_point_loads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_POINT_LOADS.get() {
+        return on;
+    }
+    HOST_POINT_LOADS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Runs `f` with [`host_point_loads`] as `on`, whatever the host said.
+#[cfg(test)]
+pub(super) fn with_host_point_loads<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = TEST_HOST_POINT_LOADS.replace(Some(on));
+    let r = f();
+    TEST_HOST_POINT_LOADS.set(was);
+    r
+}
+
+/// Whether an immediate sampler's words make a sample at level 0 read exactly the texel
+/// `floor(coordinate * size)`, clamped to the edge: point filtering for magnification,
+/// minification and mips (no reduction, no comparison), clamp addressing in u and v, no level
+/// bias and no lower level clamp.
+fn point_load_sampler(words: &[u32]) -> bool {
+    let Some(words) = words.get(..4).and_then(|w| <[u32; 4]>::try_from(w).ok()) else {
+        return false;
+    };
+    let s = super::StaticSampler::from_words(words);
+    s.filter == 0 && s.address[..2] == [3, 3] && s.mip_lod_bias == 0.0 && s.min_lod == 0.0
+}
+
 /// Parses `VICTORYX_HOST_NATIVE_F16` (`larpcity/larp` PR #3656, GPL-3.0-or-later):
 /// - `"0"` / `"false"` / `"off"` / `"no"` -> `Some(false)`
 /// - `"1"` / `"true"` / `"on"` / `"yes"` -> `Some(true)`
@@ -3078,6 +3201,16 @@ pub(super) fn lane_reads(p: &Program, stage: HwStage, wave64: bool) -> [usize; 3
         }
     }
     n
+}
+
+/// Whether the host's own widest waves are 32 lanes: [`host_uses_wave32`] without the forms
+/// for 32 lanes that a 64-lane host also tries ([`with_forced_wave32`]) and without lane pairs.
+pub(super) fn host_max_wave_is_32() -> bool {
+    #[cfg(test)]
+    if let Some(wave32) = TEST_HOST_WAVE32.get() {
+        return wave32;
+    }
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
 
 /// Whether lowering uses the forms for an adapter limited to 32 lanes.
@@ -3794,6 +3927,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::default(),
             latch_next: HashMap::default(),
+            stuck: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
             every: &fixed.every,
@@ -4605,6 +4739,15 @@ impl<'a> Lower<'a> {
         }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
+        }
+        // (a console wave as two host waves that meet in a loop each lane leaves on its own:
+        // [`take_loop_barriers`])
+        if self.halves.is_some()
+            && !self.meets.is_empty()
+            && let Some(loops) = own_loop_blocks(self.x.st)
+            && self.meets.iter().any(|&b| loops.get(b) == Some(&true))
+        {
+            LOOP_BARRIERS.set(true);
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
@@ -14591,8 +14734,25 @@ impl<'a> Lower<'a> {
                     l.as_float(bias)
                 })
             };
+            // A 2D sample at level 0 through a point, clamp immediate sampler, read as the texel
+            // load it amounts to on hosts that ask for that ([`host_point_loads`]). Kind 2 is a
+            // plain 2D view (2D arrays are kind 7), so the load takes no slice. Texel coordinates
+            // (`unrm`) stay samples: see [`set_host_point_loads`].
+            let point_load = op == 62
+                && host_point_loads()
+                && kind == 2
+                && !*unorm
+                && !offset_word
+                && shs.len() == 1
+                && matches!(ss, Source::Constant(words) if point_load_sampler(words))
+                && (name == "image_sample_lz"
+                    || name == "image_sample_l"
+                        && addr_packed(self, coord_base, coords)
+                            .is_ok_and(|x| self.s.m.int_value(x) == Some(0)));
+            // The texel load made in its place.
+            let mut loaded = None;
             // The operation and its opcode, or none where the reads are made here (a gather at a
-            // level).
+            // level, a point sample read as a load).
             let call: Option<(&'static str, u32)> = match op {
                 // A compute program: the console runs it in whole-quad mode and its sampler takes
                 // the derivatives from the lanes of each quad (lanes 4k..4k+3, in the order top
@@ -14720,6 +14880,39 @@ impl<'a> Lower<'a> {
                     };
                     Some((name, op))
                 }
+                62 if point_load => {
+                    // The texel the sampler reads: floor(coordinate * size) of level 0, past
+                    // the edge the edge's (clamp). A coordinate that is not a number reads
+                    // texel 0 (the maximum with 0 is 0).
+                    let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                    let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                    let level = self.s.m.i32(0);
+                    let d = self
+                        .s
+                        .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, level]);
+                    let zero = self.s.m.f32(0);
+                    let one = self.s.m.f32(1.0f32.to_bits());
+                    let mut at = [iu; 2];
+                    for (k, slot) in at.iter_mut().enumerate() {
+                        let n = self.s.m.extract(c, d, k as u32);
+                        let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                        let last = self.s.m.bin(c, Bin::Sub, n, one);
+                        let t = self.s.m.bin(c, Bin::Mul, cs[k], n);
+                        let t = self.unary(27, t); // round down
+                        let t = self.binary(35, t, zero); // maximum
+                        let t = self.binary(36, t, last); // minimum
+                        *slot = self.s.m.cast(c, Cast::FpToSi, t, i32t);
+                    }
+                    loaded = Some(self.s.op(
+                        c,
+                        "textureLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        66,
+                        &[h, level, at[0], at[1], iu, iu, iu, iu],
+                    ));
+                    None
+                }
                 62 => {
                     let lod = if name == "image_sample_l" {
                         let x = addr_packed(self, coord_base, coords)?;
@@ -14822,7 +15015,7 @@ impl<'a> Lower<'a> {
                     }
                     rs
                 }
-                None => Vec::new(),
+                None => loaded.into_iter().collect(),
             }
         } else {
             let mut cs = vec![iu; 3];
@@ -16123,24 +16316,31 @@ impl<'a> Lower<'a> {
                 // (`VICTORYX_LOOP_EXIT`: a latch of its own behind this branch is counted here,
                 // and the limit leaves through the branch's other side, the loop's exit)
                 let cond = if let Some(h) = self.folded_latch(b, taken, not_taken) {
-                    let (ok, next) = self.count_ahead(h, pred::IULT);
+                    // (`cond` stays in the loop)
+                    let (over, next) = self.count_ahead(h, pred::IUGE);
+                    let no = self.s.m.bool(false);
                     if super::loop_report() {
-                        let over = self.over_limit(next);
-                        let no = self.s.m.bool(false);
                         let stop = self.s.m.select(self.cur, cond, over, no);
                         self.report_limit(h, stop);
                     }
+                    let halt = self.halt_folded(over);
+                    let stopped = self.s.m.select(self.cur, cond, halt, no);
+                    self.mark_stuck(stopped);
                     self.latch_next.insert(taken, next);
-                    self.s.m.bin(self.cur, Bin::And, cond, ok)
+                    self.s.m.select(self.cur, halt, no, cond)
                 } else if let Some(h) = self.folded_latch(b, not_taken, taken) {
-                    let (stop, next) = self.count_ahead(h, pred::IUGE);
+                    // (`cond` leaves the loop)
+                    let (over, next) = self.count_ahead(h, pred::IUGE);
+                    let no = self.s.m.bool(false);
                     if super::loop_report() {
-                        let no = self.s.m.bool(false);
-                        let stopped = self.s.m.select(self.cur, cond, no, stop);
+                        let stopped = self.s.m.select(self.cur, cond, no, over);
                         self.report_limit(h, stopped);
                     }
+                    let halt = self.halt_folded(over);
+                    let stopped = self.s.m.select(self.cur, cond, no, halt);
+                    self.mark_stuck(stopped);
                     self.latch_next.insert(not_taken, next);
-                    self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                    self.s.m.bin(self.cur, Bin::Or, cond, halt)
                 } else if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
@@ -16220,6 +16420,11 @@ impl<'a> Lower<'a> {
     /// program ([`Self::abort_block`]). That second exit (a return inside each loop) is what
     /// made AMD's compiler keep the values of the whole program live through its loops
     /// (CS_Gather_Classified_19 256 VGPRs and spills -> 144). Ported from cool_fox 6becc5fc2.
+    /// A lane that meets the limit goes on, so it marks itself stuck ([`Self::stuck`]) and
+    /// every folded loop then leaves at once (ported from `lysergia25/larp` `ad3fca41`,
+    /// GPL-3.0-or-later). (Returning on the exit edge instead, or not folding nested loops,
+    /// brings the VGPRs back: CS_Gather_Classified_3 213 -> 144 with the fold, 239 with that
+    /// return, and nested loops hold nearly all of the gain.)
     fn folded_latch(&self, from: usize, latch: usize, other: usize) -> Option<usize> {
         // When `Module::limit_exits` will run on this stage, leave the abort edge intact so
         // `limit_exits` handles both top-level and nested loops uniformly with per-lane
@@ -16255,6 +16460,38 @@ impl<'a> Lower<'a> {
             }
         }
         (!inside.contains(&other)).then_some(h)
+    }
+
+    /// `VICTORYX_LOOP_EXIT`: whether a folded loop ([`Self::folded_latch`]) leaves now, in the
+    /// current block: at its own limit (`over`), or because the lane already met a limit in
+    /// some loop ([`Self::stuck`]).
+    fn halt_folded(&mut self, over: V) -> V {
+        let flag = self.stuck_flag();
+        let f = self.s.m.load(self.cur, flag);
+        let zero = self.s.m.i32(0);
+        let was = self.s.m.cmp(self.cur, pred::NE, f, zero);
+        self.s.m.bin(self.cur, Bin::Or, over, was)
+    }
+
+    /// `VICTORYX_LOOP_EXIT`: the lanes where `stopped` holds have been stopped by a limit
+    /// ([`Self::stuck`]).
+    fn mark_stuck(&mut self, stopped: V) {
+        let flag = self.stuck_flag();
+        let f = self.s.m.load(self.cur, flag);
+        let one = self.s.m.i32(1);
+        let v = self.s.m.select(self.cur, stopped, one, f);
+        self.s.m.store(self.cur, flag, v);
+    }
+
+    /// The variable [`Self::stuck`] lives in.
+    fn stuck_flag(&mut self) -> V {
+        if let Some(g) = self.stuck {
+            return g;
+        }
+        let zero = self.s.m.i32(0);
+        let g = self.s.m.private_global("loop_stuck", zero);
+        self.stuck = Some(g);
+        g
     }
 
     /// The loop report ([`super::loop_report`]): the lanes where `stop` holds (stopped by the
@@ -16917,6 +17154,15 @@ mod int_image_load_tests {
     }
 
     fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
+        lower_image_cs_with(&[], load, body)
+    }
+
+    /// As [`emit_image_load_cs_with`], with `prelude` before the image instruction `image`.
+    fn emit_image_cs_with(prelude: &[u32], image: [u32; 2], body: &[u32]) -> Vec<u8> {
+        lower_image_cs_with(prelude, image, body).dxil
+    }
+
+    fn lower_image_cs_with(prelude: &[u32], image: [u32; 2], body: &[u32]) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -16926,7 +17172,8 @@ mod int_image_load_tests {
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, i as u16));
         }
-        words.extend_from_slice(&load);
+        words.extend_from_slice(prelude);
+        words.extend_from_slice(&image);
         words.extend_from_slice(body);
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
@@ -17551,6 +17798,177 @@ mod int_image_load_tests {
         let names = dxil_names(&emit_image_load_cs(&and_or_body));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    /// A sampling instruction: MIMG opcode `op` of dimension `dim` (1: 2D, 5: 2D array),
+    /// `vdata`, coordinates (and level, after them) from `vaddr`, the image at s[16:23], the
+    /// sampler at s[24:27], the first channel.
+    const fn image_sample(op: u32, dim: u32, vdata: u8, vaddr: u8) -> [u32; 2] {
+        [
+            0x3C << 26 | op << 18 | 1 << 8 | dim << 3,
+            (24 >> 2) << 21 | (16 >> 2) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+
+    const IMAGE_SAMPLE_L: u32 = 0x24;
+    const IMAGE_SAMPLE_LZ: u32 = 0x27;
+    const IMAGE_SAMPLE_C_LZ: u32 = 0x2F;
+    const IMAGE_SAMPLE_LZ_O: u32 = 0x37;
+
+    /// An immediate sampler in s[24:27]: its four words, each an `s_mov_b32` of a literal.
+    fn immediate_sampler(words: [u32; 4]) -> Vec<u32> {
+        (0..4u8)
+            .flat_map(|k| [s_mov_b32(24 + k, 0xFF), words[k as usize]])
+            .collect()
+    }
+
+    /// Clamp in u, v and w (the console's clamp to the last texel), point filtering, no mips.
+    const POINT_CLAMP: [u32; 4] = [2 | 2 << 3 | 2 << 6, 0, 0, 0];
+    /// The same with linear magnification and minification.
+    const LINEAR_CLAMP: [u32; 4] = [2 | 2 << 3 | 2 << 6, 0, 1 << 20 | 1 << 22, 0];
+
+    fn sample_dxil(prelude: &[u32], image: [u32; 2], point_loads: bool) -> Vec<u8> {
+        super::with_host_point_loads(point_loads, || {
+            emit_image_cs_with(prelude, image, &[vop1(0x001, 0, 256 + 5)])
+        })
+    }
+
+    fn sample_lz_names(sampler: [u32; 4], point_loads: bool) -> Vec<String> {
+        let image = image_sample(IMAGE_SAMPLE_LZ, 1, 5, 1);
+        dxil_names(&sample_dxil(&immediate_sampler(sampler), image, point_loads))
+    }
+
+    fn point_clamp_names(prelude: &[u32], image: [u32; 2]) -> Vec<String> {
+        let words = [immediate_sampler(POINT_CLAMP).as_slice(), prelude].concat();
+        dxil_names(&sample_dxil(&words, image, true))
+    }
+
+    fn is_sample(names: &[String]) -> bool {
+        names.iter().any(|n| n.starts_with("dx.op.sample"))
+            && !names.iter().any(|n| n == "dx.op.textureLoad.f32")
+    }
+
+    fn is_sample_level(names: &[String]) -> bool {
+        names.iter().any(|n| n == "dx.op.sampleLevel.f32") && is_sample(names)
+    }
+
+    fn is_load(names: &[String]) -> bool {
+        names.iter().any(|n| n == "dx.op.textureLoad.f32")
+            && names.iter().any(|n| n == "dx.op.getDimensions")
+            && !names.iter().any(|n| n.starts_with("dx.op.sample"))
+    }
+
+    #[test]
+    fn point_sample_is_a_texel_load_where_the_host_asks() {
+        let names = sample_lz_names(POINT_CLAMP, true);
+        assert!(is_load(&names), "{names:?}");
+    }
+
+    #[test]
+    fn point_sample_stays_a_sample_elsewhere() {
+        let names = sample_lz_names(POINT_CLAMP, false);
+        assert!(is_sample_level(&names), "{names:?}");
+    }
+
+    #[test]
+    fn texel_coordinate_sample_stays_a_sample_where_the_host_asks() {
+        let mut image = image_sample(IMAGE_SAMPLE_LZ, 1, 5, 1);
+        image[0] |= 1 << 12;
+        let names = point_clamp_names(&[], image);
+        assert!(is_sample_level(&names), "{names:?}");
+    }
+
+    #[test]
+    fn linear_sample_stays_a_sample_where_the_host_asks() {
+        let names = sample_lz_names(LINEAR_CLAMP, true);
+        assert!(is_sample_level(&names), "{names:?}");
+    }
+
+    #[test]
+    fn point_loads_follow_the_switch_both_ways() {
+        for default in [false, true] {
+            assert!(!super::point_loads_from(Some("0"), default));
+            assert!(super::point_loads_from(Some("1"), default));
+            assert_eq!(super::point_loads_from(None, default), default);
+        }
+    }
+
+    #[test]
+    fn point_load_sampler_takes_only_point_clamp_level_zero() {
+        let takes = |words: &[u32]| super::point_load_sampler(words);
+        let [w0, _, _, _] = POINT_CLAMP;
+        assert!(takes(&POINT_CLAMP));
+        assert!(!takes(&LINEAR_CLAMP));
+        assert!(!takes(&[w0, 0, 1 << 20, 0]));
+        assert!(!takes(&[w0, 0, 1 << 22, 0]));
+        assert!(!takes(&[w0, 0, 2 << 26, 0]));
+        for mode in [0, 1, 6] {
+            assert!(!takes(&[mode | 2 << 3 | 2 << 6, 0, 0, 0]), "mode {mode}");
+        }
+        assert!(!takes(&[w0, 0, 256, 0]));
+        assert!(!takes(&[w0, 0, (-256i32 as u32) & 0x3FFF, 0]));
+        assert!(takes(&[w0, 12 << 8 << 12, 1 << 26, 0]));
+        assert!(!takes(&[w0, 1 << 8 | 12 << 8 << 12, 1 << 26, 0]));
+        assert!(!takes(&[w0 | 1 << 29, 0, 0, 0]));
+        assert!(!takes(&POINT_CLAMP[..3]));
+    }
+
+    #[test]
+    fn point_load_sampler_needs_clamp_in_both_directions() {
+        assert!(!super::point_load_sampler(&[2 | 2 << 6, 0, 0, 0]));
+        assert!(super::point_load_sampler(&[2 | 2 << 3, 0, 0, 0]));
+    }
+
+    #[test]
+    fn point_sample_at_a_level_is_a_load_only_at_a_literal_zero() {
+        let lz = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_LZ, 1, 5, 1));
+        assert!(is_load(&lz), "{lz:?}");
+        let zero = point_clamp_names(&[vop1(0x001, 3, 128)], image_sample(IMAGE_SAMPLE_L, 1, 5, 1));
+        assert!(is_load(&zero), "{zero:?}");
+        let runtime = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_L, 1, 5, 1));
+        assert!(is_sample_level(&runtime), "{runtime:?}");
+        let one = point_clamp_names(&[vop1(0x001, 3, 242)], image_sample(IMAGE_SAMPLE_L, 1, 5, 1));
+        assert!(is_sample_level(&one), "{one:?}");
+    }
+
+    #[test]
+    fn point_samples_other_than_a_plain_2d_level_zero_stay_samples() {
+        let plain = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_LZ, 1, 5, 1));
+        assert!(is_load(&plain), "{plain:?}");
+        let array = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_LZ, 5, 5, 1));
+        assert!(is_sample(&array), "{array:?}");
+        let compare = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_C_LZ, 1, 5, 1));
+        assert!(is_sample(&compare), "{compare:?}");
+        let offset = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_LZ_O, 1, 5, 1));
+        assert!(is_sample(&offset), "{offset:?}");
+        let loaded = point_clamp_names(&s_load_dwordx4(24, 4), image_sample(IMAGE_SAMPLE_LZ, 1, 5, 1));
+        assert!(is_sample_level(&loaded), "{loaded:?}");
+    }
+
+    #[test]
+    fn point_load_scales_each_coordinate_by_its_size() {
+        let counts = |point_loads| {
+            let dxil = sample_dxil(
+                &immediate_sampler(POINT_CLAMP),
+                image_sample(IMAGE_SAMPLE_LZ, 1, 5, 1),
+                point_loads,
+            );
+            let mut n = [0i32; 4];
+            dxil_records(&dxil, |block, code, operands| {
+                let at = match (block, code, operands.get(2)) {
+                    (Some(12), 2, Some(1)) => 0,
+                    (Some(12), 2, Some(2)) => 1,
+                    (Some(12), 3, Some(4)) => 2,
+                    (Some(12), 3, Some(5)) => 3,
+                    _ => return,
+                };
+                n[at] += 1;
+            });
+            n
+        };
+        let (load, sample) = (counts(true), counts(false));
+        let added: Vec<i32> = load.iter().zip(sample).map(|(l, s)| l - s).collect();
+        assert_eq!(added, [2, 2, 2, 2], "fsub, fmul, fptosi, uitofp added: {load:?} vs {sample:?}");
     }
 
     #[test]

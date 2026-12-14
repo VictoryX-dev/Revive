@@ -1,10 +1,11 @@
-//! The replacements of the two programs that sort the screen's tiles into the sun
-//! shadow lists: `eae3498e6553afa8` counts the tiles of each class, `b8f3f7979d6bbc50`
-//! writes them into the room that was counted. Ported from `larpcity/larp` #6164
-//! (GPL-3.0-or-later).
+//! The replacements of the programs that make and use the sun shadow tile lists:
+//! `eae3498e6553afa8` counts the tiles of each class, `b8f3f7979d6bbc50` writes them into
+//! the room that was counted, and `191ecaed66eea3b1` reads and marks the same list.
+//! Ported from `larpcity/larp` #6164 and #6313 (GPL-3.0-or-later).
 
 const COUNT: &str = include_str!("../../../shaders/replace/eae3498e6553afa8.compute.hlsl");
 const WRITE: &str = include_str!("../../../shaders/replace/b8f3f7979d6bbc50.compute.hlsl");
+const CLASSIFY: &str = include_str!("../../../shaders/replace/191ecaed66eea3b1.compute.hlsl");
 
 fn classes(source: &str) -> Vec<&str> {
     let lines = code(source);
@@ -218,4 +219,33 @@ fn word_read<'a>(lines: &[&'a str]) -> &'a str {
         .or_else(|| l.strip_suffix(';'))
         .expect("the read's end");
     &l[from..end.len()]
+}
+
+/// The classifier reads and marks the same R32_UINT list the other two fill: its view is
+/// `RWBuffer<uint>` and its read and store helpers move the words as they are, with no
+/// `asfloat` or `asuint`: a float view converts the packed bits on NVIDIA.
+#[test]
+fn the_classifier_reads_and_marks_the_tile_list_as_unsigned_words() {
+    let lines = code(CLASSIFY);
+    assert_eq!(
+        line(&lines, "RWBuffer<"),
+        "RWBuffer<uint> heap_rwbuffer(uint i) { RWBuffer<uint> r = ResourceDescriptorHeap[i]; return r; }",
+        "the classifier's view of the tile list"
+    );
+    assert_eq!(
+        line(&lines, "uint typed_rw_x("),
+        "uint typed_rw_x(uint e, uint i) { return heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)]; }",
+        "the classifier's read of a tile word"
+    );
+    assert_eq!(
+        line(&lines, "void typed_rw_store("),
+        "void typed_rw_store(uint e, uint i, uint w) { heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)] = w; }",
+        "the classifier's store of a tile word"
+    );
+    let all = lines.join("\n");
+    assert!(!all.contains("RWBuffer<float4>"), "a float4 typed view");
+    assert!(
+        !all.contains("asfloat(uint4("),
+        "a word replicated into floats"
+    );
 }

@@ -198,6 +198,13 @@ pub fn run(
     vx_shader::emit::set_host_uses_native_f16(
         vx_shader::emit::host_native_f16_override() == Some(true),
     );
+    // Point samples are loads only when the switch says `1`: the host's own default (under
+    // Wine on NVIDIA) needs the device, which only `--pipelines` makes (and it decides again).
+    let said = vx_core::switch::word(
+        vx_shader::emit::POINT_LOADS_SWITCH,
+        vx_shader::emit::POINT_LOADS_WORDS,
+    );
+    vx_shader::emit::set_host_point_loads(vx_shader::emit::point_loads_from(said, false));
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

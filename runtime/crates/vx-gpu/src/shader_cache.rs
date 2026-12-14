@@ -787,6 +787,7 @@ pub(crate) fn build() -> &'static [u8; 32] {
         hash.update(&[
             u8::from(vx_shader::emit::host_uses_wave32()),
             u8::from(vx_shader::emit::host_nvidia()),
+            u8::from(vx_shader::emit::host_point_loads()),
             u8::from(vx_shader::emit::host_uses_native_f16()),
             u8::from(vx_shader::emit::host_is_amd()),
             u8::from(vx_shader::emit::host_native_amd()),
