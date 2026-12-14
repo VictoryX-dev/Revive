@@ -321,6 +321,12 @@ pub fn run(
         "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
         t.replaced
     );
+    if let Some(line) = vx_shader::emit::mesh_exact_summary() {
+        println!("{line}");
+    }
+    if let Some(line) = vx_shader::emit::interp_high_half_summary() {
+        println!("{line}");
+    }
     let mut lines = t.lines;
     lines.sort();
     for l in lines {

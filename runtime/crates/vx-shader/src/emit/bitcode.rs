@@ -1329,6 +1329,11 @@ impl Module {
         self.blocks[block].term
     }
 
+    /// Number of basic blocks currently in the module.
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
