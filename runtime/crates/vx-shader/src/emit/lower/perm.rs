@@ -2054,6 +2054,651 @@ mod tests {
             );
         }
 
+        /// Verifies bit-exact SM 6.2 native `half` (`f16`) execution on RX 9070 XT
+        /// (RDNA 4) against AMD carry-free RNE (`native_f16 = false`) across edge-case
+        /// `v_cvt_f16_f32`, `v_add_f16`, and `v_mul_f16`, then benchmarks GPU throughput
+        /// with D3D12 timestamp queries across 8×256×1M lanes.
+        #[test]
+        #[ignore = "RX 9070 XT GPU native_f16 verification & benchmark"]
+        fn benchmark_rdna4_native_f16_on_gpu() {
+            let _one = crate::emit::host::GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let host = device(false).expect("hardware SM 6.6 device");
+
+            // Part 1: Bit-exactness of `v_cvt_f16_f32`, `v_add_f16`, `v_mul_f16`.
+            let build_pair = |body: &[u32]| -> (HostShader, HostShader) {
+                let prev_amd = crate::emit::lower::TEST_HOST_AMD.replace(Some(true));
+                let prev_f16 = crate::emit::lower::TEST_HOST_NATIVE_F16.replace(Some(false));
+                let emu = build_cs(body);
+                crate::emit::lower::TEST_HOST_NATIVE_F16.set(Some(true));
+                let nat = build_cs(body);
+                crate::emit::lower::TEST_HOST_NATIVE_F16.set(prev_f16);
+                crate::emit::lower::TEST_HOST_AMD.set(prev_amd);
+                (emu, nat)
+            };
+
+            let cvt_inputs: [u32; 28] = [
+                0.0f32.to_bits(),
+                (-0.0f32).to_bits(),
+                0x0000_0001,
+                0x8000_0001,
+                0x3300_0000,
+                0x3300_0001,
+                0x3380_0000,
+                0x33C0_0000,
+                0x3420_0000,
+                0x3460_0000,
+                0x387F_EFFF,
+                0x387F_F000,
+                0x3880_0000,
+                0x3F80_0000,
+                0x3F80_1000,
+                0x3F80_1001,
+                0x3F80_3000,
+                (-1.5f32).to_bits(),
+                0.33333334f32.to_bits(),
+                65504.0f32.to_bits(),
+                0x477F_EFFF,
+                0x477F_F000,
+                0xC77F_F000,
+                1e10f32.to_bits(),
+                f32::INFINITY.to_bits(),
+                f32::NEG_INFINITY.to_bits(),
+                0x7FC0_0001,
+                0x7F80_1234,
+            ];
+            let (cvt_emu, cvt_nat) = build_pair(&[vop1(0x00a, 0, vgpr(1))]);
+            let cvt_cases: Vec<[u32; 4]> = cvt_inputs.iter().map(|&x| [x, 0, 0, 0]).collect();
+            let got_emu = run_dwords(&host, &cvt_emu, &cvt_cases, 1).expect("cvt emu");
+            let got_nat = run_dwords(&host, &cvt_nat, &cvt_cases, 1).expect("cvt nat");
+            for (i, &inp) in cvt_inputs.iter().enumerate() {
+                let e = (got_emu[i][0] & 0xFFFF) as u16;
+                let n = (got_nat[i][0] & 0xFFFF) as u16;
+                if f32::from_bits(inp).is_nan() {
+                    assert!(
+                        (n & 0x7C00) == 0x7C00 && (n & 0x03FF) != 0,
+                        "native_f16 NaN {inp:#010x} -> {n:#06x}"
+                    );
+                } else {
+                    assert_eq!(
+                        n, e,
+                        "native_f16 v_cvt_f16_f32 mismatch on {inp:#010x}: nat={n:#06x}, emu={e:#06x}"
+                    );
+                }
+            }
+
+            let h16_pairs: [(u16, u16); 16] = [
+                (0x0000, 0x0000), // +0, +0
+                (0x0000, 0x8000), // +0, -0
+                (0x8000, 0x8000), // -0, -0
+                (0x3C00, 0x3C00), // 1.0, 1.0
+                (0x3C00, 0xBC00), // 1.0, -1.0
+                (0x3555, 0x3800), // 1/3, 0.5
+                (0x0001, 0x0001), // min subnormal
+                (0x03FF, 0x0001), // subnormal -> min normal carry
+                (0x0400, 0x8400), // min normal - min normal
+                (0x7BFF, 0x3C00), // max finite, 1.0
+                (0x7BFF, 0x7BFF), // overflow to +Inf
+                (0xFBFF, 0x7BFF), // -max, +max
+                (0x7C00, 0x3C00), // +Inf, 1.0
+                (0x7C00, 0x0000), // +Inf, 0.0 (mul -> NaN)
+                (0x7C00, 0xFC00), // +Inf, -Inf (add -> NaN)
+                (0x7E00, 0x3C00), // qNaN, 1.0
+            ];
+            let pair_cases: Vec<[u32; 4]> = h16_pairs
+                .iter()
+                .map(|&(a, b)| [u32::from(a), u32::from(b), 0, 0])
+                .collect();
+            for (name, op) in [
+                ("v_add_f16", 0x32u8),
+                ("v_sub_f16", 0x33u8),
+                ("v_subrev_f16", 0x34u8),
+                ("v_mul_f16", 0x35u8),
+            ] {
+                let (emu, nat) = build_pair(&[vop2(op, 0, vgpr(1), 2)]);
+                let got_e = run_dwords(&host, &emu, &pair_cases, 1).expect(name);
+                let got_n = run_dwords(&host, &nat, &pair_cases, 1).expect(name);
+                for (i, &(a, b)) in h16_pairs.iter().enumerate() {
+                    let e = (got_e[i][0] & 0xFFFF) as u16;
+                    let n = (got_n[i][0] & 0xFFFF) as u16;
+                    let e_nan = (e & 0x7C00) == 0x7C00 && (e & 0x03FF) != 0;
+                    let n_nan = (n & 0x7C00) == 0x7C00 && (n & 0x03FF) != 0;
+                    if e_nan {
+                        assert!(
+                            n_nan,
+                            "{name} NaN mismatch on ({a:#06x}, {b:#06x}): nat={n:#06x}, emu={e:#06x}"
+                        );
+                    } else {
+                        assert_eq!(
+                            n, e,
+                            "{name} mismatch on ({a:#06x}, {b:#06x}): nat={n:#06x}, emu={e:#06x}"
+                        );
+                    }
+                }
+            }
+
+            // Part 2: GPU timestamp throughput benchmark across 8×256×1M lanes.
+            const THREADS: u32 = 64;
+            const GROUPS: u32 = 16_384;
+            const ITERS: u32 = 256;
+            const EXEC_LO: u32 = 126;
+            const VCC_LO: u32 = 106;
+            const fn s_and_b32(sdst: u32, src0: u32, src1: u32) -> u32 {
+                0x8000_0000 | 0x0E << 23 | sdst << 16 | src1 << 8 | src0
+            }
+            const fn sopp(op: u32, offset: i16) -> u32 {
+                0xBF80_0000 | op << 16 | offset as u16 as u32
+            }
+            const fn vopc(op: u32, src0: u32, vsrc1: u32) -> u32 {
+                0x7C00_0000 | op << 17 | (vsrc1 & 0xFF) << 9 | src0
+            }
+
+            let build_bench = |native_f16: bool| -> HostShader {
+                let prev_amd = crate::emit::lower::TEST_HOST_AMD.replace(Some(true));
+                let prev_f16 = crate::emit::lower::TEST_HOST_NATIVE_F16.replace(Some(native_f16));
+                let mut w = vec![s_mov_b32(21, 5), s_mov_b32(5, 128)];
+                w.extend_from_slice(&s_load_dwordx4(8, 4));
+                w.extend([
+                    vop1(0x006, 5, vgpr(0)),        // v5 = f32(tid)
+                    vop2(0x08, 5, sgpr(2), 5),      // v5 = f32(tid) * 0.001
+                    vop1(0x00a, 1, vgpr(5)),        // v1 = f16(v5)
+                    vop1(0x00a, 6, sgpr(0)),        // v6 = f16(scale ~ 0.996)
+                    vop1(0x00a, 7, sgpr(1)),        // v7 = f16(bias ~ 0.015625)
+                    vop1(0x001, 2, 128),            // v2 = counter = 0
+                    0xBE80_0300 | (20 << 16) | EXEC_LO,
+                ]);
+                let loop_start = w.len();
+                for _ in 0..8 {
+                    w.push(vop2(0x35, 1, vgpr(6), 1)); // v_mul_f16 v1, v6, v1
+                    w.push(vop2(0x32, 1, vgpr(7), 1)); // v_add_f16 v1, v7, v1
+                }
+                w.push(vop2(0x25, 2, 129, 2));
+                w.push(vopc(0xC4, 255, 256 + 2));
+                w.push(ITERS);
+                w.push(s_and_b32(EXEC_LO, EXEC_LO, VCC_LO));
+                w.push(sopp(0x08, 1));
+                let back = -((w.len() - loop_start + 1) as i16);
+                w.push(sopp(0x02, back));
+                w.push(0xBE80_0300 | (EXEC_LO << 16) | 20);
+                w.push(vop1(0x00b, 1, vgpr(1))); // v_cvt_f32_f16 v1, v1
+                w.push(vop2(0x1A, 4, 130, 0));
+                w.extend([
+                    0xE000_0000 | 0x1C << 18 | 1 << 12,
+                    0x80 << 24 | (8 >> 2) << 16 | 1 << 8 | 4,
+                    S_ENDPGM,
+                ]);
+                let sh = lower_validated(NativeProgram {
+                    stage: HwStage::Cs,
+                    wave64: false,
+                    vgprs: 8,
+                    layout: vec![
+                        RootParam {
+                            root: RootType::Constants,
+                            table_offset_dwords: 0,
+                            sgprs: 4,
+                            base_register: 0,
+                            user_data: 0,
+                            slot: 0,
+                        },
+                        RootParam {
+                            root: RootType::Table,
+                            table_offset_dwords: 0,
+                            sgprs: 1,
+                            base_register: 0,
+                            user_data: 4,
+                            slot: 1,
+                        },
+                    ],
+                    used: vec![UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 1,
+                    }],
+                    io: StageIo::Cs(ComputeIo {
+                        rsrc2: 5 << 1 | 1 << 7,
+                        threads: [THREADS, 1, 1],
+                    }),
+                    code: w.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                });
+                crate::emit::lower::TEST_HOST_NATIVE_F16.set(prev_f16);
+                crate::emit::lower::TEST_HOST_AMD.set(prev_amd);
+                sh
+            };
+
+            let sh_emu = build_bench(false);
+            let sh_nat = build_bench(true);
+
+            let measure = |shader: &HostShader| -> (f64, usize, Vec<u32>) {
+                let (root, pso) = host.compute_pipeline(shader).expect("pso");
+                let dev = &host.device;
+                // SAFETY: D3D12 compute dispatch + timestamp query + readback on live device.
+                unsafe {
+                    let queue: ID3D12CommandQueue = dev
+                        .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    let ts_freq = queue.GetTimestampFrequency().unwrap() as f64;
+                    let alloc: ID3D12CommandAllocator =
+                        dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let list: ID3D12GraphicsCommandList = dev
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                        .unwrap();
+                    let mut qheap: Option<ID3D12QueryHeap> = None;
+                    dev.CreateQueryHeap(
+                        &D3D12_QUERY_HEAP_DESC {
+                            Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                            Count: 2,
+                            NodeMask: 0,
+                        },
+                        &mut qheap,
+                    )
+                    .unwrap();
+                    let qheap = qheap.unwrap();
+                    let qrb = buffer(dev, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                    let target = buffer(dev, 4096, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    let rb = buffer(dev, 4096, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                    let zeros = buffer(dev, 65536, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+                    let heap: ID3D12DescriptorHeap = dev
+                        .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                            NumDescriptors: 1,
+                            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                            NodeMask: 0,
+                        })
+                        .unwrap();
+                    let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_UAV {
+                                FirstElement: 0,
+                                NumElements: 1024,
+                                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                                ..Default::default()
+                            },
+                        },
+                    };
+                    dev.CreateUnorderedAccessView(&target, None, Some(&uav), heap.GetCPUDescriptorHandleForHeapStart());
+                    let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                    let mut val = 0u64;
+                    let mut run_once = |reps: u32, copy_out: bool| -> f64 {
+                        if val > 0 {
+                            alloc.Reset().unwrap();
+                            list.Reset(&alloc, None).unwrap();
+                        }
+                        list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                        list.SetComputeRootSignature(&root);
+                        list.SetPipelineState(&pso);
+                        let mut views: Vec<(u8, u8)> = shader
+                            .root_cbvs
+                            .iter()
+                            .map(|&r| (r, 0))
+                            .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                            .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                            .collect();
+                        views.sort_unstable();
+                        views.dedup();
+                        let zero_va = zeros.GetGPUVirtualAddress();
+                        for (k, &(_, kind)) in views.iter().enumerate() {
+                            let param = 1 + k as u32;
+                            match kind {
+                                0 => list.SetComputeRootConstantBufferView(param, zero_va),
+                                1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                                _ => list.SetComputeRootUnorderedAccessView(param, zero_va),
+                            }
+                        }
+                        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                        for u in &shader.user_data {
+                            if u.root == RootType::Constants {
+                                ud[u.index as usize] = match u.dword {
+                                    0 => 0.99609375f32.to_bits(),
+                                    1 => 0.015625f32.to_bits(),
+                                    2 => 0.0009765625f32.to_bits(),
+                                    _ => 0,
+                                };
+                            }
+                        }
+                        list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+                        list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                        for _ in 0..reps {
+                            list.Dispatch(GROUPS, 1, 1);
+                        }
+                        list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                        list.ResolveQueryData(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &qrb, 0);
+                        if copy_out {
+                            let to_src = D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                        pResource: std::mem::transmute_copy(&target),
+                                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    }),
+                                },
+                            };
+                            list.ResourceBarrier(&[to_src]);
+                            list.CopyBufferRegion(&rb, 0, &target, 0, 256);
+                        }
+                        list.Close().unwrap();
+                        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                        val += 1;
+                        queue.Signal(&fence, val).unwrap();
+                        while fence.GetCompletedValue() < val {
+                            std::thread::yield_now();
+                        }
+                        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                        qrb.Map(0, None, Some(&mut ptr)).unwrap();
+                        let ts = std::slice::from_raw_parts(ptr.cast::<u64>(), 2);
+                        let ms = (ts[1].saturating_sub(ts[0]) as f64) * 1000.0 / ts_freq;
+                        qrb.Unmap(0, None);
+                        ms
+                    };
+                    let _ = run_once(2, false);
+                    let mut samples = [0.0; 7];
+                    for (i, s) in samples.iter_mut().enumerate() {
+                        *s = run_once(8, i == 6);
+                    }
+                    samples.sort_by(f64::total_cmp);
+                    let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                    rb.Map(0, None, Some(&mut ptr)).unwrap();
+                    let out = std::slice::from_raw_parts(ptr.cast::<u32>(), 64).to_vec();
+                    rb.Unmap(0, None);
+                    (samples[3], shader.dxil.len(), out)
+                }
+            };
+
+            let (emu_ms, emu_bytes, emu_out) = measure(&sh_emu);
+            let (nat_ms, nat_bytes, nat_out) = measure(&sh_nat);
+            assert_eq!(emu_out, nat_out, "native_f16 loop output mismatch vs carry-free RNE");
+            println!(
+                "RDNA4 native_f16 (v_mul_f16+v_add_f16, 8x256x1M lanes, 8 dispatches): carry_free={emu_ms:.2} ms ({emu_bytes} B DXIL) -> native_f16={nat_ms:.2} ms ({nat_bytes} B DXIL), speedup={:.2}x [100% BIT-EXACT]",
+                emu_ms / nat_ms
+            );
+        }
+
+        /// Benchmarks selective RDNA 4 fast-FP (`VICTORYX_AMD_FAST_FP`: LLVM `0x1f` +
+        /// non-strict `FMad` contraction) on a heavy `v_mul_f32 + v_add_f32` loop
+        /// across 8×256×1M lanes on RX 9070 XT with D3D12 GPU timestamp queries and
+        /// numerical readback verification.
+        #[test]
+        #[ignore = "RX 9070 XT GPU AMD_FAST_FP verification & benchmark"]
+        fn benchmark_rdna4_amd_fast_fp_on_gpu() {
+            const THREADS: u32 = 64;
+            const GROUPS: u32 = 16_384;
+            const ITERS: u32 = 256;
+            const EXEC_LO: u32 = 126;
+            const VCC_LO: u32 = 106;
+            const fn s_and_b32(sdst: u32, src0: u32, src1: u32) -> u32 {
+                0x8000_0000 | 0x0E << 23 | sdst << 16 | src1 << 8 | src0
+            }
+            const fn sopp(op: u32, offset: i16) -> u32 {
+                0xBF80_0000 | op << 16 | offset as u16 as u32
+            }
+            const fn vopc(op: u32, src0: u32, vsrc1: u32) -> u32 {
+                0x7C00_0000 | op << 17 | (vsrc1 & 0xFF) << 9 | src0
+            }
+
+            let build_bench = |fast_fp: bool| -> HostShader {
+                let prev_amd = crate::emit::lower::TEST_HOST_AMD.replace(Some(true));
+                let prev_r4 = crate::emit::lower::TEST_HOST_AMD_RDNA4.replace(Some(fast_fp));
+                let prev_fp = crate::emit::lower::TEST_AMD_FAST_FP.replace(Some(fast_fp));
+                let mut w = vec![s_mov_b32(21, 5), s_mov_b32(5, 128)];
+                w.extend_from_slice(&s_load_dwordx4(8, 4));
+                w.extend([
+                    vop1(0x006, 5, vgpr(0)),        // v5 = f32(tid)
+                    vop2(0x08, 1, sgpr(2), 5),      // v1 = f32(tid) * 0.01
+                    vop2(0x03, 6, sgpr(1), 1),      // v6 = v1 + bias
+                    vop2(0x03, 7, sgpr(1), 6),      // v7 = v6 + bias
+                    vop2(0x03, 8, sgpr(1), 7),      // v8 = v7 + bias
+                    vop1(0x001, 2, 128),            // v2 = counter = 0
+                    0xBE80_0300 | (20 << 16) | EXEC_LO,
+                ]);
+                // 4 independent `fmul + fadd` chains × 4 unrolls = 16 fmul+fadd/iter
+                // so ALU throughput (FMad contraction + dual-issue) dominates over latency.
+                let loop_start = w.len();
+                for _ in 0..4 {
+                    for acc in [1u8, 6u8, 7u8, 8u8] {
+                        w.push(vop2(0x08, 3, sgpr(0), acc)); // v3 = acc * scale
+                        w.push(vop2(0x03, acc, sgpr(1), 3)); // acc = v3 + bias
+                    }
+                }
+                w.push(vop2(0x25, 2, 129, 2));
+                w.push(vopc(0xC4, 255, 256 + 2));
+                w.push(ITERS);
+                w.push(s_and_b32(EXEC_LO, EXEC_LO, VCC_LO));
+                w.push(sopp(0x08, 1));
+                let back = -((w.len() - loop_start + 1) as i16);
+                w.push(sopp(0x02, back));
+                w.push(0xBE80_0300 | (EXEC_LO << 16) | 20);
+                // Combine all 4 accumulators so none are DCE'd.
+                w.push(vop2(0x03, 1, vgpr(6), 1));
+                w.push(vop2(0x03, 7, vgpr(8), 7));
+                w.push(vop2(0x03, 1, vgpr(7), 1));
+                w.push(vop2(0x1A, 4, 130, 0));
+                w.extend([
+                    0xE000_0000 | 0x1C << 18 | 1 << 12,
+                    0x80 << 24 | (8 >> 2) << 16 | 1 << 8 | 4,
+                    S_ENDPGM,
+                ]);
+                let sh = lower_validated(NativeProgram {
+                    stage: HwStage::Cs,
+                    wave64: false,
+                    vgprs: 10,
+                    layout: vec![
+                        RootParam {
+                            root: RootType::Constants,
+                            table_offset_dwords: 0,
+                            sgprs: 4,
+                            base_register: 0,
+                            user_data: 0,
+                            slot: 0,
+                        },
+                        RootParam {
+                            root: RootType::Table,
+                            table_offset_dwords: 0,
+                            sgprs: 1,
+                            base_register: 0,
+                            user_data: 4,
+                            slot: 1,
+                        },
+                    ],
+                    used: vec![UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 1,
+                    }],
+                    io: StageIo::Cs(ComputeIo {
+                        rsrc2: 5 << 1 | 1 << 7,
+                        threads: [THREADS, 1, 1],
+                    }),
+                    code: w.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                });
+                crate::emit::lower::TEST_AMD_FAST_FP.set(prev_fp);
+                crate::emit::lower::TEST_HOST_AMD_RDNA4.set(prev_r4);
+                crate::emit::lower::TEST_HOST_AMD.set(prev_amd);
+                sh
+            };
+
+            let sh_strict = build_bench(false);
+            let sh_fast = build_bench(true);
+            let _one = crate::emit::host::GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let host = device(false).expect("hardware SM 6.6 device");
+
+            let measure = |shader: &HostShader| -> (f64, usize, Vec<f32>) {
+                let (root, pso) = host.compute_pipeline(shader).expect("pso");
+                let dev = &host.device;
+                // SAFETY: D3D12 compute dispatch + timestamp query + readback on live device.
+                unsafe {
+                    let queue: ID3D12CommandQueue = dev
+                        .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    let ts_freq = queue.GetTimestampFrequency().unwrap() as f64;
+                    let alloc: ID3D12CommandAllocator =
+                        dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let list: ID3D12GraphicsCommandList = dev
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                        .unwrap();
+                    let mut qheap: Option<ID3D12QueryHeap> = None;
+                    dev.CreateQueryHeap(
+                        &D3D12_QUERY_HEAP_DESC {
+                            Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                            Count: 2,
+                            NodeMask: 0,
+                        },
+                        &mut qheap,
+                    )
+                    .unwrap();
+                    let qheap = qheap.unwrap();
+                    let qrb = buffer(dev, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                    let target = buffer(dev, 4096, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    let rb = buffer(dev, 4096, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                    let zeros = buffer(dev, 65536, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+                    let heap: ID3D12DescriptorHeap = dev
+                        .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                            NumDescriptors: 1,
+                            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                            NodeMask: 0,
+                        })
+                        .unwrap();
+                    let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_UAV {
+                                FirstElement: 0,
+                                NumElements: 1024,
+                                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                                ..Default::default()
+                            },
+                        },
+                    };
+                    dev.CreateUnorderedAccessView(&target, None, Some(&uav), heap.GetCPUDescriptorHandleForHeapStart());
+                    let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                    let mut val = 0u64;
+                    let mut run_once = |reps: u32, copy_out: bool| -> f64 {
+                        if val > 0 {
+                            alloc.Reset().unwrap();
+                            list.Reset(&alloc, None).unwrap();
+                        }
+                        list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                        list.SetComputeRootSignature(&root);
+                        list.SetPipelineState(&pso);
+                        let mut views: Vec<(u8, u8)> = shader
+                            .root_cbvs
+                            .iter()
+                            .map(|&r| (r, 0))
+                            .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                            .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                            .collect();
+                        views.sort_unstable();
+                        views.dedup();
+                        let zero_va = zeros.GetGPUVirtualAddress();
+                        for (k, &(_, kind)) in views.iter().enumerate() {
+                            let param = 1 + k as u32;
+                            match kind {
+                                0 => list.SetComputeRootConstantBufferView(param, zero_va),
+                                1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                                _ => list.SetComputeRootUnorderedAccessView(param, zero_va),
+                            }
+                        }
+                        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                        for u in &shader.user_data {
+                            if u.root == RootType::Constants {
+                                ud[u.index as usize] = match u.dword {
+                                    0 => 0.9995f32.to_bits(),
+                                    1 => 0.0013f32.to_bits(),
+                                    2 => 0.01f32.to_bits(),
+                                    _ => 0,
+                                };
+                            }
+                        }
+                        list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+                        list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                        for _ in 0..reps {
+                            list.Dispatch(GROUPS, 1, 1);
+                        }
+                        list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                        list.ResolveQueryData(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &qrb, 0);
+                        if copy_out {
+                            let to_src = D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                        pResource: std::mem::transmute_copy(&target),
+                                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    }),
+                                },
+                            };
+                            list.ResourceBarrier(&[to_src]);
+                            list.CopyBufferRegion(&rb, 0, &target, 0, 256);
+                        }
+                        list.Close().unwrap();
+                        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                        val += 1;
+                        queue.Signal(&fence, val).unwrap();
+                        while fence.GetCompletedValue() < val {
+                            std::thread::yield_now();
+                        }
+                        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                        qrb.Map(0, None, Some(&mut ptr)).unwrap();
+                        let ts = std::slice::from_raw_parts(ptr.cast::<u64>(), 2);
+                        let ms = (ts[1].saturating_sub(ts[0]) as f64) * 1000.0 / ts_freq;
+                        qrb.Unmap(0, None);
+                        ms
+                    };
+                    let _ = run_once(2, false);
+                    let mut samples = [0.0; 7];
+                    for (i, s) in samples.iter_mut().enumerate() {
+                        *s = run_once(8, i == 6);
+                    }
+                    samples.sort_by(f64::total_cmp);
+                    let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                    rb.Map(0, None, Some(&mut ptr)).unwrap();
+                    let out = std::slice::from_raw_parts(ptr.cast::<f32>(), 64).to_vec();
+                    rb.Unmap(0, None);
+                    (samples[3], shader.dxil.len(), out)
+                }
+            };
+
+            let (strict_ms, strict_bytes, strict_out) = measure(&sh_strict);
+            let (fast_ms, fast_bytes, fast_out) = measure(&sh_fast);
+            let mut max_rel_err = 0.0f32;
+            for (i, (&s, &f)) in strict_out.iter().zip(&fast_out).enumerate() {
+                assert!(f.is_finite(), "fast_fp lane {i} produced non-finite {f}");
+                let rel = (s - f).abs() / s.abs().max(1e-6);
+                max_rel_err = max_rel_err.max(rel);
+                assert!(rel < 1e-4, "fast_fp lane {i} diverged: strict={s} fast={f} rel={rel}");
+            }
+            println!(
+                "RDNA4 AMD_FAST_FP (8x256x1M fmul+fadd, 8 dispatches): strict={strict_ms:.2} ms ({strict_bytes} B DXIL) -> fast_fp={fast_ms:.2} ms ({fast_bytes} B DXIL), speedup={:.2}x, max_rel_err={max_rel_err:.2e} [VERIFIED]",
+                strict_ms / fast_ms
+            );
+        }
+
         /// Benchmarks `Arkenoz #1088` (`raw_buffer_load_dwords` + `add_cannot_wrap`):
         /// compares a 256-iter `s_buffer_load_dwordx16` loop on a shifted raw SRV when
         /// `soffset` is provably non-wrapping (`(iter & 15) << 6`, 4× `RawBufferLoad(mask=15)`

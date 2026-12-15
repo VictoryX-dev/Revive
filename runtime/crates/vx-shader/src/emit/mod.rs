@@ -134,11 +134,13 @@ pub use interphigh::{
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use sampler::StaticSampler;
 pub use lower::{
-    POINT_LOADS_SWITCH, POINT_LOADS_WORDS, bvh_fences_enabled, coherent_views_enabled,
-    f16_carry_free, heap_first_lane_enabled, host_is_amd, host_native_amd,
-    host_native_f16_override, host_nvidia, host_point_loads, host_uses_native_f16,
-    host_uses_wave32, limit_exit, limit_exit_pixel, parse_host_native_f16_env, point_loads_from,
-    repeated_tests_enabled, resolve_host_native_f16, set_host_amd, set_host_max_wave,
+    POINT_LOADS_SWITCH, POINT_LOADS_WORDS, amd_fast_fp_override, bvh_fences_enabled,
+    coherent_views_enabled, f16_carry_free, heap_first_lane_enabled, host_amd_fast_fp,
+    host_amd_rdna4, host_is_amd, host_native_amd, host_native_f16_override, host_nvidia,
+    host_point_loads, host_uses_native_f16, host_uses_wave32, limit_exit, limit_exit_pixel,
+    parse_amd_fast_fp_env, parse_host_native_f16_env, point_loads_from, rdna4_device,
+    repeated_tests_enabled, resolve_amd_fast_fp, resolve_host_native_f16,
+    resolve_host_native_f16_for, set_host_amd, set_host_amd_rdna4, set_host_max_wave,
     set_host_nvidia, set_host_point_loads, set_host_uses_native_f16, skipped_scalars_enabled,
 };
 pub use rect::rect_list_gs;
@@ -276,14 +278,29 @@ pub fn join_edges() -> bool {
 ///   branch's region is entered by from the side copied into each block
 ///   that branches to it (`1279`: the default without it; `1151`: without
 ///   it and 128), 1024 loop-invariant work moved to the loop's preheader
-///   (until this bit it ran with 64; `767`: the default without it).
-///   The default is `1791`.
+///   (until this bit it ran with 64; `767`: the default without it), 2048
+///   selective fast-FP (`FAST_FP`: LLVM `fast` flags + non-strict `FMad`
+///   contraction outside `SV_Position`/`SV_Depth*`/RT/special-float cones,
+///   enabled automatically when [`host_amd_fast_fp`] is true).
+///   The default is `1791` (`3839` on AMD RDNA 4 with fast-FP active).
 ///
 /// Part of the translation: the shader cache keys on it (`vx-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
-    static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORYX_SHADER_OPT").ok().as_deref()))
+    static EXPLICIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
+        parse_explicit_shader_opt(std::env::var("VICTORYX_SHADER_OPT").ok().as_deref())
+    });
+    match explicit {
+        Some(n) => n & bitcode::opt::KNOWN,
+        None => {
+            let mut passes = bitcode::opt::ALL;
+            if host_amd_fast_fp() {
+                passes |= bitcode::opt::FAST_FP;
+            }
+            passes
+        }
+    }
 }
 
 /// Whether pixel-shader discard calls are deferred to a unified exit block.
@@ -301,16 +318,14 @@ pub fn defer_pixel_discards() -> bool {
     })
 }
 
-/// `VICTORYX_SHADER_OPT`'s value; every pass when it is unset or
-/// unreadable.
-fn parse_shader_opt(value: Option<&str>) -> u32 {
-    let parsed = value
+/// `VICTORYX_SHADER_OPT`'s explicit bitmask, if set and parseable.
+fn parse_explicit_shader_opt(value: Option<&str>) -> Option<u32> {
+    value
         .map(str::trim)
         .and_then(|v| match v.strip_prefix("0x") {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
-        });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::KNOWN)
+        })
 }
 
 /// `VICTORYX_SHADER_LOOP_LIMIT`'s value; the default when it is unset,

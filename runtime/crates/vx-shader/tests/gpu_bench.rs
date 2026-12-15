@@ -585,7 +585,8 @@ fn make_root_sig(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                     | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
             },
         },
@@ -854,7 +855,7 @@ fn bench_b1317a69_radix_sort_gpu() {
         h
     };
 
-    let root = make_root_sig(&ctx.device, 12, &[252], 0);
+    let root = make_root_sig(&ctx.device, 12, &[128, 252], 0);
     let mut run_variant = |label: &str, dxil: &[u8]| -> (f64, f64, Vec<u32>) {
         let (pso, pso_ms) = make_compute_pso(&ctx.device, &root, dxil);
         let ud = [0u32; 12]; // table0=0, count_idx=0, base_group=0
@@ -1486,5 +1487,453 @@ fn bench_ported_compute_pso_compile_gpu() {
             "TOTAL ({base_count} compute PSOs): base={total_base_ms:.2} ms -> rep={total_rep_ms:.2} ms ({:.2}x faster)",
             total_base_ms / total_rep_ms
         );
+    }
+}
+
+fn replace_stage_dxil_path(hash: &str, stage: &str, wide_heap: bool) -> PathBuf {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let runtime_dir = manifest.parent().unwrap().parent().unwrap();
+    let base = runtime_dir.join("target").join("shader-replace");
+    let dir = if wide_heap {
+        base.join("heap-2097152")
+    } else {
+        base
+    };
+    let p = dir.join(format!("{hash}.{stage}.dxil"));
+    assert!(p.exists(), "missing replacement DXIL: {}", p.display());
+    p
+}
+
+fn compile_inline_hlsl(name: &str, profile: &str, src: &str) -> Vec<u8> {
+    let dxc = find_dxc().expect("dxc.exe required");
+    let tmp_dir = std::env::temp_dir().join("vx_shader_gpu_bench");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let tmp_hlsl = tmp_dir.join(format!("{name}.hlsl"));
+    let tmp_dxil = tmp_dir.join(format!("{name}.dxil"));
+    std::fs::write(&tmp_hlsl, src).expect("write temp hlsl");
+    let out = std::process::Command::new(dxc)
+        .args([
+            "-nologo",
+            "-T",
+            profile,
+            "-E",
+            "main",
+            "-HV",
+            "2021",
+            "-O3",
+            "-Qstrip_reflect",
+            "-Qstrip_debug",
+            "-Fo",
+            tmp_dxil.to_str().unwrap(),
+            tmp_hlsl.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run dxc");
+    assert!(
+        out.status.success(),
+        "dxc failed on {name}:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::read(&tmp_dxil).expect("read temp dxil")
+}
+
+fn make_graphics_pso(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    vs: &[u8],
+    gs: Option<&[u8]>,
+    ps: &[u8],
+    has_texcoord0_input: bool,
+) -> (ID3D12PipelineState, f64) {
+    let t0 = Instant::now();
+    let input_elems = [
+        D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: windows::core::s!("POSITION"),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32B32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: 0,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        },
+        D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: windows::core::s!("TEXCOORD"),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: 12,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        },
+    ];
+    // SAFETY: bytecode slices, input layout, and root signature live across CreateGraphicsPipelineState.
+    let pso: ID3D12PipelineState = unsafe {
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            VS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: vs.as_ptr().cast(),
+                BytecodeLength: vs.len(),
+            },
+            PS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: ps.as_ptr().cast(),
+                BytecodeLength: ps.len(),
+            },
+            InputLayout: if has_texcoord0_input {
+                D3D12_INPUT_LAYOUT_DESC {
+                    pInputElementDescs: input_elems.as_ptr(),
+                    NumElements: input_elems.len() as u32,
+                }
+            } else {
+                Default::default()
+            },
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                ..Default::default()
+            },
+            BlendState: D3D12_BLEND_DESC {
+                RenderTarget: [
+                    D3D12_RENDER_TARGET_BLEND_DESC {
+                        RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                        ..Default::default()
+                    },
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                ],
+                ..Default::default()
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        desc.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        if let Some(gs_bytes) = gs {
+            desc.GS = D3D12_SHADER_BYTECODE {
+                pShaderBytecode: gs_bytes.as_ptr().cast(),
+                BytecodeLength: gs_bytes.len(),
+            };
+        }
+        device
+            .CreateGraphicsPipelineState(&desc)
+            .expect("CreateGraphicsPipelineState")
+    };
+    (pso, t0.elapsed().as_secs_f64() * 1000.0)
+}
+
+/// Benchmarks all 5 Zero-GS tiled-lighting vertex shaders (`1d7b30217b395cd8`,
+/// `23f70fe3863757dc`, `25ebc92075b62822`, `72c739b61097456d`, `e732a8b4bea4c0dd`)
+/// on RX 9070 XT:
+/// 1. Real D3D12 graphics PSO creation (1M & 2M variants) vs baseline VS + `rect_list_gs`.
+/// 2. Real GPU draw timestamps for `25ebc92075b62822` (120×68 = 8,160 tiles, 16 draws/batch)
+///    comparing Zero-GS (6 triangle-list verts/tile) vs baseline VS + `rect_list_gs`
+///    (3 rect verts/tile), with 100% bit-exact rendered pixel parity!
+#[test]
+#[ignore]
+fn bench_zero_gs_vertex_shaders_gpu() {
+    let mut ctx = GpuCtx::new();
+    println!("GPU: {}", ctx.adapter_name);
+
+    let ps_pos_only = compile_inline_hlsl(
+        "zero_gs_ps_pos",
+        "ps_6_6",
+        "float4 main(float4 pos : SV_Position) : SV_Target0 { return float4(pos.z, 1.0f, 0.0f, 1.0f); }",
+    );
+    let ps_pos_uv = compile_inline_hlsl(
+        "zero_gs_ps_pos_uv",
+        "ps_6_6",
+        "float4 main(float4 pos : SV_Position, linear float2 uv : TEXCOORD0) : SV_Target0 { return float4(uv.x, uv.y, 1.0f, 1.0f); }",
+    );
+    let root = make_root_sig(&ctx.device, 12, &[128, 252], 0);
+
+    let hashes = [
+        ("1d7b30217b395cd8", false),
+        ("23f70fe3863757dc", false),
+        ("25ebc92075b62822", false),
+        ("72c739b61097456d", false),
+        ("e732a8b4bea4c0dd", true),
+    ];
+
+    // 1. Validate graphics PSO creation for all 5 (1M + 2M) Zero-GS replacements vs baseline+GS.
+    for &(hash, has_uv) in &hashes {
+        let ps = if has_uv { &ps_pos_uv } else { &ps_pos_only };
+        let rep_1m = std::fs::read(replace_stage_dxil_path(hash, "vertex", false)).expect("rep 1m");
+        let rep_2m = std::fs::read(replace_stage_dxil_path(hash, "vertex", true)).expect("rep 2m");
+        let (_pso_1m, ms_1m) = make_graphics_pso(&ctx.device, &root, &rep_1m, None, ps, false);
+        let (_pso_2m, ms_2m) = make_graphics_pso(&ctx.device, &root, &rep_2m, None, ps, false);
+        if let Some(base_path) = baseline_dxil_path(hash) {
+            let base_vs = std::fs::read(base_path).expect("base vs");
+            let gs = vx_shader::emit::rect_list_gs(&base_vs, Some(ps)).expect("rect_list_gs");
+            let (_pso_base, ms_base) = make_graphics_pso(&ctx.device, &root, &base_vs, Some(&gs), ps, has_uv);
+            println!(
+                "VS PSO {hash}: base+GS={ms_base:6.2} ms (VS {} + GS {} B) -> zero-GS 1M={ms_1m:6.2} ms ({} B) / 2M={ms_2m:6.2} ms ({} B) | {:.2}x faster",
+                base_vs.len(),
+                gs.len(),
+                rep_1m.len(),
+                rep_2m.len(),
+                ms_base / ms_1m
+            );
+        } else {
+            println!(
+                "VS PSO {hash}: zero-GS 1M={ms_1m:6.2} ms ({} B) / 2M={ms_2m:6.2} ms ({} B)",
+                rep_1m.len(),
+                rep_2m.len()
+            );
+        }
+    }
+
+    // 2. Real GPU draw benchmark + bit-exact pixel parity for `25ebc92075b62822` (120×68 tiles).
+    const TW: u32 = 120;
+    const TH: u32 = 68;
+    const TILES: u32 = TW * TH;
+    const DRAWS_PER_BATCH: u32 = 32;
+    const MAT_CLASS: u32 = 7;
+
+    let mut cb5_bytes = vec![0u8; 256];
+    cb5_bytes[0..4].copy_from_slice(&(1.0f32 / TW as f32).to_le_bytes());
+    cb5_bytes[4..8].copy_from_slice(&(1.0f32 / TH as f32).to_le_bytes());
+    cb5_bytes[8..12].copy_from_slice(&3u32.to_le_bytes()); // cbVpt = 3 (TOPO 19)
+    cb5_bytes[16..20].copy_from_slice(&TW.to_le_bytes());
+    cb5_bytes[60..64].copy_from_slice(&2u32.to_le_bytes()); // cbFlags bit 1 enabled
+
+    // Deterministic active tile masks (~50% active tiles to exercise culling + live rects).
+    let mut t85_pix = vec![[0.0f32; 4]; TILES as usize];
+    let mut t86_pix = vec![[0.0f32; 4]; TILES as usize];
+    let mut t87_pix = vec![[0.0f32; 4]; TILES as usize];
+    for y in 0..TH {
+        for x in 0..TW {
+            let idx = (y * TW + x) as usize;
+            let active = ((x * 7 + y * 13) & 1) == 0;
+            let m85 = if active { 1u32 << (MAT_CLASS % 30) } else { 0u32 };
+            let m86 = if (x + y) % 5 != 0 { 1u32 << ((MAT_CLASS / 30) & 31) } else { 0u32 };
+            t85_pix[idx] = [f32::from_bits(m85), 0.0, 0.0, 0.0];
+            t86_pix[idx] = [f32::from_bits(m86), 0.0, 0.0, 0.0];
+            t87_pix[idx] = [if (x ^ y) & 2 != 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
+        }
+    }
+
+    // Table A at byte offset 0: cb5 at +5696 (dword 5696/32 = 178 -> slot 0).
+    // Table B at byte offset 8192 (dword 256):
+    //   +192 (t86): dword 256 + 6 = 262 -> slot 2
+    //   +224 (t85): dword 256 + 7 = 263 -> slot 1
+    //   +256 (t87): dword 256 + 8 = 264 -> slot 3
+    let mut table_words = vec![NULL_SLOT; 512];
+    table_words[5696 / 32] = 0;
+    table_words[256 + 192 / 32] = 2;
+    table_words[256 + 224 / 32] = 1;
+    table_words[256 + 256 / 32] = 3;
+    let table_bytes: Vec<u8> = table_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    let cb5_buf = create_buffer(
+        &ctx.device,
+        256,
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let table_buf = create_buffer(
+        &ctx.device,
+        table_bytes.len() as u64,
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let tex85 = create_tex2d(
+        &ctx.device,
+        TW as u64,
+        TH,
+        DXGI_FORMAT_R32G32B32A32_FLOAT,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let tex86 = create_tex2d(
+        &ctx.device,
+        TW as u64,
+        TH,
+        DXGI_FORMAT_R32G32B32A32_FLOAT,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let tex87 = create_tex2d(
+        &ctx.device,
+        TW as u64,
+        TH,
+        DXGI_FORMAT_R32G32B32A32_FLOAT,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let rt = create_tex2d(
+        &ctx.device,
+        TW as u64,
+        TH,
+        DXGI_FORMAT_R32G32B32A32_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+    );
+
+    upload_buffer(&mut ctx, &cb5_buf, &cb5_bytes, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    upload_buffer(&mut ctx, &table_buf, &table_bytes, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    upload_tex_rgba32f(&mut ctx, &tex85, TW, TH, 1, &t85_pix, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    upload_tex_rgba32f(&mut ctx, &tex86, TW, TH, 1, &t86_pix, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    upload_tex_rgba32f(&mut ctx, &tex87, TW, TH, 1, &t87_pix, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    // SAFETY: descriptor heaps and views created on live D3D12 device and resources.
+    let (srv_heap, rtv_heap) = unsafe {
+        let sh: ID3D12DescriptorHeap = ctx
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 8,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+            .expect("srv heap");
+        let inc = ctx
+            .device
+            .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            as usize;
+        let base = sh.GetCPUDescriptorHandleForHeapStart().ptr;
+        ctx.device.CreateShaderResourceView(
+            &cb5_buf,
+            Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 0,
+                        NumElements: 64,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            }),
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base },
+        );
+        let tex_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        };
+        ctx.device.CreateShaderResourceView(&tex85, Some(&tex_srv), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + inc });
+        ctx.device.CreateShaderResourceView(&tex86, Some(&tex_srv), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + 2 * inc });
+        ctx.device.CreateShaderResourceView(&tex87, Some(&tex_srv), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + 3 * inc });
+
+        let rh: ID3D12DescriptorHeap = ctx
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+            .expect("rtv heap");
+        ctx.device.CreateRenderTargetView(&rt, None, rh.GetCPUDescriptorHandleForHeapStart());
+        (sh, rh)
+    };
+
+    let rep_vs = std::fs::read(replace_stage_dxil_path("25ebc92075b62822", "vertex", false)).expect("rep vs");
+    let (pso_rep, _) = make_graphics_pso(&ctx.device, &root, &rep_vs, None, &ps_pos_only, false);
+    let pso_base = baseline_dxil_path("25ebc92075b62822").map(|base_path| {
+        let base_vs = std::fs::read(base_path).expect("base vs");
+        let gs = vx_shader::emit::rect_list_gs(&base_vs, Some(&ps_pos_only)).expect("rect_list_gs");
+        make_graphics_pso(&ctx.device, &root, &base_vs, Some(&gs), &ps_pos_only, false).0
+    });
+
+    let mut run_draw = |label: &str, pso: &ID3D12PipelineState, verts_per_tile: u32, mode: u32| -> (f64, Vec<[f32; 4]>) {
+        let mut ud = [0u32; 12];
+        ud[8] = 0;         // tabA
+        ud[9] = 8192;      // tabB
+        ud[10] = MAT_CLASS;
+        ud[11] = mode;
+        let vp = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: TW as f32,
+            Height: TH as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let sc = windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: TW as i32,
+            bottom: TH as i32,
+        };
+        let mut measure = |draws: u32| -> f64 {
+            // SAFETY: records clear + tiled-lighting triangle-list draws with GPU timestamps.
+            unsafe {
+                ctx.reset();
+                let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+                ctx.list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
+                ctx.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                ctx.list.RSSetViewports(&[vp]);
+                ctx.list.RSSetScissorRects(&[sc]);
+                ctx.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx.list.SetDescriptorHeaps(&[Some(srv_heap.clone())]);
+                ctx.list.SetGraphicsRootSignature(&root);
+                ctx.list.SetPipelineState(pso);
+                ctx.list.SetGraphicsRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+                ctx.list.SetGraphicsRootShaderResourceView(1, cb5_buf.GetGPUVirtualAddress());
+                ctx.list.SetGraphicsRootShaderResourceView(2, table_buf.GetGPUVirtualAddress());
+                ctx.list.EndQuery(&ctx.query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                for _ in 0..draws {
+                    ctx.list.DrawInstanced(TILES * verts_per_tile, 1, 0, 0);
+                }
+                ctx.list.EndQuery(&ctx.query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                ctx.list.ResolveQueryData(&ctx.query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &ctx.query_readback, 0);
+                ctx.execute_and_wait();
+                ctx.read_timestamp_us() / f64::from(draws)
+            }
+        };
+        let _ = measure(4);
+        let mut samples = [0.0; 9];
+        for s in &mut samples {
+            *s = measure(DRAWS_PER_BATCH);
+        }
+        let us = median(&mut samples);
+        let out = readback_tex3d_rgba32f(&mut ctx, &rt, TW, TH, 1, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let lit = out.iter().filter(|p| p[1] == 1.0).count();
+        println!("25ebc920 ({label}, mode={mode}, {TW}x{TH}={TILES} tiles): GPU={us:.2} us/draw, lit_tiles={lit}");
+        (us, out)
+    };
+
+    if let Some(ref pso_base) = pso_base {
+        for mode in [0u32, 1u32, 2u32] {
+            let (base_us, base_px) = run_draw("baseline_VS+rect_list_gs", pso_base, 3, mode);
+            let (rep_us, rep_px) = run_draw("zero_gs_replacement", &pso_rep, 6, mode);
+            for (i, (a, b)) in rep_px.iter().zip(&base_px).enumerate() {
+                for c in 0..4 {
+                    assert_eq!(
+                        a[c].to_bits(),
+                        b[c].to_bits(),
+                        "25ebc920 mode={mode} pixel mismatch at tile {i} ch {c}: rep={} base={}",
+                        a[c],
+                        b[c]
+                    );
+                }
+            }
+            println!(
+                "  => 25ebc920 mode={mode} Zero-GS speedup: {:.2}x ({base_us:.2} -> {rep_us:.2} us/draw) [100% BIT-EXACT]",
+                base_us / rep_us
+            );
+        }
+    } else {
+        let _ = run_draw("zero_gs_replacement", &pso_rep, 6, 0);
     }
 }

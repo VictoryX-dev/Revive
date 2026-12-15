@@ -903,11 +903,23 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let opt_flags = super::shader_opt();
+        let mut passes = opt_flags & super::bitcode::opt::MODULE;
+        let fast_fp = opt_flags & super::bitcode::opt::FAST_FP != 0;
+        self.m.set_fast_fp(fast_fp);
+        let strict_outputs: Vec<u32> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, el)| matches!(el.kind, 3 | 6 | 7 | 17 | 18 | 19))
+            .map(|(id, _)| id as u32)
+            .collect();
+        self.m.set_strict_outputs(strict_outputs);
+        self.m.set_allow_fmad_contract(fast_fp && passes & super::bitcode::opt::FOLD != 0);
         // Jump-only blocks are left out of compute programs only, unless every stage is
         // requested (`opt::JUMPS_ALL`): pixel programs lost slightly more than they gained.
         let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
-        if !compute && super::shader_opt() & super::bitcode::opt::JUMPS_ALL == 0 {
+        if !compute && opt_flags & super::bitcode::opt::JUMPS_ALL == 0 {
             passes &= !super::bitcode::opt::JUMPS;
         }
         // Compute (or pixel when VICTORYX_LIMIT_EXIT=2) loops that still branch to the

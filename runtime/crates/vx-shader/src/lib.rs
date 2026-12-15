@@ -98,6 +98,7 @@ pub fn sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`VICTORYX_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "VICTORYX_AMD_FAST_FP",
     "VICTORYX_BVH_FENCES",
     "VICTORYX_CLASSIFIER_UINT",
     "VICTORYX_COHERENT_VIEWS",

@@ -2663,6 +2663,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_AMD_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is AMD (`VendorId == 0x1002`),
 /// enabling AMD-only workarounds (such as BVH builder atomic UAV fences)
@@ -2671,10 +2672,28 @@ pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Tells the translator whether the host GPU is AMD RDNA 4 (GFX12: RX 9000 series),
+/// unlocking RDNA 4-verified native SM 6.2 `half` ops and selective fast-FP
+/// without affecting RDNA 2/3 or non-AMD GPUs.
+pub fn set_host_amd_rdna4(on: bool) {
+    HOST_AMD_RDNA4.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether PCI device ID `device` (on AMD `VendorId == 0x1002`) is RDNA 4
+/// (GFX12: Navi 48 `0x7550..=0x755F`, Navi 44 `0x7590..=0x759F`).
+/// Ported from `VGLALALA/vodka-rdna` (`c9d5ed1f`, GPL-3.0-or-later).
+pub fn rdna4_device(device: u32) -> bool {
+    matches!(device, 0x7550..=0x755F | 0x7590..=0x759F)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: the host's vendor for [`repeated_tests_enabled`] on this thread (`None`: as set).
     pub(crate) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Tests: override [`host_amd_rdna4`] on this thread (`None`: as set).
+    pub(crate) static TEST_HOST_AMD_RDNA4: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Tests: override [`host_amd_fast_fp`] on this thread (`None`: as set).
+    pub(crate) static TEST_AMD_FAST_FP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether [`set_host_amd`] said the host GPU is AMD.
@@ -2684,6 +2703,15 @@ pub fn host_is_amd() -> bool {
         return amd;
     }
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether [`set_host_amd_rdna4`] said the host GPU is AMD RDNA 4 (GFX12).
+pub fn host_amd_rdna4() -> bool {
+    #[cfg(test)]
+    if let Some(rdna4) = TEST_HOST_AMD_RDNA4.get() {
+        return rdna4;
+    }
+    HOST_AMD_RDNA4.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether the AMD repeated-test fold (`bitcode::opt` `Module::thread`, an
@@ -3013,20 +3041,77 @@ pub fn host_native_f16_override() -> Option<bool> {
 /// Resolves whether runtime shader lowering enables SM 6.2 native `half` ops
 /// for the verified bit-exact add/sub/mul and conversion subset:
 /// - `Some(false)` forces it off on any adapter (rollback / A/B switch).
-/// - `Some(true)` enables it on any non-software adapter reporting `hw_supported`.
-/// - `None` (auto) enables it strictly on NVIDIA hardware reporting `hw_supported`
-///   (AMD keeps its carry-free RNE path untouched by default).
+/// - `Some(true)` enables it on any non-software adapter reporting `hw_native_f16`.
+/// - `None` (auto) enables it on NVIDIA or AMD RDNA 4 (GFX12) hardware reporting
+///   `hw_native_f16` (RDNA 2/3 keeps its carry-free RNE path untouched by default).
+pub fn resolve_host_native_f16_for(
+    hw_native_f16: bool,
+    is_nvidia: bool,
+    is_rdna4: bool,
+    is_software: bool,
+    override_env: Option<bool>,
+) -> bool {
+    match override_env {
+        Some(false) => false,
+        Some(true) => !is_software && hw_native_f16,
+        None => !is_software && hw_native_f16 && (is_nvidia || is_rdna4),
+    }
+}
+
+/// Backwards-compatible wrapper around [`resolve_host_native_f16_for`] with `is_rdna4 = false`.
 pub fn resolve_host_native_f16(
     hw_supported: bool,
     is_nvidia: bool,
     is_software: bool,
     env_override: Option<bool>,
 ) -> bool {
-    match env_override {
-        Some(false) => false,
-        Some(true) => !is_software && hw_supported,
-        None => !is_software && is_nvidia && hw_supported,
+    resolve_host_native_f16_for(hw_supported, is_nvidia, false, is_software, env_override)
+}
+
+/// Parses `VICTORYX_AMD_FAST_FP`:
+/// - `"0"` / `"false"` / `"off"` / `"no"` -> `Some(false)`
+/// - `"1"` / `"true"` / `"on"` / `"yes"` -> `Some(true)`
+/// - unset or any other value -> `None` (automatic)
+pub fn parse_amd_fast_fp_env(raw: Option<&str>) -> Option<bool> {
+    parse_host_native_f16_env(raw)
+}
+
+/// Reads the `VICTORYX_AMD_FAST_FP` environment override, if set.
+pub fn amd_fast_fp_override() -> Option<bool> {
+    parse_amd_fast_fp_env(std::env::var("VICTORYX_AMD_FAST_FP").ok().as_deref())
+}
+
+/// Resolves whether selective RDNA 4 fast-FP (LLVM `fast` flags + non-strict
+/// `fmul + fadd -> FMad` contraction outside `SV_Position`/`SV_Depth*`/RT/special-float
+/// cones) is active:
+/// - `Some(false)` forces it off on any adapter (A/B switch / rollback).
+/// - `Some(true)` forces it on (explicit opt-in / testing).
+/// - `None` (auto) enables it strictly on AMD RDNA 4 (`is_amd && is_rdna4`);
+///   RDNA 2/3 and non-AMD GPUs stay strictly IEEE-exact by default.
+///
+/// Ported from `VGLALALA/vodka-rdna` (`c9d5ed1f`, GPL-3.0-or-later).
+pub fn resolve_amd_fast_fp(
+    is_amd: bool,
+    is_rdna4: bool,
+    override_env: Option<bool>,
+) -> bool {
+    match override_env {
+        Some(on) => on,
+        None => is_amd && is_rdna4,
     }
+}
+
+/// Whether selective RDNA 4 fast-FP is enabled for shader lowering/optimisation
+/// (`VICTORYX_AMD_FAST_FP=0|1`, defaulting ON on AMD RDNA 4 only).
+/// Ported from `VGLALALA/vodka-rdna` (`c9d5ed1f`, GPL-3.0-or-later).
+pub fn host_amd_fast_fp() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_AMD_FAST_FP.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(amd_fast_fp_override);
+    resolve_amd_fast_fp(host_is_amd(), host_amd_rdna4(), asked)
 }
 
 /// Enables or disables SM 6.2 native `half` (`f16`) lowering for round-to-nearest-even
@@ -6453,10 +6538,14 @@ impl<'a> Lower<'a> {
             let sat = self.s.m.bin(c, Bin::Sub, h, one);
             return self.s.m.select(c, finite_over, sat, h);
         }
-        // RNE (`rtz == false`): native SM 6.2 `fptrunc` on NVIDIA hardware
-        // (off by default on AMD so AMD keeps `f16_bits_carry_free_rne` below;
-        // ported from `larpcity/larp` PR #3656, GPL-3.0-or-later).
-        if host_uses_native_f16() {
+        // RNE (`rtz == false`): native SM 6.2 `fptrunc` on NVIDIA hardware only.
+        // Measured on AMD RX 9070 XT (RDNA 4, `amdxc64.dll`): DXIL `fptrunc float -> half`
+        // lowers with RTZ rounding (rounding `1.0 + 0.5ulp+1` down and clamping `65520`
+        // to `0x7bff` instead of `+Inf`), whereas native `half` arithmetic (`v_add_f16`,
+        // `v_sub_f16`, `v_mul_f16`, `v_pk_*_f16`) is 100% bit-exact IEEE RNE (~2.34x faster).
+        // Keeping AMD on `f16_bits_carry_free_rne` below preserves 100% bit-exact RNE
+        // conversions while unlocking native `half` ALU on RDNA 4.
+        if host_uses_native_f16() && !host_is_amd() {
             let x = self.as_int(f);
             let k = |l: &mut Self, v: u32| l.s.m.i32(v);
             let (k13, k16) = (k(self, 13), k(self, 16));
@@ -19115,27 +19204,61 @@ mod table_preshift_and_f16_tests {
 
     #[test]
     fn host_native_f16_env_and_resolution_matrix() {
-        use super::{parse_host_native_f16_env, resolve_host_native_f16};
+        use super::{
+            parse_amd_fast_fp_env, parse_host_native_f16_env, rdna4_device, resolve_amd_fast_fp,
+            resolve_host_native_f16, resolve_host_native_f16_for,
+        };
         for off in ["0", "\"0\"", "false", "FALSE", "off", "Off", "no", " 0 "] {
             assert_eq!(parse_host_native_f16_env(Some(off)), Some(false), "{off:?}");
+            assert_eq!(parse_amd_fast_fp_env(Some(off)), Some(false), "{off:?}");
         }
         for on in ["1", "\"1\"", "true", "TRUE", "on", "On", "yes", " 1 "] {
             assert_eq!(parse_host_native_f16_env(Some(on)), Some(true), "{on:?}");
+            assert_eq!(parse_amd_fast_fp_env(Some(on)), Some(true), "{on:?}");
         }
         for auto in [None, Some(""), Some("auto"), Some("2")] {
             assert_eq!(parse_host_native_f16_env(auto), None, "{auto:?}");
+            assert_eq!(parse_amd_fast_fp_env(auto), None, "{auto:?}");
         }
-        // Auto: NVIDIA hardware only (never software/WARP or AMD/Intel).
+        // Legacy wrapper: NVIDIA hardware only (is_rdna4 = false).
         assert!(resolve_host_native_f16(true, true, false, None));
         assert!(!resolve_host_native_f16(true, false, false, None));
         assert!(!resolve_host_native_f16(true, true, true, None));
         assert!(!resolve_host_native_f16(false, true, false, None));
-        // Explicit off disables even on supported NVIDIA hardware.
         assert!(!resolve_host_native_f16(true, true, false, Some(false)));
-        // Explicit on enables on supported non-software adapters, rejects WARP/unsupported.
         assert!(resolve_host_native_f16(true, false, false, Some(true)));
         assert!(!resolve_host_native_f16(true, true, true, Some(true)));
         assert!(!resolve_host_native_f16(false, true, false, Some(true)));
+
+        // Full matrix with RDNA 4 unlock:
+        // Auto: ON on NVIDIA and AMD RDNA 4 hardware; OFF on RDNA 2/3, WARP, or unsupported HW.
+        assert!(resolve_host_native_f16_for(true, true, false, false, None));
+        assert!(resolve_host_native_f16_for(true, false, true, false, None));
+        assert!(!resolve_host_native_f16_for(true, false, false, false, None));
+        assert!(!resolve_host_native_f16_for(true, false, true, true, None));
+        assert!(!resolve_host_native_f16_for(false, false, true, false, None));
+        // Overrides respected on RDNA 4 and non-RDNA 4 alike.
+        assert!(!resolve_host_native_f16_for(true, false, true, false, Some(false)));
+        assert!(resolve_host_native_f16_for(true, false, false, false, Some(true)));
+        assert!(!resolve_host_native_f16_for(true, false, true, true, Some(true)));
+        assert!(!resolve_host_native_f16_for(false, false, true, false, Some(true)));
+
+        // RDNA 4 PCI device ID ranges (Navi 48 0x7550..=0x755F, Navi 44 0x7590..=0x759F).
+        for id in [0x7550, 0x7551, 0x755F, 0x7590, 0x759F] {
+            assert!(rdna4_device(id), "{id:#x} should be RDNA 4");
+        }
+        for id in [0x754F, 0x7560, 0x758F, 0x75A0, 0x744C, 0x73BF, 0x2684] {
+            assert!(!rdna4_device(id), "{id:#x} should not be RDNA 4");
+        }
+
+        // AMD fast-FP resolution: auto ON strictly for AMD RDNA 4, OFF for RDNA 2/3 & non-AMD.
+        assert!(resolve_amd_fast_fp(true, true, None));
+        assert!(!resolve_amd_fast_fp(true, false, None));
+        assert!(!resolve_amd_fast_fp(false, false, None));
+        assert!(!resolve_amd_fast_fp(false, true, None));
+        assert!(!resolve_amd_fast_fp(true, true, Some(false)));
+        assert!(resolve_amd_fast_fp(true, false, Some(true)));
+        assert!(resolve_amd_fast_fp(false, false, Some(true)));
     }
 }
 

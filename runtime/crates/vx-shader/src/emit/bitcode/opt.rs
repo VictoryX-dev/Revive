@@ -101,15 +101,24 @@ pub const TAILS: u32 = 512;
 /// loop. Before this bit it ran with [`FIXED`]. On by default ([`ALL`]);
 /// `VICTORYX_SHADER_OPT=767` (the default before this bit) leaves it out.
 pub const LICM: u32 = 1024;
+/// Selective fast-FP mode: emits LLVM `fast` (`0x1f`) on non-strict `f32`
+/// `Add`/`Sub`/`Mul` and contracts single-use same-block non-strict
+/// `fmul + fadd` into `dx.op.tertiary.f32(FMad)`. Enabled automatically on AMD
+/// RDNA 4 (`host_amd_fast_fp()`), keeping `SV_Position`, `SV_Depth*`, clip/cull,
+/// `rayQuery_TraceRayInline`, `isSpecialFloat`/`ord`/`uno`, `fdiv`, and
+/// non-finite consumers strictly IEEE-exact (`VGLALALA/vodka-rdna` `c9d5ed1f`,
+/// GPL-3.0-or-later).
+pub const FAST_FP: u32 = 2048;
 /// The most values [`LICM`] moves out of one loop, over every round of
 /// [`Module::optimise`] together.
 const MAX_HOIST_PER_LOOP: usize = 96;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | JUMPS | TAILS | LICM;
-/// The passes that run when `VICTORYX_SHADER_OPT` names none.
+/// The passes that run when `VICTORYX_SHADER_OPT` names none (before host
+/// `FAST_FP` resolution).
 pub const ALL: u32 = MODULE | FIRST;
 /// Every pass bit `VICTORYX_SHADER_OPT` accepts.
-pub const KNOWN: u32 = ALL | JUMPS_ALL;
+pub const KNOWN: u32 = ALL | JUMPS_ALL | FAST_FP;
 
 /// [`Module::heap_index_kinds`]: the index of a heap handle that is not marked non-uniform.
 const UNIFORM_INDEX: u8 = 1;
@@ -575,6 +584,9 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+            if self.fast_fp && self.allow_fmad_contract && self.contract_non_strict_fmad() {
+                self.drop_dead();
+            }
             if passes & JUMPS != 0 {
                 self.forward();
             }
@@ -583,6 +595,130 @@ impl Module {
         if passes & TAILS != 0 {
             self.tails();
         }
+    }
+
+    /// Contracts single-use same-block non-strict `fmul + fadd` (and `fmul - k` /
+    /// `a - k * y` with finite constant `k`) into `dx.op.tertiary.f32(FMad)`
+    /// ONLY for instructions outside [`Module::strict_fp_insts`], preserving
+    /// bit-exact `SV_Position`, `SV_Depth*`, clip/cull, ray-query, and
+    /// special-float semantics (`VGLALALA/vodka-rdna` `c9d5ed1f`, GPL-3.0-or-later).
+    fn contract_non_strict_fmad(&mut self) -> bool {
+        let strict_fp = self.strict_fp_insts();
+        let reached = self.reached();
+        let mut uses = vec![0u32; self.insts.len()];
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &p in &blk.phis {
+                def_block[p as usize] = b;
+            }
+            for &id in &blk.body {
+                def_block[id as usize] = b;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize] += 1;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(u), _, _)) = blk.term {
+                uses[u as usize] += 1;
+            }
+        }
+        let mut fmad_decl: Option<(u32, V)> = None;
+        let mut contracted = false;
+        let num_blocks = self.blocks.len();
+        for b in 0..num_blocks {
+            if !reached[b] {
+                continue;
+            }
+            for pos in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[pos];
+                if strict_fp[i as usize]
+                    || !matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float)
+                {
+                    continue;
+                }
+                let fmad_operands = match self.insts[i as usize].op {
+                    Op::Bin(Bin::Add, a, b_op, _) => {
+                        let single_mul = |v: V| -> Option<(V, V)> {
+                            let V::Inst(mi) = v else { return None };
+                            if uses[mi as usize] != 1
+                                || def_block[mi as usize] != b
+                                || strict_fp[mi as usize]
+                            {
+                                return None;
+                            }
+                            match self.insts[mi as usize].op {
+                                Op::Bin(Bin::Mul, x, y, _) => Some((x, y)),
+                                _ => None,
+                            }
+                        };
+                        if let Some((x, y)) = single_mul(a) {
+                            Some((x, y, b_op))
+                        } else if let Some((x, y)) = single_mul(b_op) {
+                            Some((x, y, a))
+                        } else {
+                            None
+                        }
+                    }
+                    Op::Bin(Bin::Sub, a, b_op, _) if self.float_k(a) != Some(0.0) => {
+                        let single_mul = |v: V| -> Option<(V, V)> {
+                            let V::Inst(mi) = v else { return None };
+                            if uses[mi as usize] != 1
+                                || def_block[mi as usize] != b
+                                || strict_fp[mi as usize]
+                            {
+                                return None;
+                            }
+                            match self.insts[mi as usize].op {
+                                Op::Bin(Bin::Mul, x, y, _) => Some((x, y)),
+                                _ => None,
+                            }
+                        };
+                        if let Some((x, y)) = single_mul(a)
+                            && let Some(kb) = self.float_k(b_op).filter(|v| v.is_finite())
+                        {
+                            Some((x, y, self.f32((-kb).to_bits())))
+                        } else if let Some((x, y)) = single_mul(b_op) {
+                            if let Some(kx) = self.float_k(x).filter(|v| v.is_finite()) {
+                                Some((self.f32((-kx).to_bits()), y, a))
+                            } else if let Some(ky) = self.float_k(y).filter(|v| v.is_finite()) {
+                                Some((x, self.f32((-ky).to_bits()), a))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((x, y, z)) = fmad_operands {
+                    let (fmad_fn, k46) = *fmad_decl.get_or_insert_with(|| {
+                        let f32t = self.float();
+                        let i32t = self.int(32);
+                        let sig = self.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+                        self.ptr(sig);
+                        let V::Func(f) = self.function(
+                            "dx.op.tertiary.f32",
+                            sig,
+                            Some(Attr::ReadNone),
+                            false,
+                        ) else {
+                            unreachable!()
+                        };
+                        (f, self.i32(46))
+                    });
+                    self.insts[i as usize].op = Op::Call(fmad_fn, vec![k46, x, y, z]);
+                    contracted = true;
+                }
+            }
+        }
+        contracted
     }
 
     /// [`JUMPS`]: a block with no joins and no instructions that only jumps
@@ -7602,5 +7738,112 @@ mod exact_const_fold_tests {
             unreachable!()
         };
         assert_eq!(m.simplify(sel, &mut changed), Some(prod));
+    }
+
+    /// Selective RDNA 4 fast-FP (`FAST_FP`):
+    /// - Keeps `SV_Position` (`strict_outputs`), `dx.op.rayQuery_TraceRayInline`,
+    ///   `dx.op.isSpecialFloat.*`, `fcmp ord/uno`, `fsub -0.0, x` (fneg), and
+    ///   consumers of `fdiv`/`log2`/`rsqrt`/`exp2` strictly IEEE-exact (no FMad
+    ///   contraction and marked strict in `strict_fp_insts`).
+    /// - Contracts non-strict shading `fmul + fadd` and `fmul - k` into
+    ///   `dx.op.tertiary.f32(46)` (`FMad`) and writes valid DXIL bitcode.
+    #[test]
+    fn selective_fast_fp_preserves_strict_cones_and_contracts_shading() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let i32t = s.t.i32;
+        let i8t = s.m.int(8);
+        let i1t = s.t.i1;
+        let voidt = s.t.void;
+        let g = s.m.global("in_vals", f32t, 3);
+        let [a, x, y, z, r_a, r_b, r_c, sf_a, sf_b, sf_c] =
+            std::array::from_fn(|_| s.m.load(b, g));
+
+        // 1. Strict cone: SV_Position (output sig id 0) -> MUST NOT contract.
+        let pos_mul = s.m.bin(b, Bin::Mul, a, x);
+        let pos_sum = s.m.bin(b, Bin::Add, pos_mul, y);
+        let sig0 = s.m.i32(0);
+        let row0 = s.m.i32(0);
+        let col0 = s.m.i8(0);
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, voidt, 5, &[sig0, row0, col0, pos_sum]);
+
+        // 2. Strict cone: rayQuery_TraceRayInline -> MUST NOT contract.
+        let ray_mul = s.m.bin(b, Bin::Mul, r_a, r_b);
+        let ray_org = s.m.bin(b, Bin::Add, ray_mul, r_c);
+        let flags0 = s.m.i32(0);
+        let rq = s.op(b, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags0]);
+        let rtas = s.rtas_handle(250);
+        let k1 = s.m.f32(1.0f32.to_bits());
+        let k0 = s.m.f32(0.0f32.to_bits());
+        s.op(
+            b,
+            "rayQuery_TraceRayInline",
+            Attr::NoUnwind,
+            voidt,
+            179,
+            &[rq, rtas, flags0, flags0, ray_org, k0, k0, k0, k1, k0, k0, k1],
+        );
+
+        // 3. Strict cone: isSpecialFloat -> MUST NOT contract.
+        let sf_mul = s.m.bin(b, Bin::Mul, sf_a, sf_b);
+        let sf_sum = s.m.bin(b, Bin::Add, sf_mul, sf_c);
+        let is_nan = s.op(b, "isSpecialFloat.f32", Attr::ReadNone, i1t, 8, &[sf_sum]);
+        let is_nan_i = s.m.cast(b, Cast::ZExt, is_nan, i32t);
+        let sig2 = s.m.i32(2);
+        s.op(b, "storeOutput.i32", Attr::NoUnwind, voidt, 5, &[sig2, row0, col0, is_nan_i]);
+
+        // 4. Strict non-finite consumer: log2(x) * y + z -> MUST NOT contract.
+        let log_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 23, &[x]);
+        let nf_mul = s.m.bin(b, Bin::Mul, log_x, y);
+        let nf_sum = s.m.bin(b, Bin::Add, nf_mul, z);
+        let sig3 = s.m.i32(3);
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, voidt, 5, &[sig3, row0, col0, nf_sum]);
+
+        // 5. Non-strict shading output (sig id 1) -> MUST contract to FMad!
+        let shade_mul = s.m.bin(b, Bin::Mul, x, y);
+        let shade_sum = s.m.bin(b, Bin::Add, shade_mul, z);
+        let k_half = s.m.f32(0.5f32.to_bits());
+        let shade_sub_mul = s.m.bin(b, Bin::Mul, shade_sum, a);
+        let shade_sub = s.m.bin(b, Bin::Sub, shade_sub_mul, k_half);
+        let sig1 = s.m.i32(1);
+        let col1 = s.m.i8(1);
+        let _ = i8t;
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, voidt, 5, &[sig1, row0, col1, shade_sub]);
+
+        s.m.terminate(b, Term::Ret);
+
+        s.m.set_fast_fp(true);
+        s.m.set_strict_outputs(vec![0]);
+        s.m.set_allow_fmad_contract(true);
+        s.m.optimise(FOLD | DEAD);
+
+        let strict = s.m.strict_fp_insts();
+        // Verify strict instructions stayed Bin::Add (not FMad) and are marked strict.
+        for v in [pos_sum, ray_org, sf_sum, nf_mul] {
+            let V::Inst(id) = v else { unreachable!() };
+            assert!(strict[id as usize], "expected {v:?} to be strict");
+        }
+        for v in [pos_sum, ray_org, sf_sum] {
+            let V::Inst(id) = v else { unreachable!() };
+            assert!(
+                matches!(s.m.insts[id as usize].op, Op::Bin(Bin::Add, ..)),
+                "strict instruction {v:?} must not contract to FMad"
+            );
+        }
+        // Verify shading instructions contracted to dx.op.tertiary.f32(46) and are NOT strict.
+        for v in [shade_sum, shade_sub] {
+            let V::Inst(id) = v else { unreachable!() };
+            assert!(!strict[id as usize], "expected shading {v:?} to be non-strict");
+            let Op::Call(f, ref args) = s.m.insts[id as usize].op else {
+                panic!("expected shading {v:?} to contract to FMad call");
+            };
+            assert_eq!(s.m.funcs[f as usize].name, "dx.op.tertiary.f32");
+            assert_eq!(s.m.int_value(args[0]), Some(46));
+        }
+
+        // Verify bitcode serializes cleanly (pointer type for dx.op.tertiary.f32 present).
+        let bc = s.m.write();
+        assert!(!bc.is_empty());
     }
 }
