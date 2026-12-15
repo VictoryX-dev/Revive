@@ -5,6 +5,8 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+mod nonuniform;
+
 #[cfg(test)]
 thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
@@ -899,6 +901,8 @@ impl Shader {
         props: (u32, u32),
         first_lane: bool,
     ) -> V {
+        // Decide before lane scalarization so the descriptor index survives on every lane.
+        let nonuniform = nonuniform::for_index(index, nonuniform);
         // On Windows AMD (`amdxc64.dll`, RDNA 2/3/4 — #151, #636): table-backed
         // descriptor indices come from `rawBufferLoad` (VGPR). Scalarizing a
         // non-constant, uniform pixel-shader index ahead of the clamp keeps the

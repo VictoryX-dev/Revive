@@ -1545,6 +1545,133 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             // 1d8 s_nop 0
         ],
     },
+    // TV_GenerateTiles (#1aa247ed3653b616), the water's tile lists: dark blocks on the water.
+    // Each of its two tile-list allocations (`buffer_atomic_add` of the counter buffer's
+    // dwords 0 and 8) elects one lane (`v_cmpx_eq_i32 exec, s14, v6` with s14 the first lane of
+    // EXEC), adds the lane count (`s_bcnt1_i32_b64`) and hands each lane base + its rank
+    // (`v_readfirstlane_b32` and `v_mbcnt`). On a host of 32-lane waves the lanes of one console
+    // wave reach the allocation on different loop passes: a part without the elected lane takes
+    // slots another part reserved, so tiles are overwritten and lose their light. Here every
+    // lane takes its own slot: no election, an add of 1, and the atomic's own result as its
+    // slot (base 0, rank the result). The rest is the title's code; the stretches keep their
+    // lengths (an 8-byte `v_mbcnt` becomes `v_mov_b32` and `s_nop`), so no branch moves.
+    // Ported from `skuza-oss/vodka` (GPL-3.0-or-later).
+    Code {
+        len: 2112,
+        fnv: 0x377a_8d97_4fb8_631f,
+        from: 0x6c8,
+        to: 0x700,
+        every_host: false,
+        words: &[
+            0xBF80_0000, // 6c8 s_nop 0 (v_cmpx_eq_i32 exec, s14, v6: the election)
+            0xBF88_0005, // 6cc s_cbranch_execz
+            0xBE82_0381, // 6d0 s_mov_b32 s2, 1 (s_bcnt1_i32_b64 s2, s[2:3])
+            0x7E0A_0202, // 6d4 v_mov_b32 v5, s2
+            0xBF80_0000, // 6d8 s_nop 0
+            0xE0C8_4000, // 6dc buffer_atomic_add v5, off, s[36:39], 0 glc (dword 0)
+            0x8009_0500, // 6e0
+            0xBEFE_040C, // 6e4 s_mov_b64 exec, s[12:13]
+            0x7E0C_0280, // 6e8 v_mov_b32 v6, 0 (v_mbcnt_lo_u32_b32 v6, exec_lo, 0)
+            0xBF80_0000, // 6ec s_nop 0
+            0xBF8C_3F70, // 6f0 s_waitcnt vmcnt(0)
+            0xBE82_0380, // 6f4 s_mov_b32 s2, 0 (v_readfirstlane_b32 s2, v5)
+            0x7E0A_0305, // 6f8 v_mov_b32 v5, v5 (v_mbcnt_hi_u32_b32 v5, exec_hi, v6)
+            // 6fc s_nop 0; 700 v_add_nc_u32 v5, s2, v5: the lane's own slot
+        ],
+    },
+    // TV_GenerateTiles' second allocation (dword 8): see the first.
+    Code {
+        len: 2112,
+        fnv: 0x377a_8d97_4fb8_631f,
+        from: 0x72c,
+        to: 0x76c,
+        every_host: false,
+        words: &[
+            0xBF80_0000, // 72c s_nop 0 (v_cmpx_eq_i32 exec, s14, v6: the election)
+            0xBF88_0005, // 730 s_cbranch_execz
+            0xBE82_0381, // 734 s_mov_b32 s2, 1 (s_bcnt1_i32_b64 s2, s[2:3])
+            0x7E0A_0202, // 738 v_mov_b32 v5, s2
+            0xBF80_0000, // 73c s_nop 0
+            0xE0C8_4020, // 740 buffer_atomic_add v5, off, s[36:39], 0 offset:32 glc (dword 8)
+            0x8009_0500, // 744
+            0xBEFE_040C, // 748 s_mov_b64 exec, s[12:13]
+            0xF420_008E, // 74c s_buffer_load_dword s2, s[28:31], 0xbc
+            0xFA00_00BC, // 750
+            0x7E0C_0280, // 754 v_mov_b32 v6, 0 (v_mbcnt_lo_u32_b32 v6, exec_lo, 0)
+            0xBF80_0000, // 758 s_nop 0
+            0xBF8C_3F70, // 75c s_waitcnt vmcnt(0)
+            0xBE83_0380, // 760 s_mov_b32 s3, 0 (v_readfirstlane_b32 s3, v5)
+            0x7E0A_0305, // 764 v_mov_b32 v5, v5 (v_mbcnt_hi_u32_b32 v5, exec_hi, v6)
+            // 768 s_nop 0; 76c v_add_nc_u32 v5, s3, v5: the lane's own slot
+        ],
+    },
+    // The shadow-mask atlas of the ray-traced local shadows' constant-cost path (issue #2806):
+    // 8x8 tiles of bytes that tiled lighting reads as plain visibility (byte / 255), whereas the
+    // console passes pack `min(class, 3) << 6 | round(63 sqrt(v))`. A fully shadowed pixel
+    // (class 3, value 0: 0xC0) is then lit at 192/255, turning shadow atlas blocks bright.
+    // The layer's layout is `round(63 sqrt(v)) << 2 | min(class, 3)`, shared across the seven
+    // replacement shaders (96ccb14ef981fd85, 0e64f14fae060d04, 002e93a6cc2aa355,
+    // 07c93bfb77fecebb, dbdbf36298727135, b1eb5db361c10621, c07823591d4c66c0) and these two
+    // translated writers. Ported from `skuza-oss/vodka` (GPL-3.0-or-later).
+    //
+    // eb9a057a81d18c42, CS_TraceShadowRays_ScreenSpaceOnlyFullRes: shift v5 (`round(63 sqrt(v))`,
+    // class 0) left by 2 so it matches the atlas layout; reclaim 4 bytes from the redundant
+    // `s_mov_b64 s[6:7], exec` at 0x60dc and point 0x6318 at `s[36:37]`.
+    Code {
+        len: 29632,
+        fnv: 0x40c3_10aa_bce1_82f4,
+        from: 0x60d8,
+        to: 0x60f0,
+        every_host: true,
+        words: &[
+            0xBEA4_047E, // 60d8 s_mov_b64 s[36:37], exec (the title's)
+            0xD54B_0005, // 60dc v_fma_f32 v5, 63.0, v5, 0.5 (the title's at 0x60e0)
+            0x03C2_0AFF,
+            0x427C_0000,
+            0x7E0A_0F05, // 60e8 v_cvt_u32_f32 v5, v5 (0x60ec)
+            0x340A_0A82, // 60ec v_lshlrev_b32 v5, 2, v5: the layer's layout, class 0
+        ],
+    },
+    Code {
+        len: 29632,
+        fnv: 0x40c3_10aa_bce1_82f4,
+        from: 0x6318,
+        to: 0x631c,
+        every_host: true,
+        words: &[
+            0xBEFE_0424, // 6318 s_mov_b64 exec, s[36:37] (s[6:7] in the title's code)
+        ],
+    },
+    // e6ac855a4cddb16d, CS_TraceShadowRays_ScreenSpaceOnlyCheckerboard: shift v5 (`round(63 sqrt(v))`,
+    // class 0) left by 2 at 0x6cec (collapsing redundant `s_and_b32 s0/s39` at 0x6cd4..0x6cdc)
+    // and swap the pack at 0x6f94 from `class << 6 | value` to `value << 2 | class`.
+    Code {
+        len: 32896,
+        fnv: 0x342a_9848_c7dc_1377,
+        from: 0x6cd4,
+        to: 0x6cf0,
+        every_host: true,
+        words: &[
+            0x8727_7E50, // 6cd4 s_and_b32 s39, s80, exec_lo (0x6cd4 and 0x6cdc)
+            0xBEA4_037E, // 6cd8 s_mov_b32 s36, exec_lo (the title's)
+            0xD54B_0009, // 6cdc v_fma_f32 v9, 63.0, v9, 0.5 (the title's at 0x6ce0)
+            0x03C2_12FF,
+            0x427C_0000,
+            0x7E0A_0F09, // 6ce8 v_cvt_u32_f32 v5, v9 (0x6cec)
+            0x340A_0A82, // 6cec v_lshlrev_b32 v5, 2, v5: the layer's layout, class 0
+        ],
+    },
+    Code {
+        len: 32896,
+        fnv: 0x342a_9848_c7dc_1377,
+        from: 0x6f94,
+        to: 0x6f9c,
+        every_host: true,
+        words: &[
+            0xD76F_0006, // 6f94 v_lshl_or_b32 v6, v6, 2, v7 (v6, v7, 6, v6)
+            0x041D_0506,
+        ],
+    },
     // CS_GenerateRayCoords (022eb4531da1421b) emits a 2x2 block of fog
     // reconstruction tiles per group. The final group can extend one tile
     // past the visible grid on either axis. Padding must never take a slot

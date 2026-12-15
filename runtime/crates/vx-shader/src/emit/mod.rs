@@ -107,6 +107,7 @@ pub use by_hash::{classifier_uint, code_key, code_rules_digest, rules_for, stati
 pub mod sites;
 mod container;
 mod counted;
+mod f16native;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod interphigh;
@@ -131,6 +132,10 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use f16native::{
+    F16Native, f16_native, f16_native_live, f16_native_setting,
+    program_lines as f16_native_programs, summary as f16_native_summary,
+};
 pub use interphigh::{
     InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary,
 };
@@ -265,12 +270,37 @@ pub fn join_edges() -> bool {
     *ON.get_or_init(|| windows_switch("VICTORYX_JOIN_EDGES"))
 }
 
+/// Use the host's float multiply for `v_mul_legacy_f32` when operands are finite
+/// and the program has no float class check (stripped by default on AMD hosts).
+pub(crate) const FAST_MUL_LEGACY: u32 = bitcode::opt::FAST_MUL_LEGACY;
+
+/// Whether an AMD host uses NaN/Inf-safe fast float math (`FAST_FP` with `0x19`
+/// = `UnsafeAlgebra | nsz | arcp` instead of `0x1f`, and `FAST_MUL_LEGACY` off;
+/// `VICTORYX_AMD_FAST_FP=1` restores full `0x1f` + `FAST_MUL_LEGACY`). With
+/// `nnan`/`ninf` (`0x02 | 0x04`) and `FAST_MUL_LEGACY`, `amdxc64.dll` optimized
+/// away NaN/Inf guards and turned `0 * Inf` into NaN, producing solid black
+/// shadow patches in shaded areas on RX 6000/7000/9000 cards.
+/// Ported from `VGLALALA/vodka-rdna` `72a4ee1e` (GPL-3.0-or-later).
+pub fn amd_strict_fp() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_AMD_FAST_FP.get() {
+        return lower::host_is_amd() && !on;
+    }
+    static KEEP_FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lower::host_is_amd()
+        && !*KEEP_FAST.get_or_init(|| lower::amd_fast_fp_override() == Some(true))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `VICTORYX_SHADER_OPT`:
-/// - unset: every pass.
+/// - unset: every pass. On AMD hosts (`amd_strict_fp()`), `FAST_MUL_LEGACY` is
+///   left out and `FAST_FP` emits NaN/Inf-safe fast-math flags (`0x19`:
+///   `UnsafeAlgebra | nsz | arcp`, without `nnan`/`ninf`); `VICTORYX_AMD_FAST_FP=1`
+///   restores full `0x1f` + `FAST_MUL_LEGACY`, and `VICTORYX_AMD_FAST_FP=0`
+///   disables `FAST_FP`.
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -285,10 +315,8 @@ pub fn join_edges() -> bool {
 ///   that branches to it (`1279`: the default without it; `1151`: without
 ///   it and 128), 1024 loop-invariant work moved to the loop's preheader
 ///   (until this bit it ran with 64; `767`: the default without it), 2048
-///   selective fast-FP (`FAST_FP`: LLVM `fast` flags + non-strict `FMad`
-///   contraction outside `SV_Position`/`SV_Depth*`/RT/special-float cones,
-///   enabled automatically when [`host_amd_fast_fp`] is true).
-///   The default is `1791` (`3839` on AMD RDNA 4 with fast-FP active).
+///   selective fast-FP (`FAST_FP`), 4096 structured fast-skip guards (`GUARDS`),
+///   8192 `FAST_MUL_LEGACY` (host plain multiply for `v_mul_legacy_f32`).
 ///
 /// Part of the translation: the shader cache keys on it (`vx-gpu`'s
 /// does).
@@ -300,9 +328,29 @@ pub fn shader_opt() -> u32 {
     match explicit {
         Some(n) => n & bitcode::opt::KNOWN,
         None => {
+            static AMD_ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+            let env_override = {
+                #[cfg(test)]
+                {
+                    lower::TEST_AMD_FAST_FP
+                        .get()
+                        .or_else(|| *AMD_ENV.get_or_init(lower::amd_fast_fp_override))
+                }
+                #[cfg(not(test))]
+                {
+                    *AMD_ENV.get_or_init(lower::amd_fast_fp_override)
+                }
+            };
             let mut passes = bitcode::opt::ALL;
-            if host_amd_fast_fp() {
-                passes |= bitcode::opt::FAST_FP;
+            match env_override {
+                Some(true) => passes |= bitcode::opt::FAST_FP | FAST_MUL_LEGACY,
+                Some(false) => {}
+                None if lower::host_is_amd() => {
+                    // Safe AMD Fast-FP (`0x19` via `amd_strict_fp()`): keep `FAST_FP`
+                    // on and strip `FAST_MUL_LEGACY` (`VGLALALA/vodka-rdna` `72a4ee1e`).
+                    passes = (passes | bitcode::opt::FAST_FP) & !FAST_MUL_LEGACY;
+                }
+                None => {}
             }
             passes
         }
@@ -894,11 +942,32 @@ pub fn no_live_quads_unread() -> &'static [String] {
     &no_live_quads_read().1
 }
 
+/// Pixel programs known to cause `0x887A0006` device removals on AMD drivers
+/// unless killed lanes exit immediately (`without_live_quads`): ported from
+/// `VGLALALA/vodka-rdna` (`e48536b`, GPL-3.0-or-later).
+const AMD_UNSAFE_KILLS_GO_ON: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
+
+/// Whether pixel program `hash` is on the AMD device-removal exclusion list
+/// ([`AMD_UNSAFE_KILLS_GO_ON`]) and must exit immediately at discard on AMD hosts.
+pub fn amd_unsafe_kills_go_on(hash: u64) -> bool {
+    AMD_UNSAFE_KILLS_GO_ON.binary_search(&hash).is_ok()
+}
+
 /// `VICTORYX_NO_LIVE_QUADS` as it comes out on this host ([`NoLiveQuads`]), for the translation
 /// cache's key and the log: `all`, a list of hashes, or nothing. The host's vendor is read
 /// at each call (`set_host_amd`, when the host device is made), not kept.
 pub fn no_live_quads_key() -> Option<String> {
-    no_live_quads().key(live_quads_host())
+    let asked = no_live_quads();
+    asked.key(live_quads_host()).or_else(|| {
+        (matches!(asked, NoLiveQuads::ByHost) && lower::host_is_amd())
+            .then(|| "amd-unsafe".to_owned())
+    })
 }
 
 /// The host [`NoLiveQuads::ByHost`] takes programs on: an AMD card under Windows only. The
@@ -930,7 +999,12 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
-    if no_live_quads().takes(live_quads_host(), by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
+    let hash = by_hash::hash(c);
+    let leave_at_kill = no_live_quads().takes(live_quads_host(), hash)
+        || (matches!(no_live_quads(), NoLiveQuads::ByHost)
+            && lower::host_is_amd()
+            && amd_unsafe_kills_go_on(hash));
+    if leave_at_kill && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
@@ -1018,7 +1092,8 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = vx_tracy::zone!("shader: emit");
-    ir::with_gone(by_hash::stripped_gone(c), || {
+    f16native::begin();
+    let r = ir::with_gone(by_hash::stripped_gone(c), || {
         // Ported from `larpcity/larp#4114` (GPL-3.0-or-later): route both sides
         // of a forward entry EXECZ through a single group barrier so inactive
         // waves still participate in the barrier.
@@ -1053,7 +1128,13 @@ pub fn emit(
             }
             r => r,
         }
-    })
+    });
+    if f16native::f16_native() != f16native::F16Native::Off
+        && let Ok(shader) = &r
+    {
+        f16native::settle(by_hash::hash(c), native.stage, &shader.dxil);
+    }
+    r
 }
 
 /// [`emit`]: the forms tried.
@@ -2101,5 +2182,57 @@ mod no_live_quads_tests {
                 assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
             }
         }
+    }
+
+    #[test]
+    fn amd_unsafe_kills_go_on_list_is_sorted_and_matches_all_five_hashes() {
+        assert!(super::AMD_UNSAFE_KILLS_GO_ON.windows(2).all(|w| w[0] < w[1]));
+        for h in [
+            0x35df_f737_5942_8365,
+            0x43fc_2af1_f709_20f1,
+            0x59b1_ba49_4f18_c894,
+            0xb375_6505_5f2f_7d3b,
+            0xc10e_7d95_d826_6d2a,
+        ] {
+            assert!(super::amd_unsafe_kills_go_on(h), "{h:016x}");
+        }
+        assert!(!super::amd_unsafe_kills_go_on(0x1111_2222_3333_4444));
+    }
+
+    #[test]
+    fn amd_strict_fp_and_shader_opt_keep_safe_fast_fp_and_strip_legacy_mul() {
+        let prev_amd = super::lower::TEST_HOST_AMD.replace(Some(true));
+        let prev_fp = super::lower::TEST_AMD_FAST_FP.replace(None);
+
+        // AMD default: safe 0x19 FAST_FP on, FAST_MUL_LEGACY off.
+        assert!(super::amd_strict_fp());
+        let opts = super::shader_opt();
+        assert_ne!(opts & super::bitcode::opt::FAST_FP, 0);
+        assert_eq!(opts & super::FAST_MUL_LEGACY, 0);
+
+        // AMD with explicit VICTORYX_AMD_FAST_FP=1: full 0x1f + FAST_MUL_LEGACY.
+        super::lower::TEST_AMD_FAST_FP.set(Some(true));
+        assert!(!super::amd_strict_fp());
+        let opts = super::shader_opt();
+        assert_ne!(opts & super::bitcode::opt::FAST_FP, 0);
+        assert_ne!(opts & super::FAST_MUL_LEGACY, 0);
+
+        // AMD with explicit VICTORYX_AMD_FAST_FP=0: strict IEEE rollback.
+        super::lower::TEST_AMD_FAST_FP.set(Some(false));
+        assert!(super::amd_strict_fp());
+        let opts = super::shader_opt();
+        assert_eq!(opts & super::bitcode::opt::FAST_FP, 0);
+        assert_eq!(opts & super::FAST_MUL_LEGACY, 0);
+
+        // Non-AMD default: strict IEEE.
+        super::lower::TEST_HOST_AMD.set(Some(false));
+        super::lower::TEST_AMD_FAST_FP.set(None);
+        assert!(!super::amd_strict_fp());
+        let opts = super::shader_opt();
+        assert_eq!(opts & super::bitcode::opt::FAST_FP, 0);
+        assert_eq!(opts & super::FAST_MUL_LEGACY, 0);
+
+        super::lower::TEST_HOST_AMD.set(prev_amd);
+        super::lower::TEST_AMD_FAST_FP.set(prev_fp);
     }
 }

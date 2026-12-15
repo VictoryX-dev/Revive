@@ -67,7 +67,13 @@ use crate::emit::shader::{
     CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES,
 };
 
+mod amd_branches;
 mod guarded;
+mod pressure;
+mod simplify;
+mod wide;
+use amd_branches::AmdBranches;
+use pressure::{CseScope, DescMode, Key, LicmMode, OptConfig, SinkRematMode};
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -114,6 +120,11 @@ pub const FAST_FP: u32 = 2048;
 /// Recover structured fast-skip branches around expensive private lighting,
 /// shadow, and material cones feeding `Select` ops ([`Module::guard_material_work`]).
 pub const GUARDS: u32 = 4096;
+/// Use the host's plain float multiply for `v_mul_legacy_f32` when operands
+/// are finite and the program has no float class check. Stripped by default on
+/// AMD hosts (`emit::amd_strict_fp()`) to prevent `0 * Inf -> NaN` shadow
+/// artifacts (`VGLALALA/vodka-rdna` `72a4ee1e`, GPL-3.0-or-later).
+pub const FAST_MUL_LEGACY: u32 = 8192;
 /// The most values [`LICM`] moves out of one loop, over every round of
 /// [`Module::optimise`] together.
 const MAX_HOIST_PER_LOOP: usize = 96;
@@ -125,7 +136,7 @@ pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | JUMPS | TA
 /// `FAST_FP` resolution).
 pub const ALL: u32 = MODULE | FIRST;
 /// Every pass bit `VICTORYX_SHADER_OPT` accepts.
-pub const KNOWN: u32 = ALL | JUMPS_ALL | FAST_FP;
+pub const KNOWN: u32 = ALL | JUMPS_ALL | FAST_FP | FAST_MUL_LEGACY;
 
 /// `VICTORYX_EXACT_VIEW_ID` (default on; `0`, `off`, `false` turns it off):
 /// computes exact input-to-output scalar dependency bitmatrices for VS and PS
@@ -141,6 +152,55 @@ pub(crate) fn exact_view_id() -> bool {
 pub(crate) fn wave_uniform_opt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_WAVE_UNIFORM_OPT"))
+}
+
+/// `VICTORYX_ABI_WIDE_LOADS` (default on; `0`, `off` or `false` turns it off):
+/// widens raw SRV loads across non-buffer writes (texture/output stores) and up
+/// to 8-byte holes, fuses computed-offset 16-byte `cbufferLoadLegacy` rows,
+/// deduplicates bindless heap handles, and forwards overlapping raw lanes.
+pub(super) fn abi_wide_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_ABI_WIDE_LOADS"))
+}
+
+/// `VICTORYX_NEXTGEN_CODEGEN` (default on; `0`, `off` or `false` turns it off):
+/// aligned 16-byte tagged-heap raw load widening and exact algebraic/clamp/select
+/// strength reductions.
+pub(super) fn nextgen_codegen() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_NEXTGEN_CODEGEN"))
+}
+
+/// `VICTORYX_GFX_REG_OPT` (default on; `0`, `off` or `false` turns it off):
+/// pixel shader register-pressure relief (excludes bound root handles from live
+/// register counts, sinks stage inputs, delays single-use input casts, and
+/// enables cross-block sinking + remat on high-pressure `Auto` pixel shaders).
+pub(super) fn gfx_reg_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_GFX_REG_OPT"))
+}
+
+/// `VICTORYX_MATERIAL_READS` (default on; `0`, `off` or `false` turns it off):
+/// reuses identical explicit-LOD material SRV reads across single-predecessor
+/// edges within a short write-free window.
+pub(super) fn material_reads_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_MATERIAL_READS"))
+}
+
+/// `VICTORYX_REMATERIALIZE` (default on; `0`, `off` or `false` turns it off):
+/// splits long-lived cheap integer lifetimes in high-pressure blocks.
+pub(super) fn rematerialize_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_REMATERIALIZE"))
+}
+
+/// `VICTORYX_SCHED_LOADS` (default on; `0`, `off` or `false` turns it off):
+/// pulls pure raw SRV and `textureLoad` reads earlier across ALU when register
+/// headroom permits.
+pub(super) fn sched_loads_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_SCHED_LOADS"))
 }
 
 /// What [`Module::wave_uniformity`] proved: the values that are one value
@@ -185,9 +245,9 @@ impl WaveUniform {
 }
 
 /// [`Module::heap_index_kinds`]: the index of a heap handle that is not marked non-uniform.
-const UNIFORM_INDEX: u8 = 1;
+pub(super) const UNIFORM_INDEX: u8 = 1;
 /// [`Module::heap_index_kinds`]: the index of a heap handle marked non-uniform.
-const NON_UNIFORM_INDEX: u8 = 2;
+pub(super) const NON_UNIFORM_INDEX: u8 = 2;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -455,13 +515,67 @@ enum UsageCall {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
-    children: Vec<Vec<usize>>,
-    idom: Vec<usize>,
+pub(super) struct Tree {
+    pub(super) order: Vec<usize>,
+    pub(super) number: Vec<usize>,
+    pub(super) children: Vec<Vec<usize>>,
+    pub(super) idom: Vec<usize>,
+    pub(super) depth: Vec<usize>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
+    pub(super) preds: Vec<Vec<usize>>,
 }
+
+impl Tree {
+    pub(super) fn common(&self, mut a: usize, mut b: usize) -> usize {
+        while a != b {
+            while self.number[a] > self.number[b] {
+                a = self.idom[a];
+            }
+            while self.number[b] > self.number[a] {
+                b = self.idom[b];
+            }
+        }
+        a
+    }
+
+    /// The block dominating a natural loop from outside, for each member
+    /// of that loop. If loops nest, use the outermost one.
+    pub(super) fn loop_preheaders(&self) -> Vec<Option<usize>> {
+        let mut headers = vec![None::<usize>; self.preds.len()];
+        let mut seen = vec![usize::MAX; self.preds.len()];
+        for &header in &self.order[1..] {
+            let mut stack = Vec::new();
+            for &tail in &self.preds[header] {
+                if self.common(header, tail) == header {
+                    stack.push(tail);
+                }
+            }
+            if stack.is_empty() {
+                continue;
+            }
+            stack.push(header);
+            while let Some(b) = stack.pop() {
+                if seen[b] == header {
+                    continue;
+                }
+                seen[b] = header;
+                if headers[b].is_none_or(|old| self.depth[header] < self.depth[old]) {
+                    headers[b] = Some(header);
+                }
+                if b != header {
+                    stack.extend(&self.preds[b]);
+                }
+            }
+        }
+        headers
+            .into_iter()
+            .map(|h| h.map(|h| self.idom[h]))
+            .collect()
+    }
+}
+
+pub(super) type FxHashSet<K> =
+    std::collections::HashSet<K, std::hash::BuildHasherDefault<FxHasher>>;
 
 /// Candidate `dx.op.rawBufferLoad.{i32,f32}` for same-block coalescing.
 struct RawRead {
@@ -561,7 +675,7 @@ enum LegacyGuard {
 }
 
 /// What `v` stands for after the replacements so far.
-fn resolve(repl: &[Option<V>], mut v: V) -> V {
+pub(super) fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
         match repl[i as usize] {
             Some(r) => v = r,
@@ -572,7 +686,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b, _) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -634,28 +748,37 @@ pub(super) fn effect(f: &Func) -> Effect {
 
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one),
-    /// applying any per-shader [`crate::emit::by_hash::OptProfile`] register-pressure tuning.
+    /// applying any per-shader [`crate::emit::by_hash::OptProfile`] register-pressure tuning
+    /// and program-scoped AMD branch workarounds ([`AmdBranches`]).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        use crate::emit::by_hash::OptProfile;
         let profile = crate::emit::by_hash::current_opt_profile();
-        let (eff_passes, max_hoist) = match profile {
-            OptProfile::NoFixed | OptProfile::NoFixedRemat => (passes & !FIXED, MAX_HOIST_PER_LOOP),
-            OptProfile::NoHoist | OptProfile::NoHoistRemat | OptProfile::NoHoistWide => {
-                (passes & !LICM, 0)
-            }
-            OptProfile::Balanced
-            | OptProfile::BalancedRemat
-            | OptProfile::BalancedSinkRemat
-            | OptProfile::BalancedWide
-            | OptProfile::BalancedRematWide
-            | OptProfile::BalancedSinkRematWide => (passes & !FIXED, BALANCED_HOIST_PER_LOOP),
-            OptProfile::Aggressive
-            | OptProfile::AggressiveRemat
-            | OptProfile::AggressiveSinkRemat
-            | OptProfile::AggressiveSinkRematWide => (passes & !(FIXED | LICM), 0),
-            _ => (passes, MAX_HOIST_PER_LOOP),
+        let branches = AmdBranches::for_shader(
+            crate::emit::host_is_amd(),
+            crate::emit::by_hash::current_hash(),
+        );
+        self.optimise_with_profile_and_branches(passes, profile, branches);
+    }
+
+    #[cfg(test)]
+    fn optimise_with_branches(&mut self, passes: u32, branches: AmdBranches) {
+        let profile = crate::emit::by_hash::current_opt_profile();
+        self.optimise_with_profile_and_branches(passes, profile, branches);
+    }
+
+    fn optimise_with_profile_and_branches(
+        &mut self,
+        passes: u32,
+        profile: crate::emit::by_hash::OptProfile,
+        branches: AmdBranches,
+    ) {
+        let cfg = self.opt_config_for(passes, profile);
+        let max_hoist = match cfg.licm {
+            LicmMode::Full => MAX_HOIST_PER_LOOP,
+            LicmMode::CappedHeader12 => BALANCED_HOIST_PER_LOOP,
+            LicmMode::None => 0,
         };
-        if eff_passes & (FOLD | REUSE | FACTS | LOADS | FIXED | LICM) != 0 {
+        let mut ped_search = branches == AmdBranches::Skinning && passes & FACTS != 0;
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | LICM) != 0 {
             // How many values [`LICM`] has moved out of each loop (by its
             // header), over all rounds: the rounds keep the blocks' numbers
             // (only [`Self::tails`], after them, adds blocks).
@@ -664,18 +787,38 @@ impl Module {
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
-                let mut changed = self.merge(eff_passes);
-                // AMD-only repeated-test fold (`VICTORYX_REPEATED_TESTS`).
-                if eff_passes & FACTS != 0 && crate::emit::lower::repeated_tests_enabled() {
+                let mut changed = self.merge(passes, cfg);
+                if passes & LOADS != 0 && abi_wide_loads() {
+                    changed |= self.fuse_cbuffer_rows(cfg.cse == CseScope::AllCrossBlock);
+                }
+                if ped_search && self.fold_ped_search() {
+                    ped_search = false;
+                    changed = true;
+                } else if branches != AmdBranches::Skinning
+                    && passes & FACTS != 0
+                    && crate::emit::lower::repeated_tests_enabled()
+                {
+                    // AMD-only repeated-test fold (`VICTORYX_REPEATED_TESTS`) for programs
+                    // outside `AmdBranches::Skinning` (which uses the join-preserving fold).
                     changed |= self.thread();
                 }
-                if eff_passes & FOLD != 0 {
+                if passes & FOLD != 0 {
+                    changed |= self.simplify_select_trees();
+                    changed |= self.narrow_guarded_selects();
                     changed |= self.retype_float_phis();
                     changed |= self.prune();
-                    changed |= self.branch_on_plain_conditions();
+                    if branches == AmdBranches::Classifier {
+                        changed |= self.branch_on_plain_conditions();
+                    }
                     changed |= self.fold_uniform_wave_reads();
                 }
-                if eff_passes & LICM != 0 && max_hoist > 0 {
+                if passes & LOADS != 0 {
+                    if cfg.wide_shifted_loads {
+                        changed |= self.reassociate_aligned_add_or();
+                    }
+                    changed |= self.coalesce_raw_loads(cfg.wide_shifted_loads);
+                }
+                if passes & LICM != 0 && max_hoist > 0 {
                     changed |= self.hoist_loop_invariants(&mut hoisted, max_hoist);
                 }
                 if !changed {
@@ -683,26 +826,118 @@ impl Module {
                 }
             }
         }
-        if eff_passes & JUMPS != 0 {
+        if passes & FOLD != 0 && !self.blocks.is_empty() && self.fuse_same_cond_diamonds() {
+            self.merge_linear_blocks();
+            self.merge(passes, cfg);
+        }
+        if passes & GUARDS != 0 && !self.blocks.is_empty() {
+            if passes & DEAD != 0 {
+                self.drop_dead();
+            }
+            let mut guards_changed = false;
+            for _ in 0..3 {
+                if !self.remove_guarded_selects() {
+                    break;
+                }
+                guards_changed = true;
+            }
+            if guards_changed {
+                self.merge(passes, cfg);
+            }
+        }
+        if passes & FIXED != 0 && cfg.descriptors != DescMode::None && !self.blocks.is_empty() {
+            self.place_descriptors(cfg.descriptors);
+        }
+        if passes & JUMPS != 0 {
             self.forward();
         }
-        if eff_passes & LOADS != 0 {
-            self.coalesce_raw_reads();
-        }
-        if eff_passes & DEAD != 0 {
+        if passes & DEAD != 0 {
             self.drop_dead();
-            if eff_passes & LOADS != 0 {
-                self.narrow_raw_loads();
-            }
             if self.fast_fp && self.allow_fmad_contract && self.contract_non_strict_fmad() {
                 self.drop_dead();
             }
-            if eff_passes & JUMPS != 0 {
+        }
+        if passes & FOLD != 0 {
+            if nextgen_codegen() && self.simplify_nextgen_idioms() && passes & DEAD != 0 {
+                self.drop_dead();
+            }
+            if self.fast_fp {
+                let mut lmul_changed = false;
+                for _ in 0..3 {
+                    if !self.simplify_legacy_muls() {
+                        break;
+                    }
+                    lmul_changed = true;
+                    if passes & DEAD != 0 {
+                        self.drop_dead();
+                    }
+                }
+                if lmul_changed && passes & GUARDS != 0 && !self.blocks.is_empty() {
+                    let mut extra_guards = false;
+                    for _ in 0..2 {
+                        if !self.remove_guarded_selects() {
+                            break;
+                        }
+                        extra_guards = true;
+                    }
+                    if extra_guards {
+                        self.simplify_select_trees();
+                    }
+                }
+            }
+            self.fold_scaled_integer_guards();
+            if passes & (DEAD | JUMPS) != 0 {
+                self.merge_linear_blocks();
+            }
+        }
+        if passes & LOADS != 0 {
+            if abi_wide_loads() {
+                self.local_heap_values();
+            }
+            self.reassociate_aligned_add_or();
+            self.coalesce_raw_loads(cfg.wide_shifted_loads);
+            self.coalesce_raw_reads();
+            if !self.blocks.is_empty() && material_reads_opt() {
+                self.reuse_material_reads();
+            }
+        }
+        if passes & FOLD != 0 && passes & (REUSE | FIXED) != 0 {
+            self.share_view_shift_bounds();
+            self.merge(passes & (REUSE | FIXED), cfg);
+        }
+        if passes & LOADS != 0 {
+            if abi_wide_loads() && self.forward_raw_lanes() && passes & DEAD != 0 {
+                self.drop_dead();
+            }
+            if passes & DEAD != 0 {
+                self.drop_dead();
+                self.narrow_raw_loads();
+            }
+        }
+        if passes & DEAD != 0 {
+            self.drop_dead();
+            self.dedup_barriers();
+            self.narrow_barrier_modes();
+            if passes & (REUSE | JUMPS) != 0 && !self.blocks.is_empty() {
+                if cfg.sink_remat != SinkRematMode::None {
+                    self.sink_and_rematerialize(cfg.sink_remat);
+                    self.drop_dead();
+                }
+                let (remat, schedule) = (rematerialize_opt(), sched_loads_opt());
+                if remat || schedule {
+                    self.relieve_pressure(remat, schedule);
+                }
+                if self.gfx_reg() {
+                    self.sink_stage_inputs();
+                    self.local_inputs();
+                }
+            }
+            if passes & JUMPS != 0 {
                 self.forward();
             }
         }
         // Last: on the blocks as they are written (a join's size, which blocks are empty).
-        if eff_passes & TAILS != 0 {
+        if passes & TAILS != 0 {
             self.tails();
         }
     }
@@ -910,7 +1145,7 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(super) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -979,14 +1214,30 @@ impl Module {
             }
         }
         let mut children = vec![Vec::new(); n];
+        let mut depth = vec![0usize; n];
         for &b in &order[1..] {
             children[idom[b]].push(b);
+            depth[b] = depth[idom[b]] + 1;
         }
         Tree {
             order,
+            number,
             children,
             idom,
+            depth,
             preds,
+        }
+    }
+
+    pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+        loop {
+            if a == b {
+                return true;
+            }
+            if b == 0 || idom[b] == usize::MAX {
+                return false;
+            }
+            b = idom[b];
         }
     }
 
@@ -1033,7 +1284,7 @@ impl Module {
         }
     }
 
-    fn int_bits(&self, ty: Ty) -> Option<u32> {
+    pub(super) fn int_bits(&self, ty: Ty) -> Option<u32> {
         match self.types[ty.0 as usize] {
             TypeDef::Int(bits) => Some(bits),
             _ => None,
@@ -1750,7 +2001,7 @@ impl Module {
     }
 
     /// If `v` is `xor x, true` (boolean negation), returns `Some(x)`.
-    fn bool_not(&self, v: V) -> Option<V> {
+    pub(super) fn bool_not(&self, v: V) -> Option<V> {
         let V::Inst(xi) = v else { return None };
         let Op::Bin(Bin::Xor, x, y, _) = self.insts[xi as usize].op else {
             return None;
@@ -1762,34 +2013,6 @@ impl Module {
         } else {
             None
         }
-    }
-
-    /// Rewrites `br (xor c, true), a, b` to `br c, b, a`, eliminating the
-    /// negation when dead and working around an AMD `amdxc64` compiler bug on
-    /// the shadow tile classifier (`9991e29feaa26e3e`) where branching on
-    /// `xor (icmp ne 0, phi), true` dropped direct sunlight.
-    /// Ported from `iceboerg00/larp-amd` (`amd-4.7`, GPL-3.0-or-later).
-    fn branch_on_plain_conditions(&mut self) -> bool {
-        let mut changed = false;
-        for b in 0..self.blocks.len() {
-            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
-                continue;
-            };
-            if t == f {
-                continue;
-            }
-            let mut plain = false;
-            while let Some(x) = self.bool_not(c) {
-                c = x;
-                std::mem::swap(&mut t, &mut f);
-                plain = true;
-            }
-            if plain {
-                self.blocks[b].term = Some(Term::CondBr(c, t, f));
-                changed = true;
-            }
-        }
-        changed
     }
 
     /// The constant `x` of the integer type `ty`, kept sign-extended as
@@ -2442,24 +2665,24 @@ impl Module {
         }
     }
 
-    fn op_of(&self, v: V) -> Option<&Op> {
+    pub(super) fn op_of(&self, v: V) -> Option<&Op> {
         let V::Inst(i) = v else { return None };
         Some(&self.insts[i as usize].op)
     }
 
-    fn call_args(&self, v: V, expected: &str) -> Option<&[V]> {
+    pub(super) fn call_args(&self, v: V, expected: &str) -> Option<&[V]> {
         let &Op::Call(f, ref args) = self.op_of(v)? else {
             return None;
         };
         (self.funcs[f as usize].name == expected).then_some(args.as_slice())
     }
 
-    fn undef_value(&self, v: V) -> bool {
+    pub(super) fn undef_value(&self, v: V) -> bool {
         let V::Const(i) = v else { return false };
         matches!(self.consts[i as usize].1, Const::Undef)
     }
 
-    fn binary_i32_operands(&self, op: &Op, opcode: u64) -> Option<(V, V)> {
+    pub(super) fn binary_i32_operands(&self, op: &Op, opcode: u64) -> Option<(V, V)> {
         let Op::Call(f, args) = op else { return None };
         let &[code, a, b] = args.as_slice() else {
             return None;
@@ -2471,7 +2694,7 @@ impl Module {
 
     /// Returns the host-table SRV slot (`SLOT_TABLES`, `SLOT_SHIFTS`, `SLOT_STRIDES`)
     /// when `handle` is an annotated `createHandleFromBinding` of one of those tables.
-    fn host_table_slot(&self, handle: V) -> Option<u8> {
+    pub(super) fn host_table_slot(&self, handle: V) -> Option<u8> {
         let annotated = self.call_args(handle, "dx.op.annotateHandle")?;
         let made = self.call_args(*annotated.get(1)?, "dx.op.createHandleFromBinding")?;
         let V::Const(bind) = *made.get(1)? else {
@@ -2656,7 +2879,7 @@ impl Module {
             .is_some_and(|max| max <= mask(bits))
     }
 
-    fn low_bits_zero(&self, v: V, count: u32, depth: u32) -> bool {
+    pub(super) fn low_bits_zero(&self, v: V, count: u32, depth: u32) -> bool {
         if count == 0 {
             return true;
         }
@@ -2767,14 +2990,14 @@ impl Module {
         self.unsigned_max(v, 32, u32::from(depth)).min(u64::from(u32::MAX)) as u32
     }
 
-    fn umin_limit(&self, op: &Op) -> Option<(V, u64)> {
+    pub(super) fn umin_limit(&self, op: &Op) -> Option<(V, u64)> {
         let (a, b) = self.binary_i32_operands(op, 40)?;
         self.int_k(b)
             .map(|(_, limit)| (a, limit))
             .or_else(|| self.int_k(a).map(|(_, limit)| (b, limit)))
     }
 
-    fn nonwrapping_max_sum(&self, op: &Op) -> Option<V> {
+    pub(super) fn nonwrapping_max_sum(&self, op: &Op) -> Option<V> {
         let (a, b) = self.binary_i32_operands(op, 39)?;
         for (sum, term) in [(a, b), (b, a)] {
             if let Some(&Op::Bin(Bin::Add, x, y, 0)) = self.op_of(sum)
@@ -2791,7 +3014,7 @@ impl Module {
     /// displacement. Only flattens an addition after proving it cannot wrap
     /// around 2^32, and an OR after proving its literal sets only bits that are
     /// zero in the base. Adapted from `skuza-oss/vodka` (`60e4ffd`, GPL-3.0-or-later).
-    fn split_byte_address(&self, at: V, depth: u32, terms: &mut Vec<V>, offset: &mut u32) {
+    pub(super) fn split_byte_address(&self, at: V, depth: u32, terms: &mut Vec<V>, offset: &mut u32) {
         if let Some((32, k)) = self.int_k(at) {
             *offset = offset.wrapping_add(k as u32);
             return;
@@ -2838,7 +3061,7 @@ impl Module {
         terms.push(at);
     }
 
-    fn raw_read_args(&self, v: V) -> Option<(u32, &[V], u32)> {
+    pub(super) fn raw_read_args(&self, v: V) -> Option<(u32, &[V], u32)> {
         let Op::Call(f, args) = self.op_of(v)? else {
             return None;
         };
@@ -3277,7 +3500,7 @@ impl Module {
     }
 
     /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32) -> Effect {
+    pub(super) fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::Cast(..)
@@ -3398,28 +3621,35 @@ impl Module {
     /// the loads' handle's, the same way: one value for both, after a merge of the two, crashes
     /// the same compiler again (22 compute programs of the title on an RX 9070 XT, 25.x
     /// drivers). [`Self::merge`] keeps two such indices apart.
-    fn heap_index_kinds(&self) -> Vec<u8> {
+    pub(super) fn heap_index_kinds(&self) -> Vec<u8> {
         let mut kinds = vec![0u8; self.insts.len()];
-        for inst in &self.insts {
-            let Op::Call(f, args) = &inst.op else { continue };
-            if !self.funcs[*f as usize].name.starts_with("dx.op.createHandleFromHeap") {
-                continue;
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                let Op::Call(f, args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                if !self.funcs[*f as usize]
+                    .name
+                    .starts_with("dx.op.createHandleFromHeap")
+                {
+                    continue;
+                }
+                // (opcode, index, samplerHeap, nonUniformIndex)
+                let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) else {
+                    continue;
+                };
+                kinds[index as usize] |= match self.int_k(flag) {
+                    Some((_, 0)) => UNIFORM_INDEX,
+                    _ => NON_UNIFORM_INDEX,
+                };
             }
-            // (opcode, index, samplerHeap, nonUniformIndex)
-            let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) else {
-                continue;
-            };
-            kinds[index as usize] |= match self.int_k(flag) {
-                Some((_, 0)) => UNIFORM_INDEX,
-                _ => NON_UNIFORM_INDEX,
-            };
         }
         kinds
     }
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    fn merge(&mut self, passes: u32, cfg: OptConfig) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -3438,12 +3668,15 @@ impl Module {
         // block's reads and one for its joins (both cleared with theirs).
         let mut alt_known: FxHashMap<(u32, u8), u32> = FxHashMap::default();
         let mut alt_known_undo: Vec<(u32, u8)> = Vec::new();
+        let mut alt_local: FxHashMap<(u32, u8), u32> = FxHashMap::default();
         let mut alt_read: FxHashMap<(u32, u8), u32> = FxHashMap::default();
         let mut alt_joins: FxHashMap<(u32, u8), u32> = FxHashMap::default();
         let effects = self.effects();
         let tree = self.dominator_tree();
         let fixed = (passes & FIXED != 0)
             .then(|| (!self.stores_to_buffers(&tree.order), self.fixed_funcs()));
+        let regions =
+            (passes & LOADS != 0 && cfg.dom_loads).then(|| self.memory_regions(&tree, &effects));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -3491,6 +3724,9 @@ impl Module {
         // (those of the blocks above it in the tree, and its own so far).
         let mut known = InstSet::default();
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
+        let mut local_known = InstSet::default();
+        let mut known_dom_loads: FxHashMap<Key, V> = FxHashMap::default();
+        let mut dom_loads_undo: Vec<Key> = Vec::new();
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
         let mut facts = Facts::new(self.insts.len());
@@ -3498,15 +3734,18 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(usize, usize, usize, usize),
+            Leave(usize, usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(known_mark, bits_mark, cmp_mark, alt_mark) => {
+                Step::Leave(known_mark, dom_mark, bits_mark, cmp_mark, alt_mark) => {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
+                    }
+                    for key in dom_loads_undo.drain(dom_mark..) {
+                        known_dom_loads.remove(&key);
                     }
                     for key in alt_known_undo.drain(alt_mark..) {
                         alt_known.remove(&key);
@@ -3521,6 +3760,7 @@ impl Module {
                 }
             };
             let known_mark = known_undo.len();
+            let dom_mark = dom_loads_undo.len();
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
             let alt_mark = alt_known_undo.len();
@@ -3542,6 +3782,9 @@ impl Module {
                 },
                 _ => v,
             };
+            let mut region = regions.as_ref().map_or(0, |r| r[b]);
+            local_known.clear();
+            alt_local.clear();
             read.clear();
             alt_read.clear();
             // Two joins of the same values from the same blocks are one.
@@ -3632,8 +3875,69 @@ impl Module {
                     _ => false,
                 };
                 if unchanging {
-                    match known.get_or_insert(&self.insts, &self.types, i) {
-                        Lookup::Hit(first) if !kinds_apart(&index_kinds, i, first) => {
+                    let keep_local = match cfg.cse {
+                        CseScope::AllCrossBlock => false,
+                        CseScope::NoFixedCrossBlock => {
+                            class == Effect::Reads || self.is_host_table_or_extract(i)
+                        }
+                        CseScope::LocalPressureOps => {
+                            class == Effect::Reads || self.is_pressure_local_op(i)
+                        }
+                        CseScope::AllBlockLocal => true,
+                    };
+                    if keep_local {
+                        if let Lookup::Hit(first) =
+                            local_known.get_or_insert(&self.insts, &self.types, i)
+                        {
+                            if !kinds_apart(&index_kinds, i, first) {
+                                if let V::Inst(f) = first {
+                                    index_kinds[f as usize] |= index_kinds[i as usize];
+                                }
+                                repl[i as usize] = Some(first);
+                                changed = true;
+                                continue;
+                            }
+                            let V::Inst(f) = first else { unreachable!() };
+                            let slot = (f, index_kinds[i as usize]);
+                            if let Some(&r) = alt_local.get(&slot) {
+                                repl[i as usize] = Some(V::Inst(r));
+                                changed = true;
+                                continue;
+                            }
+                            alt_local.insert(slot, i);
+                        }
+                    } else {
+                        match known.get_or_insert(&self.insts, &self.types, i) {
+                            Lookup::Hit(first) if !kinds_apart(&index_kinds, i, first) => {
+                                if let V::Inst(f) = first {
+                                    index_kinds[f as usize] |= index_kinds[i as usize];
+                                }
+                                repl[i as usize] = Some(first);
+                                changed = true;
+                                continue;
+                            }
+                            Lookup::Hit(first) => {
+                                // Apart by kind: the first of this kind, if any.
+                                let V::Inst(f) = first else { unreachable!() };
+                                let slot = (f, index_kinds[i as usize]);
+                                if let Some(&r) = alt_known.get(&slot) {
+                                    repl[i as usize] = Some(V::Inst(r));
+                                    changed = true;
+                                    continue;
+                                }
+                                alt_known.insert(slot, i);
+                                alt_known_undo.push(slot);
+                            }
+                            Lookup::Inserted(hash) => known_undo.push((hash, i)),
+                            Lookup::Unkeyable => {}
+                        }
+                    }
+                } else if regions.is_some()
+                    && class == Effect::Reads
+                    && let Some(key) = self.raw_srv_key(i, region)
+                {
+                    if let Some(&first) = known_dom_loads.get(&key) {
+                        if !kinds_apart(&index_kinds, i, first) {
                             if let V::Inst(f) = first {
                                 index_kinds[f as usize] |= index_kinds[i as usize];
                             }
@@ -3641,20 +3945,9 @@ impl Module {
                             changed = true;
                             continue;
                         }
-                        Lookup::Hit(first) => {
-                            // Apart by kind: the first of this kind, if any.
-                            let V::Inst(f) = first else { unreachable!() };
-                            let slot = (f, index_kinds[i as usize]);
-                            if let Some(&r) = alt_known.get(&slot) {
-                                repl[i as usize] = Some(V::Inst(r));
-                                changed = true;
-                                continue;
-                            }
-                            alt_known.insert(slot, i);
-                            alt_known_undo.push(slot);
-                        }
-                        Lookup::Inserted(hash) => known_undo.push((hash, i)),
-                        Lookup::Unkeyable => {}
+                    } else {
+                        known_dom_loads.insert(key.clone(), V::Inst(i));
+                        dom_loads_undo.push(key);
                     }
                 }
                 // Reads of memory, and wave operations (the same lanes run
@@ -3682,6 +3975,7 @@ impl Module {
                     alt_read.insert(slot, i);
                 }
                 if class == Effect::Writes {
+                    region = self.blocks.len() + i as usize;
                     read.clear();
                     alt_read.clear();
                 }
@@ -3693,7 +3987,13 @@ impl Module {
                 let c = if has_bits { known_bit(&facts.bits, c) } else { c };
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(known_mark, bits_mark, cmp_mark, alt_mark));
+            steps.push(Step::Leave(
+                known_mark,
+                dom_mark,
+                bits_mark,
+                cmp_mark,
+                alt_mark,
+            ));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -3701,21 +4001,25 @@ impl Module {
         if !changed {
             return false;
         }
+        self.rewrite_values(&repl);
+        true
+    }
+
+    pub(super) fn rewrite_values(&mut self, repl: &[Option<V>]) {
         // Everything that read a replaced value reads its replacement
         // (joins read values from blocks walked after them).
         for blk in &mut self.blocks {
             blk.phis.retain(|&p| repl[p as usize].is_none());
             if let Some(Term::CondBr(c, t, f)) = blk.term {
-                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                blk.term = Some(Term::CondBr(resolve(repl, c), t, f));
             }
         }
         let (blocks, insts) = (&self.blocks, &mut self.insts);
         for blk in blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
-                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+                map_operands(&mut insts[i as usize].op, |v| resolve(repl, v));
             }
         }
-        true
     }
 
     /// [`FACTS`]: a test made again behind a join. The lowering joins a
@@ -4231,7 +4535,7 @@ impl Module {
     }
 
     /// Whether instruction `i` must stay whatever reads it.
-    fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
+    pub(super) fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
             Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
@@ -4425,11 +4729,15 @@ impl Module {
             used[old - 1]
         });
         let renumber = |v: V| match v {
-            V::Global(g) if used[g as usize] => V::Global(new[g as usize]),
+            V::Global(g) if used.get(g as usize).copied().unwrap_or(false) => {
+                V::Global(new[g as usize])
+            }
             v => v,
         };
-        for inst in &mut self.insts {
-            map_operands(&mut inst.op, renumber);
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut self.insts[i as usize].op, renumber);
+            }
         }
         for md in &mut self.mds {
             if let MdDef::Value(_, v) = md {
@@ -4473,13 +4781,14 @@ impl Module {
             .enumerate()
             .map(|(i, f)| (f.name.clone(), i as u32))
             .collect();
-        // Instructions that left their block keep a stale number: nothing
-        // reads them again.
-        for inst in &mut self.insts {
-            if let Op::Call(f, _) = &mut inst.op
-                && used[*f as usize]
-            {
-                *f = new[*f as usize];
+        // Renumber only instructions still in blocks (detached dead instructions
+        // are never read again and may hold stale function indices from earlier
+        // `drop_unused_functions` passes).
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                if let Op::Call(f, _) = &mut self.insts[i as usize].op {
+                    *f = new[*f as usize];
+                }
             }
         }
         for md in &mut self.mds {
@@ -6922,7 +7231,7 @@ mod wave_and_f16_tests {
         m.call(bf, f_side, vec![c2]);
         m.terminate(bf, Term::Ret);
 
-        m.optimise(ALL);
+        m.optimise_with_branches(ALL, AmdBranches::Classifier);
         assert!(
             matches!(m.blocks[entry].term, Some(Term::CondBr(c, t, f)) if c == cond && t == bf && f == bt),
             "expected flipped CondBr(cond, bf, bt), got {:?}",

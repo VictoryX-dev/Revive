@@ -57,6 +57,75 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
+// Opt-in sun-tile nibble packing for 2f03a2df10503cef (`VICTORYX_SUN_TILE_PACK=1`).
+// Adapted from `skuza-oss/vodka` (GPL-3.0-or-later).
+const SUN_TILE_PACK: &[Code] = &[
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1330,
+        to: 0x1334,
+        words: &[0x8709_8F14], // s_and_b32 s9, s20, 15
+        every_host: true,
+    },
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1354,
+        to: 0x1358,
+        words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
+        every_host: true,
+    },
+];
+
+fn sun_tile_pack() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        sun_tile_requested(std::env::var("VICTORYX_SUN_TILE_PACK").ok().as_deref())
+    })
+}
+
+fn sun_tile_requested(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+// Opt-in A/B for CS_TemporalResolve2_Water (`VICTORYX_WATER_TAPS=1`): reuse s96
+// (half = 1, full = 0) to skip unused projected taps while preserving s74 and
+// the loop back-edge. Adapted from `skuza-oss/vodka` (GPL-3.0-or-later).
+const WATER_TAPS: &[Code] = &[
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x114,
+        to: 0x118,
+        every_host: true,
+        words: &[0x8F59_8160], // s_lshl_b32 s89, s96, 1
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x1d8,
+        to: 0x1dc,
+        every_host: true,
+        words: &[0x9302_594A], // s_mul_i32 s2, s74, s89
+    },
+];
+
+fn water_taps_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORYX_WATER_TAPS").ok().as_deref() == Some("1"))
+}
+
+fn water_tap_rules(
+    len: usize,
+    fnv: u64,
+    enabled: impl Fn() -> bool,
+) -> impl Iterator<Item = &'static Code> {
+    WATER_TAPS
+        .iter()
+        .filter(move |r| r.len == len && r.fnv == fnv && enabled())
+}
+
 /// Shared memory required by replacement code on every host, keyed by the same
 /// `(length, FNV-1a)` as [`CODE`]. The last field is the allocation in bytes.
 /// Ported from `skuza-oss/vodka` / `LarpCity #5225` (GPL-3.0-or-later).
@@ -78,19 +147,39 @@ pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
+/// The rules of [`CODE`], [`SUN_TILE_PACK`], and [`WATER_TAPS`] for a program's GFX10 code as
+/// stored, on this host, in table order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
-    CODE.iter()
-        .filter(|r| r.every_host || super::host_uses_wave32())
-        .filter(move |r| r.len == len && r.fnv == fnv)
+    code_rules_for(code.len(), code_key(code))
 }
 
-/// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
+fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    code_rules_with(len, fnv, sun_tile_pack).chain(water_tap_rules(len, fnv, water_taps_enabled))
+}
+
+fn code_rules_with(
+    len: usize,
+    fnv: u64,
+    sun_pack: impl Fn() -> bool,
+) -> impl Iterator<Item = &'static Code> {
+    let matches = move |r: &&Code| r.len == len && r.fnv == fnv;
+    let sun = SUN_TILE_PACK
+        .iter()
+        .filter(move |r| matches(r) && sun_pack());
+    CODE.iter()
+        .filter(matches)
+        .chain(sun)
+        .filter(|r| r.every_host || super::host_uses_wave32())
+}
+
+/// `code` (a program's GFX10 code as stored) with what active rules replace in that program on
 /// this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
+    apply_code_rules(code, rules);
+}
+
+fn apply_code_rules(code: &mut [u8], rules: impl IntoIterator<Item = &'static Code>) {
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
@@ -711,18 +800,17 @@ fn rule_of_with_paired_shadows(h: u64, paired_shadows: bool) -> Option<Rule> {
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
-/// Digest of the [`CODE`] rules matching a program's GFX10 code `(len, fnv)` on this host;
-/// [`NO_RULES`] when none applies. Runs in nanoseconds without decompressing the container,
-/// allowing the shader cache to validate `CODE` rules on hit against cached `(len, fnv)` metadata.
-pub fn code_rules_digest(len: usize, fnv: u64) -> [u8; 32] {
-    let mut f = Feed(blake3::Hasher::new());
+fn feed_replacements(f: &mut Feed, rules: impl IntoIterator<Item = &'static Code>) -> bool {
     let mut any = false;
-    for rule in CODE
-        .iter()
-        .filter(|r| r.every_host || super::host_uses_wave32())
-        .filter(|r| r.len == len && r.fnv == fnv)
-    {
-        let Code { len, fnv, from, to, words, every_host } = rule;
+    for rule in rules {
+        let Code {
+            len,
+            fnv,
+            from,
+            to,
+            words,
+            every_host,
+        } = rule;
         f.u64(1);
         f.usize(*len);
         f.u64(*fnv);
@@ -732,12 +820,30 @@ pub fn code_rules_digest(len: usize, fnv: u64) -> [u8; 32] {
         f.bool(*every_host);
         any = true;
     }
+    any
+}
+
+fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
+    let mut any = feed_replacements(f, code_rules_for(len, fnv));
     if let Some(bytes) = lds_rule(len, fnv) {
         f.u64(10);
         f.u32(bytes);
         any = true;
     }
-    if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+    any
+}
+
+/// Digest of the [`CODE`], [`SUN_TILE_PACK`], and [`WATER_TAPS`] rules matching a program's
+/// GFX10 code `(len, fnv)` on this host; [`NO_RULES`] when none applies. Runs in nanoseconds
+/// without decompressing the container, allowing the shader cache to validate `CODE` rules on
+/// hit against cached `(len, fnv)` metadata.
+pub fn code_rules_digest(len: usize, fnv: u64) -> [u8; 32] {
+    let mut f = Feed(blake3::Hasher::new());
+    if feed_code(&mut f, len, fnv) {
+        *f.0.finalize().as_bytes()
+    } else {
+        NO_RULES
+    }
 }
 
 /// Digest of all container-keyed rules (tags 2..=7: [`TABLE`], [`WHOLE`], lowering lists,
@@ -858,29 +964,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         return NO_RULES;
     };
     let mut f = Feed(blake3::Hasher::new());
-    let mut any = false;
-    // [`CODE`], by the code of the program `translate` builds from
-    // (`NativeProgram::patched_code`), on this host
-    let program = super::translated_program(&c).ok();
-    for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
-        let Code { len, fnv, from, to, words, every_host } = rule;
-        f.u64(1);
-        f.usize(*len);
-        f.u64(*fnv);
-        f.usize(*from);
-        f.usize(*to);
-        f.list(words, |f, &w| f.u32(w));
-        f.bool(*every_host);
-        any = true;
-    }
-    if let Some(bytes) = program
-        .as_ref()
-        .and_then(|p| lds_rule(p.code.len(), code_key(&p.code)))
-    {
-        f.u64(10);
-        f.u32(bytes);
-        any = true;
-    }
+    // [`CODE`] / [`SUN_TILE_PACK`] / [`WATER_TAPS`], by the code of the program `translate`
+    // builds from (`NativeProgram::patched_code`), on this host.
+    let mut any = super::translated_program(&c)
+        .is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
     any |= feed_static_rules(&c, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
@@ -1059,5 +1146,58 @@ mod tests {
             Some(&OptProfile::Aggressive)
         );
         assert_eq!(parsed.wildcard, Some(OptProfile::Standard));
+    }
+
+    #[test]
+    fn sun_tile_pack_and_water_taps_gate_and_key_correctly() {
+        const SUN_LEN: usize = 7424;
+        const SUN_FNV: u64 = 0x7c6d_ae8c_1b0c_607b;
+        const SUN_EDITS: [(usize, u32); 2] = [(0x1330, 0x8709_8F14), (0x1354, 0x98AE_0809)];
+
+        assert!(sun_tile_requested(Some("1")));
+        for value in [None, Some(""), Some("0"), Some("true"), Some("on"), Some(" 1 ")] {
+            assert!(!sun_tile_requested(value));
+        }
+
+        let mut code = vec![0xa5; SUN_LEN];
+        code[0x1330..0x1334].copy_from_slice(&0x8F09_8414u32.to_le_bytes());
+        code[0x1354..0x1358].copy_from_slice(&0x882E_0908u32.to_le_bytes());
+        let mut expected = code.clone();
+        apply_code_rules(&mut code, code_rules_with(SUN_LEN, SUN_FNV, || false));
+        assert_eq!(code, expected);
+        for (at, word) in SUN_EDITS {
+            expected[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        apply_code_rules(&mut code, code_rules_with(SUN_LEN, SUN_FNV, || true));
+        assert_eq!(code, expected);
+        for ((at, _), text) in SUN_EDITS
+            .into_iter()
+            .zip(["s_and_b32 s9, s20, 15", "s_lshl4_add_u32 s46, s9, s8"])
+        {
+            let mut bytes = code[at..at + 4].to_vec();
+            bytes.extend(0xBF81_0000u32.to_le_bytes()); // s_endpgm
+            let insts = crate::gfx10::decode(&bytes).unwrap();
+            assert_eq!(insts.len(), 2);
+            for wave64 in [false, true] {
+                assert_eq!(insts[0].text(wave64), text);
+            }
+        }
+
+        // Verify WATER_TAPS matches CS_TemporalResolve2_Water only when enabled.
+        const WATER_LEN: usize = 78528;
+        const WATER_FNV: u64 = 0x50dd_1599_dd20_8467;
+        assert_eq!(water_tap_rules(WATER_LEN, WATER_FNV, || false).count(), 0);
+        assert_eq!(water_tap_rules(WATER_LEN, WATER_FNV, || true).count(), 2);
+
+        // Verify the 3 newly added IDLE_LDS_READS entries are present.
+        for h in [0xeb9a057a81d18c42u64, 0x34992f2b65a789a5, 0x67353810417f6c19] {
+            assert!(idle_lds_reads_of(h), "missing IDLE_LDS_READS: {h:016x}");
+        }
+        // Verify the 3 newly added CODE rules match their `(len, fnv)` keys.
+        assert_eq!(code_rules_with(29632, 0x40c3_10aa_bce1_82f4, || false).count(), 2);
+        assert_eq!(code_rules_with(32896, 0x342a_9848_c7dc_1377, || false).count(), 2);
+        assert!(CODE.iter().filter(|r| r.len == 2112 && r.fnv == 0x377a_8d97_4fb8_631f).count() == 2);
+        assert!(crate::SWITCHES.contains(&"VICTORYX_SUN_TILE_PACK"));
+        assert!(crate::SWITCHES.contains(&"VICTORYX_WATER_TAPS"));
     }
 }

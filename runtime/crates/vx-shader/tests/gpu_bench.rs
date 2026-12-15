@@ -1438,22 +1438,31 @@ fn bench_0908c3a8_cloud_density_gpu() {
 }
 
 /// Benchmarks real D3D12 compute PSO compilation time (`CreateComputePipelineState`)
-/// across all 9 newly ported compute replacement shaders (vs baseline translated DXIL
-/// when `VX_BENCH_BASELINE_DIR` is set).
+/// across ported compute replacement shaders (using sidecar-promoted root signatures
+/// where `.cbvs`/`.srvs`/`.tsrvs`/`.tuavs` exist, and comparing vs baseline translated
+/// DXIL when `VX_BENCH_BASELINE_DIR` is set).
 #[test]
 #[ignore]
 fn bench_ported_compute_pso_compile_gpu() {
     let ctx = GpuCtx::new();
     println!("GPU: {}", ctx.adapter_name);
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let replace_dir = manifest
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("shaders")
+        .join("replace");
 
-    // (hash, user_data_dwords, root_srvs_space1, static_samplers)
+    // (hash, user_data_dwords, fallback_root_srvs_space1, static_samplers)
     let cases: &[(&str, u32, &[u32], u32)] = &[
         ("0908c3a85098c08c", 8, &[128, 252], 2),
         ("b1317a69b11072be", 12, &[252], 0),
-        ("2dc364df5d3278b8", 16, &[128, 129, 130, 131, 252, 253, 254], 6),
-        ("940c2635dc1312f4", 16, &[128, 129, 130, 131, 252, 253, 254], 6),
-        ("34fb51b8a0312e82", 16, &[128, 129, 130, 131, 252, 253, 254], 6),
-        ("f0c91b4d2578f5bf", 16, &[128, 129, 130, 131, 132, 252, 253, 254], 6),
+        ("2dc364df5d3278b8", 8, &[128, 129, 130, 131, 252, 253, 254], 2),
+        ("940c2635dc1312f4", 8, &[128, 129, 130, 131, 252, 253, 254], 2),
+        ("34fb51b8a0312e82", 8, &[128, 129, 130, 131, 252, 253, 254], 2),
+        ("f0c91b4d2578f5bf", 8, &[128, 129, 130, 131, 132, 252, 253, 254], 1),
         ("6697dff15287e544", 16, &[128, 129, 130, 131, 252, 253, 254], 6),
         ("e71c92f2a86c8760", 16, &[128, 129, 130, 131, 252, 253, 254], 6),
     ];
@@ -1463,13 +1472,39 @@ fn bench_ported_compute_pso_compile_gpu() {
     let mut base_count = 0usize;
 
     for &(hash, ud, srvs, samps) in cases {
-        let root = make_root_sig(&ctx.device, ud, srvs, samps);
-        let rep = std::fs::read(replace_dxil_path(hash)).expect("read rep");
-        let (_pso_rep, rep_ms) = make_compute_pso(&ctx.device, &root, &rep);
+        let cbvs = parse_sidecar_regs(&replace_dir.join(format!("{hash}.compute.cbvs")), false);
+        let sidecar_srvs =
+            parse_sidecar_regs(&replace_dir.join(format!("{hash}.compute.srvs")), true);
+        let tsrvs = parse_sidecar_regs(&replace_dir.join(format!("{hash}.compute.tsrvs")), false);
+        let tuavs = parse_sidecar_regs(&replace_dir.join(format!("{hash}.compute.tuavs")), false);
+        let has_sidecars = !cbvs.is_empty()
+            || !sidecar_srvs.is_empty()
+            || !tsrvs.is_empty()
+            || !tuavs.is_empty();
+        let root_rep = if has_sidecars {
+            let tsrvs_n = tsrvs.iter().copied().max().map_or(0, |m| m + 1);
+            let tuavs_n = tuavs.iter().copied().max().map_or(0, |m| m + 1);
+            make_promoted_compute_root_sig(
+                &ctx.device,
+                ud,
+                &cbvs,
+                &sidecar_srvs,
+                tsrvs_n,
+                tuavs_n,
+                true,
+                false,
+                samps,
+            )
+        } else {
+            make_root_sig(&ctx.device, ud, srvs, samps)
+        };
+        let rep = compile_replace_hlsl(hash, 1_000_000);
+        let (_pso_rep, rep_ms) = make_compute_pso(&ctx.device, &root_rep, &rep);
         total_rep_ms += rep_ms;
         if let Some(base_path) = baseline_dxil_path(hash) {
+            let root_base = make_root_sig(&ctx.device, ud, srvs, samps);
             let base = std::fs::read(base_path).expect("read base");
-            let (_pso_base, base_ms) = make_compute_pso(&ctx.device, &root, &base);
+            let (_pso_base, base_ms) = make_compute_pso(&ctx.device, &root_base, &base);
             total_base_ms += base_ms;
             base_count += 1;
             println!(

@@ -148,10 +148,15 @@ pub(crate) mod fmf {
     /// `AllowReciprocal` (`arcp`): permits lowering `1.0 / x` to hardware `rcp(x)`
     /// without assuming inputs are non-NaN/non-Inf or ignoring signed zeros.
     pub const ARCP: u8 = 1 << 4;
-    /// Full LLVM 3.7 `fast` (`UnsafeAlgebra | nnan | ninf | nsz | arcp`): emitted
-    /// selectively on non-strict `f32` `Add`/`Sub`/`Mul` when AMD RDNA 4 fast-FP is
-    /// enabled (`VICTORYX_AMD_FAST_FP`; ported from `VGLALALA/vodka-rdna` `c9d5ed1f`,
+    /// NaN/Inf-safe fast-math flags (`UnsafeAlgebra | nsz | arcp` = `0x19`):
+    /// strips `nnan` (`0x02`) and `ninf` (`0x04`) on AMD hosts (`amd_strict_fp()`)
+    /// so `amdxc64.dll` keeps NaN/Inf guards intact and never propagates black
+    /// shadow blocks through indirect lighting (`VGLALALA/vodka-rdna` `72a4ee1e`,
     /// GPL-3.0-or-later).
+    pub const SAFE_FAST: u8 = 0x19;
+    /// Full LLVM 3.7 `fast` (`UnsafeAlgebra | nnan | ninf | nsz | arcp` = `0x1f`):
+    /// emitted on non-strict `f32` `Add`/`Sub`/`Mul` when full fast-FP is
+    /// explicitly enabled (`VICTORYX_AMD_FAST_FP=1`).
     pub const FAST: u8 = 0x1f;
 }
 
@@ -1573,6 +1578,11 @@ impl Module {
         self.blocks.len()
     }
 
+    /// Number of instructions emitted into the module so far.
+    pub fn inst_count(&self) -> usize {
+        self.insts.len()
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
@@ -2681,7 +2691,12 @@ impl Module {
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                             && matches!(op, Bin::Add | Bin::Sub | Bin::Mul)
                         {
-                            u64::from(*fmf | fmf::FAST)
+                            let base = if super::amd_strict_fp() {
+                                fmf::SAFE_FAST
+                            } else {
+                                fmf::FAST
+                            };
+                            u64::from(*fmf | base)
                         } else {
                             u64::from(*fmf)
                         };

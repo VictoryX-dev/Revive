@@ -565,6 +565,8 @@ struct Fixed<'a> {
     /// `s_barrier` sites that can actually synchronize a prior UAV write with a
     /// subsequent memory read/write/atomic along CFG paths (including loops).
     uav_barriers: HashSet<Site>,
+    /// Whether the program contains any `v_cmp_class_*` float-class check.
+    has_class_check: bool,
 }
 
 impl<'a> Fixed<'a> {
@@ -628,6 +630,11 @@ impl<'a> Fixed<'a> {
             left: if crate::ir::gone_on() { left } else { Vec::new() },
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             uav_barriers: analyze_uav_barriers(p),
+            has_class_check: p
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| i.name().starts_with("v_cmp_class_")),
         }
     }
 
@@ -1043,6 +1050,10 @@ struct Lower<'a> {
     /// [`need`]; checked after lowering all blocks (before `self.s.finish()`) so every split-join
     /// site in the program is collected in a single pass.
     split_join_needed: std::cell::Cell<bool>,
+    /// Whether the program contains any `v_cmp_class_*` float-class check.
+    has_class_check: bool,
+    /// `VICTORYX_F16_NATIVE`: narrowings emitted during this lowering attempt.
+    f16_sites: super::f16native::Sites,
     /// With `exchange` and `by_hash::ALIKE`: what every lane of the console wave holds
     /// alike and where the wave stands together ([`super::alike`]), instead of `uniform`.
     alike: Option<super::alike::Alike>,
@@ -4256,6 +4267,8 @@ impl<'a> Lower<'a> {
             whole_blocks: &fixed.whole_blocks,
             joined_alike_memo: std::cell::RefCell::new(HashMap::default()),
             split_join_needed: std::cell::Cell::new(false),
+            has_class_check: fixed.has_class_check,
+            f16_sites: super::f16native::Sites::default(),
             alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
             lane_batch: HashMap::default(),
@@ -4852,7 +4865,7 @@ impl<'a> Lower<'a> {
         };
         let (fa, fb) = (wide(self, a), wide(self, b));
         let f = self.s.m.bin(c, Bin::Add, fa, fb);
-        self.f16_narrow(f)
+        self.f16_narrow(f, "v_add_f16", false)
     }
 
     /// `WaveActiveSum` of 16-bit floats (`x`: each lane's term in its low half, +0 in the
@@ -5271,6 +5284,7 @@ impl<'a> Lower<'a> {
             let dxil = self.s.finish_with(inspect_tables);
             #[cfg(not(test))]
             let dxil = self.s.finish();
+            super::f16native::attempt(&dxil, std::mem::take(&mut self.f16_sites));
             dxil
         };
         #[cfg(test)]
@@ -6635,6 +6649,11 @@ impl<'a> Lower<'a> {
         )
     }
 
+    #[inline]
+    fn fast_fp(&self) -> bool {
+        super::shader_opt() & super::bitcode::opt::FAST_FP != 0
+    }
+
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero.
@@ -6651,7 +6670,7 @@ impl<'a> Lower<'a> {
                 .float_bits(v)
                 .is_some_and(|bits| (bits & 0x7FFF_FFFF) != 0)
         };
-        if host_is_amd() || nonzero(a) || nonzero(b) {
+        if self.fast_fp() || host_is_amd() || nonzero(a) || nonzero(b) {
             return r;
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -6794,9 +6813,9 @@ impl<'a> Lower<'a> {
     // shortcut: rounding toward +-infinity, or a mode not known at this point (paths that
     // set it differently join, or a write of a register), rounds to nearest even; the
     // title has neither.
-    fn f16_narrow(&mut self, f: V) -> V {
+    fn f16_narrow(&mut self, f: V, kind: &str, exact: bool) -> V {
         let rtz = self.mode16 == Some(3);
-        self.f16_bits(f, rtz)
+        self.f16_bits(f, rtz, kind, exact)
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
@@ -6827,8 +6846,12 @@ impl<'a> Lower<'a> {
         self.s.op(self.cur, "unary.f16", Attr::ReadNone, f16t, op, &[h])
     }
 
-    fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+    fn f16_bits(&mut self, f: V, rtz: bool, kind: &str, exact: bool) -> V {
+        use super::f16native::{F16Native, f16_native};
         let c = self.cur;
+        let mode = f16_native();
+        let before = self.s.m.inst_count();
+        let live = mode == F16Native::Live;
         // For RTZ (`v_cvt_pkrtz_f16_f32` and `mode16 == Some(3)`): on Windows
         // D3D12 hosts, hardware `dx.op.legacyF32ToF16` rounds toward zero in 1
         // instruction (`v_cvt_f16_f32`), differing from RDNA2 only on finite
@@ -6837,7 +6860,7 @@ impl<'a> Lower<'a> {
         // by 1 (`0x7C00 -> 0x7BFF`, `0xFC00 -> 0xFBFF`) preserves exact RDNA2
         // HDR saturation (preventing `+Inf` bloom artifacts) in ~8 ops instead
         // of ~36 scalar integer bit-twiddling ops.
-        if rtz {
+        let r = if rtz && live {
             let i32t = self.s.t.i32;
             let h = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
             let x = self.as_int(f);
@@ -6852,16 +6875,14 @@ impl<'a> Lower<'a> {
             let finite_over = self.s.m.bin(c, Bin::And, is_finite, is_h_inf);
             let one = self.s.m.i32(1);
             let sat = self.s.m.bin(c, Bin::Sub, h, one);
-            return self.s.m.select(c, finite_over, sat, h);
-        }
-        // RNE (`rtz == false`): native SM 6.2 `fptrunc` on NVIDIA hardware only.
-        // Measured on AMD RX 9070 XT (RDNA 4, `amdxc64.dll`): DXIL `fptrunc float -> half`
-        // lowers with RTZ rounding (rounding `1.0 + 0.5ulp+1` down and clamping `65520`
-        // to `0x7bff` instead of `+Inf`), whereas native `half` arithmetic (`v_add_f16`,
-        // `v_sub_f16`, `v_mul_f16`, `v_pk_*_f16`) is 100% bit-exact IEEE RNE (~2.34x faster).
-        // Keeping AMD on `f16_bits_carry_free_rne` below preserves 100% bit-exact RNE
-        // conversions while unlocking native `half` ALU on RDNA 4.
-        if host_uses_native_f16() && !host_is_amd() {
+            self.s.m.select(c, finite_over, sat, h)
+        } else if !rtz && host_uses_native_f16() && !host_is_amd() {
+            // RNE (`rtz == false`): native SM 6.2 `fptrunc` on NVIDIA hardware only.
+            // Measured on AMD RX 9070 XT (RDNA 4, `amdxc64.dll`): DXIL `fptrunc float -> half`
+            // lowers with RTZ rounding, whereas native `half` arithmetic (`v_add_f16`,
+            // `v_sub_f16`, `v_mul_f16`, `v_pk_*_f16`) is 100% bit-exact IEEE RNE (~2.34x faster).
+            // Keeping AMD on `f16_bits_carry_free_rne` below preserves 100% bit-exact RNE
+            // conversions while unlocking native `half` ALU on RDNA 4.
             let x = self.as_int(f);
             let k = |l: &mut Self, v: u32| l.s.m.i32(v);
             let (k13, k16) = (k(self, 13), k(self, 16));
@@ -6883,18 +6904,30 @@ impl<'a> Lower<'a> {
             let payload = self.s.m.bin(c, Bin::And, payload, low10);
             let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
             let nan = self.s.m.bin(c, Bin::Or, nan, sign);
-            return self.s.m.select(c, is_nan, nan, r);
+            self.s.m.select(c, is_nan, nan, r)
+        } else if !rtz && live && f16_carry_free() {
+            // RNE (`rtz == false`): on AMD GPUs, round |f| to exact f16 precision in
+            // f32 and hand the already-exact half/inf/NaN to `legacyF32ToF16` (~10
+            // instructions instead of ~45, carry-free to avoid AMD SDWA carry-chain
+            // fusion bugs). Off by default on NVIDIA (keeps the short exact path below).
+            self.f16_bits_carry_free_rne(f)
+        } else if live {
+            self.f16_short(f, rtz, exact)
+        } else {
+            self.f16_emulated(f, rtz)
+        };
+        if mode != F16Native::Off {
+            let ops = (self.s.m.inst_count() - before) as u64;
+            self.f16_sites.add(kind, exact, rtz, live, ops);
         }
-        // RNE (`rtz == false`): on AMD GPUs, round |f| to exact f16 precision in
-        // f32 and hand the already-exact half/inf/NaN to `legacyF32ToF16` (~10
-        // instructions instead of ~45, carry-free to avoid AMD SDWA carry-chain
-        // fusion bugs). Off by default on NVIDIA (keeps the short exact path below).
-        if f16_carry_free() {
-            return self.f16_bits_carry_free_rne(f);
-        }
-        // Fallback when neither native f16 nor carry-free RNE is active: exact
-        // short f32->f16 RNE using `Round_ne(|x| * 2^24)` for subnormals (~22 ops
-        // instead of 43-op bitwise denormal shifting; adapted from skuza-oss/vodka).
+        r
+    }
+
+    /// Exact short f32-to-f16 narrowing (`VICTORYX_F16_NATIVE=1`, default):
+    /// 19 ops when `exact` (operand is already a half/inf/NaN), 22-24 ops
+    /// otherwise. Ported from `skuza-oss/vodka` (GPL-3.0-or-later).
+    fn f16_short(&mut self, f: V, rtz: bool, exact: bool) -> V {
+        let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16) = (k(self, 13), k(self, 16));
@@ -6903,32 +6936,120 @@ impl<'a> Lower<'a> {
         let sign = self.s.m.bin(c, Bin::And, t, m);
         let m = k(self, 0x7FFF_FFFF);
         let a = self.s.m.bin(c, Bin::And, x, m);
-        // Normal halves: the exponent rebased, the mantissa rounded to nearest even.
+        // Normal halves: the exponent rebased, the mantissa rounded (not for exact ones).
         let bias = k(self, 0x3800_0000);
         let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
-        let one = k(self, 1);
-        let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
-        let lsb = self.s.m.bin(c, Bin::And, lsb, one);
-        let half = k(self, 0xFFF);
-        let up = self.s.m.bin(c, Bin::Add, rebased, half);
-        let up = self.s.m.bin(c, Bin::Add, up, lsb);
-        let normal = self.s.m.bin(c, Bin::LShr, up, k13);
+        let normal = if exact || rtz {
+            self.s.m.bin(c, Bin::LShr, rebased, k13)
+        } else {
+            let one = k(self, 1);
+            let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
+            let lsb = self.s.m.bin(c, Bin::And, lsb, one);
+            let half = k(self, 0xFFF);
+            let up = self.s.m.bin(c, Bin::Add, rebased, half);
+            let up = self.s.m.bin(c, Bin::Add, up, lsb);
+            self.s.m.bin(c, Bin::LShr, up, k13)
+        };
         let inf = k(self, 0x7C00);
         let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
-        let normal = self.s.m.select(c, over, inf, normal);
+        let infinity = k(self, 0x7F80_0000);
+        let normal = if rtz && !exact {
+            let big = k(self, 0x7BFF);
+            let normal = self.s.m.select(c, over, big, normal);
+            let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
+            self.s.m.select(c, is_inf, inf, normal)
+        } else {
+            self.s.m.select(c, over, inf, normal)
+        };
         // Below the smallest normal half: |x| * 2^24 (exact exponent add), rounded
-        // to nearest even integer via DXIL Round_ne (op 26), gives the half's bits;
-        // f32 denormals map to 0.
+        // to integer via Round_z / Round_ne (omitted for exact inputs).
         let scale = k(self, 0x0C00_0000);
         let scaled = self.s.m.bin(c, Bin::Add, a, scale);
         let scaled = self.as_float(scaled);
-        let scaled = self.unary(26, scaled);
+        let scaled = if exact {
+            scaled
+        } else {
+            self.unary(if rtz { 29 } else { 26 }, scaled)
+        };
         let den = self.s.m.cast(c, Cast::FpToUi, scaled, self.s.t.i32);
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
         let r = self.s.m.select(c, small, den, normal);
         // NaN: keep the top of its payload, quieted (matching RDNA2).
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let r = self.s.m.select(c, is_nan, nan, r);
+        self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// Reference 43-op bitwise f32-to-f16 emulation (`VICTORYX_F16_NATIVE=0` or `report`).
+    fn f16_emulated(&mut self, f: V, rtz: bool) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let bias = k(self, 0x3800_0000);
+        let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
+        let normal = if rtz {
+            self.s.m.bin(c, Bin::LShr, rebased, k13)
+        } else {
+            let one = k(self, 1);
+            let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
+            let lsb = self.s.m.bin(c, Bin::And, lsb, one);
+            let half = k(self, 0xFFF);
+            let up = self.s.m.bin(c, Bin::Add, rebased, half);
+            let up = self.s.m.bin(c, Bin::Add, up, lsb);
+            self.s.m.bin(c, Bin::LShr, up, k13)
+        };
+        let (inf, big) = (k(self, 0x7C00), k(self, if rtz { 0x7BFF } else { 0x7C00 }));
+        let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
+        let normal = self.s.m.select(c, over, big, normal);
         let infinity = k(self, 0x7F80_0000);
+        let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
+        let normal = self.s.m.select(c, is_inf, inf, normal);
+        // Subnormals: variable shift with sticky bit and ties-to-even rounding.
+        let k23 = k(self, 23);
+        let e = self.s.m.bin(c, Bin::LShr, a, k23);
+        let k126 = k(self, 126);
+        let s = self.s.m.bin(c, Bin::Sub, k126, e);
+        let too_big = self.s.m.cmp(c, pred::IUGT, s, k31);
+        let s = self.s.m.select(c, too_big, k31, s);
+        let frac_mask = k(self, 0x7F_FFFF);
+        let hidden = k(self, 0x80_0000);
+        let frac = self.s.m.bin(c, Bin::And, a, frac_mask);
+        let mant = self.s.m.bin(c, Bin::Or, frac, hidden);
+        let zero = k(self, 0);
+        let is_sub = self.s.m.cmp(c, pred::EQ, e, zero);
+        let mant = self.s.m.select(c, is_sub, zero, mant);
+        let q = self.s.m.bin(c, Bin::LShr, mant, s);
+        let den = if rtz {
+            q
+        } else {
+            let one = k(self, 1);
+            let s1 = self.s.m.bin(c, Bin::Sub, s, one);
+            let half = self.s.m.bin(c, Bin::LShr, mant, s1);
+            let half = self.s.m.bin(c, Bin::And, half, one);
+            let bit = self.s.m.bin(c, Bin::Shl, one, s1);
+            let below = self.s.m.bin(c, Bin::Sub, bit, one);
+            let rem = self.s.m.bin(c, Bin::And, mant, below);
+            let has_rem = self.s.m.cmp(c, pred::NE, rem, zero);
+            let rest = self.s.m.cast(c, Cast::ZExt, has_rem, self.s.t.i32);
+            let lsb = self.s.m.bin(c, Bin::And, q, one);
+            let tie = self.s.m.bin(c, Bin::Or, rest, lsb);
+            let up = self.s.m.bin(c, Bin::And, half, tie);
+            self.s.m.bin(c, Bin::Add, q, up)
+        };
+        let min_normal = k(self, 0x3880_0000);
+        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
+        let r = self.s.m.select(c, small, den, normal);
         let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
         let payload = self.s.m.bin(c, Bin::LShr, a, k13);
         let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
@@ -7105,9 +7226,14 @@ impl<'a> Lower<'a> {
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
-        let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
+        if self.fast_fp() {
+            let k = self.s.m.f32(TWO_PI.to_bits());
+            let angle = self.s.m.bin(c, Bin::Mul, part, k);
+            return self.unary(if cosine { 12 } else { 13 }, angle);
+        }
+        let zero = self.s.m.f32(0);
         let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
         let part = self.s.m.select(c, is_zero, x, part);
         let k = self.s.m.f32(TWO_PI.to_bits());
@@ -7146,6 +7272,15 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
+        }
+        // `FAST_MUL_LEGACY` is stripped by default on AMD (`amd_strict_fp()`)
+        // to keep `0 * Inf == 0` exact and avoid black shadow patches.
+        if super::shader_opt() & super::FAST_MUL_LEGACY != 0
+            && !self.has_class_check
+            && !self.s.m.may_be_non_finite(a, 3)
+            && !self.s.m.may_be_non_finite(b, 3)
+        {
+            return self.s.m.bin(c, Bin::Mul, a, b);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
@@ -11279,10 +11414,15 @@ impl<'a> Lower<'a> {
         // never enter it, as [`super::widen`] says)
         let wave = if self.x.native.wave64 { 64 } else { 32 };
         let whole = self.whole_blocks();
+        // Not on an AMD host: AMD's D3D12 shader compiler (`amdxc64.dll`) crashes or
+        // faults on the widened form (RX 9070 XT); keeping the handle non-uniform per
+        // lane avoids compiler crashes and world-entry device removals
+        // (`VGLALALA/vodka-rdna` `e48536b`, GPL-3.0-or-later).
         let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
+            && !host_is_amd()
             && whole.is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);
@@ -14311,7 +14451,7 @@ impl<'a> Lower<'a> {
                     Some(Ok(o)) => o,
                     _ => self.s.m.i32(0),
                 };
-                let h = self.f16_narrow(r);
+                let h = self.f16_narrow(r, name, false);
                 let (keep, h) = if name == "v_fma_mixhi_f16" {
                     let k16 = self.s.m.i32(16);
                     (0xFFFF, self.s.m.bin(c, Bin::Shl, h, k16))
@@ -14327,8 +14467,8 @@ impl<'a> Lower<'a> {
             "v_cvt_pkrtz_f16_f32" => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
                 // (toward zero whatever MODE says)
-                let lo = self.f16_bits(a, true);
-                let hi = self.f16_bits(bb, true);
+                let lo = self.f16_bits(a, true, name, false);
+                let hi = self.f16_bits(bb, true, name, false);
                 let sh = self.s.m.i32(16);
                 let hi = self.s.m.bin(c, Bin::Shl, hi, sh);
                 let r = self.s.m.bin(c, Bin::Or, lo, hi);
@@ -14338,7 +14478,7 @@ impl<'a> Lower<'a> {
                 // Rounded as MODE says (nearest even by default) into the low half
                 // ([`Self::f16_narrow`]).
                 let a = f(self, 0)?;
-                let r = self.f16_narrow(a);
+                let r = self.f16_narrow(a, name, false);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 16-bit result outside a VGPR");
                 };
@@ -15073,8 +15213,10 @@ impl<'a> Lower<'a> {
             if v.clamp {
                 f = l.unary(7, f);
             }
-            // Rounded as MODE says ([`Self::f16_narrow`]).
-            let h = l.f16_narrow(f);
+            // Rounded as MODE says ([`Self::f16_narrow`]); operations whose result is already a
+            // half (no output modifier) need no rounding.
+            let exact = v.omod == 0 && super::f16native::EXACT_KINDS.contains(&name);
+            let h = l.f16_narrow(f, name, exact);
             l.write_half(inst, h, guard)
         };
         // Keep the f32 path whenever `v.omod != 0` so output-modifier scaling
@@ -15467,7 +15609,9 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     f = self.unary(7, f);
                 }
-                self.f16_narrow(f)
+                let kind = format!("v_pk_{op}");
+                let exact = super::f16native::EXACT_KINDS.contains(&kind.as_str());
+                self.f16_narrow(f, &kind, exact)
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
@@ -16238,7 +16382,7 @@ impl<'a> Lower<'a> {
                         None => Ok(None),
                     }
                 };
-                let to_f16 = |l: &mut Self, f: V| l.f16_narrow(f);
+                let to_f16 = |l: &mut Self, f: V| l.f16_narrow(f, "v_interp_f16", false);
                 let h = 2 * attribute.channel + u8::from(attribute.high);
                 let c = self.cur;
                 if name == "v_interp_p1ll_f16" {
@@ -17236,7 +17380,7 @@ impl<'a> Lower<'a> {
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats, rounded to nearest even by
                 // the memory unit (not by MODE, untested); integer formats would keep 16 bits.
-                self.f16_bits(x, false)
+                self.f16_bits(x, false, "image_d16", false)
             } else if int_load {
                 x
             } else {
@@ -17979,7 +18123,7 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, Bin::And, f, low)
                     } else {
                         // (rounded to nearest even by the memory unit, as image d16 data)
-                        let h = self.f16_bits(f, false);
+                        let h = self.f16_bits(f, false, "buffer_d16", false);
                         match integer {
                             Some((int, _)) => {
                                 let bits = self.as_int(f);
