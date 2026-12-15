@@ -2131,6 +2131,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 );
             }
         }
+        if has_side_commands || !(read.kept.is_empty() && read.textures.is_empty()) {
+            list.bump_indirect_epoch();
+        }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);

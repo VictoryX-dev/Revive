@@ -2749,6 +2749,10 @@ fn create() -> windows::core::Result<Host> {
                 .as_ref()
                 .is_some_and(|d| vx_shader::emit::nvidia_turing_device(d.DeviceId));
         let is_amd = vendor == Some(0x1002);
+        let is_rdna2 = is_amd
+            && adapter_desc
+                .as_ref()
+                .is_some_and(|d| vx_shader::emit::rdna2_device(d.DeviceId));
         let is_rdna4 = is_amd
             && adapter_desc
                 .as_ref()
@@ -2758,6 +2762,7 @@ fn create() -> windows::core::Result<Host> {
         });
         vx_shader::emit::set_host_nvidia(is_nvidia);
         vx_shader::emit::set_host_amd(is_amd);
+        vx_shader::emit::set_host_rdna2(is_rdna2);
         vx_shader::emit::set_host_amd_rdna4(is_rdna4);
         #[cfg(windows)]
         drivercache::start();
@@ -3074,6 +3079,11 @@ pub(crate) struct HostList {
     /// ([`HostList::texture_writes`]).
     uses_changed: std::sync::atomic::AtomicU64,
     texture_writes: std::sync::atomic::AtomicU64,
+    /// Monotonic per-recording counter advanced on barriers, dispatches,
+    /// indirect executions, and buffer/texture writes to invalidate cached
+    /// promoted GPU snapshots (`cbv_gpu_cache`, `srv_pad_gpu_cache`,
+    /// `PromotedStageCache`).
+    indirect_epoch: std::sync::atomic::AtomicU64,
     /// The list that runs just before this one with the fills done on the
     /// card ([`fill_late`]), made when the list first has such fills:
     /// most lists never have one.
@@ -7867,6 +7877,7 @@ impl Host {
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
+                indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 prelude,
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
@@ -12390,6 +12401,7 @@ impl HostList {
         self.has_pending_barriers.store(false, Ordering::Relaxed);
         self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_gpu_writes.store(false, Ordering::Relaxed);
+        self.indirect_epoch.store(0, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -12546,6 +12558,7 @@ impl HostList {
         // made it readable.)
         if write && before != 0 {
             self.texture_writes.fetch_add(1, Ordering::Relaxed);
+            self.bump_indirect_epoch();
         }
         true
     }
@@ -12597,6 +12610,19 @@ impl HostList {
     /// (`crate::draw`'s `Seen`).
     pub(crate) fn texture_writes(&self) -> u64 {
         self.texture_writes.load(Ordering::Relaxed)
+    }
+
+    /// Advances the list's write/barrier epoch so cached promoted snapshots
+    /// cannot survive across GPU writes, barriers, copies, or dispatches.
+    #[inline]
+    pub(crate) fn bump_indirect_epoch(&self) {
+        self.indirect_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Current write/barrier epoch of this recording.
+    #[inline]
+    pub(crate) fn indirect_epoch(&self) -> u64 {
+        self.indirect_epoch.load(Ordering::Relaxed)
     }
 
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:
@@ -13306,7 +13332,6 @@ impl HostList {
     /// tail up to `need` bytes (`need <= 65536`), returning the GPU VA (`bias = 0`).
     /// Synchronized with scoped enhanced buffer barriers (`barriers::card_copy_before`
     /// / `card_copy_after`, ported from `skuza-oss/vodka` `17b0a51` + `7e11294`, GPL-3.0-or-later).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn card_srv_padded(
         &self,
         shadow: &crate::shadow::Shadow,
@@ -13482,12 +13507,12 @@ impl HostList {
         self.push_step(&mut deferred, Step::GpuWrite(shadow.clone(), address, len));
         deferred.note_gpu_write(address, len);
         self.has_gpu_writes.store(true, Ordering::Relaxed);
+        self.bump_indirect_epoch();
     }
 
     /// Whether this recording already declared a `Step::GpuWrite` overlapping
     /// `[address, address + len)` (used by promoted direct constant bindings
     /// to avoid ordering a submission-time fill ahead of an in-list GPU write).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn defers_gpu_write(&self, address: usize, len: usize) -> bool {
         self.has_gpu_writes.load(Ordering::Relaxed)
             && touches(&self.deferred().gpu_writes, address, address.saturating_add(len))
@@ -19528,6 +19553,7 @@ pub(crate) mod pix_test_support {
             pass_state: std::sync::atomic::AtomicBool::new(false),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
+            indirect_epoch: std::sync::atomic::AtomicU64::new(0),
             prelude: OnceLock::new(),
             behind: OnceLock::new(),
             leases: Mutex::new([None, None, None]),

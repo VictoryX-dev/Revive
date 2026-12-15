@@ -58,6 +58,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_COALESCE_LIST_BARRIERS",
     "VICTORYX_READ_ONLY_DSV",
     "VICTORYX_PROMOTED_STAGE_CACHE",
+    "VICTORYX_ARRAY_VIEWS",
+    "VICTORYX_BUNDLE_RUNS",
+    "VICTORYX_BUNDLE_SUBRANGES",
     "VICTORYX_FSR_VERSION",
     "VICTORYX_UPLOAD_TAILS",
     "VICTORYX_THIN_EARLY_PRIORITY",
@@ -68,6 +71,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_P11_SPLIT",
     "VICTORYX_RT_PHASE_BOOST",
     "VICTORYX_PHASE_QUEUE_WAIT",
+    "VICTORYX_LIGHTING_FIRST",
     "VICTORYX_ASYNC_LOADED_DETILE",
     "VICTORYX_XMA_SIMD",
     "VICTORYX_PRELOAD",
@@ -203,12 +207,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_VIEW_AGE",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 5] = [
+const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
     "VICTORYX_PRELOAD_",
     "VICTORYX_LOG_",
     "VICTORYX_SUBRENDER_",
     "VICTORYX_LPT_",
-    "VICTORYX_LIGHTING_",
 ];
 
 /// `VICTORYX_WARM_MANIFEST`.
@@ -567,6 +570,7 @@ pub(crate) const SHADER_DATA_SOURCES: &[(&str, &str)] = &[
     ("emit/by_hash/lds_bytes.rs", include_str!("../../../vx-shader/src/emit/by_hash/lds_bytes.rs")),
     ("emit/by_hash/ordered_views.rs", include_str!("../../../vx-shader/src/emit/by_hash/ordered_views.rs")),
     ("emit/by_hash/own_barriers.rs", include_str!("../../../vx-shader/src/emit/by_hash/own_barriers.rs")),
+    ("emit/by_hash/profiles.rs", include_str!("../../../vx-shader/src/emit/by_hash/profiles.rs")),
     ("emit/by_hash/rules.rs", include_str!("../../../vx-shader/src/emit/by_hash/rules.rs")),
     ("emit/by_hash/stripped_gone.rs", include_str!("../../../vx-shader/src/emit/by_hash/stripped_gone.rs")),
     ("emit/by_hash/whole.rs", include_str!("../../../vx-shader/src/emit/by_hash/whole.rs")),
@@ -684,6 +688,7 @@ fn translation_settings() -> [u8; 32] {
         u8::from(vx_shader::emit::host_nvidia()),
         u8::from(vx_shader::emit::host_is_amd()),
         u8::from(vx_shader::emit::host_amd_rdna4()),
+        u8::from(vx_shader::emit::host_is_rdna2()),
         u8::from(vx_shader::emit::host_amd_fast_fp()),
         u8::from(vx_shader::emit::host_point_loads()),
         u8::from(vx_shader::emit::host_uses_native_f16()),

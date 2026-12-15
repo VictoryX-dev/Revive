@@ -584,6 +584,7 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         ("set_host_nvidia", "host_nvidia"),
         ("set_host_amd", "host_is_amd"),
         ("set_host_amd_rdna4", "host_amd_rdna4"),
+        ("set_host_rdna2", "host_is_rdna2"),
         ("set_host_point_loads", "host_point_loads"),
         ("set_host_uses_native_f16", "host_uses_native_f16"),
     ]);

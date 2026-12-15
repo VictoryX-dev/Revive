@@ -74,6 +74,8 @@ impl Default for NativeMeta {
 pub(crate) const VARIANT_NORMAL: u8 = 0;
 pub(crate) const VARIANT_QUAD_MASKED: u8 = 1;
 pub(crate) const VARIANT_LISTS: u8 = 2;
+pub(crate) const VARIANT_NORMAL_UNPROMOTED: u8 = 3;
+pub(crate) const VARIANT_QUAD_UNPROMOTED: u8 = 4;
 
 const DATA_FILE: &str = "shaders.data";
 const INDEX_FILE: &str = "shaders.index";
@@ -237,7 +239,7 @@ impl PackedCache {
     fn put(&self, key: Key, entry: Arc<CachedEntry>, replace: bool) {
         let encoded = {
             let _zone = vx_tracy::zone!("shader cache: encode");
-            let raw = encode_v3(&entry.host, &entry.meta);
+            let raw = encode_v5(&entry.host, &entry.meta);
             Arc::<[u8]>::from(encode_record(&raw))
         };
         let Some(tx) = self.writer_tx() else {
@@ -693,7 +695,7 @@ fn decode_record(bytes: &[u8]) -> Option<(HostShader, NativeMeta)> {
             {
                 return None;
             }
-            decode_v3(payload)
+            decode_v5(payload)
         }
         tag if tag == REC_TAG_LZ4 => {
             let raw_len = usize::try_from(u64::from_le_bytes(bytes[8..16].try_into().ok()?)).ok()?;
@@ -710,7 +712,7 @@ fn decode_record(bytes: &[u8]) -> Option<(HostShader, NativeMeta)> {
             if raw.len() != raw_len {
                 return None;
             }
-            decode_v3(&raw)
+            decode_v5(&raw)
         }
         _ => None,
     }
@@ -791,6 +793,7 @@ pub(crate) fn build() -> &'static [u8; 32] {
             u8::from(vx_shader::emit::host_point_loads()),
             u8::from(vx_shader::emit::host_uses_native_f16()),
             u8::from(vx_shader::emit::host_is_amd()),
+            u8::from(vx_shader::emit::host_is_rdna2()),
             u8::from(vx_shader::emit::host_native_amd()),
             u8::from(vx_shader::emit::on_wine()),
             u8::from(vx_shader::emit::bvh_fences_enabled()),
@@ -842,7 +845,10 @@ pub(crate) fn host_shader_with_meta(
     }
 }
 
-const MAGIC_V3: &[u8; 4] = b"VSH3";
+/// The cache record format tag. `VSH5` adds promoted root/table bindings,
+/// `raw_uav_shift_base`, and `packed_shifts`; older `VSH3` records are ignored
+/// and re-translated cleanly.
+const MAGIC_V5: &[u8; 4] = b"VSH5";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -899,9 +905,9 @@ fn res_type(code: u32) -> Option<ResourceType> {
 }
 
 /// Little-endian words and length-prefixed lists for `HostShader` + `NativeMeta`.
-fn encode_v3(s: &HostShader, meta: &NativeMeta) -> Vec<u8> {
+fn encode_v5(s: &HostShader, meta: &NativeMeta) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.dxil.len() + 256);
-    out.extend_from_slice(MAGIC_V3);
+    out.extend_from_slice(MAGIC_V5);
     let word = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
     word(&mut out, stage);
@@ -980,6 +986,43 @@ fn encode_v3(s: &HostShader, meta: &NativeMeta) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    word(&mut out, s.promoted_cbvs.len() as u32);
+    for &(b_reg, slot, entry) in &s.promoted_cbvs {
+        word(&mut out, u32::from(b_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+    }
+    word(&mut out, s.promoted_srvs.len() as u32);
+    for &(t_reg, slot, entry, max_bytes) in &s.promoted_srvs {
+        word(&mut out, u32::from(t_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+        word(&mut out, max_bytes);
+    }
+    word(&mut out, s.promoted_table_srvs.len() as u32);
+    for &(t_reg, slot, entry, shape) in &s.promoted_table_srvs {
+        word(&mut out, u32::from(t_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+        word(&mut out, u32::from(shape));
+    }
+    word(&mut out, u32::from(s.promoted_bundle));
+    word(&mut out, s.promoted_samplers.len() as u32);
+    for &(s_reg, slot, first, count) in &s.promoted_samplers {
+        word(&mut out, u32::from(s_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, first);
+        word(&mut out, u32::from(count));
+    }
+    word(&mut out, s.promoted_table_uavs.len() as u32);
+    for &(u_reg, slot, entry, shape) in &s.promoted_table_uavs {
+        word(&mut out, u32::from(u_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+        word(&mut out, u32::from(shape));
+    }
+    word(&mut out, u32::from(s.packed_shifts));
+    word(&mut out, u32::from(s.raw_uav_shift_base));
     // NativeMeta tail:
     let flags = u32::from(meta.stores)
         | (u32::from(meta.stores_by_address) << 1)
@@ -1013,7 +1056,7 @@ fn encode_v3(s: &HostShader, meta: &NativeMeta) -> Vec<u8> {
     out
 }
 
-fn decode_v3(bytes: &[u8]) -> Option<(HostShader, NativeMeta)> {
+fn decode_v5(bytes: &[u8]) -> Option<(HostShader, NativeMeta)> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -1033,7 +1076,7 @@ fn decode_v3(bytes: &[u8]) -> Option<(HostShader, NativeMeta)> {
         }
     }
     let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC_V3 {
+    if r.take(4)? != MAGIC_V5 {
         return None;
     }
     let stage = *STAGES.get(r.word()? as usize)?;
@@ -1109,6 +1152,58 @@ fn decode_v3(bytes: &[u8]) -> Option<(HostShader, NativeMeta)> {
             end: r.word().filter(|end| (1..=1 << 16).contains(end))?,
         });
     }
+    let n = r.word()? as usize;
+    let mut promoted_cbvs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_cbvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+        ));
+    }
+    let n = r.word()? as usize;
+    let mut promoted_srvs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_srvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            r.word()?,
+        ));
+    }
+    let n = r.word()? as usize;
+    let mut promoted_table_srvs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_table_srvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            u8::try_from(r.word()?).ok()?,
+        ));
+    }
+    let promoted_bundle = u8::try_from(r.word()?).ok()?;
+    let n = r.word()? as usize;
+    let mut promoted_samplers = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_samplers.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            u8::try_from(r.word()?).ok()?,
+        ));
+    }
+    let n = r.word()? as usize;
+    let mut promoted_table_uavs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_table_uavs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            u8::try_from(r.word()?).ok()?,
+        ));
+    }
+    let packed_shifts = r.word()? != 0;
+    let raw_uav_shift_base = u8::try_from(r.word()?).ok()?;
     let flags = r.word()?;
     let stores = flags & 1 != 0;
     let stores_by_address = flags & (1 << 1) != 0;
@@ -1154,6 +1249,14 @@ fn decode_v3(bytes: &[u8]) -> Option<(HostShader, NativeMeta)> {
             constant_reads,
             slot_views,
             direct_constants,
+            promoted_cbvs,
+            promoted_srvs,
+            promoted_table_srvs,
+            promoted_bundle,
+            promoted_samplers,
+            promoted_table_uavs,
+            raw_uav_shift_base,
+            packed_shifts,
         },
         NativeMeta {
             used,
@@ -1207,6 +1310,14 @@ mod tests {
                 entry: 2,
                 end: 64,
             }],
+            promoted_cbvs: vec![(128, 0, 2)],
+            promoted_srvs: vec![(128, 0, 3, 256)],
+            promoted_table_srvs: vec![(0, 0, 1, 2), (1, 1, 0, 7)],
+            promoted_bundle: 1,
+            promoted_samplers: vec![(0, 2, 1, 4)],
+            promoted_table_uavs: vec![(0, 1, 10, 11)],
+            raw_uav_shift_base: 1,
+            packed_shifts: true,
         };
         let sample_meta = NativeMeta {
             used: vec![UsedResource {
@@ -1290,14 +1401,48 @@ mod tests {
             DirectConstant { root_slot: SLOT_DIRECT_BASE + 1, table_param: 0, entry: 0, end: 1 << 16 },
         ];
         let meta = NativeMeta::default();
-        let bytes = encode_v3(&s, &meta);
-        assert_eq!(decode_v3(&bytes), Some((s.clone(), meta.clone())));
-        assert_eq!(decode_v3(&bytes[..bytes.len() - 4]), None);
+        let bytes = encode_v5(&s, &meta);
+        assert_eq!(&bytes[..4], b"VSH5");
+        assert_eq!(decode_v5(&bytes), Some((s.clone(), meta.clone())));
+        assert_eq!(decode_v5(&bytes[..bytes.len() - 4]), None);
         let mut other = s.clone();
         other.direct_constants[0].root_slot = vx_shader::emit::SLOT_TABLES;
-        assert_eq!(decode_v3(&encode_v3(&other, &meta)), None);
+        assert_eq!(decode_v5(&encode_v5(&other, &meta)), None);
         s.direct_constants.clear();
-        assert_ne!(encode_v3(&s, &meta), bytes);
+        assert_ne!(encode_v5(&s, &meta), bytes);
+    }
+
+    #[test]
+    fn promoted_bindings_round_trip_in_vsh5() {
+        let mut s = vx_shader::emit::host::stub_ps();
+        s.promoted_cbvs = vec![(128, 0, 2), (129, 1, 5)];
+        s.promoted_srvs = vec![(128, 0, 3, 256)];
+        s.promoted_table_srvs = vec![(0, 0, 1, 2), (1, 0, 2, 11), (2, 1, 0, 2), (3, 1, 1, 7), (5, 1, 4, 2)];
+        s.promoted_bundle = 3;
+        s.promoted_samplers = vec![(0, 2, 1, 4), (4, 2, 8, 2)];
+        s.promoted_table_uavs = vec![(0, 1, 10, 11), (1, 1, 11, 2)];
+        s.raw_uav_shift_base = 1;
+        s.packed_shifts = true;
+
+        let meta = NativeMeta::default();
+        let bytes = encode_v5(&s, &meta);
+        assert_eq!(&bytes[..4], b"VSH5");
+        assert_eq!(decode_v5(&bytes), Some((s.clone(), meta.clone())));
+        assert_eq!(s.table_srv_split().0.len(), 2);
+        assert_eq!(s.bundle_range(), Some((2, 4)));
+        assert_eq!(vx_shader::emit::promoted_tables_of(5, 3, 2, 2), 6);
+
+        let mut plain = s.clone();
+        plain.promoted_cbvs.clear();
+        plain.promoted_srvs.clear();
+        plain.promoted_table_srvs.clear();
+        plain.promoted_bundle = 0;
+        plain.promoted_samplers.clear();
+        plain.promoted_table_uavs.clear();
+        plain.raw_uav_shift_base = 0;
+        plain.packed_shifts = false;
+        assert_eq!(decode_v5(&encode_v5(&plain, &meta)), Some((plain.clone(), meta)));
+        assert!(!plain.has_promotions());
     }
 
     #[test]

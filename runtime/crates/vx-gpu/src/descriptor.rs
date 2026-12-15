@@ -2099,7 +2099,6 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
 }
 
 /// Decoded contents of a 32-byte view descriptor slot (`record_words`).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum DecodedRecord {
     Staged(Record),
     Constant(u64, u32),
@@ -2107,7 +2106,6 @@ pub(crate) enum DecodedRecord {
 
 /// Takes a coherent snapshot of the view slot for table comparison and decoding.
 #[inline]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn record_words(handle: u64) -> [u64; 4] {
     // SAFETY: `[u32; 8]` and `[u64; 4]` are both 32 bytes and every bit pattern is valid.
     unsafe { std::mem::transmute(read_record::<8>(handle)) }
@@ -2115,7 +2113,6 @@ pub(crate) fn record_words(handle: u64) -> [u64; 4] {
 
 /// Decodes a valid view slot record from 4 pre-read `u64` words.
 #[inline]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn record_from_words(words: [u64; 4]) -> Option<DecodedRecord> {
     // SAFETY: `[u64; 4]` is 32 bytes, matching eight `u32` words.
     let [tag, i, generation, a, b, c, d, e]: [u32; 8] = unsafe { std::mem::transmute(words) };
@@ -2132,7 +2129,6 @@ pub(crate) fn record_from_words(words: [u64; 4]) -> Option<DecodedRecord> {
 }
 
 /// Resolves the [`View`] of a non-constant [`Record`] (`i`, `generation`) without re-reading memory.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn view_of_record(r: &Record) -> Option<View> {
     view_at(r.i, r.generation)
 }

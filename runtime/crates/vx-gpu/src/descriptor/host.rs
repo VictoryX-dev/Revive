@@ -1439,7 +1439,6 @@ impl HostHeap {
     /// Acquires one contiguous dynamic run of at least `n` (up to `preferred`)
     /// slots. A failed speculative batch falls back to the exact request under
     /// the same allocator lock.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn dynamic_batch(&self, n: u32, preferred: u32) -> Option<(u32, u32)> {
         let _zone = vx_tracy::zone_fine!("tables: take dynamic slots");
         if self.sampler || n == 0 || n > self.dynamic {
@@ -1572,7 +1571,6 @@ impl HostHeap {
     }
 
     /// Whether this is a sampler heap's host heap.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_sampler(&self) -> bool {
         self.sampler
     }
@@ -1605,7 +1603,6 @@ impl HostHeap {
     /// Reads the cached raw-buffer view shift (0, 4, 8 or 12; `SHIFT_STRUCTURE`
     /// for RTAS slots) for host slot `index` directly from system RAM.
     #[inline]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn slot_shift(&self, index: u32) -> u8 {
         self.shifts
             .as_ref()
@@ -1621,7 +1618,6 @@ impl HostHeap {
 
     /// Reads the recorded encoded DXIL SRV/UAV shape for host slot `index`.
     #[inline]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn slot_shape(&self, index: u32) -> u8 {
         self.shifts
             .as_ref()
@@ -2181,7 +2177,6 @@ impl HostHeap {
     /// typed buffer UAV to be created as a raw (`DXGI_FORMAT_R32_TYPELESS |
     /// D3D12_BUFFER_UAV_FLAG_RAW`, `UAV_SHAPE | 11`) view so promoted
     /// `RWByteAddressBuffer` bindings never fall back to null.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn make_held_raw_uav(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
         #[cfg(feature = "diagnostics")]
         {
@@ -2327,7 +2322,6 @@ impl HostHeap {
 
     /// Makes slot `index` (a dynamic one) a null SRV matching `encoded_shape`
     /// (`1,2,4,5,6,7,10,11`, bit `0x80` = uint component type), reading zeros.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn null_srv_of_shape(&self, index: u32, encoded_shape: u8) {
         let shape = encoded_shape & 0x7F;
         if shape == 11 {
@@ -2420,7 +2414,6 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a null UAV of DXIL shape
     /// `encoded_shape` (`1,2,4,6,7,10,11`, bit `0x80` = uint component type):
     /// stores through it are dropped, loads read zeros.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn null_uav_of_shape(&self, index: u32, encoded_shape: u8) {
         let Some(host) = host() else { return };
         let base = encoded_shape & 0x3F;
@@ -2477,7 +2470,6 @@ impl HostHeap {
 
     /// Copies the view of slot `from` to slot `to` (a dynamic one a list
     /// holds), with what the heap's tables say of it.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn copy_slot(&self, to: u32, from: u32) {
         let Some(host) = host() else { return };
         let Some(shadow) = &self.shadow else { return };
@@ -2495,7 +2487,6 @@ impl HostHeap {
 
     /// Copies `from_slots` into consecutive dynamic slots starting at `first`
     /// in the CPU shadow, publishing each completed batch to the visible heap.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn copy_bundle(&self, first: u32, from_slots: &[u32]) {
         match from_slots {
             [] => return,
