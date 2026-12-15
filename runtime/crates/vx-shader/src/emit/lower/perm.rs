@@ -337,6 +337,14 @@ mod tests {
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
                 direct_constants: l.direct_constants,
+                promoted_cbvs: l.promoted_cbvs,
+                promoted_srvs: l.promoted_srvs,
+                promoted_table_srvs: l.promoted_table_srvs,
+                promoted_bundle: l.promoted_bundle,
+                promoted_samplers: l.promoted_samplers,
+                promoted_table_uavs: l.promoted_table_uavs,
+                raw_uav_shift_base: l.raw_uav_shift_base,
+                packed_shifts: l.packed_shifts,
             }
         }
 
@@ -499,6 +507,105 @@ mod tests {
             }
         }
 
+        /// Binds all root views and promoted descriptor tables matching
+        /// `Host::root_signature_for` for a single-stage compute test shader.
+        /// Heap slot 0 must hold the target raw UAV; `srv_slot` (default 15) holds
+        /// the SRV used for promoted table SRVs, and slot 15 holds a raw SRV for
+        /// `SLOT_TABLES` (backed by `tables_buf` or `zeros`).
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn bind_test_compute_roots(
+            device: &ID3D12Device,
+            list: &ID3D12GraphicsCommandList,
+            shader: &HostShader,
+            heap: &ID3D12DescriptorHeap,
+            zeros: &ID3D12Resource,
+            tables_buf: Option<&ID3D12Resource>,
+            srv_slot: Option<usize>,
+            scratch: &mut Vec<ID3D12Resource>,
+        ) {
+            // SAFETY: caller provides a live shader-visible CBV/SRV/UAV heap with >= 16 descriptors.
+            unsafe {
+                let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+                let gpu = heap.GetGPUDescriptorHandleForHeapStart();
+                let tbl_res = tables_buf.unwrap_or(zeros);
+                let tbl_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: 0,
+                            NumElements: 64,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateShaderResourceView(
+                    tbl_res,
+                    Some(&tbl_srv),
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + 15 * step },
+                );
+                let tbl_gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + (15 * step) as u64 };
+                let srv_gpu = match srv_slot {
+                    Some(s) => D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + (s * step) as u64 },
+                    None => tbl_gpu,
+                };
+                let mut views: Vec<(u8, u8)> = shader
+                    .root_cbvs
+                    .iter()
+                    .map(|&r| (r, 0))
+                    .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                    .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                    .collect();
+                views.sort_unstable();
+                views.dedup();
+                let zero_va = zeros.GetGPUVirtualAddress();
+                let tbl_va = tbl_res.GetGPUVirtualAddress();
+                for (k, &(slot, kind)) in views.iter().enumerate() {
+                    let param = 1 + k as u32;
+                    match kind {
+                        0 => list.SetComputeRootConstantBufferView(param, zero_va),
+                        1 if slot == crate::emit::SLOT_TABLES => {
+                            list.SetComputeRootDescriptorTable(param, tbl_gpu);
+                        }
+                        1 if slot == crate::emit::SLOT_STRIDES => {
+                            list.SetComputeRootShaderResourceView(param, tbl_va);
+                        }
+                        1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                        2 if slot < 64 => {
+                            list.SetComputeRootDescriptorTable(param, gpu);
+                        }
+                        _ => {
+                            let b = buffer(
+                                device,
+                                1 << 16,
+                                D3D12_HEAP_TYPE_DEFAULT,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            );
+                            list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
+                            scratch.push(b);
+                        }
+                    }
+                }
+                let mut next_param = 1 + views.len() as u32;
+                let (own_tables, _) = shader.table_srv_split();
+                for _ in own_tables {
+                    list.SetComputeRootDescriptorTable(next_param, srv_gpu);
+                    next_param += 1;
+                }
+                if shader.bundle_range().is_some() {
+                    list.SetComputeRootDescriptorTable(next_param, srv_gpu);
+                    next_param += 1;
+                }
+                next_param += shader.promoted_samplers.len() as u32;
+                if !shader.promoted_table_uavs.is_empty() {
+                    list.SetComputeRootDescriptorTable(next_param, gpu);
+                }
+            }
+        }
+
         fn run_dwords(
             host: &Host,
             shader: &HostShader,
@@ -581,27 +688,17 @@ mod tests {
                 list.SetDescriptorHeaps(&[Some(heap.clone())]);
                 list.SetComputeRootSignature(&root);
                 list.SetPipelineState(&pso);
-                let mut views: Vec<(u8, u8)> = shader
-                    .root_cbvs
-                    .iter()
-                    .map(|&r| (r, 0))
-                    .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
-                    .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
-                    .collect();
-                views.sort_unstable();
-                views.dedup();
-                let zero_va = zeros.GetGPUVirtualAddress();
-                for (k, &(slot, kind)) in views.iter().enumerate() {
-                    let param = 1 + k as u32;
-                    match kind {
-                        0 => list.SetComputeRootConstantBufferView(param, zero_va),
-                        1 if slot == crate::emit::SLOT_STRIDES => {
-                            list.SetComputeRootShaderResourceView(param, tables.GetGPUVirtualAddress())
-                        }
-                        1 => list.SetComputeRootShaderResourceView(param, zero_va),
-                        _ => list.SetComputeRootUnorderedAccessView(param, zero_va),
-                    }
-                }
+                let mut _scratch = Vec::new();
+                bind_test_compute_roots(
+                    device,
+                    &list,
+                    shader,
+                    &heap,
+                    &zeros,
+                    Some(&tables),
+                    None,
+                    &mut _scratch,
+                );
                 let dwords = shader.user_data_dwords().max(1) as usize;
                 for (i, case) in cases.iter().enumerate() {
                     let mut ud = vec![0u32; dwords];
@@ -610,6 +707,7 @@ mod tests {
                             (RootType::Constants, 0) => case[u.dword as usize],
                             (RootType::Table, _) => 0,
                             (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                            (RootType::Other(crate::emit::USER_PROMOTED_SRV_SHIFTS), 0) => 0,
                             other => return Err(format!("unexpected user data {other:?}")),
                         };
                     }
@@ -1175,11 +1273,30 @@ mod tests {
             let bitwise = build_cs(&[vop1(0x00a, 0, vgpr(1))]);
             crate::emit::lower::TEST_HOST_AMD.set(prev_amd);
 
+            // Amortizing the one-time `dx.op.legacyF32ToF16` declaration across 4 conversions,
+            // carry-free RNE is strictly smaller than the bitwise sequence.
+            let prev_amd2 = crate::emit::lower::TEST_HOST_AMD.replace(Some(true));
+            let carry_free_4 = build_cs(&[
+                vop1(0x00a, 0, vgpr(1)),
+                vop1(0x00a, 2, vgpr(0)),
+                vop1(0x00a, 3, vgpr(2)),
+                vop1(0x00a, 0, vgpr(3)),
+            ]);
+            crate::emit::lower::TEST_HOST_AMD.set(Some(false));
+            let bitwise_4 = build_cs(&[
+                vop1(0x00a, 0, vgpr(1)),
+                vop1(0x00a, 2, vgpr(0)),
+                vop1(0x00a, 3, vgpr(2)),
+                vop1(0x00a, 0, vgpr(3)),
+            ]);
+            crate::emit::lower::TEST_HOST_AMD.set(prev_amd2);
+
+            assert_ne!(carry_free.dxil, bitwise.dxil);
             assert!(
-                carry_free.dxil.len() < bitwise.dxil.len(),
-                "carry-free RNE DXIL ({} B) should be smaller than bitwise ({} B)",
-                carry_free.dxil.len(),
-                bitwise.dxil.len()
+                carry_free_4.dxil.len() < bitwise_4.dxil.len(),
+                "4x carry-free RNE DXIL ({} B) should be smaller than 4x bitwise ({} B)",
+                carry_free_4.dxil.len(),
+                bitwise_4.dxil.len()
             );
 
             let inputs: [u32; 28] = [
@@ -1441,37 +1558,17 @@ mod tests {
                     list.SetDescriptorHeaps(&[Some(heap.clone())]);
                     list.SetComputeRootSignature(&root);
                     list.SetPipelineState(&pso);
-                    let mut views: Vec<(u8, u8)> = shader
-                        .root_cbvs
-                        .iter()
-                        .map(|&r| (r, 0))
-                        .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
-                        .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
-                        .collect();
-                    views.sort_unstable();
-                    views.dedup();
-                    let zero_va = zeros.GetGPUVirtualAddress();
                     let mut scratch = Vec::new();
-                    for (k, &(_, kind)) in views.iter().enumerate() {
-                        let param = 1 + k as u32;
-                        match kind {
-                            0 => list.SetComputeRootConstantBufferView(param, zero_va),
-                            1 => list.SetComputeRootShaderResourceView(param, zero_va),
-                            _ => {
-                                let b = buffer(
-                                    device,
-                                    1 << 16,
-                                    D3D12_HEAP_TYPE_DEFAULT,
-                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                );
-                                list.SetComputeRootUnorderedAccessView(
-                                    param,
-                                    b.GetGPUVirtualAddress(),
-                                );
-                                scratch.push(b);
-                            }
-                        }
-                    }
+                    bind_test_compute_roots(
+                        device,
+                        &list,
+                        shader,
+                        &heap,
+                        &zeros,
+                        None,
+                        None,
+                        &mut scratch,
+                    );
                     let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
                     list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
                     list.Dispatch(GROUPS, 1, 1);
@@ -1717,24 +1814,8 @@ mod tests {
                         list.SetDescriptorHeaps(&[Some(heap.clone())]);
                         list.SetComputeRootSignature(&root);
                         list.SetPipelineState(&pso);
-                        let mut views: Vec<(u8, u8)> = shader
-                            .root_cbvs
-                            .iter()
-                            .map(|&r| (r, 0))
-                            .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
-                            .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
-                            .collect();
-                        views.sort_unstable();
-                        views.dedup();
-                        let zero_va = zeros.GetGPUVirtualAddress();
-                        for (k, &(_, kind)) in views.iter().enumerate() {
-                            let param = 1 + k as u32;
-                            match kind {
-                                0 => list.SetComputeRootConstantBufferView(param, zero_va),
-                                1 => list.SetComputeRootShaderResourceView(param, zero_va),
-                                _ => list.SetComputeRootUnorderedAccessView(param, zero_va),
-                            }
-                        }
+                        let mut _scratch = Vec::new();
+                        bind_test_compute_roots(dev, &list, shader, &heap, &zeros, None, None, &mut _scratch);
                         let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
                         for u in &shader.user_data {
                             if u.root == RootType::Constants {
@@ -1965,24 +2046,8 @@ mod tests {
                         list.SetDescriptorHeaps(&[Some(heap.clone())]);
                         list.SetComputeRootSignature(&root);
                         list.SetPipelineState(&pso);
-                        let mut views: Vec<(u8, u8)> = shader
-                            .root_cbvs
-                            .iter()
-                            .map(|&r| (r, 0))
-                            .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
-                            .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
-                            .collect();
-                        views.sort_unstable();
-                        views.dedup();
-                        let zero_va = zeros.GetGPUVirtualAddress();
-                        for (k, &(_, kind)) in views.iter().enumerate() {
-                            let param = 1 + k as u32;
-                            match kind {
-                                0 => list.SetComputeRootConstantBufferView(param, zero_va),
-                                1 => list.SetComputeRootShaderResourceView(param, zero_va),
-                                _ => list.SetComputeRootUnorderedAccessView(param, zero_va),
-                            }
-                        }
+                        let mut _scratch = Vec::new();
+                        bind_test_compute_roots(dev, &list, shader, &heap, &zeros, None, None, &mut _scratch);
                         let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
                         for u in &shader.user_data {
                             if u.root == RootType::Constants {
@@ -2337,24 +2402,8 @@ mod tests {
                         list.SetDescriptorHeaps(&[Some(heap.clone())]);
                         list.SetComputeRootSignature(&root);
                         list.SetPipelineState(&pso);
-                        let mut views: Vec<(u8, u8)> = shader
-                            .root_cbvs
-                            .iter()
-                            .map(|&r| (r, 0))
-                            .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
-                            .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
-                            .collect();
-                        views.sort_unstable();
-                        views.dedup();
-                        let zero_va = zeros.GetGPUVirtualAddress();
-                        for (k, &(_, kind)) in views.iter().enumerate() {
-                            let param = 1 + k as u32;
-                            match kind {
-                                0 => list.SetComputeRootConstantBufferView(param, zero_va),
-                                1 => list.SetComputeRootShaderResourceView(param, zero_va),
-                                _ => list.SetComputeRootUnorderedAccessView(param, zero_va),
-                            }
-                        }
+                        let mut _scratch = Vec::new();
+                        bind_test_compute_roots(dev, &list, shader, &heap, &zeros, None, None, &mut _scratch);
                         let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
                         for u in &shader.user_data {
                             if u.root == RootType::Constants {
@@ -2604,24 +2653,8 @@ mod tests {
                         list.SetDescriptorHeaps(&[Some(heap.clone())]);
                         list.SetComputeRootSignature(&root);
                         list.SetPipelineState(&pso);
-                        let mut views: Vec<(u8, u8)> = shader
-                            .root_cbvs
-                            .iter()
-                            .map(|&r| (r, 0))
-                            .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
-                            .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
-                            .collect();
-                        views.sort_unstable();
-                        views.dedup();
-                        let zero_va = zeros.GetGPUVirtualAddress();
-                        for (k, &(_, kind)) in views.iter().enumerate() {
-                            let param = 1 + k as u32;
-                            match kind {
-                                0 => list.SetComputeRootConstantBufferView(param, zero_va),
-                                1 => list.SetComputeRootShaderResourceView(param, zero_va),
-                                _ => list.SetComputeRootUnorderedAccessView(param, zero_va),
-                            }
-                        }
+                        let mut _scratch = Vec::new();
+                        bind_test_compute_roots(dev, &list, shader, &heap, &zeros, None, None, &mut _scratch);
                         let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
                         for u in &shader.user_data {
                             if u.root == RootType::Constants {
@@ -2919,26 +2952,17 @@ mod tests {
                         list.SetDescriptorHeaps(&[Some(heap.clone())]);
                         list.SetComputeRootSignature(&root);
                         list.SetPipelineState(&pso);
-                        let mut views: Vec<(u8, u8)> = shader
-                            .root_cbvs
-                            .iter()
-                            .map(|&r| (r, 0))
-                            .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
-                            .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
-                            .collect();
-                        views.sort_unstable();
-                        views.dedup();
-                        let zero_va = zeros.GetGPUVirtualAddress();
-                        let tbl_va = table_up.GetGPUVirtualAddress();
-                        for (k, &(reg, kind)) in views.iter().enumerate() {
-                            let param = 1 + k as u32;
-                            let va = if reg == crate::emit::SLOT_TABLES { tbl_va } else { zero_va };
-                            match kind {
-                                0 => list.SetComputeRootConstantBufferView(param, va),
-                                1 => list.SetComputeRootShaderResourceView(param, va),
-                                _ => list.SetComputeRootUnorderedAccessView(param, va),
-                            }
-                        }
+                        let mut _scratch = Vec::new();
+                        bind_test_compute_roots(
+                            dev,
+                            &list,
+                            shader,
+                            &heap,
+                            &zeros,
+                            Some(&table_up),
+                            Some(1),
+                            &mut _scratch,
+                        );
                         let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
                         list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
                         list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);

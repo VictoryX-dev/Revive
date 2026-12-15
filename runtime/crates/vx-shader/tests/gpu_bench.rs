@@ -1937,3 +1937,929 @@ fn bench_zero_gs_vertex_shaders_gpu() {
         let _ = run_draw("zero_gs_replacement", &pso_rep, 6, 0);
     }
 }
+
+/// Builds a D3D12 root signature matching a promoted replacement compute shader's
+/// sidecar layout (`.cbvs`, `.srvs`, `.tsrvs`, `.tuavs`) plus `t252`/`t253` and
+/// immediate static samplers.
+#[allow(clippy::too_many_arguments)]
+fn make_promoted_compute_root_sig(
+    device: &ID3D12Device,
+    ud_dwords: u32,
+    root_cbvs: &[u32],
+    root_srvs: &[u32],
+    table_srvs_count: u32,
+    table_uavs_count: u32,
+    has_tables: bool,
+    has_shifts: bool,
+    static_samplers: u32,
+) -> ID3D12RootSignature {
+    let mut params = Vec::new();
+    let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+    params.push(D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: 0,
+                Num32BitValues: ud_dwords,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    });
+    for &reg in root_cbvs {
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: reg,
+                    RegisterSpace: 1,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+    }
+    for &reg in root_srvs {
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: reg,
+                    RegisterSpace: 1,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+    }
+    if has_tables {
+        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: u32::from(vx_shader::emit::SLOT_TABLES),
+            RegisterSpace: 1,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+            OffsetInDescriptorsFromTableStart: 0,
+        }));
+        let p: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().unwrap();
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: p,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+    }
+    if has_shifts {
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: u32::from(vx_shader::emit::SLOT_SHIFTS),
+                    RegisterSpace: 1,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+    }
+    if table_srvs_count > 0 {
+        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: table_srvs_count,
+            BaseShaderRegister: 0,
+            RegisterSpace: vx_shader::emit::PROMOTED_TABLE_SRV_SPACE,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                | D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS,
+            OffsetInDescriptorsFromTableStart: 0,
+        }));
+        let p: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().unwrap();
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: p,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+    }
+    if table_uavs_count > 0 {
+        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: table_uavs_count,
+            BaseShaderRegister: 0,
+            RegisterSpace: vx_shader::emit::PROMOTED_TABLE_SRV_SPACE,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+            OffsetInDescriptorsFromTableStart: 0,
+        }));
+        let p: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().unwrap();
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: p,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+    }
+    let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = (0..static_samplers)
+        .map(|i| D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxLOD: f32::MAX,
+            ShaderRegister: i,
+            RegisterSpace: 0,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        })
+        .collect();
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: samplers.len() as u32,
+                pStaticSamplers: samplers.as_ptr(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+            },
+        },
+    };
+    let mut blob = None;
+    let mut err_blob = None;
+    // SAFETY: `params`, `ranges`, and `samplers` live across serialization and root signature creation.
+    unsafe {
+        if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut err_blob)) {
+            let msg = err_blob
+                .map(|b| {
+                    std::str::from_utf8(std::slice::from_raw_parts(
+                        b.GetBufferPointer().cast::<u8>(),
+                        b.GetBufferSize(),
+                    ))
+                    .unwrap_or("")
+                    .to_owned()
+                })
+                .unwrap_or_default();
+            panic!("D3D12SerializeVersionedRootSignature failed: {e}: {msg}");
+        }
+        let blob = blob.expect("root sig blob");
+        let bytes = std::slice::from_raw_parts(
+            blob.GetBufferPointer().cast::<u8>(),
+            blob.GetBufferSize(),
+        );
+        device
+            .CreateRootSignature(0, bytes)
+            .expect("CreateRootSignature")
+    }
+}
+
+fn compile_replace_hlsl(hash: &str, heap_size: u32) -> Vec<u8> {
+    let dxc = find_dxc().expect("dxc.exe required");
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let replace_dir = manifest.parent().unwrap().parent().unwrap().join("shaders").join("replace");
+    let hlsl = replace_dir.join(format!("{hash}.compute.hlsl"));
+    let tmp_dir = std::env::temp_dir().join("vx_shader_p4_bench");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let out_dxil = tmp_dir.join(format!("{hash}_{heap_size}.dxil"));
+    let def_arg = format!("-DVICTORYX_VIEW_HEAP_SIZE={heap_size}u");
+    let out = std::process::Command::new(dxc)
+        .args([
+            "-nologo",
+            "-T",
+            "cs_6_6",
+            "-E",
+            "main",
+            "-HV",
+            "2021",
+            "-O3",
+            "-enable-16bit-types",
+            "-Qstrip_reflect",
+            "-Qstrip_debug",
+            &def_arg,
+            "-I",
+            replace_dir.to_str().unwrap(),
+            "-Fo",
+            out_dxil.to_str().unwrap(),
+            hlsl.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run dxc");
+    assert!(
+        out.status.success(),
+        "dxc failed on {hash} (heap={heap_size}):\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::read(&out_dxil).expect("read dxil")
+}
+
+fn parse_sidecar_regs(path: &Path, skip_shift: bool) -> Vec<u32> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut regs = Vec::new();
+    for line in text.lines() {
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        let mut parts = s.split_whitespace();
+        let Some(first) = parts.next() else { continue };
+        if skip_shift && first == "shift" {
+            continue;
+        }
+        if let Ok(r) = first.parse::<u32>() {
+            regs.push(r);
+        }
+    }
+    regs
+}
+
+/// Phase 4 verification: compiles all 5 ported compute shaders (1M & 2M heap variants)
+/// directly from `runtime/shaders/replace/*.compute.hlsl` + sidecars, validates with
+/// `dxil.dll`, and creates real D3D12 PSOs on the hardware GPU (including `[WaveSize(32)]`).
+#[test]
+#[ignore]
+fn bench_p4_five_compute_pso_gpu() {
+    let ctx = GpuCtx::new();
+    println!("GPU: {}", ctx.adapter_name);
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let replace_dir = manifest.parent().unwrap().parent().unwrap().join("shaders").join("replace");
+    let mut validator = vx_shader::emit::validator::Validator::load(
+        vx_shader::emit::validator::Validator::default_path().as_deref(),
+    )
+    .expect("dxil.dll validator");
+
+    // (hash, ud_dwords, has_tables, has_shifts, static_samplers)
+    let cases: &[(&str, u32, bool, bool, u32)] = &[
+        ("2dc364df5d3278b8", 8, false, false, 2),
+        ("34fb51b8a0312e82", 8, true, false, 2),
+        ("940c2635dc1312f4", 8, false, false, 2),
+        ("f0c91b4d2578f5bf", 8, false, false, 1),
+        ("a25ed0e3d4d521ba", 8, true, true, 0),
+    ];
+
+    for &(hash, ud, has_tables, has_shifts, samps) in cases {
+        let cbvs = parse_sidecar_regs(&replace_dir.join(format!("{hash}.compute.cbvs")), false);
+        let srvs = parse_sidecar_regs(&replace_dir.join(format!("{hash}.compute.srvs")), true);
+        let tsrvs = parse_sidecar_regs(&replace_dir.join(format!("{hash}.compute.tsrvs")), false);
+        let tuavs = parse_sidecar_regs(&replace_dir.join(format!("{hash}.compute.tuavs")), false);
+        let tsrvs_n = tsrvs.iter().copied().max().map_or(0, |m| m + 1);
+        let tuavs_n = tuavs.iter().copied().max().map_or(0, |m| m + 1);
+        let root = make_promoted_compute_root_sig(
+            &ctx.device,
+            ud,
+            &cbvs,
+            &srvs,
+            tsrvs_n,
+            tuavs_n,
+            has_tables,
+            has_shifts,
+            samps,
+        );
+        for heap_size in [1_000_000u32, 2_097_152u32] {
+            let mut dxil = compile_replace_hlsl(hash, heap_size);
+            validator
+                .validate(&mut dxil)
+                .unwrap_or_else(|e| panic!("dxil validate failed on {hash}: {e}"));
+            let (_pso, pso_ms) = make_compute_pso(&ctx.device, &root, &dxil);
+            println!(
+                "P4 Compute PSO {hash} (heap={heap_size}): DXIL={} B, cbvs={}, srvs={}, tsrvs={}, tuavs={}, PSO={pso_ms:.2} ms [OK]",
+                dxil.len(),
+                cbvs.len(),
+                srvs.len(),
+                tsrvs.len(),
+                tuavs.len()
+            );
+        }
+    }
+}
+
+fn load_corpus_containers(path: &Path) -> Vec<Vec<u8>> {
+    let raw = std::fs::read(path).expect("read VX_BENCH_CORPUS_BIN");
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= raw.len() {
+        let len = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos + len > raw.len() {
+            break;
+        }
+        out.push(raw[pos..pos + len].to_vec());
+        pos += len;
+    }
+    out
+}
+
+/// Phase 4 full corpus validation across all shaders in `VX_BENCH_CORPUS_BIN`.
+/// Configure target via env:
+///   - `VX_BENCH_WAVE=64` (default: AMD RDNA 4 Wave64) or `32` (NVIDIA Wave32)
+///   - `VICTORYX_PROMOTE_BINDINGS=1` (default) or `0`
+#[test]
+#[ignore]
+fn validate_p4_corpus_rpf() {
+    let Some(path) = std::env::var_os("VX_BENCH_CORPUS_BIN").map(PathBuf::from) else {
+        eprintln!("skipping validate_p4_corpus_rpf: VX_BENCH_CORPUS_BIN not set");
+        return;
+    };
+    let wave: u32 = std::env::var("VX_BENCH_WAVE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    if wave == 32 {
+        vx_shader::emit::set_host_max_wave(32);
+        vx_shader::emit::set_host_amd(false);
+        vx_shader::emit::set_host_amd_rdna4(false);
+        vx_shader::emit::set_host_nvidia(true);
+    } else {
+        vx_shader::emit::set_host_max_wave(64);
+        vx_shader::emit::set_host_amd(true);
+        vx_shader::emit::set_host_amd_rdna4(true);
+        vx_shader::emit::set_host_nvidia(false);
+    }
+    let containers = load_corpus_containers(&path);
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(16);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let t0 = Instant::now();
+
+    #[derive(Default)]
+    struct Stats {
+        translated: usize,
+        failed: usize,
+        val_failed: usize,
+        cs_translated: usize,
+        cs_val_failed: usize,
+        overshoots: usize,
+        with_promotions: usize,
+        promoted_cbvs: usize,
+        promoted_srvs: usize,
+        promoted_table_srvs: usize,
+        bundled_srvs: usize,
+        promoted_samplers: usize,
+        promoted_table_uavs: usize,
+        packed_shifts: usize,
+        dxil_bytes: u64,
+        root_dwords_sum: u64,
+        max_root_dwords: u32,
+        fail_reasons: std::collections::BTreeMap<String, usize>,
+        val_reasons: std::collections::BTreeMap<String, (usize, String)>,
+    }
+
+    let merged = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut st = Stats::default();
+                    let mut val = vx_shader::emit::validator::Validator::load(
+                        vx_shader::emit::validator::Validator::default_path().as_deref(),
+                    )
+                    .expect("dxil.dll validator");
+                    loop {
+                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= containers.len() {
+                            break;
+                        }
+                        let c = &containers[i];
+                        let dig = vx_shader::emit::container_digest(c);
+                        let short = u64::from_be_bytes(dig[..8].try_into().unwrap());
+                        match vx_shader::emit::translate(c) {
+                            Ok(mut hs) => {
+                                st.translated += 1;
+                                if hs.stage == vx_shader::HwStage::Cs {
+                                    st.cs_translated += 1;
+                                }
+                                st.dxil_bytes += hs.dxil.len() as u64;
+                                let rd = hs.root_dwords();
+                                st.root_dwords_sum += u64::from(rd);
+                                st.max_root_dwords = st.max_root_dwords.max(rd);
+                                if rd > vx_shader::emit::ROOT_SIGNATURE_DWORDS {
+                                    st.overshoots += 1;
+                                }
+                                if hs.has_promotions() {
+                                    st.with_promotions += 1;
+                                }
+                                st.promoted_cbvs += hs.promoted_cbvs.len();
+                                st.promoted_srvs += hs.promoted_srvs.len();
+                                st.promoted_table_srvs += hs.promoted_table_srvs.len();
+                                st.bundled_srvs += usize::from(hs.promoted_bundle);
+                                st.promoted_samplers += hs.promoted_samplers.len();
+                                st.promoted_table_uavs += hs.promoted_table_uavs.len();
+                                st.packed_shifts += usize::from(hs.packed_shifts);
+                                if let Err(e) = val.validate(&mut hs.dxil) {
+                                    st.val_failed += 1;
+                                    if hs.stage == vx_shader::HwStage::Cs {
+                                        st.cs_val_failed += 1;
+                                    }
+                                    let first = e
+                                        .lines()
+                                        .find(|l| l.contains("error"))
+                                        .unwrap_or(e.lines().next().unwrap_or(""))
+                                        .trim()
+                                        .to_owned();
+                                    let entry = st
+                                        .val_reasons
+                                        .entry(first)
+                                        .or_insert_with(|| (0, format!("{short:016x} ({:?})", hs.stage)));
+                                    entry.0 += 1;
+                                }
+                            }
+                            Err(e) => {
+                                st.failed += 1;
+                                *st.fail_reasons.entry(e.to_string()).or_default() += 1;
+                            }
+                        }
+                    }
+                    st
+                })
+            })
+            .collect();
+        let mut total = Stats::default();
+        for h in handles {
+            let st = h.join().unwrap();
+            total.translated += st.translated;
+            total.failed += st.failed;
+            total.val_failed += st.val_failed;
+            total.cs_translated += st.cs_translated;
+            total.cs_val_failed += st.cs_val_failed;
+            total.overshoots += st.overshoots;
+            total.with_promotions += st.with_promotions;
+            total.promoted_cbvs += st.promoted_cbvs;
+            total.promoted_srvs += st.promoted_srvs;
+            total.promoted_table_srvs += st.promoted_table_srvs;
+            total.bundled_srvs += st.bundled_srvs;
+            total.promoted_samplers += st.promoted_samplers;
+            total.promoted_table_uavs += st.promoted_table_uavs;
+            total.packed_shifts += st.packed_shifts;
+            total.dxil_bytes += st.dxil_bytes;
+            total.root_dwords_sum += st.root_dwords_sum;
+            total.max_root_dwords = total.max_root_dwords.max(st.max_root_dwords);
+            for (k, n) in st.fail_reasons {
+                *total.fail_reasons.entry(k).or_default() += n;
+            }
+            for (k, (n, ex)) in st.val_reasons {
+                let e = total.val_reasons.entry(k).or_insert((0, ex));
+                e.0 += n;
+            }
+        }
+        total
+    });
+
+    let elapsed = t0.elapsed().as_secs_f64();
+    let promote_env = std::env::var("VICTORYX_PROMOTE_BINDINGS").unwrap_or_else(|_| "1".into());
+    println!(
+        "=== CORPUS VALIDATION (wave={wave}, PROMOTE={promote_env}, dxc_opt={}, {:.2}s, {threads}T) ===",
+        vx_shader::emit::dxc_opt_enabled(),
+        elapsed
+    );
+    println!(
+        "containers={} translated={} (CS={}) failed={} validated={} val_failed={} (CS_val_failed={}) overshoots(>64DW)={}",
+        containers.len(),
+        merged.translated,
+        merged.cs_translated,
+        merged.failed,
+        merged.translated - merged.val_failed,
+        merged.val_failed,
+        merged.cs_val_failed,
+        merged.overshoots
+    );
+    println!(
+        "promotions: shaders_with_promo={} ({:.1}%) cbvs={} root_srvs={} table_srvs={} bundled={} samplers={} table_uavs={} packed_shifts={}",
+        merged.with_promotions,
+        100.0 * merged.with_promotions as f64 / merged.translated.max(1) as f64,
+        merged.promoted_cbvs,
+        merged.promoted_srvs,
+        merged.promoted_table_srvs,
+        merged.bundled_srvs,
+        merged.promoted_samplers,
+        merged.promoted_table_uavs,
+        merged.packed_shifts
+    );
+    println!(
+        "dxil_total={} MiB, avg_root_dwords={:.2}, max_root_dwords={}",
+        merged.dxil_bytes / (1024 * 1024),
+        merged.root_dwords_sum as f64 / merged.translated.max(1) as f64,
+        merged.max_root_dwords
+    );
+    let mut non_preexisting_val = 0usize;
+    for (reason, (count, ex)) in &merged.val_reasons {
+        println!("  dxil_val ({count:5}): {reason}  [e.g. {ex}]");
+        let known_preexisting = reason.contains("Pipeline State Validation")
+            || reason.contains("Program Output Signature")
+            || reason.contains("Program Input Signature")
+            || reason.contains("vertex plus primitive output size is greater than 32768");
+        if !known_preexisting {
+            non_preexisting_val += *count;
+        }
+    }
+    assert_eq!(merged.cs_val_failed, 0, "Compute DXIL validation failures detected!");
+    assert_eq!(non_preexisting_val, 0, "New non-preexisting DXIL validation failures detected!");
+    assert_eq!(merged.overshoots, 0, "Root signature >64 DWORD overshoots detected!");
+}
+
+/// Phase 4 A/B benchmark of `VICTORYX_DXC_OPT` (`0` vs `1`) on RX 9070 XT:
+/// measures translation/optimization latency, DXIL byte size, `dxil.dll` validation,
+/// real D3D12 PSO compilation time, and real GPU dispatch timing + bit-exact output parity.
+#[cfg(feature = "host")]
+#[test]
+#[ignore]
+fn bench_p4_dxc_opt_ab_gpu() {
+    use vx_shader::emit::dxc_opt::{DEFAULT_PASSES, DxcOptimizer};
+    use vx_shader::emit::host::Host;
+    use vx_shader::emit::validator::Validator;
+
+    let ctx = GpuCtx::new();
+    println!("GPU: {}", ctx.adapter_name);
+    let host = Host::new().expect("Host::new");
+    let mut val = Validator::load(Validator::default_path().as_deref()).expect("dxil.dll");
+    let mut opt = DxcOptimizer::load(DxcOptimizer::default_path().as_deref())
+        .expect("dxcompiler.dll DxcOptimizer");
+    let pass_count = opt.available_pass_count().expect("available_pass_count");
+    println!("DxcOptimizer loaded: {pass_count} available LLVM passes");
+
+    vx_shader::emit::set_host_max_wave(64);
+    vx_shader::emit::set_host_amd(true);
+    vx_shader::emit::set_host_amd_rdna4(true);
+
+    // Part 1: Real corpus largest compute + pixel + mesh shaders A/B (translate + optimize + validate + RX 9070 XT PSO compile).
+    if let Some(path) = std::env::var_os("VX_BENCH_CORPUS_BIN").map(PathBuf::from) {
+        let containers = load_corpus_containers(&path);
+        // Select the 8 largest compute shaders, 4 largest pixel shaders, and 4 largest mesh shaders.
+        let mut by_stage: [Vec<(usize, usize, u64)>; 3] = Default::default();
+        for (idx, c) in containers.iter().enumerate() {
+            let Ok(parsed) = vx_shader::Container::parse(c) else { continue };
+            let Some(part) = parsed.part(vx_shader::FourCC::DXIL) else { continue };
+            let Ok(progs) = vx_shader::native_programs(part.data) else { continue };
+            for p in &progs {
+                let bucket = match p.stage {
+                    vx_shader::HwStage::Cs => 0,
+                    vx_shader::HwStage::Ps => 1,
+                    vx_shader::HwStage::Ms => 2,
+                    _ => continue,
+                };
+                by_stage[bucket].push((p.code.len(), idx, vx_shader::emit::code_key(&p.code)));
+            }
+        }
+        let mut picked: Vec<(usize, u64)> = Vec::new();
+        for (bucket, take_n) in [(0usize, 8usize), (1, 4), (2, 4)] {
+            by_stage[bucket].sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            for &(_, idx, key) in by_stage[bucket].iter().take(take_n) {
+                picked.push((idx, key));
+            }
+        }
+        println!("\n--- Real Corpus Top-16 Heavy Shaders: VICTORYX_DXC_OPT=0 vs =1 ---");
+        let mut total_tr_ms = 0.0f64;
+        let mut total_opt_ms = 0.0f64;
+        let mut total_off_bytes = 0usize;
+        let mut total_on_bytes = 0usize;
+        let mut total_off_pso = 0.0f64;
+        let mut total_on_pso = 0.0f64;
+        let mut cs_count = 0usize;
+        for (idx, short) in picked {
+            let c = &containers[idx];
+            let t_tr = Instant::now();
+            let Ok(mut hs_off) = vx_shader::emit::translate(c) else { continue };
+            let tr_ms = t_tr.elapsed().as_secs_f64() * 1000.0;
+            if hs_off.stage == vx_shader::HwStage::Cs {
+                val.validate(&mut hs_off.dxil).expect("validate cs off");
+            }
+
+            let cont = vx_shader::Container::parse(&hs_off.dxil).expect("parse dxil");
+            let dxil_part = cont.part(vx_shader::FourCC(*b"DXIL")).expect("DXIL part");
+            let bc_off = u32::from_le_bytes(dxil_part.data[16..20].try_into().unwrap()) as usize;
+            let bc_len = u32::from_le_bytes(dxil_part.data[20..24].try_into().unwrap()) as usize;
+            let raw_bc = &dxil_part.data[8 + bc_off..8 + bc_off + bc_len];
+
+            let t_opt = Instant::now();
+            let opt_bc = opt.optimize(raw_bc, DEFAULT_PASSES).expect("dxc optimize");
+            let opt_ms = t_opt.elapsed().as_secs_f64() * 1000.0;
+            total_tr_ms += tr_ms;
+            total_opt_ms += opt_ms;
+            total_off_bytes += raw_bc.len();
+            total_on_bytes += opt_bc.len();
+
+            let mut hs_on = hs_off.clone();
+            let mut new_dxil_part = dxil_part.data[..8 + bc_off].to_vec();
+            let pad = (4 - (opt_bc.len() % 4)) % 4;
+            let total_dwords = ((opt_bc.len() + pad) / 4 + 6) as u32;
+            new_dxil_part[4..8].copy_from_slice(&total_dwords.to_le_bytes());
+            new_dxil_part[20..24].copy_from_slice(&(opt_bc.len() as u32).to_le_bytes());
+            new_dxil_part.extend_from_slice(&opt_bc);
+            new_dxil_part.resize(new_dxil_part.len() + pad, 0);
+            let mut parts_data: Vec<(vx_shader::FourCC, Vec<u8>)> = cont
+                .parts
+                .iter()
+                .map(|p| {
+                    if p.fourcc == vx_shader::FourCC(*b"DXIL") {
+                        (p.fourcc, new_dxil_part.clone())
+                    } else {
+                        (p.fourcc, p.data.to_vec())
+                    }
+                })
+                .collect();
+            let mut rebuilt = Vec::new();
+            rebuilt.extend_from_slice(b"DXBC");
+            rebuilt.extend_from_slice(&[0u8; 16]);
+            rebuilt.extend_from_slice(&1u32.to_le_bytes());
+            rebuilt.extend_from_slice(&0u32.to_le_bytes());
+            rebuilt.extend_from_slice(&(parts_data.len() as u32).to_le_bytes());
+            let mut offset = 32 + 4 * parts_data.len();
+            for (_, data) in &parts_data {
+                rebuilt.extend_from_slice(&(offset as u32).to_le_bytes());
+                offset += 8 + data.len();
+            }
+            for (cc, data) in parts_data.drain(..) {
+                rebuilt.extend_from_slice(&cc.0);
+                rebuilt.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                rebuilt.extend_from_slice(&data);
+            }
+            let total_len = rebuilt.len() as u32;
+            rebuilt[24..28].copy_from_slice(&total_len.to_le_bytes());
+            hs_on.dxil = rebuilt;
+            if hs_on.stage == vx_shader::HwStage::Cs {
+                val.validate(&mut hs_on.dxil).expect("validate cs on");
+            }
+
+            if hs_off.stage == vx_shader::HwStage::Cs {
+                let t0 = Instant::now();
+                let _ = host.compute_pipeline(&hs_off).expect("pso off");
+                let pso_off = t0.elapsed().as_secs_f64() * 1000.0;
+                let t1 = Instant::now();
+                let _ = host.compute_pipeline(&hs_on).expect("pso on");
+                let pso_on = t1.elapsed().as_secs_f64() * 1000.0;
+                total_off_pso += pso_off;
+                total_on_pso += pso_on;
+                cs_count += 1;
+                println!(
+                    "  {short:016x} (CS): tr={tr_ms:6.2}ms opt={opt_ms:6.2}ms | bc {:7} -> {:7} B ({:+.1}%) | PSO {pso_off:7.2} -> {pso_on:7.2} ms",
+                    raw_bc.len(),
+                    opt_bc.len(),
+                    100.0 * (opt_bc.len() as f64 - raw_bc.len() as f64) / raw_bc.len() as f64
+                );
+            } else {
+                println!(
+                    "  {short:016x} ({:?}): tr={tr_ms:6.2}ms opt={opt_ms:6.2}ms | bc {:7} -> {:7} B ({:+.1}%)",
+                    hs_off.stage,
+                    raw_bc.len(),
+                    opt_bc.len(),
+                    100.0 * (opt_bc.len() as f64 - raw_bc.len() as f64) / raw_bc.len() as f64
+                );
+            }
+        }
+        if total_off_bytes > 0 {
+            println!(
+                "SUMMARY (top-16 heavy, {cs_count} CS PSOs): tr={total_tr_ms:.2} ms, opt_overhead={total_opt_ms:.2} ms ({:.2}x tr), bitcode {total_off_bytes} -> {total_on_bytes} B ({:+.1}%), CS PSO compile {total_off_pso:.2} -> {total_on_pso:.2} ms ({:.2}x)",
+                total_opt_ms / total_tr_ms.max(0.01),
+                100.0 * (total_on_bytes as f64 - total_off_bytes as f64) / total_off_bytes as f64,
+                total_off_pso / total_on_pso.max(0.01)
+            );
+        }
+    }
+
+    // Part 2: Real RX 9070 XT GPU dispatch A/B (`DXC_OPT=0` vs `DXC_OPT=1`) on a heavy
+    // looping compute shader (256 iterations of dependent FMA + bitops + conditionals)
+    // with hardware timestamp queries and 100% bit-exact readback verification.
+    let mut ctx_mut = GpuCtx::new();
+    let hlsl_src = r#"
+cbuffer Params : register(b0, space0) { uint4 ud[2]; };
+RWByteAddressBuffer dst : register(u0, space1);
+[numthreads(64, 1, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+    uint id = dtid.x;
+    float a = asfloat(0x3f800000u + (id & 1023u) * 16u);
+    float b = asfloat(ud[0].x);
+    float acc = 0.0f;
+    uint m = id ^ ud[0].y;
+    [loop]
+    for (uint i = 0u; i < 256u; ++i) {
+        uint k = (m + i * 3u) & 255u;
+        float x = a + (float)k * 0.00390625f;
+        float y = x * b + 0.125f;
+        float z = (x * b + 0.125f) * 0.5f + y;
+        acc += ((k & 1u) != 0u) ? (z * 0.999f) : (z * 1.001f);
+        m = (m * 1664525u + 1013904223u);
+    }
+    dst.Store((id & 65535u) << 2u, asuint(acc) ^ m);
+}
+"#;
+    // Compile with -Od so DXC emits unoptimized bitcode resembling translated DXIL, then A/B DxcOptimizer!
+    let dxc = find_dxc().expect("dxc.exe");
+    let tmp_dir = std::env::temp_dir().join("vx_shader_p4_bench");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let hlsl_path = tmp_dir.join("dxc_opt_ab_kernel.hlsl");
+    let dxil_path = tmp_dir.join("dxc_opt_ab_kernel.dxil");
+    std::fs::write(&hlsl_path, hlsl_src).expect("write kernel");
+    let out = std::process::Command::new(dxc)
+        .args([
+            "-nologo", "-T", "cs_6_6", "-E", "main", "-HV", "2021", "-Od",
+            "-Qstrip_reflect", "-Qstrip_debug",
+            "-Fo", dxil_path.to_str().unwrap(),
+            hlsl_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("dxc -Od");
+    assert!(out.status.success(), "dxc -Od failed: {}", String::from_utf8_lossy(&out.stderr));
+    let mut dxil_off = std::fs::read(&dxil_path).expect("read dxil_off");
+    val.validate(&mut dxil_off).expect("val dxil_off");
+
+    let cont = vx_shader::Container::parse(&dxil_off).expect("parse");
+    let dxil_part = cont.part(vx_shader::FourCC(*b"DXIL")).expect("DXIL");
+    let bc_off = u32::from_le_bytes(dxil_part.data[16..20].try_into().unwrap()) as usize;
+    let bc_len = u32::from_le_bytes(dxil_part.data[20..24].try_into().unwrap()) as usize;
+    let raw_bc = &dxil_part.data[8 + bc_off..8 + bc_off + bc_len];
+    let t_opt = Instant::now();
+    let opt_bc = opt.optimize(raw_bc, DEFAULT_PASSES).expect("dxc optimize kernel");
+    let opt_ms = t_opt.elapsed().as_secs_f64() * 1000.0;
+
+    let mut new_dxil = dxil_part.data[..8 + bc_off].to_vec();
+    let pad = (4 - (opt_bc.len() % 4)) % 4;
+    let total_dwords = ((opt_bc.len() + pad) / 4 + 6) as u32;
+    new_dxil[4..8].copy_from_slice(&total_dwords.to_le_bytes());
+    new_dxil[20..24].copy_from_slice(&(opt_bc.len() as u32).to_le_bytes());
+    new_dxil.extend_from_slice(&opt_bc);
+    new_dxil.resize(new_dxil.len() + pad, 0);
+    let mut dxil_on = Vec::new();
+    let parts_data: Vec<(vx_shader::FourCC, Vec<u8>)> = cont
+        .parts
+        .iter()
+        .map(|p| {
+            if p.fourcc == vx_shader::FourCC(*b"DXIL") {
+                (p.fourcc, new_dxil.clone())
+            } else {
+                (p.fourcc, p.data.to_vec())
+            }
+        })
+        .collect();
+    dxil_on.extend_from_slice(b"DXBC");
+    dxil_on.extend_from_slice(&[0u8; 16]);
+    dxil_on.extend_from_slice(&1u32.to_le_bytes());
+    dxil_on.extend_from_slice(&0u32.to_le_bytes());
+    dxil_on.extend_from_slice(&(parts_data.len() as u32).to_le_bytes());
+    let mut off = 32 + 4 * parts_data.len();
+    for (_, d) in &parts_data {
+        dxil_on.extend_from_slice(&(off as u32).to_le_bytes());
+        off += 8 + d.len();
+    }
+    for (cc, d) in parts_data {
+        dxil_on.extend_from_slice(&cc.0);
+        dxil_on.extend_from_slice(&(d.len() as u32).to_le_bytes());
+        dxil_on.extend_from_slice(&d);
+    }
+    let total_len = dxil_on.len() as u32;
+    dxil_on[24..28].copy_from_slice(&total_len.to_le_bytes());
+    val.validate(&mut dxil_on).expect("val dxil_on");
+
+    // Root sig: b0 space0 (8 dwords), u0 space1 (root UAV).
+    let root = {
+        let params = [
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                        Num32BitValues: 8,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: 0,
+                        RegisterSpace: 1,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: 2,
+                    pParameters: params.as_ptr(),
+                    NumStaticSamplers: 0,
+                    pStaticSamplers: std::ptr::null(),
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                },
+            },
+        };
+        let mut blob = None;
+        // SAFETY: valid root signature descriptor and out blob.
+        unsafe {
+            D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).expect("serialize");
+            let blob = blob.unwrap();
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            ctx_mut.device.CreateRootSignature::<ID3D12RootSignature>(0, bytes).expect("CreateRootSignature")
+        }
+    };
+    let (pso_off, pso_off_ms) = make_compute_pso(&ctx_mut.device, &root, &dxil_off);
+    let (pso_on, pso_on_ms) = make_compute_pso(&ctx_mut.device, &root, &dxil_on);
+
+    const OUT_DWORDS: usize = 65536;
+    let out_buf = create_buffer(
+        &ctx_mut.device,
+        (OUT_DWORDS * 4) as u64,
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+    let rb_buf = create_buffer(
+        &ctx_mut.device,
+        (OUT_DWORDS * 4) as u64,
+        D3D12_HEAP_TYPE_READBACK,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+
+    let mut run_kernel = |label: &str, pso: &ID3D12PipelineState| -> (f64, Vec<u32>) {
+        let ud = [0.75f32.to_bits(), 0x1357_9BDFu32, 0, 0, 0, 0, 0, 0];
+        let mut measure = |reps: u32| -> f64 {
+            // SAFETY: valid compute root bindings, dispatches, and GPU timestamp queries.
+            unsafe {
+                ctx_mut.reset();
+                ctx_mut.list.SetComputeRootSignature(&root);
+                ctx_mut.list.SetPipelineState(pso);
+                ctx_mut.list.SetComputeRoot32BitConstants(0, 8, ud.as_ptr().cast(), 0);
+                ctx_mut.list.SetComputeRootUnorderedAccessView(1, out_buf.GetGPUVirtualAddress());
+                ctx_mut.list.EndQuery(&ctx_mut.query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                for _ in 0..reps {
+                    ctx_mut.list.Dispatch(16384, 1, 1);
+                }
+                ctx_mut.list.EndQuery(&ctx_mut.query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                ctx_mut.list.ResolveQueryData(&ctx_mut.query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &ctx_mut.query_readback, 0);
+                ctx_mut.execute_and_wait();
+                ctx_mut.read_timestamp_us() / f64::from(reps)
+            }
+        };
+        let _ = measure(4);
+        let mut samples = [0.0f64; 9];
+        for s in &mut samples {
+            *s = measure(32);
+        }
+        let us = median(&mut samples);
+        // Read back output buffer for bit-exact parity verification.
+        // SAFETY: valid barrier + copy + map on live buffers.
+        let got = unsafe {
+            ctx_mut.reset();
+            let b0 = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&out_buf),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    }),
+                },
+            };
+            ctx_mut.list.ResourceBarrier(&[b0]);
+            ctx_mut.list.CopyResource(&rb_buf, &out_buf);
+            let b1 = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&out_buf),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    }),
+                },
+            };
+            ctx_mut.list.ResourceBarrier(&[b1]);
+            ctx_mut.execute_and_wait();
+            let mut ptr = std::ptr::null_mut();
+            rb_buf.Map(0, None, Some(&mut ptr)).expect("map rb");
+            let v = std::slice::from_raw_parts(ptr.cast::<u32>(), OUT_DWORDS).to_vec();
+            rb_buf.Unmap(0, None);
+            v
+        };
+        println!("  GPU kernel ({label}): {us:.2} us/dispatch");
+        (us, got)
+    };
+
+    println!("\n--- RX 9070 XT Compute Dispatch A/B (16384x64 threads, 256-iter loop) ---");
+    let (off_us, off_out) = run_kernel("DXC_OPT=0", &pso_off);
+    let (on_us, on_out) = run_kernel("DXC_OPT=1", &pso_on);
+    assert_eq!(off_out, on_out, "DXC_OPT=0 vs =1 GPU output mismatch!");
+    println!(
+        "  => Kernel A/B: bc {} -> {} B ({:+.1}%), opt={opt_ms:.2}ms, PSO {pso_off_ms:.2} -> {pso_on_ms:.2}ms, GPU {off_us:.2} -> {on_us:.2} us ({:.2}x) [100% BIT-EXACT]",
+        raw_bc.len(),
+        opt_bc.len(),
+        100.0 * (opt_bc.len() as f64 - raw_bc.len() as f64) / raw_bc.len() as f64,
+        off_us / on_us
+    );
+}
