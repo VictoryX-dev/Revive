@@ -227,10 +227,10 @@
 //! texture (`VICTORYX_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1969,6 +1969,21 @@ impl Store {
         }
     }
 
+    /// Coalesces retirement-point byte totals sharing `(started, frame)` so
+    /// `trim` does not scan thousands of duplicate tuples per frame
+    /// (adapted from `skuza-oss/vodka` `a99e7d9`, GPL-3.0-or-later).
+    fn note_drop(&mut self, started: u64, frame: u64, bytes: u64) {
+        if let Some((last, at, total)) = self.going.back_mut()
+            && *last == started
+            && *at == frame
+            && let Some(sum) = total.checked_add(bytes)
+        {
+            *total = sum;
+            return;
+        }
+        self.going.push_back((started, frame, bytes));
+    }
+
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept. Its `Arc<Hosted>` is pushed to
     /// `self.evicted` so D3D12 COM teardown runs outside the `MIPS` write lock.
@@ -1977,7 +1992,7 @@ impl Store {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         KEPT_NONEMPTY.store(!self.kept.is_empty(), Relaxed);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.note_drop(crate::host::started(), frame, s.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
@@ -2020,21 +2035,56 @@ struct KeptCap {
 ///
 /// Before the host exists `uma_opt()` cannot say, so nothing is decided or
 /// cached until it does.
+/// Queries `(total_phys, avail_phys, avail_commit)` via `GlobalMemoryStatusEx`.
+#[cfg(windows)]
+fn host_memory_status() -> Option<(u64, u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `dwLength` matches the writable `MEMORYSTATUSEX` output struct.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+        Some((status.ullTotalPhys, status.ullAvailPhys, status.ullAvailPageFile))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn host_memory_status() -> Option<(u64, u64, u64)> {
+    None
+}
+
+fn small_host_ram() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| host_memory_status().is_some_and(|(total, _, _)| total <= SMALL_HOST_RAM_BYTES))
+}
+
+const SMALL_HOST_RAM_BYTES: u64 = 16 << 30;
+const DEFAULT_SMALL_RAM_KEPT_MIPS_MB: u64 = 256;
+const PAGER_RECLAIM_HEADROOM_BYTES: u64 = 6 << 30;
+
 fn kept_cap() -> KeptCap {
-    static CAP: std::sync::OnceLock<KeptCap> = std::sync::OnceLock::new();
+    static CAP: OnceLock<KeptCap> = OnceLock::new();
     if let Some(&cap) = CAP.get() {
         return cap;
     }
     if crate::host::host_if_initialized().is_none() {
-        return effective_kept_cap(std::env::var("VICTORYX_KEPT_MIPS_MB").ok().as_deref(), false);
+        return effective_kept_cap(std::env::var("VICTORYX_KEPT_MIPS_MB").ok().as_deref(), false, small_host_ram());
     }
     *CAP.get_or_init(|| {
         let uma = crate::host::uma_opt();
-        let cap = effective_kept_cap(std::env::var("VICTORYX_KEPT_MIPS_MB").ok().as_deref(), uma);
+        let small_ram = small_host_ram();
+        let cap = effective_kept_cap(std::env::var("VICTORYX_KEPT_MIPS_MB").ok().as_deref(), uma, small_ram);
         if let Some(bytes) = cap.explicit {
             tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (VICTORYX_KEPT_MIPS_MB)");
         } else if let Some(bytes) = cap.ceiling {
-            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (UMA ceiling)");
+            tracing::info!(
+                mb = bytes >> 20,
+                reason = if small_ram { "<= 16 GiB RAM ceiling" } else { "UMA ceiling" },
+                "kept mip levels: no more than this kept"
+            );
         }
         cap
     })
@@ -2046,10 +2096,11 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 }
 
 /// The kept-mips cap for `value` (`VICTORYX_KEPT_MIPS_MB`): its megabytes as
-/// the explicit cap; none for `none` / `off` / `unlimited`; else on UMA the
-/// default ceiling. Ported from neon-agi/tequila `3b383a4`
-/// (GPL-3.0-or-later).
-fn effective_kept_cap(value: Option<&str>, uma: bool) -> KeptCap {
+/// the explicit cap; none for `none` / `off` / `unlimited`; else a ceiling of
+/// [`DEFAULT_SMALL_RAM_KEPT_MIPS_MB`] on `<= 16 GiB` RAM hosts or
+/// [`DEFAULT_UMA_KEPT_MIPS_MB`] on UMA hosts. Ported from neon-agi/tequila
+/// `3b383a4` (GPL-3.0-or-later) with `<= 16 GiB` host RAM awareness.
+fn effective_kept_cap(value: Option<&str>, uma: bool, small_ram: bool) -> KeptCap {
     let none = KeptCap { explicit: None, ceiling: None };
     if let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) {
         if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("unlimited") {
@@ -2059,7 +2110,13 @@ fn effective_kept_cap(value: Option<&str>, uma: bool) -> KeptCap {
             return KeptCap { explicit: Some(cap), ceiling: None };
         }
     }
-    if uma { KeptCap { explicit: None, ceiling: Some(DEFAULT_UMA_KEPT_MIPS_MB << 20) } } else { none }
+    let ceiling = match (uma, small_ram) {
+        (true, true) => Some((DEFAULT_UMA_KEPT_MIPS_MB.min(DEFAULT_SMALL_RAM_KEPT_MIPS_MB)) << 20),
+        (false, true) => Some(DEFAULT_SMALL_RAM_KEPT_MIPS_MB << 20),
+        (true, false) => Some(DEFAULT_UMA_KEPT_MIPS_MB << 20),
+        (false, false) => None,
+    };
+    KeptCap { explicit: None, ceiling }
 }
 
 /// The kept-mips ceiling on a UMA host, in MiB. [`kept_limit`]'s
@@ -2102,19 +2159,23 @@ mod kept_cap_tests {
 
     #[test]
     fn uma_default_is_a_ceiling_and_keywords_lift_it() {
-        let ceiling = KeptCap { explicit: None, ceiling: Some(512 << 20) };
+        let uma_ceiling = KeptCap { explicit: None, ceiling: Some(512 << 20) };
+        let small_ram_ceiling = KeptCap { explicit: None, ceiling: Some(256 << 20) };
         let none = KeptCap { explicit: None, ceiling: None };
         let explicit = |mb: u64| KeptCap { explicit: Some(mb << 20), ceiling: None };
-        assert_eq!(effective_kept_cap(None, true), ceiling);
-        assert_eq!(effective_kept_cap(None, false), none);
-        assert_eq!(effective_kept_cap(Some(""), true), ceiling);
-        assert_eq!(effective_kept_cap(Some("lots"), true), ceiling);
-        assert_eq!(effective_kept_cap(Some("none"), true), none);
-        assert_eq!(effective_kept_cap(Some(" Off "), true), none);
-        assert_eq!(effective_kept_cap(Some("UNLIMITED"), true), none);
-        assert_eq!(effective_kept_cap(Some("256"), true), explicit(256));
-        assert_eq!(effective_kept_cap(Some("256"), false), explicit(256));
-        assert_eq!(effective_kept_cap(Some("0"), true), explicit(0));
+        assert_eq!(effective_kept_cap(None, true, false), uma_ceiling);
+        assert_eq!(effective_kept_cap(None, false, false), none);
+        assert_eq!(effective_kept_cap(None, false, true), small_ram_ceiling);
+        assert_eq!(effective_kept_cap(None, true, true), small_ram_ceiling);
+        assert_eq!(effective_kept_cap(Some(""), true, false), uma_ceiling);
+        assert_eq!(effective_kept_cap(Some("lots"), true, false), uma_ceiling);
+        assert_eq!(effective_kept_cap(Some("none"), true, true), none);
+        assert_eq!(effective_kept_cap(Some(" Off "), true, true), none);
+        assert_eq!(effective_kept_cap(Some("UNLIMITED"), true, true), none);
+        assert_eq!(effective_kept_cap(Some("256"), true, false), explicit(256));
+        assert_eq!(effective_kept_cap(Some("256"), false, false), explicit(256));
+        assert_eq!(effective_kept_cap(Some("512"), false, true), explicit(512));
+        assert_eq!(effective_kept_cap(Some("0"), true, true), explicit(0));
     }
 
     #[test]
@@ -2183,6 +2244,9 @@ pub(crate) fn submission() {
     {
         crate::detile_gpu::trim_idle();
         crate::texevents::trim_uploads(now);
+        if host_memory_status().is_some_and(|(_, _, commit)| commit < PAGER_RECLAIM_HEADROOM_BYTES) {
+            crate::pager::reclaim_kept();
+        }
     }
     if !KEPT_NONEMPTY.load(Relaxed) {
         return;
@@ -2277,6 +2341,253 @@ struct Loading {
     /// upload and exchange (its texture is in its resting state from then).
     unsent: Option<Unsent>,
     sent: bool,
+    /// Pending async detile completion barrier; [`level_image`] waits here
+    /// outside the `MIPS` lock before reading upload or card bytes.
+    landing: Option<Arc<Landing>>,
+}
+
+/// Completion barrier for a queued loaded-texture detile job.
+/// Readers wait outside the global `MIPS` lock.
+#[derive(Default)]
+struct Landing {
+    done: Mutex<bool>,
+    woke: Condvar,
+}
+
+impl Landing {
+    fn finish(&self) {
+        *self.done.lock() = true;
+        self.woke.notify_all();
+    }
+
+    fn wait(&self) {
+        let mut done = self.done.lock();
+        while !*done {
+            self.woke.wait(&mut done);
+        }
+    }
+}
+
+const LOADED_QUEUE_CAP: usize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Given {
+    Full,
+    Stopped,
+}
+
+/// Keep streaming worker pools to two workers each on `<= 8C/16T` hosts so
+/// texture/detile pools do not oversubscribe 8 physical cores (adapted from
+/// `skuza-oss/vodka` `24c529a` + `3ab56a9`, GPL-3.0-or-later).
+pub(crate) fn pool_workers(logical: usize) -> usize {
+    if logical <= 16 { 2 } else { (logical / 6).clamp(3, 4) }
+}
+
+struct WorkQueue<T> {
+    capacity: usize,
+    state: Mutex<QueueState<T>>,
+    ready: Condvar,
+}
+
+struct QueueState<T> {
+    jobs: VecDeque<T>,
+    closed: bool,
+}
+
+impl<T> WorkQueue<T> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            state: Mutex::new(QueueState { jobs: VecDeque::new(), closed: false }),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// Non-blocking enqueue: returns the job immediately if full or closed so
+    /// callers can run work inline without blocking or dropping it.
+    fn try_push(&self, job: T) -> Result<(), (Given, T)> {
+        let mut state = self.state.lock();
+        if state.closed {
+            return Err((Given::Stopped, job));
+        }
+        if state.jobs.len() >= self.capacity {
+            return Err((Given::Full, job));
+        }
+        state.jobs.push_back(job);
+        drop(state);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn pop(&self) -> Option<T> {
+        let mut state = self.state.lock();
+        while state.jobs.is_empty() && !state.closed {
+            self.ready.wait(&mut state);
+        }
+        state.jobs.pop_front()
+    }
+
+    fn close(&self) {
+        self.state.lock().closed = true;
+        self.ready.notify_all();
+    }
+}
+
+/// Bounded worker pool handle. Dropping it closes the queue and wakes all
+/// parked workers so queued work drains cleanly.
+struct Workers<T> {
+    queue: Arc<WorkQueue<T>>,
+}
+
+impl<T> Drop for Workers<T> {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
+}
+
+impl<T: Send + 'static> Workers<T> {
+    fn start(name: &'static str, capacity: usize, work: fn(T)) -> Option<Self> {
+        let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let queue = Arc::new(WorkQueue::new(capacity));
+        let mut started = false;
+        for i in 0..pool_workers(logical) {
+            let jobs = queue.clone();
+            let label = format!("{name}-{i}");
+            let builder = std::thread::Builder::new().name(label.clone());
+            let run = move || {
+                while let Some(job) = jobs.pop() {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(job))).is_err() {
+                        tracing::error!("{label}: work panicked, continuing with next job");
+                    }
+                }
+            };
+            match builder.spawn(run) {
+                Ok(_) => started = true,
+                Err(error) => tracing::warn!(%error, i, "{name}: worker unavailable"),
+            }
+        }
+        started.then_some(Self { queue })
+    }
+}
+
+/// Staged loaded-texture snapshots may use at most an eighth of the measured
+/// free RAM or commit headroom, whichever is lower, up to 256 MiB.
+const STAGED_MAX: u64 = 256 << 20;
+static STAGED: AtomicUsize = AtomicUsize::new(0);
+
+fn staged_cap_from(mem: Option<(u64, u64, u64)>) -> usize {
+    mem.map_or(0, |(_, avail_phys, avail_commit)| (avail_phys.min(avail_commit) / 8).min(STAGED_MAX) as usize)
+}
+
+fn async_loaded_detile() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORYX_ASYNC_LOADED_DETILE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+struct Snapshot(Vec<u8>);
+
+impl Snapshot {
+    fn reserve(bytes: &[u8]) -> Option<Self> {
+        Self::reserve_with_cap(bytes, staged_cap_from(host_memory_status()))
+    }
+
+    fn reserve_with_cap(bytes: &[u8], cap: usize) -> Option<Self> {
+        STAGED
+            .fetch_update(Relaxed, Relaxed, |used| used.checked_add(bytes.len()).filter(|&next| next <= cap))
+            .ok()?;
+        let mut snapshot = Vec::new();
+        if snapshot.try_reserve_exact(bytes.len()).is_err() {
+            STAGED.fetch_sub(bytes.len(), Relaxed);
+            return None;
+        }
+        snapshot.extend_from_slice(bytes);
+        Some(Self(snapshot))
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let len = self.0.len();
+        drop(std::mem::take(&mut self.0));
+        STAGED.fetch_sub(len, Relaxed);
+    }
+}
+
+struct LoadedDetile {
+    texture: usize,
+    shape: Arc<Shape>,
+    hosted: Arc<Hosted>,
+    snapshot: Snapshot,
+    landing: Arc<Landing>,
+}
+
+fn send_loaded_detile(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile> {
+    static WORKERS: OnceLock<Option<Workers<(u64, LoadedDetile)>>> = OnceLock::new();
+    let workers = WORKERS.get_or_init(|| {
+        Workers::start("vx-detile", LOADED_QUEUE_CAP, |(handle, job)| run_loaded_detile(handle, job))
+    });
+    match workers {
+        Some(workers) => workers.queue.try_push((handle, job)).map_err(|(_, (_, job))| job),
+        None => Err(job),
+    }
+}
+
+fn run_loaded_detile(handle: u64, job: LoadedDetile) {
+    let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if with_mips_read(|m| m.is_some_and(|m| record_ref(m, handle).is_ok())) {
+            let (upload, unsent) = loaded_detile(job.texture, &job.shape, &job.hosted, &job.snapshot.0);
+            publish_loaded_detile(handle, &job, upload, unsent);
+        }
+    }));
+    if finished.is_err() {
+        tracing::warn!(handle, "mips: loaded texture detiling panicked");
+        publish_loaded_detile(handle, &job, None, None);
+    }
+    job.landing.finish();
+}
+
+fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, unsent: Option<Unsent>) {
+    with_mips(|m| {
+        if let Ok(r) = record(m, handle)
+            && let Some(loading) = r.loaded.as_mut()
+            // Only the job that owns this landing may publish, even if a
+            // released handle's generation wrapped while it was queued.
+            && loading.landing.as_ref().is_some_and(|landing| Arc::ptr_eq(landing, &job.landing))
+        {
+            loading.unsent = unsent;
+            loading.landing = None;
+            queue(upload.into_iter().chain([Op::Shows { handle, hosted: job.hosted.clone() }]));
+        }
+    });
+}
+
+fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Option<Op>, Option<Unsent>) {
+    let layout = shape.layout();
+    let mips = layout.desc.mips;
+    let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false);
+    let slices = if layout.desc.dimension == vx_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+    let missing = ((mips * slices) as usize).saturating_sub(d.done.len());
+    if d.misplaced || missing > 0 {
+        premise(PLACE, || {
+            format!(
+                "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
+                 where the layout puts them (size {:#x}): not uploaded",
+                bytes.len(),
+                layout.size
+            )
+        });
+    }
+    let unsent = match &d.upload {
+        Some(Op::Upload { buffer, copies, .. }) => {
+            Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() })
+        }
+        _ => None,
+    };
+    (d.upload, unsent)
 }
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
@@ -2346,40 +2657,40 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, row_prefix, unsent: None, sent: false })),
+        loaded: Some(Box::new(Loading {
+            field: false,
+            told: false,
+            objects: 0,
+            row_prefix,
+            unsent: None,
+            sent: false,
+            landing: None,
+        })),
     };
-    let mut ops = Vec::new();
-    match (&shape, &hosted) {
-        (Some(shape), Some(hosted)) if !bytes.is_empty() => {
-            let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false);
-            let layout = shape.layout();
-            let slices = if layout.desc.dimension == vx_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-            let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
-            if d.misplaced || missing > 0 {
-                premise(PLACE, || {
-                    format!(
-                        "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
-                         where the layout puts them (size {:#x}): not uploaded",
-                        l.size, layout.size
-                    )
-                });
-            }
-            if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
-                && let Some(loading) = record.loaded.as_mut()
-            {
-                loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
-            }
-            ops.extend(d.upload);
-            ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
-            record.shown = Some((0, shape.clone(), hosted.clone()));
+    let mut job = None;
+    let mut upload = None;
+    let has_bytes = !bytes.is_empty();
+    if let (Some(shape), Some(hosted)) = (&shape, &hosted)
+        && has_bytes
+    {
+        let loading = record.loaded.as_mut().expect("new loaded record");
+        record.shown = Some((0, shape.clone(), hosted.clone()));
+        if async_loaded_detile()
+            && let Some(snapshot) = Snapshot::reserve(bytes)
+        {
+            let landing = Arc::new(Landing::default());
+            loading.landing = Some(landing.clone());
+            job = Some(LoadedDetile { texture, shape: shape.clone(), hosted: hosted.clone(), snapshot, landing });
+        } else {
+            (upload, loading.unsent) = loaded_detile(texture, shape, hosted, bytes);
         }
-        _ => premise(PLACE, || {
+    } else {
+        premise(PLACE, || {
             format!(
                 "the layout library knows no console layout of loaded texture {texture:#x}'s description, or it has \
                  no bytes: it is not uploaded"
             )
-        }),
+        });
     }
     let handle = with_mips(|m| {
         let handle = insert(m, record);
@@ -2388,17 +2699,25 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         }
         // The entry and the ops under the queue's lock, as at a change's
         // completion: a drain takes both or neither.
-        if let (Some(shape), Some(hosted)) = (&shape, &hosted)
-            && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
+        if has_bytes
+            && let (Some(shape), Some(hosted)) = (&shape, &hosted)
         {
-            *h = handle;
-            let mut queued = OPS.lock();
-            crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
-            queued.extend(ops);
+            if job.is_some() {
+                crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
+            } else {
+                let mut queued = OPS.lock();
+                crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
+                queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted: hosted.clone() }]));
+            }
         }
         handle
     });
     if handle != HANDLE {
+        if let Some(job) = job
+            && let Err(job) = send_loaded_detile(handle, job)
+        {
+            run_loaded_detile(handle, job);
+        }
         NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
     }
     handle
@@ -2658,65 +2977,76 @@ pub(crate) fn sent(handle: u64) {
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let _zone = vx_tracy::zone!("mips: a loaded level's image");
     enum Got {
+        Wait(Arc<Landing>),
         Image(CpuImage),
         Card(Arc<Hosted>, Plan),
     }
-    let got = with_mips(|m| {
-        let r = match record(m, handle) {
-            Ok(r) => r,
-            Err(kind) => {
-                premise(kind, || format!("level_image({handle:#x}, {level})"));
+    let got = loop {
+        let step = with_mips(|m| {
+            let r = match record(m, handle) {
+                Ok(r) => r,
+                Err(kind) => {
+                    premise(kind, || format!("level_image({handle:#x}, {level})"));
+                    return None;
+                }
+            };
+            let texinfo = r.range.texinfo;
+            let Some(l) = r.loaded.as_ref() else {
+                premise(OTHER_KIND, || format!("level_image({handle:#x}, {level}) of a mip handle"));
+                return None;
+            };
+            if l.objects > 0 {
+                premise(READ_OBJECT, || {
+                    format!("level {level} of loaded texture {texinfo:#x} (handle {handle:#x}) asked for: it has a resource object")
+                });
                 return None;
             }
-        };
-        let texinfo = r.range.texinfo;
-        let Some(l) = r.loaded.as_ref() else {
-            premise(OTHER_KIND, || format!("level_image({handle:#x}, {level}) of a mip handle"));
-            return None;
-        };
-        if l.objects > 0 {
-            premise(READ_OBJECT, || {
-                format!("level {level} of loaded texture {texinfo:#x} (handle {handle:#x}) asked for: it has a resource object")
-            });
-            return None;
-        }
-        let Some((_, shape, hosted)) = r.shown.clone() else {
-            premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture"));
-            return None;
-        };
-        let Some(plan) = plan(&shape, &hosted, level) else {
-            premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
-            return None;
-        };
-        match &l.unsent {
-            Some(u) => {
-                // Each piece where the detiling put it.
-                let mut at = Vec::with_capacity(plan.parts.len());
-                for &(sub, _) in &plan.parts {
-                    let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
-                        premise(NOT_READ, || {
-                            format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
-                        });
-                        return None;
-                    };
-                    at.push((sub, f));
+            if let Some(landing) = l.landing.clone() {
+                return Some(Got::Wait(landing));
+            }
+            let Some((_, shape, hosted)) = r.shown.clone() else {
+                premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture"));
+                return None;
+            };
+            let Some(plan) = plan(&shape, &hosted, level) else {
+                premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
+                return None;
+            };
+            match &l.unsent {
+                Some(u) => {
+                    // Each piece where the detiling put it.
+                    let mut at = Vec::with_capacity(plan.parts.len());
+                    for &(sub, _) in &plan.parts {
+                        let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
+                            premise(NOT_READ, || {
+                                format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
+                            });
+                            return None;
+                        };
+                        at.push((sub, f));
+                    }
+                    // SAFETY: the upload memory's mapping holds each footprint
+                    // (the buffer is kept under the lock held here).
+                    let bytes = unsafe { tight_upload(u.base, &at, plan.rows, plan.row_bytes) };
+                    add(IMAGES_UPLOAD, 1);
+                    Some(Got::Image(plan.image(bytes)))
                 }
-                // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight_upload(u.base, &at, plan.rows, plan.row_bytes) };
-                add(IMAGES_UPLOAD, 1);
-                Some(Got::Image(plan.image(bytes)))
+                None if l.sent => Some(Got::Card(hosted, plan)),
+                None => {
+                    premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory"));
+                    None
+                }
             }
-            None if l.sent => Some(Got::Card(hosted, plan)),
-            None => {
-                premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory"));
-                None
-            }
+        })?;
+        match step {
+            Got::Wait(landing) => landing.wait(),
+            other => break other,
         }
-    })?;
+    };
     let (hosted, plan) = match got {
         Got::Image(image) => return Some(image),
         Got::Card(hosted, plan) => (hosted, plan),
+        Got::Wait(_) => unreachable!("loop exits only on Image or Card"),
     };
     let began = std::time::Instant::now();
     let read = crate::host::host()
@@ -3406,6 +3736,114 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod work_queue_tests {
+    use super::{GOING_FRAMES, Given, STAGED, Snapshot, Store, WorkQueue, Workers, pool_workers, staged_cap_from};
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::Duration;
+
+    #[test]
+    fn dropped_mips_share_only_matching_retirement_points() {
+        let mut store = Store::default();
+        for _ in 0..1024 {
+            store.note_drop(7, 10, 64);
+        }
+        store.note_drop(8, 10, 32);
+        store.note_drop(8, 11, 16);
+        assert_eq!(store.going.len(), 3);
+        for (finished, frame, expected) in [(6, 14, 65584), (7, 13, 48), (8, 13, 16), (8, 14, 0)] {
+            let pending: u64 = store
+                .going
+                .iter()
+                .filter(|&&(started, at, _)| finished < started || frame < at + GOING_FRAMES)
+                .map(|entry| entry.2)
+                .sum();
+            assert_eq!(pending, expected);
+        }
+    }
+
+    #[test]
+    fn pool_sizing_caps_small_and_large_hosts() {
+        for n in [1, 4, 8, 10, 12, 14, 16] {
+            assert_eq!(pool_workers(n), 2);
+        }
+        assert_eq!(pool_workers(18), 3);
+        assert_eq!(pool_workers(24), 4);
+        assert_eq!(pool_workers(64), 4);
+    }
+
+    #[test]
+    fn full_queue_returns_job_and_shutdown_drains_in_order() {
+        let q = WorkQueue::new(2);
+        q.try_push(10).unwrap();
+        q.try_push(20).unwrap();
+        assert_eq!(q.try_push(30), Err((Given::Full, 30)));
+        assert_eq!(q.pop(), Some(10));
+        q.try_push(30).unwrap();
+        q.close();
+        assert_eq!(q.try_push(40), Err((Given::Stopped, 40)));
+        assert_eq!(q.pop(), Some(20));
+        assert_eq!(q.pop(), Some(30));
+        assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn dropping_producer_wakes_all_idle_consumers() {
+        let workers = Workers { queue: Arc::new(WorkQueue::<usize>::new(1)) };
+        let (done, completed) = mpsc::channel();
+        let start = Arc::new(Barrier::new(5));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let (q, start, done) = (workers.queue.clone(), start.clone(), done.clone());
+            threads.push(std::thread::spawn(move || {
+                start.wait();
+                done.send(q.pop()).unwrap();
+            }));
+        }
+        start.wait();
+        drop(workers);
+        for _ in 0..4 {
+            assert_eq!(completed.recv_timeout(Duration::from_secs(5)), Ok(None));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn workers_can_run_two_jobs_before_either_finishes() {
+        type Job = (mpsc::Sender<std::thread::ThreadId>, mpsc::Receiver<()>);
+        let workers = Workers::start("test-mips", 2, |(started, release): Job| {
+            started.send(std::thread::current().id()).unwrap();
+            let _ = release.recv_timeout(Duration::from_secs(5));
+        })
+        .unwrap();
+        let (started, active) = mpsc::channel();
+        let (first, wait_first) = mpsc::channel();
+        let (second, wait_second) = mpsc::channel();
+        workers.queue.try_push((started.clone(), wait_first)).unwrap();
+        workers.queue.try_push((started, wait_second)).unwrap();
+        let id1 = active.recv_timeout(Duration::from_secs(5)).unwrap();
+        let id2 = active.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(id1, id2);
+        let _ = first.send(());
+        let _ = second.send(());
+    }
+
+    #[test]
+    fn snapshot_respects_cap_and_releases_budget_on_drop() {
+        assert_eq!(staged_cap_from(None), 0);
+        assert_eq!(staged_cap_from(Some((32 << 30, 16 << 30, 8 << 30))), 256 << 20);
+        assert_eq!(staged_cap_from(Some((16 << 30, 800 << 20, 400 << 20))), 50 << 20);
+        let before = STAGED.load(Relaxed);
+        let s1 = Snapshot::reserve_with_cap(&[1u8; 64], before + 100).expect("within cap");
+        assert!(Snapshot::reserve_with_cap(&[2u8; 64], before + 100).is_none());
+        drop(s1);
+        assert_eq!(STAGED.load(Relaxed), before);
     }
 }
 

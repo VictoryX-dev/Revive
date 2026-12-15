@@ -133,6 +133,126 @@ impl Figures {
     pub(crate) fn over_budget(&self) -> bool {
         self.budget != 0 && self.used > self.budget
     }
+
+    /// VRAM pressure floor (`0` under target, `CARD_OVER_MOST` between target
+    /// and budget, `MOST_PRESSURE` once over budget; adapted from
+    /// `skuza-oss/vodka` `60e4ffd`, GPL-3.0-or-later).
+    pub(crate) fn pressure_floor(&self) -> u32 {
+        if self.over_budget() {
+            MOST_PRESSURE
+        } else if self.budget != 0 && self.used > self.target() {
+            CARD_OVER_MOST
+        } else {
+            0
+        }
+    }
+}
+
+/// Hysteretic VRAM pressure level (`0..=4`) tracked per frame without
+/// modifying the user's `ask_texture_drop` setting (`skuza-oss/vodka`
+/// `60e4ffd` / `larpcity/larp#5691`, GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pressure {
+    pub(crate) level: u32,
+    hot: u32,
+    calm: u32,
+    bounces: u32,
+    since_lower: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sample {
+    pub(crate) refused: u64,
+    pub(crate) pool_milli: u64,
+    pub(crate) card_floor: u32,
+}
+
+pub(crate) const MOST_PRESSURE: u32 = 4;
+const CARD_OVER_MOST: u32 = 2;
+const RAISE_FRAMES: u32 = 8;
+const LOWER_FRAMES: u32 = 450;
+const BOUNCE_FRAMES: u32 = 300;
+const MOST_BOUNCES: u32 = 3;
+
+impl Default for Pressure {
+    fn default() -> Self {
+        Self::NEW
+    }
+}
+
+impl Pressure {
+    const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
+
+    /// Steps by one frame's figures; returns the new level if it changed.
+    pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
+        self.since_lower = self.since_lower.saturating_add(1);
+        let floor = if s.refused > 0 { MOST_PRESSURE } else { s.card_floor };
+        if self.level < floor {
+            self.calm = 0;
+            self.hot += 1;
+            if self.hot >= RAISE_FRAMES {
+                self.hot = 0;
+                if self.since_lower <= BOUNCE_FRAMES {
+                    self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
+                }
+                self.level += 1;
+                return Some(self.level);
+            }
+            return None;
+        }
+        self.hot = 0;
+        if s.pool_milli >= 900 || self.level == floor {
+            self.calm = 0;
+            return None;
+        }
+        self.calm += 1;
+        if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
+            self.calm = 0;
+            self.level -= 1;
+            self.since_lower = 0;
+            if self.level == 0 {
+                self.bounces = self.bounces.saturating_sub(1);
+            }
+            return Some(self.level);
+        }
+        None
+    }
+}
+
+/// Tracks brief VRAM spikes and minimum budget headroom across a reporting
+/// interval (`skuza-oss/vodka` `60e4ffd`, GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BudgetWindow {
+    samples: u64,
+    over_target: u64,
+    at_budget: u64,
+    min_headroom_mb: Option<i64>,
+}
+
+impl BudgetWindow {
+    const EMPTY: Self = Self { samples: 0, over_target: 0, at_budget: 0, min_headroom_mb: None };
+
+    fn observe(&mut self, card: Option<Figures>) {
+        let Some(f) = card.filter(|f| f.budget != 0) else { return };
+        self.samples += 1;
+        self.over_target += u64::from(f.used > f.target());
+        self.at_budget += u64::from(f.used >= f.budget);
+        // Subtract before rounding down to MiB so even a 1-byte overrun stays negative.
+        let room = ((i128::from(f.budget) - i128::from(f.used)) >> 20) as i64;
+        self.min_headroom_mb = Some(self.min_headroom_mb.map_or(room, |min| min.min(room)));
+    }
+
+    fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::EMPTY)
+    }
+}
+
+static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
+
+/// Current hysteretic VRAM pressure level (`0..=4`), lock-free.
+#[allow(dead_code)]
+pub(crate) fn pressure_level() -> u32 {
+    PRESSURE_LEVEL.load(Relaxed) as u32
 }
 
 /// [`Figures::reserve`] for a `budget`: on an AMD APU (`uma`) the card's
@@ -197,15 +317,25 @@ const RESERVE_MOST: u64 = 1 << 30;
 const HELD: Duration = Duration::from_millis(50);
 
 /// The last look at the system: the frame and the time of it, what it
-/// gave, and the bytes of the streamed textures' heaps then.
+/// gave, the bytes of the streamed textures' heaps then, and per-interval
+/// VRAM headroom/pressure tracking.
 struct Look {
     frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    window: BudgetWindow,
+    pressure: Pressure,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look {
+    frame: 0,
+    at: None,
+    figures: None,
+    heaps: 0,
+    window: BudgetWindow::EMPTY,
+    pressure: Pressure::NEW,
+});
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -229,10 +359,19 @@ fn look() -> (Option<Figures>, u64) {
         let (system, used) = uma_figures(uma, own_budget, own_used, shared_budget, shared_used, cap);
         Figures { budget: if asked == 0 { system } else { system.min(asked) }, system, used }
     });
+    let new_frame = l.at.is_none() || l.frame != frame;
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
+    let figs = l.figures;
+    l.window.observe(figs);
+    if new_frame
+        && let Some(f) = figs
+        && let Some(level) = l.pressure.step(Sample { refused: 0, pool_milli: 0, card_floor: f.pressure_floor() })
+    {
+        PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+    }
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
@@ -612,14 +751,71 @@ pub(crate) fn add(what: usize, n: u64) {
     COUNT[what].fetch_add(n, Relaxed);
 }
 
+/// Process working set, process committed bytes, system free physical RAM, and
+/// system free commit headroom in MiB. Sampled only for periodic telemetry;
+/// missing counters stay `None` so unsupported queries never look like zero
+/// headroom. Adapted from `readmet3xt-lab/Beer-by-Foxhound` `8605958` via
+/// `skuza-oss/vodka` `30e05ef` (GPL-3.0-or-later).
+#[cfg(windows)]
+fn host_memory_mb() -> [Option<u64>; 4] {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut process = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    let mut system = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: current process pseudo-handle and writable struct with matching `cb`.
+    let process_ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut process, process.cb) } != 0;
+    // SAFETY: `dwLength` matches the size of the writable `MEMORYSTATUSEX` struct.
+    let system_ok = unsafe { GlobalMemoryStatusEx(&mut system) } != 0;
+    [
+        process_ok.then_some(process.WorkingSetSize as u64 >> 20),
+        process_ok.then_some(process.PagefileUsage as u64 >> 20),
+        system_ok.then_some(system.ullAvailPhys >> 20),
+        system_ok.then_some(system.ullAvailPageFile >> 20),
+    ]
+}
+
+#[cfg(not(windows))]
+fn host_memory_mb() -> [Option<u64>; 4] {
+    [None; 4]
+}
+
+fn format_host_memory(mem: [Option<u64>; 4]) -> String {
+    let labels = ["ram", "committed", "pc_ram_free", "pc_commit_free"];
+    let parts: Vec<String> = labels
+        .into_iter()
+        .zip(mem)
+        .filter_map(|(name, mb)| mb.map(|v| format!("{name} {v} MB")))
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("; host memory: {}", parts.join(", "))
+    }
+}
+
 /// The budget's part of the account's line (`crate::hostmem` `line`), with
 /// `kept` bytes of kept textures and the account `a`; the counts are since
 /// the last call.
 pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
     let mb = |b: u64| b >> 20;
+    let host_mem = format_host_memory(host_memory_mb());
     let Some(f) = figures() else {
-        return "; the card's budget: the system reports no figures, so nothing is bounded".to_owned();
+        return format!("; the card's budget: the system reports no figures, so nothing is bounded{host_mem}");
+    };
+    let window = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).window.take();
+    let window_note = match window.min_headroom_mb {
+        Some(min_mb) => format!(
+            ", min headroom {min_mb} MB, {} at/over budget, pressure {}",
+            window.at_budget,
+            pressure_level(),
+        ),
+        None => String::new(),
     };
     let mut by = [0u64; CLASSES.len()];
     for (pool, bytes) in a.largest(crate::hostmem::Place::Card) {
@@ -642,7 +838,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     });
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
+         is with the required){heaps}{host_mem}; since the last line: {} of {} looks over the target{window_note}, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
@@ -665,12 +861,104 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        COPY_PACK_UNDER, Figures, packs_on, place_limit, reserve_for, share_decision, shares_by_need, uma_budget_cap,
-        uma_figures,
+        BudgetWindow, CARD_OVER_MOST, COPY_PACK_UNDER, Figures, LOWER_FRAMES, MOST_PRESSURE, Pressure, RAISE_FRAMES,
+        Sample, format_host_memory, host_memory_mb, packs_on, place_limit, reserve_for, share_decision,
+        shares_by_need, uma_budget_cap, uma_figures,
     };
 
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;
+
+    #[cfg(windows)]
+    #[test]
+    fn summary_samples_process_and_system_memory() {
+        let [ram, committed, ram_free, commit_free] = host_memory_mb();
+        assert!(ram.is_some_and(|mb| mb > 0));
+        assert!(committed.is_some());
+        assert!(ram_free.is_some());
+        assert!(commit_free.is_some());
+    }
+
+    #[test]
+    fn format_host_memory_omits_missing_counters() {
+        assert_eq!(format_host_memory([None; 4]), "");
+        assert_eq!(
+            format_host_memory([Some(512), None, Some(8192), None]),
+            "; host memory: ram 512 MB, pc_ram_free 8192 MB"
+        );
+    }
+
+    #[test]
+    fn budget_window_pairs_each_use_with_its_effective_budget_and_resets() {
+        let mut window = BudgetWindow::EMPTY;
+        let f = Figures { budget: 7 * GB, system: 8 * GB, used: 7 * GB - 16 * MB };
+        window.observe(Some(f));
+        assert_eq!(window.min_headroom_mb, Some(16));
+        let capped = Figures { budget: 5 * GB, used: 5 * GB, ..f };
+        window.observe(Some(capped));
+        assert_eq!(window.min_headroom_mb, Some(0));
+        window.observe(Some(Figures { used: capped.used + 1, ..capped }));
+        window.observe(None);
+        window.observe(Some(Figures { budget: 0, ..f }));
+        let report = window.take();
+        assert_eq!(report.min_headroom_mb, Some(-1));
+        assert_eq!((report.samples, report.over_target, report.at_budget), (3, 3, 2));
+        assert_eq!(window, BudgetWindow::EMPTY);
+    }
+
+    #[test]
+    fn pressure_floor_and_hysteresis_respect_over_budget_and_bounces() {
+        let f = Figures { budget: 8 * GB, system: 8 * GB, used: 4 * GB };
+        assert_eq!(f.pressure_floor(), 0);
+        assert_eq!(Figures { used: f.target() + 1, ..f }.pressure_floor(), CARD_OVER_MOST);
+        assert_eq!(Figures { used: f.budget, ..f }.pressure_floor(), CARD_OVER_MOST);
+        assert_eq!(Figures { used: f.budget + 1, ..f }.pressure_floor(), MOST_PRESSURE);
+        assert_eq!(Figures { budget: 0, used: 100, ..f }.pressure_floor(), 0);
+
+        let over_target = Sample { refused: 0, pool_milli: 0, card_floor: CARD_OVER_MOST };
+        let over_budget = Sample { refused: 0, pool_milli: 0, card_floor: MOST_PRESSURE };
+        let calm = Sample { refused: 0, pool_milli: 0, card_floor: 0 };
+
+        let mut p = Pressure::default();
+        // Needs RAISE_FRAMES consecutive frames per step.
+        for _ in 0..RAISE_FRAMES - 1 {
+            assert_eq!(p.step(over_target), None);
+        }
+        assert_eq!(p.step(over_target), Some(1));
+        for _ in 0..RAISE_FRAMES - 1 {
+            assert_eq!(p.step(over_target), None);
+        }
+        assert_eq!(p.step(over_target), Some(2));
+        // Over target caps at CARD_OVER_MOST (2) without over-budget or refusals.
+        for _ in 0..RAISE_FRAMES * 2 {
+            assert_eq!(p.step(over_target), None);
+        }
+        // Going over budget escalates up to MOST_PRESSURE (4).
+        let mut escalated = Vec::new();
+        for _ in 0..RAISE_FRAMES * 3 {
+            if let Some(level) = p.step(over_budget) {
+                escalated.push(level);
+            }
+        }
+        assert_eq!(escalated, vec![3, 4]);
+        // Calm unwinds one level after LOWER_FRAMES.
+        for _ in 0..LOWER_FRAMES - 1 {
+            assert_eq!(p.step(calm), None);
+        }
+        assert_eq!(p.step(calm), Some(3));
+        // Re-raising within BOUNCE_FRAMES doubles subsequent calm window.
+        for _ in 0..RAISE_FRAMES - 1 {
+            assert_eq!(p.step(over_budget), None);
+        }
+        assert_eq!(p.step(over_budget), Some(4));
+        for _ in 0..LOWER_FRAMES {
+            assert_eq!(p.step(calm), None);
+        }
+        for _ in 0..LOWER_FRAMES - 1 {
+            assert_eq!(p.step(calm), None);
+        }
+        assert_eq!(p.step(calm), Some(3));
+    }
 
     #[test]
     fn copy_packing_gates_on_amd_and_budget() {
