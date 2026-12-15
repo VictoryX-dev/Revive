@@ -51,6 +51,25 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, launcher/UI/input settings, logging, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    "VICTORYX_KEEP_SRV_LAYOUT",
+    "VICTORYX_SCOPED_BARRIERS",
+    "VICTORYX_SCOPED_TEXTURE_SYNC",
+    "VICTORYX_TRANSITION_RUNS",
+    "VICTORYX_COALESCE_LIST_BARRIERS",
+    "VICTORYX_READ_ONLY_DSV",
+    "VICTORYX_PROMOTED_STAGE_CACHE",
+    "VICTORYX_FSR_VERSION",
+    "VICTORYX_UPLOAD_TAILS",
+    "VICTORYX_THIN_EARLY_PRIORITY",
+    "VICTORYX_THIN_LARGEST_FIRST",
+    "VICTORYX_STAGING_CARD_MAPPED",
+    "VICTORYX_MIP_BIAS",
+    "VICTORYX_PHASE_SPLIT",
+    "VICTORYX_P11_SPLIT",
+    "VICTORYX_RT_PHASE_BOOST",
+    "VICTORYX_PHASE_QUEUE_WAIT",
+    "VICTORYX_ASYNC_LOADED_DETILE",
+    "VICTORYX_XMA_SIMD",
     "VICTORYX_PRELOAD",
     "VICTORYX_KEEP_GRAPHICS_PIPELINES",
     "VICTORYX_KEEP_DRAWN_PIPELINES",
@@ -184,7 +203,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_VIEW_AGE",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["VICTORYX_PRELOAD_", "VICTORYX_LOG_"];
+const RUNTIME_ONLY_PREFIXES: [&str; 5] = [
+    "VICTORYX_PRELOAD_",
+    "VICTORYX_LOG_",
+    "VICTORYX_SUBRENDER_",
+    "VICTORYX_LPT_",
+    "VICTORYX_LIGHTING_",
+];
 
 /// `VICTORYX_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

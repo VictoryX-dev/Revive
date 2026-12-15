@@ -397,13 +397,72 @@ pub(crate) fn is_read_layout(layout: u32) -> bool {
     )
 }
 
+fn parse_keep_srv_layout_override(value: Option<&str>) -> Option<bool> {
+    let v = value?.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn resolve_keep_srv_layout(env_override: Option<bool>, host_is_amd: bool) -> bool {
+    env_override.unwrap_or(host_is_amd)
+}
+
+fn host_is_amd_cached() -> bool {
+    static AMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&v) = AMD.get() {
+        return v;
+    }
+    let Some(h) = crate::host::host() else {
+        return false;
+    };
+    *AMD.get_or_init(|| h.is_amd())
+}
+
+/// Whether `LAYOUT_SHADER_RESOURCE` is preserved instead of widened to
+/// `LAYOUT_GENERIC_READ | ACCESS_COPY_SOURCE` (`VICTORYX_KEEP_SRV_LAYOUT`).
+/// Defaults ON on AMD GPUs (preserving RDNA 4 hardware DCC & HTILE compression)
+/// when unset, and honors explicit `=0` / `=1` overrides on any GPU.
+/// Ported from `VGLALALA/vodka-rdna` `098203d` (GPL-3.0-or-later).
+pub(crate) fn keep_srv_layout() -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let env_override = *ENV.get_or_init(|| {
+        parse_keep_srv_layout_override(std::env::var("VICTORYX_KEEP_SRV_LAYOUT").ok().as_deref())
+    });
+    let is_amd = host_is_amd_cached();
+    let on = resolve_keep_srv_layout(env_override, is_amd);
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if crate::host::host().is_some() && !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(
+            keep_srv_layout = on,
+            amd = is_amd,
+            override_set = env_override.is_some(),
+            "barriers: VICTORYX_KEEP_SRV_LAYOUT (hardware DCC/HTILE preservation)"
+        );
+    }
+    on
+}
+
 /// One side of a title texture entry on the host: the layout, access and
-/// sync of the title's `(layout, access, sync)`. `LAYOUT_SHADER_RESOURCE`,
+/// sync of the title's `(layout, access, sync)`. When `VICTORYX_KEEP_SRV_LAYOUT`
+/// is active (default ON on AMD GPUs), `LAYOUT_SHADER_RESOURCE`,
 /// `LAYOUT_GENERIC_READ`, and `LAYOUT_DIRECT_GENERIC_READ` keep the title's
-/// exact layout/access/sync (preserving GPU DCC/HTILE compression); the two
-/// in-list layer copy readers (`dlssfg::dispatched` and `texture::alias`)
+/// exact layout/access/sync (preserving GPU DCC/HTILE compression) and in-list
+/// layer copy readers (`dlssfg::dispatched`, `texture::alias`, `passrec`)
 /// bracket explicitly via [`bracket_in_list`] (`larpcity/larp` #5502).
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    side_with(layout, access, sync, depth_unordered, keep_srv_layout())
+}
+
+fn side_with(
+    layout: u32,
+    access: u32,
+    sync: u32,
+    depth_unordered: bool,
+    keep_srv: bool,
+) -> (u32, u32, u32) {
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
@@ -414,6 +473,14 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
                 (LAYOUT_COMMON, access, sync)
             } else {
                 (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
+            }
+        }
+        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ if !keep_srv => {
+            let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
+            if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
+                (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
+            } else {
+                (layout, access, sync)
             }
         }
         _ => (layout, access, sync),
@@ -506,6 +573,15 @@ pub(crate) fn bracket(
     (there, back)
 }
 
+/// Whether scoped bracket & copy barriers are enabled (`VICTORYX_SCOPED_BARRIERS`,
+/// default ON; `=0` falls back to `SYNC_ALL / ACCESS_COMMON`). Runtime-only
+/// switch (excluded from pipeline manifest identity).
+/// Ported from `skuza-oss/vodka` `8ae22b0` (GPL-3.0-or-later).
+pub(crate) fn scoped_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_enabled_by_default("VICTORYX_SCOPED_BARRIERS"))
+}
+
 /// Appends Direct-queue bracket transitions for `texture` directly into
 /// caller-owned buffers (avoiding per-texture temporary `SmallVec` overhead in
 /// batched upload paths like `Host::object_send`).
@@ -518,15 +594,44 @@ pub(crate) fn append_bracket(
     #[cfg(feature = "diagnostics")]
     let start = there.len();
     for (sub, layout) in texture.layouts() {
-        if holds(layout, access) {
-            continue;
+        if let Some([to, from]) = bracket_range(texture.texture.as_raw(), sub, layout, access, true) {
+            there.push(to);
+            back.push(from);
         }
-        let [to, from] = around_resource(texture.texture.as_raw(), sub, layout, access, true);
-        there.push(to);
-        back.push(from);
     }
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, (there.len() - start) as u64);
+}
+
+fn bracket_range(
+    resource: *mut core::ffi::c_void,
+    sub: [u32; 6],
+    layout: u32,
+    access: u32,
+    direct: bool,
+) -> Option<[Texture; 2]> {
+    (!holds(layout, access)).then(|| around_resource(resource, sub, layout, access, direct))
+}
+
+/// Coalesced uploads use a global copy wait. Actual scoped layout returns need
+/// their own `ExecuteCommandLists` boundary because the next title `SyncBefore`
+/// is unknown, even if it appears on a different command list.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn can_prepend_upload(back: &[Texture], scoped: bool) -> bool {
+    !scoped || back.is_empty()
+}
+
+/// Narrow `(sync, access)` resting scope for `layout` when `scoped` is true;
+/// falls back to `(SYNC_ALL, ACCESS_COMMON)` when `!scoped` (except
+/// `LAYOUT_UNDEFINED`, which always uses `(SYNC_NONE, ACCESS_NO_ACCESS)`).
+fn resting_scope(layout: u32, scoped: bool) -> (u32, u32) {
+    if layout == LAYOUT_UNDEFINED {
+        return (SYNC_NONE, ACCESS_NO_ACCESS);
+    }
+    if !scoped {
+        return (SYNC_ALL, ACCESS_COMMON);
+    }
+    layout_sync_access(layout)
 }
 
 /// Narrow `(sync, access)` pair matching what a texture in `layout` can hold,
@@ -575,11 +680,12 @@ fn around_resource(
         (_, true) => (LAYOUT_DIRECT_COPY_SOURCE, SYNC_COPY),
         (_, false) => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
-    // (UNDEFINED holds no access, and is left and entered with no sync;
-    // specific layouts use their exact stage/access instead of SYNC_ALL/COMMON.)
-    let (sync, held) = layout_sync_access(layout);
+    let (sync, held) = resting_scope(layout, scoped_barriers());
+    // A layout alone doesn't tell us the preceding barrier's SyncAfter; the
+    // incoming sync must cover it even when the resting access is narrow.
+    let before = if layout == LAYOUT_UNDEFINED { SYNC_NONE } else { SYNC_ALL };
     [
-        Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
+        Texture { sync: [before, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
     ]
 }
@@ -716,21 +822,29 @@ pub(crate) fn bracket_title_copy(
 
 /// The texture barriers that bracket an in-list layer read/copy on `texture`
 /// inside a title command list `list` (`dlssfg::dispatched` or `texture::alias`)
-/// while preserving `LAYOUT_SHADER_RESOURCE` (`larpcity/larp` #5502, GPL-3.0-or-later).
+/// when `VICTORYX_KEEP_SRV_LAYOUT` preserves `LAYOUT_SHADER_RESOURCE`
+/// (`larpcity/larp` #5502 / `VGLALALA/vodka-rdna` `098203d`, GPL-3.0-or-later).
+///
+/// Returns `(there, back, depth_read)` where `depth_read` is true when any
+/// subresource is in `LAYOUT_DEPTH_STENCIL_READ`.
 pub(crate) fn bracket_in_list(
     list: &HostList,
     texture: &crate::resource::HostTexture,
     fallback_layout: u32,
     access: u32,
-) -> (Vec<Texture>, Vec<Texture>) {
+) -> (Vec<Texture>, Vec<Texture>, bool) {
     list.flush_pending_barriers();
-    if texture.rest().is_some() {
-        return (Vec::new(), Vec::new());
+    if !keep_srv_layout() || texture.rest().is_some() {
+        return (Vec::new(), Vec::new(), false);
     }
     let mut there = Vec::new();
     let mut back = Vec::new();
+    let mut depth_read = false;
     let direct = !list.is_compute();
     for (sub, layout) in list.layouts_for_read_copy(texture, fallback_layout) {
+        if layout == LAYOUT_DEPTH_STENCIL_READ {
+            depth_read = true;
+        }
         if holds(layout, access) {
             continue;
         }
@@ -740,7 +854,7 @@ pub(crate) fn bracket_in_list(
     }
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);
-    (there, back)
+    (there, back, depth_read)
 }
 
 /// Diagnostics (the pass recorder's and the capture's copies inside a
@@ -751,20 +865,44 @@ pub(crate) fn bracket_in_list(
 /// target's, an unordered access view's, a written depth plane's. None
 /// where the layout holds the copy's read: any use that reads the texture
 /// through a shader's view ([`side`]), and unordered access to a depth
-/// texture, which is its twin's. (Not told apart: a depth view that
-/// writes the stencil plane alone, which has the depth plane in a read
-/// layout; a depth view that writes no plane and is not sampled, whose
-/// layout, DEPTH_STENCIL_READ, does not hold the copy's read.)
+/// texture, which is its twin's.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Option<[Texture; 2]> {
     let layout = match last {
         0x4 => LAYOUT_RENDER_TARGET,
         0x8 if !depth => LAYOUT_UNORDERED_ACCESS,
         0x10 => LAYOUT_DEPTH_STENCIL_WRITE,
-        0x40 | 0x80 | 0xc0 => LAYOUT_SHADER_RESOURCE,
+        0x40 | 0x80 | 0xc0 if keep_srv_layout() => LAYOUT_SHADER_RESOURCE,
         _ => return None,
     };
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
+}
+
+/// Like [`read_first`], bracketing subresource 0 from its exact in-list layout
+/// when `VICTORYX_KEEP_SRV_LAYOUT` keeps it in a non-copy-source read layout.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn read_first_in_list(
+    list: &HostList,
+    texture: &crate::resource::HostTexture,
+    last: u32,
+    depth: bool,
+) -> Option<[Texture; 2]> {
+    list.flush_pending_barriers();
+    if let Some(pair) = read_first(&texture.texture, last, depth) {
+        return Some(pair);
+    }
+    if !keep_srv_layout() || texture.rest().is_some() {
+        return None;
+    }
+    let fallback = if depth { LAYOUT_DEPTH_STENCIL_READ } else { LAYOUT_SHADER_RESOURCE };
+    let layout = list
+        .layouts_for_read_copy(texture, fallback)
+        .into_iter()
+        .find_map(|(sub, layout)| (sub == WHOLE || sub == [0, 0, 0, 0, 0, 0]).then_some(layout))?;
+    if holds(layout, ACCESS_COPY_SOURCE) {
+        return None;
+    }
+    Some(around(&texture.texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
 }
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
@@ -1849,6 +1987,14 @@ impl Batch {
     pub(crate) fn clear(&mut self) {
         self.globals.clear();
         self.textures.clear();
+        // Do not retain an exceptional run spanning many groups on every
+        // pooled command list. Keep up to one full group per kind.
+        if self.globals.capacity() > MOST_RECORDS as usize {
+            self.globals = Vec::new();
+        }
+        if self.textures.capacity() > MOST_RECORDS as usize {
+            self.textures = Vec::new();
+        }
     }
 
     /// Attempts to merge `(globals, textures)` into this pending batch.
@@ -2136,9 +2282,9 @@ fn layout_holds(layout: u32) -> u32 {
         3 => 0x8,
         4 => 0x10 | 0x20,
         5 => 0x20,
-        // SHADER_RESOURCE keeps DCC/HTILE intact; layer copies bracket to
-        // COPY_SOURCE explicitly via `bracket` / `bracket_in_list`.
-        6 => SHADER,
+        // SHADER_RESOURCE keeps DCC/HTILE intact when VICTORYX_KEEP_SRV_LAYOUT is on
+        // (default on AMD) and widens to GENERIC_READ + COPY_SOURCE when off.
+        6 => if keep_srv_layout() { SHADER } else { SHADER | 0x800 },
         7 => 0x800,
         8 => 0x400,
         9 => 0x2000,
@@ -2889,22 +3035,37 @@ mod tests {
     #[test]
     fn shader_resource_layout_preserves_dcc_and_read_layout_classification() {
         const SYNC_PIXEL_SHADING: u32 = 0x10;
+        // Opted-in / AMD default (`keep_srv = true`) preserves SHADER_RESOURCE for DCC/HTILE.
         assert_eq!(
-            side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, false),
+            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, false, true),
             (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING),
         );
         assert_eq!(
-            side(LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false),
+            side_with(LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, true),
             (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING),
         );
         assert_eq!(
-            side(LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false),
+            side_with(LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, true),
             (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING),
         );
+        // `keep_srv = false` widens SHADER_RESOURCE to GENERIC_READ | ACCESS_COPY_SOURCE.
         assert_eq!(
-            side(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true),
+            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, false, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_PIXEL_SHADING | SYNC_COPY),
+        );
+        assert_eq!(
+            side_with(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true, true),
             (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING | SYNC_COPY),
         );
+        // Env override + AMD default resolution.
+        assert!(resolve_keep_srv_layout(None, true));
+        assert!(!resolve_keep_srv_layout(None, false));
+        assert!(!resolve_keep_srv_layout(Some(false), true));
+        assert!(resolve_keep_srv_layout(Some(true), false));
+        assert_eq!(parse_keep_srv_layout_override(None), None);
+        assert_eq!(parse_keep_srv_layout_override(Some("1")), Some(true));
+        assert_eq!(parse_keep_srv_layout_override(Some("0")), Some(false));
+        assert_eq!(parse_keep_srv_layout_override(Some("off")), Some(false));
         for l in [
             LAYOUT_COMMON,
             LAYOUT_GENERIC_READ,
@@ -2979,17 +3140,45 @@ mod tests {
 
     #[test]
     fn around_uses_narrow_layout_sync_and_access() {
-        assert_eq!(layout_sync_access(LAYOUT_UNDEFINED), (SYNC_NONE, ACCESS_NO_ACCESS));
-        assert_eq!(layout_sync_access(LAYOUT_RENDER_TARGET), (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET));
+        assert_eq!(resting_scope(LAYOUT_UNDEFINED, true), (SYNC_NONE, ACCESS_NO_ACCESS));
+        assert_eq!(resting_scope(LAYOUT_UNDEFINED, false), (SYNC_NONE, ACCESS_NO_ACCESS));
+        assert_eq!(resting_scope(LAYOUT_RENDER_TARGET, true), (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET));
+        assert_eq!(resting_scope(LAYOUT_RENDER_TARGET, false), (SYNC_ALL, ACCESS_COMMON));
         assert_eq!(
-            layout_sync_access(LAYOUT_UNORDERED_ACCESS),
+            resting_scope(LAYOUT_UNORDERED_ACCESS, true),
             (SYNC_ALL_SHADING | SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS)
         );
         assert_eq!(
-            layout_sync_access(LAYOUT_DEPTH_STENCIL_WRITE),
+            resting_scope(LAYOUT_DEPTH_STENCIL_WRITE, true),
             (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ)
         );
-        assert_eq!(layout_sync_access(LAYOUT_COMMON), (SYNC_ALL, ACCESS_COMMON));
+        assert_eq!(resting_scope(LAYOUT_COMMON, true), (SYNC_ALL, ACCESS_COMMON));
+
+        // Incoming bracket barrier covers unknown prior SyncAfter with SYNC_ALL while
+        // outgoing barrier restores the narrow resting scope.
+        let [to, back] = around_resource(
+            std::ptr::without_provenance_mut(1),
+            WHOLE,
+            LAYOUT_RENDER_TARGET,
+            ACCESS_COPY_SOURCE,
+            true,
+        );
+        assert_eq!(to.sync, [SYNC_ALL, SYNC_COPY]);
+        assert_eq!(back.sync, [SYNC_COPY, SYNC_RENDER_TARGET]);
+        assert!(!can_prepend_upload(&[back], true));
+        assert!(can_prepend_upload(&[back], false));
+        assert!(can_prepend_upload(&[], true));
+
+        // Batch::clear reuses normal capacity and shrinks exceptional spikes (> MOST_RECORDS).
+        let mut batch = Batch::new(&[FULL], &[transition(0, 0)]);
+        let cap = (batch.globals.capacity(), batch.textures.capacity());
+        batch.clear();
+        assert!(batch.is_empty());
+        assert_eq!((batch.globals.capacity(), batch.textures.capacity()), cap);
+        batch.globals.reserve(MOST_RECORDS as usize + 1);
+        batch.textures.reserve(MOST_RECORDS as usize + 1);
+        batch.clear();
+        assert_eq!((batch.globals.capacity(), batch.textures.capacity()), (0, 0));
     }
 
     #[test]

@@ -154,6 +154,23 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             }
         }
     };
+    let keep_srv = crate::barriers::keep_srv_layout();
+    let source_copy = crate::resource::host_side(source).map(|(copy, _)| copy);
+    // Fast path: when `placed` was already copied in this list and `source`
+    // has not been written since, return without taking the `entries` or `named` lock.
+    if !list.needs_alias_copy(placed as usize, source_copy.as_ref()) {
+        return true;
+    }
+    let (to_copy, back_from_copy, source_is_dsr) = if let Some(copy) = &source_copy {
+        crate::barriers::bracket_in_list(
+            list,
+            copy,
+            crate::barriers::LAYOUT_SHADER_RESOURCE,
+            crate::barriers::ACCESS_COPY_SOURCE,
+        )
+    } else {
+        (Vec::new(), Vec::new(), false)
+    };
     let first = list.first_use(placed as usize);
     // Copied at the list's first use of the view and again after a write
     // of the source in the list (its last use is then another than this
@@ -161,10 +178,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // a layout shaders read it in, which holds a copy's read
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
-    let source_copy = crate::resource::host_side(source).map(|(copy, _)| copy);
     let written = source_copy.as_ref().is_some_and(|copy| {
+        const DEPTH_READ: u32 = 0x20;
         const SHADER_READ: u32 = 0x40 | 0x80;
-        list.uses(source, copy, if copy.rest().is_some() { COPY_SOURCE } else { SHADER_READ })
+        let state = if keep_srv && copy.rest().is_none() {
+            if source_is_dsr { DEPTH_READ } else { SHADER_READ }
+        } else {
+            COPY_SOURCE
+        };
+        list.uses(source, copy, state)
     });
     if !first && !written {
         return true;
@@ -227,19 +249,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             ),
         );
     }
-    // Bracket `source` to `LAYOUT_COPY_SOURCE` around the read into
-    // `through.buffer` when its current layout does not hold `COPY_SOURCE`
-    // (e.g. `LAYOUT_SHADER_RESOURCE`, `larpcity/larp` #5502).
-    let (to_copy, back_from_copy) = if let Some(copy) = &source_copy {
-        crate::barriers::bracket_in_list(
-            list,
-            copy,
-            crate::barriers::LAYOUT_SHADER_RESOURCE,
-            crate::barriers::ACCESS_COPY_SOURCE,
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    list.mark_work();
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {

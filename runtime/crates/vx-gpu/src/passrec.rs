@@ -939,8 +939,9 @@ fn texture(
     };
     let l = &list.list;
     // Where the title's use that is recorded has it in a layout a copy
-    // does not read, there and back around the copy.
-    let moved = crate::barriers::read_first(&tex.texture, state, depth_stencil);
+    // does not read, there and back around the copy (using the exact in-list
+    // layout under `VICTORYX_KEEP_SRV_LAYOUT`).
+    let moved = crate::barriers::read_first_in_list(list, tex, state, depth_stencil);
     // SAFETY: an open list; live resources; the destination range is the
     // copy's own (`alloc`), the box inside the subresource.
     unsafe {

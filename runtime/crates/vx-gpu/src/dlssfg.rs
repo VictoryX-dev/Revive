@@ -938,20 +938,9 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let (depth, vectors) = (&depth_copy.texture, &vectors_copy.texture);
     let Some(copies) = input_copies(depth, vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
+    const DEPTH_READ: u32 = 0x20;
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
-    // Title textures (`rest().is_none()`) are bracketed into `LAYOUT_COPY_SOURCE`
-    // below; report the shader-read state so diagnostics layout checks match
-    // `LAYOUT_SHADER_RESOURCE` (`larpcity/larp` #5502).
-    list.uses(
-        d.depth,
-        &depth_copy,
-        if depth_copy.rest().is_some() { COPY_SOURCE } else { NON_PIXEL_SHADER_RESOURCE },
-    );
-    list.uses(
-        d.vectors,
-        &vectors_copy,
-        if vectors_copy.rest().is_some() { COPY_SOURCE } else { NON_PIXEL_SHADER_RESOURCE },
-    );
+    let keep_srv = crate::barriers::keep_srv_layout();
     crate::cardzones::own(list, CARD_INPUTS);
     let fallback_for = |title_res: This, ffx_state: u32| -> u32 {
         let legacy = crate::fsr::legacy_state(ffx_state);
@@ -962,13 +951,13 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         };
         crate::barriers::made_in(title_layout, crate::resource::depth_and_unordered(title_res))
     };
-    let (mut to_copy, mut back_from_copy) = crate::barriers::bracket_in_list(
+    let (mut to_copy, mut back_from_copy, depth_is_dsr) = crate::barriers::bracket_in_list(
         list,
         &depth_copy,
         fallback_for(d.depth, d.depth_state),
         crate::barriers::ACCESS_COPY_SOURCE,
     );
-    let (v_to, v_back) = crate::barriers::bracket_in_list(
+    let (v_to, v_back, vectors_is_dsr) = crate::barriers::bracket_in_list(
         list,
         &vectors_copy,
         fallback_for(d.vectors, d.vectors_state),
@@ -976,6 +965,28 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     );
     to_copy.extend(v_to);
     back_from_copy.extend(v_back);
+    // When `VICTORYX_KEEP_SRV_LAYOUT` is active, title textures (`rest().is_none()`)
+    // are bracketed into `LAYOUT_COPY_SOURCE` below; report the matching read
+    // state (`DEPTH_READ` or `NON_PIXEL_SHADER_RESOURCE`) to `uses` so diagnostics
+    // match the actual layout.
+    list.uses(
+        d.depth,
+        &depth_copy,
+        if keep_srv && depth_copy.rest().is_none() {
+            if depth_is_dsr { DEPTH_READ } else { NON_PIXEL_SHADER_RESOURCE }
+        } else {
+            COPY_SOURCE
+        },
+    );
+    list.uses(
+        d.vectors,
+        &vectors_copy,
+        if keep_srv && vectors_copy.rest().is_none() {
+            if vectors_is_dsr { DEPTH_READ } else { NON_PIXEL_SHADER_RESOURCE }
+        } else {
+            COPY_SOURCE
+        },
+    );
     // SAFETY: an open host list; title textures are bracketed into a copy-source
     // layout when needed; our two copies rest in `INPUT_REST`.
     list.mark_work();
