@@ -841,8 +841,11 @@ mod tests {
         assert_ne!(compute_srv[0].sync[1], 0);
     }
 
+    static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
-    fn d3d12_rr_gbuffer_conversion_executes_and_benchmarks_on_host_gpu() {
+    fn d3d12_rr_gbuffer_conversion_ring_heap_shares_slots_per_list() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -872,6 +875,17 @@ mod tests {
                 assert_eq!(held_slots(ring.0.as_ref().unwrap()), 0);
             }
         }
+        release_targets();
+    }
+
+    #[test]
+    #[ignore = "hardware GPU timestamp benchmark; run with --ignored --nocapture"]
+    fn d3d12_rr_gbuffer_conversion_executes_and_benchmarks_on_host_gpu() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
 
         // GPU timestamp benchmark at 1440p and 4K render resolutions.
         // SAFETY: creating temporary D3D12 timestamp query heap, readback buffer, and fence on live host device.
