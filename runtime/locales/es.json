@@ -479,6 +479,7 @@
         "setting.start_reason.no_update_hook": "sin enganche de la condición de actualización del gestor de ajustes",
         "setting.start_reason.no_upscaler_or_reset": "no hay DLSS ni FSR, o no hay enganche del reinicio de fotograma del juego",
         "setting.start_reason.resolution": "el juego crea su ventana y búferes a este tamaño una vez, al iniciar",
+        "setting.start_reason.upscaler_deferred": "los cambios del escalador se aplazan al próximo inicio (VICTORYX_DEFER_UPSCALER_RESET)",
         "setting.subsurface_scatter_quality.about": "Calidad de la dispersión subsuperficial (piel y similares).",
         "setting.subsurface_scatter_quality.label": "Dispersión subsuperficial",
         "setting.sync_interval.about": "Refrescos de pantalla por fotograma; fija la tasa solo con el límite de fotogramas en 0.",

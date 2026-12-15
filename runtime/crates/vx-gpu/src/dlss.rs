@@ -275,6 +275,61 @@ pub fn live() -> bool {
     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
 }
 
+/// The switch of [`defer_reset`].
+pub const DEFER_RESET_SWITCH: &str = "VICTORYX_DEFER_UPSCALER_RESET";
+
+/// The words [`DEFER_RESET_SWITCH`] takes.
+const DEFER_RESET_WORDS: [&str; 9] = ["auto", "1", "on", "true", "yes", "0", "off", "false", "no"];
+
+/// Whether a change of the upscaler or its mode made in the settings menu
+/// (F10) waits for the next start instead of being taken at the title's
+/// frame reset while it runs (the menu still saves it and says so). A hang
+/// guard: of nine device removals (`0x887A0006`) in users' logs, five came
+/// one to three seconds after such a change was taken at the frame reset,
+/// which makes the upscaler's context and the render-size targets again
+/// while frames are in flight.
+///
+/// `VICTORYX_DEFER_UPSCALER_RESET`: unset, empty, `0` (or another off word)
+/// or a value that is none of its words never defers, so F10 changes are
+/// taken live as before (the default until the change of when they apply is
+/// agreed); `auto` defers on AMD hosts only; `1` (or another on word) on
+/// every host. Read once; the host is asked at each call (the menu asks
+/// after the device is made). Before the device is made, `auto` does not
+/// defer.
+///
+/// Ported from skuza-oss/vodka (`LARP_DEFER_UPSCALER_RESET`) via
+/// VGLALALA/vodka-rdna (GPL-3.0-or-later).
+pub fn defer_reset() -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        defer_reset_asked(vx_core::switch::word_in(
+            DEFER_RESET_SWITCH,
+            std::env::var_os(DEFER_RESET_SWITCH).as_deref(),
+            &DEFER_RESET_WORDS,
+        ))
+    });
+    defer_reset_for(crate::host::host().is_some_and(|h| h.is_amd()), asked)
+}
+
+/// What a word of [`DEFER_RESET_WORDS`] asks for: `None` (`auto`) leaves it
+/// to the host; no word (unset, empty, or a value that is none of them) is
+/// the default, off.
+fn defer_reset_asked(word: Option<&str>) -> Option<bool> {
+    let Some(word) = word else {
+        return Some(false);
+    };
+    match word.to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "auto" => None,
+        _ => Some(false),
+    }
+}
+
+/// [`defer_reset`] on an AMD host (`amd`) or another.
+fn defer_reset_for(amd: bool, asked: Option<bool>) -> bool {
+    asked.unwrap_or(amd)
+}
+
 /// For the settings menu: how the upscaler stands against what was asked
 /// for: which answers (and FSR's version), why one asked is not there, or
 /// when what is asked is taken; empty with nothing to say.
@@ -642,6 +697,40 @@ pub(crate) fn result_text(result: u32) -> String {
 /// that NGX gave none.
 pub(crate) fn init_result_text(init_result: Option<i32>) -> String {
     init_result.map_or("not given".to_owned(), |result| result_text(result as u32))
+}
+
+#[cfg(test)]
+mod defer_reset_tests {
+    use super::{DEFER_RESET_SWITCH, DEFER_RESET_WORDS, defer_reset_asked, defer_reset_for};
+    use std::ffi::OsStr;
+
+    fn asked(value: Option<&str>) -> Option<bool> {
+        defer_reset_asked(vx_core::switch::word_in(DEFER_RESET_SWITCH, value.map(OsStr::new), &DEFER_RESET_WORDS))
+    }
+
+    #[test]
+    fn upscaler_changes_stay_live_unless_asked_to_wait_for_the_next_start() {
+        for (amd, value, wanted) in [
+            // Off by default on every host: F10 changes are taken live.
+            (true, None, false),
+            (false, None, false),
+            (true, Some(""), false),
+            (true, Some("0"), false),
+            (true, Some("off"), false),
+            (true, Some("maybe"), false),
+            (false, Some("maybe"), false),
+            // `auto`: on AMD hosts only.
+            (true, Some("auto"), true),
+            (true, Some(" AUTO "), true),
+            (false, Some("auto"), false),
+            // On words: every host.
+            (false, Some("1"), true),
+            (true, Some("1"), true),
+            (false, Some("Yes"), true),
+        ] {
+            assert_eq!(defer_reset_for(amd, asked(value)), wanted, "amd {amd}, {value:?}");
+        }
+    }
 }
 
 #[cfg(test)]

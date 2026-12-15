@@ -478,6 +478,7 @@
         "setting.start_reason.no_update_hook": "nessun hook della condizione di aggiornamento del gestore impostazioni",
         "setting.start_reason.no_upscaler_or_reset": "non ci sono né DLSS né FSR, oppure manca un hook del reset dei frame del gioco",
         "setting.start_reason.resolution": "il gioco crea la sua finestra e i suoi back buffer a questa dimensione una sola volta, all'avvio",
+        "setting.start_reason.upscaler_deferred": "le modifiche all'upscaler sono rinviate al prossimo avvio (VICTORYX_DEFER_UPSCALER_RESET)",
         "setting.subsurface_scatter_quality.about": "Qualità della diffusione sotto la superficie (pelle e simili).",
         "setting.subsurface_scatter_quality.label": "Diffusione sotto la superficie",
         "setting.sync_interval.about": "Aggiornamenti dello schermo per frame; imposta il frame rate solo mentre il limite di frame rate è 0.",

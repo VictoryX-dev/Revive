@@ -86,8 +86,8 @@ impl Opt {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
-            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !vx_gpu::dlss::live() => {
-                When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) => {
+                upscaler_when(vx_gpu::dlss::live(), vx_gpu::dlss::defer_reset())
             }
             w => w,
         }
@@ -1135,15 +1135,49 @@ fn thread() -> String {
     format!("thread {id}")
 }
 
+/// Why a change of the upscaler or its mode waits for the next start
+/// ([`upscaler_when`], `vx_gpu::dlss::defer_reset`).
+const UPSCALER_DEFERRED: &str =
+    "upscaler changes are deferred to the next start (VICTORYX_DEFER_UPSCALER_RESET)";
+
+/// When a menu change of the upscaler or its mode is taken: at the title's
+/// frame reset while DLSS, FSR or DittoSR answers and the reset is hooked
+/// (`live`), unless it is deferred (`defer`, a hang guard: off by default,
+/// `VICTORYX_DEFER_UPSCALER_RESET=auto` on AMD hosts, `1` on all). The
+/// menu saves the change in all three cases and says when it is taken.
+/// Ported from skuza-oss/vodka (`LARP_DEFER_UPSCALER_RESET`) via
+/// VGLALALA/vodka-rdna (GPL-3.0-or-later).
+fn upscaler_when(live: bool, defer: bool) -> When {
+    if !live {
+        When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+    } else if defer {
+        When::Start(UPSCALER_DEFERRED)
+    } else {
+        When::Reset
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use vx_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
+    use vx_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, When, size_of};
 
     use super::{
-        Opt, Pick, State, applying, env, file, get, legacy_ui_size, menu, parse, put, state,
+        Opt, Pick, State, UPSCALER_DEFERRED, applying, env, file, get, legacy_ui_size, menu, parse, put, state,
+        upscaler_when,
     };
+
+    #[test]
+    fn upscaler_changes_can_wait_for_the_next_start() {
+        assert_eq!(upscaler_when(true, false), When::Reset);
+        assert_eq!(upscaler_when(true, true), When::Start(UPSCALER_DEFERRED));
+        assert!(matches!(upscaler_when(false, false), When::Start(why) if why != UPSCALER_DEFERRED));
+        assert!(matches!(upscaler_when(false, true), When::Start(why) if why != UPSCALER_DEFERRED));
+        // The menu says why in the language picked, as it says the others.
+        let shown = file::when_localized(When::Start(UPSCALER_DEFERRED));
+        assert!(shown.contains("VICTORYX_DEFER_UPSCALER_RESET"), "{shown}");
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
