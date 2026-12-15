@@ -31,7 +31,7 @@ use crate::process::{Event, Running, Wake};
 use crate::session::{self, Derived, HashCache};
 use crate::settings::{
     self, BudgetChoice, Check, ConsoleChoice, UserSettings, check_dir, check_dlss, check_fidelityfx, check_game_exe,
-    check_runtime_exe,
+    check_runtime_exe, check_xess,
 };
 use crate::shot::{Shot, write_png};
 use crate::state::State;
@@ -1454,8 +1454,8 @@ impl LauncherApp {
             ui.add(
                 egui::Label::new(
                     RichText::new(
-                        "NVIDIA's nvngx_dlss.dll (and nvngx_dlssg.dll for its frame generation) in a dlss folder \
-                         beside revive-runtime.exe. ReVIve ships nothing of NVIDIA's.",
+                        "NVIDIA's nvngx_dlss.dll (plus nvngx_dlssg.dll for frame generation and nvngx_dlssd.dll for \
+                         Ray Reconstruction) in a dlss folder beside revive-runtime.exe. ReVIve ships nothing of NVIDIA's.",
                     )
                     .small()
                     .color(FAINT),
@@ -1464,6 +1464,29 @@ impl LauncherApp {
             );
             ui.add_space(4.0);
         }
+
+        let disc_xess = settings::discover_xess(beside.as_deref());
+        path_row(
+            ui,
+            "XeSS folder (VICTORYX_XESS_PATH)",
+            &mut self.user.xess_dir,
+            disc_xess.as_ref(),
+            true,
+            None,
+        );
+        check_label(ui, &check_xess(p.xess_dir.as_deref()).check);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Intel's libxess.dll (and libxess_fg.dll + libxell.dll for XeFG frame generation) in an xess folder \
+                     beside revive-runtime.exe. ReVIve ships nothing of Intel's.",
+                )
+                .small()
+                .color(FAINT),
+            )
+            .wrap(),
+        );
+        ui.add_space(4.0);
 
         let default_data = settings::default_data_dir();
         path_row(

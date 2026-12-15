@@ -256,7 +256,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" => Some(3.0),
-            "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "4" => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -301,7 +302,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::RayReconstruction => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -349,6 +350,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => vx_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => vx_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => vx_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
+        Target::RayReconstruction => vx_gpu::rr::ask(value.map(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
@@ -404,6 +406,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => vx_gpu::dlssfg::status(),
         Target::TextureDetail => vx_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => vx_gpu::nvapi::status(),
+        Target::RayReconstruction => vx_gpu::rr::status(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -900,6 +903,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::RayReconstruction
             | Target::FirstPerson
             | Target::Language => None,
         }
@@ -947,6 +951,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::RayReconstruction
             | Target::FirstPerson
             | Target::Language => {}
         }

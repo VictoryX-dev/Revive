@@ -48,7 +48,11 @@ pub fn plain_label(key: &str) -> Option<&'static str> {
     match key {
         "upscaler_mode" => Some("Upscaling quality"),
         "upscaler_sharpening" => Some("Sharpening"),
+        "ray_reconstruction" => Some("DLSS Ray Reconstruction"),
+        "mip_bias" => Some("Texture sharpness (LOD mip-bias)"),
+        "fsr_version" => Some("FSR upscaler version"),
         "frame_generator" => Some("Frame generation by"),
+        "xefg_queue" => Some("XeFG execution queue"),
         "nvapi_cvv" => Some("Faster texture uploads (NVIDIA)"),
         "scaling_mode" => Some("Game's own render scale"),
         "taa" => Some("Edge smoothing (TAA)"),
@@ -81,8 +85,12 @@ pub fn plain_help(key: &str) -> Option<&'static str> {
         "upscaler" => Some("Draws smaller, then scales up sharply: more FPS, slightly softer."),
         "upscaler_mode" => Some("Quality is sharper; Balanced and Performance give more FPS."),
         "upscaler_sharpening" => Some("Crispness after upscaling. Too much looks grainy."),
+        "ray_reconstruction" => Some("Uses DLSS Ray Reconstruction instead of DLSS SR (needs dlss\\nvngx_dlssd.dll). NVIDIA RTX only."),
+        "mip_bias" => Some("Improves texture sharpness under DLSS, FSR or XeSS."),
+        "fsr_version" => Some("Choose FSR 4 or FSR 3.1 when pinning a specific FSR upscaler version."),
         "frame_generation" => Some("Adds frames between real ones: smoother, a little more input delay."),
         "frame_generator" => Some("Which technology makes the extra frames."),
+        "xefg_queue" => Some("Run Intel XeFG interpolation on a dedicated compute queue or the graphics queue."),
         "reflex" => Some("Lower input delay on NVIDIA cards. No downside."),
         "antilag2" => Some("Lower input delay on AMD cards. No downside."),
         "texture_detail" => Some("Lower saves video memory: useful on cards with 8 GB or less."),
@@ -127,8 +135,14 @@ pub fn pretty_choice(text: &str) -> String {
         "on" => "On".into(),
         "fsr" => "FSR".into(),
         "dlss" => "DLSS".into(),
+        "xess" => "XeSS".into(),
         "dittosr" => "DittoSR".into(),
+        "xefg" => "XeFG".into(),
+        "mvfg" => "MVFG".into(),
         "ditto" => "Ditto".into(),
+        "auto-soft" => "Auto (soft)".into(),
+        "compute" => "Compute queue".into(),
+        "graphics" => "Graphics queue".into(),
         "boost" => "Boost".into(),
         "auto" => "Auto".into(),
         "mnk" => "Keyboard & mouse".into(),
@@ -196,6 +210,7 @@ pub struct GamePage {
 const ONE_MAKER: &[(&str, &str, u32)] = &[
     ("reflex", "", crate::hw::VENDOR_NVIDIA),
     ("nvapi_cvv", "", crate::hw::VENDOR_NVIDIA),
+    ("ray_reconstruction", "", crate::hw::VENDOR_NVIDIA),
     ("upscaler", "dlss", crate::hw::VENDOR_NVIDIA),
     ("frame_generator", "dlss", crate::hw::VENDOR_NVIDIA),
     ("antilag2", "", crate::hw::VENDOR_AMD),
@@ -278,7 +293,7 @@ impl GamePage {
         let fg_on = fg != "off" && fg != "default";
         if key == "upscaler" && up_off && fg_on {
             self.set_pending("frame_generation", "off");
-            return Some("Frame generation turned off too: it needs DLSS, FSR or DittoSR upscaling.".into());
+            return Some("Frame generation turned off too: it needs DLSS, FSR, XeSS or DittoSR upscaling.".into());
         }
         if (key == "frame_generation" || key == "frame_generator") && fg_on && up_off {
             let by = self.value("frame_generator");
@@ -286,6 +301,7 @@ impl GamePage {
                 "dlss" => "dlss",
                 "fsr" => "fsr",
                 "ditto" => "dittosr",
+                "xefg" => "xess",
                 _ if self.vendor == crate::hw::VENDOR_NVIDIA => "dlss",
                 _ => "fsr",
             };

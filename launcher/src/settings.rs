@@ -19,6 +19,10 @@ pub const FSR_FRAMEGEN_DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 /// NVIDIA's DLSS (`VICTORYX_DLSS_PATH`'s folder). The package carries nothing of
 /// NVIDIA's: DLSS's DLLs are under NVIDIA's licence.
 pub const DLSS_DLL: &str = "nvngx_dlss.dll";
+/// Intel's XeSS (`VICTORYX_XESS_PATH`'s folder). ReVIve ships nothing of Intel's.
+pub const XESS_DLL: &str = "libxess.dll";
+pub const XESS_FG_DLL: &str = "libxess_fg.dll";
+pub const XELL_DLL: &str = "libxell.dll";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -126,6 +130,8 @@ pub struct UserSettings {
     pub fidelityfx_dir: Option<PathBuf>,
     /// NVIDIA's DLSS DLLs (`VICTORYX_DLSS_PATH`).
     pub dlss_dir: Option<PathBuf>,
+    /// Intel's XeSS / XeFG DLLs (`VICTORYX_XESS_PATH`).
+    pub xess_dir: Option<PathBuf>,
     /// The runtime's cache (`VICTORYX_CACHE_DIR`; None: [`default_cache_dir`]).
     pub game_cache_dir: Option<PathBuf>,
     /// The game's saves and settings (`VICTORYX_DATA_DIR`; None: [`default_data_dir`]).
@@ -174,6 +180,7 @@ impl Default for UserSettings {
             runtime_exe: None,
             fidelityfx_dir: None,
             dlss_dir: None,
+            xess_dir: None,
             game_cache_dir: None,
             game_data_dir: None,
             console: ConsoleChoice::Auto,
@@ -331,6 +338,7 @@ impl UserSettings {
             game_exe: chosen(&self.game_exe).or_else(discover_game_exe),
             fidelityfx_dir: chosen(&self.fidelityfx_dir).or_else(|| discover_fidelityfx(beside.as_deref())),
             dlss_dir: chosen(&self.dlss_dir).or_else(|| discover_dlss(beside.as_deref())),
+            xess_dir: chosen(&self.xess_dir).or_else(|| discover_xess(beside.as_deref())),
             runtime_exe,
             cache_dir: chosen(&self.game_cache_dir).unwrap_or_else(default_cache_dir),
             data_dir: chosen(&self.game_data_dir).unwrap_or_else(default_data_dir),
@@ -344,6 +352,7 @@ pub struct ResolvedPaths {
     pub runtime_exe: Option<PathBuf>,
     pub fidelityfx_dir: Option<PathBuf>,
     pub dlss_dir: Option<PathBuf>,
+    pub xess_dir: Option<PathBuf>,
     pub cache_dir: PathBuf,
     pub data_dir: PathBuf,
 }
@@ -355,6 +364,7 @@ impl Default for ResolvedPaths {
             runtime_exe: None,
             fidelityfx_dir: None,
             dlss_dir: None,
+            xess_dir: None,
             cache_dir: default_cache_dir(),
             data_dir: default_data_dir(),
         }
@@ -510,6 +520,47 @@ pub fn check_dlss(p: Option<&Path>) -> (Check, bool) {
     }
 }
 
+/// The Intel XeSS folder: `libxess.dll` for XeSS upscaling, and
+/// `libxess_fg.dll` + `libxell.dll` for XeFG frame generation.
+pub struct XeSsCheck {
+    pub check: Check,
+    pub upscaler: bool,
+    pub framegen: bool,
+}
+
+pub fn check_xess(p: Option<&Path>) -> XeSsCheck {
+    let none = |check| XeSsCheck {
+        check,
+        upscaler: false,
+        framegen: false,
+    };
+    let Some(p) = p else {
+        return none(Check::Warn(
+            "no xess\\ folder beside the runtime: XeSS / XeFG is not offered unless placed in xess\\".into(),
+        ));
+    };
+    if !p.is_dir() {
+        return none(Check::Bad(format!("{} is not a folder", p.display())));
+    }
+    let upscaler = p.join(XESS_DLL).is_file();
+    let framegen = p.join(XESS_FG_DLL).is_file() && p.join(XELL_DLL).is_file();
+    let check = match (upscaler, framegen) {
+        (true, true) => Check::Ok(format!("{XESS_DLL} and XeFG frame generation found")),
+        (true, false) => Check::Ok(format!(
+            "{XESS_DLL} found (add {XESS_FG_DLL} + {XELL_DLL} for XeFG)"
+        )),
+        (false, true) => Check::Warn(format!(
+            "XeFG DLLs found, but no {XESS_DLL} for XeSS upscaling"
+        )),
+        (false, false) => Check::Bad(format!("no {XESS_DLL} or {XESS_FG_DLL} here")),
+    };
+    XeSsCheck {
+        check,
+        upscaler,
+        framegen,
+    }
+}
+
 /// A folder the runtime writes to (cache, data): made here when missing.
 pub fn check_dir(p: &Path) -> Check {
     if p.is_dir() {
@@ -587,6 +638,12 @@ pub fn discover_fidelityfx(runtime_dir: Option<&Path>) -> Option<PathBuf> {
 /// `dlss\` beside the runtime exe.
 pub fn discover_dlss(runtime_dir: Option<&Path>) -> Option<PathBuf> {
     runtime_dir.map(|d| d.join("dlss")).filter(|d| d.is_dir())
+}
+
+/// `xess\` beside the runtime exe, else beside the launcher.
+pub fn discover_xess(runtime_dir: Option<&Path>) -> Option<PathBuf> {
+    let dirs = [runtime_dir.map(Path::to_path_buf), exe_dir()];
+    dirs.iter().flatten().map(|d| d.join("xess")).find(|d| d.is_dir())
 }
 
 /// The folder revive.exe runs from.
@@ -716,6 +773,26 @@ mod tests {
         assert_eq!(discover_fidelityfx(Some(&pkg)), Some(pkg.join("fsr")));
         std::fs::create_dir_all(pkg.join("fidelityfx")).unwrap();
         assert_eq!(discover_fidelityfx(Some(&pkg)), Some(pkg.join("fidelityfx")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xess_folder_checks_upscaler_and_xefg() {
+        let dir = std::env::temp_dir().join(format!("vx-xess-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = check_xess(Some(&dir));
+        assert!(matches!(c.check, Check::Bad(_)) && !c.upscaler && !c.framegen);
+        std::fs::write(dir.join(XESS_DLL), b"x").unwrap();
+        let c = check_xess(Some(&dir));
+        assert!(matches!(c.check, Check::Ok(_)) && c.upscaler && !c.framegen);
+        std::fs::write(dir.join(XESS_FG_DLL), b"x").unwrap();
+        std::fs::write(dir.join(XELL_DLL), b"x").unwrap();
+        let c = check_xess(Some(&dir));
+        assert!(matches!(c.check, Check::Ok(_)) && c.upscaler && c.framegen);
+        let pkg = dir.join("pkg");
+        std::fs::create_dir_all(pkg.join("xess")).unwrap();
+        assert_eq!(discover_xess(Some(&pkg)), Some(pkg.join("xess")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

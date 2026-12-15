@@ -481,6 +481,7 @@ fn dlss(hash: &str, image: &vx_loader::LoadedImage) -> Result<()> {
         (dlss::DLSS, "DLSS", dlss::prepare()),
         (dlss::FSR, "FSR", vx_hle::fsr::prepare(amd)),
         (dlss::DITTO, "DittoSR", vx_hle::fsr::prepare(ditto)),
+        (dlss::XESS, "XeSS", vx_hle::xess::prepare()),
     ] {
         match prepared {
             Ok(line) => {
@@ -494,7 +495,7 @@ fn dlss(hash: &str, image: &vx_loader::LoadedImage) -> Result<()> {
         }
     }
     if !ready {
-        not_used("neither DLSS, FSR nor DittoSR is there");
+        not_used("neither DLSS, FSR, DittoSR nor XeSS is there");
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not
@@ -863,7 +864,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| vx_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 21] = [
         ("controls", "VICTORYX_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -912,6 +913,20 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
         ("mfg_unlocker", "VICTORYX_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
         ("fg_backend", "VICTORYX_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
+        ("mip_bias", "VICTORYX_MIP_BIAS", |v| match v {
+            "auto" => Some("auto"),
+            "auto-soft" => Some("auto-soft"),
+            "-0.5" => Some("-0.5"),
+            "-1.0" => Some("-1.0"),
+            _ => None,
+        }),
+        ("fsr_version", "VICTORYX_FSR_VERSION", |v| match v {
+            "4" => Some("4"),
+            "3.1" => Some("3.1"),
+            "2.3" => Some("2.3"),
+            _ => None,
+        }),
+        ("xefg_queue", "VICTORYX_XEFG_QUEUE", |v| (v == "graphics").then_some("graphics")),
         ("perf_overlay", "VICTORYX_PERF_OVERLAY", |v| match v {
             "mini" => Some("mini"),
             "1" | "medium" => Some("medium"),

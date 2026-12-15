@@ -291,7 +291,7 @@ pub fn ask_generator(which: Option<u32>) {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
-    if crate::xefg::requested() {
+    if crate::xefg::requested() && (asked() > 0 || crate::xefg::env_multiplier() > 0) {
         return crate::xefg::status();
     }
     let asked = asked();
