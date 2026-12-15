@@ -581,6 +581,43 @@ impl Stage {
     }
 }
 
+/// Whether replaced rectangle-list vertex shaders bypass `rect_list_gs` and
+/// expand console rectangles into triangle lists directly via `SV_VertexID`
+/// (2 triangles = 6 vertices per 3-vertex rectangle). Defaults ON unless
+/// `VICTORYX_ZERO_GS_RECT=0` (or `off`/`false`/`no`).
+pub(crate) fn zero_gs_rect_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_zero_gs_rect(std::env::var("VICTORYX_ZERO_GS_RECT").ok().as_deref()))
+}
+
+fn parse_zero_gs_rect(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// How a graphics pipeline handles console rectangle-list (`RECTANGLES`) draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RectMode {
+    /// No hardware rectangle completion on the pipeline (non-rect pipeline, or
+    /// `rect_list_gs` failed -> CPU vertex-buffer expansion fallback).
+    None,
+    /// Traditional `rect_list_gs` geometry stage attached to the PSO: draw
+    /// counts stay 3 vertices per rectangle (`PassThrough`).
+    PassThrough,
+    /// Zero-GS mode: the vertex shader was replaced by a `shader_replace`
+    /// `.vertex.dxil` that expands each 3-vertex console rectangle into 2
+    /// triangles (6 vertices) via `SV_VertexID` on a plain triangle-list PSO
+    /// with no geometry shader stage.
+    ExpandTriangles,
+}
+
+/// Decides whether a graphics pipeline with `topology_is_rects` can run in
+/// Zero-GS `ExpandTriangles` mode (only when `VICTORYX_ZERO_GS_RECT` is on AND
+/// the vertex shader was actually replaced by `shader_replace`), else falls
+/// back to `rect_list_gs` (`PassThrough`) or `None`.
+fn use_zero_gs_rects(topology_is_rects: bool, vs_replaced: bool, zero_gs_enabled: bool) -> bool {
+    topology_is_rects && vs_replaced && zero_gs_enabled
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -593,10 +630,10 @@ pub(crate) struct HostPipeline {
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
-    /// Has the geometry stage that completes the console's rectangles
-    /// (`vx_shader::emit::rect_list_gs`): its rectangle draws go out
-    /// as the title gives them, three vertices a rectangle.
-    pub(crate) rects: bool,
+    /// How this pipeline completes console rectangle-list draws:
+    /// `PassThrough` (`vx_shader::emit::rect_list_gs`, 3 vertices/rect),
+    /// `ExpandTriangles` (Zero-GS replaced VS, 6 vertices/rect), or `None`.
+    pub(crate) rect_mode: RectMode,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: std::sync::Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -723,7 +760,18 @@ impl HostPipeline {
         }
         let host = host()?;
 
-        let (params, _ranges, bound) = bindings(&stages)?;
+        // When `VICTORYX_ZERO_GS_RECT=0` disables Zero-GS on a `RECTANGLES`
+        // pipeline whose vertex shader was replaced by a 6-vertex Zero-GS
+        // `shader_replace` module, select `Shader::lists_translated()` for the
+        // vertex stage so `RectMode::PassThrough` pairs `rect_list_gs` with
+        // the original unreplaced 3-vertex console vertex shader.
+        let force_unreplaced_vs = g.is_some_and(|g| g.topology.0 == RECTANGLES)
+            && mesh.is_none()
+            && !zero_gs_rect_enabled()
+            && stages
+                .first()
+                .is_some_and(|&(s, _, quad)| translation(s, quad, false).is_some_and(|t| t.replaced));
+        let (params, _ranges, bound) = bindings(&stages, force_unreplaced_vs)?;
         // The translation each stage runs.
         let picked: Vec<&Translated> = stages
             .iter()
@@ -842,7 +890,7 @@ impl HostPipeline {
                 name: std::sync::Arc::from(format!("{shaders:?}")),
                 slots: 0,
                 inputs: Vec::new(),
-                rects: false,
+                rect_mode: RectMode::None,
                 state: String::new(),
                 samples: 1,
                 sample_mask: u32::MAX,
@@ -905,7 +953,7 @@ impl HostPipeline {
                 name: std::sync::Arc::from(format!("{shaders:?}")),
                 slots: 0,
                 inputs: Vec::new(),
-                rects: false,
+                rect_mode: RectMode::None,
                 state: String::new(),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
@@ -914,12 +962,19 @@ impl HostPipeline {
             });
         }
 
-        // A pipeline the title makes for rectangles gets a geometry stage
-        // that completes each one from the three vertices the vertex
-        // shader made. Without it (refused here or by the host) the draws
-        // fall back on what `draw` does for rectangles.
+        // A pipeline the title makes for rectangles either:
+        // - runs Zero-GS (`RectMode::ExpandTriangles`) when `VICTORYX_ZERO_GS_RECT`
+        //   is enabled AND the vertex stage came from `shader_replace` (its
+        //   replacement VS expands 3->6 vertices via `SV_VertexID` with no GS), or
+        // - attaches `rect_list_gs` (`RectMode::PassThrough`) as a safety fallback
+        //   for unreplaced vertex shaders or `VICTORYX_ZERO_GS_RECT=0`.
+        let zero_gs_rects = use_zero_gs_rects(
+            g.topology.0 == RECTANGLES,
+            picked[0].replaced,
+            zero_gs_rect_enabled(),
+        );
         let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES {
+        if g.topology.0 == RECTANGLES && !zero_gs_rects {
             let ps = picked.get(1);
             let vs = &picked[0].host.dxil;
             match vx_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
@@ -959,11 +1014,12 @@ impl HostPipeline {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        // A pipeline with the geometry stage has a name of its own on
-        // disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
-            None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
+        // A pipeline with the geometry stage (or Zero-GS rectangle mode) has a
+        // name of its own on disk; the others keep theirs.
+        let name = |gs: Option<&Vec<u8>>| match (gs, zero_gs_rects) {
+            (Some(gs), _) => super::blobs::name("graphics rectangles", root_blob, &[dxil(0), dxil(1), &gs[..]], state),
+            (None, true) => super::blobs::name("graphics zero-gs rectangles", root_blob, &[dxil(0), dxil(1)], state),
+            (None, false) => super::blobs::name("graphics", root_blob, &[dxil(0), dxil(1)], state),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
@@ -1032,7 +1088,13 @@ impl HostPipeline {
             name: std::sync::Arc::from(format!("{shaders:?}")),
             slots: g.slots(),
             inputs: g.elements(),
-            rects: rect_gs.is_some(),
+            rect_mode: if zero_gs_rects {
+                RectMode::ExpandTriangles
+            } else if rect_gs.is_some() {
+                RectMode::PassThrough
+            } else {
+                RectMode::None
+            },
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
@@ -1327,12 +1389,23 @@ fn translation(s: &Shader, quad: bool, lists: bool) -> Option<&Translated> {
 /// Ported from `larpcity/larp#3458` (GPL-3.0-or-later).
 fn bindings(
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
+    force_unreplaced_vs: bool,
 ) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<Box<D3D12_DESCRIPTOR_RANGE1>>, Vec<Stage>)> {
-    let made = bindings_as(stages, &vec![false; stages.len()])?;
-    let promoted: Vec<bool> = made.2.iter().map(|s| !s.plan.direct.is_empty()).collect();
-    if root_dwords(&made.0) <= 64 || !promoted.contains(&true) {
+    let mut initial = vec![false; stages.len()];
+    if force_unreplaced_vs && !initial.is_empty() {
+        initial[0] = true;
+    }
+    let made = bindings_as(stages, &initial)?;
+    let has_promoted = made.2.iter().any(|s| !s.plan.direct.is_empty());
+    if root_dwords(&made.0) <= 64 || !has_promoted {
         return Some(made);
     }
+    let promoted: Vec<bool> = made
+        .2
+        .iter()
+        .enumerate()
+        .map(|(i, s)| initial[i] || !s.plan.direct.is_empty())
+        .collect();
     bindings_as(stages, &promoted).or(Some(made))
 }
 
@@ -1898,19 +1971,54 @@ mod direct_tests {
         let ps = shader("pixel", promoted, lists);
 
         let vs = shader("vertex", user_data(40), vx_shader::emit::host::stub_ps());
-        let (params, _ranges, bound) =
-            bindings(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)])
-                .expect("translated");
+        let (params, _ranges, bound) = bindings(
+            &[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)],
+            false,
+        )
+        .expect("translated");
         assert_eq!(root_dwords(&params), 40 + 1);
         assert_eq!(bound.iter().map(|s| s.lists).collect::<Vec<_>>(), [false, true]);
         assert!(bound[1].plan.direct.is_empty() && bound[1].translated().host.root_srvs == [SLOT_TABLES]);
 
         let vs = shader("vertex", user_data(32), vx_shader::emit::host::stub_ps());
-        let (params, _ranges, bound) =
-            bindings(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)])
-                .expect("translated");
+        let (params, _ranges, bound) = bindings(
+            &[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)],
+            false,
+        )
+        .expect("translated");
         assert_eq!(root_dwords(&params), 32 + 30);
         assert!(!bound[1].lists && bound[1].plan.direct.len() == 15);
+
+        // When `VICTORYX_ZERO_GS_RECT=0` forces an unreplaced VS fallback, stage 0
+        // selects `lists_translated()` (the original 3-vertex console VS) while
+        // keeping stage 1 on its direct bindings when root dwords fit.
+        let (params, _ranges, bound) = bindings(
+            &[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)],
+            true,
+        )
+        .expect("translated");
+        assert!(bound[0].lists && !bound[0].translated().replaced);
+        assert!(!bound[1].lists && root_dwords(&params) <= 64);
+    }
+
+    #[test]
+    fn zero_gs_rect_switch_and_fallback_policy() {
+        assert!(super::parse_zero_gs_rect(None));
+        assert!(super::parse_zero_gs_rect(Some("")));
+        assert!(super::parse_zero_gs_rect(Some("1")));
+        assert!(super::parse_zero_gs_rect(Some("on")));
+        assert!(!super::parse_zero_gs_rect(Some("0")));
+        assert!(!super::parse_zero_gs_rect(Some(" off ")));
+        assert!(!super::parse_zero_gs_rect(Some("FALSE")));
+        assert!(!super::parse_zero_gs_rect(Some("no")));
+
+        // Zero-GS only activates when topology is RECTANGLES, VS was replaced by
+        // `shader_replace`, AND `VICTORYX_ZERO_GS_RECT` is enabled.
+        assert!(super::use_zero_gs_rects(true, true, true));
+        // Safety fallbacks: unreplaced VS, switch=0, or non-rect topology keep GS / None.
+        assert!(!super::use_zero_gs_rects(true, false, true));
+        assert!(!super::use_zero_gs_rects(true, true, false));
+        assert!(!super::use_zero_gs_rects(false, true, true));
     }
 }
 

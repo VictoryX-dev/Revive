@@ -8695,8 +8695,17 @@ impl Host {
                             );
                             list.ResourceBarrier(&d3d_barriers);
                         }
-                        for &step_i in wave_step_indices {
-                            match (&steps[step_i], &ops[step_ops[step_i]]) {
+                        // Batch all GPU detile dispatches in this wave onto a single
+                        // compute PSO bind + coalesced scratch-arena barrier transitions,
+                        // keeping every texture copy in original wave order.
+                        crate::detile_gpu::record_wave(
+                            &list,
+                            wave_step_indices,
+                            |&step_i| match (&steps[step_i], &ops[step_ops[step_i]]) {
+                                (&MipsStep::Upload(_), Op::GpuUpload { prepared, .. }) => Some(prepared),
+                                _ => None,
+                            },
+                            |&step_i| match (&steps[step_i], &ops[step_ops[step_i]]) {
                                 (&MipsStep::Upload(into), Op::Upload { buffer, copies, .. }) => {
                                     for &(subresource, footprint) in copies {
                                         let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -8713,7 +8722,6 @@ impl Host {
                                     }
                                 }
                                 (&MipsStep::Upload(into), Op::GpuUpload { subresource, prepared, .. }) => {
-                                    crate::detile_gpu::record(&list, prepared);
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(&seen[into].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -8725,11 +8733,6 @@ impl Host {
                                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
                                     };
                                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                                    list.ResourceBarrier(&[transition(
-                                        &prepared.output,
-                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                        D3D12_RESOURCE_STATE_COMMON,
-                                    )]);
                                 }
                                 (&MipsStep::Copy { from: f, into }, Op::Copy { subresources, .. }) => {
                                     for &(source, destination) in subresources {
@@ -8747,8 +8750,8 @@ impl Host {
                                     }
                                 }
                                 _ => unreachable!(),
-                            }
-                        }
+                            },
+                        );
                     });
                     for (s, state) in seen.iter_mut().zip(states) {
                         s.state = state;

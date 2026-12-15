@@ -3178,8 +3178,8 @@ impl State {
             }
         }
         match crate::pipeline::quad_pipeline(self.pipeline as This) {
-            // (the same geometry stage, or none, as the draw was checked for)
-            Some(v) if v.rects == p.rects && v.mesh == p.mesh => {
+            // (the same rectangle mode and mesh flag as the draw was checked for)
+            Some(v) if v.rect_mode == p.rect_mode && v.mesh == p.mesh => {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Variant, 1);
                 self.quad_bits = pixels;
@@ -3691,8 +3691,8 @@ impl State {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
         }
-        if p.rects && self.topology != RECTANGLES {
-            // Its geometry stage would turn each triangle into a rectangle.
+        if p.rect_mode != crate::pipeline::host::RectMode::None && self.topology != RECTANGLES {
+            // Its rectangle stage/expansion expects rectangle-list draws.
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
@@ -7386,21 +7386,22 @@ impl State {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
         let ready = self.prepare(list, false);
-        // A pipeline with the rectangle geometry stage draws the title's
-        // vertices as they are; any other gets its rectangles expanded.
-        let rects = self.topology == RECTANGLES && !self.completes_rects();
-        let ran = ready && (!rects || self.rectangles(list, vertices, first));
-        if rects {
+        // How console rectangle lists are drawn on the host:
+        // - `PassThrough` (`rect_list_gs`): draw 3 vertices per rect as given.
+        // - `ExpandTriangles` (Zero-GS replaced VS): draw 6 vertices per rect
+        //   as a triangle list with no CPU VB expansion (`SV_VertexID` expands).
+        // - `None`: fall back to CPU vertex-buffer expansion.
+        let rect_mode = self.rect_mode();
+        let cpu_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::None;
+        let zero_gs_rects =
+            self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles;
+        let ran = ready && (!cpu_rects || self.rectangles(list, vertices, first));
+        if cpu_rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
         }
         if ran {
-            // Rectangles were expanded into their own vertex buffers.
-            let (count, from) = if rects {
-                (vertices / 3 * 6, 0)
-            } else {
-                (vertices, first)
-            };
+            let (count, from) = direct_rect_draw_range(vertices, first, cpu_rects, zero_gs_rects);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
             #[cfg(not(feature = "diagnostics"))]
@@ -7463,10 +7464,11 @@ impl State {
         });
     }
 
-    /// Whether the bound pipeline completes rectangles itself, in the
-    /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
-    fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+    /// How the bound pipeline completes console rectangle-list draws
+    /// (`HostPipeline::rect_mode`).
+    fn rect_mode(&self) -> crate::pipeline::host::RectMode {
+        crate::pipeline::host_pipeline(self.pipeline as This)
+            .map_or(crate::pipeline::host::RectMode::None, |p| p.rect_mode)
     }
 
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
@@ -7675,8 +7677,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
-        // alone (nothing expands them on the CPU).
-        let lost = self.topology == RECTANGLES && !self.completes_rects();
+        // (`RectMode::PassThrough`) alone: neither CPU expansion nor Zero-GS
+        // `SV_VertexID` expansion can expand an index buffer.
+        let lost = self.topology == RECTANGLES
+            && self.rect_mode() != crate::pipeline::host::RectMode::PassThrough;
         if lost {
             once!("rectangles: indexed ones not drawn");
         }
@@ -7769,15 +7773,23 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
-        // Indirect rectangles (the title's tiled lighting, 256
-        // indirect draws a frame, makes their corners from the vertex
-        // number) are completed by the pipeline's geometry stage: the
-        // arguments stay the title's, three vertices a rectangle. They
-        // cannot be expanded on the CPU, which does not know their count.
-        // shortcut: in a pipeline without that stage, a rectangle with no
-        // per-vertex inputs is drawn as its first triangle (three vertices,
-        // half of it), and one with vertex buffers is not drawn.
-        let made_rects = !p.rects
+        // Indirect rectangles (the title's tiled lighting, 256 indirect draws a
+        // frame, makes their corners from the vertex number):
+        // - `RectMode::PassThrough`: completed by `rect_list_gs`; arguments stay
+        //   3 vertices per rectangle.
+        // - `RectMode::ExpandTriangles` (Zero-GS): replaced VS generates 2
+        //   triangles (6 vertices) per rectangle via `SV_VertexID`; a GPU pass
+        //   (`indirect::bound_expand_rects`) expands `VertexCountPerInstance`
+        //   and `StartVertexLocation` `3 -> 6` into scratch memory.
+        // - `RectMode::None`: without vertex inputs, drawn as its first triangle
+        //   (3 vertices); with vertex buffers, not drawn.
+        let expand_rects = p.rect_mode == crate::pipeline::host::RectMode::ExpandTriangles
+            && kind == DRAW
+            && self.topology == RECTANGLES
+            && max > 0;
+        let completes_rects = p.rect_mode == crate::pipeline::host::RectMode::PassThrough
+            || (p.rect_mode == crate::pipeline::host::RectMode::ExpandTriangles && kind == DRAW);
+        let made_rects = p.rect_mode == crate::pipeline::host::RectMode::None
             && kind == DRAW
             && self.topology == RECTANGLES
             && !p.inputs.iter().any(|e| !e.per_instance);
@@ -7786,7 +7798,7 @@ impl State {
         }
         let matches_kind = match kind {
             DRAW | INDEXED => {
-                (self.topology != RECTANGLES || made_rects || p.rects) && !p.compute && !p.mesh
+                (self.topology != RECTANGLES || made_rects || completes_rects) && !p.compute && !p.mesh
             }
             MESH => !p.compute && p.mesh,
             DISPATCH => p.compute,
@@ -7857,9 +7869,12 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            let unclamped = parts.is_none() && !expand_rects;
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
+            } else if expand_rects {
+                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                crate::indirect::bound_expand_rects(list, (&args.buffer, offset), count_arg, stride, max)
             } else {
                 Some((args.buffer.clone(), offset))
             };
@@ -7911,8 +7926,8 @@ impl State {
                 address: arguments,
                 len,
                 note: format!("kind {kind}, {max} record(s) of {stride} bytes, as the execution reads them"),
-                host: if parts.is_some() {
-                    Err("clamped into the scratch buffer in parts: not read".to_owned())
+                host: if parts.is_some() || expand_rects {
+                    Err("clamped into the scratch buffer: not read".to_owned())
                 } else {
                     Ok((bounded.clone(), at, format!("copy {} {}", args.id(), args.placement()), len))
                 },
@@ -8600,6 +8615,24 @@ fn describe(view: Option<&View>) -> String {
 /// The console's own primitive topologies.
 const TRIANGLE_FAN: u32 = 6;
 const RECTANGLES: u32 = 17;
+
+/// Computes `(vertex_count, start_vertex)` for a direct non-indexed draw:
+/// - `cpu_rects`: CPU VB expansion already unpacked rects starting at 0, so
+///   `(vertices / 3 * 6, 0)`.
+/// - `zero_gs_rects`: Zero-GS replacement VS expands each 3-vertex console
+///   rectangle into 2 triangles (6 vertices) via `SV_VertexID`, scaling both
+///   count and `first` (`3 -> 6`).
+/// - Otherwise: passes `(vertices, first)` through unchanged.
+#[inline]
+fn direct_rect_draw_range(vertices: u32, first: u32, cpu_rects: bool, zero_gs_rects: bool) -> (u32, u32) {
+    if cpu_rects {
+        (vertices / 3 * 6, 0)
+    } else if zero_gs_rects {
+        (vertices / 3 * 6, first / 3 * 6)
+    } else {
+        (vertices, first)
+    }
+}
 const LINE_LOOP: u32 = 18;
 const QUADS: u32 = 19;
 const QUAD_STRIP: u32 = 20;
@@ -9624,5 +9657,19 @@ mod root_view_and_clamp_tests {
             opt_dt.as_secs_f64() * 1e6 / ROUNDS as f64,
             base_dt.as_secs_f64() / opt_dt.as_secs_f64(),
         );
+    }
+
+    #[test]
+    fn direct_rect_draw_range_scales_zero_gs_and_keeps_pass_through() {
+        use super::direct_rect_draw_range;
+        // PassThrough (GS active) or non-rect draw: unchanged.
+        assert_eq!(direct_rect_draw_range(3, 0, false, false), (3, 0));
+        assert_eq!(direct_rect_draw_range(300, 9, false, false), (300, 9));
+        // Zero-GS ExpandTriangles: 3->6 vertices per rect, preserving scaled start vertex.
+        assert_eq!(direct_rect_draw_range(3, 0, false, true), (6, 0));
+        assert_eq!(direct_rect_draw_range(300, 9, false, true), (600, 18));
+        assert_eq!(direct_rect_draw_range(2, 0, false, true), (0, 0));
+        // CPU vertex-buffer fallback: expanded into fresh buffer starting at 0.
+        assert_eq!(direct_rect_draw_range(300, 9, true, false), (600, 0));
     }
 }

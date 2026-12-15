@@ -666,6 +666,7 @@ fn translation_settings() -> [u8; 32] {
         u8::from(vx_shader::emit::loop_exit()),
         u8::from(vx_shader::emit::join_edges()),
         u8::from(vx_shader::emit::defer_pixel_discards()),
+        u8::from(super::host::zero_gs_rect_enabled()),
     ]);
     let quads = vx_shader::emit::no_live_quads_key();
     feed_bytes(&mut hash, quads.as_deref().unwrap_or_default().as_bytes());
