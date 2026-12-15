@@ -175,6 +175,13 @@ impl GraphicsState {
         self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
     }
 
+    /// Whether it draws to colour targets with no depth test: screen passes
+    /// and most effects (`super::make`, the order of those made in play).
+    pub(crate) fn draws_without_depth(&self) -> bool {
+        let tests_depth = self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN;
+        self.targets.NumRenderTargets > 0 && !tests_depth
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -2295,6 +2302,18 @@ mod quad_mask_tests {
         g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(3);
         g.samples.Count = 1;
         g
+    }
+
+    #[test]
+    fn a_pass_without_a_depth_test_or_a_depth_target_draws_without_depth() {
+        let mut state = GraphicsState::default();
+        assert!(!state.draws_without_depth(), "no colour target");
+        state.targets.NumRenderTargets = 1;
+        assert!(state.draws_without_depth(), "a depth test with nothing to test against");
+        state.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert!(!state.draws_without_depth());
+        state.depth.DepthEnable = false.into();
+        assert!(state.draws_without_depth());
     }
 
     #[test]

@@ -421,6 +421,11 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
     false
 }
 
+/// Whether the manifest changed since it was read or written ([`flush`]).
+pub(crate) fn unsaved() -> bool {
+    MANIFEST.get().is_some_and(|loaded| state_read(loaded).dirty)
+}
+
 /// Writes the manifest if it changed (`blobs::save_created`): the number of
 /// entries written, `None` without a manifest or a change. A failed write
 /// is tried again at the next save.

@@ -153,6 +153,42 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// A copy of a program that is not translated yet, whose translation goes
+    /// when the copy does, for a pipeline made only for its blob
+    /// (`make::Passing`). `None`: translated already, or its code is a
+    /// replacement's, which the program itself keeps.
+    pub(crate) fn unkept(&self) -> Option<Arc<Shader>> {
+        if self.translated.get().is_some() || crate::shader_replace::has(&self.hash, self.stage) {
+            return None;
+        }
+        Some(Arc::new(Shader {
+            stage: self.stage,
+            hash: self.hash.clone(),
+            full_hash: self.full_hash,
+            cull: self.cull,
+            container: self.container.clone(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            lists: OnceLock::new(),
+        }))
+    }
+
+    /// A copy ([`Shader::unkept`]) is let go: its translation is no longer
+    /// among those [`KEPT`].
+    pub(crate) fn let_go(&self) {
+        if let Some(Some(t)) = self.translated.get() {
+            KEPT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            KEPT[3].fetch_sub(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Does not translate if its `copy` ([`Shader::unkept`]) did not.
+    pub(crate) fn fails_as(&self, copy: &Shader) {
+        if matches!(copy.translated.get(), Some(None)) {
+            let _ = self.translated.set(None);
+        }
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -1123,6 +1159,7 @@ pub(crate) fn prepare_host() {
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    make::end_play_lane();
     blobs::end();
     blobs::save_created();
 }

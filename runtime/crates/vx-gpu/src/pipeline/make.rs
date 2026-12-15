@@ -31,6 +31,10 @@
 //! passes and frames read ([`Pending::lasting`]). With `VICTORYX_DEFER_CACHED_COMPUTE=1`
 //! and a supported title watchdog, an existing cached compute pipeline is
 //! loaded on first dispatch. Newly compiled compute pipelines stay resident.
+//!
+//! With `VICTORYX_WARM_BACKGROUND=auto` the listed graphics pipelines no draw
+//! of an earlier run asked for, left to their first draw at the start, are
+//! made for their blobs in play, a few at a time ([`play_lane`]).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -79,6 +83,11 @@ pub(crate) struct Pending {
     dropped_once: AtomicBool,
     /// Whether this pipeline's current queue membership is counted in [`HOLD_WAITING`].
     counts_for_hold: AtomicBool,
+    /// Handed to the lane made in play ([`defer_to_play`]): once.
+    play_listed: AtomicBool,
+    /// A worker took it from that lane ([`Queue::pop_play`]) and has not
+    /// counted it off yet ([`left_worker`]).
+    play_taken: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -123,6 +132,8 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             counts_for_hold: AtomicBool::new(false),
+            play_listed: AtomicBool::new(false),
+            play_taken: AtomicBool::new(false),
             base: None,
         }
     }
@@ -145,6 +156,8 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             counts_for_hold: AtomicBool::new(false),
+            play_listed: AtomicBool::new(false),
+            play_taken: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -162,6 +175,15 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self, worker_cpu: Option<usize>) {
+        self.make_with(&self.shaders, worker_cpu, false);
+    }
+
+    /// [`Pending::make`] from `shaders`, its own or copies of them let go
+    /// after it ([`Passing`]). In the lane made in play (`in_play_lane`,
+    /// [`play_lane`]) one that cannot be made is not kept as the answer:
+    /// nothing has asked for it, and memory short at that moment is no
+    /// reason to lose its draws for the rest of the run.
+    fn make_with(&self, shaders: &[Arc<Shader>], worker_cpu: Option<usize>, in_play_lane: bool) {
         if self.made.get().is_some() {
             return;
         }
@@ -189,9 +211,9 @@ impl Pending {
                 affinity::pin(cpu, holding_input(), self.asked.load(Ordering::Relaxed))
             });
             match &self.base {
-                None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+                None => HostPipeline::new(shaders, self.graphics.as_deref(), false),
                 Some(base) => {
-                    let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                    let made = HostPipeline::new(shaders, base.graphics.as_deref(), true);
                     if let Some(p) = &made {
                         tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
                         #[cfg(feature = "diagnostics")]
@@ -290,7 +312,7 @@ impl Pending {
             notify_done();
             return;
         };
-        if made.is_none() || !self.release_if_unasked(keep_resident) {
+        if (made.is_none() && !in_play_lane) || !self.release_if_unasked(keep_resident) {
             if world && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
             }
@@ -767,10 +789,27 @@ fn hold_all_pipelines() -> bool {
     })
 }
 
+/// When the non-drawn `background_tier` graphics pipelines are made
+/// (`VICTORYX_WARM_BACKGROUND`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WarmBackground {
+    /// At their first draw.
+    Lazy,
+    /// All queued at the start, behind the hold tier.
+    Eager,
+    /// In play, a few at a time ([`play_lane`]).
+    InPlay,
+}
+
 /// Parses `VICTORYX_WARM_BACKGROUND`: opt-in (`1`, `on`, `true`, `yes`) to
-/// eagerly warm non-drawn `background_tier` graphics pipelines after hold.
-fn parse_warm_background(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+/// eagerly warm non-drawn `background_tier` graphics pipelines after hold, or
+/// `auto` to make them in play ([`play_lane`]).
+fn parse_warm_background(value: Option<&str>) -> WarmBackground {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => WarmBackground::Eager,
+        Some("auto") => WarmBackground::InPlay,
+        _ => WarmBackground::Lazy,
+    }
 }
 
 /// Whether non-drawn `background_tier` graphics pipelines are eagerly queued
@@ -779,16 +818,22 @@ fn parse_warm_background(value: Option<&str>) -> bool {
 /// never drawn in play, so leaving them lazy cuts cold/update builds 5-10x and
 /// stops minutes of background compiling during gameplay; any unseen pipeline
 /// needed later compiles on demand via [`ready`] and is recorded for the next run.
-fn warm_background() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_warm_background(std::env::var("VICTORYX_WARM_BACKGROUND").ok().as_deref());
-        if on {
-            tracing::info!(
+/// That first draw stands for the whole compile (594 to 1,249 ms for one new
+/// effect in one log): `auto` makes them in play before it ([`play_lane`]).
+fn warm_background() -> WarmBackground {
+    static MODE: OnceLock<WarmBackground> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_warm_background(std::env::var("VICTORYX_WARM_BACKGROUND").ok().as_deref());
+        match mode {
+            WarmBackground::Lazy => {}
+            WarmBackground::Eager => tracing::info!(
                 "pipelines (VICTORYX_WARM_BACKGROUND): non-drawn background-tier pipelines are eagerly warmed in the background"
-            );
+            ),
+            WarmBackground::InPlay => tracing::info!(
+                "pipelines (VICTORYX_WARM_BACKGROUND=auto): non-drawn background-tier pipelines are made in play, a few at a time"
+            ),
         }
-        on
+        mode
     })
 }
 
@@ -1544,8 +1589,10 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
-    if warm_background() || !is_background_tier(&p, QUEUED) {
+    if warm_background() == WarmBackground::Eager || !is_background_tier(&p, QUEUED) {
         queue(&p);
+    } else if warm_background() == WarmBackground::InPlay {
+        defer_to_play(&p);
     }
     // `VICTORYX_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
@@ -1798,7 +1845,11 @@ fn listed() {
         let can_fast_skip = super::manifest::mode() == super::manifest::Mode::On
             && !super::blobs::warm_from_blobs()
             && !keep_graphics_pipelines();
-        let eager_bg = warm_background();
+        let eager_bg = warm_background() == WarmBackground::Eager;
+        let in_play_bg = warm_background() == WarmBackground::InPlay;
+        // The shaders of the pipelines draws of earlier runs asked for
+        // ([`play_rank`]).
+        let mut drawn_shaders: FxHashSet<usize> = FxHashSet::default();
         let mut hold_compute: Vec<Arc<Pending>> = Vec::new();
         let mut hold_graphics: Vec<Arc<Pending>> = Vec::new();
         let mut bg_batch: Vec<Arc<Pending>> = Vec::new();
@@ -1807,6 +1858,9 @@ fn listed() {
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
+            if in_play_bg && !p.computes() && drawn_before(p.key()) {
+                drawn_shaders.extend(p.shaders.iter().map(shader_id));
+            }
             // Fast-path Warm::Skip directly in `listed()` for unasked non-resident
             // graphics pipelines whose blob is already on disk per the manifest,
             // bypassing QUEUE / ACTIVE_JOBS / DONE overhead for ~85k+ warm entries.
@@ -1828,6 +1882,9 @@ fn listed() {
                     bg_batch.push(Arc::clone(&p));
                     queued += 1;
                 } else {
+                    if in_play_bg {
+                        defer_to_play(&p);
+                    }
                     bg_deferred += 1;
                 }
             } else {
@@ -1903,6 +1960,10 @@ fn listed() {
             "pipelines: those of the title's creations in earlier runs are queued"
         );
         LISTED_QUEUED.store(true, Ordering::Relaxed);
+        if in_play_bg {
+            // This thread has nothing left to queue: it goes on as the lane's.
+            play_lane(&drawn_shaders);
+        }
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
@@ -2302,6 +2363,14 @@ struct Queue {
     /// popped only after `requested`, `compute_queued`, and `queued` are empty.
     background_queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// The lane made in play ([`play_lane`]): never-drawn graphics pipelines,
+    /// which stand as not queued ([`NOT_QUEUED`]) until a worker takes one,
+    /// so that neither [`WAITING`] nor [`HOLD_WAITING`] counts them.
+    play: VecDeque<Arc<Pending>>,
+    /// How many of that lane may be in the making at once (0: it is closed or
+    /// paused), and how many are.
+    play_cap: usize,
+    play_making: usize,
 }
 
 impl Queue {
@@ -2311,6 +2380,9 @@ impl Queue {
             queued: VecDeque::new(),
             background_queued: VecDeque::new(),
             requested: VecDeque::new(),
+            play: VecDeque::new(),
+            play_cap: 0,
+            play_making: 0,
         }
     }
 
@@ -2363,7 +2435,25 @@ impl Queue {
         p.maker.store(worker_id(worker), Ordering::Release);
         Some(p)
     }
+
+    /// The next pipeline of the lane made in play for worker `worker`, marked
+    /// as [`Queue::pop`] marks one, once that has none: no more than
+    /// [`Queue::play_cap`] at once, and none while another is `wanted`
+    /// ([`others_wanted`]). One asked for, queued, made or passed over since
+    /// it was handed to the lane is left out.
+    fn pop_play(&mut self, worker: usize, wanted: bool) -> Option<Arc<Pending>> {
+        if wanted || self.play_making >= self.play_cap {
+            return None;
+        }
+        let p = std::iter::from_fn(|| self.play.pop_front()).find(|p| left_for_play(p))?;
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.maker.store(worker_id(worker), Ordering::Release);
+        p.play_taken.store(true, Ordering::Relaxed);
+        self.play_making += 1;
+        Some(p)
+    }
 }
+
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
 
@@ -2399,13 +2489,349 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
+/// The next pipeline for worker `worker`, and whether it is one of the lane
+/// made in play ([`play_lane`]).
+fn next(worker: usize) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock();
     loop {
         if let Some(p) = queue.pop(worker) {
-            return p;
+            return (p, false);
+        }
+        if let Some(p) = queue.pop_play(worker, others_wanted()) {
+            return (p, true);
         }
         AVAILABLE.wait(&mut queue);
+    }
+}
+
+/// Whether a pipeline that is not of the lane made in play is queued or being
+/// made, or a thread waits for any: the lane hands out none meanwhile.
+fn others_wanted() -> bool {
+    WAITING.load(Ordering::Relaxed) != 0 || DONE_WAITERS.load(Ordering::Relaxed) != 0
+}
+
+/// A worker is done with `p` (or lost with it, [`lost`]): counted as finished
+/// unless it was taken from the lane made in play, which neither the progress
+/// nor the hold counts. One released by its worker can be asked for and taken
+/// by another before the first gets here: each counts off one of the two,
+/// whichever comes first.
+fn left_worker(p: &Pending) {
+    if p.play_taken.swap(false, Ordering::AcqRel) {
+        let mut queue = QUEUE.lock();
+        queue.play_making = queue.play_making.saturating_sub(1);
+    } else {
+        finished(p);
+    }
+}
+
+/// Pipelines handed to the lane made in play that it has not taken in yet
+/// ([`take_handed`]).
+static PLAY_HANDED: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
+
+/// The lane made in play has ended for this run ([`end_lane`]).
+static PLAY_ENDED: AtomicBool = AtomicBool::new(false);
+
+/// Leaves `p`, created by the title or listed and drawn by no earlier run, to
+/// the lane made in play. On the title's thread: no more than a push.
+fn defer_to_play(p: &Arc<Pending>) {
+    if p.warmed.load(Ordering::Relaxed)
+        || PLAY_ENDED.load(Ordering::Relaxed)
+        || p.play_listed.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    PLAY_HANDED.lock().push(p.clone());
+}
+
+/// Whether nothing has made `p`, makes it or asks for it yet, and it was not
+/// passed over for its blob on disk.
+fn left_for_play(p: &Pending) -> bool {
+    p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+        && p.asked.load(Ordering::Relaxed) == u64::MAX
+        && !p.warmed.load(Ordering::Relaxed)
+        && p.made.get().is_none()
+}
+
+/// A shader as [`play_rank`] tells it apart: every container has one
+/// (`super::shader`).
+fn shader_id(s: &Arc<Shader>) -> usize {
+    Arc::as_ptr(s) as usize
+}
+
+/// The place of a pipeline in the lane made in play: first those that share a
+/// shader with one drawn before (`shared` of its `of` shaders), then those
+/// that draw to colour targets without a depth test (`effect`), then the
+/// rest. One vertex program can be shared by a great many, so among the first
+/// those with every shader of theirs drawn go ahead, then the effects.
+fn play_rank(shared: usize, of: usize, effect: bool) -> u8 {
+    match (shared, effect) {
+        (0, true) => 3,
+        (0, false) => 4,
+        (n, _) if n == of => 0,
+        (_, true) => 1,
+        (_, false) => 2,
+    }
+}
+
+/// Puts `jobs` in the order the lane made in play takes them ([`play_rank`]),
+/// those with the same last shader (a pixel program, mostly) side by side so
+/// that a worker keeps its translation from one to the next ([`Passing`]).
+/// Each key is made once, on the lane's own thread.
+fn play_order(jobs: &mut [Arc<Pending>], drawn_shaders: &FxHashSet<usize>) {
+    jobs.sort_by_cached_key(|p| {
+        let shared = p.shaders.iter().filter(|s| drawn_shaders.contains(&shader_id(s))).count();
+        let effect = p.graphics.as_deref().is_some_and(GraphicsState::draws_without_depth);
+        (play_rank(shared, p.shaders.len(), effect), p.shaders.last().map(shader_id))
+    });
+}
+
+/// What was handed to the lane made in play since the last time and is still
+/// left for it, in its order. Not among them: what `VICTORYX_SKIP_PIPELINES`
+/// leaves out, and (`struck`) what the driver's compiler crashed on once
+/// ([`strikes`]), which its first draw tries again rather than this lane.
+fn take_handed(drawn_shaders: &FxHashSet<usize>, struck: &FxHashSet<String>) -> Vec<Arc<Pending>> {
+    let mut jobs = std::mem::take(&mut *PLAY_HANDED.lock());
+    jobs.retain(|p| {
+        left_for_play(p)
+            && !p.shaders.is_empty()
+            && super::skipped_shader(&p.shaders).is_none()
+            && !struck.contains(&p.key)
+    });
+    play_order(&mut jobs, drawn_shaders);
+    jobs
+}
+
+/// How many workers the lane made in play has at once: a sixth of the
+/// logical processors, 1 to 3, and one fewer than there are (`workers`) where
+/// there is more than one, so that one is always free for a pipeline a draw
+/// asks for.
+///
+/// The share is the in-play cap of `ByBogdy/victory-bogdy` v2.4.0
+/// (`in_world_worker_cap`, after MiniXS #501; GPL-3.0-or-later): there for
+/// every pipeline made in play, here for this lane alone.
+fn play_workers_for(logical: usize, workers: usize) -> usize {
+    (logical / 6).clamp(1, 3).min(workers.saturating_sub(1).max(1))
+}
+
+/// How long after the title's render phases are built the lane made in play
+/// opens: the world's first seconds stream and make the most themselves.
+const PLAY_SETTLE: Duration = Duration::from_secs(30);
+
+/// Whether the world is in play for the lane: [`PLAY_SETTLE`] after the
+/// render phases were built, or, where nothing says that they are
+/// ([`PHASES_HOOKED`]), as long after the hold as a world's load may take.
+fn play_opens(phases_done_for: Option<Duration>, hold_over_for: Option<Duration>) -> bool {
+    hold_over_for.is_some_and(|over| {
+        phases_done_for.is_some_and(|done| done >= PLAY_SETTLE) || over >= Duration::from_millis(WORLD_LOAD_WINDOW_MS)
+    })
+}
+
+/// The lane made in play ends for this run with less than this free on the
+/// disk the blobs are kept on: those of the whole list are several GB.
+const PLAY_DISK_FLOOR_BYTES: u64 = 8 << 30;
+
+/// What the disk under `dir` has free, if it is told.
+fn disk_free(dir: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0;
+    // SAFETY: a NUL-terminated path and a valid output; the others are not asked for.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
+}
+
+/// Why the lane made in play takes no more pipelines in this run, if so.
+fn play_ends(compiler_crashes: u64, disk_free: Option<u64>) -> Option<&'static str> {
+    if compiler_crashes != 0 {
+        // Each crash leaves a worker asleep in the driver, and past
+        // `MAX_GUARD_REPLACEMENTS` the run is ended: no second one is risked
+        // for a pipeline nothing asks for.
+        return Some("the driver's compiler crashed in this run");
+    }
+    disk_free
+        .is_some_and(|free| free < PLAY_DISK_FLOOR_BYTES)
+        .then_some("the disk the blobs are kept on is nearly full")
+}
+
+/// Makes the never-drawn graphics pipelines in play
+/// (`VICTORYX_WARM_BACKGROUND=auto`), for their blobs on disk and the
+/// driver's own cache, so that a first draw takes its pipeline from there in
+/// milliseconds and does not stand for the driver's compile. Runs on the
+/// thread that queued the listed ones ([`listed`]) and returns when the lane
+/// ends.
+///
+/// From [`play_opens`] on the workers take them ([`Queue::pop_play`]) while no
+/// other pipeline is queued, made or waited for ([`others_wanted`]), at most
+/// [`play_workers_for`] at once and at the lowest priority
+/// ([`lowest_priority_for_class`]). The host pipeline is released once made
+/// ([`Pending::make_with`]), its shaders' translations with it ([`Passing`]).
+/// A draw that asks for the one being made raises its worker as any other
+/// ([`boost_maker`]). Paused while the Windows commit headroom is below the
+/// drawn pipelines' floor ([`refresh_drawn_commit_guard`]), ended by
+/// [`play_ends`] and at the title's end ([`end_play_lane`]).
+///
+/// What is left is made in a later run: the warm manifest names those that
+/// have a blob (`super::manifest`), and [`listed`] hands those on no more.
+fn play_lane(drawn_shaders: &FxHashSet<usize>) {
+    /// Between two looks at the lane: how soon it goes on after a pause.
+    const TICK: Duration = Duration::from_millis(250);
+    const IDLE_TICK: Duration = Duration::from_secs(1);
+    const COMMIT_EVERY: Duration = Duration::from_secs(5);
+    const DISK_EVERY: Duration = Duration::from_secs(30);
+    const SAY_EVERY: Duration = Duration::from_secs(60);
+    let Some(dir) = super::blobs::entries_dir() else {
+        tracing::info!("pipelines in play: none are made in the background, their blobs are not kept on disk");
+        end_lane();
+        return;
+    };
+    let (mut phases_done, mut hold_over) = (None, None);
+    loop {
+        if PLAY_ENDED.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Instant::now();
+        if phases_done.is_none() && PHASES_DONE.load(Ordering::Relaxed) {
+            phases_done = Some(now);
+        }
+        if hold_over.is_none() && !HOLD.load(Ordering::Relaxed) {
+            hold_over = Some(now);
+        }
+        if play_opens(phases_done.map(|at| now - at), hold_over.map(|at| now - at)) {
+            break;
+        }
+        std::thread::sleep(IDLE_TICK);
+    }
+    let struck = strikes();
+    let mut fresh = take_handed(drawn_shaders, &struck);
+    let mut of = fresh.len();
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let cap = play_workers_for(logical, STEADY_WORKERS.load(Ordering::Relaxed));
+    let began = Instant::now();
+    tracing::info!(
+        pipelines = of,
+        workers = cap,
+        crashed_the_compiler_once = struck.len(),
+        "pipelines in play: those no draw asked for yet are made in the background (VICTORYX_WARM_BACKGROUND=auto)"
+    );
+    let (mut said, mut said_done, mut all_made) = (began, 0, false);
+    let (mut commit_at, mut disk_at): (Option<Instant>, Option<Instant>) = (None, None);
+    let mut free = None;
+    loop {
+        if commit_at.is_none_or(|at| at.elapsed() >= COMMIT_EVERY) {
+            commit_at = Some(Instant::now());
+            refresh_drawn_commit_guard();
+        }
+        if disk_at.is_none_or(|at| at.elapsed() >= DISK_EVERY) {
+            disk_at = Some(Instant::now());
+            free = disk_free(dir);
+        }
+        let ends = play_ends(GUARD_CAUGHT.load(Ordering::Relaxed), free);
+        let low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+        let left = {
+            let mut queue = QUEUE.lock();
+            if PLAY_ENDED.load(Ordering::Relaxed) {
+                return;
+            }
+            // One the title creates in play is likely drawn soon: ahead of the rest.
+            for p in fresh.drain(..).rev() {
+                queue.play.push_front(p);
+            }
+            queue.play_cap = if low || ends.is_some() { 0 } else { cap };
+            if !others_wanted() {
+                for _ in 0..queue.play_cap.saturating_sub(queue.play_making).min(queue.play.len()) {
+                    AVAILABLE.notify_one();
+                }
+            }
+            queue.play.len() + queue.play_making
+        };
+        let done = of.saturating_sub(left);
+        let s = began.elapsed().as_secs();
+        if let Some(why) = ends {
+            end_lane();
+            tracing::info!(done, left, s, "pipelines in play: no more are made in the background in this run, {why}");
+            return;
+        }
+        if left == 0 && !all_made {
+            all_made = true;
+            tracing::info!(done, s, "pipelines in play: all made in the background");
+        } else if !all_made && said.elapsed() >= SAY_EVERY && done != said_done {
+            (said, said_done) = (Instant::now(), done);
+            tracing::info!(done, left, s, paused_for_memory = low, "pipelines in play: made in the background so far");
+        }
+        std::thread::sleep(if left == 0 { IDLE_TICK } else { TICK });
+        fresh = take_handed(drawn_shaders, &struck);
+        of += fresh.len();
+    }
+}
+
+/// Hands out no more of the lane made in play in this run.
+fn end_lane() {
+    PLAY_ENDED.store(true, Ordering::Relaxed);
+    let left = {
+        let mut queue = QUEUE.lock();
+        queue.play_cap = 0;
+        std::mem::take(&mut queue.play)
+    };
+    drop(left);
+    PLAY_HANDED.lock().clear();
+}
+
+/// At the title's end (`super::save_pipeline_cache`), before the blobs'
+/// writer is waited for: no more of the lane made in play, and a moment for
+/// those in the making to hand over their blobs. What is not made is made in
+/// a later run.
+pub(super) fn end_play_lane() {
+    const AT_MOST: Duration = Duration::from_millis(500);
+    end_lane();
+    let began = Instant::now();
+    while QUEUE.lock().play_making != 0 && began.elapsed() < AT_MOST {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// What one worker makes pipelines of the lane made in play from: a shader
+/// translated already as it is, any other as a copy whose translation is let
+/// go with it (`Shader::unkept`). A shader keeps its translation for the
+/// whole run, hundreds of kilobytes for some, and nothing may ever draw with
+/// these. The copies of the last pipeline are kept for the next
+/// ([`play_order`]).
+#[derive(Default)]
+struct Passing {
+    /// Each shader and its copy.
+    copies: Vec<(Arc<Shader>, Arc<Shader>)>,
+}
+
+impl Passing {
+    /// What to make a pipeline of `shaders` from; copies of any not among
+    /// them are let go.
+    fn of(&mut self, shaders: &[Arc<Shader>]) -> Vec<Arc<Shader>> {
+        self.copies.retain(|(of, copy)| {
+            let again = shaders.iter().any(|s| Arc::ptr_eq(s, of));
+            if !again {
+                copy.let_go();
+            }
+            again
+        });
+        shaders
+            .iter()
+            .map(|s| {
+                if let Some((_, copy)) = self.copies.iter().find(|(of, _)| Arc::ptr_eq(s, of)) {
+                    return copy.clone();
+                }
+                let Some(copy) = s.unkept() else { return s.clone() };
+                self.copies.push((s.clone(), copy.clone()));
+                copy
+            })
+            .collect()
+    }
+
+    /// After a pipeline: a shader that does not translate is so for good, and
+    /// said once.
+    fn settle(&self) {
+        for (of, copy) in &self.copies {
+            of.fails_as(copy);
+        }
     }
 }
 
@@ -2558,6 +2984,9 @@ fn worker_stack() -> Option<usize> {
     }
 }
 
+/// The workers that stay once the hold is over ([`worker_count`]).
+static STEADY_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -2565,6 +2994,7 @@ fn workers() -> bool {
         let mut running = false;
         guard_start();
         let (steady, while_held) = worker_count();
+        STEADY_WORKERS.store(steady, Ordering::Relaxed);
         #[cfg(all(windows, target_arch = "x86_64"))]
         let plan = affinity::plan(while_held);
         for index in 0..while_held {
@@ -2721,6 +3151,40 @@ fn parse_wait_boost(value: Option<&str>) -> i32 {
         Some("above" | "above_normal" | "1") => THREAD_PRIORITY_ABOVE_NORMAL,
         Some("highest" | "2") => THREAD_PRIORITY_HIGHEST,
         _ => THREAD_PRIORITY_NORMAL,
+    }
+}
+
+/// The priority a worker makes a pipeline of the lane made in play at, for
+/// the process's priority class: the lowest of a normal class's levels, and
+/// under a raised class the idle one ([`low_thread_priority_for_class`]).
+/// Not the idle one under a normal class: a thread there can stand for
+/// seconds on a busy PC, in the middle of a compile and with whatever lock of
+/// the driver it holds.
+fn lowest_priority_for_class(priority_class: u32) -> i32 {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_LOWEST;
+    low_thread_priority_for_class(priority_class).min(THREAD_PRIORITY_LOWEST)
+}
+
+/// Sets the calling worker's priority for a pipeline of the lane made in play
+/// ([`lowest_priority_for_class`]).
+fn set_own_lowest_priority() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetPriorityClass, SetThreadPriority};
+    static PRIORITY: OnceLock<i32> = OnceLock::new();
+    // SAFETY: plain calls on our own process's and thread's pseudo handles.
+    unsafe {
+        let priority = *PRIORITY.get_or_init(|| lowest_priority_for_class(GetPriorityClass(GetCurrentProcess())));
+        SetThreadPriority(GetCurrentThread(), priority);
+    }
+}
+
+/// Sets a worker's own priority to the lowest (`set`) for a pipeline of the
+/// lane made in play it just took, unless a draw asked for that since and
+/// raised it (`mark`), under its lock (`lock`) as [`set_own_priority`]. The
+/// worker sets its usual one again right after that pipeline.
+fn lower_for_play(lock: &Mutex<()>, mark: &AtomicU8, set: impl FnOnce()) {
+    let _held = lock.lock();
+    if mark.load(Ordering::Relaxed) != BOOST_RAISED {
+        set();
     }
 }
 
@@ -2952,6 +3416,7 @@ fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
         let mask = None;
         let mut raised: Option<bool> = None;
         let mut pinned_bg = !holding_input();
+        let mut passing = Passing::default();
         loop {
             let holding = holding_input();
             if let Some(role) = hold_role
@@ -2965,7 +3430,7 @@ fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
                 pinned_bg = true;
             }
             let asked = Instant::now();
-            let p = next(slot);
+            let (p, in_play_lane) = next(slot);
             // A draw asked for it before this worker took it: raised from the
             // start (and unpinned to use all cores), set back after it ([`after_made`]).
             if boost_on_pop(lock, mark, &p, || {
@@ -2975,7 +3440,7 @@ fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
                 BOOSTS.fetch_add(1, Ordering::Relaxed);
             }
             let want = raised_now(holding_input(), raise_in_hold());
-            raised = set_own_priority(lock, mark, raised, want, |normal| {
+            let mut set = |normal: bool| {
                 if normal {
                     crate::host::clear_background_thread();
                 } else if !holding_input() {
@@ -2983,7 +3448,12 @@ fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
                     pinned_bg = true;
                 }
                 set_own_thread_priority(normal);
-            });
+            };
+            if in_play_lane {
+                lower_for_play(lock, mark, set_own_lowest_priority);
+            } else {
+                raised = set_own_priority(lock, mark, raised, want, &mut set);
+            }
             let began = Instant::now();
             BUSY.fetch_add(1, Ordering::Relaxed);
             {
@@ -2992,16 +3462,26 @@ fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
                 // returns: `lost` accounts for what follows for it.
                 let _making = Making::new(&p.maker, worker_id(slot));
                 let _compile = Compile::begin(slot, &p);
-                p.make(mask);
+                if in_play_lane {
+                    p.make_with(&passing.of(&p.shaders), mask, true);
+                    passing.settle();
+                } else {
+                    p.make(mask);
+                }
             }
             BUSY.fetch_sub(1, Ordering::Relaxed);
             // Raised by a waiter: only the worker sets itself back, at its
             // next pipeline ([`after_made`]).
             raised = after_made(lock, mark, raised);
+            if in_play_lane {
+                // Its usual priority before it looks at the queue again: what
+                // it finds there may be a pipeline a draw asks for.
+                raised = set_own_priority(lock, mark, None, want, &mut set);
+            }
             let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
             WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
             WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-            finished(&p);
+            left_worker(&p);
         }
     });
     if let Err(e) = spawned {
@@ -3304,6 +3784,25 @@ fn has_strike(listed: &str, key: &str, fingerprint: &str) -> bool {
         let mut parts = line.trim_start().strip_prefix("# strike ").into_iter().flat_map(str::split_whitespace);
         parts.next() == Some(key) && parts.next() == Some(tag.as_str())
     })
+}
+
+/// The keys `listed` holds a strike for under `fingerprint` ([`strike_line`]).
+fn struck_keys(listed: &str, fingerprint: &str) -> FxHashSet<String> {
+    listed
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("# strike ")?.split_whitespace().next())
+        .filter(|key| has_strike(listed, key, fingerprint))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// [`struck_keys`] of `warm-bad.txt` for this run.
+fn strikes() -> FxHashSet<String> {
+    let listed = super::blobs::dir().and_then(|d| std::fs::read_to_string(d.join(WARM_BAD_FILE)).ok());
+    match listed {
+        Some(listed) if !listed.is_empty() && !warm_bad_disabled() => struck_keys(&listed, &warm_fingerprint()),
+        _ => FxHashSet::default(),
+    }
 }
 
 fn bad_keys<R>(f: impl FnOnce(&mut FxHashSet<String>) -> R) -> R {
@@ -3612,7 +4111,7 @@ fn lost(slot: usize) {
     // and worker counts before replacing it, and count its queue slot done.
     BUSY.fetch_sub(1, Ordering::Relaxed);
     WORKERS.fetch_sub(1, Ordering::Relaxed);
-    finished(&p);
+    left_worker(&p);
     // Each crashed worker stays parked with what the driver allocated for
     // its compile (hundreds of MB), so replacements are bounded: past that
     // the run ends, saying so, rather than growing past the worker cap.
@@ -4019,13 +4518,164 @@ mod tests {
 
     #[test]
     fn warm_background_switch_is_opt_in() {
-        assert!(!parse_warm_background(None));
-        for off in ["", " ", "0", "off", "false", "no", "invalid"] {
-            assert!(!parse_warm_background(Some(off)), "{off:?}");
+        assert_eq!(parse_warm_background(None), WarmBackground::Lazy);
+        for off in ["", " ", "0", "off", "false", "no", "invalid", "automatic"] {
+            assert_eq!(parse_warm_background(Some(off)), WarmBackground::Lazy, "{off:?}");
         }
         for on in ["1", " 1 ", "on", "TRUE", "yes"] {
-            assert!(parse_warm_background(Some(on)), "{on:?}");
+            assert_eq!(parse_warm_background(Some(on)), WarmBackground::Eager, "{on:?}");
         }
+        for auto in ["auto", " Auto "] {
+            assert_eq!(parse_warm_background(Some(auto)), WarmBackground::InPlay, "{auto:?}");
+        }
+    }
+
+    fn graphics_pending(shaders: &[&Arc<Shader>], targets: u32) -> Arc<Pending> {
+        // Its default state names no depth format: what draws to a target has no depth test.
+        let mut state = GraphicsState::default();
+        state.targets.NumRenderTargets = targets;
+        Arc::new(Pending::new(shaders.iter().map(|s| Arc::clone(s)).collect(), Some(Arc::new(state))))
+    }
+
+    fn program(stage: &'static str, name: &str) -> Arc<Shader> {
+        pending(stage, name).shaders[0].clone()
+    }
+
+    #[test]
+    fn the_lane_made_in_play_takes_those_near_drawn_ones_then_effects_then_the_rest() {
+        let [vs, drawn_vs] = [program("vertex", "vs"), program("vertex", "drawn vs")];
+        let [ps, drawn_ps] = [program("pixel", "ps"), program("pixel", "drawn ps")];
+        let drawn: FxHashSet<usize> = [&drawn_vs, &drawn_ps].into_iter().map(shader_id).collect();
+        let rest = graphics_pending(&[&vs, &ps], 0);
+        let effect = graphics_pending(&[&vs, &ps], 1);
+        let some_drawn = graphics_pending(&[&drawn_vs, &ps], 0);
+        let some_drawn_effect = graphics_pending(&[&drawn_vs, &ps], 1);
+        let all_drawn = graphics_pending(&[&drawn_vs, &drawn_ps], 0);
+        let mut jobs = vec![rest, effect, some_drawn, some_drawn_effect, all_drawn];
+        let wanted: Vec<Arc<Pending>> = [4, 3, 2, 1, 0].iter().map(|&i: &usize| jobs[i].clone()).collect();
+        play_order(&mut jobs, &drawn);
+        assert!(jobs.iter().zip(&wanted).all(|(a, b)| Arc::ptr_eq(a, b)));
+        // Of one rank, those of one pixel program stay side by side.
+        let others = [program("pixel", "a"), program("pixel", "b")];
+        let mut jobs: Vec<Arc<Pending>> =
+            (0..6).map(|i| graphics_pending(&[&program("vertex", &i.to_string()), &others[i % 2]], 1)).collect();
+        play_order(&mut jobs, &drawn);
+        let changes = jobs.windows(2).filter(|w| !Arc::ptr_eq(&w[0].shaders[1], &w[1].shaders[1])).count();
+        assert_eq!(changes, 1);
+    }
+
+    #[test]
+    fn the_lane_made_in_play_has_a_sixth_of_the_processors_and_leaves_a_worker_free() {
+        for (logical, workers) in [(1, 1), (4, 1), (6, 1), (11, 1), (12, 2), (16, 2), (18, 3), (24, 3), (64, 3)] {
+            assert_eq!(play_workers_for(logical, 8), workers, "{logical} logical processors");
+        }
+        assert_eq!(play_workers_for(24, 3), 2);
+        assert_eq!(play_workers_for(24, 2), 1);
+        // The only worker there is, or the count not known yet.
+        assert_eq!(play_workers_for(24, 1), 1);
+        assert_eq!(play_workers_for(24, 0), 1);
+    }
+
+    #[test]
+    fn the_lane_made_in_play_stands_back_and_hands_out_no_more_than_its_cap() {
+        let mut queue = Queue::new();
+        let jobs: Vec<Arc<Pending>> = ["a", "b", "c", "d"].iter().map(|name| pending("vertex", name)).collect();
+        queue.play.extend(jobs.iter().cloned());
+        assert!(queue.pop(0).is_none(), "none of the lane is among the queued ones");
+        assert!(queue.pop_play(0, false).is_none(), "closed");
+        queue.play_cap = 2;
+        assert!(queue.pop_play(0, true).is_none(), "another is wanted");
+        // Asked for, or passed over, since it was handed to the lane.
+        assert_eq!(queue.push(&jobs[0], REQUESTED), Some(true));
+        jobs[1].warmed.store(true, Ordering::Relaxed);
+        let taken = queue.pop_play(3, false).unwrap();
+        assert!(Arc::ptr_eq(&taken, &jobs[2]));
+        assert_eq!(taken.maker.load(Ordering::Acquire), worker_id(3), "a draw that asks for it raises its worker");
+        assert_eq!(queue.push(&taken, REQUESTED), None, "in the making: not queued a second time");
+        assert!(Arc::ptr_eq(&queue.pop(1).unwrap(), &jobs[0]), "the one asked for goes by the queue");
+        assert!(queue.pop_play(1, false).is_some());
+        assert_eq!(queue.play_making, 2);
+        queue.play.push_back(pending("vertex", "e"));
+        assert!(queue.pop_play(2, false).is_none(), "the cap");
+    }
+
+    #[test]
+    fn one_of_the_lane_made_in_play_is_never_counted_as_waiting() {
+        let p = pending("vertex", "counted off");
+        p.play_taken.store(true, Ordering::Relaxed);
+        left_worker(&p);
+        assert!(!p.play_taken.load(Ordering::Relaxed));
+        assert!(!p.counts_for_hold.load(Ordering::Relaxed));
+        // Made and released: its first draw queues it, and the lane leaves it out.
+        assert!(left_for_play(&p));
+        assert!(p.release_if_unasked(false));
+        assert!(!left_for_play(&p));
+    }
+
+    #[test]
+    fn a_worker_is_lowered_for_the_lane_made_in_play_unless_a_draw_raised_it() {
+        use windows_sys::Win32::System::Threading::{
+            ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_IDLE,
+            THREAD_PRIORITY_LOWEST,
+        };
+        assert_eq!(lowest_priority_for_class(NORMAL_PRIORITY_CLASS), THREAD_PRIORITY_LOWEST);
+        assert_eq!(lowest_priority_for_class(ABOVE_NORMAL_PRIORITY_CLASS), THREAD_PRIORITY_LOWEST);
+        assert_eq!(lowest_priority_for_class(HIGH_PRIORITY_CLASS), THREAD_PRIORITY_IDLE);
+        let (lock, mark) = priority_slot();
+        let mut lowered = 0;
+        lower_for_play(&lock, &mark, || lowered += 1);
+        mark.store(BOOST_RAISED, Ordering::SeqCst);
+        lower_for_play(&lock, &mark, || lowered += 1);
+        assert_eq!(lowered, 1);
+        // After it the worker sets its usual priority again, whatever it was.
+        let mut set = Vec::new();
+        assert_eq!(after_made(&lock, &mark, Some(false)), None);
+        assert_eq!(set_own_priority(&lock, &mark, None, false, |normal| set.push(normal)), Some(false));
+        assert_eq!(set, [false]);
+    }
+
+    #[test]
+    fn the_lane_made_in_play_opens_in_play_and_ends_for_a_crash_or_a_full_disk() {
+        let s = |s| Some(Duration::from_secs(s));
+        assert!(!play_opens(None, None));
+        assert!(!play_opens(s(600), None), "the hold is not over");
+        assert!(!play_opens(None, s(599)));
+        assert!(!play_opens(s(29), s(120)));
+        assert!(play_opens(s(30), s(40)));
+        assert!(play_opens(None, s(600)), "nothing says that the render phases are built");
+        assert_eq!(play_ends(0, None), None);
+        assert_eq!(play_ends(0, Some(PLAY_DISK_FLOOR_BYTES)), None);
+        assert!(play_ends(0, Some(PLAY_DISK_FLOOR_BYTES - 1)).is_some());
+        assert!(play_ends(1, None).is_some());
+        assert!(disk_free(&std::env::temp_dir()).is_some_and(|free| free > 0));
+    }
+
+    #[test]
+    fn a_pipeline_the_compiler_crashed_on_once_is_left_to_its_draw() {
+        let [key, other] = ["ab".repeat(16), "cd".repeat(16)];
+        let [now, before] = ["0123456789abcdef", "fedcba9876543210"];
+        let listed = format!("{}\n{}\n# a comment\n", strike_line(&key, now, "vs"), strike_line(&other, before, "ps"));
+        assert_eq!(struck_keys(&listed, now), FxHashSet::from_iter([key]));
+        assert!(struck_keys("", now).is_empty());
+    }
+
+    #[test]
+    fn a_shader_not_translated_yet_passes_as_a_copy_kept_for_the_next_pipeline_only() {
+        let [known, a, b] = [program("vertex", "known"), program("pixel", "a"), program("pixel", "b")];
+        let _ = known.translated.set(None);
+        let mut passing = Passing::default();
+        let first = passing.of(&[known.clone(), a.clone()]);
+        assert!(Arc::ptr_eq(&first[0], &known), "translated already: as it is");
+        assert!(!Arc::ptr_eq(&first[1], &a) && first[1].hash == a.hash);
+        let again = passing.of(&[known.clone(), a.clone()]);
+        assert!(Arc::ptr_eq(&first[1], &again[1]), "the same copy for the next pipeline with it");
+        // One that did not translate does not for the program either.
+        let _ = first[1].translated.set(None);
+        assert!(a.translated.get().is_none());
+        passing.settle();
+        assert!(matches!(a.translated.get(), Some(None)));
+        passing.of(&[known, b]);
+        assert_eq!(Arc::strong_count(&first[1]), 2, "let go: only this test's two are left");
     }
 
     #[test]

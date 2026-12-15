@@ -1135,7 +1135,8 @@ pub(crate) fn save_after_hold() {
 /// Called once a second by the host's sweep: skipped while the startup menu
 /// hold is actively compiling (flushed once via [`save_after_hold`]), and
 /// otherwise at most every 60 s when the title created pipelines the list
-/// lacks or entries were written since the last time.
+/// lacks, entries were written or the warm manifest changed since the last
+/// time (a pipeline whose blob was on disk unnamed adds only to the manifest).
 pub(crate) fn save_soon() {
     if super::make::holding_input() {
         return;
@@ -1145,7 +1146,7 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && LAST_SAVE_WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && LAST_SAVE_WRITTEN.load(Relaxed) == written && !super::manifest::unsaved() {
         return;
     }
     LAST_SAVE_MS.store(now, Relaxed);

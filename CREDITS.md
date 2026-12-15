@@ -181,6 +181,16 @@ which licence. Nothing listed here is presented as ReVIve's own.
     (lowest-bit clears, `m & (m - 1)`, constant shifts), recognised on the console's scalar
     code so such loops get no iteration limit, as a switch (`VICTORYX_BOUNDED_LOOPS`).
 
+## Pipeline workers from VIctory Bogdy
+
+- **Project:** VIctory Bogdy, a related runtime, https://github.com/ByBogdy/victory-bogdy,
+  by **ByBogdy**; release `v2.4.0`.
+- **Licence:** GPL-3.0-or-later.
+- **What was taken:** the share of the processors that compile pipelines in play, a sixth of
+  the logical ones from 1 to 3 (`in_world_worker_cap`, there after MiniXS #501), for
+  `VICTORYX_WARM_BACKGROUND=auto` in `vx-gpu` (`pipeline/make.rs`, `play_workers_for`). The
+  number only; the code is ReVIve's.
+
 ## Projects larp builds on (as larp credits them)
 
 | Project | Licence | What |
