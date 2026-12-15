@@ -324,30 +324,19 @@ struct Plan {
     summaries: Vec<Summary>,
 }
 
-/// Fast zero-allocation lower-bound weight estimate for `lists` so small
-/// submissions (~85%+ of calls) skip `FastSet`, `line()` locking/cloning,
-/// and per-list `Summary` heap allocations completely.
+/// Lock-free, zero-allocation exact preparation weight estimate for `lists` so
+/// small submissions (~85%+ of calls, or ~100% under `FEED_DIRECT=1`) skip
+/// `FastSet`, `line()` locking/cloning, per-list `Vec` allocations, and
+/// `deferred()` mutex locks completely.
 fn quick_weight(lists: &[This], threshold: u64) -> u64 {
-    use super::Step;
     let mut total = 0u64;
     for &l in lists {
-        for h in crate::list::host_lists_of(l) {
-            let d = h.deferred();
-            total += 1 + d.copies.len() as u64;
-            if total >= threshold {
-                return total;
-            }
-            for step in &d.copies {
-                match step {
-                    &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) => {
-                        total += (len >> 16) as u64;
-                        if total >= threshold {
-                            return total;
-                        }
-                    }
-                    _ => {}
-                }
-            }
+        let keep_going = crate::list::for_each_host_list(l, |h| {
+            total += h.prep_weight();
+            total < threshold
+        });
+        if !keep_going {
+            return total;
         }
     }
     total
@@ -881,5 +870,67 @@ mod tests {
                 "BENCH sendprep {label}: {us_per_op:.3} us/plan ({iters} iters, groups={expected_groups})"
             );
         }
+    }
+
+    #[test]
+    #[ignore = "D3D12 microbenchmark: lock-free quick_weight vs Vec+Mutex scan"]
+    fn bench_sendprep_quick_weight() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let Some(host) = crate::host::host() else {
+            eprintln!("sendprep quick_weight benchmark skipped (no D3D12 host)");
+            return;
+        };
+        let mut lists = Vec::new();
+        for _ in 0..16 {
+            let h = host.new_list().unwrap();
+            // Simulate a few deferred host/copy steps.
+            h.defer_host(|| {});
+            h.defer_copy(std::ptr::null_mut(), std::ptr::null(), 128 << 10, crate::host::StepFrom::CopyRegion);
+            // Verify lock-free `prep_weight` matches `summary().weight` exactly.
+            let expected = summary(&[&h], None).weight;
+            assert_eq!(h.prep_weight(), expected);
+            lists.push(h);
+        }
+
+        const ITERS: usize = 50_000;
+        let t0 = Instant::now();
+        let mut old_sum = 0u64;
+        for _ in 0..ITERS {
+            let mut total = 0u64;
+            for h in &lists {
+                let d = h.deferred();
+                total += 1 + d.copies.len() as u64;
+                for step in &d.copies {
+                    if let &crate::host::Step::Copy(_, _, len, _) | &crate::host::Step::Fill(_, _, len, _) = step {
+                        total += (len >> 16) as u64;
+                    }
+                }
+            }
+            old_sum = old_sum.wrapping_add(black_box(total));
+        }
+        let old_us = t0.elapsed().as_secs_f64() * 1e6;
+
+        let t1 = Instant::now();
+        let mut new_sum = 0u64;
+        for _ in 0..ITERS {
+            let mut total = 0u64;
+            for h in &lists {
+                total += h.prep_weight();
+            }
+            new_sum = new_sum.wrapping_add(black_box(total));
+        }
+        let new_us = t1.elapsed().as_secs_f64() * 1e6;
+        assert_eq!(old_sum, new_sum);
+
+        for h in lists {
+            h.close();
+            h.release();
+        }
+        eprintln!(
+            "sendprep quick_weight (16 lists x {ITERS}): old Mutex+scan={old_us:.1} us vs lock-free={new_us:.1} us, speedup={:.2}x",
+            old_us / new_us.max(0.01),
+        );
     }
 }

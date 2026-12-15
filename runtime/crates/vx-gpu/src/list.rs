@@ -242,6 +242,26 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
 }
 
+/// Visits every host list of `this` in order without heap allocation, stopping
+/// early if `f` returns `false`.
+pub(crate) fn for_each_host_list(this: This, mut f: impl FnMut(&crate::host::HostList) -> bool) -> bool {
+    if this.is_null() {
+        return true;
+    }
+    // SAFETY: the title passes one of our lists, closed: nothing records
+    // into it.
+    let list = unsafe { &*this.cast::<List>() };
+    for part in &list.earlier {
+        if !f(&part.host) {
+            return false;
+        }
+    }
+    if let Some(host) = list.host.as_ref() {
+        return f(host);
+    }
+    true
+}
+
 /// Whether submission of this title list orders the whole batch behind
 /// earlier work on the other host queue (`sendprep`).
 pub(crate) fn has_setup_sync(this: This) -> bool {
@@ -2133,7 +2153,12 @@ pub(crate) fn dispatch_x_line(frames: f64) {
 /// `COMPUTE_DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS` in `DispatchX`'s
 /// flags: x, y and z count threads, not thread groups; such a dispatch
 /// runs the groups that hold the threads it counts.
-const USE_THREAD_DIMENSIONS: u32 = 1 << 5;
+pub(super) const USE_THREAD_DIMENSIONS: u32 = 1 << 5;
+
+#[cfg(feature = "diagnostics")]
+pub(super) fn count_dispatch_x(flags: u32) {
+    *DISPATCH_X.lock().entry(flags).or_default() += 1;
+}
 
 /// `DispatchX(x, y, z, flags)`: a dispatch with the hardware's
 /// `COMPUTE_DISPATCH_INITIATOR` bits in `flags` (the ray-tracing builder
@@ -2142,9 +2167,7 @@ const USE_THREAD_DIMENSIONS: u32 = 1 << 5;
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _zone = vx_tracy::zone_fine!("list: dispatch");
     #[cfg(feature = "diagnostics")]
-    {
-        *DISPATCH_X.lock().entry(flags).or_default() += 1;
-    }
+    count_dispatch_x(flags);
     state::dispatch_x(this, x, y, z, flags & USE_THREAD_DIMENSIONS != 0);
 }
 
@@ -2336,7 +2359,7 @@ mod state {
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
     /// `count` items at `items`, or none.
-    fn items<'a, T>(items: *const T, count: u32) -> &'a [T] {
+    pub(super) fn items<'a, T>(items: *const T, count: u32) -> &'a [T] {
         if items.is_null() || count == 0 {
             return &[];
         }
@@ -2641,29 +2664,18 @@ fn indirect_buffer_address(base: u64, width: u64, offset: u64, bytes: u64) -> Op
     Some(address)
 }
 
-/// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
-/// offset)`. The title's signatures (title+0x2479466)
-/// hold one argument each: draw (stride 16), indexed draw (20), dispatch
-/// (12), mesh dispatch (12), and the console's single-pass dispatch, type
-/// 105 (stride 12: the three group counts; its flags live in the
-/// signature, the title passes none), run as a plain dispatch. They run
-/// through the host's indirect execution (`State::execute_indirect`).
-/// shortcut: signatures that change root arguments are dropped (logged
-/// once per signature).
-extern "system" fn execute_indirect(
-    this: This,
+/// Shared body of [`execute_indirect`] and the hoisted translator path in
+/// [`thin`] (ported from `skuza-oss/vodka#438`, GPL-3.0-or-later).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_indirect_with(
     signature: This,
     max: u32,
     arguments: This,
     offset: u64,
     count: This,
     count_offset: u64,
+    run_draw: impl FnOnce((u32, u32, u32), u64, Option<u64>) -> bool,
 ) {
-    let _zone = vx_tracy::zone_fine!("list: ExecuteIndirect");
-    if max == 0 {
-        return;
-    }
-    count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
@@ -2680,12 +2692,7 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
-            if kind != DISPATCH {
-                s.queried(list, ran);
-            }
-        });
+        ran = run_draw((kind, stride, max), address, counter);
     } else {
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
@@ -2713,6 +2720,42 @@ extern "system" fn execute_indirect(
     }
 }
 
+/// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
+/// offset)`. The title's signatures (title+0x2479466)
+/// hold one argument each: draw (stride 16), indexed draw (20), dispatch
+/// (12), mesh dispatch (12), and the console's single-pass dispatch, type
+/// 105 (stride 12: the three group counts; its flags live in the
+/// signature, the title passes none), run as a plain dispatch. They run
+/// through the host's indirect execution (`State::execute_indirect`).
+/// shortcut: signatures that change root arguments are dropped (logged
+/// once per signature).
+extern "system" fn execute_indirect(
+    this: This,
+    signature: This,
+    max: u32,
+    arguments: This,
+    offset: u64,
+    count: This,
+    count_offset: u64,
+) {
+    let _zone = vx_tracy::zone_fine!("list: ExecuteIndirect");
+    if max == 0 {
+        return;
+    }
+    count_draw();
+    execute_indirect_with(signature, max, arguments, offset, count, count_offset, |spec, address, counter| {
+        const DISPATCH: u32 = 2;
+        let mut ran = false;
+        with_state(this, |list, s| {
+            ran = s.execute_indirect(list, spec, address, counter);
+            if spec.0 != DISPATCH {
+                s.queried(list, ran);
+            }
+        });
+        ran
+    });
+}
+
 /// Indirect executions dropped since the last call.
 pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
@@ -2723,6 +2766,19 @@ fn count_dispatch() {
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Adds batched draw/dispatch counts (flushed once per translated chunk in [`thin`]).
+#[inline]
+pub(super) fn add_counts(draws: u64, dispatches: u64) {
+    if cfg!(feature = "diagnostics") {
+        if draws != 0 {
+            DRAWS.fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
+        }
+        if dispatches != 0 {
+            DISPATCHES.fetch_add(dispatches, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.

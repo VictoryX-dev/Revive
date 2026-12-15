@@ -477,6 +477,20 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         }
         y += rh;
     }
+
+    // Both the bitmap and the system font give the fraction of the pixel covered.
+    #[inline]
+    fn ink(pixel: &mut [u8; 3], colour: [u8; 3], cover: f32) {
+        if cover == 1.0 {
+            *pixel = colour;
+        } else if cover > 0.0 {
+            *pixel = std::array::from_fn(|n| {
+                let under = f32::from(pixel[n]);
+                (under + (f32::from(colour[n]) - under) * cover).round() as u8
+            });
+        }
+    }
+
     let is_zh_tw = vx_core::i18n::language() == "zh-TW";
     for (column, top, big, text, colour) in texts {
         let mut col = column;
@@ -497,26 +511,31 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let (x0, y0) = (px(left), px(top));
                 let x1 = px(left + glyph[0].len() as u32 * big).min(width);
                 let y1 = px(top + GLYPH_H * big).min(height);
-                for y in y0..y1 {
-                    let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
-                    for x in x0..x1 {
+                // Each row of the glyph covers the same source columns. Compute their
+                // bounds once, in 16-pixel stack strips so even large headings need no
+                // heap space (ported from `larpcity/larp#6769`, GPL-3.0-or-later).
+                const STRIP: usize = 16;
+                for left in (x0..x1).step_by(STRIP) {
+                    let mut columns = [(0.0, 0.0, 0, 0); STRIP];
+                    for (x, bounds) in (left..x1).zip(&mut columns) {
                         let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
-                        let mut cover = 0.0f32;
-                        for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
-                            let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
-                            for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
-                                if glyph[gy][gx] {
-                                    cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                        *bounds = (u0, u1, u0 as usize, glyph[0].len().min(u1.ceil() as usize));
+                    }
+                    for y in y0..y1 {
+                        let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
+                        let row = &mut pixels[(y * width + left) as usize..(y * width + x1) as usize];
+                        for (pixel, &(u0, u1, from, to)) in row.iter_mut().zip(&columns) {
+                            let mut cover = 0.0f32;
+                            for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
+                                let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+                                for gx in from..to {
+                                    if glyph[gy][gx] {
+                                        cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                                    }
                                 }
                             }
-                        }
-                        let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
-                        if cover > 0.0 {
-                            let at = (y * width + x) as usize;
-                            let under = pixels[at];
-                            pixels[at] = std::array::from_fn(|n| {
-                                (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
-                            });
+                            let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+                            ink(pixel, colour, cover);
                         }
                     }
                 }
@@ -534,13 +553,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                             let mx = (x - x0) as usize;
                             let alpha = mask[my * cell_w_px as usize + mx];
                             if alpha > 0 {
-                                let cover = f32::from(alpha) / 255.0;
-                                let at = (y * width + x) as usize;
-                                let under = pixels[at];
-                                pixels[at] = std::array::from_fn(|n| {
-                                    (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round()
-                                        as u8
-                                });
+                                ink(&mut pixels[(y * width + x) as usize], colour, f32::from(alpha) / 255.0);
                             }
                         }
                     }
@@ -1234,5 +1247,132 @@ mod tests {
         };
         let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
         assert_eq!(panel.columns, 29);
+    }
+
+    #[test]
+    fn enlarged_bitmap_text_keeps_every_column_of_each_glyph() {
+        let panel = Panel { columns: 5, rows: vec![row(&[(0, "W8Q@M")])] };
+        let draw = |scale| super::raster(&panel, super::Look::corner(scale));
+        let small = draw(1.0);
+        assert!(small.pixels.iter().any(|&p| p != super::BACKGROUND));
+        // At 3x a ten-column glyph crosses a 16-pixel strip boundary and ends partway through the next.
+        let large = draw(3.0);
+        assert_eq!((large.width, large.height), (3 * small.width, 3 * small.height));
+        for (y, line) in large.pixels.chunks_exact(large.width as usize).enumerate() {
+            for (x, pixel) in line.iter().enumerate() {
+                assert_eq!(*pixel, small.pixels[y / 3 * small.width as usize + x / 3], "at {x}, {y}");
+            }
+        }
+    }
+
+    /// Pre-optimization per-pixel ASCII rasterizer for exact A/B benchmarking
+    /// and pixel-for-pixel equivalence checks against [`super::raster`].
+    fn raster_baseline(panel: &Panel, look: super::Look) -> super::Picture {
+        let (w, h) = super::size(panel, &look);
+        let px = |v: u32| look.px(v);
+        let (width, height) = (px(w).max(1), px(h).max(1));
+        let one = px(1).max(1);
+        let mut pixels = vec![super::BACKGROUND; (width * height) as usize];
+        let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
+            let (x0, x1) = (x0.min(width), x1.min(width));
+            for y in y0..y1.min(height) {
+                let row = (y * width) as usize;
+                if x0 < x1 {
+                    pixels[row + x0 as usize..row + x1 as usize].fill(colour);
+                }
+            }
+        };
+        if look.border {
+            fill(0, 0, width, one, super::BORDER);
+            fill(0, height - one, width, height, super::BORDER);
+            fill(0, 0, one, height, super::BORDER);
+            fill(width - one, 0, width, height, super::BORDER);
+        }
+        let mut y = super::top(panel, &look);
+        let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
+        for row in &panel.rows {
+            let rh = super::row_height(&row.band, &look);
+            let first = y + rh.saturating_sub(super::GLYPH_H) / 2;
+            for span in &row.spans {
+                texts.push((u32::from(span.column), first, 1, span.text.as_str(), super::tone(span.tone)));
+            }
+            y += rh;
+        }
+        for (column, top, big, text, colour) in texts {
+            let mut col = column;
+            for c in text.chars() {
+                let cw = vx_core::i18n::char_width(c) as u32 * big;
+                if col + cw > u32::from(panel.columns) {
+                    break;
+                }
+                if c == ' ' {
+                    col += cw;
+                    continue;
+                }
+                let glyph = super::font::glyph(c);
+                let left = look.margin + col * super::CELL_W + big;
+                let k = look.scale * big as f32;
+                let (x0, y0) = (px(left), px(top));
+                let x1 = px(left + glyph[0].len() as u32 * big).min(width);
+                let y1 = px(top + super::GLYPH_H * big).min(height);
+                for y in y0..y1 {
+                    let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
+                    for x in x0..x1 {
+                        let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
+                        let mut cover = 0.0f32;
+                        for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
+                            let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+                            for gx in (u0 as usize)..glyph[0].len().min(u1.ceil() as usize) {
+                                if glyph[gy][gx] {
+                                    cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                                }
+                            }
+                        }
+                        let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+                        if cover > 0.0 {
+                            let pixel = &mut pixels[(y * width + x) as usize];
+                            *pixel = std::array::from_fn(|n| {
+                                let under = f32::from(pixel[n]);
+                                (under + (f32::from(colour[n]) - under) * cover).round() as u8
+                            });
+                        }
+                    }
+                }
+                col += cw;
+            }
+        }
+        super::Picture { width, height, pixels, rgba: None }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: overlay text rasterization"]
+    fn bench_overlay_text() {
+        use std::hint::black_box;
+        let panel = Panel {
+            columns: 24,
+            rows: (0..12).map(|_| row(&[(0, "Frame time"), (16, "16.67 ms")])).collect(),
+        };
+        for scale in [0.75, 1.125, 2.25, 3.0] {
+            let look = super::Look::corner(scale);
+            let base = raster_baseline(&panel, look);
+            let opt = super::raster(&panel, look);
+            assert_eq!(base.pixels, opt.pixels, "pixel mismatch at {scale}x");
+
+            let start = std::time::Instant::now();
+            for _ in 0..96 {
+                drop(black_box(raster_baseline(black_box(&panel), look)));
+            }
+            let base_us = start.elapsed().as_secs_f64() * 1e6 / 96.0;
+
+            let start = std::time::Instant::now();
+            for _ in 0..96 {
+                drop(black_box(super::raster(black_box(&panel), look)));
+            }
+            let opt_us = start.elapsed().as_secs_f64() * 1e6 / 96.0;
+            eprintln!(
+                "overlay::raster at {scale}x: baseline={base_us:.1} us/panel, strip+ink={opt_us:.1} us/panel ({:.2}x)",
+                base_us / opt_us
+            );
+        }
     }
 }

@@ -126,7 +126,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::sync::{Arc, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1060,7 +1060,7 @@ pub(crate) fn left(start: u64, end: u64) {
 /// once.
 const SHARDS: usize = 64;
 type Map<T> = HashMap<u64, T, BuildHasherDefault<KeyHasher>>;
-static SHARED: [Mutex<Option<Map<Arc<Kept>>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+static SHARED: [RwLock<Option<Map<Arc<Kept>>>>; SHARDS] = [const { RwLock::new(None) }; SHARDS];
 /// The views of [`SHARED`] with a range: by the record's words, with the
 /// view. A view is put here and taken out with its map locked, where it is
 /// put into and taken out of the map (the map's lock first, then this one;
@@ -1075,7 +1075,7 @@ fn unranged(key: u64) -> Option<Arc<Kept>> {
 }
 
 /// The map of [`SHARED`] the record `key` is in.
-fn shard(key: u64) -> &'static Mutex<Option<Map<Arc<Kept>>>> {
+fn shard(key: u64) -> &'static RwLock<Option<Map<Arc<Kept>>>> {
     let mut h = KeyHasher::default();
     h.write_u64(key);
     &SHARED[(h.finish() >> 40) as usize % SHARDS]
@@ -1417,17 +1417,34 @@ fn take_carried(c: &Carried) -> Option<Taken> {
     (!framed.is_null() && live_ref(framed).slot == c.slot).then(|| Taken::framed(framed, Found::Carried, false))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_FRAME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 /// The frame number a use is noted at.
 fn now() -> u64 {
+    #[cfg(test)]
+    if let Some(frame) = TEST_FRAME.get() {
+        return frame + 1;
+    }
     crate::frame::current() + 1
 }
 
 /// A use at frame `now` noted in `used`: written only if it is another
 /// frame's, so a view's word is written once a frame, not at every use.
 fn touch(used: &AtomicU64, now: u64) {
-    if used.load(Relaxed) != now {
-        used.store(now, Relaxed);
+    if used.load(Relaxed) < now {
+        // An older recording thread can finish a lookup after a new
+        // frame has already touched (or replaced) the view.
+        used.fetch_max(now, Relaxed);
     }
+}
+
+/// Sample under the entry or shard lock just before exposing a new view:
+/// lock contention and construction can outlast the idle window.
+fn mark_published(used: &AtomicU64) {
+    used.store(now(), Relaxed);
 }
 
 /// Whether kept view `k` is the one an entry whose key is `key` answers
@@ -1458,10 +1475,10 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
 /// key `new`: its place first, then the key, so a bind that reads the key
 /// finds the place. The view it replaces, if any: it answers no more once
 /// this returns, and the caller retires it ([`retire`]).
-fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
+fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64) -> Option<Arc<Kept>> {
     let old = held.replace(kept.clone());
     e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
-    e.used.store(now, Relaxed);
+    mark_published(&e.used);
     let was = e.key.swap(new, AcqRel);
     if was != 0 && was != new {
         moved_now();
@@ -1471,7 +1488,6 @@ fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64,
 
 /// The kept view of table entry `i` at `generation`, found or made now.
 fn take_kept(i: u32, generation: u32) -> Got {
-    let now = now();
     let Some(e) = entry(i) else {
         // Past the table: made at a single slot of the list's.
         return match view_at(i, generation) {
@@ -1484,14 +1500,14 @@ fn take_kept(i: u32, generation: u32) -> Got {
         };
     };
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, None) {
-        touch(&e.used, now);
+        touch(&e.used, now());
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
     let mut held = e.kept.lock();
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, None)) {
-        touch(&e.used, now);
+        touch(&e.used, now());
         return Got::Staged(Taken::kept(kept, Found::Table, false));
     }
     let Some(view) = view_at(i, generation) else {
@@ -1528,7 +1544,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(e, &mut held, &kept, new, now)
+        put_kept(e, &mut held, &kept, new)
     };
     drop(held);
     if let Some(old) = old {
@@ -1555,16 +1571,15 @@ fn take_entry(r: &Record, make: bool) -> Got {
         return take_placed(r.i, r.generation, make);
     };
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
-    let now = now();
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
-        touch(&e.used, now);
+        touch(&e.used, now());
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
     let mut held = e.kept.lock();
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, Some(words))) {
-        touch(&e.used, now);
+        touch(&e.used, now());
         return Got::Staged(Taken::kept(kept, Found::Table, false));
     }
     // The entry ended since the record was written ([`left`]): the record
@@ -1608,7 +1623,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(e, &mut held, &kept, new, now)
+        put_kept(e, &mut held, &kept, new)
     };
     drop(held);
     if let Some(old) = old {
@@ -1671,13 +1686,21 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     }
     // (A placed texture, or a view that runs past the heap: kept across
     // frames, by address.)
-    let now = now();
-    let mut shared = shard(key).lock();
+    {
+        let shared = shard(key).read();
+        if let Some(found) = shared.as_ref().and_then(|m| m.get(&key))
+            && !found.met.load(Acquire)
+        {
+            touch(&found.used, now());
+            return Got::Staged(Taken::kept(found, Found::Fallback, false));
+        }
+    }
+    let mut shared = shard(key).write();
     let shared = shared.get_or_insert_with(Map::default);
     if let Some(found) = shared.get(&key) {
         // (A change that met its range said so on it, [`changed`].)
         if !found.met.load(Acquire) {
-            touch(&found.used, now);
+            touch(&found.used, now());
             return Got::Staged(Taken::kept(found, Found::Fallback, false));
         }
         // Out of its map and its index, it ends.
@@ -1719,7 +1742,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
                     retire(Ended::Kept(was));
                 }
             }
-            kept.used.store(now, Relaxed);
+            mark_published(&kept.used);
             // (None is there: the map was found without one, under its lock.)
             if let Some(was) = shared.insert(key, kept.clone()) {
                 retire(Ended::Kept(was));
@@ -2069,17 +2092,70 @@ impl Mine {
     }
 }
 
+/// Clears entry `e`'s published key if it still answers `generation`.
+fn clear_released_key(e: &Entry, generation: u32) {
+    let key = e.key.load(Acquire);
+    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+        moved_now();
+        count(N::Cleared);
+    }
+}
+
 /// The title released a resource whose views were table entries
 /// (`super::forget`): entry `i`'s view of `generation` answers no more.
-/// Called with the view table locked.
-pub(crate) fn forgot(i: u32, generation: u32) {
+/// Called with the view table locked; returns whether entry `i`'s page
+/// exists so the caller can retire any kept view after dropping `VIEWS`.
+/// Ported from `larpcity/larp#6491` (GPL-3.0-or-later).
+pub(crate) fn forgot(i: u32, generation: u32) -> bool {
     count(N::Releases);
-    if let Some(e) = entry_made(i) {
-        let key = e.key.load(Acquire);
-        if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-            moved_now();
-            count(N::Cleared);
-        }
+    let Some(e) = entry_made(i) else {
+        return false;
+    };
+    clear_released_key(e, generation);
+    true
+}
+
+/// Retires table entry `i`'s kept view for `generation` after `VIEWS` has
+/// been dropped. Rechecks `held`'s generation under `e.kept` so a reused
+/// slot of a newer generation is preserved, and clears any key published
+/// between `VIEWS` unlock and `e.kept` acquisition before clearing `e.view`.
+fn forgot_in(
+    table: &Table,
+    ranged: &Mutex<Option<Ranged<u32, u32>>>,
+    i: u32,
+    generation: u32,
+) -> Option<Ended> {
+    let e = table.made(i)?;
+    let mut held = e.kept.lock();
+    if (held.as_ref()?.key >> 32) as u32 != generation {
+        return None;
+    }
+    clear_released_key(e, generation);
+    e.used.store(0, Relaxed);
+    // Its key cleared, then its place: it answers no more, and ends.
+    e.view.store(std::ptr::null_mut(), Release);
+    let kept = held.take()?;
+    if kept.range.is_some()
+        && let Some(ranged) = ranged.lock().as_mut()
+    {
+        ranged.remove(i);
+    }
+    Some(Ended::Kept(kept))
+}
+
+/// Retires any kept views for `(entry, generation)` pairs collected while
+/// `VIEWS` was held, batching them through [`retire_all`] once `VIEWS` has
+/// been dropped.
+pub(crate) fn retire_released(entries: &[(u32, u32)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let retired: Vec<Ended> = entries
+        .iter()
+        .filter_map(|&(i, generation)| forgot_in(&TABLE, &RANGED, i, generation))
+        .collect();
+    if !retired.is_empty() {
+        retire_all(retired);
     }
 }
 
@@ -2130,6 +2206,28 @@ fn range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
+/// Extracts idle views from `shared` without an intermediate key vector.
+fn take_idle<T>(shared: &mut Map<T>, now: u64, used: impl Fn(&T) -> u64) -> Vec<T> {
+    shared
+        .extract_if(|_, view| used(view) + IDLE_FRAMES < now)
+        .map(|(_, view)| view)
+        .collect()
+}
+
+/// Rechecks idle age and clears the published key under `e.kept` so a maker
+/// publishing a fresh view cannot race with sweep detachment.
+fn claim_idle(e: &Entry, now: u64) -> Option<parking_lot::MutexGuard<'_, Option<Arc<Kept>>>> {
+    let held = e.kept.try_lock()?;
+    let key = e.key.load(Acquire);
+    if key != 0 {
+        if e.used.load(Relaxed) + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err() {
+            return None;
+        }
+        moved_now();
+    }
+    Some(held)
+}
+
 /// Sweeps up to `ceil(allocated / 4)` allocated pages of `table` starting at
 /// `*cursor` (wrapping around `0..PAGES`), collecting expired `Ended::Kept`
 /// entries into `retired` and skipping `ranged.lock()` when `kept.range.is_none()`
@@ -2159,18 +2257,10 @@ fn sweep_table_incremental(
             if used == 0 {
                 continue;
             }
-            let key = e.key.load(Acquire);
-            if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+            if used + IDLE_FRAMES >= now && e.key.load(Acquire) != 0 {
                 continue;
             }
-            if key != 0 {
-                moved_now();
-            }
-            // (Busy: a making; looked at again next time.)
-            let Some(mut held) = e.kept.try_lock() else { continue };
-            if e.key.load(Acquire) != 0 {
-                continue;
-            }
+            let Some(mut held) = claim_idle(e, now) else { continue };
             e.used.store(0, Relaxed);
             // Its key cleared, then its place: it answers no more, and ends.
             e.view.store(std::ptr::null_mut(), Release);
@@ -2218,13 +2308,8 @@ pub(crate) fn sweep() {
         // (Retired and let go after the locks, batched with table sweeps.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
-        if let Some(shared) = shared.lock().as_mut() {
-            let idle: Vec<u64> = shared
-                .iter()
-                .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
-                .map(|(key, _)| *key)
-                .collect();
-            gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
+        if let Some(shared) = shared.write().as_mut() {
+            gone = take_idle(shared, now, |view| view.used.load(Relaxed));
             if gone.iter().any(|view| view.range.is_some())
                 && let Some(ranged) = RANGED_PLACED.lock().as_mut()
             {
@@ -2481,7 +2566,7 @@ pub(crate) fn line(frames: f64) {
         let mut views: Vec<(bool, bool, Option<u64>, [bool; 3])> = Vec::new();
         let mut in_pieces = 0u32;
         for shared in &SHARED {
-            if let Some(shared) = shared.lock().as_ref() {
+            if let Some(shared) = shared.read().as_ref() {
                 views.extend(shared.values().map(|k| {
                     let texture = super::host::is_texture_view(&k.view);
                     let unordered = matches!(k.view, View::Placed(true, ..));
@@ -2513,7 +2598,7 @@ pub(crate) fn line(frames: f64) {
     let ranged = RANGED.lock().as_ref().map_or(0, Ranged::len);
     let ranged_placed = RANGED_PLACED.lock().as_ref().map_or(0, Ranged::len);
     let placed: usize =
-        SHARED.iter().map(|m| m.lock().as_ref().map_or(0, HashMap::len)).sum();
+        SHARED.iter().map(|m| m.read().as_ref().map_or(0, HashMap::len)).sum();
     let (taken, back, slots) = heap().map_or((0, 0, 0), |h| {
         (h.next.load(Relaxed), h.free.lock().len(), h.slots)
     });
@@ -2600,4 +2685,360 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
+        Arc::new(Kept {
+            staged: Staged {
+                slot: 0,
+                index: 1,
+                resource: None,
+                #[cfg(feature = "diagnostics")]
+                why: 0,
+            },
+            view: View::Shader(0, None),
+            key,
+            range,
+            stamp: 0,
+            met: AtomicBool::new(false),
+            resolved: None,
+            texture: None,
+            used: AtomicU64::new(0),
+        })
+    }
+
+    fn put_entry(
+        table: &Table,
+        ranged: &Mutex<Option<Ranged<u32, u32>>>,
+        idx: u32,
+        used: u64,
+        key_val: u64,
+        range: Option<(u64, u64)>,
+    ) {
+        let e = table.entry(idx).expect("valid page index");
+        e.used.store(used, Relaxed);
+        if let Some((a, b)) = range {
+            ranged.lock().get_or_insert_with(Ranged::default).insert(idx, 1, a, b);
+        }
+        let kept = fake_kept(key_val, range);
+        let view_ptr = Arc::as_ptr(&kept).cast_mut();
+        *e.kept.lock() = Some(kept);
+        e.view.store(view_ptr, Release);
+        e.key.store(key_val, Release);
+    }
+
+    #[test]
+    fn late_publication_starts_the_idle_window_after_construction() {
+        let e = Entry::default();
+        TEST_FRAME.set(Some(10));
+        let started = now();
+        let maker = e.kept.lock();
+        TEST_FRAME.set(Some(10 + IDLE_FRAMES + 1));
+        let published = now();
+        mark_published(&e.used);
+        e.key.store(1, Release);
+        drop(maker);
+        let mut shared = Map::default();
+        let used = Arc::new(AtomicU64::new(0));
+        mark_published(&used);
+        shared.insert(1, used);
+        TEST_FRAME.set(None);
+        assert!(started + IDLE_FRAMES < published);
+        assert_eq!(e.used.load(Relaxed), published);
+        assert!(claim_idle(&e, published).is_none());
+        assert!(claim_idle(&e, published + IDLE_FRAMES).is_none());
+        assert!(claim_idle(&e, published + IDLE_FRAMES + 1).is_some());
+        assert!(take_idle(&mut shared, published + IDLE_FRAMES, |u| u.load(Relaxed)).is_empty());
+        assert_eq!(take_idle(&mut shared, published + IDLE_FRAMES + 1, |u| u.load(Relaxed)).len(), 1);
+    }
+
+    #[test]
+    fn idle_claim_rechecks_publication_and_late_touches_cannot_age_a_new_entry() {
+        let e = Entry::default();
+        let now = IDLE_FRAMES + 3;
+        e.key.store(1, Release);
+        e.used.store(1, Relaxed);
+        let maker = e.kept.lock();
+        assert!(claim_idle(&e, now).is_none());
+        assert_eq!(e.key.load(Acquire), 1);
+        e.used.store(now, Relaxed);
+        e.key.store(2, Release);
+        drop(maker);
+        touch(&e.used, 1);
+        assert_eq!(e.used.load(Relaxed), now);
+        assert!(claim_idle(&e, now).is_none());
+        assert!(claim_idle(&e, now + IDLE_FRAMES).is_none());
+        assert_eq!(e.key.load(Acquire), 2);
+        assert!(claim_idle(&e, now + IDLE_FRAMES + 1).is_some());
+        assert_eq!(e.key.load(Acquire), 0);
+        assert!(claim_idle(&e, now).is_some());
+    }
+
+    #[test]
+    fn idle_extraction_keeps_the_boundary_and_defers_release_until_retirement() {
+        let mut shared = Map::default();
+        for frame in 1..=3 {
+            shared.insert(frame, Arc::new(frame));
+        }
+        let old = Arc::downgrade(&shared[&1]);
+        let ended = take_idle(&mut shared, IDLE_FRAMES + 2, |view| **view);
+        assert_eq!(ended, [Arc::new(1)]);
+        assert!(shared.contains_key(&2) && shared.contains_key(&3));
+        assert!(old.upgrade().is_some());
+        drop(ended);
+        assert!(old.upgrade().is_none());
+    }
+
+    #[test]
+    fn forgot_retires_the_kept_view_at_once_instead_of_waiting_for_sweep() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let idx = 7u32;
+        let generation = 3u32;
+        let key_val = u64::from(generation) << 32;
+        put_entry(&table, &ranged, idx, 10, key_val, Some((0x2000, 0x2100)));
+        let e = table.made(idx).expect("page just initialized");
+        assert!(!e.view.load(Acquire).is_null());
+
+        assert!(forgot_in(&table, &ranged, idx, generation + 1).is_none());
+        assert_eq!(e.key.load(Acquire), key_val);
+        assert_eq!(e.used.load(Relaxed), 10);
+        assert!(!e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().is_some());
+        assert_eq!(ranged.lock().as_ref().map_or(0, |r| r.by_id.len()), 1);
+
+        let ended = forgot_in(&table, &ranged, idx, generation)
+            .expect("matching generation should retire its kept view immediately");
+        assert!(matches!(ended, Ended::Kept(_)));
+        assert_eq!(e.key.load(Acquire), 0);
+        assert_eq!(e.used.load(Relaxed), 0);
+        assert!(e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().is_none());
+        assert_eq!(ranged.lock().as_ref().map_or(0, |r| r.by_id.len()), 0);
+        assert!(forgot_in(&table, &ranged, idx, generation).is_none());
+
+        let idx2 = 8u32;
+        put_entry(&table, &ranged, idx2, 12, key_val, Some((0x3000, 0x3100)));
+        let e2 = table.made(idx2).expect("page already initialized");
+        e2.key.store(0, Release);
+        let ended2 = forgot_in(&table, &ranged, idx2, generation)
+            .expect("cleared key must still retire held kept view");
+        assert!(matches!(ended2, Ended::Kept(_)));
+        assert_eq!(e2.used.load(Relaxed), 0);
+        assert!(e2.view.load(Acquire).is_null());
+        assert!(e2.kept.lock().is_none());
+        assert_eq!(ranged.lock().as_ref().map_or(0, |r| r.by_id.len()), 0);
+    }
+
+    #[test]
+    fn forgot_preserves_reused_entry_of_newer_generation() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let idx = 9u32;
+        let old_gen = 3u32;
+        let new_gen = 4u32;
+        let new_key = u64::from(new_gen) << 32;
+        put_entry(&table, &ranged, idx, 25, new_key, Some((0x4000, 0x4100)));
+        let e = table.made(idx).expect("page just initialized");
+
+        assert!(forgot_in(&table, &ranged, idx, old_gen).is_none());
+        assert_eq!(e.key.load(Acquire), new_key);
+        assert_eq!(e.used.load(Relaxed), 25);
+        assert!(!e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().as_ref().is_some_and(|k| (k.key >> 32) as u32 == new_gen));
+        assert!(ranged.lock().as_ref().is_some_and(|r| r.by_id.contains_key(&idx)));
+
+        let ended = forgot_in(&table, &ranged, idx, new_gen).expect("matching newer generation must retire");
+        assert!(matches!(ended, Ended::Kept(_)));
+        assert_eq!(e.key.load(Acquire), 0);
+        assert_eq!(e.used.load(Relaxed), 0);
+        assert!(e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().is_none());
+        assert!(!ranged.lock().as_ref().is_some_and(|r| r.by_id.contains_key(&idx)));
+    }
+
+    #[test]
+    fn forget_retires_a_changed_view_outside_views_lock_after_last_live_list() {
+        const CHILD: &str = "TEST_VX_FORGET_CHANGED_VIEW";
+        if std::env::var_os(CHILD).is_none() {
+            use std::io::Read;
+            use std::process::{Command, Stdio};
+            use std::time::{Duration, Instant};
+
+            fn drain_pipe<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
+                std::thread::spawn(move || {
+                    let mut out = Vec::new();
+                    let _ = pipe.read_to_end(&mut out);
+                    out
+                })
+            }
+
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "descriptor::stage::tests::forget_retires_a_changed_view_outside_views_lock_after_last_live_list",
+                ])
+                .env(CHILD, "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("isolated GPU test subprocess started");
+            let read_stdout = drain_pipe(child.stdout.take().expect("piped child stdout"));
+            let read_stderr = drain_pipe(child.stderr.take().expect("piped child stderr"));
+            let timeout = Duration::from_secs(20);
+            let deadline = Instant::now() + timeout;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(Some(status)),
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Ok(None);
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                    Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(err);
+                    }
+                }
+            };
+            let stdout_bytes = read_stdout.join().unwrap_or_default();
+            let stderr_bytes = read_stderr.join().unwrap_or_default();
+            let stdout = String::from_utf8_lossy(&stdout_bytes);
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            match status {
+                Ok(Some(status)) => assert!(
+                    status.success() && (stdout.contains("1 passed;") || stderr.contains("1 passed;")),
+                    "isolated GPU test subprocess failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                ),
+                Ok(None) => panic!(
+                    "isolated GPU test subprocess timed out after {}s\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                    timeout.as_secs()
+                ),
+                Err(err) => panic!(
+                    "waiting on isolated GPU test subprocess failed: {err}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                ),
+            }
+            return;
+        }
+
+        let token = Box::new(1u8);
+        let resource = std::ptr::from_ref(token.as_ref()) as usize;
+        let [idx, generation] = super::super::VIEWS.lock().entry(View::Shader(resource, None));
+        let range = (0x2000, 0x2100);
+        let mut live = Live::default();
+        live.begin();
+        put_entry(&TABLE, &RANGED, idx, 1, u64::from(generation) << 32, Some(range));
+        let e = entry_made(idx).unwrap();
+        let held = Arc::downgrade(e.kept.lock().as_ref().unwrap());
+
+        changed(range.0, range.1);
+        assert_eq!(e.key.load(Acquire), 0);
+        let old_count = super::super::ended_count();
+        std::thread::scope(|scope| {
+            let maker = e.kept.lock();
+            let release = scope.spawn(|| super::super::forget(resource));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let table_unlocked = loop {
+                if super::super::ended_count() != old_count
+                    && let Some(views) = super::super::VIEWS.try_lock()
+                {
+                    break views.list[idx as usize].1 != generation;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            drop(maker);
+            release.join().unwrap();
+            assert!(table_unlocked, "release held VIEWS while waiting for staged entry lock");
+        });
+
+        assert!(matches!(take_kept(idx, generation), Got::Gone));
+        assert!(e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().is_none());
+        assert!(!RANGED.lock().as_ref().is_some_and(|r| r.by_id.contains_key(&idx)));
+        assert!(held.upgrade().is_some());
+        live.end();
+        assert!(held.upgrade().is_none());
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn bench_shared_shard_rwlock_vs_mutex() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const KEYS: usize = 512;
+        const THREADS: usize = 8;
+        const LOOKUPS_PER_THREAD: usize = 250_000;
+
+        let mut map_m = Map::default();
+        let mut map_rw = Map::default();
+        for k in 0..KEYS as u64 {
+            let v = fake_kept(k, None);
+            map_m.insert(k, v.clone());
+            map_rw.insert(k, v);
+        }
+        let mutex_shard = Arc::new(Mutex::new(Some(map_m)));
+        let rw_shard = Arc::new(RwLock::new(Some(map_rw)));
+
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let shard = Arc::clone(&mutex_shard);
+                s.spawn(move || {
+                    let mut sum = 0u64;
+                    for n in 0..LOOKUPS_PER_THREAD {
+                        let k = ((n.wrapping_mul(17) + t * 31) & (KEYS - 1)) as u64;
+                        let g = shard.lock();
+                        if let Some(found) = g.as_ref().and_then(|m| m.get(&k))
+                            && !found.met.load(Acquire)
+                        {
+                            sum += found.staged.index as u64;
+                        }
+                    }
+                    black_box(sum);
+                });
+            }
+        });
+        let mutex_elapsed = t0.elapsed();
+
+        let t1 = Instant::now();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let shard = Arc::clone(&rw_shard);
+                s.spawn(move || {
+                    let mut sum = 0u64;
+                    for n in 0..LOOKUPS_PER_THREAD {
+                        let k = ((n.wrapping_mul(17) + t * 31) & (KEYS - 1)) as u64;
+                        let g = shard.read();
+                        if let Some(found) = g.as_ref().and_then(|m| m.get(&k))
+                            && !found.met.load(Acquire)
+                        {
+                            sum += found.staged.index as u64;
+                        }
+                    }
+                    black_box(sum);
+                });
+            }
+        });
+        let rw_elapsed = t1.elapsed();
+
+        let total = (THREADS * LOOKUPS_PER_THREAD) as f64;
+        eprintln!(
+            "bench_shared_shard ({THREADS} threads x {LOOKUPS_PER_THREAD}): mutex={:?} ({:.1} ns/op) vs rwlock={:?} ({:.1} ns/op), speedup={:.2}x",
+            mutex_elapsed,
+            mutex_elapsed.as_nanos() as f64 / total,
+            rw_elapsed,
+            rw_elapsed.as_nanos() as f64 / total,
+            mutex_elapsed.as_secs_f64() / rw_elapsed.as_secs_f64(),
+        );
+    }
 }

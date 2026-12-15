@@ -39,7 +39,7 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -47,7 +47,7 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
@@ -478,11 +478,21 @@ pub(crate) struct State {
     /// Single dynamic slots the list took and has not used yet, and the
     /// title heap they are of.
     singles: (usize, Vec<u32>),
+    /// Inline 4-byte-aligned bump-pointer scratch slab for `SLOT_TABLES`
+    /// descriptor-slot lists, avoiding `HostList::scratch` Mutex locks and
+    /// 256-byte padding on every table bind (`larpcity/larp#4212`, GPL-3.0-or-later).
+    table_slab: TableSlab,
     /// The raw view of each scratch chunk that holds lists, by the title
     /// heap and the chunk's buffer: its dynamic slot; under chunk 0, the
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// Bounded per-list deduplication of stable `ConstantKind::Card` raw SRVs
+    /// keyed by `(heap_key, buffer_raw, offset, aligned_size) -> slot`
+    /// (`larpcity/larp#4237`, GPL-3.0-or-later).
+    const_at_cache: crate::host::FastMap<(usize, usize, u64, u64), u32>,
+    /// Consecutive `const_at_cache` misses since the last hit in this list.
+    const_at_cache_misses: u16,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -508,6 +518,130 @@ pub(crate) struct State {
     /// [`DRAWN`] / [`DISPATCHED`], avoiding a global atomic RMW per draw.
     local_drawn: u64,
     local_dispatched: u64,
+    /// Per-`State` cache for `memory::ready_cached` (upstream commit `380a5ef7`, GPL-3.0-or-later).
+    memory_ready_cache: Option<crate::memory::ReadyCache>,
+    /// Per-(list_id, texture_writes) read-only `SHADER_READ` texture deduplication
+    /// and batching cache (`HostList::uses_shader_read_batch`).
+    tex_reads: TexReadCache,
+}
+
+/// Size of each scratch slab carved from [`HostList::scratch_view`] for
+/// `SLOT_TABLES` descriptor-slot lists (64 KiB = 16,384 `u32` words per slab).
+const TABLE_SLAB_BYTES: usize = 64 << 10;
+
+/// Inline 4-byte-aligned bump-pointer scratch slab for [`State::place`].
+/// `SLOT_TABLES` reads one `ByteAddressBuffer` SRV from byte 0 (`align = 4`),
+/// so packing consecutive lists at 4-byte alignment avoids per-table
+/// `HostList::scratch` mutex acquisitions and 256-byte CBV alignment padding.
+#[derive(Default)]
+struct TableSlab {
+    list_id: u64,
+    heap_key: usize,
+    chunk: usize,
+    base_offset: u64,
+    base_ptr: Option<std::ptr::NonNull<u8>>,
+    used: usize,
+    cap: usize,
+    view: u32,
+}
+
+// SAFETY: `base_ptr` points into persistently mapped host upload scratch memory
+// kept alive by the owning `HostList` until `State::clear` / `State::tables_done`,
+// which clear `TableSlab` before the list's scratch chunks can be reused.
+unsafe impl Send for TableSlab {}
+
+impl TableSlab {
+    fn clear(&mut self) {
+        self.list_id = 0;
+        self.heap_key = 0;
+        self.chunk = 0;
+        self.base_offset = 0;
+        self.base_ptr = None;
+        self.used = 0;
+        self.cap = 0;
+        self.view = 0;
+    }
+
+    #[inline]
+    fn alloc(&mut self, list_id: u64, heap_key: usize, bytes: usize) -> Option<(usize, u64, *mut u32)> {
+        if bytes == 0 || self.list_id != list_id || self.heap_key != heap_key || self.chunk == 0 {
+            return None;
+        }
+        let base = self.base_ptr?;
+        let next = self.used.checked_add(bytes)?;
+        if next > self.cap {
+            return None;
+        }
+        let at = self.used;
+        self.used = next;
+        // SAFETY: `at + bytes <= self.cap` and `base` covers `self.cap` mapped
+        // bytes inside the active scratch chunk, aligned to 4 bytes (`bytes` is `4 * n`).
+        let ptr = unsafe { base.as_ptr().add(at) }.cast::<u32>();
+        Some((self.chunk, self.base_offset + at as u64, ptr))
+    }
+}
+
+#[derive(Default)]
+struct TexReadCache {
+    key: (u64, u64),
+    seen: crate::host::FastSet<usize>,
+    #[cfg(not(feature = "diagnostics"))]
+    pending: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+impl TexReadCache {
+    fn clear(&mut self) {
+        self.key = (0, 0);
+        self.seen.clear();
+        #[cfg(not(feature = "diagnostics"))]
+        crate::host::Reuse::reuse(&mut self.pending);
+    }
+
+    #[inline]
+    fn note_shader_read(
+        &mut self,
+        list: &HostList,
+        resource: This,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        batch: bool,
+    ) {
+        const SHADER_READ: u32 = 0x40 | 0x80;
+        #[cfg(feature = "diagnostics")]
+        {
+            let _ = (self, batch);
+            list.uses(resource, copy, SHADER_READ);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            if copy.rest().is_some() {
+                self.flush(list);
+                list.uses(resource, copy, SHADER_READ);
+                return;
+            }
+            let key = (list.id(), list.texture_writes());
+            if self.key != key {
+                self.key = key;
+                self.seen.clear();
+            }
+            if self.seen.insert(std::sync::Arc::as_ptr(copy) as usize) {
+                if batch {
+                    self.pending.push(copy.clone());
+                } else {
+                    list.uses(resource, copy, SHADER_READ);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self, list: &HostList) {
+        #[cfg(not(feature = "diagnostics"))]
+        if !self.pending.is_empty() {
+            list.uses_shader_read_batch(&mut self.pending);
+        }
+        #[cfg(feature = "diagnostics")]
+        let _ = (self, list);
+    }
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -852,6 +986,10 @@ impl State {
         // The staged slots its lists named may be given back.
         self.live.end();
         if self.tables_gone && self.dynamic.is_empty() {
+            if self.const_at_cache_misses >= CONST_AT_CACHE_MISS_LIMIT {
+                self.const_at_cache = crate::host::FastMap::default();
+            }
+            self.const_at_cache_misses = 0;
             return;
         }
         if self.tables_gone {
@@ -874,7 +1012,14 @@ impl State {
         }
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
+        self.table_slab.clear();
         self.list_views.clear();
+        if self.const_at_cache_misses >= CONST_AT_CACHE_MISS_LIMIT {
+            self.const_at_cache = crate::host::FastMap::default();
+        } else {
+            crate::host::Reuse::reuse(&mut self.const_at_cache);
+        }
+        self.const_at_cache_misses = 0;
         self.tables_gone = true;
     }
 }
@@ -1443,6 +1588,8 @@ impl Bits {
 
 /// Single dynamic slots a list takes at a time (`State::single`).
 const SINGLES_AT_ONCE: u32 = 16;
+/// Consecutive misses after which new unique constant views stop entering `const_at_cache`.
+const CONST_AT_CACHE_MISS_LIMIT: u16 = 2_048;
 
 /// The most entries a table's list has: a selected entry past it (an index
 /// from a root constant) is not written.
@@ -2765,7 +2912,10 @@ impl State {
             built_pool,
             lent,
             singles,
+            table_slab,
             list_views,
+            const_at_cache,
+            const_at_cache_misses,
             tables_gone,
             upload_blocks,
             part,
@@ -2777,6 +2927,8 @@ impl State {
             input_copies,
             local_drawn,
             local_dispatched,
+            memory_ready_cache,
+            tex_reads,
         } = self;
         if *local_drawn != 0 {
             DRAWN.0.fetch_add(*local_drawn, Ordering::Relaxed);
@@ -2846,7 +2998,14 @@ impl State {
         }
         singles.0 = 0;
         singles.1.reuse();
+        table_slab.clear();
         list_views.reuse();
+        if *const_at_cache_misses >= CONST_AT_CACHE_MISS_LIMIT {
+            *const_at_cache = crate::host::FastMap::default();
+        } else {
+            const_at_cache.reuse();
+        }
+        *const_at_cache_misses = 0;
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -2856,6 +3015,8 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        *memory_ready_cache = None;
+        tex_reads.clear();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -3490,7 +3651,14 @@ impl State {
                 _ => {}
             }
         }
-        let ready = crate::memory::ready(list, heap, &addresses, &constants, writes);
+        let ready = crate::memory::ready_cached(
+            list,
+            heap,
+            &addresses,
+            &constants,
+            writes,
+            &mut self.memory_ready_cache,
+        );
         self.scratch.addresses = addresses;
         self.scratch.constants = constants;
         ready
@@ -3657,6 +3825,7 @@ impl State {
     /// layouts it needs), unless the list's last uses are as the last note
     /// of these targets left them.
     fn targets_used(&mut self, list: &HostList) {
+        self.tex_reads.flush(list);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         const RENDER_TARGET: u32 = 0x4;
@@ -4635,34 +4804,11 @@ impl State {
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.published_spans();
-        // Memory that is not write-watched is copied whole by every refresh.
-        // It was once refreshed only every 120 frames (unmapped pages read
-        // one by one cost 14 GB a frame in one run, before they were
-        // remembered): streamed geometry then drew from stale buffers, and
-        // the garbage ended runs (the card stopped answering 14-90 frames
-        // into the opening cutscene; with every frame it ran on). The pass
-        // costs some 30 ms a frame this way.
-        static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
-        {
-            let mut whole_guard = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-            let whole = whole_guard.get_or_insert_with(Default::default);
-            for (shadow, from, to) in &*spans {
-                if shadow.unwatched() {
-                    // By the copy's number: a copy made where one let go was
-                    // (`shadow::let_go_idle`) has never been refreshed.
-                    let key = shadow.id() as usize;
-                    // At most one whole refresh of it a frame.
-                    const EVERY: u64 = 1;
-                    match whole.get(&key) {
-                        Some(&last) if frame < last + EVERY => continue,
-                        _ => {
-                            whole.insert(key, frame);
-                        }
-                    }
-                }
-                shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
-            }
-        }
+        // Memory that is not write-watched is copied whole at most once per
+        // frame (tracked atomically on each `Shadow` instead of a leaking
+        // global mutex map), and all `owned` copies are held under a single
+        // `HostList::deferred()` lock via `Shadow::refresh_heap_spans`.
+        crate::shadow::Shadow::refresh_heap_spans(list, &spans, frame);
         DONE_FRAME.store(frame, Ordering::Release);
         drop(kept);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
@@ -5753,7 +5899,7 @@ impl State {
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
     /// readable for the draw.
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -5774,7 +5920,7 @@ impl State {
                 let why = if now != 0 { now } else { host.null_why(index) };
                 crate::nullviews::note(why, u.slot, u.table_offset_dwords, &view);
             }
-            readable(list, u.kind, &view, None);
+            readable(list, u.kind, &view, None, Some(&mut self.tex_reads), false);
             #[cfg(feature = "diagnostics")]
             if crate::descriptor::host::is_texture_view(&view) {
                 crate::texlevels::bind(std::ptr::from_ref(list) as usize, handle);
@@ -5803,7 +5949,7 @@ impl State {
     /// records. (The translator reads every view descriptor of a table
     /// through the stage's lists; such a stage reads samplers alone through
     /// its tables.)
-    fn sampler_tables(&self, list: &HostList, used: &[UsedResource], compute: bool) {
+    fn sampler_tables(&mut self, list: &HostList, used: &[UsedResource], compute: bool) {
         #[cfg(feature = "diagnostics")]
         let _whole = {
             use crate::descriptor::host::drawstat;
@@ -5874,6 +6020,20 @@ impl State {
     /// list that lies in another chunk than the bind's is copied into it,
     /// its words only, and lies there from then on.
     fn stage_lists(
+        &mut self,
+        list: &HostList,
+        t: &crate::pipeline::Translated,
+        plan: &crate::pipeline::host::Plan,
+        compute: bool,
+        made: &mut Vec<(u8, u32)>,
+        scratch: (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let out = self.stage_lists_inner(list, t, plan, compute, made, scratch);
+        self.tex_reads.flush(list);
+        out
+    }
+
+    fn stage_lists_inner(
         &mut self,
         list: &HostList,
         t: &crate::pipeline::Translated,
@@ -6136,11 +6296,20 @@ impl State {
                 crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
             }
         }
-        let view = match self.list_views.get(&(heap_key, target)) {
-            Some(&view) if starts.iter().all(|p| p.chunk == target) => view,
-            _ => {
-                once!("draw: dropped, a stage's table lists could not be put in one scratch chunk");
-                return None;
+        let view = if target != 0
+            && self.table_slab.chunk == target
+            && self.table_slab.heap_key == heap_key
+            && self.table_slab.list_id == list.id()
+            && starts.iter().all(|p| p.chunk == target)
+        {
+            self.table_slab.view
+        } else {
+            match self.list_views.get(&(heap_key, target)) {
+                Some(&view) if starts.iter().all(|p| p.chunk == target) => view,
+                _ => {
+                    once!("draw: dropped, a stage's table lists could not be put in one scratch chunk");
+                    return None;
+                }
             }
         };
         if !lone {
@@ -6175,6 +6344,24 @@ impl State {
     /// scratch memory.
     #[allow(clippy::too_many_arguments)]
     fn stand(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap: &crate::descriptor::Heap,
+        heap_key: usize,
+        staged_here: bool,
+        table_info: (u64, u32, Described),
+        now: Counts,
+        reads: Reads<'_>,
+        built: &mut Built,
+    ) -> Option<()> {
+        let out = self.stand_inner(list, host, heap, heap_key, staged_here, table_info, now, reads, built);
+        self.tex_reads.flush(list);
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stand_inner(
         &mut self,
         list: &HostList,
         host: &crate::descriptor::host::HostHeap,
@@ -6568,7 +6755,7 @@ impl State {
             if let Some(taken) = stage::find(&r, &self.live)
                 && taken.index() == word
             {
-                return match readable(list, kind, taken.view(), Some(&taken)) {
+                return match readable(list, kind, taken.view(), Some(&taken), Some(&mut self.tex_reads), true) {
                     Some(steady) if self.seen.named.test(n) => {
                         self.seen.made_ready(list, n, steady);
                         Some(steady.lasts())
@@ -6579,7 +6766,7 @@ impl State {
         }
         match crate::descriptor::view(handle) {
             Some(View::Constant(..)) | None => Some(Lasts::List),
-            Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
+            Some(view) => readable(list, kind, &view, None, Some(&mut self.tex_reads), true).map(Steady::lasts),
         }
     }
 
@@ -6616,19 +6803,41 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         n: usize,
     ) -> Option<(usize, u64, *mut u32)> {
+        let bytes = n.checked_mul(4)?;
+        let list_id = list.id();
+        if let Some(hit) = self.table_slab.alloc(list_id, heap_key, bytes) {
+            return Some(hit);
+        }
+        let alloc_bytes = if bytes > 0 && bytes <= TABLE_SLAB_BYTES { TABLE_SLAB_BYTES } else { bytes };
         // (The chunk's buffer is lent for this call, not counted: the list
         // holds the chunk until its reset, `HostList::scratch_view`.)
-        let Some((buffer, offset, _, to)) = list.scratch_view(n as u64 * 4) else {
+        let Some((buffer, offset, _, to)) = list.scratch_view(alloc_bytes as u64) else {
             once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
         let chunk = buffer.as_raw() as usize;
-        if !self.list_views.contains_key(&(heap_key, chunk)) {
-            let view = self.single(heap_key, host)?;
-            // SAFETY: a live buffer.
-            let width = unsafe { buffer.GetDesc() }.Width;
-            host.raw_at(view, &buffer, 0, width);
-            self.list_views.insert((heap_key, chunk), view);
+        let view = match self.list_views.get(&(heap_key, chunk)) {
+            Some(&view) => view,
+            None => {
+                let view = self.single(heap_key, host)?;
+                // SAFETY: a live buffer.
+                let width = unsafe { buffer.GetDesc() }.Width;
+                host.raw_at(view, &buffer, 0, width);
+                self.list_views.insert((heap_key, chunk), view);
+                view
+            }
+        };
+        if bytes > 0 && bytes <= TABLE_SLAB_BYTES {
+            self.table_slab = TableSlab {
+                list_id,
+                heap_key,
+                chunk,
+                base_offset: offset,
+                base_ptr: std::ptr::NonNull::new(to),
+                used: bytes,
+                cap: alloc_bytes,
+                view,
+            };
         }
         Some((chunk, offset, to.cast()))
     }
@@ -6737,11 +6946,6 @@ impl State {
                 return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
             }
         }
-        // What follows a view's slot: its memory made readable if the stage
-        // reads the entry.
-        let after = |view: &View, staged: Option<&stage::Taken>| {
-            if read { readable(list, kind, view, staged) } else { None }
-        };
         // A buffer view the stage reads left null: counted by why for the
         // stage's program (`crate::nullviews`).
         #[cfg(feature = "diagnostics")]
@@ -6785,7 +6989,9 @@ impl State {
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
                     if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
-                        && let Some(steady) = after(taken.view(), Some(&taken))
+                        && let Some(steady) = read
+                            .then(|| readable(list, kind, taken.view(), Some(&taken), Some(&mut self.tex_reads), true))
+                            .flatten()
                         && let Some(n) = n
                         && why == 0
                     {
@@ -6810,7 +7016,11 @@ impl State {
                             index
                         }
                     };
-                    let steady = after(&view, None);
+                    let steady = if read {
+                        readable(list, kind, &view, None, Some(&mut self.tex_reads), true)
+                    } else {
+                        None
+                    };
                     count(single_kind);
                     as_constants();
                     return Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
@@ -6848,43 +7058,62 @@ impl State {
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`vx_shader::emit::SLOT_TABLES`).
-            Some(View::Constant(address, size)) => match table_constants(
-                list,
-                host,
-                &mut self.memo,
-                address,
-                size,
-                |buffer, offset, _| {
-                    let index = take_single(&mut self.singles, &mut self.dynamic, heap_key, host)?;
-                    // (With the room a constant buffer view of them had:
-                    // each source holds them on 256 bytes.)
-                    host.raw_at(index, buffer, offset, u64::from(size).next_multiple_of(256));
-                    Some(index)
-                },
-            ) {
-                Some(Constants::InHeap(units)) => {
-                    count(constant_kind);
-                    // Diagnostics: the bytes kept for the compare once the
-                    // list has run (`crate::constcheck`); and an entry the
-                    // layout names as another kind of view, which reads the
-                    // null slot for this dword.
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        list.heap_constants(address, size, self.pipeline);
-                        drawstat::add(drawstat::CONSTANTS_OTHER_KIND, u64::from(kind != ResourceType::Cbv));
+            Some(View::Constant(address, size)) => {
+                let mut constant_made = false;
+                let bound = table_constants(
+                    list,
+                    host,
+                    &mut self.memo,
+                    address,
+                    size,
+                    |buffer, offset, ckind| {
+                        if matches!(ckind, ConstantKind::Card) {
+                            let (index, made) = const_at_slot_with(
+                                &mut self.singles,
+                                &mut self.dynamic,
+                                &mut self.const_at_cache,
+                                &mut self.const_at_cache_misses,
+                                heap_key,
+                                host,
+                                buffer,
+                                offset,
+                                size,
+                            )?;
+                            constant_made = made;
+                            Some(index)
+                        } else {
+                            let index = take_single(&mut self.singles, &mut self.dynamic, heap_key, host)?;
+                            // (With the room a constant buffer view of them had:
+                            // each source holds them on 256 bytes.)
+                            host.raw_at(index, buffer, offset, u64::from(size).next_multiple_of(256));
+                            constant_made = true;
+                            Some(index)
+                        }
+                    },
+                );
+                match bound {
+                    Some(Constants::InHeap(units)) => {
+                        count(constant_kind);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            list.heap_constants(address, size, self.pipeline);
+                            drawstat::add(drawstat::CONSTANTS_OTHER_KIND, u64::from(kind != ResourceType::Cbv));
+                        }
+                        constants(vx_shader::emit::CONSTANTS_IN_HEAP | units)
                     }
-                    constants(vx_shader::emit::CONSTANTS_IN_HEAP | units)
+                    Some(Constants::Bound(index)) => {
+                        count(constant_kind);
+                        if constant_made {
+                            count(constant_made_kind);
+                        }
+                        constants(index)
+                    }
+                    None => {
+                        count(null_kind);
+                        Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
+                    }
                 }
-                Some(Constants::Bound(index)) => {
-                    count(constant_kind);
-                    count(constant_made_kind);
-                    constants(index)
-                }
-                None => {
-                    count(null_kind);
-                    Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
-                }
-            },
+            }
             Some(view) => {
                 let index = match kept_as(Own::View) {
                     Some(index) => index,
@@ -6897,7 +7126,11 @@ impl State {
                     }
                 };
                 null_read(&view);
-                let steady = after(&view, None);
+                let steady = if read {
+                    readable(list, kind, &view, None, Some(&mut self.tex_reads), true)
+                } else {
+                    None
+                };
                 count(single_kind);
                 as_constants();
                 Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
@@ -6908,6 +7141,42 @@ impl State {
                 Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
             }
         }
+    }
+
+    /// Returns a dynamic raw SRV slot in `heap_key` for `buffer[offset..+256B-aligned(size)]`,
+    /// deduplicating repeated stable `ConstantKind::Card` bindings within the open command list.
+    #[cfg(test)]
+    fn const_at_slot(
+        &mut self,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        size: u32,
+    ) -> Option<(u32, bool)> {
+        const_at_slot_with(
+            &mut self.singles,
+            &mut self.dynamic,
+            &mut self.const_at_cache,
+            &mut self.const_at_cache_misses,
+            heap_key,
+            host,
+            buffer,
+            offset,
+            size,
+        )
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn const_at_cache_hit(&mut self, key: &(usize, usize, u64, u64)) -> Option<u32> {
+        const_at_cache_hit_in(&self.const_at_cache, &mut self.const_at_cache_misses, key)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn const_at_cache_miss(&mut self) -> bool {
+        const_at_cache_miss_in(&mut self.const_at_cache_misses)
     }
 
     /// A list's entry for the view whose record is at `handle`, made in a
@@ -6932,7 +7201,7 @@ impl State {
         if let Some(resource) = host.make_held(index, &view) {
             self.held.push(HeldResource(resource));
         }
-        readable(list, kind, &view, None);
+        readable(list, kind, &view, None, Some(&mut self.tex_reads), true);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         Some(index)
     }
@@ -6955,7 +7224,7 @@ impl State {
         if let Some(resource) = host.make_held(index, twin) {
             self.held.push(HeldResource(resource));
         }
-        readable(list, kind, view, None);
+        readable(list, kind, view, None, Some(&mut self.tex_reads), true);
         crate::halves::add(crate::halves::N::Twins, 1);
         Some(index)
     }
@@ -7940,8 +8209,9 @@ fn lasts_of(steady: Option<Steady>) -> Lasts {
 /// which the host view is made), else `DEPTH_WRITE`
 /// (`State::targets_used` notes each).
 fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>) -> u32 {
-    // D16_UNORM and D32_FLOAT: depth formats without a stencil plane.
-    const ONE_PLANE: [i32; 2] = [55, 40];
+    // D16_UNORM (55), R16_TYPELESS (53), D32_FLOAT (40), R32_TYPELESS (39):
+    // depth-only formats without a stencil plane.
+    const ONE_PLANE: [i32; 4] = [55, 53, 40, 39];
     let Some(desc) = desc else {
         return DEPTH_WRITE;
     };
@@ -7980,11 +8250,62 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 /// gets its refresh step, which stands until the list's refreshes are
 /// emptied. Shaders' writes through a copy whose writes do not stay are
 /// declared at every use.
+#[inline]
+fn const_at_cache_hit_in(
+    cache: &crate::host::FastMap<(usize, usize, u64, u64), u32>,
+    misses: &mut u16,
+    key: &(usize, usize, u64, u64),
+) -> Option<u32> {
+    if *misses == 0 {
+        return cache.get(key).copied();
+    }
+    let slot = cache.get(key).copied()?;
+    *misses = 0;
+    Some(slot)
+}
+
+#[inline]
+fn const_at_cache_miss_in(misses: &mut u16) -> bool {
+    if *misses >= CONST_AT_CACHE_MISS_LIMIT {
+        return false;
+    }
+    *misses += 1;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn const_at_slot_with(
+    singles: &mut (usize, Vec<u32>),
+    dynamic: &mut Vec<(usize, u32, u32)>,
+    cache: &mut crate::host::FastMap<(usize, usize, u64, u64), u32>,
+    misses: &mut u16,
+    heap_key: usize,
+    host: &crate::descriptor::host::HostHeap,
+    buffer: &ID3D12Resource,
+    offset: u64,
+    size: u32,
+) -> Option<(u32, bool)> {
+    let aligned_size = u64::from(size).next_multiple_of(256);
+    let key = (heap_key, buffer.as_raw() as usize, offset, aligned_size);
+    if let Some(cached) = const_at_cache_hit_in(cache, misses, &key) {
+        return Some((cached, false));
+    }
+    let admit = const_at_cache_miss_in(misses);
+    let index = take_single(singles, dynamic, heap_key, host)?;
+    host.raw_at(index, buffer, offset, aligned_size);
+    if admit && cache.len() < usize::from(CONST_AT_CACHE_MISS_LIMIT) {
+        cache.insert(key, index);
+    }
+    Some((index, true))
+}
+
 fn readable(
     list: &HostList,
     kind: ResourceType,
     view: &View,
     staged: Option<&crate::descriptor::stage::Taken>,
+    mut tex_reads: Option<&mut TexReadCache>,
+    batch_tex_reads: bool,
 ) -> Option<Steady> {
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
@@ -8158,7 +8479,11 @@ fn readable(
                 let written_here = side.cast && CAST_USE.with_borrow_mut(|c| c.read(*resource));
                 if !written_here {
                     const SHADER_READ: u32 = 0x40 | 0x80;
-                    list.uses(this, copy, SHADER_READ);
+                    if let Some(cache) = tex_reads.as_deref_mut() {
+                        cache.note_shader_read(list, this, copy, batch_tex_reads);
+                    } else {
+                        list.uses(this, copy, SHADER_READ);
+                    }
                 }
                 // Read again in the list, the note stands until a texture
                 // of the list is written: but a view placed by the title,
@@ -8203,6 +8528,9 @@ fn readable(
                 crate::skinstat::written(*resource as usize, &d);
             }
             if let Some(copy) = &side.copy {
+                if let Some(cache) = tex_reads {
+                    cache.flush(list);
+                }
                 list.uses(*resource as This, copy, UNORDERED_ACCESS);
                 match &side.twin {
                     // Unordered access to a depth texture is its colour
@@ -8779,6 +9107,522 @@ mod root_view_and_clamp_tests {
         assert_eq!(
             root_source(Some(RESOLVED), || unreachable!("a resolved view needs no zeros")),
             Some(RESOLVED)
+        );
+    }
+
+    #[test]
+    fn table_slab_bumps_4byte_aligned_and_invalidates_on_list_or_heap_change() {
+        use std::ptr::NonNull;
+        use super::TableSlab;
+
+        let mut backing = [0u32; 16];
+        let mut slab = TableSlab {
+            list_id: 7,
+            heap_key: 0x1000,
+            chunk: 0x2000,
+            base_offset: 256,
+            base_ptr: NonNull::new(backing.as_mut_ptr().cast()),
+            used: 0,
+            cap: 64,
+            view: 99,
+        };
+
+        assert!(slab.alloc(7, 0x1000, 0).is_none());
+        assert_eq!(slab.used, 0);
+
+        let (c1, off1, p1) = slab.alloc(7, 0x1000, 12).expect("first alloc fits");
+        assert_eq!((c1, off1), (0x2000, 256));
+        assert_eq!(p1 as usize, backing.as_ptr() as usize);
+
+        let (c2, off2, p2) = slab.alloc(7, 0x1000, 20).expect("second alloc bumps 4B-aligned");
+        assert_eq!((c2, off2), (0x2000, 268));
+        assert_eq!(p2 as usize, backing.as_ptr() as usize + 12);
+
+        assert!(slab.alloc(8, 0x1000, 4).is_none());
+        assert!(slab.alloc(7, 0x1001, 4).is_none());
+        assert_eq!(slab.used, 32);
+
+        assert!(slab.alloc(7, 0x1000, usize::MAX).is_none());
+        assert!(slab.alloc(7, 0x1000, 36).is_none());
+        let (_, off3, _) = slab.alloc(7, 0x1000, 32).expect("exact fit");
+        assert_eq!(off3, 288);
+        assert!(slab.alloc(7, 0x1000, 4).is_none());
+        assert!(slab.alloc(7, 0x1000, 0).is_none());
+
+        slab.clear();
+        assert!(slab.alloc(7, 0x1000, 4).is_none());
+        assert!(slab.base_ptr.is_none());
+    }
+
+    #[test]
+    fn const_at_cache_caps_unique_views_and_keeps_late_hits() {
+        use super::{CONST_AT_CACHE_MISS_LIMIT, State};
+
+        let mut state = Box::<State>::default();
+        let repeated = (1, 0x1000, 0, 256);
+        state.const_at_cache.insert(repeated, 77);
+        state.const_at_cache_misses = CONST_AT_CACHE_MISS_LIMIT;
+        assert_eq!(state.const_at_cache_hit(&repeated), Some(77));
+        assert_eq!(state.const_at_cache_misses, 0);
+
+        state.const_at_cache.clear();
+        for i in 0..u64::from(CONST_AT_CACHE_MISS_LIMIT) {
+            assert!(state.const_at_cache_miss());
+            if state.const_at_cache.len() < usize::from(CONST_AT_CACHE_MISS_LIMIT) {
+                state.const_at_cache.insert((1, 0x2000, i * 256, 256), i as u32);
+            }
+        }
+        assert_eq!(state.const_at_cache.len(), usize::from(CONST_AT_CACHE_MISS_LIMIT));
+        assert!(!state.const_at_cache_miss());
+        assert_eq!(state.const_at_cache_hit(&(1, 0x2000, 0, 256)), Some(0));
+        assert_eq!(state.const_at_cache_misses, 0);
+        state.tables_done();
+        assert!(state.const_at_cache.is_empty());
+        assert!(state.const_at_cache.capacity() > 0);
+
+        state.clear();
+        for i in 0..u64::from(CONST_AT_CACHE_MISS_LIMIT) {
+            assert!(state.const_at_cache_miss());
+            if state.const_at_cache.len() < usize::from(CONST_AT_CACHE_MISS_LIMIT) {
+                state.const_at_cache.insert((1, 0x3000, i * 256, 256), i as u32);
+            }
+        }
+        state.tables_done();
+        assert!(state.const_at_cache.is_empty());
+        assert_eq!(state.const_at_cache.capacity(), 0);
+        assert_eq!(state.const_at_cache_misses, 0);
+
+        state.const_at_cache.insert(repeated, 77);
+        state.const_at_cache_misses = CONST_AT_CACHE_MISS_LIMIT;
+        state.tables_done();
+        assert_eq!(state.const_at_cache.capacity(), 0);
+        assert_eq!(state.const_at_cache_misses, 0);
+    }
+
+    #[test]
+    fn tex_read_cache_clears_and_tracks_key() {
+        use super::TexReadCache;
+
+        let mut cache = TexReadCache { key: (10, 2), ..Default::default() };
+        cache.seen.insert(0x1000);
+        assert!(cache.seen.contains(&0x1000));
+        cache.clear();
+        assert_eq!(cache.key, (0, 0));
+        assert!(cache.seen.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 device; benchmarks baseline HostList::scratch_view vs TableSlab in release"]
+    fn bench_table_slab_vs_scratch_view() {
+        use std::hint::black_box;
+        use std::ptr::NonNull;
+        use std::time::Instant;
+        use windows::core::Interface;
+        use super::{TABLE_SLAB_BYTES, TableSlab};
+
+        const SIZES: [usize; 4] = [1, 8, 16, 32];
+        const CALLS: usize = 10_000;
+        const WARM_ROUNDS: usize = 5;
+        let host = crate::host::host().expect("D3D12 device");
+        let heap_key = 0x1234_usize;
+
+        let list_base = host.new_list().expect("baseline list");
+        let list_slab = host.new_list().expect("slab list");
+        let mut base_views: crate::host::FastMap<(usize, usize), u32> = Default::default();
+        let mut slab_views: crate::host::FastMap<(usize, usize), u32> = Default::default();
+        let mut slab = TableSlab::default();
+
+        let mut run_base = || {
+            let mut total = std::time::Duration::ZERO;
+            let mut sink = 0u64;
+            for _ in 0..WARM_ROUNDS {
+                list_base.close();
+                list_base.reset();
+                base_views.clear();
+                let t = Instant::now();
+                for i in 0..CALLS {
+                    let n = SIZES[i & 3];
+                    let (buf, off, _, to) = list_base.scratch_view((n * 4) as u64).expect("scratch_view");
+                    let chunk = buf.as_raw() as usize;
+                    if !base_views.contains_key(&(heap_key, chunk)) {
+                        base_views.insert((heap_key, chunk), (base_views.len() + 1) as u32);
+                    }
+                    let view = *base_views.get(&(heap_key, chunk)).unwrap();
+                    // SAFETY: valid scratch write target.
+                    unsafe { *(to.cast::<u32>()) = view };
+                    sink ^= off ^ (view as u64);
+                }
+                total += t.elapsed();
+            }
+            black_box(sink);
+            total
+        };
+
+        let mut run_slab = || {
+            let mut total = std::time::Duration::ZERO;
+            let mut sink = 0u64;
+            for _ in 0..WARM_ROUNDS {
+                list_slab.close();
+                list_slab.reset();
+                slab_views.clear();
+                slab.clear();
+                let list_id = list_slab.id();
+                let t = Instant::now();
+                for i in 0..CALLS {
+                    let bytes = SIZES[i & 3] * 4;
+                    let (chunk, off, to) = if let Some(hit) = slab.alloc(list_id, heap_key, bytes) {
+                        hit
+                    } else {
+                        let (buf, offset, _, to) =
+                            list_slab.scratch_view(TABLE_SLAB_BYTES as u64).expect("slab refill");
+                        let chunk = buf.as_raw() as usize;
+                        let next_id = (slab_views.len() + 1) as u32;
+                        let view = *slab_views.entry((heap_key, chunk)).or_insert(next_id);
+                        slab = TableSlab {
+                            list_id,
+                            heap_key,
+                            chunk,
+                            base_offset: offset,
+                            base_ptr: NonNull::new(to),
+                            used: bytes,
+                            cap: TABLE_SLAB_BYTES,
+                            view,
+                        };
+                        (chunk, offset, to.cast())
+                    };
+                    let view = if chunk != 0 && slab.chunk == chunk && slab.heap_key == heap_key && slab.list_id == list_id {
+                        slab.view
+                    } else {
+                        *slab_views.get(&(heap_key, chunk)).unwrap()
+                    };
+                    // SAFETY: valid slab write target.
+                    unsafe { *to = view };
+                    sink ^= off ^ (view as u64);
+                }
+                total += t.elapsed();
+            }
+            black_box(sink);
+            total
+        };
+
+        let _ = run_base();
+        let _ = run_slab();
+        let base_dt = run_base();
+        let slab_dt = run_slab();
+        eprintln!(
+            "TableSlab benchmark ({CALLS} binds x {WARM_ROUNDS} warm lists): baseline={:.2} us/list ({:.1} ns/op) vs TableSlab={:.2} us/list ({:.1} ns/op), speedup={:.2}x",
+            base_dt.as_secs_f64() * 1e6 / WARM_ROUNDS as f64,
+            base_dt.as_secs_f64() * 1e9 / (WARM_ROUNDS * CALLS) as f64,
+            slab_dt.as_secs_f64() * 1e6 / WARM_ROUNDS as f64,
+            slab_dt.as_secs_f64() * 1e9 / (WARM_ROUNDS * CALLS) as f64,
+            base_dt.as_secs_f64() / slab_dt.as_secs_f64(),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 device; benchmarks low/mid/high-distinct and no-repeat const_at_cache workloads"]
+    fn bench_const_at_cache_vs_single_raw_at() {
+        use super::State;
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        const LOW_DISTINCT: usize = 16;
+        const MID_DISTINCT: usize = 2_000;
+        const HIGH_DISTINCT: usize = 3_585;
+        const LOOKUPS: usize = 4_000;
+        const SAMPLES: usize = 12;
+
+        let host = crate::host::host().expect("D3D12 device");
+        let list = host.new_list().expect("host list");
+        let (buffer, base_off, _, _) = list.scratch_view((LOOKUPS * 256) as u64).expect("scratch buffer");
+        let heap = crate::descriptor::test_view_heap();
+        let host_heap = heap.host().expect("host view heap");
+        let heap_key = std::ptr::from_ref(heap.as_ref()) as usize;
+        let release_test_slots = |state: &mut State| {
+            for (h, first, n) in state.dynamic.drain(..) {
+                assert_eq!(h, heap_key);
+                host_heap.release(first, n);
+            }
+        };
+
+        let measure_baseline = |state: &mut State, distinct: usize| {
+            state.clear();
+            let began = Instant::now();
+            let mut sink = 0u64;
+            for i in 0..LOOKUPS {
+                let offset = base_off + ((i % distinct) * 256) as u64;
+                let index = state.single(heap_key, host_heap).expect("single slot");
+                host_heap.raw_at(index, &buffer, offset, 256);
+                sink ^= u64::from(index);
+            }
+            let dt = began.elapsed();
+            black_box(sink);
+            release_test_slots(state);
+            state.tables_done();
+            dt
+        };
+
+        let measure_cached = |state: &mut State, distinct: usize| {
+            state.clear();
+            let began = Instant::now();
+            let mut sink = 0u64;
+            for i in 0..LOOKUPS {
+                let offset = base_off + ((i % distinct) * 256) as u64;
+                let (index, _) = state
+                    .const_at_slot(heap_key, host_heap, &buffer, offset, 256)
+                    .expect("const_at_slot");
+                sink ^= u64::from(index);
+            }
+            let dt = began.elapsed();
+            black_box(sink);
+            release_test_slots(state);
+            state.tables_done();
+            dt
+        };
+
+        let mut st_base = Box::<State>::default();
+        let mut st_opt = Box::<State>::default();
+        for (label, distinct) in [
+            ("low-distinct", LOW_DISTINCT),
+            ("mid-distinct", MID_DISTINCT),
+            ("high-distinct", HIGH_DISTINCT),
+            ("no-repeat", LOOKUPS),
+        ] {
+            let _ = measure_baseline(&mut st_base, distinct);
+            let _ = measure_cached(&mut st_opt, distinct);
+            let mut base_s: Vec<Duration> = Vec::with_capacity(SAMPLES);
+            let mut opt_s: Vec<Duration> = Vec::with_capacity(SAMPLES);
+            for s in 0..SAMPLES {
+                if matches!(s % 4, 0 | 3) {
+                    base_s.push(measure_baseline(&mut st_base, distinct));
+                    opt_s.push(measure_cached(&mut st_opt, distinct));
+                } else {
+                    opt_s.push(measure_cached(&mut st_opt, distinct));
+                    base_s.push(measure_baseline(&mut st_base, distinct));
+                }
+            }
+            base_s.sort_unstable();
+            opt_s.sort_unstable();
+            let base = base_s[SAMPLES / 2];
+            let opt = opt_s[SAMPLES / 2];
+            eprintln!(
+                "const_at_cache {label} ({LOOKUPS} lookups / {distinct} views, ABBA median): baseline={:.2} us/list ({:.1} ns/op) vs cached={:.2} us/list ({:.1} ns/op), speedup={:.2}x",
+                base.as_secs_f64() * 1e6,
+                base.as_secs_f64() * 1e9 / LOOKUPS as f64,
+                opt.as_secs_f64() * 1e6,
+                opt.as_secs_f64() * 1e9 / LOOKUPS as f64,
+                base.as_secs_f64() / opt.as_secs_f64(),
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "diagnostics"))]
+    #[ignore = "requires D3D12 device; tests & benchmarks TexReadCache + uses_shader_read_batch in release"]
+    fn bench_uses_shader_read_batch_vs_per_read() {
+        use std::hint::black_box;
+        use std::sync::Arc;
+        use std::time::Instant;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use super::{HostList, TexReadCache};
+        use crate::resource::HostTexture;
+
+        const TEXES: usize = 32;
+        const READS: usize = 2_000;
+        const ROUNDS: usize = 10;
+        const SHADER_READ: u32 = 0x40 | 0x80;
+        const RENDER_TARGET: u32 = 0x4;
+        const DEPTH_WRITE: u32 = 0x10;
+
+        let host = crate::host::host().expect("D3D12 device");
+        let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let copies: Vec<Arc<HostTexture>> = (0..TEXES)
+            .map(|_| {
+                let mut res: Option<ID3D12Resource> = None;
+                // SAFETY: valid device and desc.
+                unsafe {
+                    host.device.CreateCommittedResource(
+                        &heap_props,
+                        D3D12_HEAP_FLAG_NONE,
+                        &tex_desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut res,
+                    )
+                }
+                .expect("committed test texture");
+                Arc::new(HostTexture::for_test(res.unwrap()))
+            })
+            .collect();
+
+        // Regression check: DEPTH_WRITE -> batched SHADER_READ -> DEPTH_WRITE must update
+        // `used_lately` so the second DEPTH_WRITE is never falsely skipped on AMD/NVIDIA.
+        {
+            let depth_desc = D3D12_RESOURCE_DESC {
+                Format: DXGI_FORMAT_D32_FLOAT,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                ..tex_desc
+            };
+            let mut dres: Option<ID3D12Resource> = None;
+            // SAFETY: valid device and desc.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &depth_desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut dres,
+                )
+            }
+            .expect("depth test texture");
+            let depth_copy = Arc::new(HostTexture::for_test(dres.unwrap()));
+            let list = host.new_list().expect("depth list");
+            let mut cache = TexReadCache::default();
+            assert!(list.uses(1 as crate::object::This, &depth_copy, DEPTH_WRITE));
+            cache.note_shader_read(&list, 1 as crate::object::This, &depth_copy, true);
+            cache.flush(&list);
+            let before_writes = list.texture_writes();
+            assert!(
+                list.uses(1 as crate::object::This, &depth_copy, DEPTH_WRITE),
+                "DEPTH_WRITE after batched SHADER_READ must not hit stale used_lately"
+            );
+            assert_eq!(list.texture_writes(), before_writes + 1);
+        }
+
+        // Exact equivalence with HostList::uses.
+        {
+            let list_ref = host.new_list().expect("ref list");
+            let list_batch = host.new_list().expect("batch list");
+            let mut cache = TexReadCache::default();
+            for (idx, copy) in copies.iter().enumerate() {
+                list_ref.uses((idx + 1) as crate::object::This, copy, SHADER_READ);
+                cache.note_shader_read(&list_batch, (idx + 1) as crate::object::This, copy, true);
+            }
+            cache.note_shader_read(&list_batch, 1 as crate::object::This, &copies[0], true);
+            cache.flush(&list_batch);
+            assert_eq!(list_batch.uses_key().1, list_ref.uses_key().1);
+            list_ref.uses(1 as crate::object::This, &copies[0], RENDER_TARGET);
+            list_batch.uses(1 as crate::object::This, &copies[0], RENDER_TARGET);
+            assert_eq!(list_batch.texture_writes(), 1);
+            let before = list_batch.uses_key().1;
+            cache.note_shader_read(&list_batch, 1 as crate::object::This, &copies[0], true);
+            cache.flush(&list_batch);
+            assert_eq!(list_batch.uses_key().1, before + 1);
+        }
+
+        let base_lists: Vec<HostList> = (0..ROUNDS).map(|_| host.new_list().expect("base list")).collect();
+        let opt_lists: Vec<HostList> = (0..ROUNDS).map(|_| host.new_list().expect("opt list")).collect();
+        let mut base_dt = std::time::Duration::ZERO;
+        let mut opt_dt = std::time::Duration::ZERO;
+        let mut cache = TexReadCache::default();
+
+        for (list_base, list_opt) in base_lists.iter().zip(opt_lists.iter()) {
+            let t0 = Instant::now();
+            let mut changed0 = 0u64;
+            for i in 0..READS {
+                let k = i & (TEXES - 1);
+                if list_base.uses((k + 1) as crate::object::This, &copies[k], SHADER_READ) {
+                    changed0 += 1;
+                }
+            }
+            base_dt += t0.elapsed();
+            black_box(changed0);
+
+            cache.clear();
+            let t1 = Instant::now();
+            for i in 0..READS {
+                let k = i & (TEXES - 1);
+                cache.note_shader_read(list_opt, (k + 1) as crate::object::This, &copies[k], true);
+            }
+            cache.flush(list_opt);
+            opt_dt += t1.elapsed();
+            black_box(list_opt.uses_key());
+        }
+
+        eprintln!(
+            "TexReadCache + uses_shader_read_batch ({READS} reads / {TEXES} textures, {ROUNDS} lists): baseline={:.2} us/list ({:.1} ns/read) vs batched={:.2} us/list ({:.1} ns/read), speedup={:.2}x",
+            base_dt.as_secs_f64() * 1e6 / ROUNDS as f64,
+            base_dt.as_secs_f64() * 1e9 / (ROUNDS * READS) as f64,
+            opt_dt.as_secs_f64() * 1e6 / ROUNDS as f64,
+            opt_dt.as_secs_f64() * 1e9 / (ROUNDS * READS) as f64,
+            base_dt.as_secs_f64() / opt_dt.as_secs_f64(),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 device; benchmarks heap_buffers batched hold_copies vs per-copy WHOLE mutex"]
+    fn bench_heap_buffers_batch_vs_whole_mutex() {
+        use std::hint::black_box;
+        use std::sync::Arc;
+        use std::time::Instant;
+        use crate::shadow::Shadow;
+
+        const COPIES: usize = 6_257;
+        const ROUNDS: usize = 10;
+        let host = crate::host::host().expect("D3D12 device");
+        let (buf, _) = host.upload_buffer(crate::hostmem::Pool::Upload, 4096).expect("upload buffer");
+        let spans: Vec<(Arc<Shadow>, u64, u64)> = (0..COPIES)
+            .map(|i| {
+                let addr = 0x1_0000_0000u64 + (i as u64) * 4096;
+                let s = Arc::new(Shadow::pieces(buf.clone(), addr, 4096));
+                (s, addr, addr + 4096)
+            })
+            .collect();
+
+        let list_base = host.new_list().expect("base list");
+        let list_opt = host.new_list().expect("opt list");
+        let whole_mutex: std::sync::Mutex<crate::host::FastMap<usize, u64>> = Default::default();
+
+        let mut base_dt = std::time::Duration::ZERO;
+        let mut opt_dt = std::time::Duration::ZERO;
+        for round in 0..ROUNDS as u64 {
+            list_base.close();
+            list_base.reset();
+            let t0 = Instant::now();
+            {
+                let mut whole = whole_mutex.lock().unwrap();
+                for (shadow, from, to) in &spans {
+                    if shadow.unwatched() {
+                        let key = shadow.id() as usize;
+                        match whole.get(&key) {
+                            Some(&last) if round < last + 1 => continue,
+                            _ => {
+                                whole.insert(key, round);
+                            }
+                        }
+                    }
+                    shadow.refresh(&list_base, *from, to - from, crate::askwhy::Ask::sized(crate::askwhy::Who::HeapViews, to - from));
+                }
+            }
+            base_dt += t0.elapsed();
+
+            list_opt.close();
+            list_opt.reset();
+            let t1 = Instant::now();
+            Shadow::refresh_heap_spans(&list_opt, &spans, round);
+            opt_dt += t1.elapsed();
+        }
+        black_box((list_base.id(), list_opt.id()));
+
+        eprintln!(
+            "heap_buffers refresh ({COPIES} owned copies x {ROUNDS} frames): old WHOLE+per-copy={:.2} us/frame vs batched={:.2} us/frame, speedup={:.2}x",
+            base_dt.as_secs_f64() * 1e6 / ROUNDS as f64,
+            opt_dt.as_secs_f64() * 1e6 / ROUNDS as f64,
+            base_dt.as_secs_f64() / opt_dt.as_secs_f64(),
         );
     }
 }

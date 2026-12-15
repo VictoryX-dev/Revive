@@ -690,20 +690,21 @@ struct SystemCommit {
 }
 
 impl SystemCommit {
+    /// Reads system commit charge and limit via `GlobalMemoryStatusEx` (~1 us)
+    /// rather than `K32GetPerformanceInfo` (~4 ms walking every OS process,
+    /// thread, and handle). Ported from `larpcity/larp` #6845 (GPL-3.0-or-later).
     fn sample() -> Option<Self> {
-        use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
-        let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
-        let mut info = PERFORMANCE_INFORMATION {
-            cb: size,
-            ..Default::default()
-        };
-        // SAFETY: the buffer and its size describe a writable PERFORMANCE_INFORMATION.
-        if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain POD struct filled by `GlobalMemoryStatusEx`.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: `m` is validly sized with `dwLength`.
+        if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 || m.ullTotalPageFile == 0 {
             return None;
         }
         Some(Self {
-            used: (info.CommitTotal as u64).saturating_mul(info.PageSize as u64),
-            limit: (info.CommitLimit as u64).saturating_mul(info.PageSize as u64),
+            used: m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile),
+            limit: m.ullTotalPageFile,
         })
     }
 
@@ -1612,13 +1613,21 @@ fn world_load_admits(p: &Pending) -> bool {
     }
     let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
-    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+    if world_load_reads_commit(marked, cap) {
         refresh_drawn_commit_guard();
     }
     if !world_load_may_mark(marked, cap, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
         return false;
     }
     take_world_load_place(&WORLD_LOAD_MARKED, cap)
+}
+
+/// Whether [`world_load_admits`] reads the commit guard first: at every
+/// [`DRAWN_COMMIT_CHECK_STRIDE`]th place, and not once the cap is reached,
+/// where the count stands still and every subsequent creation would read it
+/// (ported from `larpcity/larp` #6845, GPL-3.0-or-later).
+fn world_load_reads_commit(marked: u64, cap: usize) -> bool {
+    under_world_load_cap(marked, cap) && marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
 }
 
 /// Counts one more creation in `marked` if that leaves it within `cap`,
@@ -3718,6 +3727,52 @@ mod tests {
         for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
             assert!(!parse_keep_world_load(Some(off)), "{off:?}");
         }
+    }
+
+    #[test]
+    fn a_full_world_load_stops_reading_the_commit() {
+        assert!(world_load_reads_commit(0, 1024));
+        assert!(world_load_reads_commit(DRAWN_COMMIT_CHECK_STRIDE, 1024));
+        assert!(!world_load_reads_commit(DRAWN_COMMIT_CHECK_STRIDE + 1, 1024));
+        assert!(!world_load_reads_commit(1024, 1024));
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_system_commit_sample() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+
+        const OLD_ITERS: u32 = 200;
+        const NEW_ITERS: u32 = 50_000;
+
+        let t0 = Instant::now();
+        let mut sink = 0u64;
+        for _ in 0..OLD_ITERS {
+            let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
+            let mut info = PERFORMANCE_INFORMATION { cb: size, ..Default::default() };
+            // SAFETY: writable PERFORMANCE_INFORMATION buffer.
+            if unsafe { K32GetPerformanceInfo(&mut info, size) } != 0 {
+                sink ^= (info.CommitTotal as u64).wrapping_mul(info.PageSize as u64);
+            }
+        }
+        let old_us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(OLD_ITERS);
+        black_box(sink);
+
+        let t1 = Instant::now();
+        let mut sink2 = 0u64;
+        for _ in 0..NEW_ITERS {
+            if let Some(c) = SystemCommit::sample() {
+                sink2 ^= c.headroom();
+            }
+        }
+        let new_us = t1.elapsed().as_secs_f64() * 1e6 / f64::from(NEW_ITERS);
+        black_box(sink2);
+        eprintln!(
+            "SystemCommit::sample(): K32GetPerformanceInfo={old_us:.2} us/call vs GlobalMemoryStatusEx={new_us:.3} us/call ({:.1}x faster)",
+            old_us / new_us
+        );
     }
 
     #[test]

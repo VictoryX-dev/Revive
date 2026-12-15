@@ -25,14 +25,74 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
 
-/// Bytes of an upload arena.
-const ARENA: u64 = 16 << 20;
+/// Bytes of an upload arena (32 MiB; halves arena churn and keeps multi-MiB
+/// streaming uploads inside pooled arenas, ported from `larpcity/larp#6738`,
+/// GPL-3.0-or-later).
+const ARENA: u64 = 32 << 20;
 /// An upload of more than this gets a buffer of its own.
-const ARENA_PIECE_MOST: u64 = 4 << 20;
+const ARENA_PIECE_MOST: u64 = 16 << 20;
+
+/// Cache-line padded counter so concurrent staging allocations never false-share.
+#[repr(align(64))]
+struct PaddedCounter(AtomicU64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    CardMapped = 0,
+    UploadFallback = 1,
+    UploadOverBudget = 2,
+}
+
+static PLACEMENTS: [PaddedCounter; 3] = [const { PaddedCounter(AtomicU64::new(0)) }; 3];
+static PLACEMENT_LOGGED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+
+fn card_mapped_staging_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORYX_STAGING_CARD_MAPPED")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn record_placement(counts: &[PaddedCounter; 3], placement: Placement) {
+    counts[placement as usize].0.fetch_add(1, Relaxed);
+}
+
+fn should_log_once(flags: &[AtomicBool; 3], placement: Placement) -> bool {
+    let flag = &flags[placement as usize];
+    !flag.load(Relaxed) && !flag.swap(true, Relaxed)
+}
+
+/// Allocates CPU-written (write-combined), GPU-read staging memory across
+/// native Windows and Wine/Proton. Prefers `GPU_UPLOAD` / NVAPI CVV card-mapped
+/// VRAM whenever the adapter supports it and `within_budget()` (`cardmem::may_place`)
+/// stays within the safe VRAM headroom, falling back cleanly to host `UPLOAD`.
+fn allocate_staging<T>(
+    card_available: bool,
+    within_budget: impl FnOnce() -> bool,
+    try_card: impl FnOnce() -> Option<T>,
+    try_upload: impl FnOnce() -> Option<T>,
+) -> Option<(T, Placement)> {
+    if !card_available {
+        return try_upload().map(|buf| (buf, Placement::UploadFallback));
+    }
+    if within_budget() {
+        if let Some(buf) = try_card() {
+            Some((buf, Placement::CardMapped))
+        } else {
+            try_upload().map(|buf| (buf, Placement::UploadFallback))
+        }
+    } else {
+        try_upload().map(|buf| (buf, Placement::UploadOverBudget))
+    }
+}
 /// Default idle retention window for spare upload arenas (60 s, avoiding
 /// churn during brief pauses; `VICTORYX_STAGING_IDLE_MS` overrides).
 const IDLE_MS: u64 = 60_000;
@@ -245,12 +305,46 @@ pub(crate) struct Want {
 }
 
 impl Want {
+    #[inline]
+    fn bytes(&self) -> u64 {
+        if self.own { self.len } else { ARENA }
+    }
+
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        let bytes = self.bytes();
+        let card_ok = card_mapped_staging_enabled() && host.card_mapped_available();
+        let ((buffer, data), placement) = allocate_staging(
+            card_ok,
+            || crate::cardmem::may_place(bytes),
+            || host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes),
+            || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
+        )?;
+        record_placement(&PLACEMENTS, placement);
+        if should_log_once(&PLACEMENT_LOGGED, placement) {
+            match placement {
+                Placement::CardMapped => {
+                    tracing::info!(
+                        bytes,
+                        "staging: upload arenas placed in card-mapped GPU_UPLOAD memory (said once)"
+                    );
+                }
+                Placement::UploadFallback => {
+                    tracing::info!(
+                        bytes,
+                        "staging: card-mapped upload allocation unavailable; using host UPLOAD memory (said once)"
+                    );
+                }
+                Placement::UploadOverBudget => {
+                    tracing::info!(
+                        bytes,
+                        "staging: local card memory near budget; routing upload allocation to host UPLOAD memory (said once)"
+                    );
+                }
+            }
+        }
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
@@ -311,5 +405,187 @@ mod tests {
         let _ = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         assert_eq!(staging.arenas.len(), 2);
         assert_eq!(staging.arenas[1].as_ref().unwrap().usage.sent_in, 9);
+    }
+
+    #[test]
+    fn allocate_staging_prefers_card_mapped_within_budget_and_falls_back_cleanly() {
+        let mut fallback_called = false;
+        let got = allocate_staging(
+            true,
+            || true,
+            || Some("card"),
+            || {
+                fallback_called = true;
+                Some("upload")
+            },
+        );
+        assert_eq!(got, Some(("card", Placement::CardMapped)));
+        assert!(!fallback_called);
+
+        let got = allocate_staging(true, || true, || None, || Some("upload"));
+        assert_eq!(got, Some(("upload", Placement::UploadFallback)));
+
+        let mut card_called = false;
+        let got = allocate_staging(
+            true,
+            || false,
+            || {
+                card_called = true;
+                Some("card")
+            },
+            || Some("upload"),
+        );
+        assert_eq!(got, Some(("upload", Placement::UploadOverBudget)));
+        assert!(!card_called);
+
+        let mut budget_called = false;
+        let got = allocate_staging(
+            false,
+            || {
+                budget_called = true;
+                true
+            },
+            || Some("card"),
+            || Some("upload"),
+        );
+        assert_eq!(got, Some(("upload", Placement::UploadFallback)));
+        assert!(!budget_called, "unavailable card-mapped path must not charge cardmem budget");
+    }
+
+    #[test]
+    fn staging_cut_requests_32mib_arenas_and_16mib_piece_threshold() {
+        assert_eq!(ARENA, 32 << 20);
+        assert_eq!(ARENA_PIECE_MOST, 16 << 20);
+        assert!(std::mem::align_of::<PaddedCounter>() >= 64);
+        let mut staging = Staging::new("test upload", |_, _| {});
+        let Err(arena_edge) = staging.cut(ARENA_PIECE_MOST) else {
+            panic!("empty staging must request an arena at ARENA_PIECE_MOST");
+        };
+        assert!(!arena_edge.own);
+        assert_eq!(arena_edge.bytes(), ARENA);
+
+        let Err(own_edge) = staging.cut(ARENA_PIECE_MOST + 1) else {
+            panic!("staging must request its own buffer above ARENA_PIECE_MOST");
+        };
+        assert!(own_edge.own);
+        assert_eq!(own_edge.bytes(), ARENA_PIECE_MOST + 1);
+    }
+
+    #[test]
+    #[ignore = "D3D12 RX 9070 XT benchmark: GPU_UPLOAD (ReBAR VRAM) vs UPLOAD (PCIe RAM) staging copy bandwidth"]
+    fn bench_staging_gpu_upload_vs_upload() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::Interface;
+
+        let Some(host) = host() else {
+            eprintln!("staging benchmark skipped (no D3D12 host)");
+            return;
+        };
+        if !host.card_mapped_available() {
+            eprintln!("staging benchmark skipped (GPU_UPLOAD / ReBAR unavailable)");
+            return;
+        }
+        const BYTES: u64 = 16 << 20; // 16 MiB staging copy
+        let (card_src, card_ptr) = host
+            .card_mapped_buffer(crate::hostmem::Pool::Upload, BYTES)
+            .expect("GPU_UPLOAD buffer");
+        let (pcie_src, pcie_ptr) = host
+            .upload_buffer(crate::hostmem::Pool::Upload, BYTES)
+            .expect("UPLOAD buffer");
+        let dst = host
+            .uav_buffer(crate::hostmem::Pool::Upload, BYTES)
+            .expect("DEFAULT dst buffer");
+
+        // SAFETY: both pointers are mapped for BYTES bytes.
+        unsafe {
+            std::ptr::write_bytes(card_ptr, 0x3C, BYTES as usize);
+            std::ptr::write_bytes(pcie_ptr, 0x3C, BYTES as usize);
+        }
+
+        // SAFETY: real D3D12 timestamp measurement of GPU CopyBufferRegion on RX 9070 XT.
+        unsafe {
+            let queue: ID3D12CommandQueue = host
+                .device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let freq = queue.GetTimestampFrequency().unwrap();
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            let mut qheap: Option<ID3D12QueryHeap> = None;
+            host.device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: 4,
+                        NodeMask: 0,
+                    },
+                    &mut qheap,
+                )
+                .unwrap();
+            let qheap = qheap.unwrap();
+            let ts_buf = host.read_back_buffer(crate::hostmem::Pool::Upload, 256).unwrap();
+            let mut ts_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+            ts_buf.Map(0, None, Some(&mut ts_ptr)).unwrap();
+
+            let alloc: ID3D12CommandAllocator = host
+                .device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .unwrap();
+            let list: ID3D12GraphicsCommandList = host
+                .device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .unwrap();
+
+            const REPS: usize = 8;
+            list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            for _ in 0..REPS {
+                list.CopyBufferRegion(&dst, 0, &pcie_src, 0, BYTES);
+            }
+            list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+
+            list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 2);
+            for _ in 0..REPS {
+                list.CopyBufferRegion(&dst, 0, &card_src, 0, BYTES);
+            }
+            list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 3);
+            list.ResolveQueryData(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, &ts_buf, 0);
+            list.Close().unwrap();
+
+            let cl: ID3D12CommandList = list.cast().unwrap();
+            let mut pcie_samples = Vec::new();
+            let mut card_samples = Vec::new();
+            let mut fence_val = 0u64;
+            for iter in 0..8 {
+                queue.ExecuteCommandLists(&[Some(cl.clone())]);
+                fence_val += 1;
+                queue.Signal(&fence, fence_val).unwrap();
+                fence.SetEventOnCompletion(fence_val, event).unwrap();
+                assert_eq!(WaitForSingleObject(event, INFINITE), windows::Win32::Foundation::WAIT_OBJECT_0);
+                let ts = std::slice::from_raw_parts(ts_ptr.cast::<u64>(), 4);
+                let pcie_us = ts[1].saturating_sub(ts[0]) as f64 * 1e6 / freq as f64;
+                let card_us = ts[3].saturating_sub(ts[2]) as f64 * 1e6 / freq as f64;
+                if iter >= 2 {
+                    pcie_samples.push(pcie_us);
+                    card_samples.push(card_us);
+                }
+            }
+            ts_buf.Unmap(0, None);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            pcie_samples.sort_by(f64::total_cmp);
+            card_samples.sort_by(f64::total_cmp);
+            let pcie_med = pcie_samples[pcie_samples.len() / 2];
+            let card_med = card_samples[card_samples.len() / 2];
+            let total_gb = (BYTES as f64 * REPS as f64) / (1024.0 * 1024.0 * 1024.0);
+            let pcie_gbs = total_gb / (pcie_med * 1e-6);
+            let card_gbs = total_gb / (card_med * 1e-6);
+            eprintln!(
+                "staging GPU CopyBufferRegion ({REPS}x16 MiB = 128 MiB on RX 9070 XT): UPLOAD(PCIe)={pcie_med:.1} us ({pcie_gbs:.1} GB/s) vs GPU_UPLOAD(ReBAR VRAM)={card_med:.1} us ({card_gbs:.1} GB/s), speedup={:.2}x",
+                pcie_med / card_med.max(0.01),
+            );
+        }
     }
 }

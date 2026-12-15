@@ -19,6 +19,8 @@ use crate::host::host;
 mod stripes;
 use stripes::Stripes;
 
+pub(super) const KEPT_STRIPES: usize = 64;
+
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
 
@@ -306,7 +308,7 @@ pub(crate) struct HostHeap {
 /// no record has (generation 0, which no record of a table entry carries
 /// and no record of another kind can: their generations carry the kind's
 /// bits), and not 0, which is a slot that shows nothing.
-const REMADE_AWAY: u64 = u32::MAX as u64;
+pub(super) const REMADE_AWAY: u64 = u32::MAX as u64;
 
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1586,6 +1588,65 @@ impl HostHeap {
             }
         }
         self.keep(index, None);
+    }
+
+    /// Incrementally reclaims standing title slots in stripe `stripe_idx` (out of
+    /// [`KEPT_STRIPES`]) whose `VIEWS` table entry has already ended via
+    /// [`super::forget`]. Scans [`Self::kept_raw`] lock-free so empty slots never
+    /// take a mutex, rejects still-live entries via the lock-free view mirror,
+    /// and acquires the slot's `made_locks` stripe only for confirmed stale
+    /// candidates before calling [`Self::unmake`] + [`Self::note_buffer`].
+    /// Adapted from `Androtim/MiniXS#695` (GPL-3.0-or-later).
+    pub(crate) fn sweep_stale_kept_stripe(&self, stripe_idx: usize, handle: impl Fn(u32) -> u64) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sampler || self.count == 0 || stripe_idx >= KEPT_STRIPES {
+            return 0;
+        }
+        let count = (self.count as usize).min(self.kept_raw.len()).min(self.made.len());
+        let chunk = count.div_ceil(KEPT_STRIPES);
+        let start = stripe_idx.saturating_mul(chunk).min(count);
+        let end = start.saturating_add(chunk).min(count);
+        let mut candidates = Vec::new();
+        for index in start..end {
+            if self.kept_raw[index].load(Relaxed) == 0 {
+                continue;
+            }
+            let key = self.made[index].load(Relaxed);
+            if super::is_table_entry_key(key) {
+                candidates.push((index as u32, key));
+            }
+        }
+        if candidates.is_empty() {
+            return 0;
+        }
+        super::filter_ended_table_entries(&mut candidates);
+        if candidates.is_empty() {
+            return 0;
+        }
+        let mut reclaimed = 0usize;
+        for (index, expected_key) in candidates {
+            let _stripe = self.made_locks[self.stripes.at(index)].0.lock();
+            if self.made[index as usize].load(Relaxed) != expected_key {
+                continue;
+            }
+            let slot_handle = handle(index);
+            let [tag, i, generation] = super::read_record::<3>(slot_handle);
+            // If the title already wrote a new live view into this slot before
+            // mirroring caught up, leave it untouched.
+            if tag == VIEW_TAG && view_at(i, generation).is_some() {
+                continue;
+            }
+            // Keep slots still tracked by the texture registry, mip-swap holds,
+            // or `slotfree` / `texevents` freed-slot holds for in-flight lists.
+            if !crate::texevents::linger_over(slot_handle) {
+                continue;
+            }
+            self.unmake(index);
+            self.note_buffer(index, None);
+            crate::texevents::not_shown(slot_handle);
+            reclaimed += 1;
+        }
+        reclaimed
     }
 
     /// The title slots that hold buffer views.
