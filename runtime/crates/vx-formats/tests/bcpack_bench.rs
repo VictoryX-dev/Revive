@@ -157,7 +157,7 @@ struct SimLane {
 }
 
 impl SimLane {
-    fn step(&mut self, et: &EncTables) {
+    fn step(&mut self, et: &EncTables, draining: bool) {
         if self.phase != 3 {
             let Some(b) = self.latch.take() else { return };
             self.need = true;
@@ -186,14 +186,19 @@ impl SimLane {
             return;
         }
         let mut x = self.x;
-        if x < LOW
+        let consumed = if x < LOW
             && let Some(b) = self.latch.take()
         {
             self.left = self.left.wrapping_sub(1);
             x = x << 8 | u32::from(b);
-        }
+            true
+        } else {
+            false
+        };
         self.need = self.left != 0 && self.latch.is_none();
-        if x > LOW {
+        if draining {
+            self.x = x;
+        } else if x > LOW {
             let m = usize::from(self.model);
             let slot = x & 0xffff;
             let mut b = 0usize;
@@ -210,7 +215,7 @@ impl SimLane {
             };
             self.x = (x >> 16).wrapping_mul(f).wrapping_add(rem);
             self.out = Some(sym as u8);
-        } else if self.left != 0 {
+        } else if self.left != 0 || (consumed && x < LOW) {
             self.x = x;
         } else {
             self.phase = 0;
@@ -273,10 +278,7 @@ fn synthesize_stream(et: &EncTables, bc: u8, blocks: usize, seed: u64) -> Vec<u8
     let mut lane_bytes: Vec<Vec<u8>> = Vec::with_capacity(n_lanes);
     for j in 0..n_lanes {
         let mut bytes = Vec::new();
-        let mut syms = lane_syms[j].clone();
-        // Append one trailing symbol so finished lanes produce an output and
-        // enter `waiting` instead of consuming ROUND_BYTES and starving higher lanes.
-        syms.push(0);
+        let syms = &lane_syms[j];
         let mut at = 0usize;
         let mut frag_idx = 0usize;
         while at < syms.len() {
@@ -308,6 +310,7 @@ fn synthesize_stream(et: &EncTables, bc: u8, blocks: usize, seed: u64) -> Vec<u8
     let (mut pos, mut done) = (0usize, 0u32);
     let mut rounds = 0usize;
     while pos < syms_per_lane {
+        let last = pos + 1 == syms_per_lane;
         rounds += 1;
         assert!(
             rounds < syms_per_lane * 64 + 1000,
@@ -318,7 +321,7 @@ fn synthesize_stream(et: &EncTables, bc: u8, blocks: usize, seed: u64) -> Vec<u8
             let bit = 1u32 << j;
             let before = taken;
             if !lanes[j].stalled {
-                lanes[j].step(et);
+                lanes[j].step(et, last && done & bit != 0);
             }
             let waiting = lanes[j].out.is_some() && done & bit != 0;
             if lanes[j].need && !waiting && taken < ROUND_BYTES && lane_pos[j] < lane_bytes[j].len()
@@ -340,7 +343,7 @@ fn synthesize_stream(et: &EncTables, bc: u8, blocks: usize, seed: u64) -> Vec<u8
                 done |= bit;
             }
         }
-        if done == full {
+        if done == full && (!last || lanes[..n_lanes].iter().all(|l| l.left == 0)) {
             pos += 1;
             done = 0;
         }

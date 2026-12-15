@@ -1938,7 +1938,13 @@ impl Store {
             return;
         };
         let cap = kept_cap();
-        self.limit = kept_limit(Some(f.target()), cap.explicit, cap.ceiling);
+        // Level-4 over-budget pressure (`skuza-oss/vodka` `60e4ffd` #1905/#1377):
+        // drop all unpinned kept textures immediately unless explicitly overridden.
+        self.limit = if f.over_budget() && cap.explicit.is_none() {
+            0
+        } else {
+            kept_limit(Some(f.target()), cap.explicit, cap.ceiling)
+        };
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());

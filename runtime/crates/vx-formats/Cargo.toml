@@ -12,6 +12,7 @@ default = ["deflate"]
 deflate = ["dep:libdeflate-sys"]
 
 [dependencies]
+fast-bcpack.workspace = true
 libdeflate-sys = { version = "1.25", default-features = false, optional = true }
 
 [dev-dependencies]

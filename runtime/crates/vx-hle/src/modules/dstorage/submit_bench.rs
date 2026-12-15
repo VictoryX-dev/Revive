@@ -18,11 +18,12 @@ fn benchmark_submit_capacity_with_real_commands() {
             for n in 0..batch {
                 let mut lanes = scheduler.lock();
                 let lane = lanes.lanes.get_mut(&1).unwrap();
-                let capacity = lane.unsubmitted.capacity();
+                let mut unsubmitted = lane.unsubmitted.lock().unwrap();
+                let capacity = unsubmitted.commands.capacity();
                 let mut request = test_req(64 << 10, 0);
                 request.tag = black_box((round * batch + n) as u64);
-                lane.unsubmitted.push(Command::Read(QueuedRequest::new(request), None));
-                if round >= 10 && lane.unsubmitted.capacity() != capacity {
+                unsubmitted.commands.push(Command::Read(QueuedRequest::new(request), None));
+                if round >= 10 && unsubmitted.commands.capacity() != capacity {
                     growth += 1;
                 }
             }
@@ -32,7 +33,7 @@ fn benchmark_submit_capacity_with_real_commands() {
             lanes.submit(1);
             let submit = begin.elapsed().as_nanos();
             let lane = &lanes.lanes[&1];
-            retained = lane.unsubmitted.capacity();
+            retained = lane.unsubmitted.lock().unwrap().commands.capacity();
             assert_eq!(lane.reads.len(), batch);
             let duration = held.elapsed().as_nanos();
             drop(lanes);
