@@ -1036,20 +1036,43 @@ pub fn clear_background_thread() {
     clear_cpu_sets(current_thread());
 }
 
+const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+/// Applies process power-throttling opt-outs: when `keep_ecoqos` is set
+/// (`VICTORYX_ECOQOS=1`), leaves execution speed to Windows while still
+/// requesting `IGNORE_TIMER_RESOLUTION` so the 5.3 ms audio mixer's 1 ms
+/// timers are never throttled; otherwise requests both in one call and falls
+/// back to applying each flag independently if older Windows rejects the
+/// combined mask (adapted from `skuza-oss/vodka` `4d323f0`, GPL-3.0-or-later).
+fn configure_throttling(keep_ecoqos: bool, mut apply: impl FnMut(u32) -> bool) {
+    let speed = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    let timer = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    if keep_ecoqos {
+        apply(timer);
+    } else if !apply(speed | timer) {
+        // If the combined update is rejected, apply each opt-out independently
+        // so the 1 ms mixer timer opt-out is never dropped silently.
+        apply(speed);
+        apply(timer);
+    }
+}
+
 /// Opts the process out of Windows 11 EcoQoS / Efficiency Mode power
-/// throttling (`ProcessPowerThrottling`) so background scheduling heuristics do
-/// not park title or streaming threads onto low-power states.
-/// Set `VICTORYX_ECOQOS=1` to keep the Windows default.
+/// throttling and timer-resolution throttling (`ProcessPowerThrottling`) so
+/// background scheduling heuristics do not park title/streaming threads or
+/// throttle the audio mixer's 1 ms timers.
+/// Set `VICTORYX_ECOQOS=1` to keep Windows EcoQoS while retaining timer opt-out.
 pub fn opt_out_ecoqos() {
-    if std::env::var("VICTORYX_ECOQOS")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-    {
-        tracing::info!("power throttling: EcoQoS opt-out disabled (VICTORYX_ECOQOS=1)");
-        return;
+    let keep_ecoqos = std::env::var("VICTORYX_ECOQOS")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+    if keep_ecoqos {
+        tracing::info!(
+            "power throttling: EcoQoS opt-out disabled (VICTORYX_ECOQOS=1); keeping mixer timer resolution opt-out"
+        );
     }
     const PROCESS_POWER_THROTTLING: i32 = 4;
     const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
-    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
     #[repr(C)]
     struct PowerThrottlingState {
         version: u32,
@@ -1060,24 +1083,36 @@ pub fn opt_out_ecoqos() {
     let Some(proc_fn) = try_host_proc(b"kernel32.dll\0", b"SetProcessInformation\0") else {
         return;
     };
-    let state = PowerThrottlingState {
-        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        state_mask: 0,
-    };
-    // SAFETY: standard Win32 `SetProcessInformation(ProcessPowerThrottling)`
-    // call with the pseudo-handle for the current process (-1).
-    let ok = unsafe {
-        let set_info = std::mem::transmute::<*const c_void, SetProcessInformationFn>(proc_fn);
-        set_info(
+    // SAFETY: `SetProcessInformation` exported by `kernel32.dll` matches this ABI.
+    let set_info = unsafe { std::mem::transmute::<*const c_void, SetProcessInformationFn>(proc_fn) };
+    let mut applied = 0u32;
+    configure_throttling(keep_ecoqos, |mask| {
+        let state = PowerThrottlingState {
+            version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            control_mask: mask,
+            state_mask: 0,
+        };
+        // SAFETY: standard Win32 `SetProcessInformation(ProcessPowerThrottling)`
+        // call with the pseudo-handle for the current process (-1).
+        let ok = set_info(
             (-1isize) as *mut c_void,
             PROCESS_POWER_THROTTLING,
             (&raw const state).cast(),
             size_of::<PowerThrottlingState>() as u32,
-        )
-    };
-    if ok != 0 {
-        tracing::info!("power throttling: EcoQoS disabled for process (VICTORYX_ECOQOS=1 keeps Windows default)");
+        ) != 0;
+        if ok {
+            applied |= mask;
+        } else {
+            let error = std::io::Error::last_os_error();
+            tracing::debug!(mask, %error, "power throttling: could not apply opt-out mask");
+        }
+        ok
+    });
+    if applied != 0 && !keep_ecoqos {
+        tracing::info!(
+            mask = applied,
+            "power throttling: EcoQoS and timer-throttling disabled for process (VICTORYX_ECOQOS=1 keeps Windows EcoQoS)"
+        );
     }
 }
 
@@ -1655,6 +1690,24 @@ mod tests {
         assert_eq!(super::preload_cores(&cores[..1], &[a, b]), None);
         assert_eq!(super::preload_cores(&[(0, FIRST | SECOND)], &[a, b]), None);
         assert_eq!(super::preload_cores(&[(0, FIRST), (0, SECOND), (0, 1)], &[a, b]), None);
+    }
+
+    #[test]
+    fn ecoqos_opt_out_preserves_timers_and_handles_older_windows() {
+        let speed = super::PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        let timer = super::PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        let masks = |keep_ecoqos, success| {
+            let mut calls = Vec::new();
+            super::configure_throttling(keep_ecoqos, |mask| {
+                calls.push(mask);
+                success
+            });
+            calls
+        };
+        assert_eq!(masks(false, true), [speed | timer]);
+        assert_eq!(masks(false, false), [speed | timer, speed, timer]);
+        assert_eq!(masks(true, true), [timer]);
+        assert_eq!(masks(true, false), [timer]);
     }
 
     #[cfg(target_arch = "x86_64")]
