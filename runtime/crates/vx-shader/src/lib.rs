@@ -24,6 +24,38 @@ pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };
 
+/// Pipeline workers catch translation panics and reuse the thread. Restore
+/// each temporary mode on unwind too, before another shader can inherit it.
+/// Adapted from hodenbaer #1505 (`bbc49597`) via `skuza-oss/vodka` (GPL-3.0-or-later).
+pub(crate) fn with_translation_setting<T: Copy + 'static, R>(
+    key: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+    value: T,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore<'a, T: Copy>(&'a std::cell::Cell<T>, T);
+    impl<T: Copy> Drop for Restore<'_, T> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    key.with(|cell| {
+        let _restore = Restore(cell, cell.replace(value));
+        f()
+    })
+}
+
+/// Keep the paired-code allocator fallback and the paired shadow routes
+/// independently reversible via `VICTORYX_PAIRED_SHADOWS=0` (adapted from
+/// `skuza-oss/vodka` `60e4ffd`, GPL-3.0-or-later).
+pub(crate) fn paired_shadows() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("VICTORYX_PAIRED_SHADOWS")
+            .is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+    })
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {
     #[error("not a DXBC container")]
@@ -103,6 +135,7 @@ pub const SWITCHES: &[&str] = &[
     "VICTORYX_CLASSIFIER_UINT",
     "VICTORYX_COHERENT_VIEWS",
     "VICTORYX_DEFER_DISCARDS",
+    "VICTORYX_EARLY_DEPTH_RECOVER",
     "VICTORYX_F16_CARRY_FREE",
     "VICTORYX_HEAP_FIRST_LANE",
     "VICTORYX_HOST_NATIVE_F16",
@@ -115,6 +148,7 @@ pub const SWITCHES: &[&str] = &[
     "VICTORYX_MESH_EDGE_FLAGS",
     "VICTORYX_MESH_EXACT",
     "VICTORYX_NATIVE_AMD",
+    "VICTORYX_PAIRED_SHADOWS",
     "VICTORYX_REPEATED_TESTS",
     "VICTORYX_SHADER_LOOP_LIMIT",
     "VICTORYX_SHADER_OPT",

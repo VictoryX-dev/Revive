@@ -210,3 +210,159 @@ fn alike(a: &Shape, b: &Shape) -> bool {
         && a.wave == b.wave
         && b.dominated
 }
+
+// Regression coverage for hodenbaer #1505 (`bbc49597`) via `skuza-oss/vodka` (GPL-3.0-or-later).
+#[cfg(all(test, panic = "unwind"))]
+mod worker_unwind {
+    use super::{MeshExact, meshexact};
+    use std::panic::{catch_unwind, panic_any};
+
+    #[test]
+    fn failed_exact_lowering_restores_verify_then_releases_the_override() {
+        assert!(!meshexact::forced());
+        meshexact::with_mode(MeshExact::Verify, || {
+            let failed = catch_unwind(|| {
+                meshexact::with_mode(MeshExact::Live, || panic_any(meshexact::mesh_exact()))
+            })
+            .unwrap_err();
+            assert_eq!(failed.downcast_ref(), Some(&MeshExact::Live));
+            assert!(meshexact::forced());
+            assert_eq!(meshexact::mesh_exact(), MeshExact::Verify);
+        });
+        assert!(!meshexact::forced());
+
+        let failed = catch_unwind(|| {
+            meshexact::with_mode(MeshExact::Verify, || panic_any(meshexact::forced()))
+        })
+        .unwrap_err();
+        assert_eq!(failed.downcast_ref(), Some(&true));
+        assert!(!meshexact::forced());
+    }
+}
+
+#[cfg(test)]
+mod wave32_multi_wave_tests {
+    use super::{MeshExact, Parts, meshexact};
+    use crate::native::{HwStage, MeshIo, NativeProgram, RootParam, RootType, StageIo};
+
+    fn lower_multi_wave_mesh(threads: u32, prologue: &[u32]) -> (Option<&'static str>, Vec<String>, Vec<u8>) {
+        const fn sop2(op: u32, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+            0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+        }
+        let mut w = prologue.to_vec();
+        // s12 = s11 << 12 (s_lshl_b32 = 0x1E; inline const 12 = 140)
+        w.push(sop2(0x1E, 12, 11, 140));
+        // m0 (124) = s10 | s12 (s_or_b32 = 0x10)
+        w.push(sop2(0x10, 124, 10, 12));
+        // s_cmp_eq_u32 (SOPC 0x06) s8, 0 -> s_cbranch_scc0 +1 -> s_sendmsg(9) -> s_endpgm
+        w.push(0xBF00_0000 | (0x06 << 16) | (128 << 8) | 8);
+        w.push(0xBF84_0001);
+        w.push(0xBF90_0009);
+        w.push(0xBF81_0000);
+        let code: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Ms(MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads,
+                max_vertices: 64,
+                max_primitives: 64,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code,
+        };
+        let p = crate::ir::build(&native.code, true, 8).expect("ir::build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let io = crate::io::raise(&p, &native).expect("io::raise");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            res: &res,
+            io: &io,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: threads,
+        };
+        let lowered = crate::with_translation_setting(
+            &super::super::TEST_HOST_WAVE32,
+            Some(true),
+            || meshexact::with_mode(MeshExact::Live, || super::super::lower(&parts).expect("lower")),
+        );
+        let ops: Vec<String> = crate::emit::lower::int_image_load_tests::dxil_names(&lowered.dxil)
+            .into_iter()
+            .filter_map(|n| n.strip_prefix("dx.op.").map(str::to_string))
+            .collect();
+        (lowered.mesh_class, ops, lowered.dxil)
+    }
+
+    /// Regression coverage for multi-wave Wave32 mesh shaders (DirectX-Specs `SetMeshOutputCounts`
+    /// threadgroup-uniformity requirement):
+    /// - When vertex/primitive counts depend on wave-local/per-thread values (`v_readfirstlane_b32(v0)`
+    ///   or `s3`), a 64-thread (`2 x Wave32`) mesh shader MUST broadcast thread 0's counts through
+    ///   LDS + `dx.op.barrier` before `dx.op.setMeshOutputCounts` (`exact (broadcast)`).
+    /// - When counts are provably threadgroup-uniform (user SGPR root constants `s8`/`s9`),
+    ///   no extra LDS broadcast barrier is emitted (`exact`).
+    #[test]
+    fn wave32_multi_wave_meshexact_broadcasts_non_uniform_counts_and_skips_barrier_when_uniform() {
+        const fn v_readfirstlane_b32(sdst: u32, vsrc: u32) -> u32 {
+            0x7E00_0000 | (sdst << 17) | (0x002 << 9) | (256 + vsrc)
+        }
+
+        // Non-uniform: s10 = v_readfirstlane_b32(v0 = tid), s11 = s9 (root constant).
+        let (class_div, ops_div, mut dxil_div) = lower_multi_wave_mesh(
+            64,
+            &[v_readfirstlane_b32(10, 0), 0xBE80_0300 | (11 << 16) | 9],
+        );
+        assert_eq!(class_div, Some("exact (broadcast)"));
+        assert!(
+            ops_div.iter().any(|op| op == "setMeshOutputCounts"),
+            "missing setMeshOutputCounts: {ops_div:?}"
+        );
+        assert!(
+            ops_div.iter().any(|op| op == "barrier"),
+            "non-uniform multi-wave Wave32 mesh shader must emit LDS broadcast barrier: {ops_div:?}"
+        );
+
+        // Uniform: s10 = s8 (root constant), s11 = s9 (root constant).
+        let (class_uni, ops_uni, mut dxil_uni) = lower_multi_wave_mesh(
+            64,
+            &[0xBE80_0300 | (10 << 16) | 8, 0xBE80_0300 | (11 << 16) | 9],
+        );
+        assert_eq!(class_uni, Some("exact"));
+        assert!(
+            ops_uni.iter().any(|op| op == "setMeshOutputCounts"),
+            "missing setMeshOutputCounts: {ops_uni:?}"
+        );
+        assert!(
+            !ops_uni.iter().any(|op| op == "barrier"),
+            "uniform multi-wave Wave32 mesh shader should not emit a broadcast barrier: {ops_uni:?}"
+        );
+
+        #[cfg(windows)]
+        {
+            let explicit = crate::emit::validator::Validator::default_path();
+            if let Ok(mut v) = crate::emit::validator::Validator::load(explicit.as_deref()) {
+                v.validate(&mut dxil_div).expect("validate non-uniform broadcast mesh shader");
+                v.validate(&mut dxil_uni).expect("validate uniform direct mesh shader");
+            }
+        }
+        let _ = (&dxil_div, &dxil_uni);
+    }
+}

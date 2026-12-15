@@ -134,8 +134,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let clamp_tmin = !matches!(site.tmin, Tmin::Const(f) if f.to_bits() == 0);
         let (valid, tmin) = emit_ray_valid(&mut self.s, c, tmin, clamp_tmin, tmax, origin, direction);
-        let opaque_only = (site.flags & (RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_NON_OPAQUE)) != 0
-            && (site.flags & RAY_FLAG_FORCE_NON_OPAQUE) == 0;
+        let opaque_only = opaque_straight_line(site.flags);
         let (trace, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
@@ -598,6 +597,14 @@ fn emit_ray_valid(
     (valid, clamped_tmin)
 }
 
+/// Whether static ray flags guarantee an opaque-only triangle query (never
+/// yields candidates when paired with `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`),
+/// allowing a single straight-line `rayQuery_Proceed` without a loop back-edge.
+fn opaque_straight_line(flags: u32) -> bool {
+    (flags & (RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_NON_OPAQUE)) != 0
+        && (flags & RAY_FLAG_FORCE_NON_OPAQUE) == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,5 +704,16 @@ mod tests {
             }
             let _ = shader;
         }
+    }
+
+    #[test]
+    fn opaque_straight_line_requires_opaque_or_cull_non_opaque_without_force_non_opaque() {
+        assert!(opaque_straight_line(RAY_FLAG_FORCE_OPAQUE));
+        assert!(opaque_straight_line(RAY_FLAG_CULL_NON_OPAQUE));
+        assert!(opaque_straight_line(RAY_FLAG_FORCE_OPAQUE | 0x04));
+        assert!(!opaque_straight_line(0));
+        assert!(!opaque_straight_line(RAY_FLAG_FORCE_NON_OPAQUE));
+        assert!(!opaque_straight_line(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_FORCE_NON_OPAQUE));
+        assert!(!opaque_straight_line(RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_FORCE_NON_OPAQUE));
     }
 }

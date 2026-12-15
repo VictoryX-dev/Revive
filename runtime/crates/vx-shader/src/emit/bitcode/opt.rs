@@ -131,6 +131,8 @@ const NON_UNIFORM_INDEX: u8 = 2;
 pub(crate) struct Usage {
     /// A wave or quad operation.
     pub wave_ops: bool,
+    /// A rasterizer ordered view.
+    pub rovs: bool,
     /// A 64-bit integer, as a result or an operand.
     pub int64: bool,
     /// A native 16-bit value (`half` or `i16`), as a result or an operand.
@@ -143,6 +145,10 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// A `dx.op.discard` call.
+    pub discard: bool,
+    /// A UAV store, atomic, or counter update.
+    pub uav_writes: bool,
 }
 
 const EMPTY_SLOT: u32 = u32::MAX;
@@ -376,6 +382,9 @@ enum UsageCall {
     Other,
     Wave,
     Heap,
+    Annotate,
+    Discard,
+    UavWrite,
     Atomic64,
     TypedLoad,
 }
@@ -388,6 +397,17 @@ struct Tree {
     idom: Vec<usize>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+}
+
+/// Candidate `dx.op.rawBufferLoad.{i32,f32}` for same-block coalescing.
+struct RawRead {
+    inst: u32,
+    func: u32,
+    handle: V,
+    align: V,
+    terms: Vec<V>,
+    offset: u32,
+    width: u32,
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -582,8 +602,14 @@ impl Module {
         if passes & JUMPS != 0 {
             self.forward();
         }
+        if passes & LOADS != 0 {
+            self.coalesce_raw_reads();
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
+            if passes & LOADS != 0 {
+                self.narrow_raw_loads();
+            }
             if self.fast_fp && self.allow_fmad_contract && self.contract_non_strict_fmad() {
                 self.drop_dead();
             }
@@ -2170,6 +2196,297 @@ impl Module {
         self.unsigned_max(v, 32, u32::from(depth)).min(u64::from(u32::MAX)) as u32
     }
 
+    fn umin_limit(&self, op: &Op) -> Option<(V, u64)> {
+        let (a, b) = self.binary_i32_operands(op, 40)?;
+        self.int_k(b)
+            .map(|(_, limit)| (a, limit))
+            .or_else(|| self.int_k(a).map(|(_, limit)| (b, limit)))
+    }
+
+    fn nonwrapping_max_sum(&self, op: &Op) -> Option<V> {
+        let (a, b) = self.binary_i32_operands(op, 39)?;
+        for (sum, term) in [(a, b), (b, a)] {
+            if let Some(&Op::Bin(Bin::Add, x, y, 0)) = self.op_of(sum)
+                && (term == x || term == y)
+                && self.add_cannot_wrap(x, y, 32, 8)
+            {
+                return Some(sum);
+            }
+        }
+        None
+    }
+
+    /// Split a 32-bit byte address into shared dynamic terms and a literal
+    /// displacement. Only flattens an addition after proving it cannot wrap
+    /// around 2^32, and an OR after proving its literal sets only bits that are
+    /// zero in the base. Adapted from `skuza-oss/vodka` (`60e4ffd`, GPL-3.0-or-later).
+    fn split_byte_address(&self, at: V, depth: u32, terms: &mut Vec<V>, offset: &mut u32) {
+        if let Some((32, k)) = self.int_k(at) {
+            *offset = offset.wrapping_add(k as u32);
+            return;
+        }
+        if depth != 0
+            && let Some(op) = self.op_of(at)
+        {
+            let next = depth - 1;
+            if let Some((x, limit)) = self.umin_limit(op)
+                && self.unsigned_max(x, 32, 8) <= limit
+            {
+                return self.split_byte_address(x, next, terms, offset);
+            }
+            if let Some(sum) = self.nonwrapping_max_sum(op) {
+                return self.split_byte_address(sum, next, terms, offset);
+            }
+            if let Op::Select(c, _, sum) = *op
+                && let Some(&Op::Cmp(pred::IULT, checked_sum, base)) = self.op_of(c)
+                && sum == checked_sum
+                && let Some(&Op::Bin(Bin::Add, a, b, 0)) = self.op_of(sum)
+                && (base == a || base == b)
+                && self.add_cannot_wrap(a, b, 32, 8)
+            {
+                return self.split_byte_address(sum, next, terms, offset);
+            }
+            if let Op::Bin(Bin::Add, a, b, 0) = *op
+                && self.add_cannot_wrap(a, b, 32, 8)
+            {
+                self.split_byte_address(a, next, terms, offset);
+                return self.split_byte_address(b, next, terms, offset);
+            }
+            if let Op::Bin(Bin::Or, a, b, 0) = *op {
+                for (base, literal) in [(a, b), (b, a)] {
+                    if let Some((32, k)) = self.int_k(literal)
+                        && k > 0
+                        && self.low_bits_zero(base, u64::BITS - k.leading_zeros(), 6)
+                    {
+                        *offset = offset.wrapping_add(k as u32);
+                        return self.split_byte_address(base, next, terms, offset);
+                    }
+                }
+            }
+        }
+        terms.push(at);
+    }
+
+    fn raw_read_args(&self, v: V) -> Option<(u32, &[V], u32)> {
+        let Op::Call(f, args) = self.op_of(v)? else {
+            return None;
+        };
+        if !matches!(
+            self.funcs[*f as usize].name.as_str(),
+            "dx.op.rawBufferLoad.i32" | "dx.op.rawBufferLoad.f32"
+        ) {
+            return None;
+        }
+        let [_, _, at, element, mask, align] = args[..] else {
+            return None;
+        };
+        // Raw, byte-addressed loads only. Structured accesses have different
+        // bounds, including the stride of the individual record.
+        if !self.undef_value(element)
+            || self.undef_value(at)
+            || !self
+                .int_k(align)
+                .is_some_and(|(bits, k)| bits == 32 && k >= 4)
+        {
+            return None;
+        }
+        let width = match self.int_k(mask) {
+            Some((8, 1)) => 1,
+            Some((8, 3)) => 2,
+            Some((8, 7)) => 3,
+            Some((8, 15)) => 4,
+            _ => return None,
+        };
+        Some((*f, args, width))
+    }
+
+    fn raw_read(&self, i: u32) -> Option<RawRead> {
+        let (func, args, width) = self.raw_read_args(V::Inst(i))?;
+        if width == 4 {
+            return None;
+        }
+        let [_, handle, at, _, _, align] = args[..] else {
+            unreachable!()
+        };
+        let mut terms = Vec::new();
+        let mut offset = 0u32;
+        self.split_byte_address(at, 6, &mut terms, &mut offset);
+        terms.sort_unstable();
+        if terms.is_empty() && !offset.is_multiple_of(4) {
+            return None;
+        }
+        Some(RawRead {
+            inst: i,
+            func,
+            handle,
+            align,
+            terms,
+            offset,
+            width,
+        })
+    }
+
+    /// Coalesce adjacent wrap-safe `dx.op.rawBufferLoad.{i32,f32}` calls within
+    /// a block (while no write or barrier intervenes) into a single wide masked
+    /// load (2..=4 dwords), keeping the original value extracts in place with
+    /// updated lane numbers. Status (lane 4) or aggregate uses prevent merging.
+    /// Adapted from `skuza-oss/vodka` (`60e4ffd`, GPL-3.0-or-later).
+    fn coalesce_raw_reads(&mut self) {
+        let effects = self.effects();
+        let mut unmergeable = vec![false; self.insts.len()];
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                let op = &self.insts[i as usize].op;
+                if let Op::Extract(v, lane @ 0..=3) = *op
+                    && self
+                        .raw_read_args(v)
+                        .is_some_and(|(_, _, width)| lane < width)
+                {
+                    continue;
+                }
+                for_each_operand(op, |v| {
+                    if let V::Inst(i) = v {
+                        unmergeable[i as usize] = true;
+                    }
+                });
+            }
+        }
+        let mut lanes = vec![None; self.insts.len()];
+        let mut pending = Vec::<RawRead>::with_capacity(4);
+        let mut width = 0u32;
+        for b in 0..self.blocks.len() {
+            for n in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[n];
+                if let Some(read) = self.raw_read(i) {
+                    if pending.first().is_some_and(|first| {
+                        first.func != read.func
+                            || first.handle != read.handle
+                            || first.align != read.align
+                            || first.terms != read.terms
+                            || first.offset.checked_add(4 * width) != Some(read.offset)
+                            || read.width + width > 4
+                    }) || unmergeable[i as usize]
+                    {
+                        self.widen_raw_reads(&mut pending, &mut lanes);
+                        width = 0;
+                    }
+                    if !unmergeable[i as usize] {
+                        width += read.width;
+                        pending.push(read);
+                        if width == 4 {
+                            self.widen_raw_reads(&mut pending, &mut lanes);
+                            width = 0;
+                        }
+                    }
+                } else if self.class(&effects, i) == Effect::Writes {
+                    // Even an SRV may alias a writable view. Stop at writes
+                    // and barriers without needing an alias analysis.
+                    self.widen_raw_reads(&mut pending, &mut lanes);
+                    width = 0;
+                }
+            }
+            self.widen_raw_reads(&mut pending, &mut lanes);
+            width = 0;
+        }
+        if lanes.iter().all(Option::is_none) {
+            return;
+        }
+        for blk in &mut self.blocks {
+            blk.body.retain(|&i| lanes[i as usize].is_none());
+            for &i in &blk.body {
+                if let Op::Extract(V::Inst(r), lane) = &mut self.insts[i as usize].op
+                    && let Some((first, component)) = lanes[*r as usize]
+                {
+                    *r = first;
+                    *lane += component;
+                }
+            }
+        }
+    }
+
+    fn widen_raw_reads(&mut self, pending: &mut Vec<RawRead>, lanes: &mut [Option<(u32, u32)>]) {
+        if let [first, later @ ..] = pending.as_slice()
+            && !later.is_empty()
+        {
+            let mut width = first.width;
+            for read in later {
+                lanes[read.inst as usize] = Some((first.inst, width));
+                width += read.width;
+            }
+            let mask = self.i8(((1u32 << width) - 1) as u8);
+            let Op::Call(_, args) = &mut self.insts[first.inst as usize].op else {
+                unreachable!()
+            };
+            args[4] = mask;
+        }
+        pending.clear();
+    }
+
+    /// Shrinks trailing unused lanes of `dx.op.rawBufferLoad.{i32,f32}` masks
+    /// after DCE while keeping the starting byte offset and leading lanes intact
+    /// (never advances the starting offset, avoiding RTX 50 Blackwell driver
+    /// bugs on shifted single-lane loads). Adapted from `skuza-oss/vodka`
+    /// (`60e4ffd`, GPL-3.0-or-later).
+    fn narrow_raw_loads(&mut self) {
+        let reached = self.reached();
+        // Bitmask of extracted lanes 0..=3; `0xFF` means a non-extract or status (lane 4) use.
+        let mut used_lanes = vec![0u8; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &p in &blk.phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        used_lanes[src as usize] = 0xFF;
+                    }
+                });
+            }
+            for &id in &blk.body {
+                if let Op::Extract(V::Inst(src), lane) = self.insts[id as usize].op {
+                    if lane <= 3 {
+                        if used_lanes[src as usize] != 0xFF {
+                            used_lanes[src as usize] |= 1u8 << lane;
+                        }
+                    } else {
+                        used_lanes[src as usize] = 0xFF;
+                    }
+                    continue;
+                }
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        used_lanes[src as usize] = 0xFF;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(src), _, _)) = blk.term {
+                used_lanes[src as usize] = 0xFF;
+            }
+        }
+        for b in 0..self.blocks.len() {
+            if !reached[b] {
+                continue;
+            }
+            for pos in 0..self.blocks[b].body.len() {
+                let id = self.blocks[b].body[pos];
+                let lanes = used_lanes[id as usize];
+                if lanes == 0 || lanes == 0xFF {
+                    continue;
+                }
+                let Some((_, _, orig_w)) = self.raw_read_args(V::Inst(id)) else {
+                    continue;
+                };
+                let max_lane = 31 - u32::from(lanes).leading_zeros();
+                if max_lane + 1 < orig_w {
+                    let new_mask = self.i8(((1u32 << (max_lane + 1)) - 1) as u8);
+                    if let Op::Call(_, ref mut mut_args) = self.insts[id as usize].op {
+                        mut_args[4] = new_mask;
+                    }
+                }
+            }
+        }
+    }
+
     /// [`LICM`]: Budgeted Loop-Invariant Code Motion for descriptor-table loads
     /// (`t252`/`t253`/`t255`), resource handles, constant-buffer loads, read-only fixed
     /// buffer loads, and their invariant integer address/extract expressions.
@@ -3412,8 +3729,19 @@ impl Module {
                 UsageCall::Wave
             } else if name == "createHandleFromHeap" {
                 UsageCall::Heap
+            } else if name == "annotateHandle" {
+                UsageCall::Annotate
+            } else if name == "discard" {
+                UsageCall::Discard
             } else if name.starts_with("atomic") && name.ends_with(".i64") {
                 UsageCall::Atomic64
+            } else if name.starts_with("rawBufferStore")
+                || name.starts_with("bufferStore")
+                || name.starts_with("textureStore")
+                || name.starts_with("atomic")
+                || name == "bufferUpdateCounter"
+            {
+                UsageCall::UavWrite
             } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
                 UsageCall::TypedLoad
             } else {
@@ -3465,7 +3793,16 @@ impl Module {
                         Some((_, 0)) => u.heap_views = true,
                         _ => u.heap_samplers = true,
                     },
-                    UsageCall::Atomic64 => u.atomic64 = true,
+                    UsageCall::Annotate => {
+                        u.rovs |= annotation(V::Inst(i))
+                            .is_some_and(|(kind, _)| kind & 0x2000 != 0);
+                    }
+                    UsageCall::Atomic64 => {
+                        u.atomic64 = true;
+                        u.uav_writes = true;
+                    }
+                    UsageCall::Discard => u.discard = true,
+                    UsageCall::UavWrite => u.uav_writes = true,
                     UsageCall::TypedLoad => {
                         u.typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
                             |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,
@@ -7845,5 +8182,178 @@ mod exact_const_fold_tests {
         // Verify bitcode serializes cleanly (pointer type for dx.op.tertiary.f32 present).
         let bc = s.m.write();
         assert!(!bc.is_empty());
+    }
+
+    fn raw_test_load(s: &mut crate::emit::shader::Shader, b: usize, h: V, at: V, float: bool) -> V {
+        let undef = s.m.undef(s.t.i32);
+        let mask = s.m.i8(1);
+        let four = s.m.i32(4);
+        if float {
+            s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, at, undef, mask, four])
+        } else {
+            let res_ret_i = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32, s.t.i32, s.t.i32, s.t.i32, s.t.i32]);
+            s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret_i, 139, &[h, at, undef, mask, four])
+        }
+    }
+
+    fn calls_in(m: &Module, b: usize, name: &str) -> Vec<V> {
+        m.blocks[b]
+            .body
+            .iter()
+            .copied()
+            .filter(|&id| matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == name))
+            .map(V::Inst)
+            .collect()
+    }
+
+    #[test]
+    fn coalesces_two_three_and_four_raw_dwords_with_original_extracts() {
+        for float in [false, true] {
+            for width in 2..=4u32 {
+                let mut s = crate::emit::shader::Shader::new(false);
+                let b = s.entry;
+                let handle = s.root_srv_handle(3);
+                let ptr = s.m.global("offset", s.t.i32, 3);
+                let at = s.m.load(b, ptr);
+                let bound = s.m.i32(0xfffc);
+                let base = s.m.bin(b, Bin::And, at, bound);
+                let mut reads = Vec::new();
+                let mut extracts = Vec::new();
+                for n in 0..width {
+                    let delta = s.m.i32(4 * n);
+                    let at = if n == 0 {
+                        base
+                    } else {
+                        s.m.bin(b, Bin::Add, base, delta)
+                    };
+                    let read = raw_test_load(&mut s, b, handle, at, float);
+                    reads.push(read);
+                    extracts.push(s.m.extract(b, read, 0));
+                }
+                s.m.terminate(b, Term::Ret);
+
+                s.m.optimise(LOADS);
+
+                let name = if float {
+                    "dx.op.rawBufferLoad.f32"
+                } else {
+                    "dx.op.rawBufferLoad.i32"
+                };
+                assert_eq!(calls_in(&s.m, b, name), [reads[0]]);
+                let mask = s.m.call_args(reads[0], name).unwrap()[4];
+                assert_eq!(s.m.int_k(mask), Some((8, (1 << width) - 1)));
+                for (n, v) in extracts.into_iter().enumerate() {
+                    assert!(matches!(
+                        s.m.op_of(v),
+                        Some(Op::Extract(r, lane)) if *r == reads[0] && *lane == n as u32
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_widening_accepts_or_offsets_only_when_they_cannot_overlap() {
+        for aligned in [false, true] {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let handle = s.root_srv_handle(3);
+            let ptr = s.m.global("offset", s.t.i32, 3);
+            let at = s.m.load(b, ptr);
+            let bound = s.m.i32(if aligned { 0xfff0 } else { 0xfff8 });
+            let base = s.m.bin(b, Bin::And, at, bound);
+            let four = s.m.i32(4);
+            let eight = s.m.i32(8);
+            let twelve = s.m.i32(12);
+            let b4 = s.m.bin(b, Bin::Add, base, four);
+            let b8 = s.m.bin(b, Bin::Or, eight, base);
+            let b12 = s.m.bin(b, Bin::Or, base, twelve);
+            let first = raw_test_load(&mut s, b, handle, base, false);
+            let second = raw_test_load(&mut s, b, handle, b4, false);
+            let third = raw_test_load(&mut s, b, handle, b8, false);
+            let fourth = raw_test_load(&mut s, b, handle, b12, false);
+            let value = s.m.extract(b, fourth, 0);
+            s.m.terminate(b, Term::Ret);
+
+            s.m.optimise(LOADS);
+
+            let name = "dx.op.rawBufferLoad.i32";
+            let (remaining, mask, read, lane) = if aligned {
+                (vec![first], 15, first, 3)
+            } else {
+                (vec![first, third, fourth], 3, fourth, 0)
+            };
+            assert!(!remaining.contains(&second));
+            assert_eq!(calls_in(&s.m, b, name), remaining);
+            assert_eq!(s.m.int_k(s.m.call_args(first, name).unwrap()[4]), Some((8, mask)));
+            assert!(matches!(s.m.op_of(value), Some(Op::Extract(r, n)) if (*r, *n) == (read, lane)));
+        }
+    }
+
+    #[test]
+    fn raw_widening_refuses_potentially_wrapping_addresses_and_stops_at_writes() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let h = s.root_srv_handle(3);
+        let ptr = s.m.global("unbounded", s.t.i32, 3);
+        let base = s.m.load(b, ptr);
+        let four = s.m.i32(4);
+        let base4 = s.m.bin(b, Bin::Add, base, four);
+        let a = raw_test_load(&mut s, b, h, base, true);
+        let b_load = raw_test_load(&mut s, b, h, base4, true);
+        // Constant wraparound at u32::MAX - 3 -> 0 must also refuse coalescing.
+        let near_max = s.m.i32(u32::MAX - 3);
+        let zero = s.m.i32(0);
+        let w0 = raw_test_load(&mut s, b, h, near_max, true);
+        let w1 = raw_test_load(&mut s, b, h, zero, true);
+        // Safe constant pair split by a UAV store must not merge across the store.
+        let k16 = s.m.i32(16);
+        let k20 = s.m.i32(20);
+        let s0 = raw_test_load(&mut s, b, h, k16, true);
+        let uav = s.root_uav_handle(4);
+        let undef = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let voidt = s.t.void;
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[uav, zero, undef, zero, zero, zero, zero, m1, four]);
+        let s1 = raw_test_load(&mut s, b, h, k20, true);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.optimise(LOADS);
+
+        assert_eq!(calls_in(&s.m, b, "dx.op.rawBufferLoad.f32"), vec![a, b_load, w0, w1, s0, s1]);
+    }
+
+    #[test]
+    fn raw_load_mask_narrows_trailing_lanes_and_keeps_leading_ones() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let h = s.root_srv_handle(3);
+        let undef = s.m.undef(s.t.i32);
+        let k4 = s.m.i32(4);
+        let k32 = s.m.i32(32);
+        let k64 = s.m.i32(64);
+        let m15 = s.m.i8(15);
+
+        // Load 1: mask=15 at 32, only lane 0 extracted -> narrows to mask=1 at 32.
+        let l0 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k32, undef, m15, k4]);
+        let e0 = s.m.extract(b, l0, 0);
+
+        // Load 2: mask=15 at 64, only lane 2 extracted -> mask=7, still at 64 and still lane 2.
+        let l1 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k64, undef, m15, k4]);
+        let e1 = s.m.extract(b, l1, 2);
+
+        let ptr = s.m.global("out", s.t.f32, 3);
+        s.m.store(b, ptr, e0);
+        s.m.store(b, ptr, e1);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.optimise(DEAD | FOLD | LOADS);
+
+        let args0 = s.m.call_args(l0, "dx.op.rawBufferLoad.f32").unwrap();
+        assert_eq!(s.m.int_k(args0[4]), Some((8, 1)));
+        let args1 = s.m.call_args(l1, "dx.op.rawBufferLoad.f32").unwrap();
+        assert_eq!(s.m.int_k(args1[2]), Some((32, 64)));
+        assert_eq!(s.m.int_k(args1[4]), Some((8, 7)));
+        assert!(matches!(s.m.op_of(e1), Some(Op::Extract(src, 2)) if *src == l1));
     }
 }

@@ -1581,14 +1581,7 @@ thread_local! {
 /// takes the branch wave-wide: the form after that retry failed. The setting before is back
 /// when `f` returns or unwinds (a compile worker that catches a panic goes on with it).
 pub(super) fn with_split_joins<T>(f: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            SPLIT_JOINS.set(self.0);
-        }
-    }
-    let _restore = Restore(SPLIT_JOINS.replace(true));
-    f()
+    crate::with_translation_setting(&SPLIT_JOINS, true, f)
 }
 
 /// The blocks where the last lowering on this thread wanted every lane and did not have it
@@ -3010,6 +3003,12 @@ fn point_load_sampler(words: &[u32]) -> bool {
     s.filter == 0 && s.address[..2] == [3, 3] && s.mip_lod_bias == 0.0 && s.min_lod == 0.0
 }
 
+/// Default-on environment switch (`0`, `off`, or `false` disables it).
+pub(crate) fn env_switch_on(name: &str) -> bool {
+    !std::env::var(name)
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+}
+
 /// Parses `VICTORYX_HOST_NATIVE_F16` (`larpcity/larp` PR #3656, GPL-3.0-or-later):
 /// - `"0"` / `"false"` / `"off"` / `"no"` -> `Some(false)`
 /// - `"1"` / `"true"` / `"on"` / `"yes"` -> `Some(true)`
@@ -3038,15 +3037,29 @@ pub fn host_native_f16_override() -> Option<bool> {
     parse_host_native_f16_env(std::env::var("VICTORYX_HOST_NATIVE_F16").ok().as_deref())
 }
 
+/// Whether `device` is an NVIDIA Turing GPU PCI device ID (`TU102`/`TU104`
+/// `0x1e00..=0x1eff`, `TU106`/`TU117` `0x1f00..=0x1fff`, `TU116` `0x2180..=0x21ff`).
+/// Excludes Volta (`<= 0x1df6`), Ampere `GA100` (`0x2000..=0x217f`), and Ampere
+/// `GA102+` (`>= 0x2200`).
+///
+/// Turing drivers hit deterministic `0x8007000E` (`E_OUTOFMEMORY`) PSO
+/// compilation failures when `native_f16` is enabled (`larpcity/larp#5971`).
+pub fn nvidia_turing_device(device: u32) -> bool {
+    matches!(device, 0x1e00..=0x1fff | 0x2180..=0x21ff)
+}
+
 /// Resolves whether runtime shader lowering enables SM 6.2 native `half` ops
 /// for the verified bit-exact add/sub/mul and conversion subset:
 /// - `Some(false)` forces it off on any adapter (rollback / A/B switch).
 /// - `Some(true)` enables it on any non-software adapter reporting `hw_native_f16`.
-/// - `None` (auto) enables it on NVIDIA or AMD RDNA 4 (GFX12) hardware reporting
-///   `hw_native_f16` (RDNA 2/3 keeps its carry-free RNE path untouched by default).
-pub fn resolve_host_native_f16_for(
+/// - `None` (auto) enables it on non-Turing NVIDIA (Ampere/Ada/Blackwell+) or
+///   AMD RDNA 4 (GFX12) hardware reporting `hw_native_f16`. Turing GPUs stay
+///   off automatically to avoid deterministic `E_OUTOFMEMORY` PSO compilation
+///   failures (`larpcity/larp#5971`), and RDNA 2/3 keeps its carry-free RNE path.
+pub fn resolve_host_native_f16_device(
     hw_native_f16: bool,
     is_nvidia: bool,
+    is_turing: bool,
     is_rdna4: bool,
     is_software: bool,
     override_env: Option<bool>,
@@ -3054,8 +3067,26 @@ pub fn resolve_host_native_f16_for(
     match override_env {
         Some(false) => false,
         Some(true) => !is_software && hw_native_f16,
-        None => !is_software && hw_native_f16 && (is_nvidia || is_rdna4),
+        None => !is_software && hw_native_f16 && ((is_nvidia && !is_turing) || is_rdna4),
     }
+}
+
+/// Backwards-compatible wrapper around [`resolve_host_native_f16_device`] with `is_turing = false`.
+pub fn resolve_host_native_f16_for(
+    hw_native_f16: bool,
+    is_nvidia: bool,
+    is_rdna4: bool,
+    is_software: bool,
+    override_env: Option<bool>,
+) -> bool {
+    resolve_host_native_f16_device(
+        hw_native_f16,
+        is_nvidia,
+        false,
+        is_rdna4,
+        is_software,
+        override_env,
+    )
 }
 
 /// Backwards-compatible wrapper around [`resolve_host_native_f16_for`] with `is_rdna4 = false`.
@@ -3150,10 +3181,7 @@ thread_local! {
 /// no wave operation and no exchange between the two host waves for those. Exact; asked for
 /// per program (`super::by_hash`), so that every other program's translation stays as it is.
 pub(super) fn with_made<R>(f: impl FnOnce() -> R) -> R {
-    let was = MADE.replace(true);
-    let r = f();
-    MADE.set(was);
-    r
+    crate::with_translation_setting(&MADE, true, f)
 }
 
 /// Whether [`with_made`] holds on this thread.
@@ -3167,10 +3195,7 @@ pub(super) fn made_on() -> bool {
 /// depend on the other half. Those rules are only on here, so every other program is lowered
 /// as before.
 pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
-    let was = CONSOLE_BRANCHES.replace(true);
-    let r = f();
-    CONSOLE_BRANCHES.set(was);
-    r
+    crate::with_translation_setting(&CONSOLE_BRANCHES, true, f)
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -3181,10 +3206,7 @@ pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
 /// thread group gets per-half results. The last resort for programs that
 /// do not translate otherwise.
 pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_ANY.replace(true);
-    let r = with_local_waves(f);
-    LOCAL_ANY.set(was);
-    r
+    crate::with_translation_setting(&LOCAL_ANY, true, || with_local_waves(f))
 }
 
 /// Runs `f` with (`on`) the LDS reads of lanes outside EXEC kept inside the group's memory:
@@ -3193,10 +3215,7 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// [`super::by_hash::idle_lds_reads`] names, so that every other program is lowered as
 /// before.
 pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let was = IDLE_LDS_READS.replace(on);
-    let r = f();
-    IDLE_LDS_READS.set(was);
-    r
+    crate::with_translation_setting(&IDLE_LDS_READS, on, f)
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -3216,10 +3235,7 @@ pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_WAVES.replace(true);
-    let r = f();
-    LOCAL_WAVES.set(was);
-    r
+    crate::with_translation_setting(&LOCAL_WAVES, true, f)
 }
 
 /// The refusal of a descriptor load that no instruction uses.
@@ -3236,10 +3252,7 @@ thread_local! {
 /// harmless where nothing needs its dwords, and those programs must keep translating as
 /// they did.
 pub(super) fn with_measured_descriptors<R>(f: impl FnOnce() -> R) -> R {
-    let was = MEASURED.replace(true);
-    let r = f();
-    MEASURED.set(was);
-    r
+    crate::with_translation_setting(&MEASURED, true, f)
 }
 
 thread_local! {
@@ -3254,10 +3267,7 @@ thread_local! {
 /// Runs `f` with every table's constant view read through the lists
 /// ([`super::translate_with_lists`]): none through a root SRV of its own ([`direct::Direct`]).
 pub(super) fn with_lists<R>(f: impl FnOnce() -> R) -> R {
-    let was = LISTS.replace(true);
-    let r = f();
-    LISTS.set(was);
-    r
+    crate::with_translation_setting(&LISTS, true, f)
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -3268,10 +3278,7 @@ pub(super) fn with_lists<R>(f: impl FnOnce() -> R) -> R {
 /// stencil). Every table's constant view is read through the lists ([`with_lists`]).
 /// Every other translation is as before.
 pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
-    let was = QUAD_MASK.replace(true);
-    let r = with_lists(f);
-    QUAD_MASK.set(was);
-    r
+    crate::with_translation_setting(&QUAD_MASK, true, || with_lists(f))
 }
 
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and
@@ -3280,10 +3287,7 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
 /// For the program as the console runs it (every branch on a lane mask taken by the wave,
 /// [`crate::structure::structure_wide`]); other programs are refused by the rewrite.
 pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
-    let was = LANE_PAIRS.replace(true);
-    let r = f();
-    LANE_PAIRS.set(was);
-    r
+    crate::with_translation_setting(&LANE_PAIRS, true, f)
 }
 
 pub(super) fn in_lane_pairs() -> bool {
@@ -3365,10 +3369,7 @@ pub(super) fn host_runs_wave64() -> bool {
 /// lanes. What it makes declares its wave size (`WaveSize(32)`, or 64 where it still needs
 /// them), which such a host takes either way.
 pub(super) fn with_forced_wave32<R>(f: impl FnOnce() -> R) -> R {
-    let was = FORCED_WAVE32.replace(true);
-    let r = f();
-    FORCED_WAVE32.set(was);
-    r
+    crate::with_translation_setting(&FORCED_WAVE32, true, f)
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -3642,6 +3643,7 @@ impl<'a> Lower<'a> {
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
+        s.quad_mask = quad_mask;
         if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
             // (in a row of its own after the program's)
             let row = s.inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
@@ -3896,7 +3898,13 @@ impl<'a> Lower<'a> {
                     x.io.exports.iter().map(|e| e.site.0).collect();
                 match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
                     Ok(plan) => {
-                        let host_wave = if host_runs_wave64() { 64 } else { 32 };
+                        // Mesh shaders do not declare `WaveSize(64)` (`s.wave_size` is None),
+                        // so both NVIDIA and AMD RDNA execute `ms_6_6` in Wave32 natively.
+                        let host_wave = if !host_uses_wave32() && s.wave_size == Some(64) {
+                            64
+                        } else {
+                            32
+                        };
                         if !plan.group_uniform && ms.threads > host_wave {
                             // Multi-wave mesh group with non-provably-uniform counts:
                             // reserve 2 LDS dwords (<= 28 KiB limit) to broadcast
@@ -19695,5 +19703,106 @@ mod cmp_class_and_rcp_tests {
             let r = (1.0 / a).to_bits();
             assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}");
         }
+    }
+
+    #[test]
+    fn nvidia_turing_device_and_resolve_host_native_f16_device_matrix() {
+        use super::{nvidia_turing_device, resolve_host_native_f16_device};
+        // Volta / Pascal (< 0x1e00): false
+        for id in [0x1b80, 0x1d5f, 0x1d81, 0x1df6, 0x1dff] {
+            assert!(!nvidia_turing_device(id), "{id:#x} must not be Turing");
+        }
+        // Turing TU102/TU104/TU106/TU117 (0x1e00..=0x1fff) and TU116 (0x2180..=0x21ff): true
+        for id in [0x1e00, 0x1e07, 0x1e87, 0x1f08, 0x1f82, 0x1fff, 0x2180, 0x2182, 0x2184, 0x2191, 0x21ff] {
+            assert!(nvidia_turing_device(id), "{id:#x} must be Turing");
+        }
+        // Ampere GA100 (0x2000..=0x217f) and Ampere/Ada/Blackwell (>= 0x2200): false
+        for id in [0x2000, 0x20b0, 0x20fd, 0x217f, 0x2200, 0x2204, 0x2684, 0x2b85] {
+            assert!(!nvidia_turing_device(id), "{id:#x} must not be Turing");
+        }
+
+        // Auto mode (override = None): Turing NVIDIA stays OFF, Ampere/Ada/Blackwell NVIDIA ON,
+        // RDNA 4 ON, RDNA 2/3 OFF, software OFF.
+        assert!(!resolve_host_native_f16_device(true, true, true, false, false, None));
+        assert!(resolve_host_native_f16_device(true, true, false, false, false, None));
+        assert!(resolve_host_native_f16_device(true, false, false, true, false, None));
+        assert!(!resolve_host_native_f16_device(true, false, false, false, false, None));
+        assert!(!resolve_host_native_f16_device(true, true, false, false, true, None));
+        assert!(!resolve_host_native_f16_device(false, true, false, false, false, None));
+
+        // Explicit overrides remain respected (still gated on hw_native_f16 && !is_software).
+        assert!(resolve_host_native_f16_device(true, true, true, false, false, Some(true)));
+        assert!(!resolve_host_native_f16_device(true, true, false, false, false, Some(false)));
+        assert!(!resolve_host_native_f16_device(false, true, true, false, false, Some(true)));
+        assert!(!resolve_host_native_f16_device(true, true, false, false, true, Some(true)));
+    }
+}
+
+// Regression coverage for hodenbaer #1505 (`bbc49597`) via `skuza-oss/vodka` (GPL-3.0-or-later).
+#[cfg(all(test, panic = "unwind"))]
+mod worker_unwind {
+    use super::*;
+    use std::panic::{catch_unwind, panic_any};
+
+    fn modes() -> [bool; 11] {
+        [
+            made_on(),
+            CONSOLE_BRANCHES.get(),
+            LOCAL_WAVES.get(),
+            LOCAL_ANY.get(),
+            MEASURED.get(),
+            QUAD_MASK.get(),
+            LISTS.get(),
+            in_lane_pairs(),
+            IDLE_LDS_READS.get(),
+            SPLIT_JOINS.get(),
+            FORCED_WAVE32.get(),
+        ]
+    }
+
+    fn with_modes<R>(idle: bool, f: impl FnOnce() -> R) -> R {
+        with_made(|| {
+            with_console_branches(|| {
+                with_local_waves_any(|| {
+                    with_measured_descriptors(|| {
+                        with_quad_mask(|| {
+                            with_lane_pairs(|| {
+                                with_idle_lds_reads(idle, || {
+                                    with_split_joins(|| with_forced_wave32(f))
+                                })
+                            })
+                        })
+                    })
+                })
+            })
+        })
+    }
+
+    #[test]
+    fn lowering_restores_enclosing_modes_and_then_worker_defaults() {
+        assert_eq!(modes(), [false; 11]);
+        with_modes(true, || {
+            let failed = catch_unwind(|| with_modes(false, || panic_any(modes()))).unwrap_err();
+            let mut inner = [true; 11];
+            inner[8] = false;
+            assert_eq!(failed.downcast_ref(), Some(&inner));
+            assert_eq!(modes(), [true; 11]);
+        });
+        assert_eq!(modes(), [false; 11]);
+
+        let failed = catch_unwind(|| with_modes(true, || panic_any(modes()))).unwrap_err();
+        assert_eq!(failed.downcast_ref(), Some(&[true; 11]));
+        assert_eq!(modes(), [false; 11]);
+    }
+
+    #[test]
+    fn next_translation_on_the_same_worker_uses_host_wave32_again() {
+        crate::with_translation_setting(&TEST_HOST_WAVE32, Some(true), || {
+            assert!(host_uses_wave32());
+            let failed =
+                catch_unwind(|| with_lane_pairs(|| panic_any(host_uses_wave32()))).unwrap_err();
+            assert_eq!(failed.downcast_ref(), Some(&false));
+            assert!(host_uses_wave32());
+        });
     }
 }

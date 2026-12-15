@@ -495,6 +495,15 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    rule_of_with_paired_shadows(h, crate::paired_shadows())
+}
+
+fn rule_of_with_paired_shadows(h: u64, paired_shadows: bool) -> Option<Rule> {
+    if matches!(h, 0x922e1d0ee1e19a85 | 0xbe6ce5d849d51127 | 0x2620_6188_6907_2a85)
+        && !paired_shadows
+    {
+        return (h == 0x2620_6188_6907_2a85).then_some(Rule::WaveWide);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -789,5 +798,42 @@ mod tests {
         assert_eq!(lds_rule(8512, 0), None);
         assert_ne!(code_rules_digest(8512, 0x425f_4f8e_ab8c_7578), NO_RULES);
         assert_ne!(code_rules_digest(9728, 0x4a91_3b36_d8c4_f41d), NO_RULES);
+    }
+
+    #[test]
+    fn paired_shadows_switch_gates_cascades_and_rt_classifier_and_keeps_fallbacks() {
+        let paired = [
+            0xab5455fc6abb804f,
+            0x31d703207b51549a,
+            0x1d44a723bdebbf27,
+            0x65de113e23fa4fdd,
+            0x466ec41d3f9d24c0,
+            0x56f3bf2d9388e5a7,
+            0x240cb516c1af0bc3,
+            0xb4b0427232707598,
+            0xabd7a22106898c66,
+            0xd7db57731ada919b,
+            0x804b342cb4b9d1e9,
+            0x922e1d0ee1e19a85,
+            0xbe6ce5d849d51127,
+        ];
+        for h in paired {
+            assert_eq!(rule_of_with_paired_shadows(h, true), Some(Rule::LanePairs), "{h:016x}");
+            assert!(stripped_gone_of(h), "missing guarded fallback: {h:016x}");
+        }
+        assert_eq!(rule_of_with_paired_shadows(0x922e1d0ee1e19a85, false), None);
+        assert_eq!(rule_of_with_paired_shadows(0xbe6ce5d849d51127, false), None);
+        assert_eq!(
+            rule_of_with_paired_shadows(0x2620_6188_6907_2a85, true),
+            Some(Rule::LanePairs)
+        );
+        assert_eq!(
+            rule_of_with_paired_shadows(0x2620_6188_6907_2a85, false),
+            Some(Rule::WaveWide)
+        );
+        assert_eq!(rule_of_with_paired_shadows(0xeb9a_057a_81d1_8c42, true), Some(Rule::WaveWide));
+        assert_eq!(rule_of_with_paired_shadows(0x7168_dd78_1ca7_efb9, true), Some(Rule::WaveWide));
+        assert_eq!(rule_of_with_paired_shadows(0xd2b1_69b8_2f67_ec5b, true), Some(Rule::WaveWide));
+        assert!(crate::SWITCHES.contains(&"VICTORYX_PAIRED_SHADOWS"));
     }
 }

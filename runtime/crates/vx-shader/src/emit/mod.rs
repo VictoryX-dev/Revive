@@ -138,10 +138,11 @@ pub use lower::{
     coherent_views_enabled, f16_carry_free, heap_first_lane_enabled, host_amd_fast_fp,
     host_amd_rdna4, host_is_amd, host_native_amd, host_native_f16_override, host_nvidia,
     host_point_loads, host_uses_native_f16, host_uses_wave32, limit_exit, limit_exit_pixel,
-    parse_amd_fast_fp_env, parse_host_native_f16_env, point_loads_from, rdna4_device,
-    repeated_tests_enabled, resolve_amd_fast_fp, resolve_host_native_f16,
-    resolve_host_native_f16_for, set_host_amd, set_host_amd_rdna4, set_host_max_wave,
-    set_host_nvidia, set_host_point_loads, set_host_uses_native_f16, skipped_scalars_enabled,
+    nvidia_turing_device, parse_amd_fast_fp_env, parse_host_native_f16_env, point_loads_from,
+    rdna4_device, repeated_tests_enabled, resolve_amd_fast_fp, resolve_host_native_f16,
+    resolve_host_native_f16_device, resolve_host_native_f16_for, set_host_amd,
+    set_host_amd_rdna4, set_host_max_wave, set_host_nvidia, set_host_point_loads,
+    set_host_uses_native_f16, skipped_scalars_enabled,
 };
 pub use rect::rect_list_gs;
 pub use shader::{

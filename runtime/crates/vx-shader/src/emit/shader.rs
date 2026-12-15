@@ -334,6 +334,8 @@ pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
     pub pixel: bool,
+    /// Pixel quad-mask variant (`lower::with_quad_mask`); rejects early depth.
+    pub quad_mask: bool,
     pub inputs: Vec<SigElement>,
     pub outputs: Vec<SigElement>,
     /// A mesh shader's per-primitive outputs.
@@ -438,6 +440,7 @@ impl Shader {
                 res_ret,
             },
             pixel,
+            quad_mask: false,
             inputs: Vec::new(),
             outputs: Vec::new(),
             prims: Vec::new(),
@@ -950,6 +953,7 @@ impl Shader {
             }
             let used = self.m.usage();
             for (flag, used) in [
+                (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
                 (flags::NATIVE_LOW_PRECISION, used.native_low_precision),
@@ -961,6 +965,9 @@ impl Shader {
                 if !used {
                     self.flags &= !flag;
                 }
+            }
+            if self.can_recover_early_depth(&used) && early_depth_recover() {
+                self.flags |= flags::EARLY_DEPTH;
             }
         }
         inspect(&self);
@@ -1369,6 +1376,18 @@ impl Shader {
         container::build(&parts)
     }
 
+    /// Whether this pixel shader has no side effects or depth/coverage/stencil
+    /// exports after optimisation and can safely advertise `ForceEarlyDepthStencil`.
+    /// Adapted from `skuza-oss/vodka` (`60e4ffd`, GPL-3.0-or-later).
+    fn can_recover_early_depth(&self, used: &super::bitcode::opt::Usage) -> bool {
+        self.pixel
+            && !self.quad_mask
+            && !used.discard
+            && !used.uav_writes
+            && !used.rovs
+            && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+    }
+
     /// The user-data buffer's annotation carries its size, known only now.
     fn fix_user_data_size(&mut self, size: u32) {
         let old = [self.m.i32(13), self.m.i32(u32::MAX)];
@@ -1417,6 +1436,15 @@ impl Shader {
         }
         Some(self.m.md_node(list))
     }
+}
+
+/// `VICTORYX_EARLY_DEPTH_RECOVER` (default on; `0`, `off` or `false` turns it off):
+/// recover `ForceEarlyDepthStencil` on clean pixel shaders whose post-opt IR has
+/// no discards, UAV writes, ROVs, quad-masking, or depth/coverage/stencil exports.
+/// Adapted from `skuza-oss/vodka` (`60e4ffd`, GPL-3.0-or-later).
+fn early_depth_recover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::lower::env_switch_on("VICTORYX_EARLY_DEPTH_RECOVER"))
 }
 
 #[cfg(test)]
@@ -1576,6 +1604,105 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn early_depth_recover_rejects_discard_uav_rov_depth_export_and_quad_mask() {
+        let check =
+            |pixel: bool, quad_mask: bool, configure: fn(&mut Shader, usize), extra_kind: Option<u8>| -> bool {
+                let mut s = Shader::new(pixel);
+                s.quad_mask = quad_mask;
+                let b = s.entry;
+                if pixel {
+                    s.outputs.push(SigElement {
+                        name: "SV_Target".into(),
+                        index: 0,
+                        kind: 0,
+                        cols: 4,
+                        row: Some(0),
+                        col: 0,
+                        interp: 0,
+                        comp: 3,
+                        usage: 0b1111,
+                        half: false,
+                    });
+                    if let Some(kind) = extra_kind {
+                        s.outputs.push(SigElement {
+                            name: "SV_Depth".into(),
+                            index: 0,
+                            kind,
+                            cols: 1,
+                            row: Some(1),
+                            col: 0,
+                            interp: 0,
+                            comp: 3,
+                            usage: 0b0001,
+                            half: false,
+                        });
+                    }
+                } else {
+                    s.threads = Some([64, 1, 1]);
+                }
+                configure(&mut s, b);
+                s.m.terminate(b, Term::Ret);
+                let used = s.m.usage();
+                let recovered = s.can_recover_early_depth(&used);
+                let dxbc = s.finish();
+                assert_eq!(&dxbc[..4], b"DXBC");
+                recovered
+            };
+
+        // Clean pixel shader recovers EARLY_DEPTH.
+        assert!(check(true, false, |_, _| {}, None));
+        // Non-pixel stage never recovers EARLY_DEPTH.
+        assert!(!check(false, false, |_, _| {}, None));
+        // Quad-masked pixel shader rejects EARLY_DEPTH.
+        assert!(!check(true, true, |_, _| {}, None));
+        // Discard rejects EARLY_DEPTH.
+        assert!(!check(
+            true,
+            false,
+            |s, b| {
+                let cond = s.m.bool(true);
+                let voidt = s.t.void;
+                s.op(b, "discard", Attr::NoUnwind, voidt, 82, &[cond]);
+            },
+            None,
+        ));
+        // UAV store rejects EARLY_DEPTH.
+        assert!(!check(
+            true,
+            false,
+            |s, b| {
+                let h = s.root_uav_handle(0);
+                let zero = s.m.i32(0);
+                let undef = s.m.undef(s.t.i32);
+                let mask = s.m.i8(1);
+                let four = s.m.i32(4);
+                let voidt = s.t.void;
+                s.op(
+                    b,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    voidt,
+                    140,
+                    &[h, zero, undef, zero, zero, zero, zero, mask, four],
+                );
+            },
+            None,
+        ));
+        // ROVs reject EARLY_DEPTH.
+        let rov_s = Shader::new(true);
+        let mut rov_used = rov_s.m.usage();
+        rov_used.rovs = true;
+        assert!(!rov_s.can_recover_early_depth(&rov_used));
+        // Depth / depth-GE / depth-LE / coverage / stencil-ref exports reject EARLY_DEPTH.
+        for kind in [14u8, 17, 18, 19, 20] {
+            assert!(
+                !check(true, false, |_, _| {}, Some(kind)),
+                "kind {kind} must reject EARLY_DEPTH"
+            );
+        }
     }
 }
 
