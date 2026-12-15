@@ -51,6 +51,29 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, launcher/UI/input settings, logging, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    "VICTORYX_KEEP_SRV_LAYOUT",
+    "VICTORYX_SCOPED_BARRIERS",
+    "VICTORYX_SCOPED_TEXTURE_SYNC",
+    "VICTORYX_TRANSITION_RUNS",
+    "VICTORYX_COALESCE_LIST_BARRIERS",
+    "VICTORYX_READ_ONLY_DSV",
+    "VICTORYX_PROMOTED_STAGE_CACHE",
+    "VICTORYX_ARRAY_VIEWS",
+    "VICTORYX_BUNDLE_RUNS",
+    "VICTORYX_BUNDLE_SUBRANGES",
+    "VICTORYX_FSR_VERSION",
+    "VICTORYX_UPLOAD_TAILS",
+    "VICTORYX_THIN_EARLY_PRIORITY",
+    "VICTORYX_THIN_LARGEST_FIRST",
+    "VICTORYX_STAGING_CARD_MAPPED",
+    "VICTORYX_MIP_BIAS",
+    "VICTORYX_PHASE_SPLIT",
+    "VICTORYX_P11_SPLIT",
+    "VICTORYX_RT_PHASE_BOOST",
+    "VICTORYX_PHASE_QUEUE_WAIT",
+    "VICTORYX_LIGHTING_FIRST",
+    "VICTORYX_ASYNC_LOADED_DETILE",
+    "VICTORYX_XMA_SIMD",
     "VICTORYX_PRELOAD",
     "VICTORYX_KEEP_GRAPHICS_PIPELINES",
     "VICTORYX_KEEP_DRAWN_PIPELINES",
@@ -184,7 +207,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_VIEW_AGE",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["VICTORYX_PRELOAD_", "VICTORYX_LOG_"];
+const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
+    "VICTORYX_PRELOAD_",
+    "VICTORYX_LOG_",
+    "VICTORYX_SUBRENDER_",
+    "VICTORYX_LPT_",
+];
 
 /// `VICTORYX_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -539,8 +567,10 @@ pub(crate) const SHADER_DATA_SOURCES: &[(&str, &str)] = &[
     ("emit/by_hash/fog_tile_bounds.rs", include_str!("../../../vx-shader/src/emit/by_hash/fog_tile_bounds.rs")),
     ("emit/by_hash/half_wave_lds.rs", include_str!("../../../vx-shader/src/emit/by_hash/half_wave_lds.rs")),
     ("emit/by_hash/idle_lds_reads.rs", include_str!("../../../vx-shader/src/emit/by_hash/idle_lds_reads.rs")),
+    ("emit/by_hash/lds_bytes.rs", include_str!("../../../vx-shader/src/emit/by_hash/lds_bytes.rs")),
     ("emit/by_hash/ordered_views.rs", include_str!("../../../vx-shader/src/emit/by_hash/ordered_views.rs")),
     ("emit/by_hash/own_barriers.rs", include_str!("../../../vx-shader/src/emit/by_hash/own_barriers.rs")),
+    ("emit/by_hash/profiles.rs", include_str!("../../../vx-shader/src/emit/by_hash/profiles.rs")),
     ("emit/by_hash/rules.rs", include_str!("../../../vx-shader/src/emit/by_hash/rules.rs")),
     ("emit/by_hash/stripped_gone.rs", include_str!("../../../vx-shader/src/emit/by_hash/stripped_gone.rs")),
     ("emit/by_hash/whole.rs", include_str!("../../../vx-shader/src/emit/by_hash/whole.rs")),
@@ -657,6 +687,9 @@ fn translation_settings() -> [u8; 32] {
         u8::from(vx_shader::emit::host_uses_wave32()),
         u8::from(vx_shader::emit::host_nvidia()),
         u8::from(vx_shader::emit::host_is_amd()),
+        u8::from(vx_shader::emit::host_amd_rdna4()),
+        u8::from(vx_shader::emit::host_is_rdna2()),
+        u8::from(vx_shader::emit::host_amd_fast_fp()),
         u8::from(vx_shader::emit::host_point_loads()),
         u8::from(vx_shader::emit::host_uses_native_f16()),
         u8::from(vx_shader::emit::bvh_fences_enabled()),
@@ -665,6 +698,8 @@ fn translation_settings() -> [u8; 32] {
         u8::from(vx_shader::emit::loop_exit()),
         u8::from(vx_shader::emit::join_edges()),
         u8::from(vx_shader::emit::defer_pixel_discards()),
+        u8::from(super::host::zero_gs_rect_enabled()),
+        u8::from(super::host::rs11_static_enabled()),
     ]);
     let quads = vx_shader::emit::no_live_quads_key();
     feed_bytes(&mut hash, quads.as_deref().unwrap_or_default().as_bytes());

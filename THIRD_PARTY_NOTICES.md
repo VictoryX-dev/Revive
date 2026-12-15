@@ -389,6 +389,7 @@ cargo metadata --format-version 1 --locked --offline |
 | colorchoice | 1.0.5 | MIT OR Apache-2.0 |
 | constant_time_eq | 0.4.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | cpufeatures | 0.3.1 | MIT OR Apache-2.0 |
+| fast-bcpack | 0.2.0 | MIT OR Apache-2.0 |
 | find-msvc-tools | 0.1.15 | MIT OR Apache-2.0 |
 | heck | 0.5.0 | MIT OR Apache-2.0 |
 | iced-x86 | 1.22.0 | MIT |

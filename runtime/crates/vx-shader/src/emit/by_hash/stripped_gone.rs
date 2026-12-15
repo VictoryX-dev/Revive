@@ -57,6 +57,8 @@
     0x240cb516c1af0bc3, // CS_ShadowRenderTiledMiscHair (without skips, scalars followed; 153 branches left out)
     0x466ec41d3f9d24c0, // CS_ShadowRenderTiledMiscPPPC (without skips, scalars followed; 280 branches left out)
     0x65de113e23fa4fdd, // CS_ShadowRenderTiledMisc (without skips, scalars followed; 145 branches left out)
+    0x922e1d0ee1e19a85, // CS_ShadowRenderTiledCascadesAlphaCB (without skips, scalars followed)
+    0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB (without skips, scalars followed)
     0x0c028454b58543f0, // CS_ShadowUnifiedClearRaster (without skips; 5 branches left out)
     0xa1bf269d5b19f025, // CS_SortRayTiles (without skips; 6 branches left out)
     0x5dc3b25986622949, // CS_TV_Tiled (wave-wide branches (last resort), without skips, scalars followed; 36 branches left out)

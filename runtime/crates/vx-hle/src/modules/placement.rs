@@ -954,6 +954,55 @@ fn current_thread() -> *mut c_void {
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
 }
 
+/// Effective logical processor count available to title and frame threads
+/// (the bound P-core / L3-domain pool when `VICTORYX_CORES` binds, else total
+/// logical processors).
+pub fn effective_frame_threads() -> usize {
+    match binding() {
+        Some(Binding::CpuSets(plan, _)) if !plan.primary_ids.is_empty() => plan.primary_ids.len(),
+        Some(Binding::AffinityMask(mask)) => mask.count_ones() as usize,
+        _ => std::thread::available_parallelism().map_or(8, |n| n.get()),
+    }
+}
+
+/// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
+#[cfg(target_arch = "x86_64")]
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// Whether audio worker threads get [`FTZ_DAZ`]: on unless `VICTORYX_DENORMALS=keep`
+/// (adapted from `skuza-oss/vodka`, GPL-3.0-or-later).
+fn flush_denormals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let keep = std::env::var("VICTORYX_DENORMALS")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"));
+        tracing::info!(
+            flush = !keep,
+            "audio worker thread: denormal floats flushed to zero as on the console (VICTORYX_DENORMALS=keep turns it off)"
+        );
+        !keep
+    })
+}
+
+/// Enables the console's denormal handling (MXCSR FTZ+DAZ) on audio worker
+/// threads to avoid microcode subnormal float stalls in XMA/DSP filters.
+pub(crate) fn console_float_mode() {
+    if !flush_denormals() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr = 0u32;
+        // SAFETY: reads and writes this thread's SSE control word; only the
+        // two denormal bits change.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
+}
+
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run (the module's text). Called first by such a thread.
 pub fn title_thread() {
@@ -987,20 +1036,43 @@ pub fn clear_background_thread() {
     clear_cpu_sets(current_thread());
 }
 
+const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+/// Applies process power-throttling opt-outs: when `keep_ecoqos` is set
+/// (`VICTORYX_ECOQOS=1`), leaves execution speed to Windows while still
+/// requesting `IGNORE_TIMER_RESOLUTION` so the 5.3 ms audio mixer's 1 ms
+/// timers are never throttled; otherwise requests both in one call and falls
+/// back to applying each flag independently if older Windows rejects the
+/// combined mask (adapted from `skuza-oss/vodka` `4d323f0`, GPL-3.0-or-later).
+fn configure_throttling(keep_ecoqos: bool, mut apply: impl FnMut(u32) -> bool) {
+    let speed = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    let timer = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    if keep_ecoqos {
+        apply(timer);
+    } else if !apply(speed | timer) {
+        // If the combined update is rejected, apply each opt-out independently
+        // so the 1 ms mixer timer opt-out is never dropped silently.
+        apply(speed);
+        apply(timer);
+    }
+}
+
 /// Opts the process out of Windows 11 EcoQoS / Efficiency Mode power
-/// throttling (`ProcessPowerThrottling`) so background scheduling heuristics do
-/// not park title or streaming threads onto low-power states.
-/// Set `VICTORYX_ECOQOS=1` to keep the Windows default.
+/// throttling and timer-resolution throttling (`ProcessPowerThrottling`) so
+/// background scheduling heuristics do not park title/streaming threads or
+/// throttle the audio mixer's 1 ms timers.
+/// Set `VICTORYX_ECOQOS=1` to keep Windows EcoQoS while retaining timer opt-out.
 pub fn opt_out_ecoqos() {
-    if std::env::var("VICTORYX_ECOQOS")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-    {
-        tracing::info!("power throttling: EcoQoS opt-out disabled (VICTORYX_ECOQOS=1)");
-        return;
+    let keep_ecoqos = std::env::var("VICTORYX_ECOQOS")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+    if keep_ecoqos {
+        tracing::info!(
+            "power throttling: EcoQoS opt-out disabled (VICTORYX_ECOQOS=1); keeping mixer timer resolution opt-out"
+        );
     }
     const PROCESS_POWER_THROTTLING: i32 = 4;
     const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
-    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
     #[repr(C)]
     struct PowerThrottlingState {
         version: u32,
@@ -1011,24 +1083,36 @@ pub fn opt_out_ecoqos() {
     let Some(proc_fn) = try_host_proc(b"kernel32.dll\0", b"SetProcessInformation\0") else {
         return;
     };
-    let state = PowerThrottlingState {
-        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        state_mask: 0,
-    };
-    // SAFETY: standard Win32 `SetProcessInformation(ProcessPowerThrottling)`
-    // call with the pseudo-handle for the current process (-1).
-    let ok = unsafe {
-        let set_info = std::mem::transmute::<*const c_void, SetProcessInformationFn>(proc_fn);
-        set_info(
+    // SAFETY: `SetProcessInformation` exported by `kernel32.dll` matches this ABI.
+    let set_info = unsafe { std::mem::transmute::<*const c_void, SetProcessInformationFn>(proc_fn) };
+    let mut applied = 0u32;
+    configure_throttling(keep_ecoqos, |mask| {
+        let state = PowerThrottlingState {
+            version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            control_mask: mask,
+            state_mask: 0,
+        };
+        // SAFETY: standard Win32 `SetProcessInformation(ProcessPowerThrottling)`
+        // call with the pseudo-handle for the current process (-1).
+        let ok = set_info(
             (-1isize) as *mut c_void,
             PROCESS_POWER_THROTTLING,
             (&raw const state).cast(),
             size_of::<PowerThrottlingState>() as u32,
-        )
-    };
-    if ok != 0 {
-        tracing::info!("power throttling: EcoQoS disabled for process (VICTORYX_ECOQOS=1 keeps Windows default)");
+        ) != 0;
+        if ok {
+            applied |= mask;
+        } else {
+            let error = std::io::Error::last_os_error();
+            tracing::debug!(mask, %error, "power throttling: could not apply opt-out mask");
+        }
+        ok
+    });
+    if applied != 0 && !keep_ecoqos {
+        tracing::info!(
+            mask = applied,
+            "power throttling: EcoQoS and timer-throttling disabled for process (VICTORYX_ECOQOS=1 keeps Windows EcoQoS)"
+        );
     }
 }
 
@@ -1606,5 +1690,90 @@ mod tests {
         assert_eq!(super::preload_cores(&cores[..1], &[a, b]), None);
         assert_eq!(super::preload_cores(&[(0, FIRST | SECOND)], &[a, b]), None);
         assert_eq!(super::preload_cores(&[(0, FIRST), (0, SECOND), (0, 1)], &[a, b]), None);
+    }
+
+    #[test]
+    fn ecoqos_opt_out_preserves_timers_and_handles_older_windows() {
+        let speed = super::PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        let timer = super::PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        let masks = |keep_ecoqos, success| {
+            let mut calls = Vec::new();
+            super::configure_throttling(keep_ecoqos, |mask| {
+                calls.push(mask);
+                success
+            });
+            calls
+        };
+        assert_eq!(masks(false, true), [speed | timer]);
+        assert_eq!(masks(false, false), [speed | timer, speed, timer]);
+        assert_eq!(masks(true, true), [timer]);
+        assert_eq!(masks(true, false), [timer]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn console_float_mode_sets_ftz_and_daz_on_worker_thread() {
+        let csr = std::thread::spawn(|| {
+            super::console_float_mode();
+            let mut v = 0u32;
+            // SAFETY: reads this spawned thread's MXCSR.
+            unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut v, options(nostack)) };
+            v
+        })
+        .join()
+        .unwrap();
+        assert_eq!(csr & super::FTZ_DAZ, super::FTZ_DAZ);
+    }
+
+    /// Measures subnormal float IIR mul/add and div tail latency with MXCSR FTZ+DAZ off vs on.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_denormal_ftz_daz() {
+        use std::time::Instant;
+        fn run_case(ftz_daz: bool, use_div: bool) -> f64 {
+            std::thread::spawn(move || {
+                let mut csr = 0u32;
+                // SAFETY: configures this isolated benchmark thread's MXCSR.
+                unsafe {
+                    std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+                    if ftz_daz {
+                        csr |= super::FTZ_DAZ;
+                    } else {
+                        csr &= !super::FTZ_DAZ;
+                    }
+                    std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+                }
+                const ITERS: usize = 2_000_000;
+                let mut state = 1e-38f32;
+                let decay = std::hint::black_box(1.000_001f32);
+                let t0 = Instant::now();
+                if use_div {
+                    for _ in 0..ITERS {
+                        state = (std::hint::black_box(state) + 1e-44f32) / decay;
+                    }
+                } else {
+                    for _ in 0..ITERS {
+                        state = std::hint::black_box(state) * 0.999_999f32 + 1e-44f32;
+                    }
+                }
+                std::hint::black_box(state);
+                t0.elapsed().as_secs_f64() * 1e3
+            })
+            .join()
+            .unwrap()
+        }
+        let mul_off = run_case(false, false);
+        let mul_on = run_case(true, false);
+        let div_off = run_case(false, true);
+        let div_on = run_case(true, true);
+        println!(
+            "DENORMALS 2M IIR mul/add: default={mul_off:.2} ms -> FTZ+DAZ={mul_on:.2} ms ({:.2}x)",
+            mul_off / mul_on
+        );
+        println!(
+            "DENORMALS 2M IIR div:     default={div_off:.2} ms -> FTZ+DAZ={div_on:.2} ms ({:.2}x)",
+            div_off / div_on
+        );
     }
 }

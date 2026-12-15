@@ -304,6 +304,14 @@ pub(super) mod gpu {
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
             direct_constants: l.direct_constants,
+            promoted_cbvs: l.promoted_cbvs,
+            promoted_srvs: l.promoted_srvs,
+            promoted_table_srvs: l.promoted_table_srvs,
+            promoted_bundle: l.promoted_bundle,
+            promoted_samplers: l.promoted_samplers,
+            promoted_table_uavs: l.promoted_table_uavs,
+            raw_uav_shift_base: l.raw_uav_shift_base,
+            packed_shifts: l.packed_shifts,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -499,11 +507,32 @@ pub(super) mod gpu {
             };
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+            let gpu = heap.GetGPUDescriptorHandleForHeapStart();
             device.CreateUnorderedAccessView(&target, None, Some(&uav), cpu);
-            for k in 1..16 {
+            for k in 1..15 {
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k * step };
                 device.CreateUnorderedAccessView(&target, None, Some(&uav), at);
             }
+            // Slot 15: raw SRV of `zeros` for tabled `SLOT_TABLES` (`t250`) and promoted table SRVs.
+            let zeros_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 0,
+                        NumElements: (1 << 16) / 4,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            device.CreateShaderResourceView(
+                &zeros,
+                Some(&zeros_srv),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + 15 * step },
+            );
+            let zeros_srv_gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + (15 * step) as u64 };
             let strides = buffer(device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             let mut p = std::ptr::null_mut();
             strides.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
@@ -564,6 +593,9 @@ pub(super) mod gpu {
                 let param = 1 + k as u32;
                 match kind {
                     0 => list.SetComputeRootConstantBufferView(param, zero_va),
+                    1 if slot == super::super::SLOT_TABLES => {
+                        list.SetComputeRootDescriptorTable(param, zeros_srv_gpu);
+                    }
                     1 if slot == super::super::SLOT_STRIDES => {
                         list.SetComputeRootShaderResourceView(param, strides.GetGPUVirtualAddress())
                     }
@@ -578,12 +610,29 @@ pub(super) mod gpu {
                         scratch.push(pages);
                     }
                     1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                    2 if slot < 64 => {
+                        list.SetComputeRootDescriptorTable(param, gpu);
+                    }
                     _ => {
                         let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                         list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
                         scratch.push(b);
                     }
                 }
+            }
+            let mut next_param = 1 + views.len() as u32;
+            let (own_tables, _) = shader.table_srv_split();
+            for _ in own_tables {
+                list.SetComputeRootDescriptorTable(next_param, zeros_srv_gpu);
+                next_param += 1;
+            }
+            if shader.bundle_range().is_some() {
+                list.SetComputeRootDescriptorTable(next_param, zeros_srv_gpu);
+                next_param += 1;
+            }
+            next_param += shader.promoted_samplers.len() as u32;
+            if !shader.promoted_table_uavs.is_empty() {
+                list.SetComputeRootDescriptorTable(next_param, gpu);
             }
             let dwords = shader.user_data_dwords().max(1) as usize;
             for (i, case) in cases.iter().enumerate() {
@@ -594,6 +643,7 @@ pub(super) mod gpu {
                         (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
                         (RootType::Other(crate::emit::USER_MEMORY_BASE), 0) => 0,
                         (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                        (RootType::Other(crate::emit::USER_PROMOTED_SRV_SHIFTS), 0) => 0,
                         other => return Err(format!("unexpected user data {other:?}")),
                     };
                 }
@@ -1278,7 +1328,7 @@ pub(super) mod gpu {
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: 2,
+                    NumDescriptors: 3,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })
@@ -1294,6 +1344,7 @@ pub(super) mod gpu {
                 .map_err(|e| e.to_string())?;
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+            let gpu = heap.GetGPUDescriptorHandleForHeapStart();
             for k in 0..2u64 {
                 let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                     Format: DXGI_FORMAT_R32_TYPELESS,
@@ -1317,6 +1368,25 @@ pub(super) mod gpu {
             std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
             p.cast::<u32>().add(1).write(1);
             lists.Unmap(0, None);
+            let lists_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 0,
+                        NumElements: 64,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            device.CreateShaderResourceView(
+                &lists,
+                Some(&lists_srv),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + 2 * step },
+            );
+            let lists_srv_gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + (2 * step) as u64 };
             list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
@@ -1335,8 +1405,13 @@ pub(super) mod gpu {
                 let param = 1 + k as u32;
                 match kind {
                     0 => list.SetComputeRootConstantBufferView(param, zero_va),
-                    1 if slot == super::super::SLOT_TABLES => list.SetComputeRootShaderResourceView(param, lists.GetGPUVirtualAddress()),
+                    1 if slot == super::super::SLOT_TABLES => {
+                        list.SetComputeRootDescriptorTable(param, lists_srv_gpu);
+                    }
                     1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                    2 if slot < 64 => {
+                        list.SetComputeRootDescriptorTable(param, gpu);
+                    }
                     _ => {
                         let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
                         list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
@@ -1344,12 +1419,27 @@ pub(super) mod gpu {
                     }
                 }
             }
+            let mut next_param = 1 + views.len() as u32;
+            let (own_tables, _) = shader.table_srv_split();
+            for _ in own_tables {
+                list.SetComputeRootDescriptorTable(next_param, lists_srv_gpu);
+                next_param += 1;
+            }
+            if shader.bundle_range().is_some() {
+                list.SetComputeRootDescriptorTable(next_param, lists_srv_gpu);
+                next_param += 1;
+            }
+            next_param += shader.promoted_samplers.len() as u32;
+            if !shader.promoted_table_uavs.is_empty() {
+                list.SetComputeRootDescriptorTable(next_param, gpu);
+            }
             let dwords = shader.user_data_dwords().max(1) as usize;
             let mut ud = vec![0u32; dwords];
             for u in &shader.user_data {
                 ud[u.index as usize] = match (u.root, u.slot) {
                     (RootType::Constants, 0) | (RootType::Table, 1) => 0,
                     (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                    (RootType::Other(crate::emit::USER_PROMOTED_SRV_SHIFTS), 0) => 0,
                     other => return Err(format!("unexpected user data {other:?}")),
                 };
             }
@@ -1699,6 +1789,26 @@ pub(super) mod gpu {
             p.cast::<u32>().add(3).write(16); // raw buffer SRV
             strides.Unmap(0, None);
 
+            let gpu = heap.GetGPUDescriptorHandleForHeapStart();
+            let zeros_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 0,
+                        NumElements: (1 << 16) / 4,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            device.CreateShaderResourceView(
+                &zeros,
+                Some(&zeros_srv),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + 15 * step },
+            );
+            let zeros_srv_gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + (15 * step) as u64 };
             list.SetDescriptorHeaps(&[Some(heap.clone())]);
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
@@ -1716,12 +1826,32 @@ pub(super) mod gpu {
                 let param = 1 + k as u32;
                 match kind {
                     0 => list.SetComputeRootConstantBufferView(param, zero_va),
+                    1 if slot == super::super::SLOT_TABLES => {
+                        list.SetComputeRootDescriptorTable(param, zeros_srv_gpu);
+                    }
                     1 if slot == SLOT_STRIDES => {
                         list.SetComputeRootShaderResourceView(param, strides.GetGPUVirtualAddress())
                     }
                     1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                    2 if slot < 64 => {
+                        list.SetComputeRootDescriptorTable(param, gpu);
+                    }
                     _ => list.SetComputeRootUnorderedAccessView(param, zero_va),
                 }
+            }
+            let mut next_param = 1 + views.len() as u32;
+            let (own_tables, _) = shader.table_srv_split();
+            for _ in own_tables {
+                list.SetComputeRootDescriptorTable(next_param, zeros_srv_gpu);
+                next_param += 1;
+            }
+            if shader.bundle_range().is_some() {
+                list.SetComputeRootDescriptorTable(next_param, zeros_srv_gpu);
+                next_param += 1;
+            }
+            next_param += shader.promoted_samplers.len() as u32;
+            if !shader.promoted_table_uavs.is_empty() {
+                list.SetComputeRootDescriptorTable(next_param, gpu);
             }
 
             let dwords = shader.user_data_dwords().max(1) as usize;
@@ -1733,6 +1863,7 @@ pub(super) mod gpu {
                         (RootType::Constants, 0) => case[u.dword as usize],
                         (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
                         (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                        (RootType::Other(crate::emit::USER_PROMOTED_SRV_SHIFTS), 0) => 0,
                         other => panic!("unexpected user data {other:?}"),
                     };
                 }
@@ -1939,8 +2070,12 @@ pub(super) mod gpu {
             s_mov_b32(16, 130), S_BARRIER, s_or_exec64(20), vop1(1, 0, 16),
         ];
         for host_wave32 in [true, false] {
-            let (_, widened) = translated(&body, 128, true, host_wave32);
-            assert_eq!(widened, 2, "host_wave32={host_wave32}");
+            super::super::WIDENED.set(0);
+            let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let shader = build_cs_with(&body, false, [128, 1, 1], true, true);
+            lower::TEST_HOST_WAVE32.set(was);
+            assert_eq!(shader.promoted_table_uavs.len(), 1);
+            assert_eq!(super::super::WIDENED.get(), 2, "host_wave32={host_wave32}");
         }
     }
 
@@ -2021,83 +2156,100 @@ pub(super) mod gpu {
 
     #[test]
     fn a_constant_view_read_at_fixed_offsets_is_a_root_srv_of_its_own() {
-        use super::super::{DirectConstant, SLOT_DIRECT_BASE};
+        use super::super::{DirectConstant, PROMOTED_CBV_BASE, SLOT_DIRECT_BASE};
         let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
         body.extend(smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET));
         body.push(vop1(0x001, 0, sgpr(17)));
-        let (shader, handles) = constants_cs(&body);
-        assert_eq!(
-            shader.direct_constants,
-            [DirectConstant { root_slot: SLOT_DIRECT_BASE, table_param: 1, entry: 1, end: 32 }]
-        );
-        assert!(shader.root_srvs.contains(&SLOT_DIRECT_BASE), "{:?}", shader.root_srvs);
-        assert_eq!(handles, 1, "the stored-to view's heap handle alone");
-        let (lists, handles) = lower::with_lists(|| constants_cs(&body));
-        assert!(lists.direct_constants.is_empty() && !lists.root_srvs.contains(&SLOT_DIRECT_BASE));
-        assert_eq!(handles, 2);
-        let (quad, handles) = lower::with_quad_mask(|| constants_cs(&body));
-        assert!(quad.direct_constants.is_empty() && !quad.root_srvs.contains(&SLOT_DIRECT_BASE));
-        assert_eq!(handles, 2);
+        // With promoted bindings enabled (default), static table CBVs promote to native root CBVs
+        // (`b128+` in `ROOT_CBV_SPACE`) and the output UAV promotes to a table UAV (`u0`, space2).
+        let (promoted, promoted_handles) = constants_cs(&body);
+        assert!(promoted.direct_constants.is_empty());
+        assert_eq!(promoted.promoted_cbvs, [(PROMOTED_CBV_BASE, 1, 1)]);
+        assert!(promoted.root_cbvs.contains(&PROMOTED_CBV_BASE), "{:?}", promoted.root_cbvs);
+        assert_eq!(promoted.promoted_table_uavs.len(), 1);
+        assert_eq!(promoted_handles, 0, "both CBV and output UAV promoted out of heap");
+        // With promoted bindings disabled (`VICTORYX_PROMOTE_BINDINGS=0`), legacy `direct_constants` apply.
+        lower::with_promote_cbvs_disabled(|| {
+            let (shader, handles) = constants_cs(&body);
+            assert_eq!(
+                shader.direct_constants,
+                [DirectConstant { root_slot: SLOT_DIRECT_BASE, table_param: 1, entry: 1, end: 32 }]
+            );
+            assert!(shader.root_srvs.contains(&SLOT_DIRECT_BASE), "{:?}", shader.root_srvs);
+            assert_eq!(handles, 1, "the stored-to view's heap handle alone");
+            let (lists, handles) = lower::with_lists(|| constants_cs(&body));
+            assert!(lists.direct_constants.is_empty() && !lists.root_srvs.contains(&SLOT_DIRECT_BASE));
+            assert_eq!(handles, 2);
+            let (quad, handles) = lower::with_quad_mask(|| constants_cs(&body));
+            assert!(quad.direct_constants.is_empty() && !quad.root_srvs.contains(&SLOT_DIRECT_BASE));
+            assert_eq!(handles, 2);
+        });
     }
 
     #[test]
     fn a_constant_view_read_otherwise_stays_in_the_lists() {
-        let load = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET);
-        let computed = [&load[..], &smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 0, 0), &[vop1(0x001, 0, sgpr(17))]].concat();
-        let as_buffer = [&load[..], &smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET), &mubuf(0x0C, 0, 0, 12, false, 0)].concat();
-        let picked = [
-            &load[..],
-            &smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET),
-            &[0x8000_0000 | 0x1E << 23 | 7 << 16 | 133 << 8],
-            &smem(S_LOAD_DWORDX4, 20, 4, 0, 7),
-            &smem(S_BUFFER_LOAD_DWORD, 24, 20, 0, NO_SOFFSET),
-            &[vop1(0x001, 0, sgpr(24))],
-        ]
-        .concat();
-        for (what, body) in [("computed", computed), ("as a buffer", as_buffer), ("picked", picked)] {
-            let (shader, handles) = constants_cs(&body);
-            assert!(shader.direct_constants.is_empty(), "{what}: {:?}", shader.direct_constants);
-            assert!(!shader.root_srvs.iter().any(|&s| super::super::is_direct_constant_slot(s)), "{what}");
-            assert!(handles >= 2, "{what}: the view's heap handle too");
-        }
+        lower::with_promote_cbvs_disabled(|| {
+            let load = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET);
+            let computed = [&load[..], &smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 0, 0), &[vop1(0x001, 0, sgpr(17))]].concat();
+            let as_buffer = [&load[..], &smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET), &mubuf(0x0C, 0, 0, 12, false, 0)].concat();
+            let picked = [
+                &load[..],
+                &smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET),
+                &[0x8000_0000 | 0x1E << 23 | 7 << 16 | 133 << 8],
+                &smem(S_LOAD_DWORDX4, 20, 4, 0, 7),
+                &smem(S_BUFFER_LOAD_DWORD, 24, 20, 0, NO_SOFFSET),
+                &[vop1(0x001, 0, sgpr(24))],
+            ]
+            .concat();
+            for (what, body) in [("computed", computed), ("as a buffer", as_buffer), ("picked", picked)] {
+                let (shader, handles) = constants_cs(&body);
+                assert!(shader.direct_constants.is_empty(), "{what}: {:?}", shader.direct_constants);
+                assert!(!shader.root_srvs.iter().any(|&s| super::super::is_direct_constant_slot(s)), "{what}");
+                assert!(handles >= 2, "{what}: the view's heap handle too");
+            }
+        });
     }
 
     #[test]
     fn a_root_srv_view_found_read_otherwise_goes_back_to_the_lists() {
-        let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
-        body.extend(smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET));
-        body.extend(mubuf(0x0C, 0, 0, 12, false, 0));
-        lower::direct::FORCED_DIRECT.set(Some(((1, 1), 32, 1)));
-        let (shader, handles) = constants_cs(&body);
-        assert_eq!(lower::direct::FORCED_DIRECT.take(), None, "taken");
-        assert!(shader.direct_constants.is_empty(), "{:?}", shader.direct_constants);
-        assert!(!shader.root_srvs.iter().any(|&s| super::super::is_direct_constant_slot(s)));
-        assert!(handles >= 2);
+        lower::with_promote_cbvs_disabled(|| {
+            let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
+            body.extend(smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET));
+            body.extend(mubuf(0x0C, 0, 0, 12, false, 0));
+            lower::direct::FORCED_DIRECT.set(Some(((1, 1), 32, 1)));
+            let (shader, handles) = constants_cs(&body);
+            assert_eq!(lower::direct::FORCED_DIRECT.take(), None, "taken");
+            assert!(shader.direct_constants.is_empty(), "{:?}", shader.direct_constants);
+            assert!(!shader.root_srvs.iter().any(|&s| super::super::is_direct_constant_slot(s)));
+            assert!(handles >= 2);
+        });
     }
 
     #[test]
     fn root_srvs_of_constant_views_keep_within_the_stages_budget() {
-        let views = |table: u8| {
-            let mut body = Vec::new();
-            for entry in 1..=16u32 {
-                body.extend(smem(S_LOAD_DWORDX4, 16, table, 32 * entry, NO_SOFFSET));
-                for k in 0..entry.saturating_sub(13).max(1) {
-                    body.extend(smem(S_BUFFER_LOAD_DWORD, 20 + k as u8, 16, 4 * k, NO_SOFFSET));
+        lower::with_promote_cbvs_disabled(|| {
+            let views = |table: u8| {
+                let mut body = Vec::new();
+                for entry in 1..=16u32 {
+                    body.extend(smem(S_LOAD_DWORDX4, 16, table, 32 * entry, NO_SOFFSET));
+                    for k in 0..entry.saturating_sub(13).max(1) {
+                        body.extend(smem(S_BUFFER_LOAD_DWORD, 20 + k as u8, 16, 4 * k, NO_SOFFSET));
+                    }
                 }
-            }
-            body
-        };
-        let order = |s: &HostShader| s.direct_constants.iter().map(|d| (d.root_slot, d.entry)).collect::<Vec<_>>();
-        let (mesh, _) = mesh_translated(&views(8));
-        let kept = mesh.direct_constants.len();
-        assert!((3..16).contains(&kept), "{:?}", order(&mesh));
-        assert!(root_dwords(&mesh) <= 30, "{} dwords: {:?}", root_dwords(&mesh), order(&mesh));
-        let want: Vec<(u8, u32)> =
-            [16, 15].into_iter().chain(1..).take(kept).enumerate().map(|(k, e)| (128 + k as u8, e)).collect();
-        assert_eq!(order(&mesh), want);
-        let compute = build_cs_full(&views(4), false, test_cs_io([1, 1, 1]), false, true, None, 0, |_| {});
-        assert_eq!(compute.direct_constants.len(), 16, "{:?}", order(&compute));
-        assert!(root_dwords(&compute) <= 56, "{} dwords", root_dwords(&compute));
+                body
+            };
+            let order = |s: &HostShader| s.direct_constants.iter().map(|d| (d.root_slot, d.entry)).collect::<Vec<_>>();
+            let (mesh, _) = mesh_translated(&views(8));
+            let kept = mesh.direct_constants.len();
+            assert!((3..16).contains(&kept), "{:?}", order(&mesh));
+            assert!(root_dwords(&mesh) <= 30, "{} dwords: {:?}", root_dwords(&mesh), order(&mesh));
+            let want: Vec<(u8, u32)> =
+                [16, 15].into_iter().chain(1..).take(kept).enumerate().map(|(k, e)| (128 + k as u8, e)).collect();
+            assert_eq!(order(&mesh), want);
+            let compute = build_cs_full(&views(4), false, test_cs_io([1, 1, 1]), false, true, None, 0, |_| {});
+            assert_eq!(compute.direct_constants.len(), 16, "{:?}", order(&compute));
+            assert!(root_dwords(&compute) <= 56, "{} dwords", root_dwords(&compute));
+        });
     }
 
     // --- larp#6131: one-wave lane pairs for group barriers in per-lane-exit loops ---

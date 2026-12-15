@@ -24,6 +24,7 @@ enum TypeDef {
     Ptr(Ty, u32),
     Struct(Option<String>, Vec<Ty>),
     Array(u32, Ty),
+    Vector(u32, Ty),
     Func(Ty, Vec<Ty>),
 }
 
@@ -147,6 +148,16 @@ pub(crate) mod fmf {
     /// `AllowReciprocal` (`arcp`): permits lowering `1.0 / x` to hardware `rcp(x)`
     /// without assuming inputs are non-NaN/non-Inf or ignoring signed zeros.
     pub const ARCP: u8 = 1 << 4;
+    /// NaN/Inf-safe fast-math flags (`UnsafeAlgebra | nsz | arcp` = `0x19`):
+    /// strips `nnan` (`0x02`) and `ninf` (`0x04`) on AMD hosts (`amd_strict_fp()`)
+    /// so `amdxc64.dll` keeps NaN/Inf guards intact and never propagates black
+    /// shadow blocks through indirect lighting (`VGLALALA/vodka-rdna` `72a4ee1e`,
+    /// GPL-3.0-or-later).
+    pub const SAFE_FAST: u8 = 0x19;
+    /// Full LLVM 3.7 `fast` (`UnsafeAlgebra | nnan | ninf | nsz | arcp` = `0x1f`):
+    /// emitted on non-strict `f32` `Add`/`Sub`/`Mul` when full fast-FP is
+    /// explicitly enabled (`VICTORYX_AMD_FAST_FP=1`).
+    pub const FAST: u8 = 0x1f;
 }
 
 #[derive(Debug, Clone)]
@@ -243,6 +254,23 @@ pub(crate) struct Module {
     /// Keep the non-uniform flag on `dx.op.createHandleFromHeap` intact on AMD hosts
     /// (`iceboerg00/larp-amd` `9fc9808c`, GPL-3.0-or-later).
     pub(crate) keep_non_uniform: bool,
+    /// Selective fast-FP mode (`VICTORYX_AMD_FAST_FP`, default ON on AMD RDNA 4):
+    /// emits LLVM `fast` (`0x1f`) on non-strict `f32` `Add`/`Sub`/`Mul` and enables
+    /// non-strict `fmul + fadd -> FMad` contraction (`VGLALALA/vodka-rdna` `c9d5ed1f`,
+    /// GPL-3.0-or-later).
+    pub(crate) fast_fp: bool,
+    /// Output signature IDs whose backward dataflow cone must stay strictly
+    /// IEEE-exact (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`).
+    strict_outputs: Vec<u32>,
+    /// Allows contracting single-use same-block non-strict `fmul + fadd` into
+    /// `dx.op.tertiary.f32(FMad)` during optimisation.
+    pub(crate) allow_fmad_contract: bool,
+    /// A pixel program ([`Self::set_pixel_stage`]): guards against helper-lane
+    /// dynamic wave skips and enables pixel-specific heuristics.
+    pub(crate) pixel_stage: bool,
+    /// `VICTORYX_WAVE_UNIFORM_OPT` as this module takes it, and whether the
+    /// host is NVIDIA's for it (`None`: as the process says).
+    wave_uniform: Option<(bool, bool)>,
     consts: Vec<(Ty, Const)>,
     const_ids: FxHashMap<(Ty, Const), u32>,
     globals: Vec<Global>,
@@ -297,6 +325,205 @@ impl Module {
     /// optimisation on AMD hosts (`iceboerg00/larp-amd` `9fc9808c`, GPL-3.0-or-later).
     pub(crate) fn set_keep_non_uniform(&mut self, on: bool) {
         self.keep_non_uniform = on;
+    }
+
+    /// Enables selective LLVM `fast` math flags on non-strict `f32` `Add`/`Sub`/`Mul`
+    /// instructions (ported from `VGLALALA/vodka-rdna` `c9d5ed1f`, GPL-3.0-or-later).
+    pub(crate) fn set_fast_fp(&mut self, on: bool) {
+        self.fast_fp = on;
+    }
+
+    /// Marks output signature IDs whose backward dataflow cone must stay strictly
+    /// IEEE-exact (no LLVM `fast` flags and no `FMad` contraction).
+    pub(crate) fn set_strict_outputs(&mut self, ids: Vec<u32>) {
+        self.strict_outputs = ids;
+    }
+
+    /// Enables safe non-strict `fmul + fadd -> FMad` contraction in [`Module::optimise`]
+    /// (always skipping [`Self::strict_fp_insts`]).
+    pub(crate) fn set_allow_fmad_contract(&mut self, on: bool) {
+        self.allow_fmad_contract = on;
+    }
+
+    pub(crate) fn set_pixel_stage(&mut self) {
+        self.pixel_stage = true;
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn set_wave_uniform(&mut self, on: bool, nvidia: bool) {
+        self.wave_uniform = Some((on, nvidia));
+    }
+
+    /// Rewrite pixel signature IDs before metadata and PSV0 are emitted.
+    /// Keep the original row, column and vertex operands of each read.
+    pub(super) fn remap_pixel_inputs(&mut self, map: &[(u32, u8)]) -> Option<()> {
+        for i in 0..self.insts.len() {
+            let Op::Call(f, args) = &self.insts[i].op else {
+                continue;
+            };
+            let name = &self.funcs[*f as usize].name;
+            if !name.starts_with("dx.op.loadInput.") && !name.starts_with("dx.op.attributeAtVertex.")
+            {
+                continue;
+            }
+            let old = usize::try_from(self.int_value(*args.get(1)?)?).ok()?;
+            let col = u8::try_from(self.int_value(*args.get(3)?)?).ok()?;
+            let &(id, width) = map.get(old)?;
+            if col >= width {
+                return None;
+            }
+            let value = self.i32(id);
+            if let Op::Call(_, args) = &mut self.insts[i].op {
+                args[1] = value;
+            }
+        }
+        Some(())
+    }
+
+    /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct
+    /// non-finite-producing op (`fdiv`/`v_rcp_f32`, `log2`, `rsqrt`, `exp2`, or
+    /// a non-finite constant), traced up to `depth` hops through selects, phis,
+    /// bitcasts, negations, and `fabs`.
+    pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
+        match v {
+            V::Const(_) => self.float_k(v).is_some_and(|x| !x.is_finite()),
+            V::Inst(idx) => {
+                let inst = &self.insts[idx as usize];
+                match &inst.op {
+                    Op::Bin(Bin::SDiv, _, _, _) => {
+                        matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if name == "dx.op.unary.f32" {
+                            match args.first().and_then(|&op| self.int_value(op)) {
+                                // 21 = Exp, 23 = Log, 25 = Rsqrt
+                                Some(21 | 23 | 25) => true,
+                                // 6 = FAbs
+                                Some(6) if depth > 0 => args
+                                    .get(1)
+                                    .is_some_and(|&a| self.may_be_non_finite(a, depth - 1)),
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    Op::Bin(Bin::Sub, a, b, _)
+                        if depth > 0
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && self.float_k(*a) == Some(0.0) =>
+                    {
+                        self.may_be_non_finite(*b, depth - 1)
+                    }
+                    Op::Select(_, t, f) if depth > 0 => {
+                        self.may_be_non_finite(*t, depth - 1)
+                            || self.may_be_non_finite(*f, depth - 1)
+                    }
+                    Op::Phi(arms) if depth > 0 => {
+                        arms.iter().any(|&(a, _)| self.may_be_non_finite(a, depth - 1))
+                    }
+                    Op::Cast(Cast::Bitcast, x) if depth > 0 => {
+                        self.may_be_non_finite(*x, depth - 1)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Instructions whose `f32` binary ops must stay strictly IEEE-exact (no
+    /// LLVM `fast` flags and no `FMad` contraction):
+    /// - The full backward dataflow cone of every `storeOutput` /
+    ///   `storeVertexOutput` targeting `self.strict_outputs` (`SV_Position`,
+    ///   `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`), including through
+    ///   LDS loads/stores.
+    /// - The full backward dataflow cone of `dx.op.isSpecialFloat.*` and
+    ///   `fcmp ord` / `uno` so `nnan`/`ninf` never eliminates NaN/Inf checks.
+    /// - The full backward dataflow cone of `dx.op.rayQuery_TraceRayInline` so
+    ///   ray origin, direction, tmin, and tmax stay bit-exact.
+    /// - Float `fdiv` (`Bin::SDiv`, preserving its own explicit `fmf` such as
+    ///   `fmf::ARCP` on non-quantized reciprocals) and float `Add`/`Sub`/`Mul`
+    ///   directly consuming a potentially non-finite operand (`may_be_non_finite`).
+    pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
+        let mut strict = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
+            if let V::Inst(idx) = v
+                && !strict[idx as usize]
+            {
+                strict[idx as usize] = true;
+                work.push(idx);
+            }
+        };
+        let mut has_stores = false;
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                match &inst.op {
+                    Op::Store(..) => has_stores = true,
+                    Op::Bin(Bin::SDiv, _, _, _)
+                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
+                    {
+                        strict[i as usize] = true;
+                    }
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b, _)
+                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && (self.may_be_non_finite(*a, 2)
+                                || self.may_be_non_finite(*b, 2)) =>
+                    {
+                        strict[i as usize] = true;
+                    }
+                    Op::Cmp(p, a, b) if matches!(*p, pred::ORD | pred::UNO) => {
+                        mark(*a, &mut strict, &mut work);
+                        mark(*b, &mut strict, &mut work);
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if !self.strict_outputs.is_empty()
+                            && (name.starts_with("dx.op.storeOutput.")
+                                || name.starts_with("dx.op.storeVertexOutput."))
+                            && let Some(&sig_v) = args.get(1)
+                            && let Some(sig_id) = self.int_value(sig_v)
+                            && u32::try_from(sig_id)
+                                .ok()
+                                .is_some_and(|id| self.strict_outputs.contains(&id))
+                            && let Some(&val) = args.get(4)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        } else if name.starts_with("dx.op.isSpecialFloat.")
+                            && let Some(&val) = args.get(1)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        } else if name == "dx.op.rayQuery_TraceRayInline" {
+                            for &arg in args.iter().skip(1) {
+                                mark(arg, &mut strict, &mut work);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut seeded_lds = false;
+        while let Some(i) = work.pop() {
+            if matches!(self.insts[i as usize].op, Op::Load(..)) && has_stores && !seeded_lds {
+                seeded_lds = true;
+                for blk in &self.blocks {
+                    for &s in &blk.body {
+                        if let Op::Store(_, val) = self.insts[s as usize].op {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                }
+            }
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                mark(v, &mut strict, &mut work);
+            });
+        }
+        strict
     }
 
     fn ty(&mut self, def: TypeDef) -> Ty {
@@ -374,6 +601,9 @@ impl Module {
     }
     pub fn array(&mut self, n: u32, of: Ty) -> Ty {
         self.ty(TypeDef::Array(n, of))
+    }
+    pub fn vector(&mut self, n: u32, of: Ty) -> Ty {
+        self.ty(TypeDef::Vector(n, of))
     }
     pub fn named_struct(&mut self, name: &str, fields: Vec<Ty>) -> Ty {
         self.ty(TypeDef::Struct(Some(name.into()), fields))
@@ -1348,6 +1578,11 @@ impl Module {
         self.blocks.len()
     }
 
+    /// Number of instructions emitted into the module so far.
+    pub fn inst_count(&self) -> usize {
+        self.insts.len()
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
@@ -2185,6 +2420,7 @@ impl Module {
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
+                TypeDef::Vector(n, e) => w.record(12, &[u64::from(*n), u64::from(e.0)]),
                 TypeDef::Struct(name, fields) => {
                     r.clear();
                     r.push(0);
@@ -2429,6 +2665,12 @@ impl Module {
         }
         w.exit();
 
+        let strict_fp = if self.fast_fp {
+            self.strict_fp_insts()
+        } else {
+            Vec::new()
+        };
+
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
@@ -2442,8 +2684,24 @@ impl Module {
                 };
                 match &inst.op {
                     Op::Bin(op, a, b, fmf) => {
-                        if *fmf != 0 {
-                            w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(*fmf)]);
+                        let is_fneg = *op == Bin::Sub && self.float_k(*a) == Some(0.0);
+                        let flags = if self.fast_fp
+                            && !strict_fp[i as usize]
+                            && !is_fneg
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && matches!(op, Bin::Add | Bin::Sub | Bin::Mul)
+                        {
+                            let base = if super::amd_strict_fp() {
+                                fmf::SAFE_FAST
+                            } else {
+                                fmf::FAST
+                            };
+                            u64::from(*fmf | base)
+                        } else {
+                            u64::from(*fmf)
+                        };
+                        if flags != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, flags]);
                         } else {
                             w.record(2, &[rel(*a), rel(*b), *op as u64]);
                         }

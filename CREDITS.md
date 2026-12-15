@@ -137,6 +137,7 @@ which licence. Nothing listed here is presented as ReVIve's own.
 | Project | Licence | What was taken |
 |---|---|---|
 | **D3D12 Memory Allocator**, © Advanced Micro Devices, Inc. | MIT | `runtime/crates/vx-gpu/d3d12ma` (licence and notices in the folder). |
+| **fast-bcpack**, https://github.com/SergeAx/fast-bcpack, by **Sergey Aksenov** (`@SergeAx`, `skuza-oss/vodka#470`) | MIT OR Apache-2.0 | AVX2/scalar BCPack BC1–BC7 texture decompression (`runtime/crates/vx-formats/src/bcpack.rs`). |
 | **NVIDIA Image Scaling (NIS)** | MIT | `runtime/crates/vx-gpu/src/nis` (licence in the folder). |
 | **AMD FidelityFX SDK**, https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK | MIT (API); AMD's licence (DLLs) | The API larp calls; the signed DLLs ship only in release packages. |
 | Rust crates | see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | Dependencies of the runtime and the launcher. |

@@ -212,6 +212,7 @@ unsafe impl Send for Memory {}
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
 /// What a draw binds.
+#[derive(Clone)]
 pub(crate) struct Ready {
     pub(crate) directory: u64,
     pub(crate) faults: u64,
@@ -343,7 +344,7 @@ impl Memory {
                     });
                     return Err("no number left for another copy");
                 };
-                self.handed += 1;
+                bump_handed(&mut self.handed);
                 self.by_shadow.insert(
                     key,
                     CopyNumber::try_from(n).expect("copy index is bounded by COPIES"),
@@ -502,7 +503,7 @@ impl Memory {
             // No number was handed out, but the view heaps' slots of these
             // show the null view from their next look on (`ready`): a slot
             // keeps the buffer it views.
-            self.handed += 1;
+            bump_handed(&mut self.handed);
             ORPHANS[0].fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
             ORPHANS[1].fetch_add(gone.iter().map(|s| s.span().1).sum::<u64>(), std::sync::atomic::Ordering::Relaxed);
         }
@@ -565,6 +566,9 @@ pub(crate) fn forget_heap(host: &HostHeap) {
     let gone = memory()
         .as_mut()
         .and_then(|m| m.heaps.remove(&(std::ptr::from_ref(host) as usize)));
+    if gone.is_some() {
+        MEMORY_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
     drop(gone);
 }
 
@@ -670,6 +674,95 @@ pub(crate) fn report(frames: f64) {
 /// has its view in `heap`'s run and is brought up to date when `list` is
 /// submitted (and, with `writes`, copied back after). None if the host
 /// cannot hold it; the draw is then dropped.
+/// Moves at each new frame, heap eviction, and hand-out or give-back of a copy
+/// number (`Memory::handed`), so [`ready_cached`] reuses an answer only while
+/// nothing has changed for the list/heap.
+/// Adapted from upstream commit `380a5ef7` (GPL-3.0-or-later).
+static MEMORY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn bump_handed(handed: &mut u64) {
+    *handed += 1;
+    MEMORY_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Per-`State` cache for [`ready_cached`], cleared on `State::clear()`.
+#[derive(Clone)]
+pub(crate) struct ReadyCache {
+    list_id: u64,
+    heap_key: usize,
+    frame: u64,
+    epoch: u64,
+    addr_hash: u64,
+    const_hash: u64,
+    writes: bool,
+    ready: Ready,
+}
+
+#[inline]
+fn hash_u64_slice(slice: &[u64]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = rustc_hash::FxHasher::default();
+    h.write_usize(slice.len());
+    for &x in slice {
+        h.write_u64(x);
+    }
+    h.finish()
+}
+
+#[inline]
+fn hash_u32_slice(slice: &[u32]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = rustc_hash::FxHasher::default();
+    h.write_usize(slice.len());
+    for &x in slice {
+        h.write_u32(x);
+    }
+    h.finish()
+}
+
+/// Cached wrapper around [`ready`] that skips locking [`MEMORY`] when
+/// `(list.id(), heap, frame, MEMORY_GEN, addresses, constants, writes)` is
+/// unchanged. `MEMORY_GEN` is loaded before `ready` runs so any concurrent
+/// hand-out leaves the stored entry already behind.
+pub(crate) fn ready_cached(
+    list: &HostList,
+    heap: &HostHeap,
+    addresses: &[u64],
+    constants: &[u32],
+    writes: bool,
+    cache: &mut Option<ReadyCache>,
+) -> Option<Ready> {
+    let list_id = list.id();
+    let heap_key = std::ptr::from_ref(heap) as usize;
+    let frame = crate::frame::current();
+    let epoch = MEMORY_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let addr_hash = hash_u64_slice(addresses);
+    let const_hash = hash_u32_slice(constants);
+    if let Some(c) = cache.as_ref()
+        && c.list_id == list_id
+        && c.heap_key == heap_key
+        && c.frame == frame
+        && c.epoch == epoch
+        && c.addr_hash == addr_hash
+        && c.const_hash == const_hash
+        && c.writes == writes
+    {
+        return Some(c.ready.clone());
+    }
+    let r = ready(list, heap, addresses, constants, writes)?;
+    *cache = Some(ReadyCache {
+        list_id,
+        heap_key,
+        frame,
+        epoch,
+        addr_hash,
+        const_hash,
+        writes,
+        ready: r.clone(),
+    });
+    Some(r)
+}
+
 pub(crate) fn ready(
     list: &HostList,
     heap: &HostHeap,
@@ -693,6 +786,7 @@ pub(crate) fn ready(
         if orphans_let_go() {
             let_go.0.extend(m.orphans());
         }
+        MEMORY_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
     for &address in addresses {
         m.name(address);
@@ -840,5 +934,61 @@ mod tests {
         // Named in a frame after the one asked about (another thread moved
         // the frame on): not idle.
         assert!(!orphaned(1, used, used - 1));
+    }
+
+    #[test]
+    fn every_hand_out_or_give_back_moves_the_ready_cache_generation() {
+        let mut handed = 7;
+        let before = MEMORY_GEN.load(std::sync::atomic::Ordering::Acquire);
+        bump_handed(&mut handed);
+        bump_handed(&mut handed);
+        assert_eq!(handed, 9);
+        assert!(MEMORY_GEN.load(std::sync::atomic::Ordering::Acquire) >= before + 2);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 device; benchmarks memory::ready vs ready_cached in release"]
+    fn bench_ready_cached_vs_mutex() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const CALLS: usize = 50_000;
+        let host = crate::host::host().expect("D3D12 device");
+        let list = host.new_list().expect("host list");
+        let heap = crate::descriptor::test_view_heap();
+        let host_heap = heap.host().expect("host view heap");
+        let addresses = [0x1000_0000u64, 0x2000_0000, 0x3000_0000, 0x4000_0000];
+        let constants = [1u32, 2, 3, 4, 5, 6, 7, 8];
+
+        let _ = ready(&list, host_heap, &addresses, &constants, false).expect("ready warmup");
+
+        let t0 = Instant::now();
+        let mut s0 = 0u64;
+        for _ in 0..CALLS {
+            let r = ready(&list, host_heap, &addresses, &constants, false).unwrap();
+            s0 ^= r.directory ^ u64::from(r.base);
+        }
+        let base_dt = t0.elapsed();
+        black_box(s0);
+
+        let mut cache = None;
+        let _ = ready_cached(&list, host_heap, &addresses, &constants, false, &mut cache).unwrap();
+        let t1 = Instant::now();
+        let mut s1 = 0u64;
+        for _ in 0..CALLS {
+            let r = ready_cached(&list, host_heap, &addresses, &constants, false, &mut cache).unwrap();
+            s1 ^= r.directory ^ u64::from(r.base);
+        }
+        let opt_dt = t1.elapsed();
+        black_box(s1);
+
+        eprintln!(
+            "memory::ready benchmark ({CALLS} calls): uncached={:?} ({:.1} ns/call) vs ready_cached={:?} ({:.1} ns/call), speedup={:.2}x",
+            base_dt,
+            base_dt.as_nanos() as f64 / CALLS as f64,
+            opt_dt,
+            opt_dt.as_nanos() as f64 / CALLS as f64,
+            base_dt.as_secs_f64() / opt_dt.as_secs_f64(),
+        );
     }
 }

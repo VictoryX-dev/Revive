@@ -47,8 +47,13 @@ const MAX_WAIT_SPIN_US: u32 = 200;
 const AUTO_WAIT_SPIN_THREADS: usize = 12;
 const AUTO_WAIT_SPIN_US: u32 = 50;
 
-/// Poll cadence while the title's wait is in its short spin window.
-const WAIT_POLL_INTERVAL: Duration = Duration::from_micros(1);
+/// Initial poll cadence and exponential-backoff cap while in the short spin window.
+/// Doubling `1 -> 2 -> 4 -> 8 -> 16 us` keeps <1 us initial wakeup latency while
+/// cutting ring-0 `WaitForSingleObject(handle, 0)` syscalls per 50 us wait from ~50 to ~6.
+const WAIT_POLL_INITIAL_US: u64 = 1;
+const WAIT_POLL_MAX_US: u64 = 16;
+/// `PAUSE` iterations between `Instant::now()` timestamp reads during spin waits.
+const WAIT_SPIN_BATCH: u32 = 16;
 
 /// Default spin window for a host with `logical_threads` hardware threads.
 fn default_wait_spin_us(logical_threads: usize) -> u32 {
@@ -124,6 +129,7 @@ fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u3
     }
 
     let deadline = Instant::now() + Duration::from_micros(u64::from(spin_us));
+    let mut poll_us = WAIT_POLL_INITIAL_US;
     let mut first_poll = true;
     loop {
         if !first_poll && Instant::now() >= deadline {
@@ -141,12 +147,15 @@ fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u3
             break;
         }
 
-        let next_poll = now + WAIT_POLL_INTERVAL;
-        while {
-            let now = Instant::now();
-            now < next_poll && now < deadline
-        } {
-            spin_loop();
+        let next_poll = (now + Duration::from_micros(poll_us)).min(deadline);
+        poll_us = (poll_us << 1).min(WAIT_POLL_MAX_US);
+        loop {
+            for _ in 0..WAIT_SPIN_BATCH {
+                spin_loop();
+            }
+            if Instant::now() >= next_poll {
+                break;
+            }
         }
     }
 
@@ -385,5 +394,109 @@ mod tests {
 
         // SAFETY: close the handle created above after the signaler has joined.
         assert_ne!(unsafe { CloseHandle(event) }, 0);
+    }
+
+    #[test]
+    fn exponential_backoff_bounds_zero_timeout_polls() {
+        let mut zero_polls = 0u32;
+        let result = wait_with_spin(1, 50, |timeout| {
+            if timeout == 0 {
+                zero_polls += 1;
+            }
+            WAIT_TIMEOUT
+        });
+        assert_eq!(result, WAIT_TIMEOUT);
+        assert!(
+            (2..=10).contains(&zero_polls),
+            "50 us spin with 1->2->4->8->16 us backoff should poll 2..=10 times, got {zero_polls}"
+        );
+    }
+
+    /// Compares fixed 1 us polling (old) vs exponential backoff (new) on real
+    /// Windows `WaitForSingleObject` kernel transitions across 16 concurrent threads.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_wait_spin_kernel_syscalls() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        fn old_wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u32) -> u32 {
+            if timeout_ms == 0 || spin_us == 0 {
+                return wait(timeout_ms);
+            }
+            let deadline = Instant::now() + Duration::from_micros(u64::from(spin_us));
+            let mut first = true;
+            loop {
+                if !first && Instant::now() >= deadline {
+                    break;
+                }
+                first = false;
+                let r = wait(0);
+                if r != WAIT_TIMEOUT {
+                    return r;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let next_poll = now + Duration::from_micros(1);
+                while {
+                    let now = Instant::now();
+                    now < next_poll && now < deadline
+                } {
+                    spin_loop();
+                }
+            }
+            wait(timeout_ms)
+        }
+
+        const THREADS: usize = 16;
+        const ITERS: usize = 500;
+        let run = |label: &str, use_new: bool| {
+            let calls = Arc::new(AtomicU64::new(0));
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..THREADS {
+                    let calls = calls.clone();
+                    let barrier = barrier.clone();
+                    s.spawn(move || {
+                        // SAFETY: unsignaled event owned by this thread and closed below.
+                        let ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+                        assert!(!ev.is_null());
+                        barrier.wait();
+                        let mut local = 0u64;
+                        for _ in 0..ITERS {
+                            let cb = |timeout: u32| {
+                                if timeout == 0 {
+                                    local += 1;
+                                    // SAFETY: valid unsignaled event handle.
+                                    unsafe { host_wait_for_single_object(ev, 0) }
+                                } else {
+                                    WAIT_TIMEOUT
+                                }
+                            };
+                            if use_new {
+                                wait_with_spin(1, 50, cb);
+                            } else {
+                                old_wait_with_spin(1, 50, cb);
+                            }
+                        }
+                        calls.fetch_add(local, Ordering::Relaxed);
+                        // SAFETY: valid handle created above.
+                        unsafe { CloseHandle(ev) };
+                    });
+                }
+            });
+            let elapsed = t0.elapsed();
+            let total_syscalls = calls.load(Ordering::Relaxed);
+            let per_wait = total_syscalls as f64 / (THREADS * ITERS) as f64;
+            println!(
+                "WAITS [{label:12}] 16T x {ITERS} waits (50 us spin): total_syscalls={total_syscalls:7} ({per_wait:4.1}/wait), wall={:.2} ms",
+                elapsed.as_secs_f64() * 1e3
+            );
+        };
+        run("fixed-1us", false);
+        run("exp-backoff", true);
     }
 }

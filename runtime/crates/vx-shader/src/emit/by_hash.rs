@@ -11,7 +11,8 @@
 //!   consulted from [`crate::native::NativeProgram::patched_code`], which every translation
 //!   path builds its IR from). What follows – IR, structurisation, lowering – then treats the
 //!   program like any other. The key is the length and FNV-1a of the code, the only bytes
-//!   that path holds.
+//!   that path holds. Code replaced to keep more in LDS than the title's build of the program
+//!   allocates gets its LDS by the same key ([`LDS_BYTES`]).
 //! - Lowering rules ([`Rules`], [`TABLE`]): what the lowering does differently for the
 //!   program ([`rules`], entered in `emit` for every form tried). The key is the first 8
 //!   bytes of the BLAKE3 hash of the container's `DXIL` part (the console code and its stage
@@ -56,21 +57,129 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
-const S_NOP: u32 = 0xBF80_0000;
+// Opt-in sun-tile nibble packing for 2f03a2df10503cef (`VICTORYX_SUN_TILE_PACK=1`).
+// Adapted from `skuza-oss/vodka` (GPL-3.0-or-later).
+const SUN_TILE_PACK: &[Code] = &[
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1330,
+        to: 0x1334,
+        words: &[0x8709_8F14], // s_and_b32 s9, s20, 15
+        every_host: true,
+    },
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1354,
+        to: 0x1358,
+        words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
+        every_host: true,
+    },
+];
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
-fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
-    CODE.iter()
-        .filter(|r| r.every_host || super::host_uses_wave32())
-        .filter(move |r| r.len == len && r.fnv == fnv)
+fn sun_tile_pack() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        sun_tile_requested(std::env::var("VICTORYX_SUN_TILE_PACK").ok().as_deref())
+    })
 }
 
-/// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
+fn sun_tile_requested(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+// Opt-in A/B for CS_TemporalResolve2_Water (`VICTORYX_WATER_TAPS=1`): reuse s96
+// (half = 1, full = 0) to skip unused projected taps while preserving s74 and
+// the loop back-edge. Adapted from `skuza-oss/vodka` (GPL-3.0-or-later).
+const WATER_TAPS: &[Code] = &[
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x114,
+        to: 0x118,
+        every_host: true,
+        words: &[0x8F59_8160], // s_lshl_b32 s89, s96, 1
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x1d8,
+        to: 0x1dc,
+        every_host: true,
+        words: &[0x9302_594A], // s_mul_i32 s2, s74, s89
+    },
+];
+
+fn water_taps_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORYX_WATER_TAPS").ok().as_deref() == Some("1"))
+}
+
+fn water_tap_rules(
+    len: usize,
+    fnv: u64,
+    enabled: impl Fn() -> bool,
+) -> impl Iterator<Item = &'static Code> {
+    WATER_TAPS
+        .iter()
+        .filter(move |r| r.len == len && r.fnv == fnv && enabled())
+}
+
+/// Shared memory required by replacement code on every host, keyed by the same
+/// `(length, FNV-1a)` as [`CODE`]. The last field is the allocation in bytes.
+/// Ported from `skuza-oss/vodka` / `LarpCity #5225` (GPL-3.0-or-later).
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
+/// Shared memory allocation in bytes for a compute program, applying [`LDS_BYTES`]
+/// when the program's code has a matching rule. Only hashes candidates whose
+/// byte length appears in [`LDS_BYTES`].
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    if !LDS_BYTES.iter().any(|e| e.0 == code.len()) {
+        return cs.lds_bytes();
+    }
+    lds_rule(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
+}
+
+const S_NOP: u32 = 0xBF80_0000;
+
+/// The rules of [`CODE`], [`SUN_TILE_PACK`], and [`WATER_TAPS`] for a program's GFX10 code as
+/// stored, on this host, in table order: a program may have several, each a stretch of its own.
+fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
+    code_rules_for(code.len(), code_key(code))
+}
+
+fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    code_rules_with(len, fnv, sun_tile_pack).chain(water_tap_rules(len, fnv, water_taps_enabled))
+}
+
+fn code_rules_with(
+    len: usize,
+    fnv: u64,
+    sun_pack: impl Fn() -> bool,
+) -> impl Iterator<Item = &'static Code> {
+    let matches = move |r: &&Code| r.len == len && r.fnv == fnv;
+    let sun = SUN_TILE_PACK
+        .iter()
+        .filter(move |r| matches(r) && sun_pack());
+    CODE.iter()
+        .filter(matches)
+        .chain(sun)
+        .filter(|r| r.every_host || super::host_uses_wave32())
+}
+
+/// `code` (a program's GFX10 code as stored) with what active rules replace in that program on
 /// this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
+    apply_code_rules(code, rules);
+}
+
+fn apply_code_rules(code: &mut [u8], rules: impl IntoIterator<Item = &'static Code>) {
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
@@ -243,6 +352,207 @@ pub(super) enum Rule {
 
 const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
 
+/// Optimization profile selected for a single program by hash (`PROFILES` or
+/// `VICTORYX_SHADER_PROFILES`), trading cross-block CSE, hoisting, and
+/// rematerialization against Wave32/Wave64 register pressure and occupancy.
+/// Ported from `skuza-oss/vodka` (`60e4ffd`, GPL-3.0-or-later, adapted from
+/// nerofrizzy/Whiskey v0.1.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) enum OptProfile {
+    /// Default pressure-aware heuristic (`Balanced` / `WideLoads` / `Standard`).
+    #[default]
+    Auto,
+    /// Pure baseline: full cross-block CSE, `FIXED`, LICM.
+    Standard,
+    /// Pressure-aware relief: local handles/host-table/fixed/const-int, capped LICM.
+    Balanced,
+    /// Full pressure relief: all CSE block-local, no `FIXED`, no LICM.
+    Aggressive,
+    /// Baseline minus cross-block `FIXED`; keeps full cross-block pure `REUSE` and LICM.
+    NoFixed,
+    /// Baseline minus LICM; keeps full cross-block pure `REUSE` and `FIXED`.
+    NoHoist,
+    /// Baseline + rematerialization hint.
+    RematOnly,
+    /// `Balanced` + rematerialization hint.
+    BalancedRemat,
+    /// `Balanced` + sinking/rematerialization hint.
+    BalancedSinkRemat,
+    /// `Aggressive` + rematerialization hint.
+    AggressiveRemat,
+    /// `Aggressive` + sinking/rematerialization hint.
+    AggressiveSinkRemat,
+    /// `NoHoist` + rematerialization hint.
+    NoHoistRemat,
+    /// `NoFixed` + rematerialization hint.
+    NoFixedRemat,
+    /// `Standard` + wide raw-buffer vectorization hint.
+    WideLoads,
+    /// `Balanced` + wide raw-buffer vectorization hint.
+    BalancedWide,
+    /// `BalancedRemat` + wide raw-buffer vectorization hint.
+    BalancedRematWide,
+    /// `BalancedSinkRemat` + wide raw-buffer vectorization hint.
+    BalancedSinkRematWide,
+    /// `NoHoist` + wide raw-buffer vectorization hint.
+    NoHoistWide,
+    /// `AggressiveSinkRemat` + wide raw-buffer vectorization hint.
+    AggressiveSinkRematWide,
+    /// `Standard` CSE/LICM with loop-only descriptor hoisting hint.
+    LoopOnlyDesc,
+    /// `LoopOnlyDesc` + wide raw-buffer vectorization hint.
+    LoopOnlyDescWide,
+}
+
+impl OptProfile {
+    fn tag(self) -> u64 {
+        match self {
+            Self::Auto => 0,
+            Self::Standard => 1,
+            Self::Balanced => 2,
+            Self::Aggressive => 3,
+            Self::NoFixed => 4,
+            Self::NoHoist => 5,
+            Self::RematOnly => 6,
+            Self::BalancedRemat => 7,
+            Self::BalancedSinkRemat => 8,
+            Self::AggressiveRemat => 9,
+            Self::AggressiveSinkRemat => 10,
+            Self::NoHoistRemat => 11,
+            Self::NoFixedRemat => 12,
+            Self::WideLoads => 13,
+            Self::BalancedWide => 14,
+            Self::BalancedRematWide => 15,
+            Self::BalancedSinkRematWide => 16,
+            Self::NoHoistWide => 17,
+            Self::AggressiveSinkRematWide => 18,
+            Self::LoopOnlyDesc => 19,
+            Self::LoopOnlyDescWide => 20,
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some(Self::Auto),
+            "standard" | "std" | "baseline" => Some(Self::Standard),
+            "balanced" | "bal" | "exp9b" => Some(Self::Balanced),
+            "aggressive" | "agg" | "exp9" => Some(Self::Aggressive),
+            "nofixed" | "no_fixed" => Some(Self::NoFixed),
+            "nohoist" | "no_hoist" => Some(Self::NoHoist),
+            "rematonly" | "remat_only" | "remat" => Some(Self::RematOnly),
+            "balancedremat" | "balanced_remat" | "balremat" => Some(Self::BalancedRemat),
+            "balancedsinkremat" | "balanced_sink_remat" | "balsink" | "exp10" => {
+                Some(Self::BalancedSinkRemat)
+            }
+            "aggressiveremat" | "aggressive_remat" | "aggremat" => Some(Self::AggressiveRemat),
+            "aggressivesinkremat" | "aggressive_sink_remat" | "aggsink" => {
+                Some(Self::AggressiveSinkRemat)
+            }
+            "nohoistremat" | "nohoist_remat" | "no_hoist_remat" => Some(Self::NoHoistRemat),
+            "nofixedremat" | "nofixed_remat" | "no_fixed_remat" => Some(Self::NoFixedRemat),
+            "wideloads" | "wide_loads" | "load4" => Some(Self::WideLoads),
+            "balancedwide" | "balanced_wide" => Some(Self::BalancedWide),
+            "balancedrematwide" | "balanced_remat_wide" => Some(Self::BalancedRematWide),
+            "balancedsinkrematwide" | "balanced_sink_remat_wide" => {
+                Some(Self::BalancedSinkRematWide)
+            }
+            "nohoistwide" | "no_hoist_wide" => Some(Self::NoHoistWide),
+            "aggressivesinkrematwide" | "aggressive_sink_remat_wide" => {
+                Some(Self::AggressiveSinkRematWide)
+            }
+            "looponlydesc" | "loop_only_desc" => Some(Self::LoopOnlyDesc),
+            "looponlydescwide" | "loop_only_desc_wide" => Some(Self::LoopOnlyDescWide),
+            _ => None,
+        }
+    }
+}
+
+const PROFILES: &[(u64, OptProfile)] = include!("by_hash/profiles.rs");
+
+struct EnvProfiles {
+    map: std::collections::HashMap<u64, OptProfile>,
+    wildcard: Option<OptProfile>,
+}
+
+fn parse_profile_spec(spec: &str) -> EnvProfiles {
+    let mut map = std::collections::HashMap::new();
+    let mut wildcard = None;
+    for raw_line in spec.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        for token in line.split([',', ';']) {
+            let token = token.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let Some((lhs, rhs)) = token.split_once('=') else {
+                continue;
+            };
+            let Some(prof) = OptProfile::parse(rhs) else {
+                continue;
+            };
+            let key = lhs.trim();
+            if key == "*" {
+                wildcard = Some(prof);
+            } else {
+                let hex = key
+                    .strip_prefix("0x")
+                    .or_else(|| key.strip_prefix("0X"))
+                    .unwrap_or(key);
+                if let Ok(h) = u64::from_str_radix(hex, 16) {
+                    map.insert(h, prof);
+                }
+            }
+        }
+    }
+    EnvProfiles { map, wildcard }
+}
+
+fn env_profiles() -> &'static EnvProfiles {
+    static ENV: std::sync::OnceLock<EnvProfiles> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        let Some(val) = std::env::var("VICTORYX_SHADER_PROFILES").ok() else {
+            return EnvProfiles {
+                map: std::collections::HashMap::new(),
+                wildcard: None,
+            };
+        };
+        let trimmed = val.trim();
+        let text = if let Some(path) = trimmed.strip_prefix('@') {
+            std::fs::read_to_string(path).unwrap_or_default()
+        } else {
+            trimmed.to_owned()
+        };
+        parse_profile_spec(&text)
+    })
+}
+
+/// The resolved optimization profile for program hash `h`.
+/// Returns `OptProfile::Auto` for `h == 0` (synthetic modules outside `enter_hash`).
+pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
+    if h == 0 {
+        return OptProfile::Auto;
+    }
+    let env = env_profiles();
+    if let Some(&prof) = env.map.get(&h) {
+        return prof;
+    }
+    if let Some(prof) = env.wildcard {
+        return prof;
+    }
+    PROFILES
+        .iter()
+        .find(|e| e.0 == h)
+        .map_or(OptProfile::Auto, |e| e.1)
+}
+
+/// The resolved optimization profile of the program currently being emitted on this thread.
+pub(crate) fn current_opt_profile() -> OptProfile {
+    opt_profile_of(current_hash())
+}
+
 /// Programs whose LDS reads stay inside the group's memory in the lanes outside EXEC
 /// (`lower::with_idle_lds_reads`). Each of them runs on a host of 32-lane waves in a form that
 /// leaves skips or early-outs out, so that every lane walks to the group barriers its LDS
@@ -363,7 +673,30 @@ pub(super) fn lowering(c: &Container) -> Lowering {
     lowering_of(hash(c))
 }
 
+/// `VICTORYX_CLASSIFIER_UINT`: emit the shadow and raster classifiers' packed tile-flag UAV
+/// (`user_data 4, dword 480`) as scalar `R32_UINT` instead of the default `float4` view.
+/// Defaults to `true` on AMD hosts (where tiled shadows and shaded regions require it) and
+/// `false` on NVIDIA / other hosts (where `R32_UINT` breaks tiled shadows and produces coarse
+/// dark shadow blocks on RTX cards; ported from `skuza-oss/vodka` #1159 / `MiniXS` #691,
+/// GPL-3.0-or-later). Set `1`/`on` or `0`/`off` to override; covered by [`crate::SWITCHES`].
+pub fn classifier_uint() -> bool {
+    match std::env::var("VICTORYX_CLASSIFIER_UINT")
+        .ok()
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => super::lower::host_is_amd(),
+    }
+}
+
 fn lowering_of(h: u64) -> Lowering {
+    lowering_of_with_uint(h, classifier_uint())
+}
+
+fn lowering_of_with_uint(h: u64, uint_enabled: bool) -> Lowering {
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -374,8 +707,10 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
-        // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+        // The shadow and raster classifiers access packed tile flags through R32_UINT on AMD
+        // hosts; NVIDIA breaks tiled shadows under R32_UINT (vodka #1159 / MiniXS #691).
+        uint_buffer: (uint_enabled
+            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
     }
 }
@@ -450,24 +785,32 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    rule_of_with_paired_shadows(h, crate::paired_shadows())
+}
+
+fn rule_of_with_paired_shadows(h: u64, paired_shadows: bool) -> Option<Rule> {
+    if matches!(h, 0x922e1d0ee1e19a85 | 0xbe6ce5d849d51127 | 0x2620_6188_6907_2a85)
+        && !paired_shadows
+    {
+        return (h == 0x2620_6188_6907_2a85).then_some(Rule::WaveWide);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
-/// Digest of the [`CODE`] rules matching a program's GFX10 code `(len, fnv)` on this host;
-/// [`NO_RULES`] when none applies. Runs in nanoseconds without decompressing the container,
-/// allowing the shader cache to validate `CODE` rules on hit against cached `(len, fnv)` metadata.
-pub fn code_rules_digest(len: usize, fnv: u64) -> [u8; 32] {
-    let mut f = Feed(blake3::Hasher::new());
+fn feed_replacements(f: &mut Feed, rules: impl IntoIterator<Item = &'static Code>) -> bool {
     let mut any = false;
-    for rule in CODE
-        .iter()
-        .filter(|r| r.every_host || super::host_uses_wave32())
-        .filter(|r| r.len == len && r.fnv == fnv)
-    {
-        let Code { len, fnv, from, to, words, every_host } = rule;
+    for rule in rules {
+        let Code {
+            len,
+            fnv,
+            from,
+            to,
+            words,
+            every_host,
+        } = rule;
         f.u64(1);
         f.usize(*len);
         f.u64(*fnv);
@@ -477,7 +820,30 @@ pub fn code_rules_digest(len: usize, fnv: u64) -> [u8; 32] {
         f.bool(*every_host);
         any = true;
     }
-    if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+    any
+}
+
+fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
+    let mut any = feed_replacements(f, code_rules_for(len, fnv));
+    if let Some(bytes) = lds_rule(len, fnv) {
+        f.u64(10);
+        f.u32(bytes);
+        any = true;
+    }
+    any
+}
+
+/// Digest of the [`CODE`], [`SUN_TILE_PACK`], and [`WATER_TAPS`] rules matching a program's
+/// GFX10 code `(len, fnv)` on this host; [`NO_RULES`] when none applies. Runs in nanoseconds
+/// without decompressing the container, allowing the shader cache to validate `CODE` rules on
+/// hit against cached `(len, fnv)` metadata.
+pub fn code_rules_digest(len: usize, fnv: u64) -> [u8; 32] {
+    let mut f = Feed(blake3::Hasher::new());
+    if feed_code(&mut f, len, fnv) {
+        *f.0.finalize().as_bytes()
+    } else {
+        NO_RULES
+    }
 }
 
 /// Digest of all container-keyed rules (tags 2..=7: [`TABLE`], [`WHOLE`], lowering lists,
@@ -574,6 +940,13 @@ fn feed_static_rules(c: &Container, f: &mut Feed) -> bool {
     }
     // (tag 7)
     any |= super::sites::feed(h, f);
+    // (tag 12) per-shader optimization profile (`PROFILES` / `VICTORYX_SHADER_PROFILES`)
+    let prof = opt_profile_of(h);
+    if prof != OptProfile::Auto {
+        f.u64(12);
+        f.u64(prof.tag());
+        any = true;
+    }
     any
 }
 
@@ -591,21 +964,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         return NO_RULES;
     };
     let mut f = Feed(blake3::Hasher::new());
-    let mut any = false;
-    // [`CODE`], by the code of the program `translate` builds from
-    // (`NativeProgram::patched_code`), on this host
-    let program = super::translated_program(&c).ok();
-    for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
-        let Code { len, fnv, from, to, words, every_host } = rule;
-        f.u64(1);
-        f.usize(*len);
-        f.u64(*fnv);
-        f.usize(*from);
-        f.usize(*to);
-        f.list(words, |f, &w| f.u32(w));
-        f.bool(*every_host);
-        any = true;
-    }
+    // [`CODE`] / [`SUN_TILE_PACK`] / [`WATER_TAPS`], by the code of the program `translate`
+    // builds from (`NativeProgram::patched_code`), on this host.
+    let mut any = super::translated_program(&c)
+        .is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
     any |= feed_static_rules(&c, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
@@ -676,9 +1038,10 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 12] = [
+        let tables: [(&str, Vec<u64>); 13] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
+            ("PROFILES", PROFILES.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
             ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
             ("ALIKE", ALIKE.to_vec()),
@@ -699,5 +1062,142 @@ mod tests {
                 .collect();
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
+    }
+
+    #[test]
+    fn classifier_uint_gates_only_the_three_classifiers() {
+        const CLASSIFIERS: [u64; 3] = [
+            0x9991e29feaa26e3e,
+            0x67353810417f6c19,
+            0x4e9b58cc637d9272,
+        ];
+        for h in CLASSIFIERS {
+            assert_eq!(lowering_of_with_uint(h, false).uint_buffer, None, "{h:016x} off");
+            assert_eq!(
+                lowering_of_with_uint(h, true).uint_buffer,
+                Some((4, 480)),
+                "{h:016x} on"
+            );
+        }
+        assert_eq!(lowering_of_with_uint(0x9991e29feaa26e3f, true).uint_buffer, None);
+        assert_eq!(lowering_of_with_uint(0x9991e29feaa26e3f, false).uint_buffer, None);
+        assert!(
+            crate::SWITCHES.contains(&"VICTORYX_CLASSIFIER_UINT"),
+            "VICTORYX_CLASSIFIER_UINT must be in SWITCHES so cache keys stay isolated"
+        );
+    }
+
+    #[test]
+    fn lds_bytes_rule_covers_full_res_reflection_resolves() {
+        assert_eq!(lds_rule(8512, 0x425f_4f8e_ab8c_7578), Some(4608));
+        assert_eq!(lds_rule(9728, 0x4a91_3b36_d8c4_f41d), Some(4608));
+        assert_eq!(lds_rule(8512, 0), None);
+        assert_ne!(code_rules_digest(8512, 0x425f_4f8e_ab8c_7578), NO_RULES);
+        assert_ne!(code_rules_digest(9728, 0x4a91_3b36_d8c4_f41d), NO_RULES);
+    }
+
+    #[test]
+    fn paired_shadows_switch_gates_cascades_and_rt_classifier_and_keeps_fallbacks() {
+        let paired = [
+            0xab5455fc6abb804f,
+            0x31d703207b51549a,
+            0x1d44a723bdebbf27,
+            0x65de113e23fa4fdd,
+            0x466ec41d3f9d24c0,
+            0x56f3bf2d9388e5a7,
+            0x240cb516c1af0bc3,
+            0xb4b0427232707598,
+            0xabd7a22106898c66,
+            0xd7db57731ada919b,
+            0x804b342cb4b9d1e9,
+            0x922e1d0ee1e19a85,
+            0xbe6ce5d849d51127,
+        ];
+        for h in paired {
+            assert_eq!(rule_of_with_paired_shadows(h, true), Some(Rule::LanePairs), "{h:016x}");
+            assert!(stripped_gone_of(h), "missing guarded fallback: {h:016x}");
+        }
+        assert_eq!(rule_of_with_paired_shadows(0x922e1d0ee1e19a85, false), None);
+        assert_eq!(rule_of_with_paired_shadows(0xbe6ce5d849d51127, false), None);
+        assert_eq!(
+            rule_of_with_paired_shadows(0x2620_6188_6907_2a85, true),
+            Some(Rule::LanePairs)
+        );
+        assert_eq!(
+            rule_of_with_paired_shadows(0x2620_6188_6907_2a85, false),
+            Some(Rule::WaveWide)
+        );
+        assert_eq!(rule_of_with_paired_shadows(0xeb9a_057a_81d1_8c42, true), Some(Rule::WaveWide));
+        assert_eq!(rule_of_with_paired_shadows(0x7168_dd78_1ca7_efb9, true), Some(Rule::WaveWide));
+        assert_eq!(rule_of_with_paired_shadows(0xd2b1_69b8_2f67_ec5b, true), Some(Rule::WaveWide));
+        assert!(crate::SWITCHES.contains(&"VICTORYX_PAIRED_SHADOWS"));
+    }
+
+    #[test]
+    fn parses_profile_specs() {
+        let spec = "# comment\n922e1d0ee1e19a85=BalancedSinkRemat\n0xbba90b2f00000001 = agg, *=Standard\n";
+        let parsed = parse_profile_spec(spec);
+        assert_eq!(
+            parsed.map.get(&0x922e1d0ee1e19a85),
+            Some(&OptProfile::BalancedSinkRemat)
+        );
+        assert_eq!(
+            parsed.map.get(&0xbba90b2f00000001),
+            Some(&OptProfile::Aggressive)
+        );
+        assert_eq!(parsed.wildcard, Some(OptProfile::Standard));
+    }
+
+    #[test]
+    fn sun_tile_pack_and_water_taps_gate_and_key_correctly() {
+        const SUN_LEN: usize = 7424;
+        const SUN_FNV: u64 = 0x7c6d_ae8c_1b0c_607b;
+        const SUN_EDITS: [(usize, u32); 2] = [(0x1330, 0x8709_8F14), (0x1354, 0x98AE_0809)];
+
+        assert!(sun_tile_requested(Some("1")));
+        for value in [None, Some(""), Some("0"), Some("true"), Some("on"), Some(" 1 ")] {
+            assert!(!sun_tile_requested(value));
+        }
+
+        let mut code = vec![0xa5; SUN_LEN];
+        code[0x1330..0x1334].copy_from_slice(&0x8F09_8414u32.to_le_bytes());
+        code[0x1354..0x1358].copy_from_slice(&0x882E_0908u32.to_le_bytes());
+        let mut expected = code.clone();
+        apply_code_rules(&mut code, code_rules_with(SUN_LEN, SUN_FNV, || false));
+        assert_eq!(code, expected);
+        for (at, word) in SUN_EDITS {
+            expected[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        apply_code_rules(&mut code, code_rules_with(SUN_LEN, SUN_FNV, || true));
+        assert_eq!(code, expected);
+        for ((at, _), text) in SUN_EDITS
+            .into_iter()
+            .zip(["s_and_b32 s9, s20, 15", "s_lshl4_add_u32 s46, s9, s8"])
+        {
+            let mut bytes = code[at..at + 4].to_vec();
+            bytes.extend(0xBF81_0000u32.to_le_bytes()); // s_endpgm
+            let insts = crate::gfx10::decode(&bytes).unwrap();
+            assert_eq!(insts.len(), 2);
+            for wave64 in [false, true] {
+                assert_eq!(insts[0].text(wave64), text);
+            }
+        }
+
+        // Verify WATER_TAPS matches CS_TemporalResolve2_Water only when enabled.
+        const WATER_LEN: usize = 78528;
+        const WATER_FNV: u64 = 0x50dd_1599_dd20_8467;
+        assert_eq!(water_tap_rules(WATER_LEN, WATER_FNV, || false).count(), 0);
+        assert_eq!(water_tap_rules(WATER_LEN, WATER_FNV, || true).count(), 2);
+
+        // Verify the 3 newly added IDLE_LDS_READS entries are present.
+        for h in [0xeb9a057a81d18c42u64, 0x34992f2b65a789a5, 0x67353810417f6c19] {
+            assert!(idle_lds_reads_of(h), "missing IDLE_LDS_READS: {h:016x}");
+        }
+        // Verify the 3 newly added CODE rules match their `(len, fnv)` keys.
+        assert_eq!(code_rules_with(29632, 0x40c3_10aa_bce1_82f4, || false).count(), 2);
+        assert_eq!(code_rules_with(32896, 0x342a_9848_c7dc_1377, || false).count(), 2);
+        assert!(CODE.iter().filter(|r| r.len == 2112 && r.fnv == 0x377a_8d97_4fb8_631f).count() == 2);
+        assert!(crate::SWITCHES.contains(&"VICTORYX_SUN_TILE_PACK"));
+        assert!(crate::SWITCHES.contains(&"VICTORYX_WATER_TAPS"));
     }
 }

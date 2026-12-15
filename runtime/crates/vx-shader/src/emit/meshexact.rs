@@ -90,10 +90,7 @@ pub(super) fn forced() -> bool {
 /// Runs `f` with lowerings on this thread in mode `m` (verify's second,
 /// exact lowering).
 pub(super) fn with_mode<R>(m: MeshExact, f: impl FnOnce() -> R) -> R {
-    let was = FORCE.replace(Some(m));
-    let r = f();
-    FORCE.set(was);
-    r
+    crate::with_translation_setting(&FORCE, Some(m), f)
 }
 
 /// Where the counts are and where the call goes.
@@ -103,6 +100,13 @@ pub(super) struct Plan {
     pub block: usize,
     pub vertices: Value,
     pub primitives: Value,
+    /// Whether both `vertices` and `primitives` are provably threadgroup-uniform
+    /// across all waves of a multi-wave threadgroup (independent of `tid`,
+    /// wave-local `EXEC`/`VCC`/lane masks, LDS, and divergent control flow).
+    /// When `false` and `threads > host_wave_size`, `mesh_counts_at` broadcasts
+    /// thread 0's counts through 2 LDS dwords + group sync so `SetMeshOutputCounts`
+    /// never diverges across waves (Microsoft `DirectX-Specs/d3d/MeshShader.md`).
+    pub group_uniform: bool,
 }
 
 const SHAPE: &str = "m0 shape";
@@ -209,11 +213,596 @@ pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) 
             stack.extend(p.blocks[b].exit.successors());
         }
     }
+    let group_uniform = counts_are_group_uniform(p, &def, &idom, vertices, primitives);
     Ok(Plan {
         block: d,
         vertices,
         primitives,
+        group_uniform,
     })
+}
+
+/// Returns `true` iff both `vertices` and `primitives` are provably identical
+/// across every thread/wave in the threadgroup (dependent only on group-uniform
+/// entry inputs, constants, read-only loads with uniform addresses, uniform ALU,
+/// uniform `EXEC`, and uniform branches between a `Phi`'s immediate dominator
+/// and its predecessors).
+fn counts_are_group_uniform(
+    p: &Program,
+    def: &HashMap<Value, (usize, usize)>,
+    idom: &[usize],
+    vertices: Value,
+    primitives: Value,
+) -> bool {
+    let entry_reg: HashMap<Value, Reg> = p.inputs.iter().map(|&(r, v)| (v, r)).collect();
+    let mut phi_of: HashMap<Value, (usize, usize)> = HashMap::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for (pi, phi) in blk.phis.iter().enumerate() {
+            phi_of.insert(phi.value, (b, pi));
+        }
+    }
+    let mut memo: HashMap<Value, bool> = HashMap::new();
+    let mut active: HashSet<Value> = HashSet::new();
+    let mut exec_memo: HashMap<Value, bool> = HashMap::new();
+    let mut exec_active: HashSet<Value> = HashSet::new();
+    let mut mask_memo: HashMap<Value, bool> = HashMap::new();
+    let mut mask_active: HashSet<Value> = HashSet::new();
+
+    fn is_exec_reg(r: Reg) -> bool {
+        matches!(r, Reg::S(n) if n == crate::ir::EXEC || n == crate::ir::EXEC + 1)
+    }
+
+    fn is_uniform_op(name: &str) -> bool {
+        matches!(
+            name,
+            "s_mov_b32"
+                | "s_movk_i32"
+                | "s_add_u32"
+                | "s_add_i32"
+                | "s_addk_i32"
+                | "s_sub_u32"
+                | "s_sub_i32"
+                | "s_addc_u32"
+                | "s_subb_u32"
+                | "s_min_u32"
+                | "s_min_i32"
+                | "s_max_u32"
+                | "s_max_i32"
+                | "s_cselect_b32"
+                | "s_and_b32"
+                | "s_or_b32"
+                | "s_xor_b32"
+                | "s_andn2_b32"
+                | "s_orn2_b32"
+                | "s_nand_b32"
+                | "s_nor_b32"
+                | "s_xnor_b32"
+                | "s_lshl_b32"
+                | "s_lshr_b32"
+                | "s_ashr_i32"
+                | "s_lshl1_add_u32"
+                | "s_lshl2_add_u32"
+                | "s_lshl3_add_u32"
+                | "s_lshl4_add_u32"
+                | "s_bfe_u32"
+                | "s_bfe_i32"
+                | "s_bfm_b32"
+                | "s_mul_i32"
+                | "s_mulk_i32"
+                | "s_mul_hi_u32"
+                | "s_mul_hi_i32"
+                | "s_not_b32"
+                | "s_abs_i32"
+                | "s_brev_b32"
+                | "s_sext_i32_i8"
+                | "s_sext_i32_i16"
+                | "s_bcnt0_i32_b32"
+                | "s_bcnt1_i32_b32"
+                | "s_ff0_i32_b32"
+                | "s_ff1_i32_b32"
+                | "s_flbit_i32_b32"
+                | "s_flbit_i32"
+                | "s_bitcmp0_b32"
+                | "s_bitcmp1_b32"
+                | "s_bitcmp0_b64"
+                | "s_bitcmp1_b64"
+                | "s_mov_b64"
+                | "s_and_b64"
+                | "s_or_b64"
+                | "s_xor_b64"
+                | "s_not_b64"
+                | "s_andn2_b64"
+                | "s_orn2_b64"
+                | "s_cselect_b64"
+                | "s_lshl_b64"
+                | "s_lshr_b64"
+                | "s_ashr_i64"
+                | "v_readfirstlane_b32"
+                | "v_mov_b32"
+                | "v_add_nc_u32"
+                | "v_add3_u32"
+                | "v_sub_nc_u32"
+                | "v_subrev_nc_u32"
+                | "v_and_b32"
+                | "v_or_b32"
+                | "v_xor_b32"
+                | "v_lshlrev_b32"
+                | "v_lshrrev_b32"
+                | "v_ashrrev_i32"
+                | "v_lshl_or_b32"
+                | "v_lshl_add_u32"
+                | "v_add_lshl_u32"
+                | "v_and_or_b32"
+                | "v_or3_b32"
+                | "v_bfi_b32"
+                | "v_bfe_u32"
+                | "v_bfe_i32"
+                | "v_mul_lo_u32"
+                | "v_mul_hi_u32"
+                | "v_mul_hi_i32"
+                | "v_mul_u32_u24"
+                | "v_mul_i32_i24"
+                | "v_mad_u32_u24"
+                | "v_mad_i32_i24"
+                | "v_mad_u64_u32"
+                | "v_mad_i64_i32"
+                | "v_add_co_u32"
+                | "v_add_co_ci_u32"
+                | "v_sub_co_u32"
+                | "v_subrev_co_u32"
+                | "v_sub_co_ci_u32"
+                | "v_subrev_co_ci_u32"
+                | "v_not_b32"
+                | "v_bcnt_u32_b32"
+                | "v_ffbh_u32"
+                | "v_ffbl_b32"
+                | "v_lshlrev_b64"
+                | "v_lshrrev_b64"
+                | "v_ashrrev_i64"
+                | "v_min_u32"
+                | "v_max_u32"
+                | "v_min_i32"
+                | "v_max_i32"
+                | "v_cndmask_b32"
+                | "v_cvt_u32_f32"
+                | "v_cvt_i32_f32"
+                | "v_cvt_f32_u32"
+                | "v_cvt_f32_i32"
+                | "v_add_f32"
+                | "v_sub_f32"
+                | "v_subrev_f32"
+                | "v_mul_f32"
+                | "v_mul_legacy_f32"
+                | "v_fma_f32"
+                | "v_fmac_f32"
+                | "v_mad_f32"
+                | "v_min_f32"
+                | "v_max_f32"
+                | "v_med3_f32"
+                | "v_floor_f32"
+                | "v_ceil_f32"
+                | "v_trunc_f32"
+                | "v_rndne_f32"
+                | "v_rcp_f32"
+                | "v_rcp_iflag_f32"
+        ) || name.starts_with("s_cmp_")
+            || name.starts_with("s_cmpk_")
+            || name.starts_with("s_load_dword")
+            || name.starts_with("s_buffer_load_dword")
+            || (name.starts_with("buffer_load_") && !name.contains("atomic"))
+            || name.starts_with("tbuffer_load_")
+    }
+
+    struct Ctx<'a> {
+        p: &'a Program,
+        def: &'a HashMap<Value, (usize, usize)>,
+        idom: &'a [usize],
+        entry_reg: &'a HashMap<Value, Reg>,
+        phi_of: &'a HashMap<Value, (usize, usize)>,
+        memo: &'a mut HashMap<Value, bool>,
+        active: &'a mut HashSet<Value>,
+        exec_memo: &'a mut HashMap<Value, bool>,
+        exec_active: &'a mut HashSet<Value>,
+        mask_memo: &'a mut HashMap<Value, bool>,
+        mask_active: &'a mut HashSet<Value>,
+    }
+
+    /// Returns `true` iff `v` is a group-uniform lane mask: either a group-uniform
+    /// scalar value, or a `v_cmp_*` mask (and monotone AND/OR/MOV/uniform-Phi
+    /// combinations thereof) whose active-lane bit is identical across every active
+    /// lane in every wave of the threadgroup. Kept strictly separate from `val_uniform`
+    /// so partial-wave `v_cmp_*` bitmasks cannot leak into integer ops like `s_bcnt1`.
+    fn mask_uniform(ctx: &mut Ctx<'_>, v: Value) -> bool {
+        if let Some(&cached) = ctx.mask_memo.get(&v) {
+            return cached;
+        }
+        if !ctx.mask_active.insert(v) {
+            return false;
+        }
+        let ok = if val_uniform(ctx, v) {
+            true
+        } else if let Some(&(b, i)) = ctx.def.get(&v) {
+            let inst = &ctx.p.blocks[b].insts[i];
+            let name = inst.name();
+            if name.starts_with("v_cmp_") {
+                let exec_reads: Vec<Value> = inst
+                    .reads
+                    .iter()
+                    .filter(|&&(reg, _)| is_exec_reg(reg))
+                    .map(|&(_, s)| s)
+                    .collect();
+                let exec_ok = !exec_reads.is_empty()
+                    && exec_reads.into_iter().all(|ev| exec_uniform(ctx, ev));
+                if !exec_ok {
+                    false
+                } else {
+                    let op_regs = crate::ir::operand_reads(ctx.p, inst);
+                    let srcs: Vec<Value> = inst
+                        .reads
+                        .iter()
+                        .filter(|&&(reg, _)| op_regs.contains(&reg) && !is_exec_reg(reg))
+                        .map(|&(_, s)| s)
+                        .collect();
+                    srcs.into_iter().all(|src| val_uniform(ctx, src))
+                }
+            } else if matches!(
+                name,
+                "s_mov_b64" | "s_mov_b32" | "s_and_b64" | "s_and_b32" | "s_or_b64" | "s_or_b32"
+            ) {
+                let op_regs = crate::ir::operand_reads(ctx.p, inst);
+                let srcs: Vec<Value> = inst
+                    .reads
+                    .iter()
+                    .filter(|&&(reg, _)| op_regs.contains(&reg) && !is_exec_reg(reg))
+                    .map(|&(_, s)| s)
+                    .collect();
+                srcs.into_iter().all(|src| mask_uniform(ctx, src))
+            } else {
+                false
+            }
+        } else if let Some(&(b, pi)) = ctx.phi_of.get(&v) {
+            let args = ctx.p.blocks[b].phis[pi].args.clone();
+            let all_same = args.first().is_some_and(|first| args.iter().all(|a| a == first));
+            (all_same || phi_cf_uniform(ctx, b)) && args.into_iter().all(|arg| mask_uniform(ctx, arg))
+        } else {
+            false
+        };
+        ctx.mask_active.remove(&v);
+        ctx.mask_memo.insert(v, ok);
+        ok
+    }
+
+    fn exec_all_active(ctx: &Ctx<'_>, v: Value, depth: u8) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        if ctx.entry_reg.get(&v).is_some_and(|&r| is_exec_reg(r)) {
+            return true;
+        }
+        let Some(&(b, i)) = ctx.def.get(&v) else {
+            return false;
+        };
+        let inst = &ctx.p.blocks[b].insts[i];
+        let written_reg = inst.writes.iter().find(|&&(_, w)| w == v).map(|&(r, _)| r);
+        match inst.name() {
+            "s_mov_b64" | "s_mov_b32" => {
+                if let Fields::Sop { src, .. } = &inst.fields {
+                    matches!(src.first(), Some(Operand::Const(193)) | Some(Operand::Literal(0xFFFF_FFFF)))
+                } else {
+                    false
+                }
+            }
+            "s_and_saveexec_b64" | "s_and_saveexec_b32" if !written_reg.is_some_and(is_exec_reg) => {
+                inst.reads
+                    .iter()
+                    .filter(|&&(reg, _)| is_exec_reg(reg))
+                    .all(|&(_, src)| exec_all_active(ctx, src, depth - 1))
+            }
+            "s_or_b64" | "s_or_b32" => {
+                let op_regs = crate::ir::operand_reads(ctx.p, inst);
+                inst.reads
+                    .iter()
+                    .filter(|&&(reg, _)| op_regs.contains(&reg))
+                    .any(|&(_, src)| exec_all_active(ctx, src, depth - 1))
+            }
+            _ => false,
+        }
+    }
+
+    fn exec_uniform(ctx: &mut Ctx<'_>, v: Value) -> bool {
+        if let Some(&cached) = ctx.exec_memo.get(&v) {
+            return cached;
+        }
+        if !ctx.exec_active.insert(v) {
+            return false;
+        }
+        let ok = if let Some(&(b, i)) = ctx.def.get(&v) {
+            let inst = &ctx.p.blocks[b].insts[i];
+            let name = inst.name();
+            let written_reg = inst.writes.iter().find(|&&(_, w)| w == v).map(|&(r, _)| r);
+            match name {
+                "s_mov_b64" | "s_mov_b32" => {
+                    let op_regs = crate::ir::operand_reads(ctx.p, inst);
+                    let srcs: Vec<Value> = inst
+                        .reads
+                        .iter()
+                        .filter(|&&(reg, _)| op_regs.contains(&reg))
+                        .map(|&(_, s)| s)
+                        .collect();
+                    srcs.into_iter()
+                        .all(|src| exec_uniform(ctx, src) || val_uniform(ctx, src))
+                }
+                "s_and_saveexec_b64" | "s_and_saveexec_b32" => {
+                    let reads = inst.reads.clone();
+                    reads.into_iter().all(|(reg, src)| {
+                        if is_exec_reg(reg) {
+                            exec_uniform(ctx, src)
+                        } else if written_reg.is_some_and(is_exec_reg) {
+                            mask_uniform(ctx, src)
+                        } else {
+                            true
+                        }
+                    })
+                }
+                "s_or_b64" | "s_or_b32" => {
+                    // Restoring EXEC via `s_or exec, exec, s_saved`: if `s_saved` is provably
+                    // all-active (entry EXEC / `-1`), `exec | all_active == all_active` is uniform;
+                    // otherwise require every operand to be uniform.
+                    let op_regs = crate::ir::operand_reads(ctx.p, inst);
+                    let srcs: Vec<Value> = inst
+                        .reads
+                        .iter()
+                        .filter(|&&(reg, _)| op_regs.contains(&reg))
+                        .map(|&(_, s)| s)
+                        .collect();
+                    srcs.iter().any(|&s| exec_all_active(ctx, s, 8))
+                        || srcs
+                            .into_iter()
+                            .all(|src| exec_uniform(ctx, src) || mask_uniform(ctx, src))
+                }
+                "s_and_b64" | "s_and_b32" | "s_andn2_b64" | "s_andn2_b32" => {
+                    let op_regs = crate::ir::operand_reads(ctx.p, inst);
+                    let reads: Vec<(Reg, Value)> = inst
+                        .reads
+                        .iter()
+                        .copied()
+                        .filter(|&(reg, _)| op_regs.contains(&reg))
+                        .collect();
+                    reads.into_iter().all(|(reg, src)| {
+                        if is_exec_reg(reg) {
+                            exec_uniform(ctx, src)
+                        } else {
+                            mask_uniform(ctx, src)
+                        }
+                    })
+                }
+                "s_xor_b64" | "s_xor_b32" => {
+                    let op_regs = crate::ir::operand_reads(ctx.p, inst);
+                    let reads: Vec<(Reg, Value)> = inst
+                        .reads
+                        .iter()
+                        .copied()
+                        .filter(|&(reg, _)| op_regs.contains(&reg))
+                        .collect();
+                    reads.into_iter().all(|(reg, src)| {
+                        if is_exec_reg(reg) {
+                            exec_uniform(ctx, src)
+                        } else {
+                            val_uniform(ctx, src)
+                        }
+                    })
+                }
+                _ if name.starts_with("v_cmpx_") => {
+                    let op_regs = crate::ir::operand_reads(ctx.p, inst);
+                    let reads = inst.reads.clone();
+                    reads.into_iter().all(|(reg, src)| {
+                        if is_exec_reg(reg) {
+                            exec_uniform(ctx, src)
+                        } else if op_regs.contains(&reg) {
+                            val_uniform(ctx, src)
+                        } else {
+                            true
+                        }
+                    })
+                }
+                _ => false,
+            }
+        } else if let Some(&(b, pi)) = ctx.phi_of.get(&v) {
+            let args = ctx.p.blocks[b].phis[pi].args.clone();
+            let all_same = args.first().is_some_and(|first| args.iter().all(|a| a == first));
+            (all_same || phi_cf_uniform(ctx, b)) && args.into_iter().all(|arg| exec_uniform(ctx, arg))
+        } else {
+            ctx.entry_reg.get(&v).is_some_and(|&r| is_exec_reg(r))
+        };
+        ctx.exec_active.remove(&v);
+        ctx.exec_memo.insert(v, ok);
+        ok
+    }
+
+    fn branch_is_uniform(ctx: &mut Ctx<'_>, b: usize) -> bool {
+        match ctx.p.blocks[b].exit {
+            Exit::Jump(_) | Exit::End => true,
+            Exit::Indirect => false,
+            Exit::Branch { .. } => {
+                let Some(last) = ctx.p.blocks[b].insts.last() else {
+                    return false;
+                };
+                match last.name() {
+                    "s_cbranch_scc0" | "s_cbranch_scc1" => {
+                        last.read(Reg::Scc).is_some_and(|scc| val_uniform(ctx, scc))
+                    }
+                    "s_cbranch_vccz" | "s_cbranch_vccnz" => {
+                        let vcc_reads: Vec<Value> = last
+                            .reads
+                            .iter()
+                            .filter(|&&(reg, _)| {
+                                matches!(reg, Reg::S(n) if n == crate::ir::VCC || n == crate::ir::VCC + 1)
+                            })
+                            .map(|&(_, s)| s)
+                            .collect();
+                        !vcc_reads.is_empty() && vcc_reads.into_iter().all(|vv| mask_uniform(ctx, vv))
+                    }
+                    "s_cbranch_execz" | "s_cbranch_execnz" => {
+                        let exec_reads: Vec<Value> = last
+                            .reads
+                            .iter()
+                            .filter(|&&(reg, _)| is_exec_reg(reg))
+                            .map(|&(_, s)| s)
+                            .collect();
+                        !exec_reads.is_empty() && exec_reads.into_iter().all(|ev| exec_uniform(ctx, ev))
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    /// Checks that every branch between `idom(target)` and `target`'s predecessors
+    /// (without escaping above `idom(target)`) is threadgroup-uniform, so all waves
+    /// arrive at `target` along the same incoming CFG edge.
+    fn phi_cf_uniform(ctx: &mut Ctx<'_>, target: usize) -> bool {
+        let dom = ctx.idom[target];
+        if dom == usize::MAX || dom == target {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        let mut stack: Vec<usize> = ctx.p.blocks[target].preds.clone();
+        while let Some(b) = stack.pop() {
+            if !seen.insert(b) {
+                continue;
+            }
+            if b == target || !branch_is_uniform(ctx, b) {
+                return false;
+            }
+            if b != dom {
+                if ctx.p.blocks[b].preds.is_empty() {
+                    return false;
+                }
+                stack.extend_from_slice(&ctx.p.blocks[b].preds);
+            }
+        }
+        true
+    }
+
+    fn val_uniform(ctx: &mut Ctx<'_>, v: Value) -> bool {
+        if let Some(&cached) = ctx.memo.get(&v) {
+            return cached;
+        }
+        if !ctx.active.insert(v) {
+            return false;
+        }
+        let ok = if let Some(&(b, i)) = ctx.def.get(&v) {
+            let inst = &ctx.p.blocks[b].insts[i];
+            let name = inst.name();
+            if !is_uniform_op(name) {
+                false
+            } else {
+                // VGPR-writing instructions preserve inactive lanes under partial EXEC,
+                // so their result VGPR is group-uniform only when EXEC is uniform here.
+                // `v_readfirstlane_b32` writes an SGPR; if its input VGPR is already
+                // provably uniform across all lanes, every lane holds the same value.
+                let writes_vgpr = inst.writes.iter().any(|&(r, w)| w == v && matches!(r, Reg::V(_)));
+                let exec_ok = if writes_vgpr {
+                    let exec_reads: Vec<Value> = inst
+                        .reads
+                        .iter()
+                        .filter(|&&(reg, _)| is_exec_reg(reg))
+                        .map(|&(_, s)| s)
+                        .collect();
+                    exec_reads.into_iter().all(|ev| exec_uniform(ctx, ev))
+                } else {
+                    true
+                };
+                if !exec_ok {
+                    false
+                } else if name == "v_cndmask_b32" {
+                    // `v_cndmask_b32` data operands (src[0..2]) must be value-uniform;
+                    // its lane-mask operand (src[2], explicit VOP3 or implicit VOP2 VCC)
+                    // may be a `mask_uniform` `v_cmp_*` mask.
+                    let mut data_regs: Vec<Reg> = Vec::new();
+                    let mut mask_regs: Vec<Reg> = Vec::new();
+                    if let Fields::Valu(valu) = &inst.fields {
+                        for op in valu.src.iter().take(2) {
+                            match *op {
+                                Operand::Scalar { code, dwords } => {
+                                    for k in 0..dwords {
+                                        data_regs.push(Reg::S(code + k));
+                                    }
+                                }
+                                Operand::Vector { reg, dwords } => {
+                                    for k in 0..dwords {
+                                        data_regs.push(Reg::V(reg + k));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(&Operand::Scalar { code, dwords }) = valu.src.get(2) {
+                            for k in 0..dwords {
+                                mask_regs.push(Reg::S(code + k));
+                            }
+                        }
+                    }
+                    let op_regs = crate::ir::operand_reads(ctx.p, inst);
+                    let reads: Vec<(Reg, Value)> = inst
+                        .reads
+                        .iter()
+                        .copied()
+                        .filter(|&(reg, _)| op_regs.contains(&reg) && !is_exec_reg(reg))
+                        .collect();
+                    reads.into_iter().all(|(reg, src)| {
+                        if mask_regs.contains(&reg) && !data_regs.contains(&reg) {
+                            mask_uniform(ctx, src)
+                        } else {
+                            val_uniform(ctx, src)
+                        }
+                    })
+                } else {
+                    let op_regs = crate::ir::operand_reads(ctx.p, inst);
+                    let srcs: Vec<Value> = inst
+                        .reads
+                        .iter()
+                        .filter(|&&(reg, _)| op_regs.contains(&reg) && !is_exec_reg(reg))
+                        .map(|&(_, s)| s)
+                        .collect();
+                    srcs.into_iter().all(|src| val_uniform(ctx, src))
+                }
+            }
+        } else if let Some(&(b, pi)) = ctx.phi_of.get(&v) {
+            let args = ctx.p.blocks[b].phis[pi].args.clone();
+            let all_same = args.first().is_some_and(|first| args.iter().all(|a| a == first));
+            (all_same || phi_cf_uniform(ctx, b)) && args.into_iter().all(|arg| val_uniform(ctx, arg))
+        } else {
+            // Entry inputs in mesh shaders (`io.rs`):
+            // - `Reg::V(5)` is `Input::MeshGroup` (`GroupId.x * mesh_stride`): threadgroup-uniform.
+            // - `Reg::S(3)` is `Input::MergedWaveInfo` (wave index in group): wave-local, NOT uniform.
+            // - Other user/system SGPRs `s0..s105` (excluding `s3`) are threadgroup-uniform.
+            // - All other VGPRs (e.g. `v0` thread id), `SCC`, `VCC`, `M0`, `EXEC` are NOT uniform.
+            match ctx.entry_reg.get(&v) {
+                Some(Reg::V(5)) => true,
+                Some(Reg::S(n)) if *n < crate::ir::VCC && *n != 3 => true,
+                _ => false,
+            }
+        };
+        ctx.active.remove(&v);
+        ctx.memo.insert(v, ok);
+        ok
+    }
+
+    let mut ctx = Ctx {
+        p,
+        def,
+        idom,
+        entry_reg: &entry_reg,
+        phi_of: &phi_of,
+        memo: &mut memo,
+        active: &mut active,
+        exec_memo: &mut exec_memo,
+        exec_active: &mut exec_active,
+        mask_memo: &mut mask_memo,
+        mask_active: &mut mask_active,
+    };
+    val_uniform(&mut ctx, vertices) && val_uniform(&mut ctx, primitives)
 }
 
 /// The blocks reached from `from` without entering `avoid` (`from` itself
@@ -311,7 +900,9 @@ pub fn summary() -> Option<String> {
     }
     let classes = CLASSES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let total: u64 = classes.values().sum();
-    let exact = classes.get("exact").copied().unwrap_or(0);
+    let exact_direct = classes.get("exact").copied().unwrap_or(0);
+    let exact_broadcast = classes.get("exact (broadcast)").copied().unwrap_or(0);
+    let exact = exact_direct + exact_broadcast;
     let pct = if total == 0 {
         0.0
     } else {
@@ -319,11 +910,11 @@ pub fn summary() -> Option<String> {
     };
     let fallback: Vec<String> = classes
         .iter()
-        .filter(|(k, _)| **k != "exact")
+        .filter(|(k, _)| **k != "exact" && **k != "exact (broadcast)")
         .map(|(k, n)| format!("{k}={n}"))
         .collect();
     let mut line = format!(
-        "mesh exact (VICTORYX_MESH_EXACT={}): mesh programs lowered this run {total}: exact {exact} ({pct:.1} %), \
+        "mesh exact (VICTORYX_MESH_EXACT={}): mesh programs lowered this run {total}: exact {exact} (direct {exact_direct}, broadcast {exact_broadcast}, {pct:.1} %), \
          fallback {} [{}]",
         mode.name(),
         total - exact,
@@ -372,5 +963,116 @@ mod tests {
         let diamond = vec![vec![1, 2], vec![3], vec![3], vec![]];
         assert!(dominates_all(&diamond, 0, 0, &[1, 2, 3]));
         assert!(!dominates_all(&diamond, 0, 1, &[3]));
+    }
+
+    #[test]
+    fn group_uniform_distinguishes_uniform_mesh_group_from_wave_id_and_tid() {
+        // Minimal GFX10 mesh shader skeleton: computes s10 (verts) and s11 (prims),
+        // packs m0 = s10 | (s11 << 12), branches on scc to a sendmsg(9) block, then ends.
+        const fn sop2(op: u32, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+            0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+        }
+        const fn v_readfirstlane_b32(sdst: u32, vsrc: u32) -> u32 {
+            0x7E00_0000 | (sdst << 17) | (0x002 << 9) | (256 + vsrc)
+        }
+        let build = |prologue: &[u32]| {
+            let mut w = prologue.to_vec();
+            // s12 = s11 << 12 (s_lshl_b32 = 0x1E; inline const 12 = 140)
+            w.push(sop2(0x1E, 12, 11, 140));
+            // m0 (124) = s10 | s12 (s_or_b32 = 0x10)
+            w.push(sop2(0x10, 124, 10, 12));
+            // s_cmp_eq_u32 (SOPC 0x06) s0, 0 -> s_cbranch_scc0 +1 -> s_sendmsg(9) -> s_endpgm
+            w.push(0xBF00_0000 | (0x06 << 16) | (128 << 8));
+            w.push(0xBF84_0001); // s_cbranch_scc0 +1 (skip sendmsg)
+            w.push(0xBF90_0009); // s_sendmsg GS_ALLOC_REQ (9)
+            w.push(0xBF81_0000); // s_endpgm
+            let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let p = crate::ir::build(&bytes, true, 8).expect("ir::build");
+            super::plan(&p, &std::collections::HashSet::new(), 9).expect("plan")
+        };
+
+        // 1. Uniform: s10 = s0 (user SGPR), s11 = v_readfirstlane_b32(v5 = MeshGroup)
+        let uniform = build(&[
+            0xBE80_0300 | (10 << 16),                   // s_mov_b32 s10, s0
+            v_readfirstlane_b32(11, 5),                 // v_readfirstlane_b32 s11, v5
+        ]);
+        assert!(uniform.group_uniform, "s0 + v5 (MeshGroup) must be group-uniform");
+
+        // 2. Wave-local: s10 = s3 (MergedWaveInfo), s11 = s1
+        let wave_local = build(&[
+            0xBE80_0300 | (10 << 16) | 3,               // s_mov_b32 s10, s3
+            0xBE80_0300 | (11 << 16) | 1,               // s_mov_b32 s11, s1
+        ]);
+        assert!(!wave_local.group_uniform, "s3 (MergedWaveInfo) must NOT be group-uniform");
+
+        // 3. Thread-local: s10 = v_readfirstlane_b32(v0 = tid), s11 = s1
+        let tid_dep = build(&[
+            v_readfirstlane_b32(10, 0),                 // v_readfirstlane_b32 s10, v0
+            0xBE80_0300 | (11 << 16) | 1,               // s_mov_b32 s11, s1
+        ]);
+        assert!(!tid_dep.group_uniform, "v0 (tid) must NOT be group-uniform");
+
+        // 4. Lane-mask bitcount leak: `v_cmp_eq_u32 vcc, v5, v5` -> `s_bcnt1_i32_b32 s10, vcc_lo`
+        // differs across waves on partial multi-wave threadgroups (`threads % host_wave != 0`).
+        // VOP3 v_cmp_eq_u32 = 0x0C2, sdst = 106 (vcc_lo), src0 = v5 (261), src1 = v5 (261);
+        // SOP1 s_bcnt1_i32_b32 = 0x0F.
+        let vcmp_bcnt = build(&[
+            (0x35 << 26) | (0x0C2 << 16) | 106,           // v_cmp_eq_u32 vcc, v5, v5 (dw0)
+            261 | (261 << 9),                             // (dw1)
+            0xBE80_0000 | (10 << 16) | (0x0F << 8) | 106, // s_bcnt1_i32_b32 s10, vcc_lo
+            0xBE80_0300 | (11 << 16) | 1,                 // s_mov_b32 s11, s1
+        ]);
+        assert!(
+            !vcmp_bcnt.group_uniform,
+            "v_cmp_* lane mask fed into s_bcnt1 must NOT be treated as group-uniform"
+        );
+
+        // 5. `v_cmp_*` under divergent EXEC (`v_cmpx_eq_u32 v0, 0` + `v_cmp_eq_u32 vcc, v5, v5`)
+        // feeding `s_cbranch_vccnz` -> Phi must NOT be group-uniform.
+        // VOP3 v_cmpx_eq_u32 = 0x0D2, sdst = 126 (exec_lo), src0 = v0 (256), src1 = 0 (128).
+        let vcmp_div_exec = build(&[
+            (0x35 << 26) | (0x0D2 << 16) | 126,         // v_cmpx_eq_u32 exec, v0, 0 (divergent!)
+            256 | (128 << 9),
+            (0x35 << 26) | (0x0C2 << 16) | 106,         // v_cmp_eq_u32 vcc, v5, v5 (under div EXEC!)
+            261 | (261 << 9),
+            0xBE80_0300 | (10 << 16) | 129,             // s_mov_b32 s10, 1
+            0xBF87_0001,                                // s_cbranch_vccnz +1
+            0xBE80_0300 | (10 << 16) | 130,             // s_mov_b32 s10, 2
+            0xBE80_0300 | (11 << 16) | 1,               // s_mov_b32 s11, s1
+        ]);
+        assert!(
+            !vcmp_div_exec.group_uniform,
+            "v_cmp_* under divergent EXEC must NOT pass mask_uniform / s_cbranch_vccnz"
+        );
+
+        // 6. Legitimate lane-mask consumer: uniform `v_cmp_eq_u32 vcc, v5, s0` under entry EXEC
+        // feeding `v_cndmask_b32` with uniform data operands -> `v_readfirstlane_b32` IS uniform.
+        let vcmp_cndmask = build(&[
+            (0x35 << 26) | (0x0C2 << 16) | 106,         // v_cmp_eq_u32 vcc, v5, s0
+            261,                                        // src0 = v5 (261), src1 = s0 (0)
+            0x7E00_0200 | (1 << 17) | 129,              // v_mov_b32 v1, 1
+            (0x01 << 25) | (2 << 17) | (1 << 9) | 130,  // v_cndmask_b32 v2, 2, v1, vcc
+            v_readfirstlane_b32(10, 2),                 // v_readfirstlane_b32 s10, v2
+            0xBE80_0300 | (11 << 16) | 1,               // s_mov_b32 s11, s1
+        ]);
+        assert!(
+            vcmp_cndmask.group_uniform,
+            "uniform v_cmp_* feeding v_cndmask_b32 under entry EXEC must stay group-uniform"
+        );
+
+        // 7. Divergent EXEC Phi: s3-dependent branch sets `s_mov_b64 exec, 0` on one arm;
+        // VGPR written after the join must NOT be treated as group-uniform.
+        let exec_phi_div = build(&[
+            0xBF00_0000 | (0x06 << 16) | (128 << 8) | 3, // s_cmp_eq_u32 s3, 0 (wave-local!)
+            0xBF84_0001,                                 // s_cbranch_scc0 +1
+            0xBE80_0400 | (126 << 16) | 128,             // s_mov_b64 exec, 0
+            0x7E00_0200 | (2 << 17) | 129,               // v_mov_b32 v2, 1 (under divergent EXEC Phi!)
+            v_readfirstlane_b32(10, 2),                  // v_readfirstlane_b32 s10, v2
+            0xBE80_0300 | (11 << 16) | 1,                // s_mov_b32 s11, s1
+        ]);
+        assert!(
+            !exec_phi_div.group_uniform,
+            "divergent EXEC Phi across s3 branch must NOT pass exec_uniform"
+        );
     }
 }

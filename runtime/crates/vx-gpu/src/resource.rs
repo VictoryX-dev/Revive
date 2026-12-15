@@ -2064,6 +2064,11 @@ impl HostTexture {
     pub(crate) fn take_list_write(&self) -> bool {
         self.list_wrote.swap(false, std::sync::atomic::Ordering::Relaxed)
     }
+
+    #[cfg(all(test, not(feature = "diagnostics")))]
+    pub(crate) fn for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> HostTexture {
+        HostTexture::new(texture, 0)
+    }
 }
 
 impl Drop for HostTexture {
@@ -2559,6 +2564,9 @@ impl Drop for Resource {
                 }
             }
         }
+        // Retire staged views before taking the host copy: kept views hold a
+        // host resource clone that must drop first (`larpcity/larp#6491`, GPL-3.0-or-later).
+        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self.host.made.take();
         #[cfg(feature = "diagnostics")]
         if made
@@ -2566,17 +2574,14 @@ impl Drop for Resource {
             .is_some_and(|(h, _)| std::sync::Arc::strong_count(h) > 1)
         {
             // Before lists held their textures, this freed a texture that
-            // lists not yet run still named (a GPU page fault). (A staged
-            // view of the texture not yet let go holds it too,
-            // `crate::descriptor::stage`'s `Kept::texture`.)
+            // lists not yet run still named (a GPU page fault).
             static OUTLIVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = OUTLIVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
                 tracing::debug!(
                     n,
                     desc = ?self.desc,
-                    "a title texture was released while a list not yet reset, or a staged view not yet let go, \
-                     holds its host copy"
+                    "a title texture was released while a list not yet reset holds its host copy"
                 );
             }
         }
@@ -2596,7 +2601,6 @@ impl Drop for Resource {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(

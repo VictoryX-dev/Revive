@@ -101,8 +101,8 @@ impl Kind {
     }
 }
 
-struct Heap {
-    heap: ID3D12Heap,
+struct Heap<H = ID3D12Heap> {
+    heap: H,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
@@ -111,7 +111,51 @@ struct Heap {
     idle_since: Option<Instant>,
 }
 
-impl Heap {
+impl<H> Heap<H> {
+    fn first_fit_aligned(&self, len: u64, align: u64) -> Option<(u64, u64)> {
+        if self.free_bytes < len {
+            return None;
+        }
+        self.free
+            .iter()
+            .find(|&(&start, &n)| {
+                let aligned = start.next_multiple_of(align);
+                aligned.checked_add(len).is_some_and(|end| end <= start + n)
+            })
+            .map(|(&start, &n)| (start, n))
+    }
+
+    fn cut_aligned(&mut self, start: u64, n: u64, len: u64, align: u64) -> u64 {
+        let at = start.next_multiple_of(align);
+        let end = start + n;
+        self.free.remove(&start);
+        if at > start {
+            self.free.insert(start, at - start);
+        }
+        if at + len < end {
+            self.free.insert(at + len, end - (at + len));
+        }
+        self.free_bytes -= len;
+        self.idle_since = None;
+        at
+    }
+
+    fn give_back(&mut self, mut at: u64, mut len: u64) {
+        self.free_bytes += len;
+        if let Some((&before, &n)) = self.free.range(..at).next_back()
+            && before + n == at
+        {
+            self.free.remove(&before);
+            at = before;
+            len += n;
+        }
+        if let Some(&n) = self.free.get(&(at + len)) {
+            self.free.remove(&(at + len));
+            len += n;
+        }
+        self.free.insert(at, len);
+    }
+
     fn empty(&self) -> bool {
         self.free_bytes == HEAP
     }
@@ -127,33 +171,129 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+/// Per-kind sharded heap pools (`skuza-oss/vodka` `24c529a`, GPL-3.0-or-later):
+/// `Card`, `Upload`, `ReadBack`, and `Shared` lock independently so upload
+/// buffer churn never blocks card-heap placement.
+static POOLS: [Mutex<Pool>; 4] = [
+    Mutex::new(Pool { heaps: Vec::new(), refused: false }),
+    Mutex::new(Pool { heaps: Vec::new(), refused: false }),
+    Mutex::new(Pool { heaps: Vec::new(), refused: false }),
+    Mutex::new(Pool { heaps: Vec::new(), refused: false }),
+];
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> parking_lot::MutexGuard<'static, [Pool; 4]> {
-    POOLS.lock()
+fn pool(kind: usize) -> parking_lot::MutexGuard<'static, Pool> {
+    POOLS[kind].lock()
+}
+
+// Charge the entire deferred batch (including any heap currently being
+// destroyed in the WDDM driver) so async teardown never holds more than
+// 256 MiB of idle heaps in flight.
+const MAX_DEFERRED_BYTES: u64 = 256 << 20;
+
+struct DeferredBytes<'a> {
+    pending: &'a AtomicU64,
+    bytes: u64,
+}
+
+fn reserve_release(pending: &AtomicU64, bytes: u64, tight: bool, card: Option<crate::cardmem::Figures>) -> Option<DeferredBytes<'_>> {
+    if tight || card.is_some_and(|f| f.budget != 0 && f.used >= f.target()) {
+        return None;
+    }
+    pending
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(bytes).filter(|&total| total <= MAX_DEFERRED_BYTES)
+        })
+        .ok()?;
+    Some(DeferredBytes { pending, bytes })
+}
+
+impl Drop for DeferredBytes<'_> {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+struct ReleaseBatch {
+    heaps: Vec<(usize, Heap)>,
+    _reservation: Option<DeferredBytes<'static>>,
+}
+
+impl Drop for ReleaseBatch {
+    fn drop(&mut self) {
+        for (kind, heap) in self.heaps.drain(..) {
+            release_one(kind, heap);
+        }
+        // `_reservation` drops after every driver heap release completes.
+    }
+}
+
+fn release_one(kind: usize, heap: Heap) {
+    let place = if kind == Kind::Card as usize {
+        crate::hostmem::Place::Card
+    } else {
+        crate::hostmem::Place::Pc
+    };
+    crate::hostmem::heap_of_pieces_gone(place, HEAP);
+    COUNT[3].fetch_add(1, Ordering::Relaxed);
+    drop(heap);
+}
+
+/// WDDM destruction of a 128 MiB `ID3D12Heap` can stall a translator or render
+/// thread for milliseconds. Hand releases off to a dedicated below-normal
+/// worker thread (`vx-heap-release`) while memory headroom allows, dropping
+/// synchronously off-lock under VRAM pressure or when deferred backlog reaches
+/// [`MAX_DEFERRED_BYTES`] (ported from `skuza-oss/vodka` v0.7.3, GPL-3.0-or-later).
+fn retire_heaps(kind: usize, released: Vec<Heap>) {
+    use std::sync::{OnceLock, mpsc};
+    if released.is_empty() {
+        return;
+    }
+    const REAPER_QUEUE: usize = 8;
+    static REAPER: OnceLock<Option<mpsc::SyncSender<ReleaseBatch>>> = OnceLock::new();
+    static PENDING: AtomicU64 = AtomicU64::new(0);
+    let bytes = released.len() as u64 * HEAP;
+    let reservation = reserve_release(&PENDING, bytes, crate::cardmem::tight(), crate::cardmem::figures());
+    let heaps = released.into_iter().map(|h| (kind, h)).collect();
+    let batch = ReleaseBatch { heaps, _reservation: reservation };
+    if batch._reservation.is_none() {
+        return;
+    }
+    let worker = REAPER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(REAPER_QUEUE);
+        std::thread::Builder::new()
+            .name("vx-heap-release".into())
+            .spawn(move || {
+                // SAFETY: lowers only this background reaper thread's priority so
+                // WDDM heap destruction never preempts title or translator threads.
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                rx.into_iter().for_each(drop);
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    if let Some(tx) = worker {
+        let _ = tx.try_send(batch);
+    }
 }
 
 fn release_heaps(kind: usize, released: Vec<Heap>, defer: bool) {
     if released.is_empty() {
         return;
     }
-    let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-    for h in released {
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
-        if defer {
-            crate::host::reap_now(HEAP as usize, h);
-        } else {
-            drop(h);
+    if defer {
+        retire_heaps(kind, released);
+    } else {
+        for h in released {
+            release_one(kind, h);
         }
     }
 }
@@ -224,38 +364,24 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 fn take_aligned(device: &ID3D12Device, kind: Kind, len: u64, align: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let mut expired = Vec::new();
     let hit = {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let mut pool = pool(kind as usize);
         let fullest = pool
             .heaps
             .iter()
             .enumerate()
             .filter_map(|(i, h)| {
                 let h = h.as_ref()?;
-                let (&start, &n) = h.free.iter().find(|&(&start, &n)| {
-                    let aligned = start.next_multiple_of(align);
-                    aligned.checked_add(len).is_some_and(|end| end <= start + n)
-                })?;
+                let (start, n) = h.first_fit_aligned(len, align)?;
                 Some((h.free_bytes, i, start, n))
             })
             .min_by_key(|&(free, ..)| free);
         if let Some((_, i, start, n)) = fullest
             && let Some(h) = pool.heaps[i].as_mut()
         {
-            let at = start.next_multiple_of(align);
-            let end = start + n;
-            h.free.remove(&start);
-            if at > start {
-                h.free.insert(start, at - start);
-            }
-            if at + len < end {
-                h.free.insert(at + len, end - (at + len));
-            }
-            h.free_bytes -= len;
-            h.idle_since = None;
+            let at = h.cut_aligned(start, n, len, align);
             let result = (h.heap.clone(), i, at);
             if kind == Kind::Upload {
-                expired = collect_expired_upload_spares(pool, Instant::now());
+                expired = collect_expired_upload_spares(&mut pool, Instant::now());
             }
             Some(result)
         } else if pool.refused {
@@ -288,8 +414,7 @@ fn take_aligned(device: &ID3D12Device, kind: Kind, len: u64, align: u64) -> Opti
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let mut pool = pool(kind as usize);
         if !pool.refused {
             pool.refused = true;
             tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
@@ -309,8 +434,7 @@ fn take_aligned(device: &ID3D12Device, kind: Kind, len: u64, align: u64) -> Opti
         free.insert(len, HEAP - len);
     }
     let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, idle_since: None };
-    let mut pools = pools();
-    let pool = &mut pools[kind as usize];
+    let mut pool = pool(kind as usize);
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -333,30 +457,17 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
-fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let released = {
-        let mut pools = pools();
-        let pool = &mut pools[kind];
+        let mut pool = pool(kind);
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
-        h.free_bytes += len;
-        if let Some((&before, &n)) = h.free.range(..at).next_back()
-            && before + n == at
-        {
-            h.free.remove(&before);
-            at = before;
-            len += n;
-        }
-        if let Some(&n) = h.free.get(&(at + len)) {
-            h.free.remove(&(at + len));
-            len += n;
-        }
-        h.free.insert(at, len);
+        h.give_back(at, len);
         if kind == Kind::Upload as usize {
             let now = Instant::now();
             if h.empty() {
                 h.idle_since = Some(now);
             }
-            collect_expired_upload_spares(pool, now)
+            collect_expired_upload_spares(&mut pool, now)
         } else {
             let keep_one = kind != Kind::Card as usize || !crate::cardmem::tight();
             let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
@@ -367,8 +478,10 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             }
         }
     };
-    // Dropped outside the lock: the host's release of the heap.
-    release_heaps(kind, released, false);
+    // Dropped outside the lock: defer 128 MiB WDDM heap destruction onto
+    // `vx-heap-release` when headroom allows (falls back synchronously under
+    // VRAM pressure or when deferred backlog exceeds 256 MiB).
+    release_heaps(kind, released, true);
 }
 
 /// Releases any idle empty `Kind::Card` spare heap (128 MiB) when VRAM usage is
@@ -378,14 +491,13 @@ pub(crate) fn trim_card_spares() {
         return;
     }
     let released = {
-        let mut pools = pools();
-        let pool = &mut pools[Kind::Card as usize];
+        let mut pool = pool(Kind::Card as usize);
         let mut out = Vec::new();
         for slot in &mut pool.heaps {
-            if slot.as_ref().is_some_and(Heap::empty) {
-                if let Some(h) = slot.take() {
-                    out.push(h);
-                }
+            if slot.as_ref().is_some_and(Heap::empty)
+                && let Some(h) = slot.take()
+            {
+                out.push(h);
             }
         }
         out
@@ -607,7 +719,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {
-    let heaps = pools().iter().map(|p| p.heaps.iter().flatten().count() as u64).sum();
+    let heaps = POOLS.iter().map(|p| p.lock().heaps.iter().flatten().count() as u64).sum();
     [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),
@@ -641,6 +753,82 @@ mod tests {
         // A single empty spare is never released even after long idle.
         assert!(choose_upload_spares_to_release(vec![(2, t2)], later + Duration::from_secs(60), UPLOAD_BURST_SPARES).is_empty());
     }
+
+    #[test]
+    fn deferred_release_charges_batches_through_destruction_and_never_exceeds_256_mib() {
+        let pending = AtomicU64::new(0);
+        let first = reserve_release(&pending, HEAP, false, None).unwrap();
+        let second = reserve_release(&pending, HEAP, false, None).unwrap();
+        assert_eq!(pending.load(Ordering::Relaxed), 256 << 20);
+        assert!(reserve_release(&pending, STEP, false, None).is_none());
+        assert!(reserve_release(&pending, u64::MAX, false, None).is_none());
+        drop(first);
+        assert_eq!(pending.load(Ordering::Relaxed), HEAP);
+        drop(second);
+        assert!(reserve_release(&pending, 3 * HEAP, false, None).is_none());
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn deferred_release_bypasses_card_memory_pressure() {
+        use crate::cardmem::Figures;
+        let pending = AtomicU64::new(0);
+        let f = Figures { budget: 8 << 30, system: 12 << 30, used: 0 };
+        assert!(reserve_release(&pending, HEAP, false, Some(Figures { used: f.target() - 1, ..f })).is_some());
+        assert!(reserve_release(&pending, HEAP, true, Some(Figures { used: 0, ..f })).is_none());
+        for used in [f.target(), f.budget, f.budget + 1] {
+            assert!(reserve_release(&pending, HEAP, false, Some(Figures { used, ..f })).is_none());
+        }
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    #[ignore = "D3D12 RX 9070 XT benchmark: 128 MiB ID3D12Heap sync drop vs async retire_heaps"]
+    fn bench_heap_release_sync_vs_async() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("heap release benchmark skipped (no D3D12 host)");
+            return;
+        };
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: HEAP,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let make_heap = || {
+            let mut h: Option<ID3D12Heap> = None;
+            // SAFETY: valid 128 MiB upload heap description on live host device.
+            unsafe { host.device.CreateHeap(&desc, &mut h) }.unwrap();
+            let heap = h.unwrap();
+            crate::hostmem::heap_of_pieces(Kind::Upload.place(), HEAP);
+            Heap { heap, free: BTreeMap::new(), free_bytes: HEAP, idle_since: None }
+        };
+
+        const TRIALS: usize = 6;
+        let mut sync_us = Vec::with_capacity(TRIALS);
+        let mut async_us = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let h_sync = make_heap();
+            let t0 = Instant::now();
+            release_heaps(Kind::Upload as usize, vec![h_sync], false);
+            sync_us.push(t0.elapsed().as_secs_f64() * 1e6);
+
+            let h_async = make_heap();
+            let t1 = Instant::now();
+            release_heaps(Kind::Upload as usize, vec![h_async], true);
+            async_us.push(t1.elapsed().as_secs_f64() * 1e6);
+            // Allow background reaper to finish before next trial so PENDING stays under 256 MiB.
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        sync_us.sort_by(f64::total_cmp);
+        async_us.sort_by(f64::total_cmp);
+        let sync_med = sync_us[sync_us.len() / 2];
+        let async_med = async_us[async_us.len() / 2];
+        eprintln!(
+            "heaps 128 MiB Upload ID3D12Heap release (caller stall, median of {TRIALS}): sync drop={sync_med:.1} us vs async retire_heaps={async_med:.1} us, speedup={:.1}x",
+            sync_med / async_med.max(0.01),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -656,5 +844,45 @@ mod uma_size_tests {
         let t1 = t0 + Duration::from_secs(1);
         assert_eq!(choose_upload_spares_to_release(vec![(0, t0), (1, t1)], t1, upload_burst_spares(true)), vec![0]);
         assert!(choose_upload_spares_to_release(vec![(0, t0), (1, t1)], t1, upload_burst_spares(false)).is_empty());
+    }
+
+    #[test]
+    fn kinds_lock_independently_and_pieces_coalesce_on_return() {
+        // Holding Kind::Card must not block locking Kind::Upload / ReadBack / Shared.
+        let _card = pool(Kind::Card as usize);
+        let _upload = POOLS[Kind::Upload as usize].try_lock().expect("Upload pool locks independently of Card");
+        let _readback = POOLS[Kind::ReadBack as usize].try_lock().expect("ReadBack pool locks independently of Card");
+        let _shared = POOLS[Kind::Shared as usize].try_lock().expect("Shared pool locks independently of Card");
+        drop((_shared, _readback, _upload, _card));
+
+        // Verify aligned first-fit allocation + 3-way coalescing on return.
+        let mut h = Heap {
+            heap: (),
+            free: BTreeMap::from([(0, HEAP)]),
+            free_bytes: HEAP,
+            idle_since: None,
+        };
+        let (s1, n1) = h.first_fit_aligned(STEP, STEP).unwrap();
+        let a1 = h.cut_aligned(s1, n1, STEP, STEP);
+        assert_eq!(a1, 0);
+
+        // Request 256 KiB alignment inside the remaining space.
+        let align = 4 * STEP;
+        let (s2, n2) = h.first_fit_aligned(2 * STEP, align).unwrap();
+        let a2 = h.cut_aligned(s2, n2, 2 * STEP, align);
+        assert_eq!(a2 % align, 0);
+        assert_eq!(a2, align);
+
+        let (s3, n3) = h.first_fit_aligned(STEP, STEP).unwrap();
+        let a3 = h.cut_aligned(s3, n3, STEP, STEP);
+        assert_eq!(a3, STEP);
+
+        // Returning all three pieces in any order must coalesce back to one full heap span.
+        h.give_back(a2, 2 * STEP);
+        h.give_back(a1, STEP);
+        h.give_back(a3, STEP);
+        assert!(h.empty());
+        assert_eq!(h.free.len(), 1);
+        assert_eq!(h.free.get(&0), Some(&HEAP));
     }
 }

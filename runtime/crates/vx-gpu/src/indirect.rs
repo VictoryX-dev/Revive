@@ -51,9 +51,10 @@ cbuffer Record : register(b0) {
     uint stride;
     uint records;
     uint args_offset;
-    // Bit 0: a count buffer bounds the records. Bit 2: one dispatch,
-    // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
-    // the check below.
+    // Bit 0: a count buffer bounds the records. Bit 1: expand rectangle-list
+    // draw counts (3->6 vertices per rect) for Zero-GS pipelines. Bit 2: one
+    // dispatch, written as SPLIT records of at most 65,535 groups in x each.
+    // Bit 3: the check below.
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -69,7 +70,7 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+static const uint SPLIT = 4;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -103,6 +104,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         eff_count = 0;
     }
+    bool expand_rects = (has_count & 2u) != 0;
     bool split = (has_count & 4u) != 0;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
@@ -128,15 +130,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
-        orig = uint3(want.x, want.y, 0u);
+        bool invalid = want.x >= MOST_DRAW;
+        uint expanded = (rkind == 0 && expand_rects) ? ((want.x / 3u) * 6u) : want.x;
+        orig = uint3(expanded, want.y, 0u);
         // A record of MOST_DRAW vertices or indices an instance, or more, is
         // no draw of the title's (a slot it has not filled): it runs empty
         // and charges nothing (a window checker found 90 records of 2^24
         // vertices in one list).
-        if (want.x >= MOST_DRAW) {
+        if (invalid) {
             want = uint2(0, 0);
+            expanded = 0;
         }
-        uint count = want.x;
+        uint count = expanded;
         uint instances = min(want.y, (1u << 26) / max(count, 1u));
         cost = count * instances;
         draw_counts = uint2(count, instances);
@@ -285,7 +290,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         dst_args[dst_at] = draw_counts.x;
         dst_args[dst_at + 1u] = draw_counts.y;
         for (uint off = 2u; off < stride_words; off += 1u) {
-            dst_args[dst_at + off] = src_args[src_at + off];
+            uint word = src_args[src_at + off];
+            if (rkind == 0 && expand_rects && off == 2u) {
+                word = (word / 3u) * 6u;
+            }
+            dst_args[dst_at + off] = word;
         }
     } else {
         if (over) {
@@ -442,9 +451,9 @@ fn validate_layout(
     (bytes <= u64::from(u32::MAX)).then_some(bytes)
 }
 
-/// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// FinalGather needs up to eight groups per 16x16 tile (four in checkerboard
+/// mode). Four parts cover 32,767 full-rate tiles (native 4K is 32,400 tiles).
+pub(crate) const SPLIT: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -468,7 +477,28 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
 
+/// Records, in `list`, the non-destructive expansion of `records` indirect
+/// draw (`kind == 0`) records (`stride` bytes apart) at `src` into a
+/// device-local scratch buffer (`HostList::indirect_slot`), scaling
+/// `VertexCountPerInstance` and `StartVertexLocation` from 3 vertices per
+/// console rectangle to 6 vertices (2 triangles) for Zero-GS
+/// `RectMode::ExpandTriangles` pipelines while leaving `src` untouched.
+pub(crate) fn bound_expand_rects(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    stride: u32,
+    records: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (0, stride, records);
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, EXPAND_RECTS).then_some((dst, at))
+}
+
 /// Bits of the clamp's `has_count`.
+const EXPAND_RECTS: u32 = 2;
 const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
@@ -793,7 +823,7 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
+    use super::{EXPAND_RECTS, IN_PARTS, SOURCE, make_for, record_clamp_at};
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
@@ -916,13 +946,14 @@ mod clamp_shader_tests {
             *ov_budget_p.add(0) = (1u32 << 27) - 2_500;
         }
 
-        // 2. Test compute split (IN_PARTS) for 115,200 groups in x.
+        // 2. Test compute split (IN_PARTS) for 259,200 groups in x (native 4K:
+        // 32,400 16x16 tiles x 8 FinalGather groups = 65535 + 65535 + 65535 + 62595).
         let (split_src, split_src_p) = make_shared(256);
         let (split_dst, split_dst_p) = make_shared(256);
         let (split_budget, split_budget_p) = make_shared(256);
         // SAFETY: writing 3 dwords into 256-byte buffer.
         unsafe {
-            *split_src_p.add(0) = 115_200;
+            *split_src_p.add(0) = 259_200;
             *split_src_p.add(1) = 1;
             *split_src_p.add(2) = 1;
         }
@@ -959,6 +990,28 @@ mod clamp_shader_tests {
                 *wrap_src_p.add(base + 1) = 1u32 << 26;
                 *wrap_src_p.add(base + 2) = i;
                 *wrap_src_p.add(base + 3) = i + 1;
+            }
+        }
+
+        // 5. Zero-GS EXPAND_RECTS indirect draw expansion (`3 -> 6` vertices per rect).
+        let (rect_src, rect_src_p) = make_shared(256);
+        let (rect_dst, rect_dst_p) = make_shared(256);
+        let (rect_budget, rect_budget_p) = make_shared(256);
+        // SAFETY: writing 5 draw records (80 bytes) into 256-byte buffer.
+        unsafe {
+            let records: [(u32, u32, u32, u32); 5] = [
+                (3, 1, 0, 0),       // 1 rect -> 6 verts
+                (300, 1, 6, 4),     // 100 rects from rect 2 -> 600 verts from 12
+                (3, 64, 0, 2),      // 64 instanced rects -> 6 verts x 64 instances
+                (0, 1, 0, 0),       // empty draw -> stays 0
+                (1 << 24, 1, 0, 0), // unfilled sentinel -> clamped to (0, 0)
+            ];
+            for (i, (v, inst, start_v, start_i)) in records.into_iter().enumerate() {
+                let base = i * 4;
+                *rect_src_p.add(base) = v;
+                *rect_src_p.add(base + 1) = inst;
+                *rect_src_p.add(base + 2) = start_v;
+                *rect_src_p.add(base + 3) = start_i;
             }
         }
 
@@ -1027,6 +1080,16 @@ mod clamp_shader_tests {
                 (0, 16, 64),
                 0,
             ));
+            assert!(record_clamp_at(
+                &clamp,
+                &list,
+                (&rect_dst, 0),
+                rect_budget.GetGPUVirtualAddress(),
+                (&rect_src, 0),
+                None,
+                (0, 16, 5),
+                EXPAND_RECTS,
+            ));
 
             list.Close().expect("Close");
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
@@ -1056,10 +1119,12 @@ mod clamp_shader_tests {
             assert_eq!(*ov_budget_p.add(5), 1, "only record 2 overflowed");
             assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
 
-            // Verify Case 2 (compute split: 65535 + 49665 = 115200).
+            // Verify Case 2 (compute split: 65535 + 65535 + 65535 + 62595 = 259200).
             assert_eq!((*split_dst_p.add(0), *split_dst_p.add(1), *split_dst_p.add(2)), (65_535, 1, 1));
-            assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (49_665, 1, 1));
-            assert_eq!(*split_budget_p.add(0), 115_200 * 64);
+            assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (65_535, 1, 1));
+            assert_eq!((*split_dst_p.add(6), *split_dst_p.add(7), *split_dst_p.add(8)), (65_535, 1, 1));
+            assert_eq!((*split_dst_p.add(9), *split_dst_p.add(10), *split_dst_p.add(11)), (62_595, 1, 1));
+            assert_eq!(*split_budget_p.add(0), 259_200 * 64);
             assert_eq!(*split_budget_p.add(5), 0);
             assert_eq!(*split_budget_p.add(6), 1);
 
@@ -1085,6 +1150,39 @@ mod clamp_shader_tests {
             assert_eq!(*wrap_budget_p.add(0), 1u32 << 27, "budget must saturate at BUDGET");
             assert_eq!(*wrap_budget_p.add(5), 62, "records 2..64 (62 records) must be clamped");
             assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
+
+            // Verify Case 5 (Zero-GS EXPAND_RECTS indirect draw expansion).
+            assert_eq!((*rect_dst_p.add(0), *rect_dst_p.add(1), *rect_dst_p.add(2), *rect_dst_p.add(3)), (6, 1, 0, 0));
+            assert_eq!((*rect_dst_p.add(4), *rect_dst_p.add(5), *rect_dst_p.add(6), *rect_dst_p.add(7)), (600, 1, 12, 4));
+            assert_eq!((*rect_dst_p.add(8), *rect_dst_p.add(9), *rect_dst_p.add(10), *rect_dst_p.add(11)), (6, 64, 0, 2));
+            assert_eq!((*rect_dst_p.add(12), *rect_dst_p.add(13), *rect_dst_p.add(14), *rect_dst_p.add(15)), (0, 1, 0, 0));
+            assert_eq!((*rect_dst_p.add(16), *rect_dst_p.add(17)), (0, 0));
+            assert_eq!(*rect_budget_p.add(0), 6 + 600 + 6 * 64);
+            assert_eq!(*rect_budget_p.add(5), 1, "only sentinel rect draw counted as changed");
+            assert_eq!(*rect_budget_p.add(6), 5, "all 5 rect draw records counted");
         }
+    }
+
+    #[test]
+    fn split_4_parts_covers_native_4k_final_gather() {
+        use super::{PART, PART_BYTES, SOURCE, SPLIT};
+        assert_eq!(SPLIT, 4);
+        assert_eq!(PART, 65_535);
+        assert_eq!(u64::from(SPLIT) * PART_BYTES, 48);
+        assert!(SOURCE.contains("static const uint SPLIT = 4;"));
+        let max_groups = SPLIT * PART;
+        assert_eq!(max_groups, 262_140);
+        // Native 4K (3840x2160) has 240x135 = 32,400 16x16 tiles x 8 groups = 259,200 groups.
+        let native_4k_groups = 32_400u32 * 8;
+        assert!(native_4k_groups <= max_groups);
+        let split_parts = |groups_x: u32| -> [u32; 4] {
+            std::array::from_fn(|p| {
+                let before = (p as u32) * PART;
+                if groups_x > before { (groups_x - before).min(PART) } else { 0 }
+            })
+        };
+        assert_eq!(split_parts(115_200), [65_535, 49_665, 0, 0]);
+        assert_eq!(split_parts(native_4k_groups), [65_535, 65_535, 65_535, 62_595]);
+        assert_eq!(split_parts(max_groups), [65_535, 65_535, 65_535, 65_535]);
     }
 }

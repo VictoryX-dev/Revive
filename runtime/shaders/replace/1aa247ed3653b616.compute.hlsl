@@ -40,7 +40,7 @@
 
 #include "view_heap_layout.hlsli"
 
-#define P
+#define P precise
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 

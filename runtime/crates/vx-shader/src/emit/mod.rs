@@ -96,16 +96,18 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
+mod abi;
 mod alike;
 mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, code_rules_digest, rules_for, static_rules_for};
+pub use by_hash::{classifier_uint, code_key, code_rules_digest, rules_for, static_rules_for};
 pub mod sites;
 mod container;
 mod counted;
+mod f16native;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod interphigh;
@@ -121,6 +123,8 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+pub mod dxc_opt;
+pub use dxc_opt::dxc_opt_enabled;
 pub mod validator;
 mod wave;
 
@@ -128,28 +132,37 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use f16native::{
+    F16Native, f16_native, f16_native_live, f16_native_setting,
+    program_lines as f16_native_programs, summary as f16_native_summary,
+};
 pub use interphigh::{
     InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary,
 };
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use sampler::StaticSampler;
 pub use lower::{
-    POINT_LOADS_SWITCH, POINT_LOADS_WORDS, bvh_fences_enabled, coherent_views_enabled,
-    f16_carry_free, heap_first_lane_enabled, host_is_amd, host_native_amd,
-    host_native_f16_override, host_nvidia, host_point_loads, host_uses_native_f16,
-    host_uses_wave32, limit_exit, limit_exit_pixel, parse_host_native_f16_env, point_loads_from,
-    repeated_tests_enabled, resolve_host_native_f16, set_host_amd, set_host_max_wave,
-    set_host_nvidia, set_host_point_loads, set_host_uses_native_f16, skipped_scalars_enabled,
+    POINT_LOADS_SWITCH, POINT_LOADS_WORDS, amd_fast_fp_override, bvh_fences_enabled,
+    coherent_views_enabled, f16_carry_free, heap_first_lane_enabled, host_amd_fast_fp,
+    host_amd_rdna4, host_is_amd, host_is_rdna2, host_native_amd, host_native_f16_override,
+    host_nvidia, host_point_loads, host_uses_native_f16, host_uses_wave32, limit_exit,
+    limit_exit_pixel, nvidia_turing_device, parse_amd_fast_fp_env, parse_host_native_f16_env,
+    point_loads_from, promote_bindings_enabled, rdna2_device, rdna4_device, repeated_tests_enabled,
+    resolve_amd_fast_fp, resolve_host_native_f16, resolve_host_native_f16_device,
+    resolve_host_native_f16_for, root_budget_guard, set_host_amd, set_host_amd_rdna4,
+    set_host_max_wave, set_host_nvidia, set_host_point_loads, set_host_rdna2,
+    set_host_uses_native_f16, skipped_scalars_enabled, with_promote_cbvs_disabled,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MAX_DIRECT_SLOTS, MEMORY_FAULTS,
-    MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_STRUCTURE, SLOT_DIRECT_BASE, SLOT_FAULTS,
-    SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE,
-    USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    USER_ZERO, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot,
-    is_direct_constant_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit,
-    view_title_limit,
+    MEMORY_PAGES, PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE,
+    SAMPLER_SPACE, SHIFT_PACK_SHIFT, SHIFT_STRUCTURE, SLOT_DIRECT_BASE, SLOT_FAULTS, SLOT_MEMORY,
+    SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, TABLE_SLOT_MASK, USER_DATA_SPACE,
+    USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SRV_SHIFTS, USER_QUAD_MASK, USER_VIEW_ADDRESS,
+    USER_VIEW_BIAS, USER_ZERO, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
+    heap_view_slot, is_direct_constant_slot, set_view_heap_limit, set_view_title_limit,
+    view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -257,12 +270,37 @@ pub fn join_edges() -> bool {
     *ON.get_or_init(|| windows_switch("VICTORYX_JOIN_EDGES"))
 }
 
+/// Use the host's float multiply for `v_mul_legacy_f32` when operands are finite
+/// and the program has no float class check (stripped by default on AMD hosts).
+pub(crate) const FAST_MUL_LEGACY: u32 = bitcode::opt::FAST_MUL_LEGACY;
+
+/// Whether an AMD host uses NaN/Inf-safe fast float math (`FAST_FP` with `0x19`
+/// = `UnsafeAlgebra | nsz | arcp` instead of `0x1f`, and `FAST_MUL_LEGACY` off;
+/// `VICTORYX_AMD_FAST_FP=1` restores full `0x1f` + `FAST_MUL_LEGACY`). With
+/// `nnan`/`ninf` (`0x02 | 0x04`) and `FAST_MUL_LEGACY`, `amdxc64.dll` optimized
+/// away NaN/Inf guards and turned `0 * Inf` into NaN, producing solid black
+/// shadow patches in shaded areas on RX 6000/7000/9000 cards.
+/// Ported from `VGLALALA/vodka-rdna` `72a4ee1e` (GPL-3.0-or-later).
+pub fn amd_strict_fp() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_AMD_FAST_FP.get() {
+        return lower::host_is_amd() && !on;
+    }
+    static KEEP_FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lower::host_is_amd()
+        && !*KEEP_FAST.get_or_init(|| lower::amd_fast_fp_override() == Some(true))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `VICTORYX_SHADER_OPT`:
-/// - unset: every pass.
+/// - unset: every pass. On AMD hosts (`amd_strict_fp()`), `FAST_MUL_LEGACY` is
+///   left out and `FAST_FP` emits NaN/Inf-safe fast-math flags (`0x19`:
+///   `UnsafeAlgebra | nsz | arcp`, without `nnan`/`ninf`); `VICTORYX_AMD_FAST_FP=1`
+///   restores full `0x1f` + `FAST_MUL_LEGACY`, and `VICTORYX_AMD_FAST_FP=0`
+///   disables `FAST_FP`.
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -276,14 +314,47 @@ pub fn join_edges() -> bool {
 ///   branch's region is entered by from the side copied into each block
 ///   that branches to it (`1279`: the default without it; `1151`: without
 ///   it and 128), 1024 loop-invariant work moved to the loop's preheader
-///   (until this bit it ran with 64; `767`: the default without it).
-///   The default is `1791`.
+///   (until this bit it ran with 64; `767`: the default without it), 2048
+///   selective fast-FP (`FAST_FP`), 4096 structured fast-skip guards (`GUARDS`),
+///   8192 `FAST_MUL_LEGACY` (host plain multiply for `v_mul_legacy_f32`).
 ///
 /// Part of the translation: the shader cache keys on it (`vx-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
-    static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORYX_SHADER_OPT").ok().as_deref()))
+    static EXPLICIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
+        parse_explicit_shader_opt(std::env::var("VICTORYX_SHADER_OPT").ok().as_deref())
+    });
+    match explicit {
+        Some(n) => n & bitcode::opt::KNOWN,
+        None => {
+            static AMD_ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+            let env_override = {
+                #[cfg(test)]
+                {
+                    lower::TEST_AMD_FAST_FP
+                        .get()
+                        .or_else(|| *AMD_ENV.get_or_init(lower::amd_fast_fp_override))
+                }
+                #[cfg(not(test))]
+                {
+                    *AMD_ENV.get_or_init(lower::amd_fast_fp_override)
+                }
+            };
+            let mut passes = bitcode::opt::ALL;
+            match env_override {
+                Some(true) => passes |= bitcode::opt::FAST_FP | FAST_MUL_LEGACY,
+                Some(false) => {}
+                None if lower::host_is_amd() => {
+                    // Safe AMD Fast-FP (`0x19` via `amd_strict_fp()`): keep `FAST_FP`
+                    // on and strip `FAST_MUL_LEGACY` (`VGLALALA/vodka-rdna` `72a4ee1e`).
+                    passes = (passes | bitcode::opt::FAST_FP) & !FAST_MUL_LEGACY;
+                }
+                None => {}
+            }
+            passes
+        }
+    }
 }
 
 /// Whether pixel-shader discard calls are deferred to a unified exit block.
@@ -301,16 +372,14 @@ pub fn defer_pixel_discards() -> bool {
     })
 }
 
-/// `VICTORYX_SHADER_OPT`'s value; every pass when it is unset or
-/// unreadable.
-fn parse_shader_opt(value: Option<&str>) -> u32 {
-    let parsed = value
+/// `VICTORYX_SHADER_OPT`'s explicit bitmask, if set and parseable.
+fn parse_explicit_shader_opt(value: Option<&str>) -> Option<u32> {
+    value
         .map(str::trim)
         .and_then(|v| match v.strip_prefix("0x") {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
-        });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::KNOWN)
+        })
 }
 
 /// `VICTORYX_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -400,6 +469,36 @@ pub struct HostShader {
     /// their own ([`SLOT_DIRECT_BASE`]), not through the lists.
     /// Ported from `larpcity/larp#3458` (GPL-3.0-or-later).
     pub direct_constants: Vec<DirectConstant>,
+    /// Static table-bound constant buffers promoted to native root CBVs
+    /// (`b<b_reg>` in [`ROOT_CBV_SPACE`]): `(b_reg, table_root_slot, table_entry_index)`.
+    pub promoted_cbvs: Vec<(u8, u8, u32)>,
+    /// Static read-only constant-offset table buffer SRVs promoted to native root
+    /// SRVs (`t<t_reg>` in [`ROOT_CBV_SPACE`]):
+    /// `(t_reg, table_root_slot, table_entry_index, max_bytes)`.
+    pub promoted_srvs: Vec<(u8, u8, u32, u32)>,
+    /// Static read-only table SRVs (dynamic-offset raw buffers and textures/typed buffers)
+    /// promoted to 1-DWORD native root descriptor tables (`t<t_reg>` in
+    /// [`PROMOTED_TABLE_SRV_SPACE`]):
+    /// `(t_reg, table_root_slot, table_entry_index, dxil_shape)` where `dxil_shape` is
+    /// `1,2,4,5,6,7,10,11` with bit `0x80` set for unsigned-integer typed views.
+    pub promoted_table_srvs: Vec<(u8, u8, u32, u8)>,
+    /// How many of [`Self::promoted_table_srvs`], counted from its end, share
+    /// one root descriptor table (a *bundle*, `VICTORYX_BUNDLE_TABLE_SRVS`).
+    pub promoted_bundle: u8,
+    /// Sampler tables bound as root descriptor tables (`s<s_reg>..` in
+    /// [`PROMOTED_TABLE_SRV_SPACE`], `VICTORYX_PROMOTE_SAMPLERS`):
+    /// `(first_s_reg, table_root_slot, first_entry, count)`.
+    pub promoted_samplers: Vec<(u8, u8, u32, u8)>,
+    /// Static table UAVs promoted to a 1-DWORD root descriptor table
+    /// (`u<u_reg>` in [`PROMOTED_TABLE_SRV_SPACE`], `VICTORYX_PROMOTE_TABLE_UAVS`):
+    /// `(u_reg, table_root_slot, table_entry_index, dxil_shape)`.
+    pub promoted_table_uavs: Vec<(u8, u8, u32, u8)>,
+    /// Number of planned raw table SRVs (`t0..t(base-1)`) ahead of any promoted
+    /// raw table UAVs in `USER_PROMOTED_SRV_SHIFTS`.
+    pub raw_uav_shift_base: u8,
+    /// True when non-heap [`SLOT_TABLES`] words pack `(shift >> 2)` in bits
+    /// `28..29` (`SHIFT_PACK_SHIFT`).
+    pub packed_shifts: bool,
 }
 
 /// A table's constant view the shader reads only at offsets fixed in its
@@ -422,6 +521,49 @@ pub struct DirectConstant {
 /// its table.
 pub const EVERY_ENTRY: u32 = u32::MAX;
 
+/// The most DWORDs a D3D12 root signature holds.
+pub const ROOT_SIGNATURE_DWORDS: u32 = 64;
+
+/// The most root-signature DWORDs one stage's parameters may take while it
+/// carries promoted bindings (`VICTORYX_ROOT_BUDGET_GUARD`).
+pub fn stage_root_cap(stage: HwStage) -> u32 {
+    match stage {
+        HwStage::Cs => ROOT_SIGNATURE_DWORDS,
+        HwStage::Ps => 36,
+        _ => 28,
+    }
+}
+
+/// The root-signature DWORDs of one stage's parameters as `vx-gpu`
+/// declares them (`pipeline/host.rs`).
+pub fn root_dwords_of(
+    user_dwords: u32,
+    root_cbvs: &[u8],
+    root_srvs: &[u8],
+    root_uavs: &[u8],
+    tables: u32,
+) -> u32 {
+    let srvs: u32 = root_srvs
+        .iter()
+        .map(|&s| if s == SLOT_TABLES { 1 } else { 2 })
+        .sum();
+    let uavs: u32 = root_uavs.iter().map(|&s| if s < 64 { 1 } else { 2 }).sum();
+    user_dwords + 2 * root_cbvs.len() as u32 + srvs + uavs + tables
+}
+
+/// How many of `n` promoted table SRVs a bundle of `bundle` holds.
+pub fn bundle_len(n: usize, bundle: u8) -> usize {
+    let b = usize::from(bundle).min(n);
+    if b >= 2 { b } else { 0 }
+}
+
+/// The root descriptor tables the promoted bindings take, a DWORD each.
+pub fn promoted_tables_of(table_srvs: usize, bundle: u8, samplers: usize, table_uavs: usize) -> u32 {
+    let bundled = bundle_len(table_srvs, bundle);
+    (table_srvs - bundled + usize::from(bundled != 0) + samplers + usize::from(table_uavs != 0))
+        as u32
+}
+
 impl HostShader {
     /// Size of the user-data buffer the shader declares, in dwords (a
     /// multiple of 4; 0 when it reads none). Root constants must cover it.
@@ -433,6 +575,46 @@ impl HostShader {
             .max()
             .unwrap_or(0);
         n.next_multiple_of(4)
+    }
+
+    /// The root-signature DWORDs this stage's parameters take ([`root_dwords_of`]).
+    pub fn root_dwords(&self) -> u32 {
+        root_dwords_of(
+            self.user_data_dwords(),
+            &self.root_cbvs,
+            &self.root_srvs,
+            &self.root_uavs,
+            promoted_tables_of(
+                self.promoted_table_srvs.len(),
+                self.promoted_bundle,
+                self.promoted_samplers.len(),
+                self.promoted_table_uavs.len(),
+            ),
+        )
+    }
+
+    /// The entries of [`Self::promoted_table_srvs`] that have a root
+    /// descriptor table each, and those of the bundle ([`Self::promoted_bundle`]).
+    pub fn table_srv_split(&self) -> (&[(u8, u8, u32, u8)], &[(u8, u8, u32, u8)]) {
+        let n = self.promoted_table_srvs.len();
+        let bundled = bundle_len(n, self.promoted_bundle);
+        self.promoted_table_srvs.split_at(n - bundled)
+    }
+
+    /// The bundle's range: its first register and its descriptor count.
+    pub fn bundle_range(&self) -> Option<(u8, u8)> {
+        let (_, bundled) = self.table_srv_split();
+        let (first, last) = (bundled.first()?.0, bundled.last()?.0);
+        Some((first, last.checked_sub(first)?.checked_add(1)?))
+    }
+
+    /// Whether any binding of the stage was promoted out of its tables.
+    pub fn has_promotions(&self) -> bool {
+        !(self.promoted_cbvs.is_empty()
+            && self.promoted_srvs.is_empty()
+            && self.promoted_table_srvs.is_empty()
+            && self.promoted_samplers.is_empty()
+            && self.promoted_table_uavs.is_empty())
     }
 }
 
@@ -495,7 +677,67 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
 /// [`HostShader::direct_constants`]. The interface a replacement written for
 /// the translation's (`vx-gpu`'s `shader_replace`) reads its views by.
 pub fn translate_with_lists(container: &[u8]) -> Result<HostShader, ShaderError> {
-    lower::with_lists(|| translate(container))
+    lower::with_lists(|| lower::with_promote_cbvs_disabled(|| translate(container)))
+}
+
+/// A pixel variant paired only with a reduced mesh output signature.
+/// Preserve the normal and quad variants' original interpolation and ABI.
+pub fn link_pixel(original: &[u8], quad: bool, lean: bool) -> Result<HostShader, ShaderError> {
+    lower::with_linked_pixel(|| {
+        let emit = || {
+            if quad {
+                translate_quad_masked(original)
+            } else {
+                translate(original)
+            }
+        };
+        if lean {
+            with_promote_cbvs_disabled(emit)
+        } else {
+            emit()
+        }
+    })
+}
+
+/// Oversized mesh stages cache a depth-only form. A color pipeline must
+/// link these against its actual pixel signature before PSO creation. Keep
+/// the same root ABI and never infer reachability from a shader hash.
+pub fn link_mesh(
+    original: &[u8],
+    cached: &[u8],
+    pixel: &[u8],
+    lean: bool,
+) -> Result<Option<HostShader>, ShaderError> {
+    let element_count = |bytes: &[u8]| -> Result<u32, ShaderError> {
+        let c = Container::parse(bytes)?;
+        c.part(FourCC::OSG1)
+            .map_or(Ok(0), |part| crate::dxbc::u32_at(part.data, 0))
+    };
+    if element_count(original)? <= element_count(cached)? {
+        return Ok(None);
+    }
+    let ps = Container::parse(pixel)?;
+    let mut inputs = Vec::new();
+    if let Some(part) = ps.part(FourCC::ISG1) {
+        inputs = signature(part.data)?;
+        let base = crate::dxbc::u32_at(part.data, 4)? as usize;
+        for (i, input) in inputs.iter_mut().enumerate() {
+            input.usage = part
+                .data
+                .get(base + 32 * i + 25)
+                .ok_or(ShaderError::Malformed("missing pixel usage"))?
+                >> input.col;
+        }
+    }
+    lower::with_mesh_inputs(inputs, || {
+        let emit = || translate(original);
+        if lean {
+            with_promote_cbvs_disabled(emit)
+        } else {
+            emit()
+        }
+    })
+    .map(Some)
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
@@ -539,6 +781,14 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
         lds_meetings: [0; 2],
     })
 }
@@ -692,11 +942,32 @@ pub fn no_live_quads_unread() -> &'static [String] {
     &no_live_quads_read().1
 }
 
+/// Pixel programs known to cause `0x887A0006` device removals on AMD drivers
+/// unless killed lanes exit immediately (`without_live_quads`): ported from
+/// `VGLALALA/vodka-rdna` (`e48536b`, GPL-3.0-or-later).
+const AMD_UNSAFE_KILLS_GO_ON: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
+
+/// Whether pixel program `hash` is on the AMD device-removal exclusion list
+/// ([`AMD_UNSAFE_KILLS_GO_ON`]) and must exit immediately at discard on AMD hosts.
+pub fn amd_unsafe_kills_go_on(hash: u64) -> bool {
+    AMD_UNSAFE_KILLS_GO_ON.binary_search(&hash).is_ok()
+}
+
 /// `VICTORYX_NO_LIVE_QUADS` as it comes out on this host ([`NoLiveQuads`]), for the translation
 /// cache's key and the log: `all`, a list of hashes, or nothing. The host's vendor is read
 /// at each call (`set_host_amd`, when the host device is made), not kept.
 pub fn no_live_quads_key() -> Option<String> {
-    no_live_quads().key(live_quads_host())
+    let asked = no_live_quads();
+    asked.key(live_quads_host()).or_else(|| {
+        (matches!(asked, NoLiveQuads::ByHost) && lower::host_is_amd())
+            .then(|| "amd-unsafe".to_owned())
+    })
 }
 
 /// The host [`NoLiveQuads::ByHost`] takes programs on: an AMD card under Windows only. The
@@ -728,7 +999,12 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
-    if no_live_quads().takes(live_quads_host(), by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
+    let hash = by_hash::hash(c);
+    let leave_at_kill = no_live_quads().takes(live_quads_host(), hash)
+        || (matches!(no_live_quads(), NoLiveQuads::ByHost)
+            && lower::host_is_amd()
+            && amd_unsafe_kills_go_on(hash));
+    if leave_at_kill && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
@@ -816,7 +1092,8 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = vx_tracy::zone!("shader: emit");
-    ir::with_gone(by_hash::stripped_gone(c), || {
+    f16native::begin();
+    let r = ir::with_gone(by_hash::stripped_gone(c), || {
         // Ported from `larpcity/larp#4114` (GPL-3.0-or-later): route both sides
         // of a forward entry EXECZ through a single group barrier so inactive
         // waves still participate in the barrier.
@@ -851,7 +1128,13 @@ pub fn emit(
             }
             r => r,
         }
-    })
+    });
+    if f16native::f16_native() != f16native::F16Native::Off
+        && let Ok(shader) = &r
+    {
+        f16native::settle(by_hash::hash(c), native.stage, &shader.dxil);
+    }
+    r
 }
 
 /// [`emit`]: the forms tried.
@@ -1633,6 +1916,14 @@ fn emit_program(
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
         direct_constants: l.direct_constants,
+        promoted_cbvs: l.promoted_cbvs,
+        promoted_srvs: l.promoted_srvs,
+        promoted_table_srvs: l.promoted_table_srvs,
+        promoted_bundle: l.promoted_bundle,
+        promoted_samplers: l.promoted_samplers,
+        promoted_table_uavs: l.promoted_table_uavs,
+        raw_uav_shift_base: l.raw_uav_shift_base,
+        packed_shifts: l.packed_shifts,
     };
     Ok((shader, wave_size))
 }
@@ -1891,5 +2182,57 @@ mod no_live_quads_tests {
                 assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
             }
         }
+    }
+
+    #[test]
+    fn amd_unsafe_kills_go_on_list_is_sorted_and_matches_all_five_hashes() {
+        assert!(super::AMD_UNSAFE_KILLS_GO_ON.windows(2).all(|w| w[0] < w[1]));
+        for h in [
+            0x35df_f737_5942_8365,
+            0x43fc_2af1_f709_20f1,
+            0x59b1_ba49_4f18_c894,
+            0xb375_6505_5f2f_7d3b,
+            0xc10e_7d95_d826_6d2a,
+        ] {
+            assert!(super::amd_unsafe_kills_go_on(h), "{h:016x}");
+        }
+        assert!(!super::amd_unsafe_kills_go_on(0x1111_2222_3333_4444));
+    }
+
+    #[test]
+    fn amd_strict_fp_and_shader_opt_keep_safe_fast_fp_and_strip_legacy_mul() {
+        let prev_amd = super::lower::TEST_HOST_AMD.replace(Some(true));
+        let prev_fp = super::lower::TEST_AMD_FAST_FP.replace(None);
+
+        // AMD default: safe 0x19 FAST_FP on, FAST_MUL_LEGACY off.
+        assert!(super::amd_strict_fp());
+        let opts = super::shader_opt();
+        assert_ne!(opts & super::bitcode::opt::FAST_FP, 0);
+        assert_eq!(opts & super::FAST_MUL_LEGACY, 0);
+
+        // AMD with explicit VICTORYX_AMD_FAST_FP=1: full 0x1f + FAST_MUL_LEGACY.
+        super::lower::TEST_AMD_FAST_FP.set(Some(true));
+        assert!(!super::amd_strict_fp());
+        let opts = super::shader_opt();
+        assert_ne!(opts & super::bitcode::opt::FAST_FP, 0);
+        assert_ne!(opts & super::FAST_MUL_LEGACY, 0);
+
+        // AMD with explicit VICTORYX_AMD_FAST_FP=0: strict IEEE rollback.
+        super::lower::TEST_AMD_FAST_FP.set(Some(false));
+        assert!(super::amd_strict_fp());
+        let opts = super::shader_opt();
+        assert_eq!(opts & super::bitcode::opt::FAST_FP, 0);
+        assert_eq!(opts & super::FAST_MUL_LEGACY, 0);
+
+        // Non-AMD default: strict IEEE.
+        super::lower::TEST_HOST_AMD.set(Some(false));
+        super::lower::TEST_AMD_FAST_FP.set(None);
+        assert!(!super::amd_strict_fp());
+        let opts = super::shader_opt();
+        assert_eq!(opts & super::bitcode::opt::FAST_FP, 0);
+        assert_eq!(opts & super::FAST_MUL_LEGACY, 0);
+
+        super::lower::TEST_HOST_AMD.set(prev_amd);
+        super::lower::TEST_AMD_FAST_FP.set(prev_fp);
     }
 }

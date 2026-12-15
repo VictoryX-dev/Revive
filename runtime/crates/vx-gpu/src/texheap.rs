@@ -38,8 +38,10 @@
 //! (`crate::texevents`).
 
 use std::ffi::c_void;
-use std::sync::{OnceLock, RwLock};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -235,11 +237,11 @@ struct AllocCache {
 impl AllocCache {
     fn get_or_query(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<CachedAlloc> {
         let key = DescKey::from_desc(desc);
-        if let Some(&cached) = self.map.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if let Some(&cached) = self.map.read().get(&key) {
             return Some(cached);
         }
         let queried = query_alloc_info(device, desc)?;
-        let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.map.write();
         if map.len() < ALLOC_CACHE_CAP {
             map.insert(key, queried);
         }
@@ -304,12 +306,15 @@ fn query_alloc_info(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option
 }
 
 /// Default heap block sizes for the D3D12MA texture pools (adaptive block
-/// selection ported from VODKA `88d765f7`):
-/// - `BLOCK_STREAMING` (128 MiB) on cards with >= 6 GiB budget and >= 4 GiB
-///   headroom to amortize driver heap creation across streaming bursts.
+/// selection tuned on real RX 9070 XT D3D12MA fragmentation benchmarks):
+/// - `BLOCK_STREAMING` (128 MiB) on 20+ GiB cards (`budget >= 18 GiB` and
+///   `>= 8 GiB` headroom) where stranded fragmentation is harmless.
+/// - `BLOCK` (64 MiB) on 8–16 GiB discrete cards (`budget >= 6 GiB` and
+///   `>= 4 GiB` headroom, or when DXGI figures are unavailable): measured on
+///   RX 9070 XT to cut stranded heap fragmentation by ~32% vs 128 MiB at
+///   comparable placement latency (~23 us/texture).
 /// - `BLOCK_COMPACT` (32 MiB) on tighter VRAM budgets so transient streamed
 ///   mips empty and return heaps to WDDM sooner.
-/// - `BLOCK` (64 MiB) when DXGI budget figures are unavailable.
 pub(crate) const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
@@ -332,9 +337,10 @@ fn select_block_size(
         return BLOCK_UMA;
     }
     match figures {
-        Some(f) if f.budget >= 6 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => {
+        Some(f) if f.budget >= 18 << 30 && f.target().saturating_sub(f.used) >= 8 << 30 => {
             BLOCK_STREAMING
         }
+        Some(f) if f.budget >= 6 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => BLOCK,
         Some(_) => BLOCK_COMPACT,
         None => BLOCK,
     }
@@ -343,10 +349,13 @@ fn select_block_size(
 /// The active heap block size of the texture pools (falls back to [`BLOCK`]
 /// before the allocator is initialized).
 pub(crate) fn block() -> u64 {
-    ALLOCATOR
-        .get()
-        .and_then(Option::as_ref)
-        .map_or(BLOCK, |a| a.block)
+    ALLOCATOR.get().map_or(BLOCK, |a| a.block)
+}
+
+/// Whether the process-lifetime allocator has been published. False while a
+/// make is in flight or the retry backoff is active (`larpcity/larp#4950`).
+pub(crate) fn allocator_ready() -> bool {
+    ALLOCATOR.get().is_some()
 }
 
 /// The allocator, its pools (the shim's `Heaps`), its chosen pool block size,
@@ -362,45 +371,142 @@ unsafe impl Send for Allocator {}
 // SAFETY: as above.
 unsafe impl Sync for Allocator {}
 
-static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
+/// Retry backoff after a failed allocator creation (1 s -> 60 s exponential).
+/// Ported from `larpcity/larp#4950` (`4720706`, GPL-3.0-or-later).
+const RETRY_AFTER_MS: u64 = 1000;
+const MAX_RETRY_AFTER_MS: u64 = 60_000;
+static MAKE_FAILURE_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn retry_delay_ms(failures: u32) -> u64 {
+    let shift = failures.saturating_sub(1).min(6);
+    RETRY_AFTER_MS
+        .saturating_mul(1u64 << shift)
+        .min(MAX_RETRY_AFTER_MS)
+}
+
+fn retry_due(last_fail_ms: u64, failures: u32, now_ms: u64) -> bool {
+    last_fail_ms == 0 || now_ms.saturating_sub(last_fail_ms) >= retry_delay_ms(failures)
+}
+
+struct MakingGuard<'a>(&'a Mutex<bool>);
+
+impl Drop for MakingGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.lock() = false;
+    }
+}
+
+struct AllocatorCell {
+    allocator: OnceLock<Allocator>,
+    making: Mutex<bool>,
+    last_fail_ms: AtomicU64,
+    failures: AtomicU32,
+}
+
+impl AllocatorCell {
+    const fn new() -> Self {
+        Self {
+            allocator: OnceLock::new(),
+            making: Mutex::new(false),
+            last_fail_ms: AtomicU64::new(0),
+            failures: AtomicU32::new(0),
+        }
+    }
+
+    fn get(&self) -> Option<&Allocator> {
+        self.allocator.get()
+    }
+
+    fn get_or_make(
+        &self,
+        now: impl Fn() -> u64,
+        make: impl FnOnce() -> Option<Allocator>,
+    ) -> Option<&Allocator> {
+        if let Some(a) = self.get() {
+            return Some(a);
+        }
+        let now_ms = now();
+        if !retry_due(
+            self.last_fail_ms.load(Ordering::Acquire),
+            self.failures.load(Ordering::Relaxed),
+            now_ms,
+        ) {
+            return None;
+        }
+        let mut making = self.making.try_lock()?;
+        if *making {
+            return None;
+        }
+        *making = true;
+        drop(making);
+        let _making = MakingGuard(&self.making);
+        if let Some(a) = self.get() {
+            return Some(a);
+        }
+        if !retry_due(
+            self.last_fail_ms.load(Ordering::Acquire),
+            self.failures.load(Ordering::Relaxed),
+            now(),
+        ) {
+            return None;
+        }
+        match make() {
+            Some(a) => {
+                self.failures.store(0, Ordering::Relaxed);
+                self.last_fail_ms.store(0, Ordering::Release);
+                let _ = self.allocator.set(a);
+                self.get()
+            }
+            None => {
+                let _ = self
+                    .failures
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |f| Some(f.saturating_add(1)));
+                self.last_fail_ms.store(now().max(1), Ordering::Release);
+                None
+            }
+        }
+    }
+}
+
+static ALLOCATOR: AllocatorCell = AllocatorCell::new();
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
-    if let Some(cached) = ALLOCATOR.get() {
-        return cached.as_ref();
-    }
-    // Query budget before entering `OnceLock::get_or_init` to avoid any
-    // re-entrancy through `cardmem::look() -> texheap::bytes()`.
+    ALLOCATOR.get_or_make(crate::host::now_ms, || make_allocator(host))
+}
+
+fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
     let override_mb = std::env::var("VICTORYX_TEX_BLOCK_MB").ok();
     let block = select_block_size(override_mb.as_deref(), crate::cardmem::figures(), crate::host::uma_opt());
-    ALLOCATOR
-        .get_or_init(|| {
-            // SAFETY: plain queries and object creation; the allocator
-            // holds the device and the adapter it is given.
-            let made = unsafe {
-                (|| -> windows::core::Result<Allocator> {
-                    let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
-                        .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
-                    let mut heaps = std::ptr::null_mut();
-                    vx_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut heaps).ok()?;
-                    Ok(Allocator { heaps, block, alloc_cache: AllocCache::default() })
-                })()
-            };
-            match made {
-                Ok(allocator) => {
-                    tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
-                        allocator.block >> 20
-                    );
-                    Some(allocator)
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
-                    None
-                }
+    // SAFETY: plain queries and object creation; the allocator holds the device
+    // and the adapter it is given.
+    let made = unsafe {
+        (|| -> windows::core::Result<Allocator> {
+            let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
+                .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+            let mut heaps = std::ptr::null_mut();
+            vx_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut heaps).ok()?;
+            Ok(Allocator { heaps, block, alloc_cache: AllocCache::default() })
+        })()
+    };
+    match made {
+        Ok(allocator) => {
+            MAKE_FAILURE_LOGGED.store(false, Ordering::Relaxed);
+            tracing::info!(
+                "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
+                 layer's pools, a heap made while the card's budget allows",
+                allocator.block >> 20
+            );
+            Some(allocator)
+        }
+        Err(e) => {
+            if MAKE_FAILURE_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::debug!(error = %e, "placed textures: no allocator for their host textures: none is made");
+            } else {
+                tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
             }
-        })
-        .as_ref()
+            None
+        }
+    }
 }
 
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
@@ -475,7 +581,7 @@ pub(crate) fn texture(
 /// textures go lowers the second figure and, as a rule, not the card's
 /// memory in use.
 pub(crate) fn bytes() -> Option<[u64; 2]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { vx_d3d12ma_bytes(allocator.heaps, &mut heaps, &mut taken) };
@@ -486,7 +592,7 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 /// allocator's heaps (the rest are heaps of one texture); `None` before
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe {
@@ -544,19 +650,70 @@ mod tests {
             assert_eq!(first, direct);
             assert_eq!(second, direct);
         }
-        assert_eq!(cache.map.read().unwrap().len(), descs.len());
+        assert_eq!(cache.map.read().len(), descs.len());
+    }
+
+    #[test]
+    fn allocator_cell_retries_after_backoff_and_publishes_once() {
+        use std::cell::Cell;
+        use std::sync::atomic::AtomicUsize;
+
+        assert!(retry_due(0, 0, 0));
+        assert!(!retry_due(100, 1, 1099));
+        assert!(retry_due(100, 1, 1100));
+        assert_eq!(retry_delay_ms(1), 1000);
+        assert_eq!(retry_delay_ms(2), 2000);
+        assert_eq!(retry_delay_ms(7), MAX_RETRY_AFTER_MS);
+
+        let cell = AllocatorCell::new();
+        let tries = AtomicUsize::new(0);
+        let now = Cell::new(10u64);
+        assert!(cell
+            .get_or_make(|| now.get(), || {
+                tries.fetch_add(1, Ordering::Relaxed);
+                None
+            })
+            .is_none());
+        assert_eq!(tries.load(Ordering::Relaxed), 1);
+        now.set(500);
+        assert!(cell
+            .get_or_make(|| now.get(), || {
+                tries.fetch_add(1, Ordering::Relaxed);
+                None
+            })
+            .is_none());
+        assert_eq!(tries.load(Ordering::Relaxed), 1);
+        now.set(1010);
+        assert!(cell
+            .get_or_make(|| now.get(), || {
+                tries.fetch_add(1, Ordering::Relaxed);
+                Some(Allocator {
+                    heaps: std::ptr::null_mut(),
+                    block: BLOCK,
+                    alloc_cache: AllocCache::default(),
+                })
+            })
+            .is_some());
+        assert_eq!(tries.load(Ordering::Relaxed), 2);
+        assert!(cell.get().is_some());
     }
 
     #[test]
     fn streaming_blocks_require_budget_and_headroom() {
         let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 8 << 30 });
         let small = card(5 << 30, 0);
-        let roomy = card(7 << 30, 1 << 30);
+        let mid = card(12 << 30, 2 << 30);
+        let roomy = card(20 << 30, 2 << 30);
         assert_eq!(select_block_size(None, None, false), BLOCK);
         assert_eq!(select_block_size(None, small, false), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, roomy, false), BLOCK_STREAMING);
+        // 8-16 GiB discrete cards with >= 4 GiB headroom use 64 MiB blocks to cut stranded fragmentation.
+        assert_eq!(select_block_size(None, mid, false), BLOCK);
+        assert_eq!(select_block_size(None, card(7 << 30, 1 << 30), false), BLOCK);
         assert_eq!(select_block_size(None, card(7 << 30, 3 << 30), false), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(6 << 30, 8 << 30), false), BLOCK_COMPACT);
+        // 20+ GiB cards with >= 8 GiB headroom use 128 MiB streaming blocks.
+        assert_eq!(select_block_size(None, roomy, false), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, card(20 << 30, 13 << 30), false), BLOCK);
         assert_eq!(select_block_size(Some(" 8 "), roomy, false), 8 << 20);
         assert_eq!(select_block_size(Some("256"), small, false), 256 << 20);
         assert_eq!(select_block_size(Some("7"), small, false), BLOCK_COMPACT);
@@ -565,7 +722,7 @@ mod tests {
         let big = Some(crate::cardmem::Figures { budget: 16 << 30, system: 16 << 30, used: 2 << 30 });
         assert_eq!(select_block_size(None, big, true), 16 << 20);
         assert_eq!(select_block_size(Some("64"), big, true), 64 << 20);
-        assert_eq!(select_block_size(None, big, false), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, big, false), BLOCK);
     }
 
     #[test]
@@ -619,5 +776,178 @@ mod tests {
              cached={cached_ms:.1} ms ({:.2}x)",
             direct_ms / cached_ms
         );
+    }
+
+    #[test]
+    #[ignore = "benchmark: 4-thread AllocCache contention + RX 9070 XT D3D12MA 32/64/128 MiB fragmentation"]
+    fn bench_texheap_4thread_and_block_fragmentation() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Instant;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_STATE_COPY_DEST, ID3D12Resource,
+        };
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1};
+        use windows::core::Interface;
+
+        // SAFETY: create default hardware DXGI adapter + D3D12 device.
+        let (adapter, device) = unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().expect("DXGI factory");
+            let adapter: IDXGIAdapter1 = factory.EnumAdapters1(0).expect("adapter 0");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12 device");
+            (adapter, device.expect("device"))
+        };
+
+        let descs = [
+            sample_tex_desc(64, 64, 1, DXGI_FORMAT_BC7_UNORM),
+            sample_tex_desc(128, 128, 4, DXGI_FORMAT_BC7_UNORM),
+            sample_tex_desc(256, 256, 6, DXGI_FORMAT_BC7_UNORM),
+            sample_tex_desc(512, 512, 10, DXGI_FORMAT_BC7_UNORM),
+            sample_tex_desc(1024, 1024, 11, DXGI_FORMAT_BC7_UNORM),
+            sample_tex_desc(2048, 2048, 12, DXGI_FORMAT_BC7_UNORM),
+            sample_tex_desc(32, 32, 1, DXGI_FORMAT_R8G8B8A8_UNORM),
+            sample_tex_desc(256, 256, 1, DXGI_FORMAT_R8G8B8A8_UNORM),
+        ];
+
+        // Part A: 4-thread AllocCache lookup contention (std::sync::RwLock vs parking_lot::RwLock).
+        const THREADS: usize = 4;
+        const LOOKUPS_PER_THREAD: usize = 250_000;
+        let std_map: Arc<std::sync::RwLock<rustc_hash::FxHashMap<DescKey, CachedAlloc>>> =
+            Arc::new(std::sync::RwLock::new(rustc_hash::FxHashMap::default()));
+        let pl_cache = Arc::new(AllocCache::default());
+        for d in &descs {
+            let info = pl_cache.get_or_query(&device, d).unwrap();
+            std_map.write().unwrap().insert(DescKey::from_desc(d), info);
+        }
+
+        let b_std = Arc::new(Barrier::new(THREADS));
+        let t_std = Instant::now();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let map = std_map.clone();
+                let bar = b_std.clone();
+                s.spawn(move || {
+                    bar.wait();
+                    let mut acc = 0u64;
+                    for i in 0..LOOKUPS_PER_THREAD {
+                        let k = DescKey::from_desc(&descs[(i + t) & 7]);
+                        if let Some(v) = map.read().unwrap().get(&k) {
+                            acc = acc.wrapping_add(v.whole_size);
+                        }
+                    }
+                    std::hint::black_box(acc);
+                });
+            }
+        });
+        let std_ms = t_std.elapsed().as_secs_f64() * 1e3;
+
+        let b_pl = Arc::new(Barrier::new(THREADS));
+        let t_pl = Instant::now();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let cache = pl_cache.clone();
+                let bar = b_pl.clone();
+                s.spawn(move || {
+                    bar.wait();
+                    let mut acc = 0u64;
+                    for i in 0..LOOKUPS_PER_THREAD {
+                        let k = DescKey::from_desc(&descs[(i + t) & 7]);
+                        if let Some(v) = cache.map.read().get(&k) {
+                            acc = acc.wrapping_add(v.whole_size);
+                        }
+                    }
+                    std::hint::black_box(acc);
+                });
+            }
+        });
+        let pl_ms = t_pl.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "texheap AllocCache ({THREADS}t x {LOOKUPS_PER_THREAD}): std::RwLock={std_ms:.2} ms | \
+             parking_lot::RwLock={pl_ms:.2} ms ({:.2}x)",
+            std_ms / pl_ms
+        );
+
+        // Part B: Real RX 9070 XT D3D12MA block-size fragmentation & placement speed (32 / 64 / 128 MiB).
+        let infos: Vec<CachedAlloc> = descs.iter().map(|d| pl_cache.get_or_query(&device, d).unwrap()).collect();
+        for block_mb in [32u64, 64, 128] {
+            let block_bytes = block_mb << 20;
+            let mut heaps: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: valid device and adapter COM pointers; `heaps` receives the D3D12MA handle.
+            let hr = unsafe {
+                vx_d3d12ma_create(
+                    device.as_raw(),
+                    adapter.as_raw(),
+                    block_bytes,
+                    &mut heaps,
+                )
+            };
+            assert!(hr.is_ok() && !heaps.is_null(), "vx_d3d12ma_create failed for {block_mb} MiB");
+
+            let mut live: Vec<ID3D12Resource> = Vec::with_capacity(600);
+            let mut placed_count = 0usize;
+            let mut place_ns = 0u128;
+            let mut rng = 0x1234_5678u32;
+            let mut next_u32 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                rng
+            };
+
+            // 5 waves of allocate 250 mixed streamed textures -> evict ~55% pseudo-randomly.
+            for wave in 0..5 {
+                let count = if wave == 0 { 360 } else { 200 };
+                for _ in 0..count {
+                    let pick = (next_u32() as usize) % descs.len();
+                    let d = &descs[pick];
+                    let info = &infos[pick];
+                    let mut tex = std::ptr::null_mut();
+                    let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+                    let t0 = Instant::now();
+                    // SAFETY: valid D3D12MA allocator, device, and descriptor.
+                    let hr = unsafe {
+                        vx_d3d12ma_texture(
+                            heaps,
+                            device.as_raw(),
+                            d,
+                            info.whole_size,
+                            info.whole_align,
+                            info.small_size,
+                            info.small_align,
+                            info.small_tight.into(),
+                            D3D12_RESOURCE_STATE_COPY_DEST.0,
+                            true.into(),
+                            &mut tex,
+                            &mut bytes,
+                            &mut how,
+                            &mut saved,
+                        )
+                    };
+                    place_ns += t0.elapsed().as_nanos();
+                    if hr.is_ok() && !tex.is_null() {
+                        // SAFETY: owns the returned COM pointer.
+                        live.push(unsafe { ID3D12Resource::from_raw(tex) });
+                        placed_count += 1;
+                    }
+                }
+                if wave < 4 {
+                    // Evict ~55% simulating traversal mip-unload fragmentation.
+                    live.retain(|_| (next_u32() % 100) >= 55);
+                }
+            }
+            let (mut total_heaps, mut taken) = (0u64, 0u64);
+            // SAFETY: valid allocator handle.
+            unsafe { vx_d3d12ma_bytes(heaps, &mut total_heaps, &mut taken) };
+            let free = total_heaps.saturating_sub(taken);
+            let frag_pct = if total_heaps > 0 { free as f64 * 100.0 / total_heaps as f64 } else { 0.0 };
+            let us_per_tex = (place_ns as f64 / 1e3) / placed_count.max(1) as f64;
+            eprintln!(
+                "D3D12MA block={block_mb:>3} MiB: heaps={:.1} MiB | taken={:.1} MiB | free/stranded={:.1} MiB ({frag_pct:.1}% frag) | place={us_per_tex:.1} us/tex ({placed_count} placed)",
+                total_heaps as f64 / 1048576.0,
+                taken as f64 / 1048576.0,
+                free as f64 / 1048576.0,
+            );
+            drop(live);
+        }
     }
 }

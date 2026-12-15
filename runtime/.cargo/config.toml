@@ -6,8 +6,10 @@ TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
 # libdeflate 1.27 checks `__STDC_NO_ATOMICS__` before including `<stdatomic.h>`.
 # MSVC only defines `__STDC_NO_ATOMICS__` under `/std:c11` (matching upstream
 # libdeflate's CMake configuration). ReVIve requires an AVX2-capable CPU, so
-# align C codegen with `x86-64-v3`.
+# align C and C++ codegen (libdeflate, mimalloc v3 AVX2 bitmap scan & TZCNT)
+# with `x86-64-v3`.
 CFLAGS_x86_64_pc_windows_msvc = "/std:c11 /arch:AVX2"
+CXXFLAGS_x86_64_pc_windows_msvc = "/arch:AVX2"
 
 [target.x86_64-pc-windows-msvc]
 # Xbox Series title code runs natively in-process as Zen 2 (a superset of

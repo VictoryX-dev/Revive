@@ -861,6 +861,8 @@ fn pipeline_in<T>(
         create(None)?
     };
     let driver = created.elapsed();
+    #[cfg(windows)]
+    crate::host::drivercache::uncached_pipeline_created();
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);

@@ -27,11 +27,15 @@ use std::sync::OnceLock;
 
 use windows::core::Interface;
 
-/// `ffxReturnCode_t` values (`FfxApiReturnCodes`).
+/// `ffxReturnCode_t` values (`FfxApiReturnCodes`, `ffx_api.h`).
 pub const OK: u32 = 0;
 pub const ERROR: u32 = 1;
 pub const UNKNOWN_DESCTYPE: u32 = 2;
+pub const RUNTIME_ERROR: u32 = 3;
+pub const NO_PROVIDER: u32 = 4;
+pub const MEMORY: u32 = 5;
 pub const PARAMETER: u32 = 6;
+pub const PROVIDER_NO_SUPPORT_NEW_DESCTYPE: u32 = 7;
 
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
@@ -45,7 +49,10 @@ pub const CREATE_UPSCALE: u64 = 0x0001_0000;
 pub const DISPATCH_UPSCALE: u64 = 0x0001_0001;
 pub const QUERY_UPSCALE_JITTER_PHASE_COUNT: u64 = 0x0001_0004;
 pub const QUERY_UPSCALE_JITTER_OFFSET: u64 = 0x0001_0005;
+pub const DISPATCH_UPSCALE_GENERATEREACTIVEMASK: u64 = 0x0001_0006;
+pub const CONFIGURE_UPSCALE_KEYVALUE: u64 = 0x0001_0007;
 pub const QUERY_UPSCALE_GPU_MEMORY: u64 = 0x0001_0008;
+pub const QUERY_UPSCALE_RESOURCE_REQUIREMENTS: u64 = 0x0001_000A;
 pub const CREATE_UPSCALE_VERSION: u64 = 0x0001_000B;
 pub const CREATE_FRAMEGENERATION: u64 = 0x0002_0001;
 pub const CONFIGURE_FRAMEGENERATION: u64 = 0x0002_0002;
@@ -56,11 +63,63 @@ pub const QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE: u64 = 0x0002_0007;
 pub const DISPATCH_FRAMEGENERATION_PREPARE_V2: u64 = 0x0002_000C;
 pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
 
+/// `FfxApiConfigureUpscaleKey` (`ffx_upscale.h`, FidelityFX SDK 2.0).
+pub const CONFIGURE_UPSCALE_KEY_FVELOCITYFACTOR: u64 = 0;
+pub const CONFIGURE_UPSCALE_KEY_FREACTIVENESSSCALE: u64 = 1;
+pub const CONFIGURE_UPSCALE_KEY_FSHADINGCHANGESCALE: u64 = 2;
+pub const CONFIGURE_UPSCALE_KEY_FACCUMULATIONADDEDPERFRAME: u64 = 3;
+pub const CONFIGURE_UPSCALE_KEY_FMINDISOCCLUSIONACCUMULATION: u64 = 4;
+
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
 pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
 pub const STATE_COMPUTE_READ: u32 = 1 << 2;
 pub const STATE_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
+
+/// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
+/// barriers give them (`ffxGetDX12StateFromResourceState`).
+pub(crate) fn legacy_state(state: u32) -> u32 {
+    const MAP: [(u32, u32); 9] = [
+        (STATE_UNORDERED_ACCESS, 0x8),
+        (STATE_COMPUTE_READ, 0x40),
+        (1 << 3, 0x80),   // pixel read
+        (1 << 4, 0x800),  // copy source
+        (1 << 5, 0x400),  // copy destination
+        (1 << 6, 0x200),  // indirect argument
+        (1 << 8, 0x4),    // render target
+        (1 << 9, 0x10),   // depth attachment
+        (1 << 0, 0),      // common
+    ];
+    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+}
+
+/// Validates a texture's `FfxApiResourceState` before converting to legacy
+/// D3D12 state bits (ported from `skuza-oss/vodka` `ffx.rs`, GPL-3.0-or-later).
+/// Read states may combine; write layouts must stand alone; empty/unknown bits
+/// return `None` instead of aliasing `COMMON`.
+pub(crate) fn texture_legacy_state(state: u32) -> Option<u32> {
+    const READS: u32 = STATE_PIXEL_COMPUTE_READ | (1 << 4);
+    const SINGLE: u32 = (1 << 0) | STATE_UNORDERED_ACCESS | (1 << 5) | (1 << 8) | (1 << 9);
+    let readable = state != 0 && state & !READS == 0;
+    (readable || (state.is_power_of_two() && state & SINGLE != 0)).then(|| legacy_state(state))
+}
+
+/// `ffxConfigureDescUpscaleKeyValue` (`ffx_upscale.h`).
+#[repr(C)]
+pub struct ConfigureUpscaleKeyValue {
+    pub header: Header,
+    pub key: u64,
+    pub u64_val: u64,
+    pub ptr: *mut c_void,
+}
+
+/// `ffxQueryDescUpscaleGetResourceRequirements` (`ffx_upscale.h`).
+#[repr(C)]
+pub struct UpscaleResourceRequirements {
+    pub header: Header,
+    pub required_resources: u64,
+    pub optional_resources: u64,
+}
 
 /// `ffxOverrideVersion`: forces a specific FidelityFX provider version ID
 /// (e.g. forcing FSR 3.1.x on RDNA 4 via `VICTORYX_FSR_VERSION=3`).
@@ -284,6 +343,44 @@ static API: [OnceLock<Api>; 2] = [const { OnceLock::new() }; 2];
 /// The runtime, once [`prepare`] loaded it.
 pub fn api(library: Library) -> Option<&'static Api> {
     API[library.index()].get()
+}
+
+/// Whether the host D3D12 device is already removed (ported from
+/// `skuza-oss/vodka` `ffx.rs`, GPL-3.0-or-later). Avoids calling into
+/// FidelityFX DLLs that dereference null device objects after TDR.
+pub fn device_removed() -> bool {
+    crate::descriptor::host::device_removed().is_some()
+}
+
+/// Queries the required and optional input resource bitmasks reported by the
+/// active upscaler provider (`ffxQueryDescUpscaleGetResourceRequirements`).
+pub fn upscale_resource_requirements(library: Library, context: &mut Context) -> Option<(u64, u64)> {
+    let api = api(library)?;
+    let mut q = UpscaleResourceRequirements {
+        header: Header::new(QUERY_UPSCALE_RESOURCE_REQUIREMENTS),
+        required_resources: 0,
+        optional_resources: 0,
+    };
+    // SAFETY: live context created by `library` and stack-owned query descriptor.
+    if unsafe { (api.query)(context, &mut q.header) } == OK {
+        Some((q.required_resources, q.optional_resources))
+    } else {
+        None
+    }
+}
+
+/// Configures a float key/value override on an upscaler context
+/// (`ffxConfigureDescUpscaleKeyValue`, FidelityFX SDK 2.0 `ffx_upscale.h`).
+pub fn configure_upscale_f32(library: Library, context: &mut Context, key: u64, mut value: f32) -> u32 {
+    let Some(api) = api(library) else { return ERROR };
+    let desc = ConfigureUpscaleKeyValue {
+        header: Header::new(CONFIGURE_UPSCALE_KEYVALUE),
+        key,
+        u64_val: 0,
+        ptr: std::ptr::from_mut(&mut value).cast(),
+    };
+    // SAFETY: live context and stack-owned `desc`/`value` alive across the call.
+    unsafe { (api.configure)(context, &desc.header) }
 }
 
 /// A [`BackendDx12`] for the host device; `None` before the device is made.

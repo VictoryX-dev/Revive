@@ -25,6 +25,7 @@ pub mod placement;
 pub mod speech;
 pub mod storage;
 pub mod theme;
+pub mod vmem;
 pub mod waits;
 pub mod xasync;
 pub mod xg;
@@ -45,10 +46,11 @@ pub(crate) fn all() -> Vec<HleModule> {
     all_with(xmem::report_title_memory())
 }
 
-/// The modules; the title's `VirtualFree` is hooked only when it is told its
-/// own memory (`title_memory`, `VICTORYX_TITLE_MEMORY=title`).
-pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
-    let mut all = vec![
+/// The modules; `vmem` always hooks `VirtualFree` to protect the layer's heap
+/// (`crate::hostheap`) and forwards to `xmem`'s reservation tracking when
+/// `VICTORYX_TITLE_MEMORY=title` is active.
+pub(crate) fn all_with(_title_memory: bool) -> Vec<HleModule> {
+    vec![
         kernel::module(),
         xgameruntime::module(),
         gameinput::module(),
@@ -63,14 +65,11 @@ pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
         lifecycle::module(),
         net::module(),
         placement::module(),
+        vmem::module(),
         waits::module(),
         xmem::module(),
         xsystem::module(),
-    ];
-    if title_memory {
-        all.push(xmem::release_module());
-    }
-    all
+    ]
 }
 
 /// `VICTORYX_TRAINER=1` (off by default): maps a shared controller page at `0x5A52_4F58_0000`

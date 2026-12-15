@@ -76,13 +76,21 @@ pub(super) fn direct_candidates(x: &Parts, scalar: &HashMap<Site, Address>) -> V
         };
         let Fields::Smem {
             offset,
-            soffset: Operand::Scalar { code: NULL, .. },
+            soffset,
             ..
         } = inst.fields
         else {
             return None;
         };
-        let end = u32::try_from(offset).ok()?.checked_add(4 * count)?;
+        let soff = match soffset {
+            Operand::Scalar { code: NULL, .. } => 0u32,
+            Operand::Const(c @ 128..=192) => u32::from(c - 128),
+            _ => return None,
+        };
+        let end = u32::try_from(offset)
+            .ok()?
+            .checked_add(soff)?
+            .checked_add(4 * count)?;
         (end <= 1 << 16).then_some(end)
     };
     // Tables read at a place the code computes, and the places' reads (None: one not so).

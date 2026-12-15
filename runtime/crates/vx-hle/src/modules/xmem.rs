@@ -13,6 +13,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
+use rustc_hash::FxHashMap;
+
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
@@ -36,6 +38,41 @@ const MIB: usize = 1 << 20;
 
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
+
+/// The layout of every live `XMemAllocDefault` block, by the user pointer
+/// handed out: the trusted record a free is checked against (the header
+/// below the pointer is the title's to corrupt and proves nothing).
+/// Sharded 32 ways to eliminate cross-thread allocator contention
+/// (adapted from `skuza-oss/vodka` `24c529a`, GPL-3.0-or-later).
+static REGISTRY: [LazyLock<Mutex<FxHashMap<usize, Layout>>>; 32] =
+    [const { LazyLock::new(|| Mutex::new(FxHashMap::default())) }; 32];
+
+fn registry_for(user: usize) -> &'static Mutex<FxHashMap<usize, Layout>> {
+    // Mix in higher bits so page-aligned blocks also spread across shards.
+    &REGISTRY[((user >> 6) ^ (user >> 14)) & (REGISTRY.len() - 1)]
+}
+
+/// Records `user`'s layout in `registry`, reserving room for the entry
+/// first, under the same lock acquisition: `false` (nothing recorded) when
+/// the reserve fails. Reserving fallibly matters because this runs inside
+/// `XMemAllocDefault`, an `extern "system"` allocator: an infallible
+/// `insert` that had to grow the map under memory pressure would abort
+/// across that boundary instead of letting the caller return null.
+fn register_block(
+    registry: &Mutex<FxHashMap<usize, Layout>>,
+    user: usize,
+    layout: Layout,
+    reserve: impl FnOnce(&mut FxHashMap<usize, Layout>) -> Result<(), std::collections::TryReserveError>,
+) -> bool {
+    let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+    if reserve(&mut registry).is_err() {
+        return false;
+    }
+    // Cannot allocate: the reserve above made room for this entry while
+    // holding this same lock.
+    registry.insert(user, layout);
+    true
+}
 
 // The title's own memory, for `XMemGetWorkingSetStatistics`: what it got
 // from this module, counted apart from the rest of the process (the
@@ -159,10 +196,14 @@ fn release_reservation(base: usize, free: impl FnOnce() -> bool) -> bool {
     freed
 }
 
-/// The title's `VirtualFree` (kernel32 and the memory API set, listed only
-/// while [`tracking`]): the host's, and a released reservation of the
-/// title's is forgotten ([`release_reservation`]).
-extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+/// The title's `VirtualFree` when reservation tracking is active: forwards to
+/// the host and forgets released reservations ([`release_reservation`]).
+/// Called by `modules::vmem::VirtualFree` after the host-heap guard passes.
+pub(crate) extern "system" fn title_virtual_free(
+    address: *mut c_void,
+    size: usize,
+    kind: u32,
+) -> BOOL {
     // SAFETY: the title's own arguments, to the host function of the same name.
     let free = || unsafe { VirtualFree(address, size, kind) };
     if kind & MEM_RELEASE == 0 {
@@ -653,6 +694,19 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             PAGE_READWRITE,
         );
     }
+    alloc_default(size, attributes, |user, layout| {
+        register_block(registry_for(user), user, layout, |registry| registry.try_reserve(1))
+    })
+}
+
+/// Allocates one non-32-bit block and records it through `register`
+/// (injected so a registration failure is testable without forcing a real
+/// one). When registration fails, the block is given back and null returned.
+fn alloc_default(
+    size: usize,
+    attributes: u64,
+    register: impl FnOnce(usize, Layout) -> bool,
+) -> *mut c_void {
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
@@ -665,16 +719,24 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     if block.is_null() {
         return block.cast();
     }
-    HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
+    let user = unsafe { block.add(layout.align()) };
+    // SAFETY: the aligned prefix has room for both words. Initialize it
+    // before making the block visible to a concurrent free.
     unsafe {
-        let user = block.add(layout.align());
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
-        user.cast()
     }
+    if !register(user as usize, layout) {
+        // SAFETY: `block` came from `alloc(layout)` above and was never
+        // published.
+        unsafe { dealloc(block, layout) };
+        return std::ptr::null_mut();
+    }
+    HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+    user.cast()
 }
 
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
@@ -682,26 +744,27 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() {
         return;
     }
-    // SAFETY: the address came from `XMemAlloc` with these attributes: a
-    // whole reservation, or a header-prefixed block.
-    unsafe {
-        if attributes & ALLOC_32BIT != 0 {
-            let free = || VirtualFree(address, 0, MEM_RELEASE) != 0;
-            if tracking() {
-                release_reservation(address as usize, free);
-            } else {
-                free();
-            }
-            return;
+    if attributes & ALLOC_32BIT != 0 {
+        // SAFETY: the 32-bit path allocates a whole virtual reservation.
+        let free = || unsafe { VirtualFree(address, 0, MEM_RELEASE) != 0 };
+        if tracking() {
+            release_reservation(address as usize, free);
+        } else {
+            free();
         }
-        let user = address.cast::<u8>();
-        let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
-        HEAP_BYTES.fetch_sub(size, Ordering::Relaxed);
-        dealloc(
-            user.sub(align),
-            Layout::from_size_align_unchecked(size, align),
-        );
+        return;
     }
+    // A plausible but altered header could select the wrong base. Only
+    // the exact pointer registered at allocation can claim the layout.
+    let user = address as usize;
+    let layout = registry_for(user).lock().unwrap_or_else(|e| e.into_inner()).remove(&user);
+    let Some(layout) = layout else {
+        tracing::warn!("xmem: ignoring free of unknown block {address:p}");
+        return;
+    };
+    HEAP_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
+    // SAFETY: removing the live entry claims this allocation exactly once.
+    unsafe { dealloc(address.cast::<u8>().sub(layout.align()), layout) };
 }
 
 /// A retail console has no tools memory.
@@ -1858,8 +1921,10 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-/// The title's releases of memory, to forget its reservations as they go
-/// (see [`title_virtual_free`]).
+/// Kept for reference; `modules::vmem::module()` now serves `VirtualFree`
+/// unconditionally and delegates reservation tracking here when enabled.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn release_module() -> HleModule {
     HleModule {
         name: "xmem release",
@@ -2038,15 +2103,22 @@ mod tests {
         assert_eq!(told(None, 9, true), 9, "no figure yet: the process'");
     }
 
-    /// The release hook serves the title's `VirtualFree` from kernel32,
-    /// kernelbase and the memory API set, and is listed only when asked.
+    /// `vmem` always hooks the title's `VirtualFree` from kernel32, kernelbase
+    /// and the memory API set so stale title frees cannot release the layer's
+    /// allocator pages regardless of `VICTORYX_TITLE_MEMORY`.
     #[test]
-    fn the_release_hook_is_listed_only_with_title_memory() {
-        let hook = release_module();
-        assert_eq!(hook.dlls, ["kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"]);
-        assert_eq!(hook.exports[0].address, title_virtual_free as *const () as usize);
+    fn virtual_free_hook_is_always_listed_for_host_heap_guard() {
+        let hook = super::super::vmem::module();
+        assert_eq!(
+            hook.dlls,
+            ["api-ms-win-core-memory-*", "kernel32.dll", "kernelbase.dll"]
+        );
+        assert_eq!(
+            hook.exports[0].address,
+            super::super::vmem::VirtualFree as *const () as usize
+        );
         let listed = |title| super::super::all_with(title).iter().any(|m| m.name == hook.name);
-        assert!(listed(true) && !listed(false));
+        assert!(listed(true) && listed(false));
     }
 
     /// The walk of a copy forgets a reservation found released, but not a
@@ -2105,14 +2177,85 @@ mod tests {
         assert_eq!(PHYSICAL_BYTES.load(Ordering::Relaxed), before);
     }
 
+    /// Serializes tests that assert on process-global `HEAP_BYTES` / `REGISTRY`.
+    static ALLOC_TEST: Mutex<()> = Mutex::new(());
+
     /// `XMemAllocDefault` blocks count while they live.
     #[test]
     fn title_memory_counts_default_allocator_blocks() {
+        let _guard = ALLOC_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let before = HEAP_BYTES.load(Ordering::Relaxed);
         let block = XMemAllocDefault(1000, 0);
         assert!(!block.is_null());
         assert!(HEAP_BYTES.load(Ordering::Relaxed) >= before + 1000);
         XMemFreeDefault(block, 0);
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn unknown_interior_double_and_corrupted_header_frees_are_safe() {
+        let _guard = ALLOC_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let before = HEAP_BYTES.load(Ordering::Relaxed);
+        let block = XMemAllocDefault(1000, 0);
+        assert!(!block.is_null());
+        assert!(registry_for(block as usize).lock().unwrap().contains_key(&(block as usize)));
+        // Interior and foreign pointers free nothing and keep the live entry.
+        XMemFreeDefault((block as *const u8).wrapping_add(8) as *mut _, 0);
+        XMemFreeDefault(0x1_0000usize as *mut _, 0);
+        assert!(registry_for(block as usize).lock().unwrap().contains_key(&(block as usize)));
+        // Corrupting the header below the user pointer must not affect free.
+        // SAFETY: `HEADER` bytes below `block` belong to this allocation.
+        unsafe {
+            block
+                .cast::<u8>()
+                .sub(HEADER)
+                .cast::<[usize; 2]>()
+                .write([2048, 32]);
+        }
+        // The real free removes it using the trusted registered layout; a second free is a no-op.
+        XMemFreeDefault(block, 0);
+        assert!(!registry_for(block as usize).lock().unwrap().contains_key(&(block as usize)));
+        XMemFreeDefault(block, 0);
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
+        // Failed registration frees the allocation and does not bump `HEAP_BYTES`.
+        assert!(alloc_default(1000, 0, |_, _| false).is_null());
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn registry_shards_mix_aligned_addresses_and_support_cross_thread_frees() {
+        let _guard = ALLOC_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let before = HEAP_BYTES.load(Ordering::Relaxed);
+        for (i, shard) in REGISTRY.iter().enumerate() {
+            assert!(std::ptr::eq(registry_for(i << 6), &**shard));
+            assert!(std::ptr::eq(registry_for(i << 14), &**shard));
+        }
+        // Keep blocks live until all producers finish, then free on different threads.
+        let groups = std::thread::scope(|scope| {
+            let workers = [(); 4].map(|_| {
+                scope.spawn(|| {
+                    let mut group = Vec::new();
+                    for n in 1..=64 {
+                        let user = XMemAllocDefault(n * 64, 0) as usize;
+                        assert_ne!(user, 0);
+                        assert!(registry_for(user).lock().unwrap().contains_key(&user));
+                        group.push(user);
+                    }
+                    group
+                })
+            });
+            workers.map(|worker| worker.join().unwrap())
+        });
+        std::thread::scope(|scope| {
+            for group in groups {
+                scope.spawn(move || {
+                    for user in group {
+                        XMemFreeDefault(user as *mut _, 0);
+                        assert!(!registry_for(user).lock().unwrap().contains_key(&user));
+                    }
+                });
+            }
+        });
         assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
     }
 

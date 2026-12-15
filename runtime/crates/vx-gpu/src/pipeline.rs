@@ -163,7 +163,7 @@ impl Shader {
                 // A program with a replacement: its views read as the replacement's code reads
                 // them, through the lists (`shader_replace::has`).
                 let lists = crate::shader_replace::has(&self.hash, self.stage);
-                let mut done = translate(&self.container, &self.full_hash, false, lists);
+                let mut done = translate(&self.container, &self.full_hash, false, lists, false);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -295,7 +295,7 @@ impl Shader {
                     return None;
                 }
                 let zone = vx_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, &self.full_hash, true, false);
+                let done = translate(&self.container, &self.full_hash, true, false, false);
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -330,9 +330,41 @@ impl Shader {
     /// 64 dwords (`host::bindings`).
     pub(crate) fn lists_translated(&self) -> Option<&Translated> {
         timed(&self.lists, || {
-            translate(&self.container, &self.full_hash, false, true)
+            translate(&self.container, &self.full_hash, false, true, false)
                 .inspect_err(|e| tracing::warn!(hash = %self.hash, error = %e, "shader: no translation through the lists"))
                 .ok()
+        })
+    }
+
+    /// The translation with no binding promoted out of its tables
+    /// (`vx_shader::emit::with_promote_cbvs_disabled`) and no replacement:
+    /// the stage's smallest set of root parameters. Stored in a side table so
+    /// `struct Shader` layout stays unchanged.
+    pub(crate) fn unpromoted_translated(&self, quad: bool) -> Option<&Translated> {
+        if self.container.is_empty() {
+            return self.translated();
+        }
+        static UNPROMOTED: std::sync::LazyLock<
+            Mutex<FxHashMap<([u8; 32], &'static str, bool), &'static OnceLock<Option<Translated>>>>,
+        > = std::sync::LazyLock::new(|| Mutex::new(FxHashMap::default()));
+        let slot: &'static OnceLock<Option<Translated>> = {
+            let mut map = UNPROMOTED.lock();
+            *map.entry((self.full_hash, self.stage, quad))
+                .or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
+        };
+        timed(slot, || {
+            let zone = vx_tracy::zone!("shader translation (unpromoted fallback)", "{} {}", self.stage, self.hash);
+            let done = translate(&self.container, &self.full_hash, quad, false, true);
+            drop(zone);
+            done.inspect_err(|e| {
+                tracing::warn!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    error = %e,
+                    "shader: unpromoted fallback does not translate"
+                );
+            })
+            .ok()
         })
     }
 }
@@ -416,16 +448,22 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 /// reads every table constant view through the lists
 /// (`vx_shader::emit::translate_with_lists`). On packed shader cache hits,
 /// skips container decompression and GFX10 ISA decoding completely.
-fn translate(container: &[u8], full_hash: &[u8; 32], quad_masked: bool, lists: bool) -> Result<Translated, String> {
+fn translate(
+    container: &[u8],
+    full_hash: &[u8; 32],
+    quad_masked: bool,
+    lists: bool,
+    unpromoted: bool,
+) -> Result<Translated, String> {
     use vx_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
-    let variant = if quad_masked {
-        crate::shader_cache::VARIANT_QUAD_MASKED
-    } else if lists {
-        crate::shader_cache::VARIANT_LISTS
-    } else {
-        crate::shader_cache::VARIANT_NORMAL
+    let variant = match (quad_masked, lists, unpromoted) {
+        (true, _, true) => crate::shader_cache::VARIANT_QUAD_UNPROMOTED,
+        (true, _, false) => crate::shader_cache::VARIANT_QUAD_MASKED,
+        (false, true, _) => crate::shader_cache::VARIANT_LISTS,
+        (false, false, true) => crate::shader_cache::VARIANT_NORMAL_UNPROMOTED,
+        (false, false, false) => crate::shader_cache::VARIANT_NORMAL,
     };
     let (host, meta) = crate::shader_cache::host_shader_with_meta(
         container,
@@ -437,10 +475,16 @@ fn translate(container: &[u8], full_hash: &[u8; 32], quad_masked: bool, lists: b
                 Some(part) => vx_shader::native_programs(part.data).map_err(|e| e.to_string())?,
                 None => Vec::new(),
             };
-            let host = if quad_masked {
+            let host = if quad_masked && unpromoted {
+                vx_shader::emit::with_promote_cbvs_disabled(|| vx_shader::emit::translate_quad_masked(container))
+                    .map_err(|e| e.to_string())?
+            } else if quad_masked {
                 vx_shader::emit::translate_quad_masked(container).map_err(|e| e.to_string())?
             } else if lists {
                 vx_shader::emit::translate_with_lists(container).map_err(|e| e.to_string())?
+            } else if unpromoted {
+                vx_shader::emit::with_promote_cbvs_disabled(|| vx_shader::emit::translate(container))
+                    .map_err(|e| e.to_string())?
             } else {
                 vx_shader::emit::translate(container).map_err(|e| e.to_string())?
             };

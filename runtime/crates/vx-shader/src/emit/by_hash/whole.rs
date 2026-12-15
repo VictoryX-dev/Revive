@@ -14,6 +14,21 @@
     // whole console wave's with no exchange.
     (0x804b342cb4b9d1e9, Rule::LanePairs),
 
+    // Ten unreplaced shadow tile writers with independent console waves and no guest LDS
+    // (adapted from `skuza-oss/vodka` `60e4ffd`, GPL-3.0-or-later): keep paired lanes for
+    // 64-lane ballots without block-wide rendezvous while retaining guarded `STRIPPED_GONE`
+    // fallbacks if pairing is ever refused.
+    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
+    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
+    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
+    (0x65de113e23fa4fdd, Rule::LanePairs), // CS_ShadowRenderTiledMisc
+    (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
+    (0x56f3bf2d9388e5a7, Rule::LanePairs), // CS_ShadowRenderTiledMiscCBPPPC
+    (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
+    (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
+    (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
+
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
     // - 0x7128-0x7364: six reductions over all 64 lanes (`s_or_saveexec_b64 s16, -1`, DPP
@@ -283,4 +298,16 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+
+    // Constant-cost RT local shadow classifier (8 x 8 threads, one console wave) and full-res
+    // screen-space shadow ray tracer (megafist-dragon / `skuza-oss/vodka` #468, GPL-3.0-or-later).
+    // Paired-lane classifier route reversible via `VICTORYX_PAIRED_SHADOWS=0`.
+    (0x2620_6188_6907_2a85, Rule::LanePairs), // CS_RTConstantCostShadowsTileClassificationNormalCones
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),  // CS_TraceShadowRays_ScreenSpaceOnlyFullRes
+
+    // Screen-space reflections ray pre-passes (VGLALALA/vodka-rdna #39 via `skuza-oss/vodka`
+    // `60e4ffd`, GPL-3.0-or-later): running stripped on 32-lane hosts produces 4x4 stair-step
+    // reflection masks; keeping skips with host-wave exchanges preserves 64-lane tile masks.
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide), // CS_RayPrePass_Opaque_SSR
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide), // CS_RayPrePass_Alpha
 ]

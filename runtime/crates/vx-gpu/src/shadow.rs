@@ -157,6 +157,10 @@ pub(crate) struct Shadow {
     /// The frame a title buffer's copy was last asked for in (for the
     /// count of small copies asked for per frame, [`SMALL`]).
     seen: AtomicU64,
+    /// Last frame in which this copy was whole-refreshed by the heap-buffers
+    /// pass when unwatched (`u64::MAX`: never). Replaces the unbounded global
+    /// `WHOLE` mutex map in `draw.rs`.
+    last_whole_frame: AtomicU64,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// `buffer` is in the card's memory and `data` maps it there
@@ -2364,7 +2368,103 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Claims the once-per-frame whole refresh for an unwatched copy in `frame`.
+    /// Returns `true` if this copy has not yet been whole-refreshed in `frame`.
+    #[inline]
+    pub(crate) fn claim_whole_frame(&self, frame: u64) -> bool {
+        let prev = self.last_whole_frame.load(Ordering::Relaxed);
+        if prev != u64::MAX && frame <= prev {
+            return false;
+        }
+        self.last_whole_frame
+            .compare_exchange(prev, frame, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    /// Batched per-frame refresh for the `heap_buffers` pass:
+    /// - Deduplicates unwatched whole refreshes lock-free on each `Shadow`
+    ///   (eliminating the global `WHOLE` mutex and unbounded ID leak).
+    /// - Holds all `owned` copies under a single `HostList::deferred()` lock
+    ///   via [`HostList::hold_copies_batch`] instead of locking per copy.
+    pub(crate) fn refresh_heap_spans(
+        list: &HostList,
+        spans: &[(Arc<Self>, u64, u64)],
+        frame: u64,
+    ) {
+        use crate::askwhy::{Ask, Who};
+        if spans.is_empty() {
+            return;
+        }
+        thread_local! {
+            static BATCH_IDX: std::cell::RefCell<(Vec<usize>, Vec<usize>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        BATCH_IDX.with(|cell| {
+            let (owned_held, non_owned) = &mut *cell.borrow_mut();
+            owned_held.clear();
+            non_owned.clear();
+            for (idx, (shadow, _, _)) in spans.iter().enumerate() {
+                if shadow.unwatched() && !shadow.claim_whole_frame(frame) {
+                    continue;
+                }
+                if shadow.owned {
+                    owned_held.push(idx);
+                } else {
+                    non_owned.push(idx);
+                }
+            }
+            if !owned_held.is_empty() {
+                list.hold_copies_batch(owned_held.iter().map(|&i| &spans[i].0), owned_held.len());
+                for &i in owned_held.iter() {
+                    let (shadow, from, to) = &spans[i];
+                    if let Some(object) = &shadow.uploaded {
+                        if object.lock_open() && list.note_open_use(object) {
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                let asked = to - from;
+                                let len = asked.min(shadow.start + shadow.len - *from);
+                                crate::bufobj::rings::used(
+                                    object,
+                                    *from,
+                                    asked,
+                                    len,
+                                    Ask::sized(Who::HeapViews, asked).who_words(),
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let asked = to - from;
+                        let len = asked.min(shadow.start + shadow.len - *from);
+                        if shadow.fed {
+                            if crate::heapfeed::check_on() {
+                                list.fed_read(*from, len, Ask::sized(Who::HeapViews, asked));
+                            }
+                        } else {
+                            crate::regions::kept(*from as usize, len as usize);
+                        }
+                    }
+                    #[cfg(not(feature = "diagnostics"))]
+                    let _ = (from, to);
+                }
+            }
+            for &i in non_owned.iter() {
+                let (shadow, from, to) = &spans[i];
+                let len = (to - from).min(shadow.start + shadow.len - *from);
+                list.defer_refresh(
+                    shadow,
+                    *from as usize,
+                    len as usize,
+                    Ask::sized(Who::HeapViews, to - from),
+                );
+            }
+        });
+    }
+
     /// The copy's own number (see the field).
+    #[cfg(any(feature = "diagnostics", test))]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -2542,6 +2642,7 @@ impl Shadow {
             },
             card: None,
             seen: AtomicU64::new(u64::MAX),
+            last_whole_frame: AtomicU64::new(u64::MAX),
             window: false,
             mapped: false,
             owned: false,

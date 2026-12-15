@@ -335,6 +335,105 @@ pub(crate) fn remake_placed_in(slots: &[(usize, u32)], heaps: &[usize]) -> Vec<u
     let_go
 }
 
+/// Whether `key` (`generation << 32 | entry_index`) stored in `HostHeap::made`
+/// names a table-entry view of a `Resource` object (`View::Shader` /
+/// `View::Unordered`, whose generation lives in `VIEWS` and bumps on
+/// `Resource::drop`), rather than a placed/constant/mip view or sentinel.
+pub(super) fn is_table_entry_key(key: u64) -> bool {
+    key != 0 && key != host::REMADE_AWAY && ((key >> 32) as u32 >> KIND_SHIFT) == 0
+}
+
+/// Minimum number of presented frames after [`forget`] before
+/// [`sweep_stale_kept_stripe`] may null a standing shader-visible descriptor
+/// slot whose `VIEWS` entry ended. Combined with the GPU fence check
+/// (`host::finished() >= ended_sub`) and `texevents::linger_over`, this
+/// guarantees no in-flight or already-recording command list can observe a
+/// live descriptor-heap slot nulled mid-frame.
+const SWEEP_GRACE_FRAMES: u64 = 16;
+
+/// Retains only `(slot_index, key)` candidates whose `VIEWS` table entry has
+/// already ended (the underlying `Resource` was destroyed via [`forget`]),
+/// whose GPU submission at `forget` time has completed, and whose frame grace
+/// ([`SWEEP_GRACE_FRAMES`]) has elapsed. Live entries inside [`VIEW_PAGES`]
+/// are rejected lock-free; `VIEWS` is only locked for candidates that appear
+/// ended or lie past [`VIEW_PAGES`].
+pub(super) fn filter_ended_table_entries(candidates: &mut Vec<(u32, u64)>) {
+    // Fast-reject entries whose lock-free seqlock mirror still holds the same generation.
+    candidates.retain(|&(_, key)| {
+        let entry = key as u32;
+        let generation = (key >> 32) as u32;
+        !view_live_at_pages(&VIEW_PAGES, entry, generation)
+    });
+    if candidates.is_empty() {
+        return;
+    }
+    let finished_sub = crate::host::finished();
+    let now_frame = crate::frame::current();
+    let views = VIEWS.lock();
+    filter_ended_table_entries_in(&views, finished_sub, now_frame, candidates);
+}
+
+fn filter_ended_table_entries_in(
+    views: &Views,
+    finished_sub: u64,
+    now_frame: u64,
+    candidates: &mut Vec<(u32, u64)>,
+) {
+    candidates.retain(|&(_, key)| {
+        let entry = key as u32 as usize;
+        let generation = (key >> 32) as u32;
+        let Some(&(_, current)) = views.list.get(entry) else {
+            return false;
+        };
+        if current == generation {
+            return false;
+        }
+        let Some(&(ended_sub, ended_frame)) = views.ended_at.get(entry) else {
+            return false;
+        };
+        finished_sub >= ended_sub && now_frame >= ended_frame.saturating_add(SWEEP_GRACE_FRAMES)
+    });
+}
+
+fn sweep_stale_kept_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("VICTORYX_SWEEP_STALE_KEPT").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::debug!(on, "descriptors: incremental stale standing-slot VRAM sweep (VICTORYX_SWEEP_STALE_KEPT)");
+        on
+    })
+}
+
+/// Incrementally sweeps one of the 64 `HostHeap::kept` stripes per presented
+/// frame across live shader-visible view heaps, nulling and retiring standing
+/// descriptor slots whose underlying `Resource` was already destroyed via
+/// [`forget`] (`VICTORYX_SWEEP_STALE_KEPT=0` disables).
+/// Adapted from `Androtim/MiniXS#695` (GPL-3.0-or-later).
+pub(crate) fn sweep_stale_kept_stripe() -> usize {
+    if !sweep_stale_kept_enabled() {
+        return 0;
+    }
+    static STRIPE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let stripe = STRIPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % host::KEPT_STRIPES;
+    let live = SHADER_HEAPS.read();
+    let mut reclaimed = 0usize;
+    for &(start, _, at) in live.iter() {
+        // SAFETY: registered heaps are live (removed on drop under write lock).
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.desc.kind != VIEWS_KIND {
+            continue;
+        }
+        if let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) {
+            reclaimed += host.sweep_stale_kept_stripe(stripe, |index| {
+                start + u64::from(index) * u64::from(step)
+            });
+        }
+    }
+    reclaimed
+}
+
 /// The title address of the top level that the structure view at `handle`
 /// names, if a shader-visible heap holds one there.
 pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {
@@ -623,6 +722,10 @@ impl View {
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
+    /// `(host::started(), frame::current())` recorded when each entry last ended
+    /// (parallel to `list`), used by [`filter_ended_table_entries`] to enforce
+    /// GPU-fence completion and frame grace before nulling live heap slots.
+    ended_at: Vec<(u64, u64)>,
     index: rustc_hash::FxHashMap<View, u32>,
     /// Entries naming each resource.
     by_resource: rustc_hash::FxHashMap<usize, Vec<u32>>,
@@ -634,18 +737,327 @@ struct Views {
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
+    /// Lock-free mirror pages for zero-mutex `view_at` reads (`Some(&VIEW_PAGES)`
+    /// for the global table, `None` for isolated unit-test tables without one).
+    mirror: Option<&'static ViewPages>,
 }
 
 static VIEWS: std::sync::LazyLock<parking_lot::Mutex<Views>> = std::sync::LazyLock::new(|| {
     parking_lot::Mutex::new(Views {
         list: Vec::new(),
+        ended_at: Vec::new(),
         index: rustc_hash::FxHashMap::default(),
         by_resource: rustc_hash::FxHashMap::default(),
         free: Vec::new(),
         ownerless: std::collections::VecDeque::new(),
         shapes: 0,
+        mirror: Some(&VIEW_PAGES),
     })
 });
+
+/// Lock-free paged seqlock mirror of [`Views::list`] for zero-mutex [`view_at`]
+/// reads across concurrent command-list recording and translation threads.
+/// Ported from `skuza-oss/vodka#2374` (GPL-3.0-or-later).
+const VIEW_PAGE: usize = 1 << 10;
+const VIEW_MAX_PAGES: usize = 1 << 12; // 4,194,304 slots; higher indices fall back to VIEWS.lock()
+
+const VIEW_ENC_CONSTANT: u32 = 1;
+const VIEW_ENC_SHADER: u32 = 2;
+const VIEW_ENC_UNORDERED: u32 = 3;
+const VIEW_ENC_SAMPLER: u32 = 4;
+const VIEW_ENC_CONSOLE_SAMPLER: u32 = 5;
+const VIEW_ENC_PLACED: u32 = 6;
+
+const _: () = assert!(std::mem::size_of::<usize>() <= std::mem::size_of::<u64>());
+
+#[inline(always)]
+fn pack_u32_pair(lo: u32, hi: u32) -> u64 {
+    u64::from(lo) | (u64::from(hi) << 32)
+}
+
+#[inline(always)]
+fn unpack_u32_pair(word: u64) -> (u32, u32) {
+    (word as u32, (word >> 32) as u32)
+}
+
+struct ViewSlot {
+    /// `[33-bit monotonic write stamp | 30-bit generation (0 = free/uninit) | 1-bit writing]`.
+    seq: std::sync::atomic::AtomicU64,
+    words: [std::sync::atomic::AtomicU64; 16],
+}
+
+impl ViewSlot {
+    fn new() -> Self {
+        Self {
+            seq: std::sync::atomic::AtomicU64::new(0),
+            words: [const { std::sync::atomic::AtomicU64::new(0) }; 16],
+        }
+    }
+
+    /// Writes `view` and publishes `generation` (called under [`VIEWS`]' lock).
+    fn write(&self, view: &View, generation: u32) {
+        use std::sync::atomic::{Ordering, fence};
+        debug_assert!((1..=GENERATIONS).contains(&generation));
+        let cur = self.seq.load(Ordering::Relaxed);
+        let next_stamp = (cur >> 31).wrapping_add(1);
+        // Mark odd (writing) before updating payload words.
+        self.seq.store((next_stamp << 31) | 1, Ordering::Relaxed);
+        fence(Ordering::Release);
+        match view {
+            View::Constant(addr, size) => {
+                self.words[0].store(u64::from(VIEW_ENC_CONSTANT) | (u64::from(*size) << 32), Ordering::Relaxed);
+                self.words[1].store(*addr, Ordering::Relaxed);
+            }
+            View::Shader(r, desc) => {
+                self.words[0].store(
+                    u64::from(VIEW_ENC_SHADER) | (u64::from(desc.is_some()) << 8),
+                    Ordering::Relaxed,
+                );
+                self.words[1].store(*r as u64, Ordering::Relaxed);
+                if let Some(d) = desc {
+                    for k in 0..5 {
+                        self.words[2 + k].store(pack_u32_pair(d[2 * k], d[2 * k + 1]), Ordering::Relaxed);
+                    }
+                }
+            }
+            View::Unordered(r, c, desc) => {
+                self.words[0].store(
+                    u64::from(VIEW_ENC_UNORDERED) | (u64::from(desc.is_some()) << 8),
+                    Ordering::Relaxed,
+                );
+                self.words[1].store(*r as u64, Ordering::Relaxed);
+                self.words[2].store(*c as u64, Ordering::Relaxed);
+                if let Some(d) = desc {
+                    for k in 0..5 {
+                        self.words[3 + k].store(pack_u32_pair(d[2 * k], d[2 * k + 1]), Ordering::Relaxed);
+                    }
+                }
+            }
+            View::Sampler(s) => {
+                self.words[0].store(u64::from(VIEW_ENC_SAMPLER) | (u64::from(s[0]) << 32), Ordering::Relaxed);
+                for k in 0..6 {
+                    self.words[1 + k].store(pack_u32_pair(s[1 + 2 * k], s[2 + 2 * k]), Ordering::Relaxed);
+                }
+            }
+            View::ConsoleSampler(s) => {
+                self.words[0].store(
+                    u64::from(VIEW_ENC_CONSOLE_SAMPLER) | (u64::from(s[0]) << 32),
+                    Ordering::Relaxed,
+                );
+                for k in 0..13 {
+                    self.words[1 + k].store(pack_u32_pair(s[1 + 2 * k], s[2 + 2 * k]), Ordering::Relaxed);
+                }
+            }
+            View::Placed(unordered, res, desc) => {
+                self.words[0].store(
+                    u64::from(VIEW_ENC_PLACED) | (u64::from(*unordered) << 8),
+                    Ordering::Relaxed,
+                );
+                for k in 0..7 {
+                    self.words[1 + k].store(pack_u32_pair(res[2 * k], res[2 * k + 1]), Ordering::Relaxed);
+                }
+                for k in 0..8 {
+                    self.words[8 + k].store(pack_u32_pair(desc[2 * k], desc[2 * k + 1]), Ordering::Relaxed);
+                }
+            }
+        }
+        self.seq.store((next_stamp << 31) | (u64::from(generation) << 1), Ordering::Release);
+    }
+
+    /// Marks the slot retired (`generation = 0`, even) under [`VIEWS`]' lock.
+    fn clear_generation(&self) {
+        use std::sync::atomic::Ordering;
+        let cur = self.seq.load(Ordering::Relaxed);
+        let next_stamp = (cur >> 31).wrapping_add(1);
+        self.seq.store(next_stamp << 31, Ordering::Release);
+    }
+
+    /// Lock-free check whether this slot currently holds `generation` without decoding payload words.
+    #[inline]
+    fn is_live(&self, generation: u32) -> bool {
+        let seq = self.seq.load(std::sync::atomic::Ordering::Acquire);
+        (seq & 1) == 0 && (((seq >> 1) & u64::from(GENERATIONS)) as u32) == generation
+    }
+
+    #[inline]
+    fn decode_words(&self) -> Option<View> {
+        use std::sync::atomic::Ordering;
+        let w0 = self.words[0].load(Ordering::Relaxed);
+        let tag = (w0 & 0xFF) as u32;
+        let flag = ((w0 >> 8) & 1) != 0;
+        match tag {
+            VIEW_ENC_CONSTANT => {
+                let size = (w0 >> 32) as u32;
+                let addr = self.words[1].load(Ordering::Relaxed);
+                Some(View::Constant(addr, size))
+            }
+            VIEW_ENC_SHADER => {
+                let r = self.words[1].load(Ordering::Relaxed) as usize;
+                let desc = if flag {
+                    let mut d = [0u32; 10];
+                    for k in 0..5 {
+                        let (lo, hi) = unpack_u32_pair(self.words[2 + k].load(Ordering::Relaxed));
+                        d[2 * k] = lo;
+                        d[2 * k + 1] = hi;
+                    }
+                    Some(d)
+                } else {
+                    None
+                };
+                Some(View::Shader(r, desc))
+            }
+            VIEW_ENC_UNORDERED => {
+                let r = self.words[1].load(Ordering::Relaxed) as usize;
+                let c = self.words[2].load(Ordering::Relaxed) as usize;
+                let desc = if flag {
+                    let mut d = [0u32; 10];
+                    for k in 0..5 {
+                        let (lo, hi) = unpack_u32_pair(self.words[3 + k].load(Ordering::Relaxed));
+                        d[2 * k] = lo;
+                        d[2 * k + 1] = hi;
+                    }
+                    Some(d)
+                } else {
+                    None
+                };
+                Some(View::Unordered(r, c, desc))
+            }
+            VIEW_ENC_SAMPLER => {
+                let mut s = [0u32; 13];
+                s[0] = (w0 >> 32) as u32;
+                for k in 0..6 {
+                    let (lo, hi) = unpack_u32_pair(self.words[1 + k].load(Ordering::Relaxed));
+                    s[1 + 2 * k] = lo;
+                    s[2 + 2 * k] = hi;
+                }
+                Some(View::Sampler(s))
+            }
+            VIEW_ENC_CONSOLE_SAMPLER => {
+                let mut s = [0u32; 27];
+                s[0] = (w0 >> 32) as u32;
+                for k in 0..13 {
+                    let (lo, hi) = unpack_u32_pair(self.words[1 + k].load(Ordering::Relaxed));
+                    s[1 + 2 * k] = lo;
+                    s[2 + 2 * k] = hi;
+                }
+                Some(View::ConsoleSampler(s))
+            }
+            VIEW_ENC_PLACED => {
+                let mut res = [0u32; 14];
+                for k in 0..7 {
+                    let (lo, hi) = unpack_u32_pair(self.words[1 + k].load(Ordering::Relaxed));
+                    res[2 * k] = lo;
+                    res[2 * k + 1] = hi;
+                }
+                let mut desc = [0u32; 16];
+                for k in 0..8 {
+                    let (lo, hi) = unpack_u32_pair(self.words[8 + k].load(Ordering::Relaxed));
+                    desc[2 * k] = lo;
+                    desc[2 * k + 1] = hi;
+                }
+                Some(View::Placed(flag, res, desc))
+            }
+            _ => None,
+        }
+    }
+
+    /// Reads the view at `generation`, or `None` when the slot holds none at
+    /// that generation. Bounded backoff ensures a preempted writer cannot stall
+    /// a higher-priority reader.
+    #[inline]
+    fn read(&self, generation: u32) -> Option<View> {
+        use std::sync::atomic::{Ordering, fence};
+        let mut spins = 0u32;
+        loop {
+            let seq1 = self.seq.load(Ordering::Acquire);
+            if (seq1 & 1) != 0 {
+                backoff(&mut spins);
+                continue;
+            }
+            let cur_gen = ((seq1 >> 1) & u64::from(GENERATIONS)) as u32;
+            if cur_gen != generation {
+                return None;
+            }
+            let decoded = self.decode_words();
+            fence(Ordering::Acquire);
+            let seq2 = self.seq.load(Ordering::Relaxed);
+            if seq1 == seq2 {
+                return decoded;
+            }
+            backoff(&mut spins);
+        }
+    }
+}
+
+#[inline]
+fn backoff(spins: &mut u32) {
+    let n = *spins;
+    *spins = n.saturating_add(1);
+    if n < 64 {
+        std::hint::spin_loop();
+    } else if n < 256 {
+        std::thread::yield_now();
+    } else {
+        std::thread::sleep(std::time::Duration::from_micros(50));
+    }
+}
+
+struct ViewPages {
+    pages: [std::sync::OnceLock<Box<[ViewSlot]>>; VIEW_MAX_PAGES],
+}
+
+impl ViewPages {
+    const fn new() -> Self {
+        Self {
+            pages: [const { std::sync::OnceLock::new() }; VIEW_MAX_PAGES],
+        }
+    }
+}
+
+static VIEW_PAGES: ViewPages = ViewPages::new();
+
+fn publish_view(pages: &ViewPages, i: u32, view: &View, generation: u32) {
+    let idx = i as usize;
+    let page_idx = idx / VIEW_PAGE;
+    if page_idx >= VIEW_MAX_PAGES {
+        return;
+    }
+    let page = pages.pages[page_idx].get_or_init(|| (0..VIEW_PAGE).map(|_| ViewSlot::new()).collect());
+    page[idx % VIEW_PAGE].write(view, generation);
+}
+
+fn unpublish_view(pages: &ViewPages, i: u32) {
+    let idx = i as usize;
+    let page_idx = idx / VIEW_PAGE;
+    if page_idx >= VIEW_MAX_PAGES {
+        return;
+    }
+    if let Some(page) = pages.pages[page_idx].get() {
+        page[idx % VIEW_PAGE].clear_generation();
+    }
+}
+
+#[inline]
+fn view_at_pages(pages: &ViewPages, i: u32, generation: u32) -> Option<View> {
+    if generation == 0 {
+        return None;
+    }
+    let idx = i as usize;
+    pages.pages.get(idx / VIEW_PAGE)?.get()?[idx % VIEW_PAGE].read(generation)
+}
+
+#[inline]
+fn view_live_at_pages(pages: &ViewPages, i: u32, generation: u32) -> bool {
+    if generation == 0 {
+        return false;
+    }
+    let idx = i as usize;
+    pages
+        .pages
+        .get(idx / VIEW_PAGE)
+        .and_then(std::sync::OnceLock::get)
+        .is_some_and(|page| page[idx % VIEW_PAGE].is_live(generation))
+}
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -992,7 +1404,13 @@ impl Views {
             return;
         }
         self.index.remove(&view);
+        // Clear the lock-free mirror before moving the table generation so a
+        // lock-free reader that observes the moved generation sees neither.
+        if let Some(pages) = self.mirror {
+            unpublish_view(pages, i);
+        }
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        self.ended_at[i as usize] = (crate::host::started(), crate::frame::current());
         self.free.push(i);
     }
 
@@ -1002,12 +1420,21 @@ impl Views {
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
+                        let gen_now = self.list[i as usize].1;
                         self.list[i as usize].0 = view.clone();
+                        if let Some(pages) = self.mirror {
+                            publish_view(pages, i, &view, gen_now);
+                        }
                         i
                     }
                     None => {
+                        let i = self.list.len() as u32;
                         self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
+                        self.ended_at.push((0, 0));
+                        if let Some(pages) = self.mirror {
+                            publish_view(pages, i, &view, 1);
+                        }
+                        i
                     }
                 };
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
@@ -1018,6 +1445,44 @@ impl Views {
             }
         };
         [i, self.list[i as usize].1]
+    }
+
+    /// Invalidates all entries naming `resource`, unpublishing each from the
+    /// lock-free mirror before advancing its generation. Calls `freed(i, gen)`
+    /// under the table lock for each entry freed.
+    fn forget_resource(&mut self, resource: usize, freed: impl FnMut(u32, u32)) {
+        self.forget_resource_at(resource, crate::host::started(), crate::frame::current(), freed);
+    }
+
+    fn forget_resource_at(
+        &mut self,
+        resource: usize,
+        ended_sub: u64,
+        ended_frame: u64,
+        mut freed: impl FnMut(u32, u32),
+    ) {
+        let Some(entries) = self.by_resource.remove(&resource) else {
+            return;
+        };
+        for i in entries {
+            let (view, generation) = self.list[i as usize].clone();
+            // Entries freed through a view's other resource may hold another
+            // view by now.
+            if self.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
+                continue;
+            }
+            self.index.remove(&view);
+            if let Some(pages) = self.mirror {
+                unpublish_view(pages, i);
+            }
+            // (Below the bits that say a record is no table entry.)
+            self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+            self.ended_at[i as usize] = (ended_sub, ended_frame);
+            // The view's other resource (a counter) keeps a stale entry, which
+            // `forget` of that resource skips.
+            self.free.push(i);
+            freed(i, generation);
+        }
     }
 }
 
@@ -1294,6 +1759,9 @@ fn write_words_in_table(handle: u64, i: u32, generation: u32, carried: Option<[u
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
         None => unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) },
     }
+    // Direct creation (including CBVs) and event writes bypass copy_simple.
+    // Publish the persistent table's new epoch before releasing the stripe.
+    crate::tablefill::written(handle, 1);
 }
 
 /// A slot's record is read by threads other than the one that writes it:
@@ -1358,14 +1826,11 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
-/// Spin iterations in [`read_record`] before sleeping 1 ms.
-///
-/// 32 spins (~1 µs) caused command-list recording threads to hit 1 ms sleeps
-/// on ordinary, unpreempted writes to other slots in the same stripe, producing
-/// periodic 50–100 ms frame-time spikes on Windows (first measured in #923).
-/// 2048 spins (~tens of µs) lets normal writers finish without sleeping while
-/// still backing off to 1 ms when a writer is genuinely preempted.
-const READ_SPINS: u32 = 2048;
+/// Spin iterations in [`read_record`] before yielding or sleeping 1 ms
+/// (`skuza-oss/vodka` `4d323f0`, GPL-3.0-or-later): keeps fast cache-miss
+/// retries without burning SMT sibling cores when a writer is preempted.
+const READ_RECORD_YIELD: u32 = 64;
+const READ_SPINS: u32 = 128;
 
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
@@ -1402,6 +1867,9 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         // Yielding only to other runnable peers can keep all cores busy.
         if spins_left > 0 {
             spins_left -= 1;
+            if spins_left == READ_RECORD_YIELD {
+                std::thread::yield_now();
+            }
             spin_loop();
         } else {
             sleep(std::time::Duration::from_millis(1));
@@ -1508,28 +1976,17 @@ pub(crate) fn entry_at(handle: u64) -> Option<u32> {
 }
 
 /// The title released `resource`: the views naming it go stale.
+/// Retires staged views outside `VIEWS`/`ENDED` locks to avoid lock-order
+/// inversion with `stage::take_kept` (`larpcity/larp#6491`, GPL-3.0-or-later).
 pub(crate) fn forget(resource: usize) {
     WAITING.lock().remove(&resource);
     let mut views = VIEWS.lock();
-    let Some(entries) = views.by_resource.remove(&resource) else {
-        return;
-    };
-    // Under the views' lock, after the generation is changed: a record read
-    // after a count names no view this release ended at or before it.
-    let mut ended = ENDED.lock();
-    for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
-        }
-        views.index.remove(&view);
-        // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
+    let mut ended = None;
+    let mut staged = Vec::new();
+    views.forget_resource(resource, |i, generation| {
+        // Under the views' lock, after the generation is changed: a record read
+        // after a count names no view this release ended at or before it.
+        let ended = ended.get_or_insert_with(|| ENDED.lock());
         if ended.len() == ENDED_LOG {
             ended.pop_front();
         }
@@ -1537,8 +1994,15 @@ pub(crate) fn forget(resource: usize) {
         ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
-        stage::forgot(i, generation);
-    }
+        if stage::forgot(i, generation) {
+            staged.push((i, generation));
+        }
+    });
+    // `take_kept` may hold `e.kept` while inspecting `VIEWS` in `view_at`, so
+    // entry retirement must happen after dropping `VIEWS`.
+    drop(ended);
+    drop(views);
+    stage::retire_released(&staged);
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -1546,8 +2010,15 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
+            if generation == 0 {
+                return None;
+            }
+            let idx = i as usize;
+            if idx / VIEW_PAGE < VIEW_MAX_PAGES {
+                return view_at_pages(&VIEW_PAGES, i, generation);
+            }
             let views = VIEWS.lock();
-            let (view, current) = views.list.get(i as usize)?;
+            let (view, current) = views.list.get(idx)?;
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
@@ -1625,6 +2096,41 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // bytes.)
     let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
+/// Decoded contents of a 32-byte view descriptor slot (`record_words`).
+pub(crate) enum DecodedRecord {
+    Staged(Record),
+    Constant(u64, u32),
+}
+
+/// Takes a coherent snapshot of the view slot for table comparison and decoding.
+#[inline]
+pub(crate) fn record_words(handle: u64) -> [u64; 4] {
+    // SAFETY: `[u32; 8]` and `[u64; 4]` are both 32 bytes and every bit pattern is valid.
+    unsafe { std::mem::transmute(read_record::<8>(handle)) }
+}
+
+/// Decodes a valid view slot record from 4 pre-read `u64` words.
+#[inline]
+pub(crate) fn record_from_words(words: [u64; 4]) -> Option<DecodedRecord> {
+    // SAFETY: `[u64; 4]` is 32 bytes, matching eight `u32` words.
+    let [tag, i, generation, a, b, c, d, e]: [u32; 8] = unsafe { std::mem::transmute(words) };
+    if tag != VIEW_TAG {
+        return None;
+    }
+    if generation >> KIND_SHIFT == CONSTANT {
+        let payload = payload(i, generation);
+        let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
+        let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
+        return Some(DecodedRecord::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size));
+    }
+    Some(DecodedRecord::Staged(Record { i, generation, carried: [a, b, c, d, e] }))
+}
+
+/// Resolves the [`View`] of a non-constant [`Record`] (`i`, `generation`) without re-reading memory.
+pub(crate) fn view_of_record(r: &Record) -> Option<View> {
+    view_at(r.i, r.generation)
 }
 
 /// A description of `N` words, if the title passes one.
@@ -2064,5 +2570,316 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn view_slot_roundtrip_all_variants() {
+        use super::{View, ViewSlot};
+        let slot = ViewSlot::new();
+        assert_eq!(slot.read(1), None);
+        let samples = [
+            View::Constant(0xDEAD_BEEF_CAFE_BABEu64, 0x1234_5678),
+            View::Shader(0x0000_7FFF_1234_5670usize, None),
+            View::Shader(0x0000_1234_ABCD_EF00usize, Some([1, 2, 3, 4, 5, 6, 7, 8, 9, u32::MAX])),
+            View::Unordered(0x1111_2222, 0x3333_4444, None),
+            View::Unordered(0xAAAA_BBBB, 0, Some([10, 20, 30, 40, 50, 60, 70, 80, 90, 100])),
+            View::Sampler([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]),
+            View::ConsoleSampler([
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                24, 25, 26, 27,
+            ]),
+            View::Placed(
+                false,
+                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+                [101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116],
+            ),
+            View::Placed(true, [u32::MAX; 14], [0x5A5A_A5A5; 16]),
+        ];
+        for (idx, sample) in samples.iter().enumerate() {
+            let g = (idx as u32) + 1;
+            slot.write(sample, g);
+            assert!(slot.is_live(g));
+            assert!(!slot.is_live(g + 1));
+            assert_eq!(slot.read(g).as_ref(), Some(sample));
+            assert_eq!(slot.read(g + 1), None);
+        }
+        slot.clear_generation();
+        assert!(!slot.is_live(samples.len() as u32));
+        assert_eq!(slot.read(samples.len() as u32), None);
+    }
+
+    #[test]
+    fn view_slot_seqlock_concurrent_consistency() {
+        use super::{View, ViewSlot};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let slot = Arc::new(ViewSlot::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let slot = Arc::clone(&slot);
+            let stop = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    for g in 1..=8u32 {
+                        if let Some(v) = slot.read(g) {
+                            let expected = View::Placed(
+                                g % 2 == 0,
+                                [g.wrapping_mul(3); 14],
+                                [g.wrapping_mul(7); 16],
+                            );
+                            assert_eq!(v, expected, "torn read detected for generation {g}");
+                        }
+                    }
+                }
+            }));
+        }
+        for round in 0..4_000u32 {
+            let g = (round % 8) + 1;
+            let v = View::Placed(g % 2 == 0, [g.wrapping_mul(3); 14], [g.wrapping_mul(7); 16]);
+            slot.write(&v, g);
+            if round % 5 == 0 {
+                slot.clear_generation();
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn table_mutations_keep_the_lock_free_mirror_in_sync() {
+        use super::{View, ViewPages, Views, view_at_pages};
+        static PAGES: ViewPages = ViewPages::new();
+        let mut views = Views {
+            list: Default::default(),
+            ended_at: Default::default(),
+            index: Default::default(),
+            by_resource: Default::default(),
+            free: Default::default(),
+            ownerless: Default::default(),
+            shapes: 0,
+            mirror: Some(&PAGES),
+        };
+
+        let a = View::Constant(0x1000, 16);
+        let [i_a, g_a] = views.entry_kept(a.clone(), 1);
+        assert_eq!((i_a, g_a), (0, 1));
+        assert_eq!(view_at_pages(&PAGES, i_a, g_a), Some(a));
+        assert_eq!(view_at_pages(&PAGES, i_a, g_a + 1), None);
+
+        let b = View::Constant(0x2000, 16);
+        let [i_b, g_b] = views.entry_kept(b.clone(), 1);
+        assert_eq!((i_b, g_b), (1, 1));
+        assert_eq!(view_at_pages(&PAGES, i_a, g_a), None);
+        assert_eq!(view_at_pages(&PAGES, i_b, g_b), Some(b));
+
+        let c = View::Constant(0x3000, 16);
+        let [i_c, g_c] = views.entry_kept(c.clone(), 1);
+        assert_eq!((i_c, g_c), (i_a, g_a + 1));
+        assert_eq!(view_at_pages(&PAGES, i_c, g_c), Some(c));
+        assert_eq!(view_at_pages(&PAGES, i_c, g_a), None);
+        assert_eq!(view_at_pages(&PAGES, i_b, g_b), None);
+
+        let d = View::Shader(0x5000, None);
+        let [i_d, g_d] = views.entry_kept(d.clone(), 1);
+        assert_eq!((i_d, g_d), (i_b, g_b + 1));
+        assert_eq!(view_at_pages(&PAGES, i_d, g_d), Some(d));
+        let mut freed = Vec::new();
+        views.forget_resource(0x5000, |i, generation| freed.push((i, generation)));
+        assert_eq!(freed, [(i_d, g_d)]);
+        assert_eq!(view_at_pages(&PAGES, i_d, g_d), None);
+
+        let e = View::Shader(0x6000, None);
+        let [i_e, g_e] = views.entry_kept(e.clone(), 1);
+        assert_eq!((i_e, g_e), (i_d, g_d + 1));
+        assert_eq!(view_at_pages(&PAGES, i_e, g_e), Some(e));
+        assert_eq!(view_at_pages(&PAGES, i_e, g_d), None);
+    }
+
+    #[test]
+    fn stale_kept_filter_catches_only_forgotten_table_entries() {
+        use super::{
+            CONSTANT, KIND_SHIFT, MIP, PLACED, SWEEP_GRACE_FRAMES, VIEWS, View,
+            filter_ended_table_entries, filter_ended_table_entries_in, forget, host,
+            is_table_entry_key, words_for,
+        };
+
+        assert!(!is_table_entry_key(0));
+        assert!(!is_table_entry_key(host::REMADE_AWAY));
+        assert!(!is_table_entry_key(u64::from(CONSTANT << KIND_SHIFT) << 32 | 1));
+        assert!(!is_table_entry_key(u64::from(PLACED << KIND_SHIFT) << 32 | 2));
+        assert!(!is_table_entry_key(u64::from(MIP << KIND_SHIFT) << 32 | 3));
+
+        let live_res = 0xDEAD_BEEF_1001_usize;
+        let dead_res = 0xDEAD_BEEF_1002_usize;
+        let [live_i, live_gen] = words_for(View::Shader(live_res, None));
+        let [dead_i, dead_gen] = words_for(View::Shader(dead_res, None));
+        let live_key = u64::from(live_gen) << 32 | u64::from(live_i);
+        let dead_key = u64::from(dead_gen) << 32 | u64::from(dead_i);
+        assert!(is_table_entry_key(live_key));
+        assert!(is_table_entry_key(dead_key));
+
+        let mut before = vec![(10, live_key), (11, dead_key)];
+        filter_ended_table_entries(&mut before);
+        assert!(before.is_empty());
+
+        forget(dead_res);
+        // Immediately after `forget`, GPU/frame grace has not elapsed so live
+        // shader-visible descriptor slots are NOT swept yet.
+        let mut immediate = vec![(10, live_key), (11, dead_key)];
+        filter_ended_table_entries(&mut immediate);
+        assert!(immediate.is_empty());
+
+        // Once both GPU submissions and the frame grace advance, only the
+        // forgotten entry is returned.
+        let mut after_grace = vec![(10, live_key), (11, dead_key)];
+        {
+            let views = VIEWS.lock();
+            let (ended_sub, ended_frame) = views.ended_at[dead_i as usize];
+            filter_ended_table_entries_in(
+                &views,
+                ended_sub,
+                ended_frame + SWEEP_GRACE_FRAMES,
+                &mut after_grace,
+            );
+        }
+        assert_eq!(after_grace, vec![(11, dead_key)]);
+
+        forget(live_res);
+    }
+
+    #[test]
+    fn sweep_stale_filter_waits_for_gpu_fence_and_frame_grace() {
+        use super::{SWEEP_GRACE_FRAMES, View, Views, filter_ended_table_entries_in};
+
+        let mut views = Views {
+            list: Default::default(),
+            ended_at: Default::default(),
+            index: Default::default(),
+            by_resource: Default::default(),
+            free: Default::default(),
+            ownerless: Default::default(),
+            shapes: 0,
+            mirror: None,
+        };
+        let [idx, old_gen] = views.entry(View::Shader(0xBEEF_1000, None));
+        let old_key = u64::from(old_gen) << 32 | u64::from(idx);
+        views.forget_resource_at(0xBEEF_1000, 100, 50, |_, _| {});
+
+        // In-flight GPU + same frame -> must NOT sweep.
+        let mut c = vec![(0, old_key)];
+        filter_ended_table_entries_in(&views, 99, 50, &mut c);
+        assert!(c.is_empty());
+
+        // GPU caught up, frame grace 1 short -> must NOT sweep.
+        let mut c = vec![(0, old_key)];
+        filter_ended_table_entries_in(&views, 100, 50 + SWEEP_GRACE_FRAMES - 1, &mut c);
+        assert!(c.is_empty());
+
+        // Frame grace elapsed, GPU still behind ended_sub -> must NOT sweep.
+        let mut c = vec![(0, old_key)];
+        filter_ended_table_entries_in(&views, 99, 50 + SWEEP_GRACE_FRAMES, &mut c);
+        assert!(c.is_empty());
+
+        // Slot reused by a live view before grace expires: old_key STILL waits,
+        // and new_key is never swept.
+        let [idx2, new_gen] = views.entry(View::Shader(0xCAFE_2000, None));
+        assert_eq!(idx2, idx);
+        let new_key = u64::from(new_gen) << 32 | u64::from(idx2);
+        let mut c = vec![(0, old_key), (1, new_key)];
+        filter_ended_table_entries_in(&views, 100, 50 + SWEEP_GRACE_FRAMES - 1, &mut c);
+        assert!(c.is_empty());
+
+        // Both GPU fence and frame grace met -> old_key reclaimed, new_key kept.
+        let mut c = vec![(0, old_key), (1, new_key)];
+        filter_ended_table_entries_in(&views, 100, 50 + SWEEP_GRACE_FRAMES, &mut c);
+        assert_eq!(c, vec![(0, old_key)]);
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn bench_view_at_seqlock_vs_mutex() {
+        use super::{View, ViewPages, Views, view_at_pages};
+        use std::hint::black_box;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        static BENCH_PAGES: ViewPages = ViewPages::new();
+        const SLOTS: usize = 4096;
+        const THREADS: usize = 8;
+        const READS_PER_THREAD: usize = 250_000;
+
+        let mut views = Views {
+            list: Default::default(),
+            ended_at: Default::default(),
+            index: Default::default(),
+            by_resource: Default::default(),
+            free: Default::default(),
+            ownerless: Default::default(),
+            shapes: 0,
+            mirror: Some(&BENCH_PAGES),
+        };
+        let mut keys = Vec::with_capacity(SLOTS);
+        for k in 0..SLOTS {
+            let v = View::Shader(0x1000_0000 + k * 64, Some([28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0]));
+            keys.push(views.entry(v));
+        }
+        let locked = Arc::new(parking_lot::Mutex::new(views));
+        let keys = Arc::new(keys);
+
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let locked = Arc::clone(&locked);
+                let keys = Arc::clone(&keys);
+                s.spawn(move || {
+                    let mut hits = 0u64;
+                    for n in 0..READS_PER_THREAD {
+                        let [i, g] = keys[(n.wrapping_mul(131) + t * 17) & (SLOTS - 1)];
+                        let v = {
+                            let guard = locked.lock();
+                            let (view, current) = &guard.list[i as usize];
+                            (*current == g).then(|| view.clone())
+                        };
+                        if black_box(v).is_some() {
+                            hits += 1;
+                        }
+                    }
+                    black_box(hits);
+                });
+            }
+        });
+        let mutex_elapsed = t0.elapsed();
+
+        let t1 = Instant::now();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let keys = Arc::clone(&keys);
+                s.spawn(move || {
+                    let mut hits = 0u64;
+                    for n in 0..READS_PER_THREAD {
+                        let [i, g] = keys[(n.wrapping_mul(131) + t * 17) & (SLOTS - 1)];
+                        let v = view_at_pages(&BENCH_PAGES, i, g);
+                        if black_box(v).is_some() {
+                            hits += 1;
+                        }
+                    }
+                    black_box(hits);
+                });
+            }
+        });
+        let seqlock_elapsed = t1.elapsed();
+
+        let total = (THREADS * READS_PER_THREAD) as f64;
+        eprintln!(
+            "bench_view_at ({THREADS} threads x {READS_PER_THREAD} reads): mutex={:?} ({:.1} ns/op) vs seqlock={:?} ({:.1} ns/op), speedup={:.2}x",
+            mutex_elapsed,
+            mutex_elapsed.as_nanos() as f64 / total,
+            seqlock_elapsed,
+            seqlock_elapsed.as_nanos() as f64 / total,
+            mutex_elapsed.as_secs_f64() / seqlock_elapsed.as_secs_f64(),
+        );
     }
 }

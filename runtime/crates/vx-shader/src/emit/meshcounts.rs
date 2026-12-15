@@ -85,6 +85,40 @@ impl Lower<'_> {
         let v = self.s.m.select(c, v_in, vr, mv);
         let p_in = self.s.m.cmp(c, pred::IULT, pr, mp);
         let p = self.s.m.select(c, p_in, pr, mp);
+        // DXIL MeshShader spec forbids emitting indices when numVertices == 0:
+        // clamp numPrimitives to 0 whenever numVertices == 0 so mesh_pre_cull
+        // never calls emitIndices(_, 0, 0, 0) out of bounds.
+        let zero = self.s.m.i32(0);
+        let v_zero = self.s.m.cmp(c, pred::EQ, v, zero);
+        let p = self.s.m.select(c, v_zero, zero, p);
+        // Multi-wave threadgroup uniformity guard (DirectX-Specs/d3d/MeshShader.md):
+        // when counts are not provably group-uniform and threads > host_wave_size,
+        // broadcast thread 0's counts through 2 reserved LDS dwords + group sync.
+        let (v, p) = if let Some(slot) = self.mesh_count_lds {
+            let flat = self.mesh_thread();
+            let is_t0 = self.s.m.cmp(self.cur, pred::EQ, flat, zero);
+            let at = self.begin_guarded(Some(is_t0));
+            let lds = self.s.lds();
+            let k0 = self.s.m.i32(slot);
+            let p0 = self.s.m.element(self.cur, lds, k0);
+            self.s.m.store(self.cur, p0, v);
+            let k1 = self.s.m.i32(slot + 1);
+            let p1 = self.s.m.element(self.cur, lds, k1);
+            self.s.m.store(self.cur, p1, p);
+            self.end_guarded(at, &[]);
+            let c2 = self.cur;
+            let mode = self.s.m.i32(super::MEETING_MODE);
+            let void = self.s.t.void;
+            self.s.op(c2, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            let p0 = self.s.m.element(c2, lds, k0);
+            let bv = self.s.m.load(c2, p0);
+            let p1 = self.s.m.element(c2, lds, k1);
+            let bp = self.s.m.load(c2, p1);
+            (bv, bp)
+        } else {
+            (v, p)
+        };
+        let c = self.cur;
         self.mesh_counts_set = Some((v, p));
         if self.mesh_mode == MeshExact::Live {
             let void = self.s.t.void;
@@ -148,13 +182,16 @@ impl Lower<'_> {
 pub(super) fn settled(parts: &Parts, l: &Lowered) {
     let Some(class) = l.mesh_class else { return };
     meshexact::tally(class);
-    if meshexact::mesh_exact() != MeshExact::Verify || class != "exact" {
+    if meshexact::mesh_exact() != MeshExact::Verify || (class != "exact" && class != "exact (broadcast)") {
         return;
     }
     let Some(mine) = &l.mesh_shape else { return };
     let other = meshexact::with_mode(MeshExact::Live, || super::lower(parts));
     let same = match other {
-        Ok(o) => o.mesh_class == Some("exact") && o.mesh_shape.as_ref().is_some_and(|s| alike(mine, s)),
+        Ok(o) => {
+            matches!(o.mesh_class, Some("exact" | "exact (broadcast)"))
+                && o.mesh_shape.as_ref().is_some_and(|s| alike(mine, s))
+        }
         Err(_) => false,
     };
     meshexact::tally_shape(same, crate::emit::by_hash::current_hash());
@@ -172,4 +209,160 @@ fn alike(a: &Shape, b: &Shape) -> bool {
         && a.max == b.max
         && a.wave == b.wave
         && b.dominated
+}
+
+// Regression coverage for hodenbaer #1505 (`bbc49597`) via `skuza-oss/vodka` (GPL-3.0-or-later).
+#[cfg(all(test, panic = "unwind"))]
+mod worker_unwind {
+    use super::{MeshExact, meshexact};
+    use std::panic::{catch_unwind, panic_any};
+
+    #[test]
+    fn failed_exact_lowering_restores_verify_then_releases_the_override() {
+        assert!(!meshexact::forced());
+        meshexact::with_mode(MeshExact::Verify, || {
+            let failed = catch_unwind(|| {
+                meshexact::with_mode(MeshExact::Live, || panic_any(meshexact::mesh_exact()))
+            })
+            .unwrap_err();
+            assert_eq!(failed.downcast_ref(), Some(&MeshExact::Live));
+            assert!(meshexact::forced());
+            assert_eq!(meshexact::mesh_exact(), MeshExact::Verify);
+        });
+        assert!(!meshexact::forced());
+
+        let failed = catch_unwind(|| {
+            meshexact::with_mode(MeshExact::Verify, || panic_any(meshexact::forced()))
+        })
+        .unwrap_err();
+        assert_eq!(failed.downcast_ref(), Some(&true));
+        assert!(!meshexact::forced());
+    }
+}
+
+#[cfg(test)]
+mod wave32_multi_wave_tests {
+    use super::{MeshExact, Parts, meshexact};
+    use crate::native::{HwStage, MeshIo, NativeProgram, RootParam, RootType, StageIo};
+
+    fn lower_multi_wave_mesh(threads: u32, prologue: &[u32]) -> (Option<&'static str>, Vec<String>, Vec<u8>) {
+        const fn sop2(op: u32, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+            0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+        }
+        let mut w = prologue.to_vec();
+        // s12 = s11 << 12 (s_lshl_b32 = 0x1E; inline const 12 = 140)
+        w.push(sop2(0x1E, 12, 11, 140));
+        // m0 (124) = s10 | s12 (s_or_b32 = 0x10)
+        w.push(sop2(0x10, 124, 10, 12));
+        // s_cmp_eq_u32 (SOPC 0x06) s8, 0 -> s_cbranch_scc0 +1 -> s_sendmsg(9) -> s_endpgm
+        w.push(0xBF00_0000 | (0x06 << 16) | (128 << 8) | 8);
+        w.push(0xBF84_0001);
+        w.push(0xBF90_0009);
+        w.push(0xBF81_0000);
+        let code: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Ms(MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads,
+                max_vertices: 64,
+                max_primitives: 64,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code,
+        };
+        let p = crate::ir::build(&native.code, true, 8).expect("ir::build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let io = crate::io::raise(&p, &native).expect("io::raise");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            res: &res,
+            io: &io,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: threads,
+        };
+        let lowered = crate::with_translation_setting(
+            &super::super::TEST_HOST_WAVE32,
+            Some(true),
+            || meshexact::with_mode(MeshExact::Live, || super::super::lower(&parts).expect("lower")),
+        );
+        let ops: Vec<String> = crate::emit::lower::int_image_load_tests::dxil_names(&lowered.dxil)
+            .into_iter()
+            .filter_map(|n| n.strip_prefix("dx.op.").map(str::to_string))
+            .collect();
+        (lowered.mesh_class, ops, lowered.dxil)
+    }
+
+    /// Regression coverage for multi-wave Wave32 mesh shaders (DirectX-Specs `SetMeshOutputCounts`
+    /// threadgroup-uniformity requirement):
+    /// - When vertex/primitive counts depend on wave-local/per-thread values (`v_readfirstlane_b32(v0)`
+    ///   or `s3`), a 64-thread (`2 x Wave32`) mesh shader MUST broadcast thread 0's counts through
+    ///   LDS + `dx.op.barrier` before `dx.op.setMeshOutputCounts` (`exact (broadcast)`).
+    /// - When counts are provably threadgroup-uniform (user SGPR root constants `s8`/`s9`),
+    ///   no extra LDS broadcast barrier is emitted (`exact`).
+    #[test]
+    fn wave32_multi_wave_meshexact_broadcasts_non_uniform_counts_and_skips_barrier_when_uniform() {
+        const fn v_readfirstlane_b32(sdst: u32, vsrc: u32) -> u32 {
+            0x7E00_0000 | (sdst << 17) | (0x002 << 9) | (256 + vsrc)
+        }
+
+        // Non-uniform: s10 = v_readfirstlane_b32(v0 = tid), s11 = s9 (root constant).
+        let (class_div, ops_div, mut dxil_div) = lower_multi_wave_mesh(
+            64,
+            &[v_readfirstlane_b32(10, 0), 0xBE80_0300 | (11 << 16) | 9],
+        );
+        assert_eq!(class_div, Some("exact (broadcast)"));
+        assert!(
+            ops_div.iter().any(|op| op == "setMeshOutputCounts"),
+            "missing setMeshOutputCounts: {ops_div:?}"
+        );
+        assert!(
+            ops_div.iter().any(|op| op == "barrier"),
+            "non-uniform multi-wave Wave32 mesh shader must emit LDS broadcast barrier: {ops_div:?}"
+        );
+
+        // Uniform: s10 = s8 (root constant), s11 = s9 (root constant).
+        let (class_uni, ops_uni, mut dxil_uni) = lower_multi_wave_mesh(
+            64,
+            &[0xBE80_0300 | (10 << 16) | 8, 0xBE80_0300 | (11 << 16) | 9],
+        );
+        assert_eq!(class_uni, Some("exact"));
+        assert!(
+            ops_uni.iter().any(|op| op == "setMeshOutputCounts"),
+            "missing setMeshOutputCounts: {ops_uni:?}"
+        );
+        assert!(
+            !ops_uni.iter().any(|op| op == "barrier"),
+            "uniform multi-wave Wave32 mesh shader should not emit a broadcast barrier: {ops_uni:?}"
+        );
+
+        #[cfg(windows)]
+        {
+            let explicit = crate::emit::validator::Validator::default_path();
+            if let Ok(mut v) = crate::emit::validator::Validator::load(explicit.as_deref()) {
+                v.validate(&mut dxil_div).expect("validate non-uniform broadcast mesh shader");
+                v.validate(&mut dxil_uni).expect("validate uniform direct mesh shader");
+            }
+        }
+        let _ = (&dxil_div, &dxil_uni);
+    }
 }

@@ -218,11 +218,7 @@ void comp_main()
             RayDesc _2ident = {float3(_433, _432, _434), 0.0f, float3(_581, _580, _582), _570};
             // Site 1 (console entry 0x438): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask 0x40.
             _619.TraceRayInline(_31, 5u, 64u, _2ident);
-            bool _623;
-            do
-            {
-                _623 = _619.Proceed();
-            } while (_623);
+            _619.Proceed();
             uint _624 = _619.CommittedStatus();
             _626 = _624 == 1u;
         }
@@ -265,11 +261,7 @@ void comp_main()
                 RayDesc _3ident = {float3(_676, _678, _680), 0.0f, float3(_682, _683, _681), _630};
                 // Site 2 (console entry 0xc30): structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES, mask 0x40.
                 _715.TraceRayInline(_32, 37u, 64u, _3ident);
-                bool _719;
-                do
-                {
-                    _719 = _715.Proceed();
-                } while (_719);
+                _715.Proceed();
                 uint _720 = _715.CommittedStatus();
                 _722 = _720 == 1u;
             }

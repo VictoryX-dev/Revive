@@ -19,9 +19,10 @@ NOTICE
 CREDITS.md
 THIRD_PARTY_NOTICES.md
 
-# ReVIve's compiled replacement shaders (always): <16 hex>.<stage>.dxil with their .views and
-# .interface declarations, in both descriptor-heap layouts; nvidia-od\ holds the variants for NVIDIA cards.
-re:shader-replace/(nvidia-od/)?(heap-2097152/)?[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)
+# ReVIve's compiled replacement shaders (always): <16 hex>.<stage>.dxil with their .views,
+# .interface, and promoted binding (.cbvs/.srvs/.tsrvs/.tuavs) declarations, in both
+# descriptor-heap layouts; nvidia-od\ holds the variants for NVIDIA cards.
+re:shader-replace/(nvidia-od/)?(heap-2097152/)?[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)
 
 # Microsoft Visual C++ runtime (with -WithMsvcRuntime): Visual Studio's redistributable DLLs, unchanged.
 msvcp140.dll

@@ -234,9 +234,10 @@ pub(crate) fn raised(level: u32, anisotropic: bool, floor: Option<u32>) -> u32 {
 /// `aniso_point_mip`: as [`aniso_point_mip`] reports.
 pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
+    let native_bias = f(11);
     let bias = title_bias(words);
-    note_bias(f(11), f(12), bias);
-    Fields {
+    note_bias(native_bias, f(12), bias);
+    let desc = Fields {
         mag: words[1],
         min: words[2],
         mip: words[3],
@@ -249,7 +250,8 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host(aniso_point_mip)
+    .host(aniso_point_mip);
+    crate::dlss::adjust_sampler_mip_bias(desc, native_bias)
 }
 
 #[cfg(test)]
