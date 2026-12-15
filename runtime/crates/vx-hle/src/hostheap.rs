@@ -43,19 +43,32 @@ pub fn holds(address: usize) -> bool {
     CHECK.get().is_some_and(|check| check(address as *const c_void))
 }
 
-/// Whether any page the allocator has in use lies in `[from, to)`.
-pub fn holds_any(from: usize, to: usize) -> bool {
-    if CHECK.get().is_none() || from >= to {
+/// Whether any page the allocator has in use lies in `[from, to)` using an
+/// already-loaded [`Check`] predicate.
+#[inline]
+fn holds_any_with(check: Check, from: usize, to: usize) -> bool {
+    if from >= to {
         return false;
     }
     let mut at = from & !(GRAIN - 1);
     while at < to {
-        if holds(at.max(from)) {
+        if check(at.max(from) as *const c_void) {
             return true;
         }
-        at += GRAIN;
+        let Some(next) = at.checked_add(GRAIN) else {
+            break;
+        };
+        at = next;
     }
-    holds(to - 1)
+    check((to - 1) as *const c_void)
+}
+
+/// Whether any page the allocator has in use lies in `[from, to)`.
+pub fn holds_any(from: usize, to: usize) -> bool {
+    let Some(&check) = CHECK.get() else {
+        return false;
+    };
+    holds_any_with(check, from, to)
 }
 
 const MEM_DECOMMIT: u32 = 0x4000;
@@ -108,25 +121,26 @@ fn span(_: usize, _: usize, _: u32) -> Option<(usize, usize)> {
 /// Whether `VirtualFree(address, size, kind)` would free or decommit pages the
 /// allocator has in use. Only committed sub-regions are sampled.
 pub fn touches(address: usize, size: usize, kind: u32) -> bool {
-    if CHECK.get().is_none() {
+    let Some(&check) = CHECK.get() else {
         return false;
-    }
+    };
     let Some((from, to)) = span(address, size, kind) else {
         return false;
     };
-    committed_held(from, to)
+    committed_held(check, from, to)
 }
 
 /// Checks whether any committed sub-region of `[from, to)` contains an active
 /// allocator page without performing any heap allocations.
 #[cfg(windows)]
-fn committed_held(from: usize, to: usize) -> bool {
+fn committed_held(check: Check, from: usize, to: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut at = from;
     while at < to {
         // SAFETY: zeroed MEMORY_BASIC_INFORMATION is valid; VirtualQuery reads
         // address-space bookkeeping only.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `VirtualQuery` inspects OS address-space metadata without dereferencing `at`.
         if unsafe {
             VirtualQuery(
                 at as *const c_void,
@@ -135,15 +149,15 @@ fn committed_held(from: usize, to: usize) -> bool {
             )
         } == 0
         {
-            return holds_any(at, to);
+            return holds_any_with(check, at, to);
         }
         let end = (info.BaseAddress as usize)
             .saturating_add(info.RegionSize)
             .min(to);
         if end <= at {
-            return holds_any(at, to);
+            return holds_any_with(check, at, to);
         }
-        if info.State == MEM_COMMIT && holds_any(at, end) {
+        if info.State == MEM_COMMIT && holds_any_with(check, at, end) {
             return true;
         }
         at = end;
@@ -152,8 +166,8 @@ fn committed_held(from: usize, to: usize) -> bool {
 }
 
 #[cfg(not(windows))]
-fn committed_held(from: usize, to: usize) -> bool {
-    holds_any(from, to)
+fn committed_held(check: Check, from: usize, to: usize) -> bool {
+    holds_any_with(check, from, to)
 }
 
 /// Refused title `VirtualFree` calls since startup.
@@ -298,5 +312,16 @@ mod tests {
             assert_eq!(span(base, 0, 0), None);
             assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
         }
+    }
+
+    #[test]
+    fn holds_any_with_handles_unaligned_endpoints_and_high_address_without_overflow() {
+        fn match_tail(p: *const c_void) -> bool {
+            p as usize == usize::MAX - 1
+        }
+        assert!(!holds_any_with(match_tail, 100, 100));
+        assert!(!holds_any_with(match_tail, 200, 100));
+        assert!(holds_any_with(match_tail, usize::MAX - 2 * GRAIN, usize::MAX));
+        assert!(!holds_any_with(match_tail, usize::MAX - 2 * GRAIN, usize::MAX - 1));
     }
 }

@@ -1153,6 +1153,9 @@ extern "system" fn queue_room(lock: usize, slot: usize) {
     if now < QUEUE_SLOTS {
         return;
     }
+    // If Dynamic LPT deferred worker start events for the current wave, flush
+    // them now so workers wake and drain the ring instead of waiting forever.
+    crate::subrender::flush_pending_wakes();
     let began = std::time::Instant::now();
     let mut turns = 0u32;
     while queued() >= QUEUE_SLOTS {
@@ -1196,11 +1199,32 @@ fn queue_room_stub(lock_in_rdi: bool, slot_in_r14: bool) -> Vec<u8> {
     s
 }
 
+/// Resolves whether the legacy `VICTORYX_LIGHTING_FIRST` ring-head swapper
+/// should run in [`queue_room`]:
+/// - `1`/`on`/`true`/`yes` forces it on;
+/// - `0`/`off`/`false`/`no` forces it off;
+/// - unset automatically defers (`false`) when `subrender` Dynamic LPT or
+///   parallel phase splits are installed (avoiding out-of-order ring swaps
+///   behind LPT / 4-way Lighting split), and otherwise auto-enables on CPUs
+///   with `>= 12` physical cores.
+fn resolve_lighting_first(
+    setting: Option<&str>,
+    physical_cores: Option<usize>,
+    subrender_lpt_active: bool,
+) -> bool {
+    match setting.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ if subrender_lpt_active => false,
+        _ => physical_cores.is_some_and(|n| n >= LIGHTING_FIRST_MIN_CORES),
+    }
+}
+
 /// Hooks the title's parallel render-phase ring full checks so a full ring
-/// waits for room (`VICTORYX_PHASE_QUEUE_WAIT=0` disables) and promotes
-/// lighting to the ring head on CPUs with `>= 12` physical cores
-/// (`VICTORYX_LIGHTING_FIRST=1` forces on, `=0` forces off).
-/// Call before the title runs.
+/// waits for room (`VICTORYX_PHASE_QUEUE_WAIT=0` disables) and, when `subrender`
+/// Dynamic LPT / splits are not active, promotes lighting to the ring head on
+/// CPUs with `>= 12` physical cores (`VICTORYX_LIGHTING_FIRST=1` forces on,
+/// `=0` forces off). Call before the title runs.
 pub fn phase_queue_room(blake3_hex: &str, base: usize) {
     if std::env::var("VICTORYX_PHASE_QUEUE_WAIT").is_ok_and(|v| v.trim() == "0") {
         tracing::info!(
@@ -1222,16 +1246,18 @@ pub fn phase_queue_room(blake3_hex: &str, base: usize) {
         .and_then(|h| h.command_chunks)
         .map_or(0, |c| base + c.spare);
     let cores = vx_hle::modules::placement::physical_core_count();
-    let lighting_first = match std::env::var("VICTORYX_LIGHTING_FIRST").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => cores.is_some_and(|n| n >= LIGHTING_FIRST_MIN_CORES),
-    };
+    let subrender_lpt = crate::subrender::lpt_or_splits_active();
+    let lighting_first = resolve_lighting_first(
+        std::env::var("VICTORYX_LIGHTING_FIRST").ok().as_deref(),
+        cores,
+        subrender_lpt,
+    );
     tracing::info!(
         on = lighting_first,
+        subrender_lpt,
         physical_cores = cores,
         min_cores = LIGHTING_FIRST_MIN_CORES,
-        "render phases: the frame's lighting job is taken first (auto on >= {LIGHTING_FIRST_MIN_CORES} cores; VICTORYX_LIGHTING_FIRST=0|1 overrides)"
+        "render phases: legacy lighting-first ring swap (auto off when subrender LPT/splits active, else >= {LIGHTING_FIRST_MIN_CORES} cores; VICTORYX_LIGHTING_FIRST=0|1 overrides)"
     );
     let _ = QUEUE_ROOM.set(QueueRoom {
         queued: base + j.queued,
@@ -3137,7 +3163,29 @@ pub fn job_futex(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{job_futex_asked, map_upscaler_mode, turn_limit_kept};
+    use super::{job_futex_asked, map_upscaler_mode, resolve_lighting_first, turn_limit_kept};
+
+    #[test]
+    fn lighting_first_defers_to_subrender_lpt_unless_explicitly_forced() {
+        // When subrender LPT/splits are active, auto mode suppresses the legacy ring swapper
+        // even on >= 12 physical cores so LPT wave order and split parts are never disturbed.
+        assert!(!resolve_lighting_first(None, Some(16), true));
+        assert!(!resolve_lighting_first(None, Some(12), true));
+        assert!(!resolve_lighting_first(None, Some(8), true));
+
+        // When subrender LPT/splits are inactive, legacy >= 12-core threshold applies.
+        assert!(!resolve_lighting_first(None, None, false));
+        assert!(!resolve_lighting_first(None, Some(8), false));
+        assert!(!resolve_lighting_first(None, Some(11), false));
+        assert!(resolve_lighting_first(None, Some(12), false));
+        assert!(resolve_lighting_first(None, Some(16), false));
+
+        // Explicit overrides always win.
+        assert!(resolve_lighting_first(Some("1"), Some(8), true));
+        assert!(resolve_lighting_first(Some(" true "), Some(6), true));
+        assert!(!resolve_lighting_first(Some("0"), Some(16), false));
+        assert!(!resolve_lighting_first(Some("off"), Some(16), false));
+    }
 
     #[test]
     fn turn_limit_and_job_futex_switches_parse_consistently() {
