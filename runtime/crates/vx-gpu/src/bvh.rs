@@ -42,6 +42,28 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     crate::host::read_into(at as *const u8, bytes).then_some(v)
 }
 
+/// Pure computation of a packed index buffer's byte length from its two header dwords
+/// (`d0`, `d1`) and optional block records slice (`16 * blocks.min(4096)` bytes).
+#[inline]
+fn packed_indices_from_bytes(d0: u32, d1: u32, records: Option<&[u8]>) -> u64 {
+    let blocks = u64::from(d0 & 0x1FFFF);
+    let triangles = 12 + 16 * blocks;
+    let indices = triangles + 4 * u64::from(d1);
+    let furthest = match records {
+        Some(recs) if !recs.is_empty() => {
+            let mut max_off = 0u64;
+            for r in recs.chunks_exact(16) {
+                let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+                let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
+                max_off = max_off.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
+            }
+            max_off
+        }
+        _ => 0x1FFFF,
+    };
+    indices + 2 * furthest + 256 + 4
+}
+
 /// The bytes of an index buffer in the console's packed format (DXGI
 /// format 53 in a geometry description), at `ib`, as the builder's
 /// triangle loaders read it (`ReloadTriangles.ll`, `LoadTriangles.ll`): a
@@ -56,24 +78,33 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    let Some([d0, d1]) = read::<[u32; 2]>(ib) else {
         return 0;
     };
-    let blocks = u64::from(d0 & 0x1FFFF);
-    let triangles = 12 + 16 * blocks;
-    let indices = triangles + 4 * u64::from(d1);
-    let mut furthest = 0u64;
-    let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
-    if !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        for r in records.chunks_exact(16) {
-            let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
-            let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-            furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
-        }
-    } else {
-        furthest = 0x1FFFF;
+    let rec_len = (u64::from(d0 & 0x1FFFF).min(4096) * 16) as usize;
+    if rec_len == 0 {
+        return packed_indices_from_bytes(d0, d1, None);
     }
-    indices + 2 * furthest + 256 + 4
+    // Avoid per-call heap allocation (~91 calls/frame): stack buffer handles
+    // <= 256 blocks (the common case), TLS buffer handles 257..=4096 blocks.
+    if rec_len <= 4096 {
+        let mut stack = [0u8; 4096];
+        let slice = &mut stack[..rec_len];
+        let ok = crate::host::read_into((ib + 12) as *const u8, slice);
+        return packed_indices_from_bytes(d0, d1, ok.then_some(slice));
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < rec_len {
+            buf.resize(rec_len, 0);
+        }
+        let slice = &mut buf[..rec_len];
+        let ok = crate::host::read_into((ib + 12) as *const u8, slice);
+        packed_indices_from_bytes(d0, d1, ok.then_some(slice))
+    })
 }
 
 /// The address a view of a ray-tracing structure names, for a shader that takes it as
@@ -193,10 +224,33 @@ fn arena_entry(slot: u64) -> Option<(u64, u64)> {
     Some((arena, entry))
 }
 
+/// Combined arena ownership + handed-out size query in a single arena/vtable read:
+/// returns `Some(size)` if `at` lies in the title's structure arena's block (where `size`
+/// is 0 if not handed out), or `None` if `at` is outside the arena or no arena exists.
+/// Takes a lock of the title's: call with no lock of the layer held.
+pub(crate) fn arena_range(at: u64) -> Option<u64> {
+    let global = ARENA.load(Ordering::Acquire) as u64;
+    let arena = read::<u64>(global).filter(|&a| a != 0)?;
+    let vtable = read::<u64>(arena).filter(|&v| v != 0)?;
+    let owns_entry = read::<u64>(vtable + 0xC0).filter(|&f| f != 0)?;
+    // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
+    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(owns_entry as usize) };
+    if owns(arena, at) == 0 {
+        return None;
+    }
+    let Some(size_entry) = read::<u64>(vtable + 0x48).filter(|&f| f != 0) else {
+        return Some(0);
+    };
+    // SAFETY: the title's allocator's size entry, called as the title calls it.
+    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(size_entry as usize) };
+    Some(size(arena, at))
+}
+
 /// The size of the range the title's structure arena handed out at `at` (on its 256 bytes), 0
 /// for an address it did not hand out or without an arena. By the allocator's own size entry
 /// (its vtable's +0x48, (this, address)), which takes a lock of the title's: call it with no
 /// lock of the layer held.
+#[allow(dead_code)]
 pub(crate) fn handed_out(at: u64) -> u64 {
     let Some((arena, entry)) = arena_entry(0x48) else { return 0 };
     // SAFETY: the title's allocator's size entry, called as the title calls it.
@@ -207,6 +261,7 @@ pub(crate) fn handed_out(at: u64) -> u64 {
 /// Whether `at` lies in the title's structure arena's block (its vtable's +0xC0, (this,
 /// address), what `xmem_free_bvh` asks); false without an arena. A title lock, as
 /// [`handed_out`].
+#[allow(dead_code)]
 pub(crate) fn in_arena(at: u64) -> bool {
     let Some((arena, entry)) = arena_entry(0xC0) else { return false };
     // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
@@ -315,4 +370,68 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
         ms(walks.iter().map(|w| w.2).sum()),
         if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
     );
+}
+
+#[cfg(test)]
+mod packed_indices_tests {
+    use super::packed_indices_from_bytes;
+
+    #[test]
+    fn packed_indices_matches_reference_formula() {
+        // 3 blocks, 100 triangles; block 2 has bit 14 set in d0 (+0x10000) and 0x0042 in d1.
+        let mut recs = vec![0u8; 3 * 16];
+        recs[0..4].copy_from_slice(&0u32.to_le_bytes());
+        recs[4..8].copy_from_slice(&0x0100u32.to_le_bytes());
+        recs[16..20].copy_from_slice(&0u32.to_le_bytes());
+        recs[20..24].copy_from_slice(&0x0300u32.to_le_bytes());
+        recs[32..36].copy_from_slice(&(1u32 << 14).to_le_bytes());
+        recs[36..40].copy_from_slice(&0x0042u32.to_le_bytes());
+
+        let got = packed_indices_from_bytes(3, 100, Some(&recs));
+        let expected = (12 + 16 * 3 + 4 * 100) + 2 * 0x1_0042 + 256 + 4;
+        assert_eq!(got, expected);
+
+        // Fallback when block records are missing/unreadable uses worst-case 0x1FFFF.
+        let fallback = packed_indices_from_bytes(3, 100, None);
+        let expected_fb = (12 + 16 * 3 + 4 * 100) + 2 * 0x1_FFFF + 256 + 4;
+        assert_eq!(fallback, expected_fb);
+        assert_eq!(packed_indices_from_bytes(0, 10, None), (12 + 40) + 2 * 0x1_FFFF + 256 + 4);
+    }
+
+    #[test]
+    #[ignore = "CPU microbenchmark: stack buffer vs per-call Vec alloc in packed_indices; run in --release --ignored --nocapture"]
+    fn benchmark_packed_indices_stack_vs_heap() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const BLOCKS: usize = 64;
+        let mut src = vec![0u8; BLOCKS * 16];
+        for i in 0..BLOCKS {
+            src[i * 16 + 4..i * 16 + 8].copy_from_slice(&((i as u32) * 19).to_le_bytes());
+        }
+        const CALLS: usize = 200_000;
+        let t0 = Instant::now();
+        let mut acc_heap = 0u64;
+        for _ in 0..CALLS {
+            let mut recs = vec![0u8; BLOCKS * 16];
+            recs.copy_from_slice(&src);
+            acc_heap = acc_heap.wrapping_add(packed_indices_from_bytes(BLOCKS as u32, 2000, Some(&recs)));
+        }
+        let heap_us = t0.elapsed().as_secs_f64() * 1e6;
+
+        let t1 = Instant::now();
+        let mut acc_stack = 0u64;
+        for _ in 0..CALLS {
+            let mut stack = [0u8; 4096];
+            let slice = &mut stack[..BLOCKS * 16];
+            slice.copy_from_slice(&src);
+            acc_stack = acc_stack.wrapping_add(packed_indices_from_bytes(BLOCKS as u32, 2000, Some(slice)));
+        }
+        let stack_us = t1.elapsed().as_secs_f64() * 1e6;
+        assert_eq!(black_box(acc_heap), black_box(acc_stack));
+        eprintln!(
+            "bvh::packed_indices ({BLOCKS} blocks x {CALLS} calls): heap_vec={heap_us:.1} us | stack_buf={stack_us:.1} us | speedup={:.2}x",
+            heap_us / stack_us.max(1e-6)
+        );
+    }
 }
