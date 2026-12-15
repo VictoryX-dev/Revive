@@ -199,6 +199,14 @@ which licence. Nothing listed here is presented as ReVIve's own.
 | **AMD FidelityFX SDK**, https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK | MIT (API); AMD's licence (DLLs) | The API larp calls; the signed DLLs ship only in release packages. |
 | Rust crates | see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | Dependencies of the runtime and the launcher. |
 
+## Ideas from victory-bogdy
+
+- **Project:** VIctory Bogdy, https://github.com/ByBogdy/victory-bogdy, V2.4.0,
+  GPL-3.0-or-later.
+- **Taken:** the narrower last search of a texture heap
+  (`runtime/crates/vx-gpu/d3d12ma/D3D12MemAlloc.cpp`) and the optional priority
+  switches of the list translators (`runtime/crates/vx-gpu/src/list/thin.rs`).
+
 ## AI-assisted engineering
 
 ReVIve is developed with substantial AI assistance. AI coding assistants wrote

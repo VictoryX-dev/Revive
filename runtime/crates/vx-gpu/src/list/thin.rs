@@ -670,12 +670,40 @@ fn duplicate_current_thread_handle() -> usize {
     0
 }
 
-#[cfg(windows)]
+/// `THREAD_PRIORITY_ABOVE_NORMAL`, `THREAD_PRIORITY_HIGHEST`.
+const ABOVE_NORMAL: i32 = 1;
+const HIGHEST: i32 = 2;
+
+/// The level of [`PriorityMode::Demand`]'s boost, from `VICTORYX_THIN_BOOST`.
+fn boost_level_for(asked: Option<&str>) -> i32 {
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("2" | "highest") => HIGHEST,
+        _ => ABOVE_NORMAL,
+    }
+}
+
+/// The priority a translator has while a submission waits for what it
+/// translates (`VICTORYX_THIN_BOOST`): above normal, which the title's own
+/// threads can have too, or with `highest` ahead of them. After
+/// `ByBogdy/victory-bogdy` V2.4 (`BOGDY_THIN_BOOST`, GPL-3.0-or-later).
+fn boost_level() -> i32 {
+    static LEVEL: OnceLock<i32> = OnceLock::new();
+    *LEVEL.get_or_init(|| boost_level_for(std::env::var("VICTORYX_THIN_BOOST").ok().as_deref()))
+}
+
+/// The demand boost ([`boost_level`]) of a translator, or normal again.
+fn set_demand_priority_os(handle: usize, is_self: bool, boosted: bool) -> bool {
+    set_thread_level_os(handle, is_self, if boosted { boost_level() } else { 0 })
+}
+
 fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> bool {
+    set_thread_level_os(handle, is_self, if above_normal { ABOVE_NORMAL } else { 0 })
+}
+
+#[cfg(windows)]
+fn set_thread_level_os(handle: usize, is_self: bool, level: i32) -> bool {
     use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
-    };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
     let target: HANDLE = if handle != 0 {
         handle as HANDLE
     } else if is_self {
@@ -684,13 +712,12 @@ fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> b
     } else {
         return false;
     };
-    let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
     // SAFETY: `target` is either this thread's pseudo-handle or a live worker handle.
     unsafe { SetThreadPriority(target, level) != 0 }
 }
 
 #[cfg(not(windows))]
-fn set_thread_priority_os(_handle: usize, _is_self: bool, _above_normal: bool) -> bool {
+fn set_thread_level_os(_handle: usize, _is_self: bool, _level: i32) -> bool {
     false
 }
 
@@ -742,7 +769,7 @@ impl WorkerSlot {
     }
 
     fn boost_if_epoch(&self, ep: u64, is_self: bool) -> bool {
-        self.boost_if_epoch_with(ep, is_self, set_thread_priority_os)
+        self.boost_if_epoch_with(ep, is_self, set_demand_priority_os)
     }
 
     fn boost_if_epoch_with(
@@ -1603,12 +1630,53 @@ thread_local! {
 
 /// A rewrite of a global table under way on this thread (not `Send`: the locks
 /// it takes are the thread's).
-pub(crate) struct Rewriting(std::marker::PhantomData<*const ()>);
+pub(crate) struct Rewriting {
+    _thread: std::marker::PhantomData<*const ()>,
+    /// Dropped once the locks are ([`Drop::drop`] runs before the fields').
+    _raised: Option<Raised>,
+}
+
+/// This thread of the title's at the highest normal priority
+/// (`VICTORYX_THIN_REWRITE_BOOST=1`), at its own again when dropped: while it
+/// holds a global table's locks, every draw being translated that reads the
+/// table waits for it. After `ByBogdy/victory-bogdy` V2.4
+/// (`BOGDY_THIN_REWRITE_BOOST`, GPL-3.0-or-later).
+struct Raised(i32);
+
+impl Raised {
+    #[cfg(windows)]
+    fn begin() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| {
+            std::env::var("VICTORYX_THIN_REWRITE_BOOST")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+        }) {
+            return None;
+        }
+        // SAFETY: this thread's pseudo-handle, used at once.
+        let was = unsafe { GetThreadPriority(GetCurrentThread()) };
+        // Only up, and only from a level a title's thread has: not an idle or
+        // a time critical one, nor the value that says the query failed.
+        ((-2..HIGHEST).contains(&was) && set_thread_level_os(0, true, HIGHEST)).then_some(Raised(was))
+    }
+
+    #[cfg(not(windows))]
+    fn begin() -> Option<Self> {
+        None
+    }
+}
+
+impl Drop for Raised {
+    fn drop(&mut self) {
+        set_thread_level_os(0, true, self.0);
+    }
+}
 
 impl Rewriting {
     fn begin() -> Self {
         REWRITING.set(true);
-        Rewriting(std::marker::PhantomData)
+        Rewriting { _thread: std::marker::PhantomData, _raised: Raised::begin() }
     }
 }
 
@@ -2659,6 +2727,16 @@ const MINE: [(usize, *const ()); 56] = [
 #[cfg(test)]
 mod pool_tests {
     use super::*;
+
+    #[test]
+    fn the_boost_goes_past_above_normal_only_when_asked() {
+        for asked in [None, Some(""), Some("1"), Some("above"), Some("time critical")] {
+            assert_eq!(boost_level_for(asked), ABOVE_NORMAL, "{asked:?}");
+        }
+        for asked in ["2", "highest", " Highest "] {
+            assert_eq!(boost_level_for(Some(asked)), HIGHEST, "{asked:?}");
+        }
+    }
 
     #[test]
     fn the_pool_keeps_at_most_its_bytes() {

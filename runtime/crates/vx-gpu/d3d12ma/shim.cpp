@@ -22,6 +22,8 @@
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
+#include <atomic>
+#include <vector>
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
@@ -38,8 +40,64 @@ static D3D12_HEAP_FLAGS holds(int target) {
 }
 
 // The allocator and its pools of heaps of `block` bytes.
-extern "C" HRESULT vx_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
+namespace D3D12MA {
+// D3D12MemAlloc.cpp: the last search of a heap leaves out the lists that cannot hold the allocation.
+extern std::atomic<bool> g_VxNarrowSearch;
+}
+
+// For a test of ours: the same `steps` random allocations and frees on two virtual blocks (no device), one
+// with the narrowed search and one without. The first step that differs, or -1.
+extern "C" INT64 vx_d3d12ma_search_differs(UINT64 seed, UINT32 steps) {
+    D3D12MA::VIRTUAL_BLOCK_DESC desc = {};
+    desc.Size = 64ull << 20;
+    D3D12MA::VirtualBlock* blocks[2] = {};
+    for (D3D12MA::VirtualBlock*& block : blocks)
+        if (FAILED(D3D12MA::CreateVirtualBlock(&desc, &block))) return 0;
+    std::vector<D3D12MA::VirtualAllocation> live[2];
+    auto random = [&seed] {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        return seed;
+    };
+    const bool was = D3D12MA::g_VxNarrowSearch.load();
+    INT64 differs = -1;
+    for (UINT32 step = 0; step < steps && differs < 0; ++step) {
+        const UINT64 kind = random(), size = random(), align = random();
+        // About three allocations to two frees, so that the blocks fill up and fragment.
+        if (kind % 5 < 2 && !live[0].empty()) {
+            const size_t at = size % live[0].size();
+            for (int i = 0; i < 2; ++i) {
+                blocks[i]->FreeAllocation(live[i][at]);
+                live[i][at] = live[i].back();
+                live[i].pop_back();
+            }
+            continue;
+        }
+        D3D12MA::VIRTUAL_ALLOCATION_DESC want = {};
+        want.Size = (1 + size % (size % 7 == 0 ? 1024 : 64)) << 12;
+        want.Alignment = align % 3 == 0 ? 65536 : 4096;
+        UINT64 offsets[2] = {};
+        HRESULT results[2] = {};
+        for (int i = 0; i < 2; ++i) {
+            D3D12MA::g_VxNarrowSearch.store(i == 0);
+            D3D12MA::VirtualAllocation made = {};
+            results[i] = blocks[i]->Allocate(&want, &made, &offsets[i]);
+            if (SUCCEEDED(results[i])) live[i].push_back(made);
+        }
+        if (results[0] != results[1] || offsets[0] != offsets[1]) differs = step;
+    }
+    D3D12MA::g_VxNarrowSearch.store(was);
+    for (D3D12MA::VirtualBlock* block : blocks) {
+        block->Clear();
+        block->Release();
+    }
+    return differs;
+}
+
+extern "C" HRESULT vx_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, int narrow, Heaps** heaps) {
     *heaps = nullptr;
+    D3D12MA::g_VxNarrowSearch.store(narrow != 0);
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
     desc.pAdapter = adapter;
