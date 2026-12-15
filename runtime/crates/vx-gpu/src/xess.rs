@@ -168,18 +168,19 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     }
 }
 
+static ANSWER: OnceLock<Result<String, String>> = OnceLock::new();
+
 /// Loads `libxess.dll` once the host D3D12 device exists and probes context creation.
 pub fn prepare() -> Result<String, String> {
-    static ANSWER: OnceLock<Result<String, String>> = OnceLock::new();
     if ANSWER.get().is_none() && crate::host::host().is_none() {
         return Err("no host D3D12 device yet".to_owned());
     }
     ANSWER.get_or_init(load).clone()
 }
 
-/// True when `libxess.dll` is loaded and accepted the host device.
+/// True when [`prepare`] has loaded `libxess.dll` and accepted the host device.
 pub fn ready() -> bool {
-    prepare().is_ok()
+    ANSWER.get().is_some_and(Result::is_ok)
 }
 
 /// True if `libxess.dll` was already loaded (never triggers loading).
@@ -658,5 +659,34 @@ mod tests {
             init_flags(FFX_HDR | FFX_DISPLAY_RESOLUTION_MV | FFX_MV_JITTERED, false),
             HIGH_RES_MV | JITTERED_MV | ENABLE_AUTOEXPOSURE
         );
+    }
+
+    #[test]
+    fn ready_before_prepare_leaves_host_uninitialized() {
+        const CHILD: &str = "VICTORYX_XESS_READY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(!ready());
+            assert!(super::ANSWER.get().is_none(), "ready() must not populate ANSWER");
+            assert!(
+                crate::host::host_if_initialized().is_none(),
+                "ready() before prepare() created the host device"
+            );
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                "xess::tests::ready_before_prepare_leaves_host_uninitialized",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success() && said.contains("1 passed;"), "{said}");
     }
 }
