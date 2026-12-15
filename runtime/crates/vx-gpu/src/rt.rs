@@ -1384,7 +1384,7 @@ mod generation_tests {
             access.recheck_scratch(dest, gpu, range, 1024)?;
             Some(v.record_on(1024, true, 3))
         };
-        assert!(prepare(super::title_scratch(0, &[], 256).map(|(g, r, _)| (g, r))).is_none());
+        assert!(prepare(super::title_scratch(0, &[], 256)).is_none());
         assert!(prepare(super::checked_title_scratch(0x1001, 1024, 256)).is_none());
         assert!(prepare(super::checked_title_scratch(0x1000, 512, 256)).is_none());
         assert!(!COPY_ACCESS.lock().unwrap().contains_key(&dest));
@@ -1732,6 +1732,19 @@ struct Displaced {
 // objects and `Send + Sync` smart pointers.
 unsafe impl Send for Displaced {}
 
+/// Retires a displaced entry behind both the recording command list (`l.hold`)
+/// and any already-submitted GPU work (`retire_release` when the list resets or
+/// cancels without running).
+struct RetireOnDrop(Option<Displaced>);
+
+impl Drop for RetireOnDrop {
+    fn drop(&mut self) {
+        if let Some(old) = self.0.take() {
+            crate::host::retire_release(0, old);
+        }
+    }
+}
+
 /// Takes the structure versions mapped at `at` out, capturing any shown heap-slot entries
 /// for retirement strictly outside both `MAP` and `HEAP_SLOTS`.
 fn gone(m: &mut Structures, at: u64) -> Option<Displaced> {
@@ -1740,7 +1753,7 @@ fn gone(m: &mut Structures, at: u64) -> Option<Displaced> {
         BOTTOMS.fetch_add(1, Ordering::Release);
     }
     let mut shown = Vec::new();
-    if versions.submitted.as_ref().is_some_and(|g| g.top) {
+    if versions.readers().any(|g| g.top) {
         unshow(at, &mut shown);
     }
     Some(Displaced { versions, _shown: shown })
@@ -1767,22 +1780,38 @@ fn current(at: u64) -> Option<Arc<Generation>> {
 
 /// A placement or copy can fail after consulting the title or driver.
 /// Only invalidate the allocation we sized against, never a concurrent replacement.
+fn take_previous(at: u64, previous: Option<&Arc<Generation>>) -> Option<Displaced> {
+    let previous = previous?;
+    let mut guard = map();
+    let m = guard.as_mut()?;
+    if m.get(&at).is_none_or(|s| s.build != previous.build) {
+        return None;
+    }
+    gone(m, at)
+}
+
 fn discard_previous(at: u64, previous: Option<&Arc<Generation>>) {
-    let Some(previous) = previous else { return };
-    let old = {
-        let mut guard = map();
-        let Some(m) = guard.as_mut() else { return };
-        if m.get(&at).is_none_or(|s| s.build != previous.build) {
-            return;
-        }
-        gone(m, at)
-    };
+    let old = take_previous(at, previous);
     ended(at, old);
+}
+
+/// Like [`discard_previous`], additionally holding any displaced entry on `l` until list
+/// reset so it cannot drop immediately when the GPU is momentarily idle during recording.
+fn discard_previous_on(l: &HostList, at: u64, previous: Option<&Arc<Generation>>) {
+    let old = take_previous(at, previous);
+    ended_on(l, at, old);
 }
 
 fn discard(at: u64) {
     let old = map().as_mut().and_then(|m| gone(m, at));
     ended(at, old);
+}
+
+/// Like [`discard`], holding any displaced entry on `l` until list reset and retiring it
+/// behind in-flight submissions on drop.
+fn discard_on(l: &HostList, at: u64) {
+    let old = map().as_mut().and_then(|m| gone(m, at));
+    ended_on(l, at, old);
 }
 
 /// A batch is captured by a list's submission step, not by `MAP`. Clearing
@@ -2347,6 +2376,17 @@ fn ended(_at: u64, gone: Option<Displaced>) {
     }
     if let Some(old) = gone {
         crate::host::retire_release(0, old);
+    }
+}
+
+fn ended_on(l: &HostList, _at: u64, gone: Option<Displaced>) {
+    #[cfg(feature = "diagnostics")]
+    {
+        with(&MADE, |m| m.remove(&_at));
+        with(&TOPS, |m| m.remove(&_at));
+    }
+    if let Some(old) = gone {
+        l.hold(Box::new(RetireOnDrop(Some(old))));
     }
 }
 
@@ -3006,6 +3046,9 @@ fn drain_rehydrate_compactions(l4: &ID3D12GraphicsCommandList4, l: &HostList) {
         let Some(new_lease) = Lease::take_in(target_len, false).map(Arc::new) else {
             continue;
         };
+        if publish.is_empty() {
+            l.flush_pending_barriers();
+        }
         // SAFETY: `entry.src_gpu` finished building on an earlier GPU fence (guaranteed by
         // `CompactReady::drop`); `new_lease.gpu` is a brand-new disjoint range in persistent `SLABS`;
         // both resources and leases are held on `l` until list reset.
@@ -3865,10 +3908,10 @@ struct Job {
     /// Where this build's output lives ([`Placement::Block`] for title-allocated builds that fit
     /// their arena range; [`Placement::Slab`] for rehydrates and oversized BLASes).
     placement: Placement,
-    /// A build's: its range of the title's scratch buffer, the host address, the bytes,
-    /// and the backing host resource ([`title_scratch`]). `None` for a rehydrate's: the
-    /// title gives a rehydrate no scratch, and the layer's own is used.
-    scratch: Option<(u64, u64, ID3D12Resource)>,
+    /// A build's: its range of the title's scratch buffer, the host address and the bytes
+    /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
+    /// and the layer's own is used.
+    scratch: Option<(u64, u64)>,
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
@@ -3987,10 +4030,10 @@ fn checked_title_scratch(gpu: u64, range: u64, need: u64) -> Option<(u64, u64)> 
 /// The scratch the title gave the build: its address `at` in the
 /// title's scratch buffer (`rt_BuildBvhBatch_dup` hands each build of a batch the next range
 /// of it, on 256 bytes, of the size its prebuild returned, the host's), as the host address
-/// of the buffer's copy, the bytes to the next build's range in the same call (`sorted`, the
-/// call's sorted scratch addresses) or to the buffer's end, and its backing resource.
+/// of the buffer's copy and the bytes to the next build's range in the same call (`sorted`,
+/// the call's sorted scratch addresses) or to the buffer's end.
 /// Refused, counted, when missing, unowned, misaligned or too short.
-fn title_scratch(at: u64, sorted: &[u64], need: u64) -> Option<(u64, u64, ID3D12Resource)> {
+fn title_scratch(at: u64, sorted: &[u64], need: u64) -> Option<(u64, u64)> {
     if at == 0 {
         C[C_SCRATCH_NONE].fetch_add(1, Ordering::Relaxed);
         return None;
@@ -4009,9 +4052,8 @@ fn title_scratch(at: u64, sorted: &[u64], need: u64) -> Option<(u64, u64, ID3D12
     let left = copy.left(at);
     let range = scratch_range(sorted, at, left);
     let (gpu, range) = checked_title_scratch(copy.gpu(at), range, need)?;
-    let buffer = copy.buffer.clone();
     COPIES.with(|c| c.borrow_mut().push((copy, at, range)));
-    Some((gpu, range, buffer))
+    Some((gpu, range))
 }
 
 /// Decodes a single 16-byte post-build info header `[count, pad, ptr_lo, ptr_hi]` into
@@ -4221,7 +4263,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     }
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
-            discard_previous(dest, previous.as_ref());
+            discard_previous_on(l, dest, previous.as_ref());
             return;
         };
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
@@ -4250,12 +4292,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             let Some(src) = m.get(&source).filter(|s| s.build == from.build) else {
                 C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 drop(guard);
-                discard_previous(dest, previous.as_ref());
+                discard_previous_on(l, dest, previous.as_ref());
                 return;
             };
             if compact.is_some() && src.compacted_size() != compact {
                 drop(guard);
-                discard_previous(dest, previous.as_ref());
+                discard_previous_on(l, dest, previous.as_ref());
                 return;
             }
             if !access.copy(source, src, dest) {
@@ -4912,7 +4954,7 @@ fn place_transforms(l: &HostList, jobs: &mut Vec<Job>) {
             if j.transforms.is_empty() {
                 return true;
             }
-            discard(j.dest);
+            discard_on(l, j.dest);
             false
         });
         return;
@@ -5184,16 +5226,20 @@ struct InstanceBatch {
 #[derive(Debug, PartialEq, Eq)]
 enum InstanceWait {
     None,
-    First,
+    PriorWork,
     SameArray,
 }
 
 impl InstanceBatch {
-    fn push(&mut self, at: u64) -> (bool, InstanceWait) {
+    /// Returns `(first_dispatch, wait)` for an `INSTANCES` dispatch writing pool offset `at`.
+    /// When `already_ordered` is `false` (no global UAV barrier ran earlier in this call),
+    /// the first dispatch requests [`InstanceWait::PriorWork`] to order prior title compute
+    /// writes to the instance descriptor buffer and pool.
+    fn push(&mut self, at: u64, already_ordered: bool) -> (bool, InstanceWait) {
         let first = self.arrays.is_empty();
         if first {
             self.arrays.push(at);
-            return (true, InstanceWait::First);
+            return (true, if already_ordered { InstanceWait::None } else { InstanceWait::PriorWork });
         }
         if self.arrays.contains(&at) {
             self.arrays.clear();
@@ -5206,15 +5252,14 @@ impl InstanceBatch {
 }
 
 /// A build of [`record_jobs`] whose allocations are made, waiting to be published into
-/// [`MAP`] with the others of its batch ([`publish_builds`]; ported from `skuza-oss/vodka`
-/// `24c529a`, GPL-3.0-or-later).
+/// [`MAP`] with the others of its batch ([`publish_builds`]).
 struct AcceptedBuild<'p> {
     k: usize,
     dest: u64,
     /// The build of the generation it was sized against (`None`: none stood).
     previous: Option<u64>,
-    /// The title's scratch `(gpu_va, resource)`; `None`: a range of the layer's, placed at publication.
-    title_scratch: Option<(u64, ID3D12Resource)>,
+    /// The title's scratch GPU VA; `None`: a range of the layer's, placed at publication.
+    title_scratch: Option<u64>,
     need: u64,
     post: Option<&'p Arc<PostBuild>>,
     keep_whole: bool,
@@ -5232,10 +5277,9 @@ struct PublishedInto<'a> {
     list: u64,
     writes: &'a mut Vec<(usize, Arc<Range>)>,
     scratch_len: &'a mut u64,
-    scratch_at: &'a mut Vec<Result<(u64, ID3D12Resource), u64>>,
+    scratch_at: &'a mut Vec<Result<u64, u64>>,
     build_spans: &'a mut Vec<(u64, u64, ID3D12Resource)>,
     dest_resources: &'a mut smallvec::SmallVec<[ID3D12Resource; 8]>,
-    title_scratch_resources: &'a mut smallvec::SmallVec<[ID3D12Resource; 4]>,
     rehydrate_compacts: &'a mut Vec<PendingCompact>,
     slots: &'a mut u32,
     recording: &'a mut Recordings,
@@ -5288,11 +5332,8 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
                 into.writes.push((b.k, r.clone()));
             }
             match b.title_scratch.take() {
-                Some((at, res)) => {
-                    if !into.title_scratch_resources.iter().any(|r| r.as_raw() == res.as_raw()) {
-                        into.title_scratch_resources.push(res.clone());
-                    }
-                    into.scratch_at.push(Ok((at, res)));
+                Some(at) => {
+                    into.scratch_at.push(Ok(at));
                 }
                 None => {
                     let at = *into.scratch_len;
@@ -5395,9 +5436,8 @@ fn record_jobs(
     }
     let amd = host_is_amd();
     // Collect unique UAV-capable input `Shadow` buffers read by this batch's passes/builds.
-    // Checking the cached `host_shape()` avoids any COM calls and lets us emit targeted UAV
-    // barriers BEFORE `DECODE`/`POSITIONS`/`INSTANCES` and AFTER builds (preventing both RAW
-    // and WAR hazards on compute-written inputs while eliminating full-GPU NULL UAV drains).
+    // Used to emit targeted post-build WAR barriers when all builds use layer-owned scratch
+    // (title-scratch builds emit a global UAV barrier via `build_barriers`).
     let mut uav_inputs: smallvec::SmallVec<[&ID3D12Resource; 8]> = smallvec::SmallVec::new();
     let mut uav_seen: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
     for (copy, _, _) in copies {
@@ -5471,7 +5511,7 @@ fn record_jobs(
             if (!in_call(j) || j.decodes.is_empty()) && j.positions.is_empty() {
                 return true;
             }
-            discard_previous(j.dest, snapshot[idx].as_ref());
+            discard_previous_on(l, j.dest, snapshot[idx].as_ref());
             access.release(j.dest);
             snapshot[idx] = None;
             false
@@ -5489,10 +5529,13 @@ fn record_jobs(
     }
     let will_decode = jobs.iter().any(|j| j.kept.is_none() && !j.decodes.is_empty());
     let will_positions = out.is_some() && jobs.iter().any(|j| !j.positions.is_empty());
-    // Synchronize UAV-capable title input buffers BEFORE `DECODE`/`POSITIONS` read them.
-    let mut pre_pass_barriered = if !uav_inputs.is_empty() && (will_decode || will_positions) {
-        // SAFETY: open command list; all `Shadow` buffers are held by `copy.refresh` above.
-        unsafe { crate::host::uav_barriers_for(&l.list, uav_inputs.iter().copied()) };
+    // Global UAV barrier before `DECODE`/`POSITIONS`: the decoders read title vertex/index
+    // buffers whose prior compute writes (skinning/deformation) may alias or bypass
+    // per-resource UAV tracking on AMD hardware.
+    let mut pre_pass_barriered = if will_decode || will_positions {
+        l.mark_work();
+        // SAFETY: an open command list; global UAV barrier orders all prior title UAV writes.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
         true
     } else {
         false
@@ -5612,12 +5655,11 @@ fn record_jobs(
     }
     // The builds.
     let mut dest_resources: smallvec::SmallVec<[ID3D12Resource; 8]> = smallvec::SmallVec::new();
-    let mut title_scratch_resources: smallvec::SmallVec<[ID3D12Resource; 4]> = smallvec::SmallVec::new();
     let mut descs: Vec<(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<SizeSlot>)> = Vec::new();
     // Per-build `(result_bytes, scratch_bytes, dest_res)` tracked alongside `descs` for `BuildBatch`.
     let mut build_spans: Vec<(u64, u64, ID3D12Resource)> = Vec::new();
-    // Each build's scratch: the title's `(gpu_va, resource)` or an offset in the layer's buffer.
-    let mut scratch_at: Vec<Result<(u64, ID3D12Resource), u64>> = Vec::new();
+    // Each build's scratch: the title's GPU VA (`Ok`) or an offset in the layer's buffer (`Err`).
+    let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
@@ -5642,7 +5684,6 @@ fn record_jobs(
             scratch_at: &mut scratch_at,
             build_spans: &mut build_spans,
             dest_resources: &mut dest_resources,
-            title_scratch_resources: &mut title_scratch_resources,
             rehydrate_compacts: &mut rehydrate_compacts,
             slots: &mut slots,
             recording: &mut recording,
@@ -5671,10 +5712,10 @@ fn record_jobs(
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
             }
             let need = job.scratch_size(updating);
-            let title_scratch = match &job.scratch {
-                Some((gpu, range, res)) => {
-                    let Some(at) = access.recheck_scratch(job.dest, *gpu, *range, need) else { continue };
-                    Some((at, res.clone()))
+            let title_scratch = match job.scratch {
+                Some((gpu, range)) => {
+                    let Some(at) = access.recheck_scratch(job.dest, gpu, range, need) else { continue };
+                    Some(at)
                 }
                 None => None,
             };
@@ -5682,14 +5723,14 @@ fn record_jobs(
             if job.top {
                 if job.count > 0 && instances.is_none() {
                     Refusal::NoCopy.count();
-                    discard_previous(job.dest, previous.as_ref());
+                    discard_previous_on(l, job.dest, previous.as_ref());
                     access.release(job.dest);
                     continue;
                 }
                 // Even an empty TLAS may be bound before a later nonempty build.
                 job.array = instance_array(job.dest, u64::from(job.count) * 4);
                 if job.array.is_none() {
-                    discard_previous(job.dest, previous.as_ref());
+                    discard_previous_on(l, job.dest, previous.as_ref());
                     access.release(job.dest);
                     continue;
                 }
@@ -5758,19 +5799,19 @@ fn record_jobs(
                 }
             };
             let Some((resource, gpu, lease, span, capacity)) = placed else {
-                discard_previous(job.dest, previous.as_ref());
+                discard_previous_on(l, job.dest, previous.as_ref());
                 access.release(job.dest);
                 continue;
             };
             if updating && !previous.as_ref().is_some_and(|s| s.gpu == gpu) {
-                discard_previous(job.dest, previous.as_ref());
+                discard_previous_on(l, job.dest, previous.as_ref());
                 access.release(job.dest);
                 continue;
             }
             let standing = previous.as_ref().map(|s| s.size);
             let Some(size) = build_write_size(flags, info.ResultDataMaxSizeInBytes, standing, capacity) else {
                 C[C_LARGER].fetch_add(1, Ordering::Relaxed);
-                discard_previous(job.dest, previous.as_ref());
+                discard_previous_on(l, job.dest, previous.as_ref());
                 access.release(job.dest);
                 continue;
             };
@@ -5923,7 +5964,7 @@ fn record_jobs(
         let (source, bias) = job.instances.unwrap();
         let array = job.array.as_ref().unwrap();
         let addresses = table.addresses;
-        let (first, synchronize) = instances_prepared.push(array.at);
+        let (first, synchronize) = instances_prepared.push(array.at, pre_pass_barriered);
         if first {
             ready.copies.instances.bind(l);
             #[cfg(feature = "diagnostics")]
@@ -5933,20 +5974,12 @@ fn record_jobs(
         let out_gpu = table.gpu;
         match synchronize {
             InstanceWait::None => {}
-            InstanceWait::First => {
-                if !pre_pass_barriered && !uav_inputs.is_empty() {
-                    // SAFETY: an open list; input `Shadow` buffers and process-lifetime pool are live.
-                    unsafe {
-                        crate::host::uav_barriers_for(
-                            &l.list,
-                            uav_inputs.iter().copied().chain(std::iter::once(&ready.copies._pool)),
-                        );
-                    }
-                    pre_pass_barriered = true;
-                } else {
-                    // SAFETY: an open list, live pool buffer.
-                    unsafe { l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]) };
-                }
+            InstanceWait::PriorWork => {
+                // Global UAV barrier: the instance pass reads the title's instance
+                // descriptor buffer (`source`), which prior compute shaders may have written.
+                // SAFETY: an open list; global UAV barrier orders prior title work and pool.
+                unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+                pre_pass_barriered = true;
             }
             InstanceWait::SameArray => {
                 // SAFETY: an open list, live pool buffer.
@@ -5982,41 +6015,23 @@ fn record_jobs(
     }
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // Merge `written` (DECODE/POSITIONS/INSTANCES) transitions and targeted pre-build UAV
-    // barriers into ONE `ResourceBarrier` call (zero full-GPU NULL `uav_barrier()` drains!).
-    // All UAV-capable input `Shadow` buffers not already synchronized before `DECODE`/`POSITIONS`/
-    // `INSTANCES` are included here so compute-written vertices/indices are always visible.
+    // Whether any accepted build uses the title's scratch buffer rather than layer scratch.
+    let title_scratch = scratch_at.iter().any(Result::is_ok);
+    // Merge `written` (DECODE/POSITIONS/INSTANCES) transitions and pre-build UAV barriers
+    // into ONE `ResourceBarrier` call.
+    // If a preparation pass started this batch, it already ordered prior title work via a
+    // global UAV barrier. Otherwise emit a global UAV barrier here because direct builds
+    // read title geometry buffers (e.g. compute-skinned vertices) and may use title scratch.
     let mut before: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 16]> = smallvec::SmallVec::new();
-    let mut seen: smallvec::SmallVec<[usize; 16]> = smallvec::SmallVec::new();
-    let mut push_uav = |before: &mut smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 16]>, res: &ID3D12Resource| {
-        let raw = res.as_raw() as usize;
-        if !seen.contains(&raw) {
-            seen.push(raw);
-            before.push(uav_barrier_for(res));
-        }
-    };
+    if !pre_pass_barriered {
+        before.push(uav_barrier());
+    } else if !instances_prepared.arrays.is_empty() && !writes.is_empty() {
+        before.push(uav_barrier_for(&ready.copies._pool));
+    }
     if !written.is_empty() {
-        if !instances_prepared.arrays.is_empty() {
-            push_uav(&mut before, &ready.copies._pool);
-        }
         before.extend(written.iter().map(|w| {
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
-    }
-    if !pre_pass_barriered {
-        for &res in &uav_inputs {
-            push_uav(&mut before, res);
-        }
-    }
-    for res in dest_resources
-        .iter()
-        .chain(title_scratch_resources.iter())
-        .chain(scratch.iter())
-    {
-        push_uav(&mut before, res);
-    }
-    if !writes.is_empty() {
-        push_uav(&mut before, &ready.copies._pool);
     }
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
@@ -6044,23 +6059,23 @@ fn record_jobs(
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
         let mut batch = BuildBatch::default();
-        let mut batch_res: smallvec::SmallVec<[&ID3D12Resource; 8]> = smallvec::SmallVec::new();
-        for (((desc, k, slot), at), (res_bytes, scr_bytes, dest_res)) in
+        let mut batch_res: smallvec::SmallVec<[ID3D12Resource; 8]> = smallvec::SmallVec::new();
+        for (((desc, k, slot), &at), (res_bytes, scr_bytes, dest_res)) in
             descs.iter_mut().zip(&scratch_at).zip(&build_spans)
         {
-            let (scratch_va, scratch_res) = match at {
-                Ok((title, res)) => (*title, Some(res)),
-                Err(offset) => (base + *offset, scratch.as_ref()),
+            let scratch_va = match at {
+                Ok(title) => title,
+                Err(offset) => base + offset,
             };
             desc.ScratchAccelerationStructureData = scratch_va;
             if batch.push(jobs[*k].top, desc.DestAccelerationStructureData, *res_bytes, scratch_va, *scr_bytes) {
-                crate::host::uav_barriers_for(&l.list, batch_res.iter().copied());
+                let barriers = build_barriers(&batch_res, scratch.as_ref(), title_scratch);
+                l4.ResourceBarrier(&barriers);
                 batch_res.clear();
                 C[C_INTER_BUILD_BARRIER].fetch_add(1, Ordering::Relaxed);
             }
-            batch_res.push(dest_res);
-            if let Some(sr) = scratch_res {
-                batch_res.push(sr);
+            if !title_scratch && batch_res.iter().all(|r| r.as_raw() != dest_res.as_raw()) {
+                batch_res.push(dest_res.clone());
             }
             let info = slot.filter(|s| s.query).map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s.index),
@@ -6068,25 +6083,35 @@ fn record_jobs(
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        // Synchronize every resource written or UAV-read by the builds, instance/position passes,
-        // and title scratch buffers before any subsequent title pass on this list reuses them
-        // (prevents both RAW and WAR hazards without a global NULL UAV barrier).
+        // Scoped to the built structures, layer scratch, and auxiliary buffers when all builds
+        // used layer scratch, or global when any build used the title's scratch (so later title
+        // passes cannot overwrite title scratch while a build is still using it).
         // (`post.resource` is transitioned lazily in `give_sizes` only if a GPU copy reads it.)
-        let mut after: smallvec::SmallVec<[&ID3D12Resource; 16]> = smallvec::SmallVec::new();
-        after.extend(dest_resources.iter());
-        after.extend(title_scratch_resources.iter());
-        after.extend(uav_inputs.iter().copied());
-        if !writes.is_empty() || !instances_prepared.arrays.is_empty() {
-            after.push(&ready.copies._pool);
+        let mut after = build_barriers(&dest_resources, scratch.as_ref(), title_scratch);
+        if !title_scratch {
+            let mut seen: smallvec::SmallVec<[*mut core::ffi::c_void; 16]> = smallvec::SmallVec::new();
+            for r in dest_resources.iter().chain(scratch.iter()) {
+                seen.push(r.as_raw());
+            }
+            let mut push_extra = |res: &ID3D12Resource| {
+                let raw = res.as_raw();
+                if !seen.contains(&raw) {
+                    seen.push(raw);
+                    after.push(uav_barrier_for(res));
+                }
+            };
+            for &res in &uav_inputs {
+                push_extra(res);
+            }
+            if !writes.is_empty() || !instances_prepared.arrays.is_empty() {
+                push_extra(&ready.copies._pool);
+            }
+            #[cfg(feature = "diagnostics")]
+            if !instances_prepared.arrays.is_empty() {
+                push_extra(&ready.counts);
+            }
         }
-        #[cfg(feature = "diagnostics")]
-        if !instances_prepared.arrays.is_empty() {
-            after.push(&ready.counts);
-        }
-        if let Some(s) = &scratch {
-            after.push(s);
-        }
-        crate::host::uav_barriers_for(&l.list, after);
+        l4.ResourceBarrier(&after);
     }
     recording.attach(l);
     give_sizes(l, post.as_ref(), &jobs, &descs);
@@ -6566,6 +6591,28 @@ fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resourc
         }
     }
     barriers
+}
+
+/// Scoped UAV barriers for every distinct resource in `resources`, falling back to a single
+/// global UAV barrier when no specific resource is known.
+fn uav_barriers_or_global<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
+    let barriers = scoped_uav_barriers(resources);
+    if barriers.is_empty() { vec![uav_barrier()] } else { barriers }
+}
+
+/// The UAV barriers that order AS builds against preceding or subsequent work:
+/// scoped to `resources` (built destinations) and `scratch` (the layer's scratch) when all
+/// builds use layer-owned scratch; global (`uav_barrier()`) when any build uses the title's
+/// scratch so strict scoped-barrier hardware never races on title scratch or aliased buffers.
+fn build_barriers(
+    resources: &[ID3D12Resource],
+    scratch: Option<&ID3D12Resource>,
+    title_scratch: bool,
+) -> Vec<D3D12_RESOURCE_BARRIER> {
+    if title_scratch {
+        return vec![uav_barrier()];
+    }
+    uav_barriers_or_global(resources.iter().chain(scratch))
 }
 
 // ---- our passes ----
@@ -9522,8 +9569,7 @@ mod cpu_overhaul_tests {
             accepted(3, fresh, None, &resource),
         ];
         let (mut writes, mut scratch_len, mut scratch_at, mut build_spans) = (Vec::new(), 0u64, Vec::new(), Vec::new());
-        let (mut dest_resources, mut title_scratch_resources, mut rehydrate_compacts) =
-            (smallvec::SmallVec::new(), smallvec::SmallVec::new(), Vec::new());
+        let (mut dest_resources, mut rehydrate_compacts) = (smallvec::SmallVec::new(), Vec::new());
         let (mut slots, mut recording, mut descs) = (0u32, Recordings::default(), Vec::new());
         #[cfg(feature = "diagnostics")]
         let mut published = Vec::new();
@@ -9534,7 +9580,6 @@ mod cpu_overhaul_tests {
             scratch_at: &mut scratch_at,
             build_spans: &mut build_spans,
             dest_resources: &mut dest_resources,
-            title_scratch_resources: &mut title_scratch_resources,
             rehydrate_compacts: &mut rehydrate_compacts,
             slots: &mut slots,
             recording: &mut recording,
@@ -9736,6 +9781,134 @@ mod cpu_overhaul_tests {
                 .ok()?;
         }
         r
+    }
+
+    #[test]
+    fn build_barriers_selects_global_for_title_scratch_and_scoped_for_layer_scratch() {
+        let Some(device) = warp_device() else {
+            eprintln!("no WARP device: build_barriers check skipped");
+            return;
+        };
+        let res_a = warp_buffer(&device).expect("buffer a");
+        let res_b = warp_buffer(&device).expect("buffer b");
+        let scratch = warp_buffer(&device).expect("scratch buffer");
+
+        // Title scratch always collapses to one global UAV barrier (`pResource == None`).
+        let global = super::build_barriers(&[res_a.clone(), res_b.clone()], Some(&scratch), true);
+        assert_eq!(global.len(), 1);
+        assert_eq!(global[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+        // SAFETY: `Type == D3D12_RESOURCE_BARRIER_TYPE_UAV`.
+        assert!(unsafe { (*global[0].Anonymous.UAV).pResource.is_none() });
+
+        // Layer scratch emits deduplicated per-resource UAV barriers for destinations + scratch.
+        let scoped = super::build_barriers(&[res_a.clone(), res_a.clone(), res_b.clone()], Some(&scratch), false);
+        assert_eq!(scoped.len(), 3);
+        let ptrs: Vec<*mut core::ffi::c_void> = scoped
+            .iter()
+            .map(|b| {
+                assert_eq!(b.Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+                // SAFETY: `Type == D3D12_RESOURCE_BARRIER_TYPE_UAV` with borrowed live resource.
+                unsafe { (*b.Anonymous.UAV).pResource.as_ref().expect("scoped resource").as_raw() }
+            })
+            .collect();
+        assert_eq!(ptrs, vec![res_a.as_raw(), res_b.as_raw(), scratch.as_raw()]);
+
+        // Empty resource list with no layer scratch safely falls back to a global UAV barrier.
+        let fallback = super::build_barriers(&[], None, false);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+        // SAFETY: `Type == D3D12_RESOURCE_BARRIER_TYPE_UAV`.
+        assert!(unsafe { (*fallback[0].Anonymous.UAV).pResource.is_none() });
+    }
+
+    #[test]
+    fn instance_batch_orders_prior_work_once_and_same_array_repeats() {
+        let mut batch = super::InstanceBatch::default();
+        assert_eq!(batch.push(0x100, false), (true, super::InstanceWait::PriorWork));
+        assert_eq!(batch.push(0x200, true), (false, super::InstanceWait::None));
+        assert_eq!(batch.push(0x100, true), (false, super::InstanceWait::SameArray));
+        // After a `SameArray` barrier clears the interval, `0x200` no longer aliases it.
+        assert_eq!(batch.push(0x200, true), (false, super::InstanceWait::None));
+
+        // When an earlier decode/positions pass already emitted a global UAV barrier,
+        // the first instance dispatch skips a redundant global barrier.
+        let mut pre_ordered = super::InstanceBatch::default();
+        assert_eq!(pre_ordered.push(0x100, true), (true, super::InstanceWait::None));
+        assert_eq!(pre_ordered.push(0x100, true), (false, super::InstanceWait::SameArray));
+    }
+
+    #[test]
+    fn in_place_tlas_rebuild_matches_generation_and_preserves_old_holds_until_publish() {
+        let mut v = Versions::<Arc<()>>::new();
+        let holds_1 = Arc::new(());
+        let holds_1_weak = Arc::downgrade(&holds_1);
+        let g1 = v.record_on(holds_1, false, 1);
+        let (sub1, _) = v.submit(&g1, false).unwrap();
+        assert!(v.publish(&g1, sub1));
+
+        // In-place rebuild (`replacement = false`): same allocation, newer build & submission.
+        let holds_2 = Arc::new(());
+        let holds_2_weak = Arc::downgrade(&holds_2);
+        let g2 = v.record_on(holds_2, false, 2);
+        assert_eq!(g1.allocation, g2.allocation);
+        assert_ne!(g1.build, g2.build);
+
+        // Concurrent reader recorded while `g2` is pending sees both `g1` (built/submitted)
+        // and `g2` (pending), keeping both sets of BLAS holds alive.
+        let mut held = smallvec::SmallVec::<[Arc<super::Generation<Arc<()>>>; 4]>::new();
+        super::readers_into(&v, Some(&g1), &mut held);
+        assert_eq!(held.len(), 2);
+
+        let (sub2, displaced_1) = v.submit(&g2, false).unwrap();
+        assert!(Arc::ptr_eq(displaced_1.as_ref().unwrap(), &g1));
+
+        // Second in-place rebuild submitted before `sub2` completes.
+        let g3 = v.record_on(Arc::new(()), false, 3);
+        let (sub3, displaced_2) = v.submit(&g3, false).unwrap();
+        assert!(Arc::ptr_eq(displaced_2.as_ref().unwrap(), &g2));
+
+        // Out-of-order completion: once `sub3` publishes, stale `sub2` and duplicate `sub3`
+        // cannot clobber `published`.
+        assert!(v.publish(&g3, sub3));
+        assert!(!v.publish(&g2, sub2));
+        assert!(!v.publish(&g3, sub3));
+
+        // A reallocation (`replacement = true`) advances `allocation`; stale completions
+        // from the old allocation are rejected even if their submission number is fresh.
+        let g4 = v.record_on(Arc::new(()), true, 4);
+        assert_ne!(g4.allocation, g1.allocation);
+        let (sub4, _) = v.submit(&g4, false).unwrap();
+        assert!(!v.publish(&g3, sub4));
+        assert!(v.publish(&g4, sub4));
+
+        // Drop everything except the reader snapshot: old BLAS holds remain alive until the
+        // reader command list itself resets.
+        drop((g1, g2, g3, g4, displaced_1, displaced_2, v));
+        assert!(holds_1_weak.upgrade().is_some());
+        assert!(holds_2_weak.upgrade().is_some());
+        drop(held);
+        assert!(holds_1_weak.upgrade().is_none());
+        assert!(holds_2_weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn retire_on_drop_keeps_displaced_generation_alive_until_list_reset() {
+        let Some(device) = warp_device() else {
+            eprintln!("no WARP device: RetireOnDrop check skipped");
+            return;
+        };
+        let resource = warp_buffer(&device).expect("buffer");
+        let mut versions = Versions::<Structure>::new();
+        let g = versions.record_on(structure(&resource, 0x7A5E_0000_D000, false), false, 0x7A5E_0009);
+        let weak = Arc::downgrade(&g);
+        drop(g);
+        let displaced = super::Displaced { versions, _shown: Vec::new() };
+        let list_hold = super::RetireOnDrop(Some(displaced));
+        // Even when the GPU is idle (`STARTED <= FINISHED`), holding `RetireOnDrop` on the
+        // recording list keeps the displaced structure alive until list reset.
+        assert!(weak.upgrade().is_some());
+        drop(list_hold);
+        assert!(weak.upgrade().is_none());
     }
 }
 
