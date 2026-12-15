@@ -6,7 +6,7 @@
 // The keyboard shortcuts: key groups (keys in a group pressed together), the separator between
 // groups, what it does.
 const SHORTCUTS = [
-  [[['1'], ['6']], '–', 'Go to a page'],
+  [[['1'], ['7']], '–', 'Go to a page'],
   [[['Ctrl', 'K']], '', 'Search every setting'],
   [[['F5']], '', 'Play'],
   [[['Ctrl', 'S']], '', 'Save settings'],

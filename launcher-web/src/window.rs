@@ -75,6 +75,7 @@ fn page_of(word: &str) -> &'static str {
         "mods" => "mods",
         "tools" | "problems" | "fix" | "logs" | "saves" | "hardware" | "pc" | "advanced" => "tools",
         "contact" | "help" => "help",
+        "keys" | "controls" | "bindings" => "keys",
         _ => "play",
     }
 }
@@ -89,7 +90,11 @@ pub fn run(shot: Option<crate::shot::Shot>) -> anyhow::Result<()> {
     SHOT.store(shot.is_some(), Ordering::Relaxed);
     let size = shot.as_ref().and_then(|s| s.size).unwrap_or([1280.0, 820.0]);
     let url = match &shot {
-        Some(s) => format!("index.html#{}", page_of(&s.tab)),
+        // `--tab keys:conflict`: the page, and a state of it for the picture (its mount's opts.state).
+        Some(s) => match s.tab.split_once(':') {
+            Some((word, state)) => format!("index.html#{}:{state}", page_of(word)),
+            None => format!("index.html#{}", page_of(&s.tab)),
+        },
         None => "index.html".to_owned(),
     };
     tauri::Builder::default()
@@ -132,6 +137,11 @@ pub fn run(shot: Option<crate::shot::Shot>) -> anyhow::Result<()> {
                     std::process::exit(1);
                 }
             };
+            if shot_mode() {
+                // The pointer goes through a screenshot's window: a click or the wheel over it
+                // cannot change the page while the picture is taken.
+                let _ = w.set_ignore_cursor_events(true);
+            }
             let icon = crate::mark::icon_rgba(64);
             let _ = w.set_icon(tauri::image::Image::new_owned(icon, 64, 64));
             // The page shows the window once drawn; should it not, the window shows anyway.

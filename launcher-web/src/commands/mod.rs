@@ -19,6 +19,8 @@ pub mod mods;
 pub mod mods_trash;
 pub mod tools;
 pub mod help;
+pub mod keys;
+pub mod keys_file;
 
 /// The state behind the page: made at the first command (reading the hardware takes a moment).
 #[derive(Default)]
@@ -77,6 +79,8 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         tools::tools_log, tools::tools_open_folder, tools::tools_backup_now, tools::tools_restore, tools::tools_import_saves,
         tools::tools_detect_again, tools::tools_memory_settings, tools::tools_shortcut, tools::tools_set_path,
         tools::tools_pick_path, tools::tools_set_extra, tools::tools_extra, tools::tools_set_log_level,
+        // keys
+        keys::keys_view, keys::keys_save,
         // help
         help::help_view, help::help_open_link, help::help_zip_report, help::help_show_guide,
     ]

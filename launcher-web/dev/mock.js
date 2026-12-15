@@ -7,8 +7,9 @@ import mods from './mock/mods.js';
 import settings from './mock/settings.js';
 import tools from './mock/tools.js';
 import help from './mock/help.js';
+import keys from './mock/keys.js';
 
-const handlers = Object.assign({}, shell, play, warmup, mods, settings, tools, help);
+const handlers = Object.assign({}, shell, play, warmup, mods, settings, tools, help, keys);
 const listeners = {};
 
 window.__REVIVE_MOCK__ = {

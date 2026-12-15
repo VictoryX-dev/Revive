@@ -259,7 +259,7 @@ function wire() {
     if (e.key === 'F5' || (mod && e.key === 'Enter')) { e.preventDefault(); if (!shell?.running) play(); return; }
     if (mod && (e.key === 's' || e.key === 'S')) { e.preventDefault(); save(); return; }
     if (e.key === 'Escape') { if (typing) document.activeElement.blur(); current?.handle?.escape?.(); return; }
-    if (!typing && !mod && !e.altKey && /^[1-6]$/.test(e.key)) { go(PAGES[Number(e.key) - 1].id); }
+    if (!typing && !mod && !e.altKey && /^[1-9]$/.test(e.key) && Number(e.key) <= PAGES.length) { go(PAGES[Number(e.key) - 1].id); }
   });
   // Reload (F5 is Play) and the browser's own context menu are not the launcher's.
   document.addEventListener('contextmenu', (e) => { if (!e.target.closest('input, textarea, .selectable, .log')) e.preventDefault(); });
@@ -313,8 +313,9 @@ async function start() {
   listen('tauri://drag-leave', () => document.body.classList.remove('dragging'));
   for (const p of PAGES) if (p.global) p.load().then((m) => m.global?.(api)).catch(console.error);
   window.addEventListener('hashchange', () => go(location.hash.slice(1)));
-  const first = location.hash.slice(1) || 'play';
-  go(PAGES.some((p) => p.id === first) ? first : 'play');
+  // `#page` or `#page:state` (--screenshot's state of a page, given to its mount as opts.state).
+  const [first, state] = (location.hash.slice(1) || 'play').split(':');
+  go(PAGES.some((p) => p.id === first) ? first : 'play', { state });
   try {
     applyShell(await invoke('shell_view'));
   } catch (e) {

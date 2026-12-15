@@ -1,0 +1,112 @@
+/* Key bindings. */
+.page-keys .page-head { margin-bottom: 14px; }
+.page-keys .kfile { font-size: 11px; margin-top: 4px; }
+.ktool { display: flex; align-items: center; gap: 14px; margin-bottom: 12px; }
+.ksearch { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px; border-radius: 7px; background: var(--bg-input); border: 1px solid var(--border-default); color: var(--text-muted); min-width: 300px; }
+.ksearch input { flex: 1; background: none; border: 0; outline: none; color: var(--text-primary); }
+.ktabs { display: flex; gap: 4px; margin: 0 0 12px; border-bottom: 1px solid var(--border-subtle); }
+.ktab { position: relative; display: inline-flex; align-items: center; gap: 6px; height: 40px; padding: 0 14px; background: none; border: 0; color: var(--text-secondary); font: 600 14px var(--font-semi); cursor: pointer; }
+.ktab:hover { color: var(--text-primary); }
+.ktab.on { color: var(--text-primary); }
+.ktab.on::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 2px; border-radius: 2px; background: var(--accent); }
+.ktab svg { color: var(--text-muted); }
+
+/* The keyboard: dark caps with their legend; a bound key is a little brighter with an accent
+   bottom edge, a key bound on another tab has a fainter edge, the rest is dimmed. */
+.kb-card { padding: 18px 20px 12px; margin-bottom: 14px; }
+.kb-row { display: flex; gap: 22px; align-items: center; }
+.kb-box { flex: 1; min-width: 0; container-type: inline-size; padding-right: 18px; border-right: 1px solid var(--border-subtle); }
+.kb { --u: calc(100cqw / var(--cols)); position: relative; width: 100%; height: calc(var(--u) * var(--rows)); }
+.kb-key {
+  position: absolute; display: flex; align-items: center; justify-content: center; overflow: hidden;
+  border-radius: 5px; background: var(--bg-input); border: 1px solid var(--border-default); border-bottom-width: 2px;
+  color: var(--text-secondary); font: 600 12px/1 var(--font-semi); white-space: nowrap;
+  transition: background 0.2s, border-color 0.2s, color 0.2s, box-shadow 0.25s, opacity 0.2s;
+}
+.kb-key.on { background: var(--bg-card-hover); color: var(--text-primary); border-color: var(--border-strong); border-bottom-color: var(--accent); box-shadow: inset 0 -2px 0 var(--accent); }
+.kb-key.other { color: var(--text-secondary); border-bottom-color: var(--accent-border); box-shadow: inset 0 -2px 0 var(--accent-border); }
+.kb-key.dim { opacity: 0.55; color: var(--text-muted); font-size: 11px; }
+.kb-key.dead { opacity: 0.4; }
+/* PrtSc, Home, PgUp, Menu on one-unit caps: the legend shrinks with the key. */
+.kb-key.long, .kb-key.dim.long { font-size: min(11px, calc(var(--u) * 0.3)); letter-spacing: -0.02em; }
+.kb-key.hl { box-shadow: 0 0 0 2px var(--cta-bg), inset 0 -2px 0 var(--accent); z-index: 2; opacity: 1; }
+.kb-key:hover { border-color: var(--border-strong); color: var(--text-primary); opacity: 1; z-index: 3; }
+
+/* The mouse and its legend. */
+.ms { flex: none; display: flex; align-items: center; gap: 18px; }
+.ms-pic { width: 92px; height: auto; overflow: visible; }
+.ms-body { fill: var(--bg-input); stroke: var(--border-strong); stroke-width: 1.5; }
+.ms-btn { fill: rgba(var(--ink-rgb), 0.03); stroke: var(--border-default); stroke-width: 1.2; }
+.ms-btn.on { stroke: var(--text-secondary); }
+.ms-wheel { fill: var(--bg-card-hover); stroke: var(--border-strong); stroke-width: 1.2; }
+.ms-wheel.on { stroke: var(--accent); }
+.ms-side { stroke: var(--border-strong); stroke-width: 4; stroke-linecap: round; }
+.ms-side.on { stroke: var(--accent); }
+.ms-t { font: 600 11px var(--font-semi); fill: var(--text-secondary); }
+.ms-n { font: 600 9px var(--font-semi); fill: var(--text-muted); }
+.ms-legend { display: flex; flex-direction: column; gap: 10px; min-width: 210px; }
+.ms-row { display: flex; align-items: center; gap: 12px; font-size: 13px; color: var(--text-secondary); }
+.ms-row.on { color: var(--text-primary); }
+.ms-chip {
+  flex: none; width: 44px; height: 26px; display: grid; place-items: center; border-radius: 5px;
+  background: var(--bg-input); border: 1px solid var(--border-default); border-bottom: 2px solid var(--accent);
+  font: 600 11px var(--font-semi); color: var(--text-primary);
+}
+.kb-legend { display: flex; gap: 22px; align-items: center; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border-subtle); font-size: 13px; color: var(--text-secondary); }
+.kb-legend .lg { display: inline-block; width: 14px; height: 14px; border-radius: 3px; margin-right: 8px; vertical-align: -2px; background: var(--bg-input); border: 1px solid var(--border-default); }
+.kb-legend .lg.on { border-bottom: 2px solid var(--accent); }
+.kb-legend .lg.other { border-bottom: 2px solid var(--accent-border); }
+.kb-hint { color: var(--text-muted); font-size: 12.5px; text-align: right; }
+
+/* The actions. */
+.acts-card { padding: 8px 14px; }
+.acts { display: grid; grid-template-columns: 1fr 1fr; column-gap: 26px; }
+.act { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 12px; padding: 10px 8px; border-bottom: 1px solid var(--border-subtle); border-radius: 6px; transition: background 0.2s; }
+.act:hover, .act.hov { background: var(--bg-card-hover); }
+.act .al { font: 600 14px var(--font-semi); color: var(--text-primary); }
+.act .ap { font-size: 11.5px; color: var(--text-muted); }
+.act .ap .mono { font-size: 11px; }
+.slots { display: flex; gap: 8px; align-items: center; }
+.slot {
+  min-width: 88px; height: 32px; padding: 0 10px; border-radius: 6px; cursor: pointer;
+  background: var(--bg-input); border: 1px solid var(--border-default); border-bottom-width: 2px;
+  color: var(--text-primary); font: 600 12.5px var(--font-semi); transition: border-color 0.2s, background 0.2s;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap;
+}
+.slot:hover { border-color: var(--border-strong); background: var(--bg-card-hover); }
+.slot.empty { color: var(--text-muted); border-style: dashed; border-bottom-width: 1px; }
+.slot.fixed { cursor: default; color: var(--text-secondary); min-width: 0; }
+.slot.listening { min-width: 220px; border-color: var(--accent); background: var(--accent-surface); box-shadow: 0 0 0 3px var(--accent-surface); }
+.slot .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: kpulse 1.1s ease-in-out infinite; }
+@keyframes kpulse { 50% { opacity: 0.25; transform: scale(0.7); } }
+.act .plus { color: var(--text-muted); }
+.act .lock { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text-muted); }
+.act.ro .al { color: var(--text-secondary); }
+.act.warnrow { background: rgba(var(--warn-rgb), 0.06); }
+.chip {
+  grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; padding: 6px 10px; border-radius: 6px;
+  background: rgba(var(--warn-rgb), 0.12); border: 1px solid rgba(var(--warn-rgb), 0.4); color: var(--status-warn); font-size: 12px;
+}
+.chip > span { display: inline-flex; align-items: center; gap: 6px; flex: 1; }
+.chip b { color: var(--text-primary); }
+.chip .link { color: var(--text-primary); }
+.chip .link:hover { color: var(--status-warn); }
+.empty-list { padding: 18px 4px; }
+
+/* Mouse & sensitivity. */
+.grid-mouse { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+.page-keys .stepper { display: flex; align-items: center; gap: 12px; }
+.page-keys .stepper-label { min-width: 52px; font: 600 12.5px var(--font-semi); color: var(--text-primary); text-align: right; }
+.page-keys .range { -webkit-appearance: none; appearance: none; width: 190px; height: 4px; border-radius: 2px; outline: none; cursor: pointer;
+  background: linear-gradient(90deg, var(--accent) var(--fill, 0%), var(--border-default) var(--fill, 0%)); }
+.page-keys .range::-webkit-slider-thumb { -webkit-appearance: none; width: 16px; height: 16px; border-radius: 50%; background: var(--cta-bg); box-shadow: 0 0 0 4px var(--accent-surface), 0 2px 6px rgba(var(--shade-rgb), 0.6); }
+.look-preview { margin-top: 10px; }
+.look-preview svg { width: 100%; height: 230px; display: block; }
+.lp-bg { fill: var(--bg-input); stroke: var(--border-subtle); }
+.lp-ring { fill: none; stroke: var(--border-default); stroke-dasharray: 3 5; }
+.lp-dot { fill: var(--text-primary); }
+.lp-cross { stroke: var(--text-secondary); stroke-width: 2; stroke-linecap: round; }
+.lp-arrow { stroke: var(--text-primary); stroke-width: 3; stroke-linecap: round; }
+.lp-aim { stroke: var(--accent); stroke-width: 3; stroke-linecap: round; }
+.ahd { fill: var(--text-primary); }
+.lp-t { font: 600 11px var(--font-semi); fill: var(--text-secondary); }
