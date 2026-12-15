@@ -161,13 +161,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if !list.needs_alias_copy(placed as usize, source_copy.as_ref()) {
         return true;
     }
+    // Bracket `source` to `LAYOUT_COPY_SOURCE` around the read when
+    // `VICTORYX_KEEP_SRV_LAYOUT=1` preserves `LAYOUT_SHADER_RESOURCE`. Check this
+    // before mutating `first_use` / `uses` so a skipped copy is never treated
+    // as up to date by later draws in the same list.
     let (to_copy, back_from_copy, source_is_dsr) = if let Some(copy) = &source_copy {
-        crate::barriers::bracket_in_list(
-            list,
-            copy,
-            crate::barriers::LAYOUT_SHADER_RESOURCE,
-            crate::barriers::ACCESS_COPY_SOURCE,
-        )
+        match crate::barriers::bracket_in_list(list, copy, crate::barriers::ACCESS_COPY_SOURCE) {
+            Some(triple) => triple,
+            None => return false,
+        }
     } else {
         (Vec::new(), Vec::new(), false)
     };

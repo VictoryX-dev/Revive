@@ -768,7 +768,9 @@ pub(crate) struct Dispatched {
     pub depth: This,
     pub vectors: This,
     /// The `FfxApiResourceState` reported by the title for `depth` and `vectors`.
+    #[allow(dead_code)]
     pub depth_state: u32,
+    #[allow(dead_code)]
     pub vectors_state: u32,
     pub render: [u32; 2],
     pub upscale: [u32; 2],
@@ -941,28 +943,16 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     const DEPTH_READ: u32 = 0x20;
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     let keep_srv = crate::barriers::keep_srv_layout();
-    crate::cardzones::own(list, CARD_INPUTS);
-    let fallback_for = |title_res: This, ffx_state: u32| -> u32 {
-        let legacy = crate::fsr::legacy_state(ffx_state);
-        let title_layout = if ffx_state == 0 {
-            crate::barriers::LAYOUT_SHADER_RESOURCE
-        } else {
-            crate::barriers::state_layout(legacy)
-        };
-        crate::barriers::made_in(title_layout, crate::resource::depth_and_unordered(title_res))
+    let (Some((mut to_copy, mut back_from_copy, depth_is_dsr)), Some((v_to, v_back, vectors_is_dsr))) = (
+        crate::barriers::bracket_in_list(list, &depth_copy, crate::barriers::ACCESS_COPY_SOURCE),
+        crate::barriers::bracket_in_list(list, &vectors_copy, crate::barriers::ACCESS_COPY_SOURCE),
+    ) else {
+        // Under `VICTORYX_KEEP_SRV_LAYOUT=1`, skip the input copy when this list
+        // did not establish the layout of depth/vectors rather than guessing.
+        record_pending_for(title_list, None);
+        return;
     };
-    let (mut to_copy, mut back_from_copy, depth_is_dsr) = crate::barriers::bracket_in_list(
-        list,
-        &depth_copy,
-        fallback_for(d.depth, d.depth_state),
-        crate::barriers::ACCESS_COPY_SOURCE,
-    );
-    let (v_to, v_back, vectors_is_dsr) = crate::barriers::bracket_in_list(
-        list,
-        &vectors_copy,
-        fallback_for(d.vectors, d.vectors_state),
-        crate::barriers::ACCESS_COPY_SOURCE,
-    );
+    crate::cardzones::own(list, CARD_INPUTS);
     to_copy.extend(v_to);
     back_from_copy.extend(v_back);
     // When `VICTORYX_KEEP_SRV_LAYOUT` is active, title textures (`rest().is_none()`)
