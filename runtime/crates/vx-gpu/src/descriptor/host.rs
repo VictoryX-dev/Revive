@@ -278,14 +278,11 @@ pub(crate) struct HostHeap {
     /// `stage::REGION` never outlive its mapping; `larpcity/larp` #5488). Every
     /// slot of the heap lies below that count.
     shifts: Option<(u64, std::sync::Arc<Shifts>)>,
-    /// Title slots holding buffer views. Such a view gets its host slot
-    /// (and its memory a host copy) only when something reads it: a draw
-    /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
-    /// buffers from the whole heap.
-    buffers: Mutex<std::collections::BTreeSet<u32>>,
-    /// Lock-free 1-bit-per-slot shadow of `buffers` membership so non-buffer
-    /// views skip locking `buffers` and `changed`.
-    is_buffer: Box<[std::sync::atomic::AtomicU64]>,
+    /// Title slots holding buffer views (lock-free atomic bitset, `larpcity/larp#888`,
+    /// GPL-3.0-or-later). Such a view gets its host slot (and its memory a host copy)
+    /// only when something reads it: a draw through a table, or
+    /// [`HostHeap::buffer_slots`] for shaders that pick buffers from the whole heap.
+    buffers: AtomicSlotSet,
     /// View heaps: 1 bit per title slot, set while a buffer view slot the
     /// title freed is held back from its pool (`crate::slotfree`): lists in
     /// flight may still pick it by an index from before the free, so no
@@ -294,13 +291,188 @@ pub(crate) struct HostHeap {
     /// Ported from `larpcity/larp#6652` (GPL-3.0-or-later).
     buffer_held: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
-    /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<crate::host::FastSet<u32>>,
+    /// [`HostHeap::buffer_changes`] last took them (lock-free 2-level bitset).
+    changed: AtomicChangeSet,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
     #[cfg(feature = "diagnostics")]
     null_why: Vec<std::sync::atomic::AtomicU8>,
+}
+
+/// Lock-free atomic bitset of title descriptor slots (`HostHeap::buffers`).
+/// Ported from `larpcity/larp#888` / `skuza-oss/vodka` `24c529a` (GPL-3.0-or-later).
+struct AtomicSlotSet {
+    bits: Box<[std::sync::atomic::AtomicU64]>,
+    len: u32,
+}
+
+impl AtomicSlotSet {
+    fn new(len: u32) -> Self {
+        let words = (len as usize).div_ceil(64);
+        Self {
+            bits: (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            len,
+        }
+    }
+
+    #[inline]
+    fn insert(&self, index: u32) -> bool {
+        if index >= self.len {
+            return false;
+        }
+        let mask = 1u64 << (index & 63);
+        (self.bits[(index >> 6) as usize].fetch_or(mask, std::sync::atomic::Ordering::AcqRel) & mask) == 0
+    }
+
+    #[inline]
+    fn remove(&self, index: u32) -> bool {
+        if index >= self.len {
+            return false;
+        }
+        let mask = 1u64 << (index & 63);
+        (self.bits[(index >> 6) as usize].fetch_and(!mask, std::sync::atomic::Ordering::AcqRel) & mask) != 0
+    }
+
+    #[inline]
+    fn contains(&self, index: u32) -> bool {
+        if index >= self.len {
+            return false;
+        }
+        let mask = 1u64 << (index & 63);
+        (self.bits[(index >> 6) as usize].load(std::sync::atomic::Ordering::Acquire) & mask) != 0
+    }
+
+    fn collect_all(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (w, word) in self.bits.iter().enumerate() {
+            let mut bits = word.load(std::sync::atomic::Ordering::Acquire);
+            if bits == 0 {
+                continue;
+            }
+            let base = (w as u32) << 6;
+            while bits != 0 {
+                let b = bits.trailing_zeros();
+                bits &= bits - 1;
+                out.push(base + b);
+            }
+        }
+        out
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    fn collect_from(&self, from: u32, most: usize) -> Vec<u32> {
+        if from >= self.len || most == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(most.min(64));
+        let start_word = (from >> 6) as usize;
+        let first_mask = !0u64 << (from & 63);
+        for (offset, word) in self.bits[start_word..].iter().enumerate() {
+            let mut bits = word.load(std::sync::atomic::Ordering::Acquire);
+            if offset == 0 {
+                bits &= first_mask;
+            }
+            if bits == 0 {
+                continue;
+            }
+            let base = ((start_word + offset) as u32) << 6;
+            while bits != 0 {
+                let b = bits.trailing_zeros();
+                bits &= bits - 1;
+                out.push(base + b);
+                if out.len() == most {
+                    return out;
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    fn count(&self) -> usize {
+        self.bits
+            .iter()
+            .map(|w| w.load(std::sync::atomic::Ordering::Relaxed).count_ones() as usize)
+            .sum()
+    }
+}
+
+/// Lock-free 2-level atomic change bitset (`HostHeap::changed`).
+///
+/// Writers set the leaf bit first (`SeqCst`) and then ensure the coarse
+/// summary bit is set; drainers clear the summary word first (`SeqCst`) and
+/// then swap each flagged leaf word (`SeqCst`). By `SeqCst` total order, any
+/// leaf write landing after a drainer's leaf swap sees either the cleared
+/// summary bit (and re-sets it) or a concurrent writer's fresh summary bit, so
+/// no change can ever be lost.
+struct AtomicChangeSet {
+    bits: Box<[std::sync::atomic::AtomicU64]>,
+    summary: Box<[std::sync::atomic::AtomicU64]>,
+    len: u32,
+}
+
+impl AtomicChangeSet {
+    fn new(len: u32) -> Self {
+        let words = (len as usize).div_ceil(64);
+        let summary_words = words.div_ceil(64);
+        Self {
+            bits: (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            summary: (0..summary_words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            len,
+        }
+    }
+
+    #[inline]
+    fn insert(&self, index: u32) {
+        use std::sync::atomic::Ordering;
+        if index >= self.len {
+            return;
+        }
+        let word = (index >> 6) as usize;
+        let mask = 1u64 << (index & 63);
+        self.bits[word].fetch_or(mask, Ordering::SeqCst);
+        let sw = word >> 6;
+        let smask = 1u64 << (word & 63);
+        if self.summary[sw].load(Ordering::SeqCst) & smask == 0 {
+            self.summary[sw].fetch_or(smask, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    #[inline]
+    fn contains(&self, index: u32) -> bool {
+        if index >= self.len {
+            return false;
+        }
+        let mask = 1u64 << (index & 63);
+        (self.bits[(index >> 6) as usize].load(std::sync::atomic::Ordering::Acquire) & mask) != 0
+    }
+
+    fn drain(&self) -> Vec<u32> {
+        use std::sync::atomic::Ordering;
+        let mut out = Vec::new();
+        for (sw, summary_word) in self.summary.iter().enumerate() {
+            if summary_word.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let mut sm = summary_word.swap(0, Ordering::SeqCst);
+            let word_base = sw << 6;
+            while sm != 0 {
+                let bit = sm.trailing_zeros() as usize;
+                sm &= sm - 1;
+                let word_idx = word_base + bit;
+                let mut bits = self.bits[word_idx].swap(0, Ordering::SeqCst);
+                let slot_base = (word_idx as u32) << 6;
+                while bits != 0 {
+                    let b = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    out.push(slot_base + b);
+                }
+            }
+        }
+        out
+    }
 }
 
 /// The key in `made` of a slot that shows a view made from its record while
@@ -786,14 +958,11 @@ impl HostHeap {
             },
             strides,
             shifts,
-            buffers: Mutex::default(),
-            is_buffer: (0..(count as usize).div_ceil(64))
-                .map(|_| std::sync::atomic::AtomicU64::new(0))
-                .collect(),
+            buffers: AtomicSlotSet::new(if sampler { 0 } else { count }),
             buffer_held: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            changed: Mutex::default(),
+            changed: AtomicChangeSet::new(if sampler { 0 } else { count }),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -1651,48 +1820,38 @@ impl HostHeap {
 
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        let buffers = self.buffers.lock();
-        buffers.iter().copied().collect()
+        self.buffers.collect_all()
     }
 
     /// Up to `most` of the title slots that hold buffer views, from slot
     /// `from` up, in order.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slots_from(&self, from: u32, most: usize) -> Vec<u32> {
-        let buffers = self.buffers.lock();
-        buffers.range(from..).take(most).copied().collect()
+        self.buffers.collect_from(from, most)
     }
 
     /// How many title slots hold buffer views.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slot_count(&self) -> usize {
-        self.buffers.lock().len()
+        self.buffers.count()
     }
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
-        let mut changed = self.changed.lock();
-        let out: Vec<u32> = changed.drain().collect();
-        if changed.capacity().saturating_mul(std::mem::size_of::<u32>()) > crate::host::KEEP_BYTES {
-            *changed = crate::host::FastSet::default();
-        }
-        out
+        self.changed.drain()
     }
 
     /// Whether title slot `index` is among those the next
     /// [`HostHeap::buffer_changes`] gives.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_changed(&self, index: u32) -> bool {
-        self.changed.lock().contains(&index)
+        self.changed.contains(index)
     }
 
-    /// Lock-free read of `index`'s bit in `is_buffer` (updated under `buffers`).
+    /// Lock-free read of `index`'s membership in `buffers`.
     fn is_buffer_bit(&self, index: u32) -> bool {
-        let bit = 1u64 << (index & 63);
-        self.is_buffer
-            .get((index as usize) >> 6)
-            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+        self.buffers.contains(index)
     }
 
     /// The title gave title slot `index` back to its view pool
@@ -1704,13 +1863,10 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
-        if !self.is_buffer_bit(index) {
-            return;
-        }
-        if self.buffers.lock().contains(&index) {
+        if self.buffers.contains(index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
             if !self.buffer_slot_held(index) {
-                self.changed.lock().insert(index);
+                self.changed.insert(index);
             }
         }
     }
@@ -1758,7 +1914,7 @@ impl HostHeap {
     pub(crate) fn buffer_slot_returning(&self, index: u32) {
         let was_held = self.set_buffer_held(index, false);
         if was_held || self.is_buffer_bit(index) {
-            self.changed.lock().insert(index);
+            self.changed.insert(index);
         }
     }
 
@@ -1813,29 +1969,14 @@ impl HostHeap {
         // readers of the stride mask them off.
         let kind = view.map_or(0, view_kind);
         let stride_val = stride.unwrap_or(0) | kind;
-        let word = (index as usize) >> 6;
-        let bit = 1u64 << (index & 63);
-        if opt
-            && stride.is_none()
-            && self
-                .is_buffer
-                .get(word)
-                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0)
-        {
+        if opt && stride.is_none() && !self.buffers.contains(index) {
             return stride_val;
         }
-        let mut buffers = self.buffers.lock();
         let was = if stride.is_some() {
-            if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_or(bit, std::sync::atomic::Ordering::Release);
-            }
-            buffers.insert(index);
+            self.buffers.insert(index);
             true
         } else {
-            if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_and(!bit, std::sync::atomic::Ordering::Release);
-            }
-            buffers.remove(&index)
+            self.buffers.remove(index)
         };
         // A slot the pass over the heap's buffer views makes on this thread
         // is one it is looking at now: naming it for the next pass would only
@@ -1844,7 +1985,7 @@ impl HostHeap {
         // (Adapted from iceboerg00/larp-amd & larp-amd-refined d7f9d664,
         // GPL-3.0-or-later; `VICTORYX_PASS_ECHO=1` names them again to compare.)
         if was && !(in_heap_pass() && !pass_echo()) {
-            self.changed.lock().insert(index);
+            self.changed.insert(index);
         }
         stride_val
     }
@@ -2279,7 +2420,7 @@ impl HostHeap {
             if prev_made != 0 {
                 #[cfg(feature = "diagnostics")]
                 {
-                    let buffer = self.buffers.lock().contains(&index);
+                    let buffer = self.buffers.contains(index);
                     let was = prev_made;
                     let what = || match view_at(was as u32, (was >> 32) as u32) {
                         _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
@@ -6403,6 +6544,63 @@ mod tests {
             println!("BENCH made_ready_{threads}t_mutex {mutex_ns:.2} ns/op");
             println!("BENCH made_ready_{threads}t_lockfree {lockfree_ns:.2} ns/op");
         }
+    }
+
+    #[test]
+    fn lock_free_buffer_and_changed_bitsets_are_lossless_under_multithreaded_updates() {
+        use std::sync::Arc;
+        const SLOTS: u32 = 8192;
+        let slots = Arc::new(AtomicSlotSet::new(SLOTS));
+        let changed = Arc::new(AtomicChangeSet::new(SLOTS));
+
+        std::thread::scope(|s| {
+            for t in 0..4u32 {
+                let slots = Arc::clone(&slots);
+                let changed = Arc::clone(&changed);
+                s.spawn(move || {
+                    for i in (t..SLOTS).step_by(4) {
+                        if i % 3 == 0 {
+                            slots.insert(i);
+                            changed.insert(i);
+                        }
+                    }
+                    // Remove every 6th slot, re-mark every 9th.
+                    for i in (t..SLOTS).step_by(4) {
+                        if i % 6 == 0 {
+                            slots.remove(i);
+                        }
+                        if i % 9 == 0 {
+                            changed.insert(i);
+                        }
+                    }
+                });
+            }
+        });
+
+        let expected_slots: Vec<u32> = (0..SLOTS).filter(|&i| i % 3 == 0 && i % 6 != 0).collect();
+        let actual_slots = slots.collect_all();
+        assert_eq!(actual_slots, expected_slots);
+        assert_eq!(slots.count(), expected_slots.len());
+
+        let from_mid = slots.collect_from(4096, SLOTS as usize);
+        let expected_mid: Vec<u32> = expected_slots.iter().copied().filter(|&i| i >= 4096).collect();
+        assert_eq!(from_mid, expected_mid);
+
+        for i in 0..SLOTS {
+            assert_eq!(slots.contains(i), i % 3 == 0 && i % 6 != 0);
+        }
+
+        assert!(changed.contains(9));
+        assert!(!changed.contains(1));
+
+        let mut drained = changed.drain();
+        drained.sort_unstable();
+        let expected_changed: Vec<u32> = (0..SLOTS).filter(|&i| i % 3 == 0).collect();
+        assert_eq!(drained, expected_changed);
+
+        // Second drain is empty.
+        assert!(!changed.contains(9));
+        assert!(changed.drain().is_empty());
     }
 }
 

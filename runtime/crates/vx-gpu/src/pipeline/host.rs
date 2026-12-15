@@ -648,9 +648,19 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
+    /// True when the pipeline never writes depth (`DepthWriteMask == ZERO`)
+    /// nor stencil (`!StencilEnable || StencilWriteMask == 0`), allowing
+    /// `draw.rs` to bind a read-only DSV (`VICTORYX_READ_ONLY_DSV`).
+    pub(crate) depth_read_only: bool,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+}
+
+/// Whether `d` never writes depth or stencil, permitting a read-only DSV bind.
+#[inline]
+pub(crate) fn depth_stencil_is_read_only(d: &D3D12_DEPTH_STENCIL_DESC) -> bool {
+    d.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO && (!d.StencilEnable.as_bool() || d.StencilWriteMask == 0)
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -820,7 +830,7 @@ impl HostPipeline {
         // signature (larpcity/larp #2206 / Androtim/MiniXS #480, GPL-3.0-or-later) so
         // NVIDIA's DXCache cannot serve stale pre-upgrade entries. No-op on AMD/Intel/Wine.
         samplers.extend(super::samplers::sentinel(&places));
-        let (root, root_blob_arc) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let (root, root_blob_arc) = match root_signature(&host.device, &params, &samplers, compute.is_some(), mesh.is_some()) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
@@ -895,6 +905,7 @@ impl HostPipeline {
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
+                depth_read_only: false,
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -958,6 +969,7 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
+                depth_read_only: depth_stencil_is_read_only(&g.depth),
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -1098,6 +1110,7 @@ impl HostPipeline {
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
+            depth_read_only: depth_stencil_is_read_only(&g.depth),
             card_name: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
@@ -1414,6 +1427,10 @@ fn bindings_as(
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
     lists: &[bool],
 ) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<Box<D3D12_DESCRIPTOR_RANGE1>>, Vec<Stage>)> {
+    let any_stage_stores = stages
+        .iter()
+        .zip(lists)
+        .any(|(&(s, _, quad), &l)| translation(s, quad, l).is_none_or(|t| t.stores));
     let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
     let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
     let mut bound = Vec::new();
@@ -1473,7 +1490,11 @@ fn bindings_as(
                         BaseShaderRegister: u32::from(slot),
                         RegisterSpace: ROOT_CBV_SPACE,
                         Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
-                            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                            | if !uav && rs11_static_enabled() {
+                                D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                            } else {
+                                D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                            },
                         OffsetInDescriptorsFromTableStart: 0,
                     }));
                     let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
@@ -1497,7 +1518,7 @@ fn bindings_as(
                         Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                             ShaderRegister: u32::from(slot),
                             RegisterSpace: ROOT_CBV_SPACE,
-                            Flags: root_descriptor_flags(kind, slot),
+                            Flags: root_descriptor_flags(kind, slot, rs11_static_enabled(), any_stage_stores),
                         },
                     },
                     ShaderVisibility: visibility,
@@ -1525,13 +1546,15 @@ fn root_dwords(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
 
 /// Structural hash of a root-signature description (before `D3D12SerializeVersionedRootSignature`),
 /// allowing repeated pipelines to bypass D3D12 serialization completely.
+/// Hashes the full `D3D12_ROOT_SIGNATURE_FLAGS` so graphics VS, graphics Mesh,
+/// and compute root signatures never collide in `PRE_ROOTS`.
 fn root_desc_key(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
-    compute: bool,
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(&[u8::from(compute)]);
+    h.update(&flags.0.to_le_bytes());
     h.update(&(params.len() as u32).to_le_bytes());
     for p in params {
         h.update(&p.ParameterType.0.to_le_bytes());
@@ -1595,13 +1618,15 @@ fn root_signature(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
+    mesh: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
     use windows::core::Interface;
     type PreRoots = FxHashMap<usize, FxHashMap<[u8; 32], (SharedRoot, Arc<[u8]>)>>;
     static PRE_ROOTS: LazyLock<RwLock<PreRoots>> = LazyLock::new(Default::default);
 
     let raw = device.as_raw() as usize;
-    let desc_key = root_desc_key(params, samplers, compute);
+    let flags = root_signature_flags(compute, mesh, rs11_static_enabled());
+    let desc_key = root_desc_key(params, samplers, flags);
     if let Some((root, bytes)) = PRE_ROOTS
         .read()
         .get(&raw)
@@ -1610,7 +1635,7 @@ fn root_signature(
         return Ok((root.0.clone(), Arc::clone(bytes)));
     }
 
-    let bytes = serialize_root_signature(params, samplers, compute)?;
+    let bytes = serialize_root_signature_with_flags(params, samplers, flags)?;
     let (root, bytes_arc) = (cached_root(device, &bytes)?, Arc::<[u8]>::from(bytes));
     let mut cache = PRE_ROOTS.write();
     let entry = cache
@@ -2020,21 +2045,135 @@ mod direct_tests {
         assert!(!super::use_zero_gs_rects(true, true, false));
         assert!(!super::use_zero_gs_rects(false, true, true));
     }
+
+    #[test]
+    fn rs11_static_flags_and_deny_masks_are_distinct_for_vs_mesh_and_compute() {
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let static_flag = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+        let volatile_flag = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+
+        // Read-only metadata and RTAS slots use DATA_STATIC_WHILE_SET_AT_EXECUTE
+        // regardless of whether any pipeline stage stores.
+        for slot in [
+            vx_shader::emit::SLOT_STRIDES,
+            vx_shader::emit::SLOT_SHIFTS,
+            vx_shader::emit::sites::SLOT_RTAS,
+        ] {
+            assert_eq!(super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot, true, false), static_flag);
+            assert_eq!(super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot, true, true), static_flag);
+            assert_eq!(super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot, false, false), volatile_flag);
+        }
+        // Promoted direct constant SRVs are static only when no stage stores
+        // (guards against `ConstantKind::Card` aliasing a GPU-writable shadow buffer).
+        for slot in [vx_shader::emit::SLOT_DIRECT_BASE, vx_shader::emit::SLOT_DIRECT_BASE + 7] {
+            assert_eq!(super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot, true, false), static_flag);
+            assert_eq!(super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot, true, true), volatile_flag);
+            assert_eq!(super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot, false, false), volatile_flag);
+        }
+        // SLOT_MEMORY and all UAVs stay DATA_VOLATILE.
+        assert_eq!(
+            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, vx_shader::emit::SLOT_MEMORY, true, false),
+            volatile_flag
+        );
+        assert_eq!(
+            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_UAV, vx_shader::emit::SLOT_FAULTS, true, false),
+            volatile_flag
+        );
+
+        let vs = super::root_signature_flags(false, false, true);
+        let mesh = super::root_signature_flags(false, true, true);
+        let compute = super::root_signature_flags(true, false, true);
+
+        // VS allows IA, VS, GS (rect_list_gs), PS and denies HS/DS/AS/MS.
+        assert_ne!(vs.0 & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT.0, 0);
+        assert_eq!(vs.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS.0, 0);
+        assert_eq!(vs.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS.0, 0);
+        assert_eq!(vs.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS.0, 0);
+        assert_ne!(vs.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS.0, 0);
+        assert_ne!(vs.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS.0, 0);
+        assert_ne!(vs.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS.0, 0);
+        assert_ne!(vs.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS.0, 0);
+
+        // Mesh omits IA and denies VS/HS/DS/GS/AS while allowing MS and PS.
+        assert_eq!(mesh.0 & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT.0, 0);
+        assert_ne!(mesh.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS.0, 0);
+        assert_ne!(mesh.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS.0, 0);
+        assert_eq!(mesh.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS.0, 0);
+        assert_eq!(mesh.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS.0, 0);
+
+        // Keys for VS, Mesh, and Compute never collide in PRE_ROOTS.
+        let key_vs = super::root_desc_key(&[], &[], vs);
+        let key_mesh = super::root_desc_key(&[], &[], mesh);
+        let key_cs = super::root_desc_key(&[], &[], compute);
+        assert_ne!(key_vs, key_mesh);
+        assert_ne!(key_vs, key_cs);
+        assert_ne!(key_mesh, key_cs);
+
+        // All three flag sets serialize cleanly with D3D12SerializeVersionedRootSignature.
+        assert!(super::serialize_root_signature_with_flags(&[], &[], vs).is_ok());
+        assert!(super::serialize_root_signature_with_flags(&[], &[], mesh).is_ok());
+        assert!(super::serialize_root_signature_with_flags(&[], &[], compute).is_ok());
+    }
+
+    #[test]
+    fn depth_stencil_is_read_only_checks_depth_and_stencil_write_masks() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let mut d = D3D12_DEPTH_STENCIL_DESC {
+            DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+            StencilEnable: false.into(),
+            StencilWriteMask: 0xff,
+            ..Default::default()
+        };
+        assert!(super::depth_stencil_is_read_only(&d));
+
+        d.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        assert!(!super::depth_stencil_is_read_only(&d));
+
+        d.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        d.StencilEnable = true.into();
+        d.StencilWriteMask = 0xff;
+        assert!(!super::depth_stencil_is_read_only(&d));
+
+        d.StencilWriteMask = 0;
+        assert!(super::depth_stencil_is_read_only(&d));
+    }
+}
+
+/// Whether Root Signature 1.1 `DATA_STATIC_WHILE_SET_AT_EXECUTE` and unused-stage
+/// `DENY_*_SHADER_ROOT_ACCESS` flags are enabled (`VICTORYX_RS11_STATIC`, default ON).
+/// Exported so `pipeline/manifest.rs` can include it in the PSO disk-cache key.
+pub(crate) fn rs11_static_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORYX_RS11_STATIC")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
 }
 
 /// Root-descriptor flags for a non-tabled root parameter (ported from
-/// `larpcity/larp` #5497 / `Androtim/MiniXS` #567, GPL-3.0-or-later):
-/// read-only layer metadata root SRVs (`SLOT_STRIDES`, `SLOT_SHIFTS`) use
-/// `DATA_STATIC_WHILE_SET_AT_EXECUTE`, letting drivers (including AMD `amdxc64`)
-/// cache metadata loads without volatile coherence overhead; all other descriptors
-/// stay `DATA_VOLATILE`.
+/// `larpcity/larp` #5497 / `Androtim/MiniXS` #567 and extended for Phase 3):
+/// read-only layer metadata (`SLOT_STRIDES`, `SLOT_SHIFTS`) and RTAS root SRVs
+/// (`is_rtas_slot`) use `DATA_STATIC_WHILE_SET_AT_EXECUTE` when
+/// `VICTORYX_RS11_STATIC` is enabled. Promoted direct constant SRVs
+/// (`is_direct_constant_slot`) use `DATA_STATIC_WHILE_SET_AT_EXECUTE` only when
+/// `!any_stage_stores` (a `ConstantKind::Card` direct constant may point into a
+/// GPU-writable shadow buffer). `SLOT_MEMORY` (`t253`) and all UAVs stay
+/// `DATA_VOLATILE`.
 fn root_descriptor_flags(
     kind: D3D12_ROOT_PARAMETER_TYPE,
     slot: u8,
+    static_flags: bool,
+    any_stage_stores: bool,
 ) -> D3D12_ROOT_DESCRIPTOR_FLAGS {
+    if !static_flags {
+        return D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+    }
     match kind {
         D3D12_ROOT_PARAMETER_TYPE_SRV
-            if matches!(slot, vx_shader::emit::SLOT_STRIDES | vx_shader::emit::SLOT_SHIFTS) =>
+            if matches!(slot, vx_shader::emit::SLOT_STRIDES | vx_shader::emit::SLOT_SHIFTS)
+                || vx_shader::emit::sites::is_rtas_slot(slot)
+                || (!any_stage_stores && vx_shader::emit::is_direct_constant_slot(slot)) =>
         {
             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
         }
@@ -2042,17 +2181,57 @@ fn root_descriptor_flags(
     }
 }
 
+/// Computes `D3D12_ROOT_SIGNATURE_FLAGS` for compute, graphics VS, or graphics
+/// Mesh pipelines, denying unused shader stages when `static_flags` is enabled
+/// so GPU drivers (AMD RDNA 4 and NVIDIA) skip allocating root SGPR/constant
+/// slots for stages that never exist in the PSO.
+fn root_signature_flags(compute: bool, mesh: bool, static_flags: bool) -> D3D12_ROOT_SIGNATURE_FLAGS {
+    let base = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    if compute {
+        return base;
+    }
+    if mesh {
+        return if static_flags {
+            base | D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS
+                | D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+                | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+                | D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS
+                | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS
+        } else {
+            base | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+        };
+    }
+    if static_flags {
+        base | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+            | D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+            | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+            | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS
+            | D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS
+    } else {
+        base | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+    }
+}
+
 /// The serialized root signature (version 1.1) of [`root_signature`]: no device needed.
+#[cfg(test)]
 pub(super) fn serialize_root_signature(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<Vec<u8>> {
-    let input = if compute {
-        D3D12_ROOT_SIGNATURE_FLAG_NONE
-    } else {
-        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
-    };
+    serialize_root_signature_with_flags(
+        params,
+        samplers,
+        root_signature_flags(compute, false, rs11_static_enabled()),
+    )
+}
+
+fn serialize_root_signature_with_flags(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> windows::core::Result<Vec<u8>> {
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -2061,9 +2240,7 @@ pub(super) fn serialize_root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input
-                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                Flags: flags,
             },
         },
     };

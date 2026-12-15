@@ -1823,14 +1823,11 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
-/// Spin iterations in [`read_record`] before sleeping 1 ms.
-///
-/// 32 spins (~1 µs) caused command-list recording threads to hit 1 ms sleeps
-/// on ordinary, unpreempted writes to other slots in the same stripe, producing
-/// periodic 50–100 ms frame-time spikes on Windows (first measured in #923).
-/// 2048 spins (~tens of µs) lets normal writers finish without sleeping while
-/// still backing off to 1 ms when a writer is genuinely preempted.
-const READ_SPINS: u32 = 2048;
+/// Spin iterations in [`read_record`] before yielding or sleeping 1 ms
+/// (`skuza-oss/vodka` `4d323f0`, GPL-3.0-or-later): keeps fast cache-miss
+/// retries without burning SMT sibling cores when a writer is preempted.
+const READ_RECORD_YIELD: u32 = 64;
+const READ_SPINS: u32 = 128;
 
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
@@ -1867,6 +1864,9 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         // Yielding only to other runnable peers can keep all cores busy.
         if spins_left > 0 {
             spins_left -= 1;
+            if spins_left == READ_RECORD_YIELD {
+                std::thread::yield_now();
+            }
             spin_loop();
         } else {
             sleep(std::time::Duration::from_millis(1));

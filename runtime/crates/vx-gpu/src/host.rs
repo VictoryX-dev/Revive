@@ -3093,10 +3093,15 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
-    /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
-    /// the buffer, the bytes used, and whether it is in the constant buffer
-    /// state (it decays to the common state when a submission has run).
-    card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    /// Device-local slab(s) for card-side constant copies (`HostList::card_constants`),
+    /// taken from the global [`CARD_CONST_SPARE`] pool on first use and returned on
+    /// `HostList::reset()` / `Drop` so idle command lists pin zero `Pool::Bind` VRAM.
+    card_constants: Mutex<CardConstants>,
+    /// Fast-path flag indicating `pending_barriers` holds coalesced title barriers.
+    has_pending_barriers: std::sync::atomic::AtomicBool,
+    /// Coalesced in-list enhanced barriers queued until the next GPU action or
+    /// list close (`VICTORYX_COALESCE_LIST_BARRIERS`, default ON).
+    pending_barriers: Mutex<crate::barriers::Batch>,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -3153,6 +3158,130 @@ pub(crate) struct HostList {
     /// (`crate::barriers::Marks`).
     #[cfg(feature = "diagnostics")]
     barrier_marks: Mutex<crate::barriers::Marks>,
+}
+
+/// Initial device-local slab size for `HostList::card_constants_at` (256 KiB).
+const CARD_CONST_FIRST: u64 = 256 << 10;
+/// Overflow device-local slab size for `HostList::card_constants_at` (1 MiB).
+const CARD_CONST_FULL: u64 = 1 << 20;
+/// Maximum spare `Pool::Bind` VRAM retained globally for recycled `card_constants` slabs (32 MiB).
+const CARD_CONST_SPARE_MOST: u64 = 32 << 20;
+
+/// Global spare pool for `HostList::card_constants` slabs so idle command lists
+/// pin zero `Pool::Bind` VRAM while hot lists reuse slabs without re-allocating.
+/// Ported from `skuza-oss/vodka` (`60e4ffd`, GPL-3.0-or-later).
+struct CardConstPool<T> {
+    first: Vec<T>,
+    full: Vec<T>,
+    bytes: u64,
+}
+
+impl<T> CardConstPool<T> {
+    fn new() -> Self {
+        Self {
+            first: Vec::with_capacity((CARD_CONST_SPARE_MOST / CARD_CONST_FIRST) as usize),
+            full: Vec::with_capacity((CARD_CONST_SPARE_MOST / CARD_CONST_FULL) as usize),
+            bytes: 0,
+        }
+    }
+
+    fn take(&mut self, size: u64) -> Option<T> {
+        let slab = match size {
+            CARD_CONST_FIRST => self.first.pop()?,
+            CARD_CONST_FULL => self.full.pop()?,
+            _ => return None,
+        };
+        self.bytes -= size;
+        Some(slab)
+    }
+
+    /// Admits returned slabs up to [`CARD_CONST_SPARE_MOST`]. Excess slabs
+    /// remain in `slabs` so the caller drops their COM resources outside the lock.
+    fn give(&mut self, slabs: &mut Vec<(T, u64)>) {
+        let mut excess = Vec::new();
+        for (slab, size) in slabs.drain(..) {
+            if matches!(size, CARD_CONST_FIRST | CARD_CONST_FULL) && size <= CARD_CONST_SPARE_MOST - self.bytes {
+                self.bytes += size;
+                if size == CARD_CONST_FIRST {
+                    self.first.push(slab);
+                } else {
+                    self.full.push(slab);
+                }
+            } else {
+                excess.push((slab, size));
+            }
+        }
+        *slabs = excess;
+    }
+}
+
+static CARD_CONST_SPARE: std::sync::LazyLock<Mutex<CardConstPool<ID3D12Resource>>> =
+    std::sync::LazyLock::new(|| Mutex::new(CardConstPool::new()));
+
+fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
+    if let Some(slab) = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size) {
+        return Some(slab);
+    }
+    let buffer = host.uav_buffer(Pool::Bind, size)?;
+    name(&buffer, || "list constants on the card".into());
+    Some(buffer)
+}
+
+/// Detaches active slabs before taking the global pool lock or releasing COM
+/// references. Used by both `HostList::clear()` and `Drop for HostList`.
+fn return_card_constants(constants: &Mutex<CardConstants>) {
+    let mut slabs = {
+        let mut active = constants.lock().unwrap_or_else(|e| e.into_inner());
+        active.used = 0;
+        active.readable = false;
+        std::mem::take(&mut active.slabs)
+    };
+    if !slabs.is_empty() {
+        CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner()).give(&mut slabs);
+    }
+    // Excess buffers drop here, outside both locks.
+}
+
+/// Per-list active `card_constants` slabs. Returns all slabs to
+/// [`CARD_CONST_SPARE`] on `clear()` and `Drop` (zero pinned VRAM on idle lists).
+#[derive(Default)]
+struct CardConstants {
+    slabs: Vec<(ID3D12Resource, u64)>,
+    used: u64,
+    readable: bool,
+}
+
+impl CardConstants {
+    fn alloc(&mut self, host: &Host, room: u64) -> Option<(ID3D12Resource, u64, bool)> {
+        if let Some((slab, cap)) = self.slabs.last()
+            && self.used + room <= *cap
+        {
+            let at = self.used;
+            self.used += room;
+            let was_readable = self.readable;
+            self.readable = true;
+            return Some((slab.clone(), at, was_readable));
+        }
+        let size = if self.slabs.is_empty() && room <= CARD_CONST_FIRST {
+            CARD_CONST_FIRST
+        } else if room <= CARD_CONST_FULL {
+            CARD_CONST_FULL
+        } else {
+            return None;
+        };
+        let slab = take_card_const_slab(host, size)?;
+        let out = slab.clone();
+        self.slabs.push((slab, size));
+        self.used = room;
+        self.readable = true;
+        Some((out, 0, false))
+    }
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        return_card_constants(&self.card_constants);
+    }
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -7718,6 +7847,8 @@ impl Host {
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
+                has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
+                pending_barriers: Mutex::default(),
                 card_reads: Mutex::default(),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
@@ -12096,6 +12227,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.flush_pending_barriers();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -12231,6 +12363,8 @@ impl HostList {
         self.has_away.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.has_gpu_work.store(false, Ordering::Relaxed);
+        self.has_pending_barriers.store(false, Ordering::Relaxed);
+        self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -12238,11 +12372,9 @@ impl HostList {
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
-        if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            // Every submission of the list has run: the buffer is free, and
-            // in the common state again.
-            (c.1, c.2) = (0, false);
-        }
+        // Every submission of the list has run: return pooled card_constants
+        // slabs to the global spare pool so idle lists pin zero Bind VRAM.
+        return_card_constants(&self.card_constants);
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pix_depth.store(0, Ordering::Relaxed);
         {
@@ -12285,6 +12417,7 @@ impl HostList {
     /// first ([`Named::last`]).
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+        self.flush_pending_barriers();
         let legal = legal_for(copy.flags(), wanted);
         // The same use as the list's last one of this texture: nothing to note, not another
         // use ([`HostList::used_lately_copy`]). Not for the layer's own textures, writes the
@@ -12375,6 +12508,7 @@ impl HostList {
         &self,
         copies: &mut Vec<std::sync::Arc<crate::resource::HostTexture>>,
     ) {
+        self.flush_pending_barriers();
         if copies.is_empty() {
             return;
         }
@@ -12653,6 +12787,7 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
+        self.flush_pending_barriers();
         if self.twin_copy(depth, twin, sub, true) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
@@ -12673,6 +12808,7 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
+        self.flush_pending_barriers();
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         if !self.twin_copy(depth, twin, sub, false) {
@@ -12783,6 +12919,7 @@ impl HostList {
             let started = std::time::Instant::now();
             let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
             if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
+                self.flush_pending_barriers();
                 // SAFETY: an open list and our query heap.
                 unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
             }
@@ -12832,6 +12969,7 @@ impl HostList {
             {
                 let at = _notes.len() as u32;
                 if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
+                    self.flush_pending_barriers();
                     // SAFETY: an open list and our query heap.
                     unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
                 }
@@ -12915,10 +13053,48 @@ impl HostList {
         self.hudless.swap(0, Ordering::Relaxed)
     }
 
+    /// Queues finalized title barriers for coalescing with adjacent title
+    /// barrier calls until the next GPU action or list close.
+    pub(crate) fn queue_barriers(&self, globals: &[crate::barriers::Global], textures: &[crate::barriers::Texture]) {
+        if globals.is_empty() && textures.is_empty() {
+            return;
+        }
+        self.has_gpu_work.store(true, Ordering::Relaxed);
+        let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        if !pending.try_merge(globals, textures) {
+            pending.record(&self.list7);
+            pending.clear();
+            pending.try_merge(globals, textures);
+        }
+        self.has_pending_barriers.store(!pending.is_empty(), Ordering::Release);
+    }
+
+    /// Flushes any queued title barriers onto `self.list7` before a GPU action
+    /// or list close. Inline fast path costs one atomic load when empty.
+    #[inline]
+    pub(crate) fn flush_pending_barriers(&self) {
+        if self.has_pending_barriers.load(Ordering::Acquire) {
+            self.flush_pending_barriers_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_pending_barriers_slow(&self) {
+        let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        if !pending.is_empty() {
+            pending.record(&self.list7);
+            pending.clear();
+        }
+        self.has_pending_barriers.store(false, Ordering::Release);
+    }
+
     /// Records that this list contains at least one GPU-executing command
-    /// (draw, dispatch, copy, clear, resolve, barrier, query, or RT build).
+    /// (draw, dispatch, copy, clear, resolve, barrier, query, or RT build),
+    /// flushing any coalesced pending title barriers first.
     #[inline]
     pub(crate) fn mark_work(&self) {
+        self.flush_pending_barriers();
         self.has_gpu_work.store(true, Ordering::Relaxed);
     }
 
@@ -13048,69 +13224,28 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        const SIZE: u64 = 1 << 20;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
         if len == 0 || shadow.left(address) < len {
             return None;
         }
         let room = len.next_multiple_of(256);
-        let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
-        if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
-            name(&buffer, || "list constants on the card".into());
-            *c = Some((buffer, 0, false));
-        }
-        let (buffer, used, readable) = c.as_mut()?;
-        let buffer: &ID3D12Resource = buffer;
-        if *used + room > SIZE {
-            return None;
-        }
-        let at = *used;
-        *used += room;
-        // Read as a constant buffer (a root view) and through a raw view (a
-        // table's constants): compute lists omit PIXEL_SHADER_RESOURCE.
-        let constants = if self.is_compute() {
-            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-        } else {
-            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-        };
+        let (buffer, at, was_readable) =
+            self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).alloc(host, room)?;
+        self.mark_work();
+        crate::barriers::card_copy_before(self, Some(&shadow.buffer), &buffer, was_readable);
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
-        self.mark_work();
         unsafe {
-            let shadow_uav = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        // SAFETY: borrowed pointer; ResourceBarrier does not take ownership.
-                        pResource: std::mem::transmute_copy(&shadow.buffer),
-                    }),
-                },
-            };
-            // What shaders of this list wrote to `shadow.buffer` before, batched
-            // with transitioning the constant scratch buffer into COPY_DEST.
-            if *readable {
-                self.list.ResourceBarrier(&[
-                    transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
-                    shadow_uav,
-                ]);
-            } else {
-                self.list.ResourceBarrier(&[shadow_uav]);
-            }
-            self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
-            *readable = true;
-            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
-                std::ptr::from_ref(shadow) as usize,
-                address as usize,
-                (address + len) as usize,
-            ));
-            Some((buffer.clone(), at))
+            self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
         }
+        crate::barriers::card_copy_after(self, Some(&shadow.buffer), &buffer);
+        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
+            std::ptr::from_ref(shadow) as usize,
+            address as usize,
+            (address + len) as usize,
+        ));
+        Some((buffer, at))
     }
 
     /// [`copy_late`], at a title buffer copy the submission's plan takes to
@@ -19282,6 +19417,8 @@ pub(crate) mod pix_test_support {
             card_budget: OnceLock::new(),
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
+            has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
+            pending_barriers: Mutex::default(),
             card_reads: Mutex::default(),
             rt_read: std::sync::atomic::AtomicBool::new(false),
             rt_write: std::sync::atomic::AtomicBool::new(false),
@@ -20486,5 +20623,29 @@ mod mips_send_wave_tests {
             "mips_send 64 copies: per-op={om:.2} us ({old_calls} ResourceBarrier calls) | wave-batched={nm:.2} us ({new_calls} call) | speedup={:.2}x",
             om / nm
         );
+    }
+
+    #[test]
+    fn card_constants_pool_caps_spare_vram_and_releases_excess_outside_lock() {
+        let mut pool: CardConstPool<u32> = CardConstPool::new();
+        let mut slabs: Vec<(u32, u64)> = (0..40).map(|i| (i, CARD_CONST_FULL)).collect();
+        pool.give(&mut slabs);
+        // Pool admits up to CARD_CONST_SPARE_MOST (32 MiB) and leaves excess in `slabs`.
+        assert_eq!(pool.bytes, CARD_CONST_SPARE_MOST);
+        assert_eq!(slabs.len(), 8);
+        assert_eq!(pool.take(CARD_CONST_FULL), Some(31));
+        assert_eq!(pool.bytes, CARD_CONST_SPARE_MOST - CARD_CONST_FULL);
+        // Four 256 KiB slabs fit in the freed 1 MiB headroom; a fifth stays in `slabs`.
+        let mut smalls: Vec<(u32, u64)> = (100..105).map(|i| (i, CARD_CONST_FIRST)).collect();
+        pool.give(&mut smalls);
+        assert_eq!(pool.bytes, CARD_CONST_SPARE_MOST);
+        assert_eq!(smalls.len(), 1);
+        assert_eq!(smalls[0].0, 104);
+        assert_eq!(pool.take(CARD_CONST_FIRST), Some(103));
+        assert_eq!(pool.take(CARD_CONST_FIRST), Some(102));
+        // Unknown slab size is rejected cleanly.
+        let mut weird = vec![(999, 512 << 10)];
+        pool.give(&mut weird);
+        assert_eq!(weird.len(), 1);
     }
 }

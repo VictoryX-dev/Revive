@@ -379,6 +379,14 @@ pub(crate) struct State {
     /// What the bound depth view needs of its texture ([`depth_state`]):
     /// `DEPTH_WRITE` or `DEPTH_READ`.
     depth_state: u32,
+    /// Whether `OMSetRenderTargets` currently has a synthesized read-only DSV
+    /// bound for a depth-read-only pipeline (`VICTORYX_READ_ONLY_DSV`, default ON)
+    /// while the title's original DSV was `DEPTH_WRITE`.
+    depth_bound_ro: bool,
+    /// Whether the currently bound depth view has an explicit host `D3D12_DEPTH_STENCIL_VIEW_DESC`
+    /// (`record.depth_desc().is_some()`), required to synthesize read-only DSV flags without
+    /// re-entering `targets_viewed` on every draw for NULL-desc DSVs.
+    depth_has_desc: bool,
     /// The host list's last uses of its textures (`HostList::uses_key`)
     /// and the depth view's use when the targets were last noted as used:
     /// while both are the same they are not noted again
@@ -2876,6 +2884,8 @@ impl State {
             depth,
             targets_key,
             depth_state,
+            depth_bound_ro,
+            depth_has_desc,
             targets_noted,
             topology,
             topology_set,
@@ -2952,6 +2962,8 @@ impl State {
         *depth = 0;
         *targets_key = 0;
         *depth_state = 0;
+        *depth_bound_ro = false;
+        *depth_has_desc = false;
         *targets_noted = None;
         *topology = 0;
         *topology_set = false;
@@ -3313,6 +3325,7 @@ impl State {
             }
         }
         self.depth_view = crate::descriptor::dsv_record(depth);
+        self.depth_bound_ro = false;
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
@@ -3354,13 +3367,39 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        self.depth_has_desc = false;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            let orig_desc = record.depth_desc();
+            self.depth_has_desc = orig_desc.is_some();
+            self.depth_state = depth_state(texture, orig_desc.as_ref());
+            if self.depth_state != DEPTH_WRITE {
+                self.depth_bound_ro = false;
+            }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            let bound_desc = if self.depth_bound_ro {
+                match orig_desc {
+                    Some(mut desc) => {
+                        let format = if desc.Format.0 == 0 {
+                            // SAFETY: a live texture; a view without a format inherits its resource format.
+                            unsafe { texture.GetDesc() }.Format.0
+                        } else {
+                            desc.Format.0
+                        };
+                        desc.Flags = dsv_flags_for_pipeline(desc.Flags, format, true);
+                        Some(desc)
+                    }
+                    None => {
+                        self.depth_bound_ro = false;
+                        None
+                    }
+                }
+            } else {
+                orig_desc
+            };
+            Some(host.dsv(texture, bound_desc.as_ref()))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
@@ -3702,6 +3741,13 @@ impl State {
         if !self.input_buffers(list, p.slots, indexed) {
             return false;
         }
+        if read_only_dsv_enabled() && self.depth != 0 && self.depth_state == DEPTH_WRITE {
+            let want_ro = should_bind_read_only_dsv(p.depth_read_only, self.depth_has_desc);
+            if want_ro != self.depth_bound_ro {
+                self.depth_bound_ro = want_ro;
+                self.targets_viewed(list);
+            }
+        }
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
         {
@@ -3829,7 +3875,13 @@ impl State {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         const RENDER_TARGET: u32 = 0x4;
-        let depth_state = if self.depth == 0 { 0 } else { self.depth_state };
+        let depth_state = if self.depth == 0 {
+            0
+        } else if self.depth_bound_ro {
+            DEPTH_READ
+        } else {
+            self.depth_state
+        };
         if self.targets_noted == Some((list.uses_key(), depth_state)) {
             #[cfg(feature = "diagnostics")]
             {
@@ -5074,8 +5126,11 @@ impl State {
             return None;
         }
         let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
-        let (targets, depth): (&[usize], _) =
-            if compute { (&[], None) } else { (&self.targets, Some((self.depth, self.depth_state != DEPTH_READ))) };
+        let (targets, depth): (&[usize], _) = if compute {
+            (&[], None)
+        } else {
+            (&self.targets, Some((self.depth, self.depth_state != DEPTH_READ && !self.depth_bound_ro)))
+        };
         crate::passrec::before(list, p, what, || self.record_views(p, compute), targets, depth)
     }
 
@@ -8219,6 +8274,47 @@ fn lasts_of(steady: Option<Steady>) -> Lasts {
     steady.map_or(Lasts::Counts, Steady::lasts)
 }
 
+/// Parses `VICTORYX_READ_ONLY_DSV` (default ON unless explicitly disabled).
+fn parse_read_only_dsv(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether depth-read-only pipelines automatically bind a read-only DSV when
+/// the title's bound DSV was writable (`VICTORYX_READ_ONLY_DSV`, default ON),
+/// preserving hardware HiZ/HTILE without read-modify-write DB stalls.
+fn read_only_dsv_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_read_only_dsv(std::env::var("VICTORYX_READ_ONLY_DSV").ok().as_deref()))
+}
+
+/// Whether a read-only DSV override should be bound for this draw. Requires
+/// both a depth-read-only pipeline AND an explicit host DSV description (NULL-desc
+/// DSVs cannot have read-only flags synthesized without thrashing `OMSetRenderTargets`).
+#[inline]
+fn should_bind_read_only_dsv(pipeline_depth_read_only: bool, has_explicit_dsv_desc: bool) -> bool {
+    pipeline_depth_read_only && has_explicit_dsv_desc
+}
+
+/// Computes the DSV flags to bind for a pipeline: adds `READ_ONLY_DEPTH` (and
+/// `READ_ONLY_STENCIL` for depth+stencil formats) when `depth_read_only` is true.
+fn dsv_flags_for_pipeline(
+    orig: D3D12_DSV_FLAGS,
+    format: i32,
+    depth_read_only: bool,
+) -> D3D12_DSV_FLAGS {
+    // D16_UNORM (55), R16_TYPELESS (53), D32_FLOAT (40), R32_TYPELESS (39):
+    // depth-only formats without a stencil plane (D3D12 rejects READ_ONLY_STENCIL on them).
+    const ONE_PLANE: [i32; 4] = [55, 53, 40, 39];
+    if !depth_read_only {
+        return orig;
+    }
+    let mut flags = orig | D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+    if !ONE_PLANE.contains(&format) {
+        flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+    }
+    flags
+}
+
 /// What a depth view does with its texture: `DEPTH_READ` if the view
 /// writes no plane the format has (the title's read-only flags, with
 /// which the host view is made), else `DEPTH_WRITE`
@@ -9671,5 +9767,41 @@ mod root_view_and_clamp_tests {
         assert_eq!(direct_rect_draw_range(2, 0, false, true), (0, 0));
         // CPU vertex-buffer fallback: expanded into fresh buffer starting at 0.
         assert_eq!(direct_rect_draw_range(300, 9, true, false), (600, 0));
+    }
+
+    #[test]
+    fn read_only_dsv_env_parser_and_flags_respect_depth_and_stencil_formats() {
+        use super::{dsv_flags_for_pipeline, parse_read_only_dsv, should_bind_read_only_dsv};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_DSV_FLAG_NONE, D3D12_DSV_FLAG_READ_ONLY_DEPTH, D3D12_DSV_FLAG_READ_ONLY_STENCIL,
+        };
+        assert!(parse_read_only_dsv(None));
+        assert!(parse_read_only_dsv(Some("1")));
+        assert!(parse_read_only_dsv(Some("on")));
+        assert!(!parse_read_only_dsv(Some("0")));
+        assert!(!parse_read_only_dsv(Some("off")));
+        assert!(!parse_read_only_dsv(Some("false")));
+        assert!(!parse_read_only_dsv(Some("NO")));
+
+        // NULL-desc DSV (`orig_desc == None`) must never request read-only rebind (avoids per-draw OM thrash).
+        assert!(should_bind_read_only_dsv(true, true));
+        assert!(!should_bind_read_only_dsv(true, false));
+        assert!(!should_bind_read_only_dsv(false, true));
+        assert!(!should_bind_read_only_dsv(false, false));
+
+        // Depth-only format (D32_FLOAT = 40, D16_UNORM = 55): only READ_ONLY_DEPTH.
+        assert_eq!(dsv_flags_for_pipeline(D3D12_DSV_FLAG_NONE, 40, true), D3D12_DSV_FLAG_READ_ONLY_DEPTH);
+        assert_eq!(dsv_flags_for_pipeline(D3D12_DSV_FLAG_NONE, 55, true), D3D12_DSV_FLAG_READ_ONLY_DEPTH);
+        // Depth+stencil format (D32_FLOAT_S8X24_UINT = 20, D24_UNORM_S8_UINT = 45): both planes read-only.
+        assert_eq!(
+            dsv_flags_for_pipeline(D3D12_DSV_FLAG_NONE, 20, true),
+            D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL
+        );
+        assert_eq!(
+            dsv_flags_for_pipeline(D3D12_DSV_FLAG_NONE, 45, true),
+            D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL
+        );
+        // Depth-writing pipeline: original flags preserved unchanged.
+        assert_eq!(dsv_flags_for_pipeline(D3D12_DSV_FLAG_NONE, 20, false), D3D12_DSV_FLAG_NONE);
     }
 }
