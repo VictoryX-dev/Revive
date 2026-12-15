@@ -1,65 +1,38 @@
-//! AMD FSR frame generation: the second of [`crate::dlssfg`]'s two
-//! generators, through AMD's runtime ([`crate::ffx`]), which runs the newest
-//! version the card has (FSR 4's frame generation on the cards that have
-//! it, else FSR 3.1's frame interpolation). It generates one frame to each
-//! of the title's.
+//! AMD FSR frame generation (`4.0.2` ML on RDNA 4 / `3.1.x` elsewhere), plus
+//! the unified swap-chain proxy wrapper [`Proxy`] hosting either AMD's
+//! FidelityFX DX12 proxy swap chain (`VICTORYX_FSR_PROXY=1`) or Intel's XeSS
+//! Frame Generation proxy swap chain ([`crate::xefg::Presentation`]).
 //!
-//! On native Windows AMD GPUs with SDR output (`DXGI_FORMAT_R8G8B8A8_UNORM`,
-//! without Streamline), opting in with `VICTORYX_FSR_PROXY=1` (default-off;
-//! always off on non-AMD GPUs and Wine/Proton) enables AMD's FidelityFX DX12
-//! proxy swap chain (`frame-interpolation-swap-chain`), which runs the
-//! generation callback and paces rendered and generated frames using its own
-//! presentation queue and GPU timestamps. When proxy mode is active, separate
-//! overlay planes are registered via `RegisterUiResource`
-//! (`VICTORYX_FSR_PROXY_UI`, default-on unless `0`/`off`/`false`/`no`) so
-//! optical flow sees the HUD-less scene and AMD's proxy composites the
-//! premultiplied-alpha UI onto both generated and real frames.
-//! Ported from `larpcity/larp#3624` (GPL-3.0-or-later).
-//!
-//! Otherwise (by default, on non-AMD/Wine, HDR output, exposure/aspect scaling,
-//! window size mismatch, or DittoSR), it falls back to manual driving
-//! (`frame-interpolation-api.md`, "Dispatch frame generation"): the
-//! configuration and preparation name
-//! `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY` (the generation has
-//! no flags), and [`crate::dlssfg`]'s pacer shows the pictures.
-//!
-//! A frame of the title's is given to it by three calls, in the order FSR 4
-//! requires (`frame-interpolation-ml.md`, "Call order"), all recorded at the
-//! title's present on [`crate::dlssfg`]'s list, on the graphics queue
-//! (no asynchronous work): the configuration; the preparation, with the
-//! frame's depth, motion vectors, jitter and camera, as the title gives
-//! them to its own FidelityFX upscaler; and the generation, with the
-//! title's picture in and the frame before it out. The three name one
-//! frame number, one more than the last frame's: any other step, or a
-//! reset, starts the generation anew.
-//!
-//! The context is not thread-safe (`frame-interpolation-api.md`, "Thread
-//! safety"): it is made, used and destroyed under [`crate::dlssfg`]'s lock
-//! of its presenting side.
-//!
-//! DittoSR's frame generation is the same three calls on its runtime
-//! ([`ffx::Library::Ditto`]), which makes a context of its own (no
-//! swap chain) and answers its preparation and generation with its warp.
-//! It takes FSR 3.1's preparation (`ffxDispatchDescFrameGenerationPrepare`),
-//! not FSR 4's second one: the first's fields are the start of the second's,
-//! so the same description is passed with the first's type, and the camera's
-//! axes after them are not read.
+//! Upgrades over baseline:
+//! - Full FidelityFX SDK 2.0 `ffx_framegeneration.h` flags: `ASYNC_WORKLOAD_SUPPORT`
+//!   (async compute queue overlap on AMD proxy path via `VICTORYX_FSR_PROXY_ASYNC`,
+//!   default on when proxy is enabled) and `DEPTH_INFINITE`.
+//! - Accurate HDR transfer function + luminance metadata for both scRGB
+//!   (`R16G16B16A16_FLOAT`) and HDR10 PQ (`R10G10B10A2_UNORM` when `hdr::hdr_active()`),
+//!   matching AMD's `ffx_opticalflow_prepare_luma.h`.
+//! - Rotating HUD-less support on the AMD proxy path (`VGLALALA/vodka-rdna` `20b03d55`)
+//!   and `ffx::device_removed()` safety guards (`skuza-oss/vodka`, GPL-3.0-or-later).
+//! - Semver-aware version matching shared with [`crate::fsr`] (`larpcity/larp#5254`).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12GraphicsCommandList, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+};
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
 use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
 
-/// `FfxApiCreateContextFramegenerationFlags`.
+/// `FfxApiCreateContextFramegenerationFlags` (`ffx_framegeneration.h`).
+pub(crate) const ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
 const MOTION_VECTORS_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
+const DEPTH_INFINITE: u32 = 1 << 4;
 const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
@@ -76,12 +49,7 @@ const SWAP_CHAIN_VERSION: u64 = 0x0003_000B;
 const UI_PREMUL_ALPHA: u32 = 1 << 0;
 const UI_DOUBLE_BUFFER: u32 = 1 << 1;
 
-/// `FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION` (4.0.0): packed `u32` header
-/// ABI version telling the runtime which C struct layout these descriptors
-/// match (`ffxCreateContextDescFrameGenerationSwapChainVersionDX12`,
-/// `SWAP_CHAIN_VERSION`). Provider selection uses a separate chained
-/// [`ffx::OverrideVersion`] (`FFX_API_DESC_TYPE_OVERRIDE_VERSION = 5`) carrying
-/// the opaque `u64` ID returned by [`ffx::versions`].
+/// `FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION` (4.0.0).
 const SWAP_CHAIN_HEADERS_VERSION: u32 = 4 << 22;
 
 /// `ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12`.
@@ -104,12 +72,12 @@ struct SwapChainDesc {
     queue: *mut c_void,
 }
 
-/// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
-/// (4.0.2).
+/// `FFX_FRAMEGENERATION_VERSION`: 4.0.2.
 const HEADERS_VERSION: u32 = (4 << 22) | 2;
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
+const TRANSFER_PQ: u32 = 1;
 const TRANSFER_SCRGB: u32 = 2;
 
 /// `ffxCreateContextDescFrameGeneration`.
@@ -136,9 +104,26 @@ struct OverrideVersion {
     id: u64,
 }
 
-/// The version id `VICTORYX_FSR_FG_VERSION` asks for (`3.1`, `4.0`, `3.1.6`: the first version
-/// the runtime offers whose name holds it), if it names one the card has. `None`: the
-/// runtime picks the newest, as without the switch.
+/// Parses a dotted FidelityFX provider version (`"4.1.2"`) into a sortable
+/// numeric tuple (`larpcity/larp#5254`, GPL-3.0-or-later).
+pub(crate) fn parse_version_tuple(name: &str) -> (u32, u32, u32) {
+    let mut parts = name.trim().split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+/// Whether `name` (`"4.1.2"`) matches a user version prefix (`"4"`, `"4.1"`, `"4.1.2"`).
+pub(crate) fn version_matches(requested: &str, name: &str) -> bool {
+    let req = requested.trim();
+    let cand = name.trim();
+    cand == req || cand.starts_with(&format!("{req}."))
+}
+
+/// The version id `VICTORYX_FSR_FG_VERSION` asks for (highest matching semver),
+/// if it names one the card offers.
 fn pinned_version(library: ffx::Library) -> Option<(u64, String)> {
     static PINNED: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
     PINNED
@@ -148,9 +133,19 @@ fn pinned_version(library: ffx::Library) -> Option<(u64, String)> {
                 return None;
             }
             let offered = ffx::versions(library, ffx::CREATE_FRAMEGENERATION);
-            let found = offered.iter().find(|(_, name)| name.contains(asked.as_str())).cloned();
+            let found = offered
+                .iter()
+                .filter(|(_, name)| version_matches(&asked, name))
+                .max_by(|(id_a, name_a), (id_b, name_b)| {
+                    parse_version_tuple(name_a)
+                        .cmp(&parse_version_tuple(name_b))
+                        .then_with(|| id_a.cmp(id_b))
+                })
+                .cloned();
             match &found {
-                Some((_, name)) => tracing::info!(asked, version = %name, "FSR frame generation: version pinned by VICTORYX_FSR_FG_VERSION"),
+                Some((_, name)) => {
+                    tracing::info!(asked, version = %name, "FSR frame generation: version pinned by VICTORYX_FSR_FG_VERSION");
+                }
                 None => tracing::warn!(
                     asked,
                     offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
@@ -246,15 +241,52 @@ const _: () = {
     assert!(std::mem::size_of::<ffx::OverrideVersion>() == 24);
 };
 
+/// Resolves `(is_hdr, transfer_function, [min_nits, max_nits])` per official
+/// AMD `ffx_opticalflow_prepare_luma.h` and `ffx_framegeneration.h`.
+pub(crate) fn transfer_and_luminance(
+    picture: DXGI_FORMAT,
+    hdr_pq_active: bool,
+    display_info: Option<[f32; 3]>,
+) -> (bool, u32, [f32; 2]) {
+    if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        // scRGB: `ffxscRGBToLinear` normalizes `(value - min/80) / ((max - min)/80)`.
+        // Use host display HDR range when HDR is enabled so highlights >80 nits
+        // are not clipped; keep `[0.0, 80.0]` for SDR linear FP16 windows.
+        let lum = match display_info {
+            Some([min, max, _]) if max > 80.0 && max.is_finite() => [min.clamp(0.0, max - 1.0), max],
+            _ => [0.0, 80.0],
+        };
+        (true, TRANSFER_SCRGB, lum)
+    } else if picture == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_pq_active {
+        let lum = match display_info {
+            Some([min, max, _]) if max > 80.0 && max.is_finite() => [min.clamp(0.0, max - 1.0), max],
+            _ => [0.0, 1000.0],
+        };
+        (true, TRANSFER_PQ, lum)
+    } else {
+        (false, TRANSFER_SRGB, [0.0, 0.0])
+    }
+}
+
 /// The context's creation flags for these inputs and pictures; a context
 /// is made again when they change.
-pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_output: bool, picture: DXGI_FORMAT) -> u32 {
+pub(crate) fn flags(
+    depth_inverted: bool,
+    depth_infinite: bool,
+    vectors_jittered: bool,
+    vectors_at_output: bool,
+    picture: DXGI_FORMAT,
+    async_workload: bool,
+) -> u32 {
+    let (is_hdr, _, _) = transfer_and_luminance(picture, crate::hdr::hdr_active(), crate::hdr::display_info());
     let mut flags = 0;
     for (on, flag) in [
+        (async_workload, ASYNC_WORKLOAD_SUPPORT),
         (depth_inverted, DEPTH_INVERTED),
+        (depth_infinite, DEPTH_INFINITE),
         (vectors_jittered, MOTION_VECTORS_JITTERED),
         (vectors_at_output, MOTION_VECTORS_AT_OUTPUT),
-        (hdr(picture), HIGH_DYNAMIC_RANGE),
+        (is_hdr, HIGH_DYNAMIC_RANGE),
     ] {
         if on {
             flags |= flag;
@@ -263,11 +295,15 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
     flags
 }
 
-/// The swap chain's colour space is left at DXGI's default, which for a
-/// half-float picture is linear scRGB: the one picture format of ours that
-/// is high dynamic range.
-fn hdr(picture: DXGI_FORMAT) -> bool {
-    picture == DXGI_FORMAT_R16G16B16A16_FLOAT
+/// Whether `VICTORYX_FSR_PROXY_ASYNC` enables async compute overlap inside AMD's
+/// proxy swap chain (default ON when `VICTORYX_FSR_PROXY=1`; set `0`/`off` to force sync).
+pub(crate) fn proxy_async_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORYX_FSR_PROXY_ASYNC")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
 }
 
 /// A frame generation context of the runtime's.
@@ -290,11 +326,10 @@ unsafe impl Sync for Context {}
 
 impl Drop for Context {
     fn drop(&mut self) {
+        if ffx::device_removed() {
+            return;
+        }
         let Some(api) = ffx::api(self.library) else { return };
-        // Every list of ours that named the context has run (as for NGX's
-        // feature, `crate::dlssfg`). The SDK's shutdown configures the
-        // context off first to flush its replacement swap chain's work,
-        // which there is none of here.
         // SAFETY: a context the runtime made.
         let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
         if result != OK {
@@ -312,30 +347,25 @@ pub(crate) struct Frame<'a> {
     pub depth: &'a ID3D12Resource,
     pub vectors: &'a ID3D12Resource,
     /// The title's picture, in the same state; and the generated one's
-    /// texture, in the state of unordered access (unused on the proxy path,
-    /// where FidelityFX supplies its own swap-chain output inside `Present()`).
-    /// Each is left as it was.
+    /// texture, in the state of unordered access (unused on the proxy path).
     pub picture: &'a ID3D12Resource,
     pub output: Option<&'a ID3D12Resource>,
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
     pub render: [u32; 2],
-    /// As the title gives them to its upscaler: jitter in render pixels,
-    /// the motion vectors' scale to pixels, the two plane distances in its
-    /// order and the vertical field of view in radians.
     pub jitter: [f32; 2],
     pub vectors_scale: [f32; 2],
     pub planes: [f32; 2],
     pub fov: f32,
+    pub meters: f32,
     pub frame_ms: f32,
     pub reset: bool,
-    /// The camera in the world: its position and its unit axes.
     pub position: [f32; 3],
     pub up: [f32; 3],
     pub right: [f32; 3],
     pub forward: [f32; 3],
-    /// The colour without the interface (`crate::hudless`), read by the
-    /// configuration; none: the input stays empty.
+    /// The colour without the interface (`crate::hudless`), or a rotating
+    /// copy on the proxy path (`PROXY_HUDLESS_RING`).
     pub hudless: Option<&'a ID3D12Resource>,
 }
 
@@ -354,14 +384,21 @@ impl Context {
         render: [u32; 2],
         flags: u32,
     ) -> Result<Context, String> {
+        if ffx::device_removed() {
+            return Err("the host D3D12 device was removed".to_owned());
+        }
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
-        // One creation, with the chain made anew for it: the version of the headers, the
-        // pinned version if any (`VICTORYX_FSR_FG_VERSION`), the backend.
         let create = |pin: Option<u64>| -> Result<(u32, ffx::Context), String> {
             let mut backend = ffx::backend().ok_or("no host device")?;
-            let mut over = OverrideVersion { header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut backend.header }, id: pin.unwrap_or(0) };
+            let mut over = OverrideVersion {
+                header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut backend.header },
+                id: pin.unwrap_or(0),
+            };
             let after: *mut Header = if pin.is_some() { &mut over.header } else { &mut backend.header };
-            let mut version = CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after }, version: HEADERS_VERSION };
+            let mut version = CreateVersion {
+                header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after },
+                version: HEADERS_VERSION,
+            };
             let mut desc = CreateDesc {
                 header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
                 flags,
@@ -375,18 +412,23 @@ impl Context {
             let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
             Ok((result, handle))
         };
-        // AMD's runtime only: DittoSR's answers no version query.
         let pinned = if matches!(library, ffx::Library::Amd) { pinned_version(library) } else { None };
         let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
         if pinned.is_some() && (result != OK || handle.is_null()) {
-            // The pin refused: the runtime's own pick, as without the switch.
+            if !handle.is_null() {
+                // SAFETY: non-null partial handle returned on a failed create.
+                unsafe { (api.destroy)(&mut handle, std::ptr::null()) };
+            }
             tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
             (result, handle) = create(None)?;
         }
         if result != OK || handle.is_null() {
+            if !handle.is_null() {
+                // SAFETY: non-null partial handle returned on a failed create.
+                unsafe { (api.destroy)(&mut handle, std::ptr::null()) };
+            }
             return Err(format!("the context could not be made (FidelityFX {result})"));
         }
-        // (DittoSR's own context answers no version query.)
         let provider = ffx::provider(library, &mut handle).unwrap_or_else(|| match library {
             ffx::Library::Amd => "?".to_owned(),
             ffx::Library::Ditto => "DittoSR".to_owned(),
@@ -398,22 +440,16 @@ impl Context {
         Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory })
     }
 
-    fn prepare(&self, list: &ID3D12GraphicsCommandList, f: &Frame, proxy: bool) -> Result<u64, String> {
+    fn prepare(&self, list: &ID3D12GraphicsCommandList, f: &Frame, proxy: bool, allow_async: bool) -> Result<u64, String> {
+        if ffx::device_removed() {
+            return Err("the host D3D12 device was removed".to_owned());
+        }
         let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
         let flags = if proxy { 0 } else { NO_SWAP_CHAIN };
-        // On the proxy path, `proxy_generate` executes later inside `Present()`,
-        // after the command list has already transitioned any single-plane
-        // `hudless` copy back to `COPY_DEST`; keep `hudless` empty there to
-        // preserve D3D12 resource-state validity (separate overlay planes use
-        // `Proxy::register_ui` with `UI_DOUBLE_BUFFER`).
-        let hudless = if proxy {
-            Resource::NONE
-        } else {
-            f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ))
-        };
+        let hudless = f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ));
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
             swap_chain: f.swap_chain,
@@ -422,25 +458,23 @@ impl Context {
             generation_callback: if proxy { proxy_generate as *const c_void } else { std::ptr::null() },
             generation_callback_context: if proxy { self.handle } else { std::ptr::null_mut() },
             enabled: true,
-            allow_async: false,
+            allow_async: proxy && allow_async,
             hudless,
             flags,
             only_generated: false,
             rect,
             frame,
         };
-        // SAFETY: a context the runtime made and a description that lives
-        // until the call returns.
+        // SAFETY: a context the runtime made and a description that lives until the call returns.
         let result = unsafe { (api.configure)(&mut handle, &configure.header) };
         if result != OK {
             return Err(format!("configuring returned FidelityFX {result}"));
         }
         let frame_ms = if f.frame_ms.is_finite() { f.frame_ms.clamp(0.1, 250.0) } else { 16.667 };
+        let meters = if f.meters.is_finite() && f.meters >= 0.0 { f.meters } else { 0.0 };
         let prepare = Prepare {
             header: Header::new(match self.library {
                 ffx::Library::Amd => ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2,
-                // The first preparation's fields: the start of this one
-                // (module comment).
                 ffx::Library::Ditto => ffx::DISPATCH_FRAMEGENERATION_PREPARE,
             }),
             frame,
@@ -454,8 +488,7 @@ impl Context {
             near: f.planes[0],
             far: f.planes[1],
             fov: f.fov,
-            // As AMD's sample: the runtime's own unit.
-            meters: 0.0,
+            meters,
             depth: ffx::resource(f.depth, ffx::STATE_COMPUTE_READ),
             vectors: ffx::resource(f.vectors, ffx::STATE_COMPUTE_READ),
             position: f.position,
@@ -475,13 +508,14 @@ impl Context {
     /// Err: the call that failed and its code.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let output = f.output.ok_or("no output texture for manual frame generation")?;
-        let frame = self.prepare(list, f, false)?;
+        let frame = self.prepare(list, f, false, false)?;
         let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(output, ffx::STATE_UNORDERED_ACCESS);
-        let hdr = hdr(f.format);
+        let (_, transfer, luminance) =
+            transfer_and_luminance(f.format, crate::hdr::hdr_active(), crate::hdr::display_info());
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
@@ -489,10 +523,8 @@ impl Context {
             outputs,
             count: 1,
             reset: f.reset,
-            // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
-            // as they are in the runtime's linear colour.
-            transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
-            luminance: if hdr { [0.0, 80.0] } else { [0.0, 0.0] },
+            transfer,
+            luminance,
             rect,
             frame,
         };
@@ -509,15 +541,16 @@ impl Context {
 static PROXY_GENERATED: AtomicU64 = AtomicU64::new(0);
 static PROXY_FAILED: AtomicU64 = AtomicU64::new(0);
 
-/// Cumulative `(generated, failed)` callback counts of [`Proxy`].
+/// Cumulative `(generated, failed)` callback counts of [`FsrProxy`].
 pub(crate) fn proxy_stats() -> (u64, u64) {
     (PROXY_GENERATED.load(Relaxed), PROXY_FAILED.load(Relaxed))
 }
 
-/// Called by FidelityFX's proxy swap chain during presentation.
-/// The proxy owns `desc`; `Proxy::disable` and `Proxy::drop` drain the proxy
-/// before the generator context `user` is destroyed.
 unsafe extern "C" fn proxy_generate(desc: *mut Header, user: *mut c_void) -> u32 {
+    if ffx::device_removed() {
+        PROXY_FAILED.fetch_add(1, Relaxed);
+        return ffx::ERROR;
+    }
     let mut handle = user;
     let Some(api) = ffx::api(ffx::Library::Amd) else {
         PROXY_FAILED.fetch_add(1, Relaxed);
@@ -538,9 +571,7 @@ unsafe extern "C" fn proxy_generate(desc: *mut Header, user: *mut c_void) -> u32
 }
 
 /// Resolves `VICTORYX_FSR_PROXY`: strictly gated to native Windows AMD GPUs
-/// (`is_amd && !on_wine`) and **opt-in** (`default off`). Accepts
-/// `1`/`on`/`true`/`yes` on native Windows AMD; non-AMD GPUs and Wine/Proton
-/// always stay on the manual pacer.
+/// (`is_amd && !on_wine`) and opt-in (`default off`).
 fn parse_proxy_setting(setting: Option<&str>, is_amd: bool, on_wine: bool) -> bool {
     if !is_amd || on_wine {
         return false;
@@ -566,6 +597,14 @@ pub(crate) fn proxy_ui_enabled() -> bool {
             .ok()
             .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
+}
+
+/// Whether `format` is supported by AMD's FidelityFX DX12 proxy swap chain.
+pub(crate) fn proxy_format_supported(format: DXGI_FORMAT) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R10G10B10A2_UNORM
+    )
 }
 
 /// Picks a DX12 swap-chain provider `(version_id, name)` from `offered`
@@ -595,12 +634,8 @@ struct ProxyKey {
     flags: u32,
 }
 
-/// AMD FidelityFX DX12 frame-interpolation proxy swap chain wrapper.
-///
-/// Must be dropped BEFORE the associated [`IDXGISwapChain3`] inside `Presenter`,
-/// and `handle` is drained & destroyed in [`Drop`] BEFORE `generator` drops.
-/// Ported from `larpcity/larp#3624` (GPL-3.0-or-later).
-pub(crate) struct Proxy {
+/// AMD FidelityFX DX12 frame-interpolation proxy swap chain state.
+pub(crate) struct FsrProxy {
     handle: ffx::Context,
     swap_chain: *mut c_void,
     generator: Option<(ProxyKey, Context)>,
@@ -610,10 +645,10 @@ pub(crate) struct Proxy {
 
 // SAFETY: accessed only under the host presenter lock; callbacks are drained
 // via `WAIT_FOR_PRESENTS` before replacement or destruction.
-unsafe impl Send for Proxy {}
+unsafe impl Send for FsrProxy {}
 
-impl Proxy {
-    pub(crate) fn create(
+impl FsrProxy {
+    fn create(
         is_amd: bool,
         factory: &IDXGIFactory2,
         queue: &ID3D12CommandQueue,
@@ -622,7 +657,7 @@ impl Proxy {
     ) -> Option<(IDXGISwapChain3, Self)> {
         if !proxy_enabled(is_amd, crate::host::on_wine())
             || crate::slfg::ready()
-            || desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM
+            || !proxy_format_supported(desc.Format)
         {
             return None;
         }
@@ -677,7 +712,9 @@ impl Proxy {
             provider = %running,
             picked = picked_name,
             offered = ?names,
-            "FSR proxy: AMD FidelityFX swap chain enabled (opt-in via VICTORYX_FSR_PROXY=1; unset or 0 for manual pacer)"
+            async_compute = proxy_async_enabled(),
+            format = desc.Format.0,
+            "FSR proxy: AMD FidelityFX swap chain enabled (opt-in via VICTORYX_FSR_PROXY=1)"
         );
         Some((chain, proxy))
     }
@@ -716,9 +753,10 @@ impl Proxy {
         let _ = self.ensure_generator(f.size, f.render, f.format, flags, f.swap_chain)?;
         self.swap_chain = f.swap_chain;
         self.armed = true;
+        let allow_async = flags & ASYNC_WORKLOAD_SUPPORT != 0;
         let result = {
             let (_, context) = self.generator.as_ref().expect("created above");
-            context.prepare(list, f, true)
+            context.prepare(list, f, true, allow_async)
         };
         if let Err(err) = result {
             self.disable(f.swap_chain);
@@ -727,16 +765,13 @@ impl Proxy {
         Ok(())
     }
 
-    pub(crate) fn is_armed(&self) -> bool {
-        self.armed
-    }
-
-    /// Registers (or clears) a backbuffer-sized premultiplied-alpha UI surface
-    /// in `NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE`
-    /// (`STATE_PIXEL_COMPUTE_READ`, `UI_PREMUL_ALPHA | UI_DOUBLE_BUFFER`).
     pub(crate) fn register_ui(&mut self, ui: Option<&ID3D12Resource>) -> bool {
         if ui.is_none() && !self.ui_registered {
             return true;
+        }
+        if ffx::device_removed() {
+            self.ui_registered = false;
+            return ui.is_none();
         }
         let Some(api) = ffx::api(ffx::Library::Amd).filter(|_| !self.handle.is_null()) else {
             self.ui_registered = false;
@@ -784,6 +819,10 @@ impl Proxy {
         if !self.armed {
             return;
         }
+        if ffx::device_removed() {
+            self.armed = false;
+            return;
+        }
         let Some(api) = ffx::api(ffx::Library::Amd) else {
             self.armed = false;
             return;
@@ -818,9 +857,13 @@ impl Proxy {
     }
 }
 
-impl Drop for Proxy {
+impl Drop for FsrProxy {
     fn drop(&mut self) {
         self.disable(self.swap_chain);
+        if ffx::device_removed() {
+            self.handle = std::ptr::null_mut();
+            return;
+        }
         if let Some(api) = ffx::api(ffx::Library::Amd).filter(|_| !self.handle.is_null()) {
             // Drain and destroy the proxy swap-chain context BEFORE `self.generator` drops.
             // SAFETY: `self.handle` is a live swap-chain context; callbacks were detached above.
@@ -829,6 +872,65 @@ impl Drop for Proxy {
                 (api.destroy)(&mut self.handle, std::ptr::null());
             }
             self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Unified swap-chain proxy slot owned by the host presenter (`host.rs`):
+/// hosts either AMD's FidelityFX proxy swap chain (`Fsr`) or Intel's XeSS
+/// Frame Generation compute-queue proxy swap chain (`XeFg`).
+pub(crate) enum Proxy {
+    Fsr(FsrProxy),
+    XeFg(Box<crate::xefg::Presentation>),
+}
+
+impl Proxy {
+    /// Creates either an Intel XeFG proxy swap chain (when `VICTORYX_XESS_FG` /
+    /// `frame_generator=xefg` is requested) or AMD's FidelityFX proxy swap chain
+    /// (when `VICTORYX_FSR_PROXY=1`).
+    pub(crate) fn create(
+        is_amd: bool,
+        factory: &IDXGIFactory2,
+        queue: &ID3D12CommandQueue,
+        hwnd: HWND,
+        desc: &DXGI_SWAP_CHAIN_DESC1,
+    ) -> Option<(IDXGISwapChain3, Self)> {
+        if crate::xefg::requested()
+            && !crate::slfg::ready()
+            && let Some(host) = crate::host::host()
+            && let Some((chain, xefg)) =
+                crate::xefg::Presentation::create(factory, &host.device, queue, hwnd, desc, !crate::host::on_wine())
+        {
+            return Some((chain, Self::XeFg(Box::new(xefg))));
+        }
+        FsrProxy::create(is_amd, factory, queue, hwnd, desc).map(|(c, p)| (c, Self::Fsr(p)))
+    }
+
+    pub(crate) fn as_fsr_mut(&mut self) -> Option<&mut FsrProxy> {
+        match self {
+            Self::Fsr(p) => Some(p),
+            Self::XeFg(_) => None,
+        }
+    }
+
+    pub(crate) fn as_xefg_mut(&mut self) -> Option<&mut crate::xefg::Presentation> {
+        match self {
+            Self::XeFg(p) => Some(p),
+            Self::Fsr(_) => None,
+        }
+    }
+
+    pub(crate) fn is_armed(&self) -> bool {
+        match self {
+            Self::Fsr(p) => p.armed,
+            Self::XeFg(p) => p.is_armed(),
+        }
+    }
+
+    pub(crate) fn disable(&mut self, swap_chain: *mut c_void) {
+        match self {
+            Self::Fsr(p) => p.disable(swap_chain),
+            Self::XeFg(p) => p.disable_and_wait(),
         }
     }
 }
@@ -884,5 +986,37 @@ mod tests {
             assert!(!parse_proxy_setting(Some(on), true, true), "wine-amd={on:?}");
             assert!(!parse_proxy_setting(Some(on), false, true), "wine-other={on:?}");
         }
+    }
+
+    #[test]
+    fn hdr_transfer_handles_scrgb_pq_and_sdr_luminance_correctly() {
+        // HDR10 PQ with display metadata
+        let (hdr, tf, lum) = transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, true, Some([0.05, 1000.0, 400.0]));
+        assert_eq!((hdr, tf, lum), (true, TRANSFER_PQ, [0.05, 1000.0]));
+        // HDR10 PQ fallback without metadata
+        let (hdr, tf, lum) = transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, true, None);
+        assert_eq!((hdr, tf, lum), (true, TRANSFER_PQ, [0.0, 1000.0]));
+        // R10G10B10A2 without HDR active stays SDR
+        let (hdr, tf, lum) = transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, false, None);
+        assert_eq!((hdr, tf, lum), (false, TRANSFER_SRGB, [0.0, 0.0]));
+        // scRGB FP16 with HDR display metadata uses display peak nits (no 80-nit clipping!)
+        let (hdr, tf, lum) = transfer_and_luminance(DXGI_FORMAT_R16G16B16A16_FLOAT, true, Some([0.0, 1000.0, 500.0]));
+        assert_eq!((hdr, tf, lum), (true, TRANSFER_SCRGB, [0.0, 1000.0]));
+        // scRGB FP16 SDR window stays [0.0, 80.0]
+        let (hdr, tf, lum) = transfer_and_luminance(DXGI_FORMAT_R16G16B16A16_FLOAT, false, None);
+        assert_eq!((hdr, tf, lum), (true, TRANSFER_SCRGB, [0.0, 80.0]));
+        // Plain RGBA8 SDR
+        let (hdr, tf, lum) = transfer_and_luminance(DXGI_FORMAT_R8G8B8A8_UNORM, false, None);
+        assert_eq!((hdr, tf, lum), (false, TRANSFER_SRGB, [0.0, 0.0]));
+    }
+
+    #[test]
+    fn semver_matching_and_tuple_ordering() {
+        assert!(version_matches("4", "4.1.2"));
+        assert!(version_matches("4.1", "4.1.2"));
+        assert!(version_matches("4.1.2", "4.1.2"));
+        assert!(!version_matches("4.1", "4.10.0"));
+        assert!(parse_version_tuple("4.1.2") > parse_version_tuple("4.0.9"));
+        assert!(parse_version_tuple("3.1.10") > parse_version_tuple("3.1.6"));
     }
 }
