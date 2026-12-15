@@ -260,6 +260,11 @@ fn print_profile(o: &Overrides) -> ExitCode {
         settings::check_dlss(p.dlss_dir.as_deref()).0.text()
     );
     println!(
+        "xess       {}  [{}]",
+        show(&p.xess_dir),
+        settings::check_xess(p.xess_dir.as_deref()).check.text()
+    );
+    println!(
         "data       {}  [{}]",
         p.data_dir.display(),
         settings::check_dir(&p.data_dir).text()

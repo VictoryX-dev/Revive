@@ -122,6 +122,30 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("VICTORYX_FG_BACKEND"),
     },
     Start {
+        key: "mip_bias",
+        store: Store::Menu,
+        values: &[
+            ("off", "menu.choice.off"),
+            ("auto", "menu.choice.auto"),
+            ("auto-soft", "look.mip_bias.auto_soft"),
+            ("-0.5", "-0.5"),
+            ("-1.0", "-1.0"),
+        ],
+        first: Some("VICTORYX_MIP_BIAS"),
+    },
+    Start {
+        key: "fsr_version",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("4", "FSR 4"), ("3.1", "FSR 3.1"), ("2.3", "FSR 2.3")],
+        first: Some("VICTORYX_FSR_VERSION"),
+    },
+    Start {
+        key: "xefg_queue",
+        store: Store::Menu,
+        values: &[("compute", "look.xefg_queue.compute"), ("graphics", "look.xefg_queue.graphics")],
+        first: Some("VICTORYX_XEFG_QUEUE"),
+    },
+    Start {
         key: "perf_overlay",
         store: Store::Menu,
         values: &[("0", "menu.choice.off"), ("mini", "hud.preset.compact"), ("1", "menu.choice.on")],

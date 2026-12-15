@@ -36,8 +36,10 @@ pub enum Target {
     /// AMD Radeon Anti-Lag 2 (`vx_gpu::antilag`): 0 off, 1 on.
     AntiLag2,
     /// What answers the title's upscaler (`vx_gpu::dlss`): 0 the
-    /// title's own, 1 DLSS, 2 FSR.
+    /// title's own, 1 DLSS, 2 FSR, 3 DittoSR, 4 XeSS.
     Upscaler,
+    /// NVIDIA DLSS Ray Reconstruction (`vx_gpu::rr`): 0 off, 1 on.
+    RayReconstruction,
     /// The upscaled picture's sharpening (`vx_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
@@ -48,7 +50,8 @@ pub enum Target {
     /// The pictures frame generation makes to each of the title's frames
     /// (`vx_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
-    /// What generates them (`vx_gpu::dlssfg`): 1 DLSS, 2 FSR.
+    /// What generates them (`vx_gpu::dlssfg`): 1 DLSS, 2 FSR, 3 MVFG,
+    /// 4 DittoSR, 5 XeFG.
     FrameGenerator,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`vx_gpu::cardmem` `ask_texture_drop`): 0 to 2.
@@ -76,6 +79,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
+            Target::RayReconstruction => Some("off"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
@@ -101,6 +105,7 @@ impl Target {
             | Target::Reflex
             | Target::AntiLag2
             | Target::Upscaler
+            | Target::RayReconstruction
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -315,9 +320,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside revive-runtime.exe, or VICTORYX_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), DittoSR (dittosr\\ beside revive-runtime.exe, or VICTORYX_DITTOSR_PATH), or Intel XeSS (xess\\libxess.dll beside revive-runtime.exe, or VICTORYX_XESS_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("xess", 4.0)],
         when: When::Reset,
         env: Some("VICTORYX_UPSCALER"),
     },
@@ -325,7 +330,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS, FSR, DittoSR or XeSS upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -337,6 +342,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("VICTORYX_UPSCALER_SCALE"),
+    },
+    Setting {
+        key: "ray_reconstruction",
+        page: Page::Picture,
+        label: "DLSS Ray Reconstruction",
+        about: "Uses NVIDIA DLSS Ray Reconstruction in place of DLSS Super Resolution (needs dlss\\nvngx_dlssd.dll). Falls back to DLSS SR on frames without G-buffer inputs. NVIDIA RTX cards.",
+        target: Target::RayReconstruction,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("VICTORYX_RR"),
     },
     Setting {
         key: "upscaler_sharpening",
@@ -408,7 +423,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
+        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one, XeFG makes 2x to 4x). Needs DLSS, FSR, DittoSR or XeSS upscaling.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
@@ -418,9 +433,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, DittoSR's (its ini's frame_gen=1), or Intel XeFG (libxess_fg.dll + libxell.dll in xess\\ or VICTORYX_XESS_PATH, 2x to 4x; next start). Each works with each upscaler.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("xefg", 5.0)],
         when: When::Now,
         env: Some("VICTORYX_FRAME_GENERATOR"),
     },

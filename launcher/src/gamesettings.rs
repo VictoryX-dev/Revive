@@ -417,6 +417,40 @@ pub const START_OPTIONS: &[StartOption] = &[
         first: Some("VICTORYX_FG_BACKEND"),
     },
     StartOption {
+        key: "mip_bias",
+        label: "Texture LOD mip-bias",
+        help: "Adjusts texture sharpness while upscaling: auto uses the standard negative LOD bias, \
+               auto-soft reduces foliage shimmer, or pick a fixed offset.",
+        values: &[
+            ("off", "off"),
+            ("auto", "auto"),
+            ("auto-soft", "auto (soft)"),
+            ("-0.5", "-0.5"),
+            ("-1.0", "-1.0"),
+        ],
+        default: "off",
+        keep: false,
+        first: Some("VICTORYX_MIP_BIAS"),
+    },
+    StartOption {
+        key: "fsr_version",
+        label: "FSR upscaler version",
+        help: "Pins which FSR upscaler version the FidelityFX runtime uses, or auto for the newest supported.",
+        values: &[("auto", "auto"), ("4", "FSR 4"), ("3.1", "FSR 3.1"), ("2.3", "FSR 2.3")],
+        default: "auto",
+        keep: false,
+        first: Some("VICTORYX_FSR_VERSION"),
+    },
+    StartOption {
+        key: "xefg_queue",
+        label: "XeFG execution queue",
+        help: "Runs Intel XeSS Frame Generation on a dedicated high-priority compute queue, or on the graphics queue.",
+        values: &[("compute", "compute queue"), ("graphics", "graphics queue")],
+        default: "compute",
+        keep: false,
+        first: Some("VICTORYX_XEFG_QUEUE"),
+    },
+    StartOption {
         key: "perf_overlay",
         label: "Performance HUD at start",
         help: "Whether the performance HUD (F9) shows from the start: off, with the compact preset, or with the \
@@ -644,7 +678,7 @@ mod tests {
             assert_eq!(first, o.first, "{key}: what goes first");
             seen += 1;
         }
-        assert_eq!(seen, 15, "start options kept in the menu's file");
+        assert_eq!(seen, 18, "start options kept in the menu's file");
         assert!(hud_seen >= 10, "the HUD's options in the menu ({hud_seen})");
         // The look's keys.
         assert!(menu.contains("value(s, \"style\").as_deref() != Some(\"new\")"));

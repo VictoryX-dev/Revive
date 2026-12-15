@@ -18,7 +18,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::hw::{GIB, HardwareInfo, is_strix_halo, sizing_memory, uma_in_scope};
-use crate::settings::{BudgetChoice, ConsoleChoice, Pick, ResolvedPaths, UserSettings, check_dlss, check_fidelityfx};
+use crate::settings::{
+    BudgetChoice, ConsoleChoice, Pick, ResolvedPaths, UserSettings, check_dlss, check_fidelityfx, check_xess,
+};
 
 /// The runtime's variables: every inherited one is cleared before a run.
 pub const PREFIX: &str = "VICTORYX_";
@@ -80,6 +82,8 @@ pub struct Facts {
     pub fsr_upscaler: bool,
     pub fsr_framegen: bool,
     pub dlss: bool,
+    pub xess: bool,
+    pub xess_fg: bool,
     /// The game menu's start options (`menu_style.ini`).
     pub start: BTreeMap<String, String>,
 }
@@ -88,11 +92,14 @@ impl Facts {
     pub fn gather(user: &UserSettings) -> Self {
         let paths = user.resolved_paths();
         let fsr = check_fidelityfx(paths.fidelityfx_dir.as_deref());
+        let xess = check_xess(paths.xess_dir.as_deref());
         Facts {
             fsr_loader: fsr.loader,
             fsr_upscaler: fsr.upscaler,
             fsr_framegen: fsr.framegen,
             dlss: check_dlss(paths.dlss_dir.as_deref()).1,
+            xess: xess.upscaler,
+            xess_fg: xess.framegen,
             start: crate::gamedata::start_options(&paths.data_dir),
             paths,
         }
@@ -263,6 +270,19 @@ pub fn decide(hw: &HardwareInfo, user: &UserSettings, facts: &Facts) -> Decision
             }
         )),
     }
+    if let Some(d) = &facts.paths.xess_dir {
+        if facts.xess && facts.xess_fg {
+            notes.push("XeSS: libxess.dll found, with XeFG frame generation".into());
+        } else if facts.xess {
+            notes.push("XeSS: libxess.dll found (XeSS upscaling available)".into());
+        } else {
+            warnings.push(format!(
+                "XeSS: {} has no {}: XeSS does not load.",
+                d.display(),
+                crate::settings::XESS_DLL
+            ));
+        }
+    }
     if gpu.is_some_and(|g| g.vendor_id == crate::hw::VENDOR_NVIDIA) {
         if !facts.dlss {
             notes
@@ -386,6 +406,12 @@ pub static SWITCHES: &[Switch] = &[
         Paths,
         "AMD FidelityFX's DLLs (fidelityfx\\ beside revive-runtime.exe)",
         |c| path(c.facts.paths.fidelityfx_dir.as_deref())
+    ),
+    row!(
+        "VICTORYX_XESS_PATH",
+        Paths,
+        "Intel XeSS's DLLs (xess\\ beside revive-runtime.exe)",
+        |c| path(c.facts.paths.xess_dir.as_deref())
     ),
     row!("VICTORYX_DS_TRIGGERS", Input, "DualSense adaptive triggers", |c| pick(
         c.user.ds_triggers
@@ -574,6 +600,7 @@ mod tests {
                 runtime_exe: Some(PathBuf::from(r"E:\ReVIve\revive-runtime.exe")),
                 fidelityfx_dir: fsr.then(|| PathBuf::from(r"E:\ReVIve\fidelityfx")),
                 dlss_dir: None,
+                xess_dir: None,
                 cache_dir: PathBuf::from(r"C:\L\VictoryX\game\cache"),
                 data_dir: PathBuf::from(r"C:\L\VictoryX\game\data"),
             },
@@ -581,6 +608,8 @@ mod tests {
             fsr_upscaler: fsr,
             fsr_framegen: fsr,
             dlss: false,
+            xess: false,
+            xess_fg: false,
             start: BTreeMap::new(),
         }
     }

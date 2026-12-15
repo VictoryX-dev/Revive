@@ -12,7 +12,7 @@ use super::{App, with};
 use crate::core::Core;
 use crate::extra::{self, Line};
 use crate::hw;
-use crate::settings::{self, Check, check_dir, check_dlss, check_fidelityfx, check_game_exe, check_runtime_exe};
+use crate::settings::{self, Check, check_dir, check_dlss, check_fidelityfx, check_game_exe, check_runtime_exe, check_xess};
 
 /// The newest lines of a log the viewer gets (as the egui window keeps).
 const LOG_LINES: usize = 5000;
@@ -197,9 +197,15 @@ fn paths(c: &Core) -> Vec<Value> {
             "value": show(u.dlss_dir.as_ref()),
             "auto": show(settings::discover_dlss(beside.as_deref()).as_ref()), "folder": true,
             "check": check(&check_dlss(p.dlss_dir.as_deref()).0),
-            "note": "NVIDIA's nvngx_dlss.dll (and nvngx_dlssg.dll for its frame generation) in a dlss folder beside \
-                     revive-runtime.exe. ReVIve ships nothing of NVIDIA's."}));
+            "note": "NVIDIA's nvngx_dlss.dll (plus nvngx_dlssg.dll for frame generation and nvngx_dlssd.dll for \
+                     Ray Reconstruction) in a dlss folder beside revive-runtime.exe. ReVIve ships nothing of NVIDIA's."}));
     }
+    out.push(json!({"id": "xess_dir", "label": "XeSS folder (VICTORYX_XESS_PATH)",
+        "value": show(u.xess_dir.as_ref()),
+        "auto": show(settings::discover_xess(beside.as_deref()).as_ref()), "folder": true,
+        "check": check(&check_xess(p.xess_dir.as_deref()).check),
+        "note": "Intel's libxess.dll (and libxess_fg.dll + libxell.dll for XeFG frame generation) in an xess folder \
+                 beside revive-runtime.exe. ReVIve ships nothing of Intel's."}));
     out.push(json!({"id": "game_data_dir", "label": "Data folder: saves and settings (VICTORYX_DATA_DIR)",
         "value": show(u.game_data_dir.as_ref()), "auto": show(Some(&settings::default_data_dir())), "folder": true,
         "check": check(&check_dir(&p.data_dir))}));
@@ -216,6 +222,7 @@ fn path_slot<'a>(c: &'a mut Core, id: &str) -> Option<&'a mut Option<PathBuf>> {
         "runtime_exe" => &mut u.runtime_exe,
         "fidelityfx_dir" => &mut u.fidelityfx_dir,
         "dlss_dir" => &mut u.dlss_dir,
+        "xess_dir" => &mut u.xess_dir,
         "game_data_dir" => &mut u.game_data_dir,
         "game_cache_dir" => &mut u.game_cache_dir,
         _ => return None,
@@ -548,6 +555,7 @@ pub fn tools_pick_path(app: State<App>, h: AppHandle, id: String) -> Result<bool
             "runtime_exe" => c.runtimes.first().cloned(),
             "fidelityfx_dir" => settings::discover_fidelityfx(c.d.facts.paths.workdir().as_deref()),
             "dlss_dir" => settings::discover_dlss(c.d.facts.paths.workdir().as_deref()),
+            "xess_dir" => settings::discover_xess(c.d.facts.paths.workdir().as_deref()),
             "game_data_dir" => Some(settings::default_data_dir()),
             "game_cache_dir" => Some(settings::default_cache_dir()),
             _ => return Err(format!("no path {id}")),
