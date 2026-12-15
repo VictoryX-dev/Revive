@@ -574,12 +574,14 @@ fn handoff(ready: &mut VecDeque<Arc<Recording>>, current: &Arc<Recording>, by_si
 ///   CPUs, with instant priority inheritance to `ABOVE_NORMAL` (+1) only while
 ///   translating a `required` recording for a blocked submission.
 /// - `Normal` (`0` / `normal` / `off`): strictly `NORMAL` (0) at all times.
+/// - `NormalUnthrottled` (`normal-unthrottled`): normal priority with EcoQoS disabled.
 /// - `AboveNormal` (`1` / `on` / `true` / `above` / `above_normal` / `always`):
 ///   permanently `ABOVE_NORMAL` (+1).
 /// - `Highest` (`2` / `highest`): permanently `HIGHEST` (+2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PriorityMode {
     Normal,
+    NormalUnthrottled,
     Demand,
     AboveNormal,
     Highest,
@@ -594,14 +596,18 @@ impl PriorityMode {
                 "1" | "on" | "true" | "above" | "above_normal" | "always" | "ON" | "TRUE" | "ABOVE"
                 | "ABOVE_NORMAL" | "ALWAYS",
             ) => Self::AboveNormal,
+            Some(s) if s.eq_ignore_ascii_case("normal-unthrottled") => Self::NormalUnthrottled,
             _ => Self::Demand,
         }
     }
 
-    #[cfg(test)]
+    fn disable_throttling(self) -> bool {
+        self != Self::Normal
+    }
+
     fn peak_priority(self) -> i32 {
         match self {
-            Self::Normal => 0,
+            Self::Normal | Self::NormalUnthrottled => 0,
             Self::Demand | Self::AboveNormal => 1,
             Self::Highest => 2,
         }
@@ -610,6 +616,7 @@ impl PriorityMode {
     fn label(self) -> &'static str {
         match self {
             Self::Normal => "normal",
+            Self::NormalUnthrottled => "normal-unthrottled",
             Self::Demand => "demand_above_normal",
             Self::AboveNormal => "above_normal",
             Self::Highest => "highest",
@@ -829,6 +836,11 @@ fn wake_workers(wake_count: usize) {
         WORK.notify_one();
     }
 }
+
+/// Maximum cached back-lists per host list type (`[0]` direct, `[1]` compute):
+/// `BACKS_MOST * 2 <= 96` total so idle back-lists never hoard `Pool::Bind` /
+/// allocator VRAM (ported from `skuza-oss/vodka` `60e4ffd`, GPL-3.0-or-later).
+const BACKS_MOST: usize = 48;
 
 /// Lists of ours no recording uses, bucketed by host allocator kind
 /// (`DIRECT` vs `COMPUTE`) so async-compute lists keep matching allocators.
@@ -1142,7 +1154,6 @@ impl Drop for Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
-            const BACKS_MOST: usize = 256;
             let bucket = super::host_kind(self.kind);
             let keep = {
                 let mut backs = held(&BACKS[bucket]);
@@ -1208,6 +1219,10 @@ fn priority_for(asked: Option<&str>) -> i32 {
     PriorityMode::parse(asked).peak_priority()
 }
 
+pub(super) fn priority() -> i32 {
+    priority_mode().peak_priority()
+}
+
 /// Opts the calling translator thread out of Windows 11 EcoQoS throttling.
 fn disable_thread_power_throttling() {
     // SAFETY: plain call on our own thread; `state` outlives the call.
@@ -1243,7 +1258,7 @@ fn start() {
             if fast_cores {
                 crate::host::frame_thread();
             }
-            if prio_mode != PriorityMode::Normal {
+            if prio_mode.disable_throttling() {
                 disable_thread_power_throttling();
             }
             match prio_mode {
@@ -1260,7 +1275,7 @@ fn start() {
                 PriorityMode::Demand => {
                     WORKER_SLOTS[slot].register_current_thread();
                 }
-                PriorityMode::Normal => {}
+                PriorityMode::Normal | PriorityMode::NormalUnthrottled => {}
             }
             loop {
                 let mut recording = {
@@ -1307,6 +1322,7 @@ fn start() {
         early_priority = early_priority(),
         largest_first = by_size,
         priority = prio_mode.label(),
+        disable_throttling = prio_mode.disable_throttling(),
         cores = if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours \
          (VICTORYX_DEFER_LISTS=1, or auto: as tried; their priority: VICTORYX_THIN_PRIORITY)"
@@ -1315,9 +1331,16 @@ fn start() {
 
 /// The front of a title list whose calls are written down.
 fn front<'a>(this: This) -> &'a mut Front {
-    // SAFETY: the title passes one of our lists; a list is recorded by one
-    // thread at a time.
-    unsafe { &mut (*this.cast_mut().cast::<List>()).thin }
+    // SAFETY: only open-list recording methods call this. The title gives
+    // one thread exclusive recording access until close. All submission
+    // paths (including the priority pass) use `locked_front` instead.
+    unsafe { (*this.cast_mut().cast::<List>()).thin.get_mut() }
+}
+
+fn locked_front<'a>(this: This) -> parking_lot::MutexGuard<'a, Front> {
+    // SAFETY: a live front. Serialize only this list's handoff, and release
+    // the guard before waiting for translation or touching another front.
+    unsafe { &(*this.cast::<List>()).thin }.lock()
 }
 
 /// Whether `this` is a title list whose calls are written down.
@@ -1339,9 +1362,12 @@ pub(crate) fn for_external(this: This) -> This {
     if !is_front(this) {
         return this;
     }
-    let front = front(this);
-    front.hand_over();
-    let Some(recording) = front.recording.clone() else {
+    let recording = {
+        let mut front = locked_front(this);
+        front.hand_over();
+        front.recording.clone()
+    };
+    let Some(recording) = recording else {
         return std::ptr::null();
     };
     recording.wait(false);
@@ -1354,7 +1380,7 @@ pub(crate) fn submitted_as(this: This) -> This {
     if !is_front(this) {
         return this;
     }
-    match &front(this).recording {
+    match &locked_front(this).recording {
         Some(recording) => recording.back(),
         None => this,
     }
@@ -1431,7 +1457,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     if prioritize && lists.len() > 1 {
         for &l in lists {
             if is_front(l)
-                && let Some(r) = &front(l).recording
+                && let Some(r) = &locked_front(l).recording
                 && !r.done()
             {
                 _priority.get_or_insert_with(Submission::begin);
@@ -1444,7 +1470,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             out.push(l);
             continue;
         }
-        let front = front(l);
+        let mut front = locked_front(l);
         // Workers may take work while this loop closes the rest of the batch.
         if prioritize
             && let Some(r) = &front.recording
@@ -1807,7 +1833,7 @@ fn record(handle: u64) -> [u64; RECORD] {
 // The methods that write their calls down.
 
 extern "system" fn list_close(this: This) -> HRESULT {
-    front(this).close();
+    locked_front(this).close();
     S_OK
 }
 extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HRESULT {
@@ -1816,7 +1842,7 @@ extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HR
     }
     // SAFETY: the title passes one of our lists.
     let kind = unsafe { (*this.cast::<List>()).kind };
-    front(this).begin(kind, pipeline);
+    locked_front(this).begin(kind, pipeline);
     S_OK
 }
 extern "system" fn list_reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
@@ -1838,7 +1864,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     if this.is_null() || !align.is_power_of_two() {
         return std::ptr::null_mut();
     }
-    let f = front(this);
+    let mut f = locked_front(this);
     let mut block = vec![0u8; len];
     let start = block.as_mut_ptr();
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
@@ -2150,35 +2176,6 @@ fn w_at(w: &[u64], i: usize) -> u64 {
     w.get(i).copied().unwrap_or(0)
 }
 
-/// Runs `f` with the host list and hoisted `parking_lot::MutexGuard` of an
-/// internal back `List` (`list` is never a thin front list). Callers MUST drop
-/// `guard` before invoking any `super::*` function that may mutate `List`
-/// fields (`host`, `earlier`, `gate`) or re-lock `state`.
-///
-/// # Safety
-/// `list` must point to an internal back `List` owned exclusively by this
-/// translator thread while `translate` runs.
-#[inline]
-unsafe fn with_hoisted<'a>(
-    list: This,
-    guard: &mut Option<parking_lot::MutexGuard<'a, crate::draw::State>>,
-    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
-) {
-    // SAFETY: `list` is an internal back `List` owned exclusively by this
-    // translator while `translate` runs; `host` and `state` are disjoint fields.
-    let ptr = list.cast::<List>();
-    let Some(host) = (unsafe { (*ptr).host.as_ref() }) else {
-        return;
-    };
-    #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
-    // SAFETY: `ptr` points to this live back `List` and `state` is disjoint from `host`.
-    let state = guard.get_or_insert_with(|| unsafe { (*ptr).state.lock() });
-    f(host, state);
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::recorded(started);
-}
-
 /// Arguments at the point of dispatch, borrowed only during the call.
 #[cfg(test)]
 #[allow(non_camel_case_types)]
@@ -2216,14 +2213,16 @@ fn translate(
     #[cfg(test)] mut observe: Option<&mut dyn FnMut(StateCall<'_>)>,
 ) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
-    let (mut draws, mut dispatches) = (0u64, 0u64);
+    let mut counts = super::ChunkCounts::default();
     let mut skip = abandoned.load(Acquire);
-    // Hoist the `back.state` lock across consecutive draw-state commands in
-    // this chunk instead of re-checking `is_front` and locking/unlocking the
-    // mutex on every single command. Dropped before any non-state `super::*`
-    // call so `List` fields (`host`, `earlier`, `gate`) and `state` never alias
-    // or deadlock.
-    let mut state_guard: Option<parking_lot::MutexGuard<'_, crate::draw::State>> = None;
+    // Helper re-borrows `back` freshly per opcode with ZERO mutex locking
+    // (`List::recorded.get_mut()`), while ensuring cold `super::*` calls
+    // (`RESET`, `CLOSE`, `WAIT_*`, `WRITE*`, barriers, clears, copies) never
+    // alias an active `&mut Recorded` borrow.
+    let back_mut = || -> &mut super::Recorded {
+        // SAFETY: `list` is always a non-thin back `List` owned exclusively by this translator.
+        unsafe { super::recording(list) }
+    };
     macro_rules! issue {
         ($method:ident(host, $($arg:expr),+)) => {
             issue!(@call h, [h,], $method($($arg),+))
@@ -2236,9 +2235,7 @@ fn translate(
             if let Some(record) = &mut observe {
                 record(StateCall::$method($($arg),+));
             }
-            // SAFETY: this is the recording's exclusive back list. The
-            // fallback below drops the guard before any non-state call.
-            unsafe { with_hoisted(list, &mut state_guard, |$host, s| s.$method($($prefix)* $($arg),+)) };
+            super::with_back_state(back_mut(), |$host, s| s.$method($($prefix)* $($arg),+));
         }};
     }
     while i < stream.len() {
@@ -2252,20 +2249,19 @@ fn translate(
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let Upload(block, place, size) = *unsafe { Box::from_raw(w[0] as *mut Upload) };
-            // SAFETY: `list` is an internal back `List`; `uploads` is disjoint from `state`/`host`.
-            unsafe { (*list.cast::<List>()).uploads.lock().push(block) };
-            if !skip {
-                // SAFETY: `state_guard` borrows only `(*list).state` on this exclusive back list.
-                unsafe { with_hoisted(list, &mut state_guard, |_, s| s.upload_block(place, size)) };
+            let back = back_mut();
+            back.uploads.push(block);
+            if back.host.is_some() && !skip {
+                back.state.upload_block(place, size);
             }
             continue;
         }
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        // Hot draw-state opcodes: dispatch directly onto the hoisted
+        // Hot draw-state opcodes: dispatch directly onto lock-free
         // `(&HostList, &mut State)` without `for_external` / `is_front` or
-        // per-command mutex lock/unlock.
+        // any mutex lock/unlock.
         match op {
             n if n == Plain::TOPOLOGY as u64 => {
                 let v = w_at(w, 0) as u32;
@@ -2322,8 +2318,7 @@ fn translate(
             }
             n if n == Plain::DRAW as u64 => {
                 let _zone = vx_tracy::zone_fine!("list: draw");
-                draws += 1;
-                crate::framewaits::happened(crate::framewaits::Then::Draw);
+                counts.draws += 1;
                 let (v, inst, first, first_inst) =
                     (w_at(w, 0) as u32, w_at(w, 1) as u32, w_at(w, 2) as u32, w_at(w, 3) as u32);
                 issue!(draw(host, v, inst, first, first_inst));
@@ -2331,8 +2326,7 @@ fn translate(
             }
             n if n == Plain::DRAW_INDEXED as u64 => {
                 let _zone = vx_tracy::zone_fine!("list: draw");
-                draws += 1;
-                crate::framewaits::happened(crate::framewaits::Then::Draw);
+                counts.draws += 1;
                 let (idx, inst, first, base, first_inst) = (
                     w_at(w, 0) as u32,
                     w_at(w, 1) as u32,
@@ -2345,7 +2339,7 @@ fn translate(
             }
             n if n == Plain::DISPATCH as u64 => {
                 let _zone = vx_tracy::zone_fine!("list: dispatch");
-                dispatches += 1;
+                counts.dispatches += 1;
                 let (x, y, z) = (w_at(w, 0) as u32, w_at(w, 1) as u32, w_at(w, 2) as u32);
                 issue!(dispatch(host, x, y, z, false));
                 continue;
@@ -2355,15 +2349,14 @@ fn translate(
                 let (x, y, z, flags) = (w_at(w, 0) as u32, w_at(w, 1) as u32, w_at(w, 2) as u32, w_at(w, 3) as u32);
                 #[cfg(feature = "diagnostics")]
                 super::count_dispatch_x(flags);
-                dispatches += 1;
+                counts.dispatches += 1;
                 let threads = flags & super::USE_THREAD_DIMENSIONS != 0;
                 issue!(dispatch(host, x, y, z, threads));
                 continue;
             }
             n if n == Plain::DISPATCH_MESH as u64 => {
                 let _zone = vx_tracy::zone_fine!("list: mesh dispatch");
-                draws += 1;
-                crate::framewaits::happened(crate::framewaits::Then::Draw);
+                counts.draws += 1;
                 let (x, y, z) = (w_at(w, 0) as u32, w_at(w, 1) as u32, w_at(w, 2) as u32);
                 if y * z != 1 {
                     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2376,8 +2369,7 @@ fn translate(
             }
             n if n == Plain::DISPATCH_MESH_X as u64 => {
                 let _zone = vx_tracy::zone_fine!("list: mesh dispatch");
-                draws += 1;
-                crate::framewaits::happened(crate::framewaits::Then::Draw);
+                counts.draws += 1;
                 let (x, indirect) = (w_at(w, 0) as u32, w_at(w, 2));
                 if indirect != 0 {
                     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2393,8 +2385,7 @@ fn translate(
                 if max == 0 {
                     continue;
                 }
-                draws += 1;
-                crate::framewaits::happened(crate::framewaits::Then::Draw);
+                counts.draws += 1;
                 super::execute_indirect_with(
                     This::unword(w_at(w, 0)),
                     max,
@@ -2405,15 +2396,12 @@ fn translate(
                     |spec, address, counter| {
                         const DISPATCH: u32 = 2;
                         let mut ran = false;
-                        // SAFETY: `list` is the recording's exclusive back list.
-                        unsafe {
-                            with_hoisted(list, &mut state_guard, |h, s| {
-                                ran = s.execute_indirect(h, spec, address, counter);
-                                if spec.0 != DISPATCH {
-                                    s.queried(h, ran);
-                                }
-                            });
-                        }
+                        super::with_back_state(back_mut(), |h, s| {
+                            ran = s.execute_indirect(h, spec, address, counter);
+                            if spec.0 != DISPATCH {
+                                s.queried(h, ran);
+                            }
+                        });
                         ran
                     },
                 );
@@ -2508,10 +2496,6 @@ fn translate(
             }
             _ => {}
         }
-        // Release the hoisted `state` lock before any non-state `super::*`
-        // command that may re-lock `state` or mutate `List` fields (`reset`,
-        // `close`, `cut`, `end_at_write`, barriers, clears, copies, queries).
-        state_guard = None;
         if run_plain(op, list, w) {
             continue;
         }
@@ -2590,8 +2574,6 @@ fn translate(
             _ => {}
         }
     }
-    drop(state_guard);
-    super::add_counts(draws, dispatches);
     (calls, closed)
 }
 
@@ -2882,27 +2864,9 @@ mod upload_tests {
     use super::super::*;
 
     fn closed_list() -> Box<List> {
-        let mut list = Box::new(List {
-            object: Object::new(&NEWER_LIST_FUNCTIONS),
-            kind: 0,
-            put: [0; 5],
-            reserved: [0; 64],
-            graphics_root_headers: [0; 128],
-            compute_root_headers: [0; 128],
-            pipeline_shadow: [0; 8],
-            newer: [0; 256],
-            uploads: Default::default(),
-            host: None,
-            state: Default::default(),
-            earlier: Vec::new(),
-            gate: Vec::new(),
-            taken: std::sync::atomic::AtomicBool::new(false),
-            worked: std::sync::atomic::AtomicBool::new(false),
-            syncs: std::sync::atomic::AtomicU32::new(0),
-            open_events: Default::default(),
-            thin: thin::Front::default(),
-        });
-        list.thin.closed = true;
+        let mut list = boxed(0, std::ptr::null(), Made::Front);
+        list.object = Object::new(&NEWER_LIST_FUNCTIONS);
+        list.thin.get_mut().closed = true;
         list
     }
 
@@ -2911,15 +2875,15 @@ mod upload_tests {
     /// through the pointer it is given.
     #[test]
     fn a_closed_list_still_gets_an_upload_block() {
-        let list = closed_list();
+        let mut list = closed_list();
         let this: This = (&*list as *const List).cast();
         let place = super::allocate_upload(this, 100, 256);
         assert!(!place.is_null());
         assert_eq!(place as usize % 256, 0);
         // SAFETY: 100 bytes were handed out.
         unsafe { std::ptr::write_bytes(place, 0xab, 100) };
-        assert_eq!(list.thin.unrecorded.len(), 1);
-        assert!(list.thin.words.is_empty(), "nothing is written down on a closed list");
+        assert_eq!(list.thin.get_mut().unrecorded.len(), 1);
+        assert!(list.thin.get_mut().words.is_empty(), "nothing is written down on a closed list");
     }
 
     #[test]
@@ -2956,21 +2920,21 @@ mod upload_tests {
         let mut list = closed_list();
         let this: This = (&*list as *const List).cast();
         // Closed list must not retain.
-        list.thin.retain(dummy);
-        assert!(list.thin.refs.is_empty());
+        list.thin.get_mut().retain(dummy);
+        assert!(list.thin.get_mut().refs.is_empty());
 
         // Begin a recording and bind `dummy` as pipeline.
-        list.thin.begin(0, dummy);
+        list.thin.get_mut().begin(0, dummy);
         // Repeated consecutive bind is deduplicated (still 1 retained ref).
         super::set_pipeline(this, dummy);
-        assert_eq!(list.thin.refs.len(), 1);
+        assert_eq!(list.thin.get_mut().refs.len(), 1);
 
         // Simulate title releasing its own reference while the deferred recording is still live.
         assert_eq!(dummy_release(dummy), 1);
         assert!(!dropped.load(Ordering::SeqCst), "recording must keep COM object alive");
 
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
-        list.thin.leave();
+        list.thin.get_mut().leave();
         assert!(
             dropped.load(Ordering::SeqCst),
             "pinned COM object must be released when recording ends"
@@ -2980,11 +2944,12 @@ mod upload_tests {
     #[test]
     fn put_with_packs_unaligned_blobs_with_zero_trailing_padding() {
         let mut list = closed_list();
-        list.thin.begin(0, std::ptr::null());
-        list.thin.words.clear();
+        let f = list.thin.get_mut();
+        f.begin(0, std::ptr::null());
+        f.words.clear();
         // Pre-dirty spare capacity so any missed tail-zero would show up as 0xAA.
-        list.thin.words.resize(128, 0xaaaa_aaaa_aaaa_aaaa);
-        list.thin.words.clear();
+        f.words.resize(128, 0xaaaa_aaaa_aaaa_aaaa);
+        f.words.clear();
 
         let lengths = [0usize, 1, 3, 7, 8, 9, 13, 16, 25];
         let mut blobs_owned: Vec<Vec<u8>> = Vec::new();
@@ -2993,17 +2958,17 @@ mod upload_tests {
         }
         let blob_refs: Vec<&[u8]> = blobs_owned.iter().map(Vec::as_slice).collect();
         let args = [0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64];
-        list.thin.put_with(0x0042, &args, &blob_refs);
+        f.put_with(0x0042, &args, &blob_refs);
 
         let expected_payload: usize = args.len() + lengths.iter().map(|l| l.div_ceil(8)).sum::<usize>();
-        assert_eq!(list.thin.words.len(), 1 + expected_payload);
-        assert_eq!(list.thin.words[0], 0x0042 | (expected_payload as u64) << 16);
-        assert_eq!(&list.thin.words[1..3], &args);
+        assert_eq!(f.words.len(), 1 + expected_payload);
+        assert_eq!(f.words[0], 0x0042 | (expected_payload as u64) << 16);
+        assert_eq!(&f.words[1..3], &args);
 
         let mut cursor = 3usize;
         for blob in &blobs_owned {
             let wcount = blob.len().div_ceil(8);
-            let word_slice = &list.thin.words[cursor..cursor + wcount];
+            let word_slice = &f.words[cursor..cursor + wcount];
             // SAFETY: `word_slice` is valid initialized u64 words.
             let byte_slice = unsafe { std::slice::from_raw_parts(word_slice.as_ptr().cast::<u8>(), wcount * 8) };
             assert_eq!(&byte_slice[..blob.len()], blob.as_slice());
@@ -3014,7 +2979,7 @@ mod upload_tests {
             );
             cursor += wcount;
         }
-        list.thin.leave();
+        f.leave();
     }
 
     #[test]
@@ -3055,27 +3020,28 @@ mod upload_tests {
             .collect();
 
         let mut list = closed_list();
-        list.thin.begin(0, std::ptr::null());
+        let f = list.thin.get_mut();
+        f.begin(0, std::ptr::null());
         for &obj in &objs {
-            list.thin.retain(obj);
+            f.retain(obj);
         }
-        let cached = list.thin.retained_cache;
+        let cached = f.retained_cache;
         for &obj in objs.iter().rev() {
             if cached.contains(&(obj as usize)) {
-                list.thin.retain(obj);
+                f.retain(obj);
             }
         }
-        assert_eq!(list.thin.refs.len(), objs.len());
-        let cap_before = list.thin.refs.capacity();
+        assert_eq!(f.refs.len(), objs.len());
+        let cap_before = f.refs.capacity();
         assert!(cap_before > 0);
         for &obj in &objs {
             counter_release(obj);
         }
         assert_eq!(drops.load(Ordering::SeqCst), 0, "all objects must remain pinned");
-        list.thin.leave();
+        f.leave();
         assert_eq!(drops.load(Ordering::SeqCst), 4, "leave must release every pinned object");
-        assert!(list.thin.refs.is_empty());
-        assert_eq!(list.thin.refs.capacity(), cap_before, "leave preserves refs capacity");
+        assert!(f.refs.is_empty());
+        assert_eq!(f.refs.capacity(), cap_before, "leave preserves refs capacity");
     }
 
     #[test]
@@ -3126,29 +3092,29 @@ mod upload_tests {
 
         let mut list = closed_list();
         let this: This = (&raw mut *list).cast_const().cast();
-        list.thin.begin(0, std::ptr::null());
-        list.thin.words.clear();
+        list.thin.get_mut().begin(0, std::ptr::null());
+        list.thin.get_mut().words.clear();
 
         super::barrier_groups(this, groups.len() as u32, groups.as_ptr().cast());
 
-        assert_eq!(list.thin.words.len(), 21);
-        assert_eq!(list.thin.words[0], super::BARRIER_GROUPS | (20u64 << 16));
-        assert_eq!(list.thin.words[1], 3);
-        assert_eq!(list.thin.words[2], 1);
-        assert_eq!(list.thin.words[3], 1u64 << 32);
-        assert_eq!(list.thin.words[4], 1u64 | (1u64 << 32));
-        assert_eq!(list.thin.words[5], 2u64 | (1u64 << 32));
-        assert_eq!(list.thin.refs.len(), 2);
+        assert_eq!(list.thin.get_mut().words.len(), 21);
+        assert_eq!(list.thin.get_mut().words[0], super::BARRIER_GROUPS | (20u64 << 16));
+        assert_eq!(list.thin.get_mut().words[1], 3);
+        assert_eq!(list.thin.get_mut().words[2], 1);
+        assert_eq!(list.thin.get_mut().words[3], 1u64 << 32);
+        assert_eq!(list.thin.get_mut().words[4], 1u64 | (1u64 << 32));
+        assert_eq!(list.thin.get_mut().words[5], 2u64 | (1u64 << 32));
+        assert_eq!(list.thin.get_mut().refs.len(), 2);
 
-        let collision = !list.thin.retained_cache.contains(&(tex as usize));
+        let collision = !list.thin.get_mut().retained_cache.contains(&(tex as usize));
         super::barrier_groups(this, groups.len() as u32, groups.as_ptr().cast());
-        assert_eq!(list.thin.refs.len(), if collision { 4 } else { 2 });
+        assert_eq!(list.thin.get_mut().refs.len(), if collision { 4 } else { 2 });
 
         res_release(tex);
         res_release(buf);
         assert!(!tex_dropped.load(Ordering::SeqCst));
         assert!(!buf_dropped.load(Ordering::SeqCst));
-        list.thin.leave();
+        list.thin.get_mut().leave();
         assert!(tex_dropped.load(Ordering::SeqCst));
         assert!(buf_dropped.load(Ordering::SeqCst));
     }
@@ -3169,19 +3135,20 @@ mod upload_tests {
     fn submitted_fast_path_handles_done_front_and_plain_null_lists() {
         let mut front_list = closed_list();
         front_list.object = Object::new(&NEWER_THIN_FUNCTIONS);
-        front_list.thin.begin(0, std::ptr::null());
+        front_list.thin.get_mut().begin(0, std::ptr::null());
         let fake_back: This = 0x1234_5670usize as This;
         {
-            let rec = front_list.thin.recording.as_ref().unwrap();
+            let f = front_list.thin.get_mut();
+            let rec = f.recording.as_ref().unwrap();
             rec.back_ptr.store(fake_back as usize, std::sync::atomic::Ordering::Release);
             rec.done.store(true, std::sync::atomic::Ordering::Release);
-            front_list.thin.closed = true;
+            f.closed = true;
         }
         let front_this: This = (&raw mut *front_list).cast_const().cast();
         let plain_null: This = std::ptr::null();
         let out = super::submitted(&[plain_null, front_this]);
         assert_eq!(out, vec![plain_null, fake_back]);
-        front_list.thin.leave();
+        front_list.thin.get_mut().leave();
     }
 
     #[test]
@@ -3222,8 +3189,8 @@ mod upload_tests {
     fn translated_state_calls_preserve_recorded_arguments_and_order() {
         use super::StateCall as Call;
         let mut front = closed_list();
-        front.thin.begin(0, std::ptr::null());
-        front.thin.words.clear();
+        front.thin.get_mut().begin(0, std::ptr::null());
+        front.thin.get_mut().words.clear();
         let this: This = (&raw mut *front).cast();
         super::topology(this, 7);
         super::stencil_ref(this, 13);
@@ -3295,14 +3262,177 @@ mod upload_tests {
         let mut remaining = expected.iter();
         let (calls, closed) = super::translate(
             (&raw mut *back).cast(),
-            &front.thin.words,
+            &front.thin.get_mut().words,
             &std::sync::atomic::AtomicBool::new(false),
             Some(&mut |call| assert_eq!(Some(&call), remaining.next())),
         );
         assert_eq!(calls, expected.len() as u64 + 1);
         assert!(!closed);
         assert_eq!(remaining.len(), 0);
-        front.thin.leave();
+        front.thin.get_mut().leave();
+    }
+
+    #[test]
+    fn normal_unthrottled_changes_only_priority() {
+        assert!(!super::PriorityMode::Normal.disable_throttling());
+        assert!(super::PriorityMode::Demand.disable_throttling());
+        for asked in ["normal-unthrottled", " NORMAL-UNTHROTTLED "] {
+            let mode = super::PriorityMode::parse(Some(asked));
+            assert_eq!(mode, super::PriorityMode::NormalUnthrottled);
+            assert_eq!(mode.peak_priority(), 0);
+            assert!(mode.disable_throttling());
+            assert_eq!(mode.label(), "normal-unthrottled");
+        }
+    }
+
+    #[test]
+    fn backs_cache_is_tightly_bounded_well_below_whiskey() {
+        // Direct + compute back-list cache stays <= 96 total so idle back-lists
+        // cannot hoard Bind/upload VRAM.
+        const {
+            assert!(super::BACKS_MOST <= 48);
+            assert!(super::BACKS_MOST * 2 <= 96);
+        }
+    }
+
+    #[test]
+    fn concurrent_thin_handoff_detach_and_tables_done_share_one_recording() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut back = closed_list();
+        let data = back.recorded.get_mut();
+        data.uploads.push(vec![42]);
+        data.state.set_quad_mask(0x1234);
+        let addr = (&raw mut *back) as usize;
+        let mut front = closed_list();
+        front.object = Object::new(&THIN_FUNCTIONS);
+        let recording = std::sync::Arc::new(super::Recording::new(0));
+        // Publish a completed, fixture-owned back without putting it in
+        // the worker pool. Both lists live until all submitters have joined.
+        recording.back_ptr.store(addr, Ordering::Release);
+        recording.done.store(true, Ordering::Release);
+        front.thin.get_mut().recording = Some(recording);
+        let title = (&raw mut *front) as usize;
+        let barrier = std::sync::Barrier::new(4);
+        let transfers = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let barrier = &barrier;
+                let transfers = &transfers;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..64 {
+                        let lists = super::submitted(&[title as This, title as This]);
+                        assert_eq!(lists, [addr as This; 2]);
+                        assert_eq!(super::submitted_as(title as This), addr as This);
+                        if worker < 2 {
+                            tables_done(&lists);
+                            continue;
+                        }
+                        if worker == 2 {
+                            assert!(detach(&lists).0.is_empty());
+                        } else {
+                            assert!(detach_parts(&lists).is_empty());
+                        }
+                        // A hostless fixture cannot swap a D3D12 list. Exercise
+                        // the same payload transfer under the production guard.
+                        let (uploads, _state) = locked_recording(lists[0]).take_payload();
+                        if !uploads.is_empty() {
+                            assert_eq!(uploads, [vec![42]]);
+                            transfers.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(front.thin.get_mut().submitted);
+        assert_eq!(transfers.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn sharded_list_counters_and_direct_translate_accumulate_draws_and_dispatches() {
+        // Keep the unwind check in this test so no parallel counter drain
+        // can consume its increments.
+        let _ = super::super::take_counts();
+        let unwound = std::panic::catch_unwind(|| {
+            let _counts = ChunkCounts { draws: 7, dispatches: 3 };
+            panic!("interrupted translation");
+        });
+        assert!(unwound.is_err());
+        let (draws, dispatches) = super::super::take_counts();
+        assert!(draws >= 7 && dispatches >= 3);
+
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut front_list = closed_list();
+                    front_list.thin.get_mut().begin(0, std::ptr::null());
+                    let front_this: This = (&raw mut *front_list).cast_const().cast();
+                    super::draw(front_this, 3, 1, 0, 0);
+                    super::draw_indexed(front_this, 6, 1, 0, 0, 0);
+                    super::dispatch_mesh(front_this, 2, 1, 1);
+                    super::dispatch(front_this, 4, 1, 1);
+                    super::dispatch_x(front_this, 64, 1, 1, super::super::USE_THREAD_DIMENSIONS);
+                    let stream = std::mem::take(&mut front_list.thin.get_mut().words);
+
+                    let mut back = closed_list();
+                    let back_this: This = (&raw mut *back).cast_const().cast();
+                    let abandoned = std::sync::atomic::AtomicBool::new(false);
+
+                    barrier.wait();
+                    let (calls, closed) = super::translate(back_this, &stream, &abandoned, None);
+                    assert_eq!(calls, 6); // RESET + 3 draws + 2 dispatches
+                    assert!(!closed);
+                });
+            }
+        });
+        let (draws, dispatches) = super::super::take_counts();
+        assert!(draws >= 12, "expected at least 12 sharded draws across 4 threads, got {draws}");
+        assert!(dispatches >= 8, "expected at least 8 sharded dispatches across 4 threads, got {dispatches}");
+    }
+
+    #[test]
+    fn stack_barrier_groups_round_trips_inline_and_spilled_batches() {
+        for group_count in [1usize, 4, 8, 12, 20] {
+            let mut list = closed_list();
+            list.thin.get_mut().begin(0, std::ptr::null());
+            list.thin.get_mut().words.clear();
+            let this: This = (&raw mut *list).cast_const().cast();
+
+            let global_recs: Vec<[u32; 4]> = (0..group_count)
+                .map(|i| [i as u32, (i as u32) + 1, 0x10, 0x20])
+                .collect();
+            let groups: Vec<super::Group> = global_recs
+                .iter()
+                .map(|rec| super::Group {
+                    kind: 0, // global barrier (16 bytes)
+                    count: 1,
+                    records: rec.as_ptr().cast(),
+                })
+                .collect();
+            super::barrier_groups(this, group_count as u32, groups.as_ptr().cast());
+            let stream = std::mem::take(&mut list.thin.get_mut().words);
+
+            let (op, len) = (stream[0] & 0xffff, (stream[0] >> 16) as usize);
+            let w = &stream[1..1 + len];
+            assert_eq!(op, super::BARRIER_GROUPS);
+            assert_eq!(w[0], group_count as u64);
+            assert_eq!(w[1], 1);
+            for k in 0..group_count {
+                let head = w[2 + k];
+                assert_eq!(head as u32, 0);
+                assert_eq!((head >> 32) as u32, 1);
+            }
+
+            // Translate on a hostless back list (verifies inline stack & heap decode without panic/OOB).
+            let mut back = closed_list();
+            let back_this: This = (&raw mut *back).cast_const().cast();
+            let abandoned = std::sync::atomic::AtomicBool::new(false);
+            let (calls, closed) = super::translate(back_this, &stream, &abandoned, None);
+            assert_eq!(calls, 1);
+            assert!(!closed);
+        }
     }
 
     #[test]
@@ -3448,14 +3578,14 @@ mod upload_tests {
         }
 
         let mut front = closed_list();
-        front.thin.begin(0, std::ptr::null());
+        front.thin.get_mut().begin(0, std::ptr::null());
         let t1 = Instant::now();
         for i in 0..RETAIN_ITERS {
-            front.thin.retain(ptrs[i & 7]);
+            front.thin.get_mut().retain(ptrs[i & 7]);
         }
         let new_retain_us = t1.elapsed().as_secs_f64() * 1e6;
-        let kept_refs = front.thin.refs.len();
-        front.thin.leave();
+        let kept_refs = front.thin.get_mut().refs.len();
+        front.thin.get_mut().leave();
         eprintln!(
             "thin::Front::retain 8-obj interleaved ({RETAIN_ITERS} calls): old last_ref={old_retain_us:.1} us vs 32-slot cache={new_retain_us:.1} us (refs={kept_refs}), speedup={:.2}x",
             old_retain_us / new_retain_us.max(0.01),
@@ -3469,11 +3599,12 @@ mod upload_tests {
         const BG_ITERS: usize = 10_000;
         let mut list = closed_list();
         let this: This = (&raw mut *list).cast_const().cast();
-        list.thin.begin(0, std::ptr::null());
+        list.thin.get_mut().begin(0, std::ptr::null());
 
         let t2 = Instant::now();
         for _ in 0..BG_ITERS {
-            list.thin.words.clear();
+            let f = list.thin.get_mut();
+            f.words.clear();
             let mut heads: Vec<u64> = Vec::with_capacity(1);
             let mut blobs: Vec<&[u8]> = Vec::with_capacity(1);
             for g in &groups {
@@ -3482,36 +3613,36 @@ mod upload_tests {
             }
             let mut args = vec![1u64, 1];
             args.extend_from_slice(&heads);
-            list.thin.put_with(super::BARRIER_GROUPS, &args, &blobs);
-            black_box(list.thin.words.len());
+            f.put_with(super::BARRIER_GROUPS, &args, &blobs);
+            black_box(f.words.len());
         }
         let old_bg_us = t2.elapsed().as_secs_f64() * 1e6;
 
         let t3 = Instant::now();
         for _ in 0..BG_ITERS {
-            list.thin.words.clear();
+            list.thin.get_mut().words.clear();
             super::barrier_groups(this, 1, groups.as_ptr().cast());
-            black_box(list.thin.words.len());
+            black_box(list.thin.get_mut().words.len());
         }
         let new_bg_us = t3.elapsed().as_secs_f64() * 1e6;
-        list.thin.leave();
+        list.thin.get_mut().leave();
         eprintln!(
             "thin::barrier_groups encode ({BG_ITERS} calls): old 3xVec={old_bg_us:.1} us vs zero-alloc={new_bg_us:.1} us, speedup={:.2}x",
             old_bg_us / new_bg_us.max(0.01),
         );
 
-        // 3. Hoisted `back.state.lock()` in `translate()` vs per-command `with_state` lock on a real D3D12 back list.
+        // 3. Lock-free `Recorded` direct `translate()` vs per-command `run_plain` on a real D3D12 back list.
         let Some(host) = crate::host::host() else {
             eprintln!("thin::translate benchmark skipped (no D3D12 host)");
             return;
         };
         let mut back = super::super::back_list_boxed(0);
-        back.host = host.new_list().ok();
+        back.recorded.get_mut().host = host.new_list().ok().map(HostLease::new);
         let back_this: This = (&raw mut *back).cast_const().cast();
         // Build a 128-command stream of state setters (constants, root views, tables, index buffer).
         let mut rec_list = closed_list();
-        rec_list.thin.begin(0, std::ptr::null());
-        rec_list.thin.words.clear();
+        rec_list.thin.get_mut().begin(0, std::ptr::null());
+        rec_list.thin.get_mut().words.clear();
         let rec_this: This = (&raw mut *rec_list).cast_const().cast();
         for k in 0..32u32 {
             super::graphics_constant(rec_this, 0, k, 0);
@@ -3519,12 +3650,12 @@ mod upload_tests {
             super::quad_mask(rec_this, u64::from(k));
             super::set_pipeline(rec_this, std::ptr::null());
         }
-        let stream = rec_list.thin.words.clone();
-        rec_list.thin.leave();
+        let stream = rec_list.thin.get_mut().words.clone();
+        rec_list.thin.get_mut().leave();
 
         const TRANSLATE_ITERS: usize = 2_000;
         let abandoned = std::sync::atomic::AtomicBool::new(false);
-        // Baseline: per-op `run_plain` (each command calls `with_state` -> `is_front` + `state.lock()`).
+        // Baseline: per-op `run_plain` (each command calls `with_state` -> `is_front` + indirect dispatch).
         let t4 = Instant::now();
         for _ in 0..TRANSLATE_ITERS {
             let mut i = 0;
@@ -3537,20 +3668,59 @@ mod upload_tests {
         }
         let old_tr_us = t4.elapsed().as_secs_f64() * 1e6;
 
-        // Hoisted: single `state_guard` across all 128 commands per chunk.
+        // Lock-free direct translate: zero mutex locks, zero `is_front` checks.
         let t5 = Instant::now();
         for _ in 0..TRANSLATE_ITERS {
             black_box(super::translate(back_this, &stream, &abandoned, None));
         }
         let new_tr_us = t5.elapsed().as_secs_f64() * 1e6;
 
-        if let Some(h) = back.host.take() {
+        if let Some(h) = back.recorded.get_mut().host.take() {
             h.close();
             h.release();
         }
         eprintln!(
-            "thin::translate 128 state ops x {TRANSLATE_ITERS}: old per-op lock={old_tr_us:.1} us vs hoisted={new_tr_us:.1} us, speedup={:.2}x",
+            "thin::translate 128 state ops x {TRANSLATE_ITERS}: old per-op={old_tr_us:.1} us vs lock-free direct={new_tr_us:.1} us, speedup={:.2}x",
             old_tr_us / new_tr_us.max(0.01),
+        );
+
+        // 4. Sharded 128B-aligned LIST_COUNTERS vs single global atomic across 4 threads (200k draws/thread).
+        const DRAW_ITERS: usize = 200_000;
+        let single_atomic = std::sync::atomic::AtomicU64::new(0);
+        let b_old = std::sync::Barrier::new(4);
+        let t6 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let b = &b_old;
+                let a = &single_atomic;
+                s.spawn(move || {
+                    b.wait();
+                    for _ in 0..DRAW_ITERS {
+                        a.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        let old_cnt_us = t6.elapsed().as_secs_f64() * 1e6;
+
+        let b_new = std::sync::Barrier::new(4);
+        let t7 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let b = &b_new;
+                s.spawn(move || {
+                    b.wait();
+                    for _ in 0..DRAW_ITERS {
+                        super::super::count_draws(1);
+                    }
+                });
+            }
+        });
+        let new_cnt_us = t7.elapsed().as_secs_f64() * 1e6;
+        let _ = super::super::take_counts();
+        eprintln!(
+            "list::LIST_COUNTERS 4T x {DRAW_ITERS} draws: shared atomic={old_cnt_us:.1} us vs 16x128B sharded={new_cnt_us:.1} us, speedup={:.2}x",
+            old_cnt_us / new_cnt_us.max(0.01),
         );
     }
 }
