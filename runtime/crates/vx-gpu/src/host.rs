@@ -2745,11 +2745,16 @@ fn create() -> windows::core::Result<Host> {
         let vendor = adapter_desc.as_ref().map(|d| d.VendorId);
         let is_nvidia = vendor == Some(0x10de);
         let is_amd = vendor == Some(0x1002);
+        let is_rdna4 = is_amd
+            && adapter_desc
+                .as_ref()
+                .is_some_and(|d| vx_shader::emit::rdna4_device(d.DeviceId));
         let is_software = adapter_desc.as_ref().is_none_or(|d| {
             d.VendorId == 0x1414 || (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
         });
         vx_shader::emit::set_host_nvidia(is_nvidia);
         vx_shader::emit::set_host_amd(is_amd);
+        vx_shader::emit::set_host_amd_rdna4(is_rdna4);
         #[cfg(windows)]
         drivercache::start();
         let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
@@ -2758,9 +2763,10 @@ fn create() -> windows::core::Result<Host> {
             .is_ok()
             && o4.Native16BitShaderOpsSupported.as_bool();
         let native_f16_override = vx_shader::emit::host_native_f16_override();
-        let native_f16 = vx_shader::emit::resolve_host_native_f16(
+        let native_f16 = vx_shader::emit::resolve_host_native_f16_for(
             hw_native_f16,
             is_nvidia,
+            is_rdna4,
             is_software,
             native_f16_override,
         );
@@ -2769,8 +2775,10 @@ fn create() -> windows::core::Result<Host> {
             native_f16,
             hw_native_f16,
             nvidia = is_nvidia,
+            rdna4 = is_rdna4,
+            fast_fp = vx_shader::emit::host_amd_fast_fp(),
             override_env = ?native_f16_override,
-            "host device: native 16-bit shader ops (VICTORYX_HOST_NATIVE_F16=0|1 overrides; NVIDIA default on, AMD default off)"
+            "host device: native 16-bit shader ops (VICTORYX_HOST_NATIVE_F16=0|1 overrides; NVIDIA and RDNA 4 default on, older AMD default off)"
         );
         if is_nvidia {
             tracing::info!(

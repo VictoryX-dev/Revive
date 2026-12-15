@@ -658,6 +658,8 @@ fn translation_settings() -> [u8; 32] {
         u8::from(vx_shader::emit::host_uses_wave32()),
         u8::from(vx_shader::emit::host_nvidia()),
         u8::from(vx_shader::emit::host_is_amd()),
+        u8::from(vx_shader::emit::host_amd_rdna4()),
+        u8::from(vx_shader::emit::host_amd_fast_fp()),
         u8::from(vx_shader::emit::host_point_loads()),
         u8::from(vx_shader::emit::host_uses_native_f16()),
         u8::from(vx_shader::emit::bvh_fences_enabled()),
