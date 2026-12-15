@@ -402,6 +402,8 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Threads currently waiting on `Scheduler::finished` (`queue` full or `close_lane`).
+    finished_waiters: usize,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -519,6 +521,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: staging_override().unwrap_or_else(|| staging_floor(total_ram_gib())),
                     starved: false,
+                    finished_waiters: 0,
                     blocked: None,
                     clock: [0; 3],
                     now: 0,
@@ -578,17 +581,26 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// Cap on per-worker reusable file-read scratch buffers (matching `store.rs`).
+/// Cap on per-worker reusable file-read and intermediate zlib scratch buffers
+/// (matching `store.rs` and `larpcity/larp` `#6756`, GPL-3.0-or-later).
 const SCRATCH_RETAIN_MAX: usize = 8 << 20;
+
+#[derive(Clone, Copy)]
+enum ScratchSlot {
+    Read,
+    Packed,
+}
 
 thread_local! {
     static READ_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PACKED_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Reusable per-worker read buffer that retains its initialized backing memory
-/// up to [`SCRATCH_RETAIN_MAX`] bytes, avoiding per-request heap allocation and
-/// zero-fill on steady-state file reads.
+/// Reusable per-worker scratch buffer that retains its backing allocation up to
+/// [`SCRATCH_RETAIN_MAX`] bytes, avoiding per-request heap allocation and
+/// zero-fill on steady-state file reads and two-stage zlib+BCPack unpacks.
 struct ScratchBuf {
+    slot: ScratchSlot,
     buf: Vec<u8>,
     len: usize,
 }
@@ -599,7 +611,13 @@ impl ScratchBuf {
         if buf.len() < size {
             buf.resize(size, 0);
         }
-        Self { buf, len: size }
+        Self { slot: ScratchSlot::Read, buf, len: size }
+    }
+
+    fn take_packed() -> Self {
+        let mut buf = PACKED_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        buf.clear();
+        Self { slot: ScratchSlot::Packed, buf, len: 0 }
     }
 }
 
@@ -620,9 +638,13 @@ impl Drop for ScratchBuf {
     fn drop(&mut self) {
         let buf = std::mem::take(&mut self.buf);
         if buf.capacity() <= SCRATCH_RETAIN_MAX {
-            READ_SCRATCH.with(|cell| {
+            let target = match self.slot {
+                ScratchSlot::Read => &READ_SCRATCH,
+                ScratchSlot::Packed => &PACKED_SCRATCH,
+            };
+            let _ = target.try_with(|cell| {
                 let mut slot = cell.borrow_mut();
-                if buf.len() > slot.len() {
+                if buf.capacity() > slot.capacity() {
                     *slot = buf;
                 }
             });
@@ -633,7 +655,6 @@ impl Drop for ScratchBuf {
 enum SourceBytes {
     Borrowed(&'static [u8]),
     Scratch(ScratchBuf),
-    Owned(Vec<u8>),
 }
 
 impl Deref for SourceBytes {
@@ -642,7 +663,6 @@ impl Deref for SourceBytes {
         match self {
             SourceBytes::Borrowed(b) => b,
             SourceBytes::Scratch(s) => s,
-            SourceBytes::Owned(v) => v,
         }
     }
 }
@@ -747,7 +767,9 @@ fn work(scheduler: &'static Scheduler) {
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
-        scheduler.finished.notify_all();
+        if lanes.finished_waiters > 0 {
+            scheduler.finished.notify_all();
+        }
     }
 }
 
@@ -1010,13 +1032,17 @@ fn close_lane(id: u64) {
     }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+        lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters -= 1;
     }
     lanes.lanes.remove(&id);
-    scheduler.finished.notify_all();
+    if lanes.finished_waiters > 0 {
+        scheduler.finished.notify_all();
+    }
     drop(lanes);
     drop(dropped_requests);
     for into in dropped {
@@ -1241,10 +1267,12 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
+        lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters -= 1;
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -1424,13 +1452,17 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 }
 
 /// A compressed request's source as the last stage takes it: read, and
-/// with zlib before BCPack (the console's order) inflated.
+/// with zlib before BCPack (the console's order) inflated into a reusable
+/// per-worker scratch buffer (`larpcity/larp` `#6756`).
 fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let packed = inflate_vec(&source, request.intermediate_size as usize)
+        let mut packed = ScratchBuf::take_packed();
+        let n = inflate_into_vec(&source, &mut packed.buf, request.intermediate_size as usize)
             .map_err(|hr| fail(request, hr, "zlib"))?;
-        return Ok(SourceBytes::Owned(packed));
+        packed.len = n;
+        drop(source);
+        return Ok(SourceBytes::Scratch(packed));
     }
     Ok(source)
 }
@@ -1461,9 +1493,20 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     })
 }
 
+/// Inflates a zlib stream into a reusable `Vec<u8>` of up to `max_out` bytes
+/// without zero-initializing it first.
+fn inflate_into_vec(source: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<usize, HRESULT> {
+    let _zone = vx_tracy::zone!("dstorage: inflate");
+    stats::timed(Phase::Inflate, || {
+        vx_formats::deflate::zlib_decompress_into_vec(source, out, max_out).map_err(|err| {
+            tracing::debug!(?err, "dstorage: zlib stream");
+            INVALID_DATA
+        })
+    })
+}
+
 /// Inflates a zlib stream into a newly allocated buffer of up to `max_out`
-/// bytes without zero-initializing it first (used for the intermediate buffer
-/// before BCPack decode).
+/// bytes without zero-initializing it first (used by `inflate_cache` misses).
 fn inflate_vec(source: &[u8], max_out: usize) -> Result<Vec<u8>, HRESULT> {
     let _zone = vx_tracy::zone!("dstorage: inflate");
     stats::timed(Phase::Inflate, || {
@@ -1752,6 +1795,7 @@ mod queue_tests {
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
+            finished_waiters: 0,
         }
     }
 
@@ -2255,6 +2299,91 @@ mod queue_tests {
         READ_SCRATCH.with(|c| {
             assert!(c.borrow().capacity() <= SCRATCH_RETAIN_MAX);
         });
+
+        // Two-stage ZLIB+BCPack intermediate buffer (`PACKED_SCRATCH`) reuses within cap.
+        PACKED_SCRATCH.with(|c| *c.borrow_mut() = Vec::new());
+        let payload: Vec<u8> = (0..65_536).map(|i| ((i * 19) ^ (i >> 5)) as u8).collect();
+        let compressed = vx_formats::deflate::zlib_compress(&payload, 6);
+        let req = Request {
+            options: ZLIB | (7 << 1) | MEMORY_SOURCE,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: 65_536,
+            source: compressed.as_ptr().cast(),
+            offset: 0,
+            source_size: compressed.len() as u32,
+            intermediate_size: payload.len() as u32,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let p1 = {
+            let unpacked = unpacked_source(&req, 7).unwrap();
+            assert_eq!(&*unpacked, payload.as_slice());
+            unpacked.as_ptr()
+        };
+        {
+            let unpacked = unpacked_source(&req, 7).unwrap();
+            assert_eq!(&*unpacked, payload.as_slice());
+            assert_eq!(unpacked.as_ptr(), p1, "PACKED_SCRATCH should reuse without reallocating");
+        }
+        // Oversized packed buffer (> SCRATCH_RETAIN_MAX) is dropped instead of retained.
+        {
+            let mut big = ScratchBuf::take_packed();
+            big.buf.reserve(SCRATCH_RETAIN_MAX + 4096);
+        }
+        PACKED_SCRATCH.with(|c| {
+            assert!(c.borrow().capacity() <= SCRATCH_RETAIN_MAX);
+        });
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_packed_scratch_reuse() {
+        use std::time::Instant;
+        for (label, size, iters) in [
+            ("1MiB", 1usize << 20, 400usize),
+            ("4MiB", 4usize << 20, 150usize),
+        ] {
+            let payload: Vec<u8> = (0..size)
+                .map(|i| (((i / 13) ^ (i >> 7)).wrapping_mul(37) & 0xff) as u8)
+                .collect();
+            let compressed = vx_formats::deflate::zlib_compress(&payload, 6);
+            let req = Request {
+                options: ZLIB | (7 << 1) | MEMORY_SOURCE,
+                destination: std::ptr::null_mut(),
+                _page_offset: 0,
+                destination_size: size as u32,
+                source: compressed.as_ptr().cast(),
+                offset: 0,
+                source_size: compressed.len() as u32,
+                intermediate_size: size as u32,
+                tag: 0,
+                name: std::ptr::null(),
+            };
+            // Old path: fresh Vec allocation per request (`inflate_vec`).
+            let t0 = Instant::now();
+            let mut sum0 = 0usize;
+            for _ in 0..iters {
+                let v = inflate_vec(std::hint::black_box(&compressed), size).unwrap();
+                sum0 += std::hint::black_box(v.len());
+            }
+            let old_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            // New path: bounded TLS `PACKED_SCRATCH` reuse (`unpacked_source`).
+            let _ = unpacked_source(&req, 7).unwrap();
+            let t1 = Instant::now();
+            let mut sum1 = 0usize;
+            for _ in 0..iters {
+                let v = unpacked_source(std::hint::black_box(&req), 7).unwrap();
+                sum1 += std::hint::black_box(v.len());
+            }
+            let new_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            assert_eq!(sum0, sum1);
+            println!(
+                "DSTORAGE packed_scratch {label}: fresh_vec={old_us:.2} us/req -> tls_scratch={new_us:.2} us/req ({:.2}x)",
+                old_us / new_us
+            );
+        }
     }
 
     #[test]

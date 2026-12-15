@@ -2945,9 +2945,211 @@ pub fn speech(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Whether `VICTORYX_TURN_LIMIT` keeps the console's ~330 deg/s camera-turn clamp.
+fn turn_limit_kept(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+/// Removes the title's camera-turn clamp (~330 deg/s) that truncated fast-turn
+/// motion vectors for FSR/DLSS/XeSS and frame generation (`larpcity/larp` `#3362`,
+/// GPL-3.0-or-later; `VICTORYX_TURN_LIMIT=1` keeps the console limit).
+/// Byte-checked on the retail build before patching. Call before title threads run.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    const TURN_LIMIT_RVA: usize = 0x87_52D4;
+    const OLD_JA: [u8; 6] = [0x0F, 0x87, 0x26, 0x03, 0, 0];
+    const NOPS: [u8; 6] = [0x90; 6];
+    if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
+        return;
+    }
+    if turn_limit_kept(std::env::var("VICTORYX_TURN_LIMIT").ok().as_deref()) {
+        tracing::info!("hook: camera turn-rate clamp kept (VICTORYX_TURN_LIMIT=1)");
+        return;
+    }
+    // SAFETY: retail image verified by BLAKE3 hash, mapped at `base`, no title
+    // threads running yet, and `vx_loader::patch` compares `OLD_JA` byte-for-byte.
+    match unsafe { vx_loader::patch(base + TURN_LIMIT_RVA, &OLD_JA, &NOPS) } {
+        Ok(()) => tracing::info!(
+            "hook: motion vectors follow the camera through fast turns (title+{TURN_LIMIT_RVA:#x})"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: turn-rate clamp at title+{TURN_LIMIT_RVA:#x} not patched: {e}"
+        ),
+    }
+}
+
+// ---- Opt-in SysDependency WaitOnAddress futex (skuza-oss/vodka #513 / LarpCeption) ----
+
+static SYSDEP_WAIT_FN: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SYSDEP_WAKE: AtomicUsize = AtomicUsize::new(0);
+static SYSDEP_WAIT_PLACED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn job_futex_asked(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+fn job_futex_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| job_futex_asked(std::env::var("VICTORYX_JOB_FUTEX").ok().as_deref()))
+}
+
+/// Replaces `title+0x4DA_4240` (`SysDependency::WakeWorkers(pool, count)`) with
+/// user-space `WakeByAddressSingle` on `[slot + 0x10]`.
+extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
+    if !job_futex_enabled() || pool == 0 || !SYSDEP_WAIT_PLACED.load(Ordering::Acquire) {
+        // SAFETY: original wake detour stored at install.
+        let orig: extern "system" fn(usize, i32) =
+            unsafe { std::mem::transmute(ORIG_SYSDEP_WAKE.load(Ordering::Acquire)) };
+        orig(pool, count);
+        return;
+    }
+    // SAFETY: `pool` is the engine's `SysDependency` worker pool struct.
+    unsafe {
+        let n = ((pool + 0x14) as *const u32).read() as usize;
+        if n == 0 {
+            return;
+        }
+        let slots = (pool as *const usize).read();
+        if slots == 0 {
+            return;
+        }
+        if count > n as i32 {
+            count = n as i32;
+        }
+        for i in 0..n {
+            let awake = &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
+            count -= awake.load(Ordering::Acquire) as i32;
+        }
+        if count <= 0 {
+            return;
+        }
+        for i in 0..n {
+            let awake = &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
+            if awake.load(Ordering::Relaxed) == 0
+                && awake
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            {
+                #[cfg(windows)]
+                windows_sys::Win32::System::Threading::WakeByAddressSingle(
+                    (awake as *const std::sync::atomic::AtomicU32).cast(),
+                );
+                count -= 1;
+                if count <= 0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Replaces `title+0x221_C3B9` (`WaitForSingleObject` in `SysDependency` worker sleep)
+/// with a 16-iteration spin + `WaitOnAddress(50 ms)` on `[slot + 0x10]`.
+extern "system" fn sysdep_worker_wait(slot: usize) {
+    if !job_futex_enabled() {
+        let wait = SYSDEP_WAIT_FN.load(Ordering::Relaxed);
+        // SAFETY: title's original `WaitForSingleObject` thunk and slot event handle.
+        unsafe {
+            let ev = ((slot + 0x18) as *const usize).read();
+            let wait_fn: extern "system" fn(usize) = std::mem::transmute(wait);
+            wait_fn(ev);
+        }
+        return;
+    }
+    // SAFETY: `slot + 0x10` is the live 4-byte worker awake flag.
+    unsafe {
+        let awake = &*((slot + 0x10) as *const std::sync::atomic::AtomicU32);
+        for _ in 0..16 {
+            if awake.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        #[cfg(windows)]
+        {
+            let zero: u32 = 0;
+            let _ = windows_sys::Win32::System::Threading::WaitOnAddress(
+                (awake as *const std::sync::atomic::AtomicU32).cast(),
+                (&raw const zero).cast(),
+                4,
+                50,
+            );
+        }
+    }
+}
+
+/// Opt-in (`VICTORYX_JOB_FUTEX=1`, off by default; adapted from `skuza-oss/vodka`
+/// `#513` / LarpCeption, GPL-3.0-or-later): replaces the title's `SysDependency`
+/// worker wake/sleep events with user-space `WakeByAddressSingle` / `WaitOnAddress`.
+/// Must be installed after `vx_hle::joinwake::install` so `joinwake` checks stock
+/// bytes first and chains cleanly through the detour when enabled.
+pub fn job_futex(blake3_hex: &str, base: usize) {
+    const WAKE_RVA: usize = 0x4DA_4240;
+    const WAKE_ENTRY: &[u8] = &[
+        0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x71, 0x14, 0x48, 0x85,
+        0xF6,
+    ];
+    const WAIT_SITE: usize = 0x221_C3B9;
+    const WAIT_OLD: &[u8] = &[0x48, 0x8B, 0x4E, 0x18, 0xE8, 0x0E, 0xC1, 0xF5, 0xFD];
+    const WAIT_FOR_SINGLE_OBJECT: usize = 0x17_84D0;
+
+    if !job_futex_enabled() || !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
+        return;
+    }
+    // SAFETY: mapped retail image verified by BLAKE3 hash; no title threads running yet.
+    let matches = |at: usize, bytes: &[u8]| unsafe {
+        std::slice::from_raw_parts(at as *const u8, bytes.len()) == bytes
+    };
+    if !matches(base + WAKE_RVA, WAKE_ENTRY) || !matches(base + WAIT_SITE, WAIT_OLD) {
+        tracing::warn!("hook: SysDependency futex bytes differ, nothing placed");
+        return;
+    }
+    SYSDEP_WAIT_FN.store(base + WAIT_FOR_SINGLE_OBJECT, Ordering::Release);
+    // `mov rcx, rsi; jmp [rip+0]; dq sysdep_worker_wait`
+    let mut stub = vec![0x48, 0x89, 0xF1, 0xFF, 0x25, 0, 0, 0, 0];
+    stub.extend((sysdep_worker_wait as *const () as usize as u64).to_le_bytes());
+    // SAFETY: byte-checked sites in the mapped retail image before any title thread starts.
+    unsafe {
+        if let Err(error) = vx_loader::detour(
+            base + WAKE_RVA,
+            WAKE_ENTRY,
+            &[],
+            sysdep_wake_workers as *const () as usize,
+            &ORIG_SYSDEP_WAKE,
+        ) {
+            tracing::warn!(%error, "hook: SysDependency futex wake detour not placed");
+            return;
+        }
+        if let Err(error) = vx_loader::call_stub(base + WAIT_SITE, WAIT_OLD, &stub) {
+            tracing::warn!(%error, "hook: SysDependency futex wait stub not placed; wake falls back to title");
+            return;
+        }
+    }
+    SYSDEP_WAIT_PLACED.store(true, Ordering::Release);
+    tracing::info!("hook: installed SysDependency WaitOnAddress futex (VICTORYX_JOB_FUTEX=1)");
+}
+
 #[cfg(test)]
 mod tests {
-    use super::map_upscaler_mode;
+    use super::{job_futex_asked, map_upscaler_mode, turn_limit_kept};
+
+    #[test]
+    fn turn_limit_and_job_futex_switches_parse_consistently() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("no"), Some("2")] {
+            assert!(!turn_limit_kept(off), "{off:?}");
+            assert!(!job_futex_asked(off), "{off:?}");
+        }
+        for on in ["1", " on ", "TRUE", "yes"] {
+            assert!(turn_limit_kept(Some(on)), "{on}");
+            assert!(job_futex_asked(Some(on)), "{on}");
+        }
+    }
 
     #[test]
     fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {

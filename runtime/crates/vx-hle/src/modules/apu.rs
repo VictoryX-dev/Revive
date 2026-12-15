@@ -460,18 +460,26 @@ impl Stream {
                 None => {
                     let chunks = bytes.as_chunks::<4>().0;
                     let count = chunks.len() / channels;
-                    converter.input.reserve(count * channels);
+                    let samples = count * channels;
+                    converter.input.reserve(samples);
                     if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
                         for i in 0..count {
                             converter.input.push(f32::from_le_bytes(chunks[i]));
                             converter.input.push(f32::from_le_bytes(chunks[count + i]));
                         }
-                    } else {
-                        converter.input.extend(
-                            chunks[..count * channels]
-                                .iter()
-                                .map(|b| f32::from_le_bytes(*b)),
-                        );
+                    } else if samples > 0 {
+                        const _: () = assert!(cfg!(target_endian = "little"));
+                        let len = converter.input.len();
+                        // SAFETY: `reserve(samples)` guarantees space for `samples` `f32`s;
+                        // `bytes` has at least `samples * 4` bytes; x86-64 LE matches wire layout.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                bytes.as_ptr(),
+                                converter.input.as_mut_ptr().add(len).cast::<u8>(),
+                                samples * 4,
+                            );
+                            converter.input.set_len(len + samples);
+                        }
                     }
                 }
             }
@@ -488,23 +496,42 @@ impl Stream {
         // Room: a deinterleaved output has its second channel at `chunk`.
         let room = output_length as usize / 4;
         give = give.min(if deinterleaved { room.saturating_sub(chunk).min(chunk) } else { room / channels });
-        // SAFETY: inside the title's output buffer of `output_length` bytes
-        // (checked against `room` above), written as bytes: it need not be
-        // aligned.
-        let write = |at: usize, v: f32| unsafe { output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes()) };
+        // Visit the contiguous spans before removing the whole prefix at once
+        // (adapted from `larpcity/larp` `#6727`, GPL-3.0-or-later).
+        let samples = give * channels;
         if deinterleaved {
-            let mut out = converter.output.drain(..give * 2);
-            for i in 0..give {
-                if let (Some(l), Some(r)) = (out.next(), out.next()) {
-                    write(i, l);
-                    write(chunk + i, r);
+            // SAFETY: inside the title's output buffer of `output_length` bytes
+            // (checked against `room` above), written as bytes: it need not be
+            // aligned.
+            let write = |at: usize, v: f32| unsafe {
+                output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes())
+            };
+            converter
+                .output
+                .range(..samples)
+                .enumerate()
+                .for_each(|(i, &v)| write(i / 2 + (i % 2) * chunk, v));
+        } else if samples > 0 {
+            // Copy contiguous `VecDeque` slices directly (little-endian `f32` on x86-64).
+            let (s0, s1) = converter.output.as_slices();
+            let n0 = samples.min(s0.len());
+            let n1 = samples - n0;
+            // SAFETY: `output` has room for at least `samples * 4` bytes and does not
+            // overlap `converter.output`; `copy_nonoverlapping` handles unaligned destinations.
+            unsafe {
+                if n0 > 0 {
+                    std::ptr::copy_nonoverlapping(s0.as_ptr().cast::<u8>(), output, n0 * 4);
+                }
+                if n1 > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        s1.as_ptr().cast::<u8>(),
+                        output.add(n0 * 4),
+                        n1 * 4,
+                    );
                 }
             }
-        } else {
-            for (i, sample) in converter.output.drain(..give * channels).enumerate() {
-                write(i, sample);
-            }
         }
+        converter.output.drain(..samples);
         let left = converter.output.len() / channels;
         result.frames = give as u32;
         result.output_length = match (give, deinterleaved) {
@@ -581,6 +608,21 @@ impl Converter {
         let frames = active.len() / channels;
         let target = if target.is_finite() { target.clamp(*PITCHES.start(), *PITCHES.end()) } else { self.pitch };
         let ramp = ramp.abs();
+        if self.pitch == 1.0 && target == 1.0 && self.pos == 0.0 {
+            // Unity-pitch fast path: `t == 0` copies `frames - 1` frames verbatim
+            // in one contiguous bulk copy instead of per-sample ring `push_back`.
+            let emit = frames.saturating_sub(1);
+            if emit > 0 {
+                self.output.extend(&active[..emit * channels]);
+                self.input_head += emit * channels;
+                self.compact_input();
+            }
+            return emit;
+        }
+        if frames > 1 {
+            let est = (((frames - 1) as f64) / f64::from(self.pitch.min(target))).ceil() as usize;
+            self.output.reserve(est.min(frames * 8) * channels);
+        }
         while (self.pos as usize) + 1 < frames {
             let i = self.pos as usize;
             let t = (self.pos - i as f64) as f32;
@@ -1317,6 +1359,114 @@ mod tests {
         assert_eq!(second.len(), 100);
         assert_eq!(scratch.capacity(), cap);
         assert_eq!(scratch.as_ptr(), ptr, "scratch buffer should be reused in place");
+    }
+
+    /// Stereo PCM at unity pitch, including command enqueue and result dequeue
+    /// (adapted from `larpcity/larp` `#6727`, GPL-3.0-or-later).
+    #[test]
+    #[ignore = "benchmark"]
+    fn pcm_output_throughput() {
+        const FRAMES: u32 = 960;
+        const RUNS: u32 = 8192;
+        for options in [0, DEINTERLEAVED_OUTPUT] {
+            let input = ConnectInput {
+                process: CONVERT_PCM,
+                streams: 4,
+                commands_per_stream: 4,
+                memory: 0x4_0000,
+                frames_per_output: FRAMES,
+                options,
+            };
+            let mut output = ConnectOutput {
+                memory: std::ptr::null_mut(),
+                result_event: std::ptr::null_mut(),
+            };
+            let mut handle = std::ptr::null_mut();
+            assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+            let base = output.memory.cast::<u8>();
+            let run = |cmd: *const CommandId| -> ApuResult {
+                assert_eq!(XApuEnqueueCommand(handle, cmd, std::ptr::null_mut()), S_OK);
+                let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
+                assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
+                // SAFETY: filled by `XApuDequeueResult`.
+                unsafe { res.assume_init() }
+            };
+            let start = Activate {
+                id: id(ACTIVATE, 0),
+                channels: 2,
+                init_length: 0,
+                init: std::ptr::null(),
+                start_pitch: 1.0,
+                processing_length: 0,
+                processing: std::ptr::null_mut(),
+            };
+            assert_eq!({ run((&raw const start).cast()).error }, S_OK);
+            let command = Process {
+                id: id(PROCESS, 0),
+                pitch_ramp: 0.0,
+                target_pitch: 1.0,
+                first_frame: 0,
+                frame_count: FRAMES,
+                input_length: FRAMES * 2 * 4,
+                input: base,
+                output_length: FRAMES * 2 * 4,
+                output: base.wrapping_add(0x1_0000),
+            };
+            let process = || run((&raw const command).cast()).frames;
+            for _ in 0..64 {
+                process();
+            }
+            let before = std::time::Instant::now();
+            let frames: u32 = (0..RUNS).map(|_| process()).sum();
+            let elapsed = before.elapsed();
+            assert_eq!(frames, RUNS * FRAMES);
+            let layout = if options == 0 { "interleaved" } else { "planar" };
+            let new_us = elapsed.as_secs_f64() * 1e6 / f64::from(RUNS);
+            // Reference baseline simulating pre-optimization per-sample `push_back` + `drain` loop.
+            let mut ref_in = vec![0.25f32; (FRAMES as usize + 1) * 2];
+            let mut ref_out = VecDeque::with_capacity(FRAMES as usize * 4);
+            let mut ref_dst = vec![0u8; FRAMES as usize * 2 * 4];
+            let ref_t0 = std::time::Instant::now();
+            for _ in 0..RUNS {
+                let mut pos = 0.0f64;
+                let active = std::hint::black_box(&ref_in[..]);
+                while (pos as usize) + 1 < FRAMES as usize + 1 {
+                    let i = pos as usize;
+                    let t = (pos - i as f64) as f32;
+                    for c in 0..2 {
+                        let (a, b) = (active[i * 2 + c], active[(i + 1) * 2 + c]);
+                        ref_out.push_back(a + (b - a) * t);
+                    }
+                    pos += 1.0;
+                }
+                let out_ptr = ref_dst.as_mut_ptr();
+                // SAFETY: `ref_dst` holds `FRAMES * 2 * 4` bytes; every `at < FRAMES * 2`
+                // stays strictly in bounds and `write_unaligned` handles any alignment.
+                let write = |at: usize, v: f32| unsafe {
+                    out_ptr.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes())
+                };
+                if options != 0 {
+                    let mut out = ref_out.drain(..FRAMES as usize * 2);
+                    for i in 0..FRAMES as usize {
+                        if let (Some(l), Some(r)) = (out.next(), out.next()) {
+                            write(i, l);
+                            write(FRAMES as usize + i, r);
+                        }
+                    }
+                } else {
+                    for (i, sample) in ref_out.drain(..FRAMES as usize * 2).enumerate() {
+                        write(i, sample);
+                    }
+                }
+                ref_in[0] = f32::from_le_bytes(ref_dst[0..4].try_into().unwrap());
+            }
+            let old_us = ref_t0.elapsed().as_secs_f64() * 1e6 / f64::from(RUNS);
+            println!(
+                "APU {layout:11} {FRAMES} frames: old_loop={old_us:.2} us/cmd -> fast_path={new_us:.2} us/cmd ({:.2}x)",
+                old_us / new_us
+            );
+            assert_eq!(XApuDisconnect(handle), S_OK);
+        }
     }
 }
 

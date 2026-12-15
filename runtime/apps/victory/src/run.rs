@@ -256,6 +256,7 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -277,6 +278,9 @@ pub fn run(
     // (`VICTORYX_JOIN_WAKE`, auto-on at 12+ logical threads; 0 disables).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vx_hle::joinwake::install(&hash, image.base()) };
+    // Opt-in user-space SysDependency WaitOnAddress futex (`VICTORYX_JOB_FUTEX=1`),
+    // installed after `joinwake` so both compose cleanly.
+    crate::hooks::job_futex(&hash, image.base());
     // The benchmark harness (`VICTORYX_BENCH`, `VICTORYX_BENCH_COORDS`; nothing of
     // it without them): the title's task-queue function calls ours first,
     // after every hook of ReVIve's (it compares the function's first bytes

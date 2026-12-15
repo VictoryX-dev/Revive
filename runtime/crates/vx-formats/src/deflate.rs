@@ -93,13 +93,20 @@ pub fn zlib_decompress(source: &[u8], out: &mut [u8]) -> Result<usize, Error> {
     })
 }
 
-/// Decompresses an RFC 1950 zlib stream into a freshly allocated buffer of up
-/// to `max_out` bytes without zero-initializing the output memory first.
+/// Decompresses an RFC 1950 zlib stream into `out` (cleared and reused,
+/// preserving capacity) of up to `max_out` bytes without zero-initializing
+/// the output memory first.
 ///
 /// Streams shorter than `max_out` succeed with the actual decompressed length;
 /// streams longer than `max_out` fail with [`Error::InsufficientSpace`].
-pub fn zlib_decompress_vec(source: &[u8], max_out: usize) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::<u8>::with_capacity(max_out);
+/// On error `out` is left empty.
+pub fn zlib_decompress_into_vec(
+    source: &[u8],
+    out: &mut Vec<u8>,
+    max_out: usize,
+) -> Result<usize, Error> {
+    out.clear();
+    out.reserve(max_out);
     let written = DECOMPRESSOR.with_borrow_mut(|dec| {
         let mut written = 0usize;
         // SAFETY: `libdeflate_zlib_decompress` only writes to `out[..max_out]` and
@@ -123,6 +130,17 @@ pub fn zlib_decompress_vec(source: &[u8], max_out: usize) -> Result<Vec<u8>, Err
     // SAFETY: `libdeflate_zlib_decompress` returned `LIBDEFLATE_SUCCESS` and
     // initialized exactly `written <= max_out <= out.capacity()` bytes.
     unsafe { out.set_len(written) };
+    Ok(written)
+}
+
+/// Decompresses an RFC 1950 zlib stream into a freshly allocated buffer of up
+/// to `max_out` bytes without zero-initializing the output memory first.
+///
+/// Streams shorter than `max_out` succeed with the actual decompressed length;
+/// streams longer than `max_out` fail with [`Error::InsufficientSpace`].
+pub fn zlib_decompress_vec(source: &[u8], max_out: usize) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    zlib_decompress_into_vec(source, &mut out, max_out)?;
     Ok(out)
 }
 
@@ -222,9 +240,20 @@ mod tests {
         assert_eq!(zlib_decompress(&padded, &mut out2), Ok(payload.len()));
         assert_eq!(out2, payload);
 
-        // Uninitialized Vec fast path
+        // Uninitialized Vec fast path + reusable buffer fast path
         let unpacked_vec = zlib_decompress_vec(&packed, payload.len() + 1024).unwrap();
         assert_eq!(unpacked_vec, payload);
+        let mut reused = Vec::with_capacity(payload.len() + 4096);
+        let base_ptr = reused.as_ptr();
+        let n = zlib_decompress_into_vec(&packed, &mut reused, payload.len() + 1024).unwrap();
+        assert_eq!(n, payload.len());
+        assert_eq!(reused, payload);
+        assert_eq!(reused.as_ptr(), base_ptr, "reused Vec should not reallocate");
+        assert_eq!(
+            zlib_decompress_into_vec(&packed, &mut reused, payload.len() - 1),
+            Err(Error::InsufficientSpace)
+        );
+        assert!(reused.is_empty(), "failed decompress leaves output empty");
 
         // Insufficient space rejected
         let mut too_small = vec![0u8; payload.len() - 1];

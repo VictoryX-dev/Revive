@@ -4,7 +4,8 @@
 //!
 //! Adapted from `iceboerg00/larp-amd` (GPL-3.0-or-later).
 use super::{HRESULT, MEMORY_SOURCE, Request, ZLIB};
-use std::collections::{HashMap, VecDeque};
+use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -32,7 +33,7 @@ struct Key {
 struct Shard {
     used: usize,
     order: VecDeque<Key>,
-    data: HashMap<Key, (Arc<Vec<u8>>, bool)>,
+    data: FxHashMap<Key, (Arc<Vec<u8>>, bool)>,
 }
 
 impl Shard {
@@ -177,10 +178,9 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8
     // successful results, and never remember uninitialised destination tails.
     Some((|| {
         let compressed = super::unpacked_source(request, 0)?;
-        let mut data = vec![0; size as usize];
-        let n = super::inflate(&compressed, &mut data)
+        let data = super::inflate_vec(&compressed, size as usize)
             .map_err(|hr| super::fail(request, hr, "zlib"))?;
-        data.truncate(n);
+        drop(compressed);
 
         let decoded = Arc::new(data);
         bucket
@@ -302,13 +302,24 @@ mod tests {
     fn inflate_cache_vs_raw_inflate_bench() {
         use std::time::Instant;
 
-        for (label, size, iters) in [("64k", 64 * 1024usize, 2000usize), ("512k", 512 * 1024usize, 400usize)] {
+        for (label, size, iters) in [
+            ("64k", 64 * 1024usize, 2000usize),
+            ("512k", 512 * 1024usize, 400usize),
+            ("4m", 4 * 1024 * 1024usize, 100usize),
+        ] {
             // Semi-compressible payload resembling asset blocks (mix of repeating & varying bytes).
             let payload: Vec<u8> = (0..size)
                 .map(|i| (((i / 17) ^ (i >> 6)).wrapping_mul(31) & 0xFF) as u8)
                 .collect();
             let packed = vx_formats::deflate::zlib_compress(&payload, 6);
             let mut dst = vec![0u8; size];
+
+            // Warmup allocator and caches before timing.
+            for _ in 0..8 {
+                let mut v = vec![0u8; size];
+                let _ = super::super::inflate_into(&packed, &mut v).unwrap();
+                let _ = vx_formats::deflate::zlib_decompress_vec(&packed, size).unwrap();
+            }
 
             // Raw inflate (no cache).
             let t0 = Instant::now();
@@ -343,8 +354,30 @@ mod tests {
             }
             let cached_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
             assert_eq!(sum_raw, sum_cached);
+
+            // Cache miss allocation path: old `vec![0; size] + inflate` vs new `inflate_vec` (uninit).
+            let t2 = Instant::now();
+            for _ in 0..iters {
+                let mut v = vec![0u8; size];
+                let n = super::super::inflate_into(&packed, &mut v).unwrap();
+                v.truncate(n);
+                std::hint::black_box(v);
+            }
+            let old_miss_us = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t3 = Instant::now();
+            for _ in 0..iters {
+                let v = vx_formats::deflate::zlib_decompress_vec(&packed, size).unwrap();
+                std::hint::black_box(v);
+            }
+            let new_miss_us = t3.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
             println!("BENCH zlib_{label}_raw_inflate {raw_us:.2} us/req");
             println!("BENCH zlib_{label}_cache_hit {cached_us:.2} us/req");
+            println!(
+                "BENCH zlib_{label}_miss_alloc old={old_miss_us:.2} us/req -> uninit={new_miss_us:.2} us/req ({:.2}x)",
+                old_miss_us / new_miss_us
+            );
         }
     }
 }

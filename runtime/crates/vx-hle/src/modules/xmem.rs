@@ -159,10 +159,14 @@ fn release_reservation(base: usize, free: impl FnOnce() -> bool) -> bool {
     freed
 }
 
-/// The title's `VirtualFree` (kernel32 and the memory API set, listed only
-/// while [`tracking`]): the host's, and a released reservation of the
-/// title's is forgotten ([`release_reservation`]).
-extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+/// The title's `VirtualFree` when reservation tracking is active: forwards to
+/// the host and forgets released reservations ([`release_reservation`]).
+/// Called by `modules::vmem::VirtualFree` after the host-heap guard passes.
+pub(crate) extern "system" fn title_virtual_free(
+    address: *mut c_void,
+    size: usize,
+    kind: u32,
+) -> BOOL {
     // SAFETY: the title's own arguments, to the host function of the same name.
     let free = || unsafe { VirtualFree(address, size, kind) };
     if kind & MEM_RELEASE == 0 {
@@ -1858,8 +1862,10 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-/// The title's releases of memory, to forget its reservations as they go
-/// (see [`title_virtual_free`]).
+/// Kept for reference; `modules::vmem::module()` now serves `VirtualFree`
+/// unconditionally and delegates reservation tracking here when enabled.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn release_module() -> HleModule {
     HleModule {
         name: "xmem release",
@@ -2038,15 +2044,22 @@ mod tests {
         assert_eq!(told(None, 9, true), 9, "no figure yet: the process'");
     }
 
-    /// The release hook serves the title's `VirtualFree` from kernel32,
-    /// kernelbase and the memory API set, and is listed only when asked.
+    /// `vmem` always hooks the title's `VirtualFree` from kernel32, kernelbase
+    /// and the memory API set so stale title frees cannot release the layer's
+    /// allocator pages regardless of `VICTORYX_TITLE_MEMORY`.
     #[test]
-    fn the_release_hook_is_listed_only_with_title_memory() {
-        let hook = release_module();
-        assert_eq!(hook.dlls, ["kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"]);
-        assert_eq!(hook.exports[0].address, title_virtual_free as *const () as usize);
+    fn virtual_free_hook_is_always_listed_for_host_heap_guard() {
+        let hook = super::super::vmem::module();
+        assert_eq!(
+            hook.dlls,
+            ["api-ms-win-core-memory-*", "kernel32.dll", "kernelbase.dll"]
+        );
+        assert_eq!(
+            hook.exports[0].address,
+            super::super::vmem::VirtualFree as *const () as usize
+        );
         let listed = |title| super::super::all_with(title).iter().any(|m| m.name == hook.name);
-        assert!(listed(true) && !listed(false));
+        assert!(listed(true) && listed(false));
     }
 
     /// The walk of a copy forgets a reservation found released, but not a

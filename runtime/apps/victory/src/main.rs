@@ -58,6 +58,44 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static HEAP: vx_gpu::Counting<mimalloc::MiMalloc> = vx_gpu::Counting(mimalloc::MiMalloc);
 
+/// mimalloc v3 commit tuning (adapted from `skuza-oss/vodka` / upstream
+/// mimalloc v3 tuning, GPL-3.0-or-later): purge freed pages after 200 ms instead
+/// of v3's 1000 ms and commit page memory on demand to reduce private commit
+/// charge by ~18-20% under multi-threaded allocation workloads.
+/// Enum ids checked against `libmimalloc-sys` 0.1.49 `c_src/mimalloc/v3/include/mimalloc.h`:
+/// `mi_option_purge_delay` = 15, `mi_option_page_commit_on_demand` = 40.
+/// Recheck both when upgrading `libmimalloc-sys`.
+#[cfg(windows)]
+const MI_OPTION_PURGE_DELAY: i32 = 15;
+#[cfg(windows)]
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
+
+#[cfg(windows)]
+unsafe extern "C" {
+    // Exported by the mimalloc v3 library linked by the `mimalloc` crate.
+    fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+    // mimalloc v3 O(1) page-map query: safe for any pointer without dereferencing it.
+    fn mi_is_in_heap_region(p: *const std::ffi::c_void) -> bool;
+}
+
+/// Applies mimalloc v3 default commit/purge tuning (`MIMALLOC_*` env vars still win).
+#[cfg(windows)]
+fn tune_allocator() {
+    // SAFETY: valid mimalloc v3 `mi_option_t` enum ids checked against mimalloc.h.
+    unsafe {
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+    }
+}
+
+/// Allocator page-map predicate for `vx_hle::hostheap` so stale title
+/// `VirtualFree` calls cannot release live Rust allocator pages.
+#[cfg(windows)]
+fn in_our_heap(p: *const std::ffi::c_void) -> bool {
+    // SAFETY: queries mimalloc's page map without reading `*p`.
+    unsafe { mi_is_in_heap_region(p) }
+}
+
 #[derive(Parser)]
 #[command(
     name = "revive-runtime",
@@ -219,8 +257,12 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    tune_allocator();
     agility::choose();
     vx_core::logging::init();
+    #[cfg(windows)]
+    vx_hle::hostheap::set_check(in_our_heap);
     vx_tracy::thread_name("vx-main");
     vx_tracy::wait_for_profiler();
     let cli = Cli::parse();

@@ -684,9 +684,16 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: defaults to `most`
-/// (8 workers, async compute off) unless `VICTORYX_SUBRENDER_WORKERS=5` or
-/// `VICTORYX_ASYNC_COMPUTE=1` opts into native 5 workers with async compute.
+/// Default recording worker count scaled to the host's effective frame-thread
+/// pool (`<=12T -> 6`, `14T -> 7`, `>=16T -> 8`; adapted from `skuza-oss/vodka`
+/// `#2091`, GPL-3.0-or-later).
+fn default_workers(effective_threads: usize, most: usize) -> usize {
+    (effective_threads / 2).clamp(BUILT + 1, most)
+}
+
+/// The recording threads to run, if more than the build's: defaults to
+/// [`default_workers`] (6 on <=12T, 7 on 14T, 8 on >=16T; async compute off)
+/// unless `VICTORYX_SUBRENDER_WORKERS` or `VICTORYX_ASYNC_COMPUTE=1` overrides.
 fn asked(most: usize) -> Option<usize> {
     if let Ok(text) = std::env::var("VICTORYX_SUBRENDER_WORKERS") {
         return match text.trim().parse::<usize>() {
@@ -703,7 +710,7 @@ fn asked(most: usize) -> Option<usize> {
     {
         return None;
     }
-    (most > BUILT).then_some(most)
+    (most > BUILT).then(|| default_workers(vx_hle::modules::placement::effective_frame_threads(), most))
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -870,4 +877,20 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_workers;
+
+    #[test]
+    fn default_workers_scales_with_effective_frame_threads() {
+        assert_eq!(default_workers(6, 8), 6);
+        assert_eq!(default_workers(8, 8), 6);
+        assert_eq!(default_workers(12, 8), 6);
+        assert_eq!(default_workers(14, 8), 7);
+        assert_eq!(default_workers(16, 8), 8);
+        assert_eq!(default_workers(32, 8), 8);
+        assert_eq!(default_workers(32, 7), 7);
+    }
 }

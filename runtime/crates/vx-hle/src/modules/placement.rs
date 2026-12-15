@@ -954,6 +954,55 @@ fn current_thread() -> *mut c_void {
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
 }
 
+/// Effective logical processor count available to title and frame threads
+/// (the bound P-core / L3-domain pool when `VICTORYX_CORES` binds, else total
+/// logical processors).
+pub fn effective_frame_threads() -> usize {
+    match binding() {
+        Some(Binding::CpuSets(plan, _)) if !plan.primary_ids.is_empty() => plan.primary_ids.len(),
+        Some(Binding::AffinityMask(mask)) => mask.count_ones() as usize,
+        _ => std::thread::available_parallelism().map_or(8, |n| n.get()),
+    }
+}
+
+/// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
+#[cfg(target_arch = "x86_64")]
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// Whether audio worker threads get [`FTZ_DAZ`]: on unless `VICTORYX_DENORMALS=keep`
+/// (adapted from `skuza-oss/vodka`, GPL-3.0-or-later).
+fn flush_denormals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let keep = std::env::var("VICTORYX_DENORMALS")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"));
+        tracing::info!(
+            flush = !keep,
+            "audio worker thread: denormal floats flushed to zero as on the console (VICTORYX_DENORMALS=keep turns it off)"
+        );
+        !keep
+    })
+}
+
+/// Enables the console's denormal handling (MXCSR FTZ+DAZ) on audio worker
+/// threads to avoid microcode subnormal float stalls in XMA/DSP filters.
+pub(crate) fn console_float_mode() {
+    if !flush_denormals() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr = 0u32;
+        // SAFETY: reads and writes this thread's SSE control word; only the
+        // two denormal bits change.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
+}
+
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run (the module's text). Called first by such a thread.
 pub fn title_thread() {
@@ -1606,5 +1655,72 @@ mod tests {
         assert_eq!(super::preload_cores(&cores[..1], &[a, b]), None);
         assert_eq!(super::preload_cores(&[(0, FIRST | SECOND)], &[a, b]), None);
         assert_eq!(super::preload_cores(&[(0, FIRST), (0, SECOND), (0, 1)], &[a, b]), None);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn console_float_mode_sets_ftz_and_daz_on_worker_thread() {
+        let csr = std::thread::spawn(|| {
+            super::console_float_mode();
+            let mut v = 0u32;
+            // SAFETY: reads this spawned thread's MXCSR.
+            unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut v, options(nostack)) };
+            v
+        })
+        .join()
+        .unwrap();
+        assert_eq!(csr & super::FTZ_DAZ, super::FTZ_DAZ);
+    }
+
+    /// Measures subnormal float IIR mul/add and div tail latency with MXCSR FTZ+DAZ off vs on.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_denormal_ftz_daz() {
+        use std::time::Instant;
+        fn run_case(ftz_daz: bool, use_div: bool) -> f64 {
+            std::thread::spawn(move || {
+                let mut csr = 0u32;
+                // SAFETY: configures this isolated benchmark thread's MXCSR.
+                unsafe {
+                    std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+                    if ftz_daz {
+                        csr |= super::FTZ_DAZ;
+                    } else {
+                        csr &= !super::FTZ_DAZ;
+                    }
+                    std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+                }
+                const ITERS: usize = 2_000_000;
+                let mut state = 1e-38f32;
+                let decay = std::hint::black_box(1.000_001f32);
+                let t0 = Instant::now();
+                if use_div {
+                    for _ in 0..ITERS {
+                        state = (std::hint::black_box(state) + 1e-44f32) / decay;
+                    }
+                } else {
+                    for _ in 0..ITERS {
+                        state = std::hint::black_box(state) * 0.999_999f32 + 1e-44f32;
+                    }
+                }
+                std::hint::black_box(state);
+                t0.elapsed().as_secs_f64() * 1e3
+            })
+            .join()
+            .unwrap()
+        }
+        let mul_off = run_case(false, false);
+        let mul_on = run_case(true, false);
+        let div_off = run_case(false, true);
+        let div_on = run_case(true, true);
+        println!(
+            "DENORMALS 2M IIR mul/add: default={mul_off:.2} ms -> FTZ+DAZ={mul_on:.2} ms ({:.2}x)",
+            mul_off / mul_on
+        );
+        println!(
+            "DENORMALS 2M IIR div:     default={div_off:.2} ms -> FTZ+DAZ={div_on:.2} ms ({:.2}x)",
+            div_off / div_on
+        );
     }
 }
