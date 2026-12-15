@@ -1193,7 +1193,7 @@ mod tests {
     #[test]
     fn over_cap_skips_payload_crc_and_keeps_later_exact_fit() {
         let dir = TempDir::new("batch-cap");
-        let file = fake_file("batch.rpf");
+        let file = fake_file("batch.pak");
         let batch = [
             make_entry(&file, 0x100, vec![1; 4096]),
             make_entry(&file, 0x200, vec![7; 64]),
@@ -1228,7 +1228,7 @@ mod tests {
 
         // Build a v1 pair independently of the current writer and shard layout.
         let dir = TempDir::new("legacy");
-        let file = fake_file("v1.rpf");
+        let file = fake_file("v1.pak");
         let key = fake_key(&file, 0x1000, 4);
         let mut header = b"larp dstorage\0\0\0".to_vec();
         header.extend_from_slice(decoder.as_bytes());
@@ -1236,7 +1236,7 @@ mod tests {
         data.extend_from_slice(b"LDSR");
         data.extend_from_slice(&6u32.to_le_bytes());
         data.extend_from_slice(&key.0);
-        data.extend_from_slice(b"v1.rpfabcd");
+        data.extend_from_slice(b"v1.pakabcd");
         let mut record = key.0.to_vec();
         record.extend_from_slice(&48u64.to_le_bytes());
         record.extend_from_slice(&6u32.to_le_bytes());
@@ -1257,7 +1257,7 @@ mod tests {
     #[test]
     fn shard_writes_allow_unrelated_hits_and_stale_evictions_cannot_remove_replacements() {
         let dir = TempDir::new("shards");
-        let file = fake_file("aligned.rpf");
+        let file = fake_file("aligned.pak");
         let store = Store::new(&dir.0, 1 << 20);
         let mut files = load(&store, &dir.0).unwrap();
         assert_eq!(store.index.len(), 16);
@@ -1307,7 +1307,7 @@ mod tests {
 
     #[test]
     fn batches_stop_before_crossing_16_mib_and_drain_an_oversized_entry_alone() {
-        let file = fake_file("G:\\data\\batch.rpf");
+        let file = fake_file("G:\\data\\batch.pak");
         let mib = 1 << 20;
         let payload = vec![0u8; 16 * mib + 1];
         let mut queue: VecDeque<_> = [15 * mib, mib + 1, 15 * mib - 1, 16 * mib + 1, 1]
@@ -1332,7 +1332,7 @@ mod tests {
         let dir = TempDir::new("batch");
         let store = Store::new(&dir.0, 64 << 20);
         let mut files = load(&store, &dir.0).expect("load store");
-        let file = fake_file("G:\\data\\batch.rpf");
+        let file = fake_file("G:\\data\\batch.pak");
 
         let a: Vec<u8> = (0..8192u32).map(|i| ((i * 13) & 0xff) as u8).collect();
         let b: Vec<u8> = (0..(WRITE_MERGE_MAX + 4096))
