@@ -299,49 +299,122 @@ fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> 
 /// keeping 8–12 GB GPUs on sparse tile-mapped buffers.
 /// Ported from `Edynu/larp-amd-rdna` (`dfcea7b8`, `6875b5e3`, `eef0a170`; upstream #5499).
 const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
+/// Minimum live WDDM process VRAM budget required to commit streamed geometry
+/// buffers whole (12 GiB). When background apps shrink live WDDM budget on a
+/// 16 GB GPU down to ~10.8–11.4 GiB, keeping geometry sparse prevents pushing
+/// usage past `cardmem::may_place`'s 80% staging threshold (which would force
+/// `staging` arenas from `GPU_UPLOAD` ReBAR VRAM into PCIe `UPLOAD`).
+const GEOMETRY_WHOLE_MIN_BUDGET: u64 = 12 << 30;
+/// Headroom cushion (512 MiB) preserved under the 80% `staging` placement limit
+/// so committing a whole geometry buffer never starves `GPU_UPLOAD` arenas.
+const GEOMETRY_WHOLE_STAGING_HEADROOM: u64 = 512 << 20;
 
-/// Streamed geometry's large buffers are committed whole in VRAM on GPUs with
-/// [`GEOMETRY_WHOLE_VRAM`] or more dedicated VRAM (eliminating `UpdateTileMappings`
-/// copy-queue stalls); `VICTORYX_GEOMETRY_WHOLE=0` keeps them tile-mapped.
-fn geometry_whole_asked() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("VICTORYX_GEOMETRY_WHOLE").is_ok_and(|v| v.trim() == "0");
+fn parse_geometry_whole_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    let text = value?.to_str()?.trim();
+    if text.eq_ignore_ascii_case("1")
+        || text.eq_ignore_ascii_case("true")
+        || text.eq_ignore_ascii_case("on")
+        || text.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if text.eq_ignore_ascii_case("0")
+        || text.eq_ignore_ascii_case("false")
+        || text.eq_ignore_ascii_case("off")
+        || text.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Explicit `VICTORYX_GEOMETRY_WHOLE=0|1` override (cached once).
+/// - `Some(true)`: force whole committed geometry buffers regardless of WDDM budget.
+/// - `Some(false)`: keep streamed geometry tile-mapped regardless of VRAM size.
+/// - `None`: automatic (whole when dedicated VRAM >= 14 GiB and live WDDM budget
+///   headroom permits without starving `staging`'s `GPU_UPLOAD` arenas).
+fn geometry_whole_override() -> Option<bool> {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let override_val = parse_geometry_whole_override(std::env::var_os("VICTORYX_GEOMETRY_WHOLE").as_deref());
         tracing::info!(
-            on,
-            "streamed geometry: large buffers whole on cards of 14 GiB or more (VICTORYX_GEOMETRY_WHOLE=0: tile-mapped)"
+            override_val = ?override_val,
+            "streamed geometry: large buffers whole when dedicated VRAM >= 14 GiB and live WDDM budget >= 12 GiB \
+             with staging headroom (VICTORYX_GEOMETRY_WHOLE=0|1 overrides)"
         );
-        on
+        override_val
     })
 }
 
-/// Whether an adapter with `dedicated_vram` bytes has enough dedicated VRAM to
-/// commit streamed geometry buffers whole instead of tile-mapping them.
+/// Whether streamed geometry of `size` bytes should be committed whole instead
+/// of tile-mapped, given an optional `VICTORYX_GEOMETRY_WHOLE` override, static
+/// `dedicated_vram`, and live WDDM `figures`.
 #[inline]
-fn geometry_whole_fits(dedicated_vram: u64) -> bool {
-    dedicated_vram >= GEOMETRY_WHOLE_VRAM
+fn geometry_whole_fits(
+    override_val: Option<bool>,
+    dedicated_vram: u64,
+    figures: Option<crate::cardmem::Figures>,
+    size: u64,
+) -> bool {
+    if let Some(forced) = override_val {
+        return forced;
+    }
+    if dedicated_vram < GEOMETRY_WHOLE_VRAM {
+        return false;
+    }
+    if let Some(f) = figures
+        && f.budget > 0
+    {
+        if f.over_budget() || f.budget < GEOMETRY_WHOLE_MIN_BUDGET {
+            return false;
+        }
+        // Match `cardmem::place_limit` (80% of live WDDM budget on discrete GPUs)
+        // so committing this buffer whole leaves headroom for `staging` GPU_UPLOAD.
+        let staging_limit = f.budget / 10 * 8;
+        let projected = f.used.saturating_add(size).saturating_add(GEOMETRY_WHOLE_STAGING_HEADROOM);
+        if projected > staging_limit {
+            return false;
+        }
+    }
+    true
 }
 
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
     /// ([`Class::tier`]), for streamed geometry on GPUs with at least 14 GiB dedicated VRAM
-    /// (unless `VICTORYX_GEOMETRY_WHOLE=0`), or where it cannot be made (said once): the caller
-    /// makes the buffer whole.
+    /// and sufficient live WDDM budget headroom (unless `VICTORYX_GEOMETRY_WHOLE=0|1` overrides),
+    /// or where it cannot be made (said once): the caller makes the buffer whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
-        if class == Class::Geometry && geometry_whole_asked() {
+        if class == Class::Geometry {
+            let override_val = geometry_whole_override();
             let vram = host.adapter_memory();
-            if geometry_whole_fits(vram) {
+            let figures = crate::cardmem::figures();
+            if geometry_whole_fits(override_val, vram, figures, size) {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::info!(
                         vram_mb = vram >> 20,
+                        budget_mb = figures.map_or(0, |f| f.budget >> 20),
+                        used_mb = figures.map_or(0, |f| f.used >> 20),
                         "streamed geometry: buffers committed whole in VRAM, not tile-mapped \
-                         (dedicated VRAM >= 14 GiB)"
+                         (dedicated VRAM >= 14 GiB and WDDM headroom sufficient)"
                     );
                 });
                 return None;
+            } else if override_val.is_none() && vram >= GEOMETRY_WHOLE_VRAM {
+                static SAID_GUARD: std::sync::Once = std::sync::Once::new();
+                SAID_GUARD.call_once(|| {
+                    tracing::info!(
+                        vram_mb = vram >> 20,
+                        budget_mb = figures.map_or(0, |f| f.budget >> 20),
+                        used_mb = figures.map_or(0, |f| f.used >> 20),
+                        size_mb = size >> 20,
+                        "streamed geometry: keeping buffer tile-mapped due to reduced live WDDM budget/headroom \
+                         (preserving GPU_UPLOAD staging headroom; VICTORYX_GEOMETRY_WHOLE=1 forces whole)"
+                    );
+                });
             }
         }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
@@ -674,18 +747,52 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod span_tests {
-    use super::{geometry_whole_fits, round_up_to_chunk, span_chunks};
+    use std::ffi::OsStr;
+
+    use crate::cardmem::Figures;
+
+    use super::{geometry_whole_fits, parse_geometry_whole_override, round_up_to_chunk, span_chunks};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
 
     #[test]
     fn geometry_whole_threshold_includes_16gb_cards_with_os_reserve_and_excludes_12gb() {
-        assert!(!geometry_whole_fits(0));
-        assert!(!geometry_whole_fits(8 << 30));
-        assert!(!geometry_whole_fits(12 << 30));
-        assert!(!geometry_whole_fits((14 << 30) - 1));
-        assert!(geometry_whole_fits(14 << 30));
-        assert!(geometry_whole_fits(16_064 << 20));
-        assert!(geometry_whole_fits(16_338 << 20));
-        assert!(geometry_whole_fits(24 << 30));
+        // Without live WDDM figures, falls back to static 14 GiB dedicated VRAM threshold.
+        assert!(!geometry_whole_fits(None, 0, None, 256 * MIB));
+        assert!(!geometry_whole_fits(None, 8 * GIB, None, 256 * MIB));
+        assert!(!geometry_whole_fits(None, 12 * GIB, None, 256 * MIB));
+        assert!(!geometry_whole_fits(None, 14 * GIB - 1, None, 256 * MIB));
+        assert!(geometry_whole_fits(None, 14 * GIB, None, 256 * MIB));
+        assert!(geometry_whole_fits(None, 16_064 * MIB, None, 256 * MIB));
+        assert!(geometry_whole_fits(None, 16_338 * MIB, None, 256 * MIB));
+        assert!(geometry_whole_fits(None, 24 * GIB, None, 256 * MIB));
+    }
+
+    #[test]
+    fn geometry_whole_guards_against_dynamic_wddm_budget_drops_and_respects_overrides() {
+        let fig = |budget, used| Some(Figures { budget, system: budget, used });
+        // 16 GB card with shrunk live WDDM budget (10.8-11.4 GiB from background apps) -> stays sparse!
+        assert!(!geometry_whole_fits(None, 16 * GIB, fig(10_800 * MIB, 4 * GIB), 256 * MIB));
+        assert!(!geometry_whole_fits(None, 16 * GIB, fig(11_400 * MIB, 4 * GIB), 256 * MIB));
+        assert!(!geometry_whole_fits(None, 16 * GIB, fig(12 * GIB - 1, 4 * GIB), 256 * MIB));
+        // Healthy 14.5 GiB WDDM budget with ample headroom under 80% staging limit (11.6 GiB) -> commits whole.
+        assert!(geometry_whole_fits(None, 16 * GIB, fig(14_848 * MIB, 5 * GIB), 512 * MIB));
+        // Healthy 13.5 GiB WDDM budget (80% limit = 10.8 GiB), but used=10.0 GiB + 512 MiB + 512 MiB headroom > 10.8 GiB -> stays sparse.
+        assert!(!geometry_whole_fits(None, 16 * GIB, fig(13_824 * MIB, 10 * GIB), 512 * MIB));
+        // Over-budget always stays sparse under auto mode.
+        assert!(!geometry_whole_fits(None, 24 * GIB, fig(20 * GIB, 21 * GIB), 256 * MIB));
+        // Explicit VICTORYX_GEOMETRY_WHOLE=0|1 overrides always win.
+        assert!(geometry_whole_fits(Some(true), 8 * GIB, fig(6 * GIB, 5 * GIB), 512 * MIB));
+        assert!(geometry_whole_fits(Some(true), 16 * GIB, fig(10_800 * MIB, 10 * GIB), 512 * MIB));
+        assert!(!geometry_whole_fits(Some(false), 24 * GIB, fig(22 * GIB, 2 * GIB), 256 * MIB));
+        // Override parser handles 0/1/off/on/false/true/no/yes cleanly.
+        assert_eq!(parse_geometry_whole_override(None), None);
+        assert_eq!(parse_geometry_whole_override(Some(OsStr::new("0"))), Some(false));
+        assert_eq!(parse_geometry_whole_override(Some(OsStr::new(" off "))), Some(false));
+        assert_eq!(parse_geometry_whole_override(Some(OsStr::new("1"))), Some(true));
+        assert_eq!(parse_geometry_whole_override(Some(OsStr::new("TRUE"))), Some(true));
+        assert_eq!(parse_geometry_whole_override(Some(OsStr::new("invalid"))), None);
     }
 
     #[test]

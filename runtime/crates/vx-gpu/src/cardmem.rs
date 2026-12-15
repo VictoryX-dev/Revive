@@ -514,11 +514,12 @@ const SHARE_UNDER: u64 = 10 << 30;
 /// Under Wine/Proton, cards up to 16 GB share by budget.
 const SHARE_UNDER_WINE: u64 = 16 << 30;
 /// Percentage of the budget past which a 12–16 GB discrete GPU on native
-/// Windows shares the alias pool by need ([`shares_by_need`]): 20% catches
-/// 1440p/4K ~2.7–3.5 GiB pools on 16 GB cards (11.5–12.7 GiB WDDM budget)
-/// before WDDM spills to PCIe shared memory, while keeping smaller pools
-/// unshared and 20–24 GB GPUs untouched.
-const SHARE_OVER: u64 = 20;
+/// Windows shares the alias pool by need ([`shares_by_need`]): kept at 85%
+/// so normal 21–24% alias pools on 16 GB cards stay unshared and
+/// lazy-committed (avoiding upfront pre-commit, texture zeroing clears, and
+/// `SYNC_ALL` barriers), while still protecting under true >= 85% VRAM
+/// budget pressure.
+const SHARE_OVER: u64 = 85;
 /// Upper budget bound for share-by-need: stops at 16 GiB so 20–24 GB cards
 /// keep dedicated memory per target.
 const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
@@ -750,19 +751,25 @@ mod tests {
     #[test]
     fn a_larger_card_shares_its_pool_only_where_the_pool_takes_much_of_it() {
         let mb = |n: u64| n << 20;
-        assert!(shares_by_need(true, mb(11323), mb(5500)).is_some());
-        assert!(shares_by_need(true, mb(11323), mb(3400)).is_some());
-        assert!(shares_by_need(true, mb(12200), mb(3400)).is_some());
-        // 16 GB discrete GPU at 1440p/4K (~2.76 GiB pool on 12 GiB WDDM budget = 23% > 20%).
-        assert!(shares_by_need(true, mb(12000), mb(2757)).is_some());
+        // Normal 21-50% pools on 12-16 GB discrete GPUs stay unshared and lazy-committed.
         assert!(shares_by_need(true, mb(11323), mb(1800)).is_none());
-        assert!(shares_by_need(true, mb(23400), mb(5855)).is_none());
-        assert!(shares_by_need(true, mb(23500), mb(5855)).is_none());
-        assert!(shares_by_need(true, mb(15200), mb(5855)).is_some());
-        assert!(shares_by_need(true, mb(16383), mb(5855)).is_some());
-        assert!(shares_by_need(true, mb(16384), mb(5855)).is_none());
+        assert!(shares_by_need(true, mb(12000), mb(2757)).is_none());
+        assert!(shares_by_need(true, mb(12200), mb(3400)).is_none());
+        assert!(shares_by_need(true, mb(11323), mb(5500)).is_none());
+        assert!(shares_by_need(true, mb(15200), mb(5855)).is_none());
+        assert!(shares_by_need(true, mb(12000), mb(10200)).is_none()); // exactly 85%
+        // True > 85% VRAM pressure still triggers need-based sharing on < 16 GiB budgets.
+        assert!(shares_by_need(true, mb(11323), mb(9700)).is_some());
+        assert!(shares_by_need(true, mb(12000), mb(10300)).is_some());
+        assert!(shares_by_need(true, mb(15200), mb(13000)).is_some());
+        assert!(shares_by_need(true, mb(16383), mb(14000)).is_some());
+        // >= 16 GiB budgets (20-24 GB cards) never share by need.
+        assert!(shares_by_need(true, mb(23400), mb(21000)).is_none());
+        assert!(shares_by_need(true, mb(23500), mb(21000)).is_none());
+        assert!(shares_by_need(true, mb(16384), mb(15000)).is_none());
         assert!(shares_by_need(true, mb(16384), u64::MAX).is_none());
-        assert!(shares_by_need(false, mb(11323), mb(5500)).is_none());
+        // Disabled by_need never shares regardless of percentage.
+        assert!(shares_by_need(false, mb(11323), mb(10500)).is_none());
         assert!(shares_by_need(false, mb(15500), mb(15000)).is_none());
     }
 
