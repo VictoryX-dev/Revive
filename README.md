@@ -120,7 +120,7 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 | Upscaling & frame generation | 🟢 AMD FSR 4 (RX 9000) / FSR 3.1, smooth FSR frame generation on a dedicated present queue; NVIDIA DLSS on NVIDIA GPUs (DLLs not included) |
 | Storage & decompression | 🟢 Windows 11 `IoRing` async DirectStorage (`OVERLAPPED` fallback) + SIMD `libdeflate` |
 | Installer & updates | 🟢 Native Windows Installer (`.msi`) with shortcuts, Apps integration, `msiexec` CLI support and in-launcher GitHub updates |
-| Desktop launcher | 🟢 Game poster, PLAY / CLOSE GAME, ★ Best preset, Recommended for my PC, Fix Problems, anonymized report zip, full game settings |
+| Desktop launcher | 🟢 Web launcher (`revive.exe`): your game's artwork, PLAY / CLOSE GAME with Fix it, Quality and Performance profiles, Set up for this PC, graphical key bindings, mods, save backups, Fix problems, anonymized report zip, full game settings |
 | In-game UI (F10 & F9) | 🟢 F10 settings menu and F9 performance overlay |
 | Input | 🟢 Remappable keyboard & mouse, DualSense/DualShock 4 (USB & Bluetooth, adaptive triggers, light bar, haptics), Xbox & SDL3 gamepads |
 | Traversal frame pacing | 🟡 Improved significantly; short hitches remain when streaming into unloaded areas |
