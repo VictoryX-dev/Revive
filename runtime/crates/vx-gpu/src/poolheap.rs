@@ -659,14 +659,15 @@ fn pack_with_room(
     room: Option<u64>,
     items: &[PackItem],
     descs: &[D3D12_RESOURCE_DESC],
-    shared_pages: &[Vec<u64>],
+    shared_pages: &[u64],
     heaps_n: usize,
     limit: bool,
 ) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>, usize, u64, bool) {
+    let n = items.len();
     let apart_count = items.iter().filter(|it| it.apart).count();
     let run = |list: &[PackItem]| {
         pack_items(list, heaps_n, |i, j| {
-            let common = shared_pages[i][j].saturating_mul(PAGE as u64);
+            let common = shared_pages[i * n + j].saturating_mul(PAGE as u64);
             allowed_overlap(&list[i], &descs[i], &list[j], &descs[j], common, limit)
         })
     };
@@ -683,6 +684,15 @@ fn pack_with_room(
     } else {
         (offsets, placed, apart_count, extra, false)
     }
+}
+
+/// Whether the alias pool should pack all resource kinds into one Tier-2 heap.
+/// On AMD RDNA GPUs we keep RT/DS targets, non-RT textures, and buffers in
+/// three separate typed heaps (Tier-1 separation) so hardware DCC/HTILE
+/// render-target metadata never aliases buffers or sampled textures.
+#[inline]
+fn use_single_heap(is_amd: bool, tier2: bool) -> bool {
+    !is_amd && tier2
 }
 
 /// The layout of reservation `range`, the pool's `placement`th, for
@@ -705,7 +715,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
-    let one_heap = unsafe {
+    let tier2 = unsafe {
         host.device.CheckFeatureSupport(
             D3D12_FEATURE_D3D12_OPTIONS,
             (&raw mut options).cast(),
@@ -714,6 +724,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
+    let one_heap = use_single_heap(host.is_amd(), tier2);
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: FxHashMap<[usize; 2], Vec<usize>> = FxHashMap::default();
     for (&address, m) in members.range(range.0..range.1) {
@@ -765,13 +776,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         tracing::info!("{said}: not shared, the card has room for it");
         return Err(Why::Room);
     };
-    let mut shared_pages: Vec<Vec<u64>> = vec![vec![0; ones.len()]; ones.len()];
+    let n = ones.len();
+    let mut shared_pages = vec![0u64; n * n];
     for there in by_page.values() {
-        for &i in there {
-            for &j in there {
-                if i != j {
-                    shared_pages[i][j] += 1;
-                }
+        for (a, &i) in there.iter().enumerate() {
+            let row_i = i * n;
+            for &j in &there[a + 1..] {
+                shared_pages[row_i + j] += 1;
+                shared_pages[j * n + i] += 1;
             }
         }
     }
@@ -983,7 +995,7 @@ mod shoreline_alias_tests {
         let c = PackItem { address: 0, bytes: 2 * MIB, size: 2 * MIB, alignment: PAGE as u64, heap: 0, apart: false };
         let d = PackItem { address: 1, bytes: 2 * MIB, size: 2 * MIB, alignment: PAGE as u64, heap: 0, apart: true };
         let pages = (2 * MIB) / PAGE as u64;
-        let shared = vec![vec![0, pages], vec![pages, 0]];
+        let shared = vec![0, pages, pages, 0];
         let descs = [r8, packed];
         let (off_room, _, members, extra, refused) = pack_with_room(Some(64 * MIB), &[c, d], &descs, &shared, 1, true);
         assert_eq!(off_room, [0, 2 * MIB]);
@@ -994,6 +1006,146 @@ mod shoreline_alias_tests {
             assert_eq!(off_tight, [0, 0]);
             assert_eq!((members, extra, refused), (1, 2 * MIB, true));
         }
+
+        // AMD keeps typed Tier-1 heap separation even on Tier-2 hardware.
+        assert!(!super::use_single_heap(true, true));
+        assert!(super::use_single_heap(false, true));
+        assert!(!super::use_single_heap(false, false));
+    }
+
+    #[test]
+    #[ignore = "benchmark: alias-pool 644-member VRAM footprint and layout packing speed"]
+    fn bench_alias_pool_vram_and_layout_speed() {
+        use std::time::Instant;
+        use super::{PAGE, PackItem, allowed_overlap, pack_items, placed_heap_bytes};
+
+        const MIB: u64 = 1 << 20;
+        const MEMBERS: usize = 644;
+        const PHYS_PAGES: usize = (360 * MIB / PAGE as u64) as usize;
+        // Realistic 644-member alias pool modeled on the ~2.76 GiB / ~360 MiB physical pool.
+        let mut items_tier2 = Vec::with_capacity(MEMBERS);
+        let mut items_amd_sep = Vec::with_capacity(MEMBERS);
+        let mut descs = Vec::with_capacity(MEMBERS);
+        let mut by_page: Vec<Vec<usize>> = vec![Vec::new(); PHYS_PAGES];
+        let mut rng: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let rt_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut unshared_bytes = 0u64;
+        for i in 0..MEMBERS {
+            let kind = match i % 10 {
+                0..=4 => 0usize, // RT/DS (50%)
+                5..=7 => 1usize, // non-RT UAV textures (30%)
+                _ => 2usize,     // pass buffers (20%)
+            };
+            let pages = match i % 8 {
+                0 => 192, // 12 MiB
+                1 => 128, // 8 MiB
+                2 => 96,  // 6 MiB
+                3..=4 => 64, // 4 MiB
+                _ => 32,  // 2 MiB
+            };
+            let size = pages as u64 * PAGE as u64;
+            unshared_bytes += size;
+            // Assign non-overlapping pass window within the 360 MiB physical pool.
+            let start_page = (next() as usize) % (PHYS_PAGES - pages);
+            for p in start_page..start_page + pages {
+                by_page[p].push(i);
+            }
+            descs.push(match kind {
+                0 => rt_desc,
+                1 => tex_desc,
+                _ => buf_desc,
+            });
+            items_tier2.push(PackItem {
+                address: i * 0x10_0000,
+                bytes: size,
+                size,
+                alignment: PAGE as u64,
+                heap: 0,
+                apart: false,
+            });
+            items_amd_sep.push(PackItem {
+                address: i * 0x10_0000,
+                bytes: size,
+                size,
+                alignment: PAGE as u64,
+                heap: kind,
+                apart: false,
+            });
+        }
+
+        // Baseline: Vec<Vec<u64>> + full O(k^2) nested loop.
+        let t0 = Instant::now();
+        let mut nested = vec![vec![0u64; MEMBERS]; MEMBERS];
+        for there in &by_page {
+            for &i in there {
+                for &j in there {
+                    if i != j {
+                        nested[i][j] += 1;
+                    }
+                }
+            }
+        }
+        let nested_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        // Optimized: single flat Vec<u64> + upper-triangle symmetric accumulation.
+        let t1 = Instant::now();
+        let mut flat = vec![0u64; MEMBERS * MEMBERS];
+        for there in &by_page {
+            for (a, &i) in there.iter().enumerate() {
+                let row_i = i * MEMBERS;
+                for &j in &there[a + 1..] {
+                    flat[row_i + j] += 1;
+                    flat[j * MEMBERS + i] += 1;
+                }
+            }
+        }
+        let flat_ms = t1.elapsed().as_secs_f64() * 1e3;
+        for i in 0..MEMBERS {
+            for j in 0..MEMBERS {
+                assert_eq!(flat[i * MEMBERS + j], nested[i][j]);
+            }
+        }
+
+        let (_, placed_t2) = pack_items(&items_tier2, 1, |i, j| {
+            let common = flat[i * MEMBERS + j].saturating_mul(PAGE as u64);
+            allowed_overlap(&items_tier2[i], &descs[i], &items_tier2[j], &descs[j], common, true)
+        });
+        let (_, placed_amd) = pack_items(&items_amd_sep, 3, |i, j| {
+            let common = flat[i * MEMBERS + j].saturating_mul(PAGE as u64);
+            allowed_overlap(&items_amd_sep[i], &descs[i], &items_amd_sep[j], &descs[j], common, true)
+        });
+        let t2_mb = placed_heap_bytes(&items_tier2, &placed_t2) >> 20;
+        let amd_mb = placed_heap_bytes(&items_amd_sep, &placed_amd) >> 20;
+        let unshared_mb = unshared_bytes >> 20;
+        println!(
+            "alias_pool (644 members): unshared={unshared_mb} MiB | tier2_shared={t2_mb} MiB (-{} MiB) | \
+             amd_3heap_safe={amd_mb} MiB (-{} MiB) | shared_pages matrix: nested={nested_ms:.2} ms -> flat={flat_ms:.2} ms ({:.2}x)",
+            unshared_mb - t2_mb,
+            unshared_mb - amd_mb,
+            nested_ms / flat_ms
+        );
     }
 }
 

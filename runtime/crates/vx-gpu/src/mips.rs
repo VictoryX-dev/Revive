@@ -226,10 +226,12 @@
 //! store; levels detiled again that differ from what filled the found
 //! texture (`VICTORYX_KEPT_CHECK`); no budget reported for the card.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
 
+use parking_lot::{Mutex, RwLock};
+use rustc_hash::FxHashMap;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
@@ -505,11 +507,31 @@ struct Mips {
     store: Store,
 }
 
-static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+static MIPS: RwLock<Option<Mips>> = RwLock::new(None);
+/// Lock-free mirror of `MIPS.store.kept_bytes` for frame-thread and worker checks
+/// (ported from `skuza-oss/vodka` `8ae22b0`, GPL-3.0-or-later).
+static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn sync_kept_bytes(m: &Mips) {
+    KEPT_BYTES.store(m.store.kept_bytes, Relaxed);
+}
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let mut g = MIPS.write();
+    let m = g.get_or_insert_with(Mips::default);
+    let r = f(m);
+    sync_kept_bytes(m);
+    let evicted = std::mem::take(&mut m.store.evicted);
+    drop(g);
+    // Drop evicted D3D12 textures outside the global MIPS write lock so
+    // COM/D3D12MA teardown never stalls streaming workers or title threads.
+    drop(evicted);
+    r
+}
+
+fn with_mips_read<R>(f: impl FnOnce(Option<&Mips>) -> R) -> R {
+    let g = MIPS.read();
+    f(g.as_ref())
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -538,18 +560,34 @@ unsafe impl Send for Op {}
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    OPS.lock().extend(ops);
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    std::mem::take(&mut *OPS.lock())
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
 /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
 fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
     record_in(&mut m.slots, handle)
+}
+
+fn record_ref(m: &Mips, handle: u64) -> Result<&Record, usize> {
+    let (index, generation) = parts(handle).ok_or(UNKNOWN)?;
+    let slot = m.slots.get(index as usize).ok_or(UNKNOWN)?;
+    if generation == 0 {
+        return Err(UNKNOWN);
+    }
+    if slot.generation != generation {
+        return Err(STALE);
+    }
+    slot.record.as_ref().ok_or(STALE)
+}
+
+fn mip_record_ref(m: &Mips, handle: u64) -> Result<&Record, usize> {
+    record_ref(m, handle).and_then(|r| if r.loaded.is_some() { Err(OTHER_KIND) } else { Ok(r) })
 }
 
 /// [`record`], in the handles' slots alone (beside the store).
@@ -705,9 +743,9 @@ pub fn set_levels(handle: u64, first: u32) {
 /// [`kept_check`], which reads it to compare). A handle not known reads, as
 /// before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
-    with_mips(|m| match mip_record(m, handle) {
-        Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
-        Err(_) => true,
+    with_mips_read(|m| match m.map(|m| mip_record_ref(m, handle)) {
+        Some(Ok(r)) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
+        _ => true,
     })
 }
 
@@ -815,7 +853,7 @@ pub fn issued(handle: u64) {
 /// before it releases or drops: `tex_mip_release_ready_q`,
 /// `tex_mip_drop_ready_q` are true when this is false).
 pub fn reads_pending(handle: u64) -> bool {
-    with_mips(|m| match mip_record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
         Ok(r) => r.changes.iter().any(|c| c.open > 0),
         Err(kind) => {
             premise(kind, || format!("reads_pending({handle:#x})"));
@@ -883,7 +921,7 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
     let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     add(if via_device { VIEWS_DEVICE } else { VIEWS }, 1);
     let first = crate::resource::first_mip(desc);
-    with_mips(|m| match record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| record_ref(m, handle)) {
         Err(kind) => premise(kind, || format!("a view of {handle:#x} at slot {slot:#x}")),
         Ok(r) => {
             if crate::resource::placed_desc_key(resource) != r.key {
@@ -939,7 +977,10 @@ pub fn destination(at: usize, len: usize) -> Destination {
         return Destination::Title;
     }
     let end = at.saturating_add(len);
-    let found = with_mips(|m| {
+    let found = with_mips_read(|m| {
+        let Some(m) = m else {
+            return Some(Destination::Title);
+        };
         let before = m.buffers.range(..=at).next_back().filter(|&(&a, b)| a + b.memory.len > at);
         let after = m.buffers.range(at..end).next().filter(|&(&a, _)| a > at);
         match (before, after) {
@@ -1208,26 +1249,96 @@ fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option
     (level - base < mips && slice < slices).then_some(slice * mips + level - base)
 }
 
-/// The footprint of subresource `sub` of a texture of description `d`, its
-/// rows, the bytes of a row with no padding, and its bytes.
-fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
-    let host = crate::host::host()?;
-    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-    let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
-    // SAFETY: outputs for one subresource.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            d,
+/// Upper bound on cached `(D3D12_RESOURCE_DESC, subresource)` footprint entries.
+const FOOTPRINT_CACHE_CAP: usize = 16_384;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FootprintKey {
+    dimension: i32,
+    width: u64,
+    height: u32,
+    depth_or_array: u16,
+    mip_levels: u16,
+    format: i32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: i32,
+    flags: i32,
+    sub: u32,
+}
+
+impl FootprintKey {
+    #[inline]
+    fn new(d: &D3D12_RESOURCE_DESC, sub: u32) -> Self {
+        Self {
+            dimension: d.Dimension.0,
+            width: d.Width,
+            height: d.Height,
+            depth_or_array: d.DepthOrArraySize,
+            mip_levels: d.MipLevels,
+            format: d.Format.0,
+            sample_count: d.SampleDesc.Count,
+            sample_quality: d.SampleDesc.Quality,
+            layout: d.Layout.0,
+            flags: d.Flags.0,
             sub,
-            1,
-            0,
-            Some(&mut footprint),
-            Some(&mut rows),
-            Some(&mut row_bytes),
-            Some(&mut bytes),
-        );
+        }
     }
-    (bytes != u64::MAX && bytes > 0).then_some((footprint, rows, row_bytes, bytes))
+}
+
+type CachedFootprint = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64);
+
+struct FootprintCache {
+    map: RwLock<FxHashMap<FootprintKey, CachedFootprint>>,
+}
+
+impl FootprintCache {
+    fn new() -> Self {
+        Self {
+            map: RwLock::new(FxHashMap::default()),
+        }
+    }
+
+    fn get_or_query(&self, device: &ID3D12Device, d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<CachedFootprint> {
+        let key = FootprintKey::new(d, sub);
+        if let Some(&cached) = self.map.read().get(&key) {
+            return Some(cached);
+        }
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
+        // SAFETY: outputs for one subresource.
+        unsafe {
+            device.GetCopyableFootprints(
+                d,
+                sub,
+                1,
+                0,
+                Some(&mut fp),
+                Some(&mut rows),
+                Some(&mut row_bytes),
+                Some(&mut bytes),
+            );
+        }
+        if bytes == u64::MAX || bytes == 0 {
+            return None;
+        }
+        let entry = (fp, rows, row_bytes, bytes);
+        let mut map = self.map.write();
+        if map.len() < FOOTPRINT_CACHE_CAP {
+            map.insert(key, entry);
+        }
+        Some(entry)
+    }
+}
+
+static FOOTPRINT_CACHE: std::sync::OnceLock<FootprintCache> = std::sync::OnceLock::new();
+
+/// The footprint of subresource `sub` of a texture of description `d`, its
+/// rows, the bytes of a row with no padding, and its bytes (cached per
+/// `(desc, sub)` to eliminate repeated COM `GetCopyableFootprints` calls).
+fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<CachedFootprint> {
+    let host = crate::host::host()?;
+    FOOTPRINT_CACHE.get_or_init(FootprintCache::new).get_or_query(&host.device, d, sub)
 }
 
 /// `layout` with the levels `pieces` names of slice `slice` placed where they
@@ -1332,9 +1443,22 @@ fn detile(
             d.misplaced = true;
             continue;
         };
-        total = total.next_multiple_of(PLACEMENT);
-        f.Offset = total;
-        total += n;
+        let Some(aligned) = total.checked_next_multiple_of(PLACEMENT) else {
+            d.misplaced = true;
+            continue;
+        };
+        // Ensure padded last-row coverage and reject overflow (`larpcity/larp#6796`).
+        let slice_bytes = u64::from(f.Footprint.RowPitch)
+            .checked_mul(u64::from(rows))
+            .and_then(|v| v.checked_mul(u64::from(f.Footprint.Depth.max(1))))
+            .unwrap_or(n)
+            .max(n);
+        let Some(next_total) = aligned.checked_add(slice_bytes) else {
+            d.misplaced = true;
+            continue;
+        };
+        f.Offset = aligned;
+        total = next_total;
         parts.push((level, slice, sub, f, rows, row_bytes, n));
     }
     if parts.is_empty() {
@@ -1384,9 +1508,21 @@ fn detile(
     }
     total = 0;
     for p in &mut cpu_parts {
-        total = total.next_multiple_of(PLACEMENT);
-        p.3.Offset = total;
-        total += p.6;
+        let Some(aligned) = total.checked_next_multiple_of(PLACEMENT) else {
+            d.misplaced = true;
+            return d;
+        };
+        let slice_bytes = u64::from(p.3.Footprint.RowPitch)
+            .checked_mul(u64::from(p.4))
+            .and_then(|v| v.checked_mul(u64::from(p.3.Footprint.Depth.max(1))))
+            .unwrap_or(p.6)
+            .max(p.6);
+        let Some(next_total) = aligned.checked_add(slice_bytes) else {
+            d.misplaced = true;
+            return d;
+        };
+        p.3.Offset = aligned;
+        total = next_total;
     }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
@@ -1549,13 +1685,17 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 whole &= r.shown_whole;
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
+                #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
                 let mut bytes = 0;
                 for &level in &kept {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
                                 subresources.push((from, to));
-                                bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
+                                }
                                 if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
                                     hashes.insert((level, slice), h);
                                 }
@@ -1613,7 +1753,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
-    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queued = OPS.lock();
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
 }
@@ -1637,7 +1777,7 @@ pub struct CpuImage {
 /// The plain image of level 0 kept for a handle handed out with
 /// [`Range::cpu_read`]; none while level 0 has not been detiled for it.
 pub fn cpu_image(handle: u64) -> Option<CpuImage> {
-    with_mips(|m| match mip_record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
         Ok(r) => r.cpu_image.clone(),
         Err(kind) => {
             premise(kind, || format!("cpu_image({handle:#x})"));
@@ -1673,7 +1813,7 @@ struct Stored {
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
 struct Store {
-    by_name: HashMap<Name, Stored>,
+    by_name: FxHashMap<Name, Stored>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -1685,6 +1825,8 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Evicted textures deferred to drop outside the global `MIPS` write lock.
+    evicted: Vec<Arc<Hosted>>,
 }
 
 impl Store {
@@ -1822,7 +1964,8 @@ impl Store {
     }
 
     /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
+    /// bytes, none with nothing kept. Its `Arc<Hosted>` is pushed to
+    /// `self.evicted` so D3D12 COM teardown runs outside the `MIPS` write lock.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
@@ -1833,7 +1976,9 @@ impl Store {
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        let bytes = s.bytes;
+        self.evicted.push(s.hosted);
+        Some(bytes)
     }
 }
 
@@ -1981,10 +2126,9 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(Some(4 << 30), Some(1024 << 20), c), 1024 << 20);
     }
 }
-/// The bytes of the kept textures (`crate::hostmem`'s line), under the
-/// handles' lock.
+/// The bytes of the kept textures (`crate::hostmem`'s line), read lock-free.
 pub(crate) fn kept_bytes() -> u64 {
-    with_mips(|m| m.store.kept_bytes)
+    KEPT_BYTES.load(Relaxed)
 }
 
 /// Lock-free fast-path guards for [`submission`] so the render thread avoids
@@ -1992,18 +2136,53 @@ pub(crate) fn kept_bytes() -> u64 {
 /// been trimmed on the current frame.
 static KEPT_NONEMPTY: AtomicBool = AtomicBool::new(false);
 static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_ARENA_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Non-blocking trim helper: skips the frame if a streaming worker holds `MIPS`
+/// rather than stalling the submission thread (ported from `skuza-oss/vodka` `8ae22b0`).
+fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
+    if last.load(Relaxed) == frame {
+        return false;
+    }
+    let Some(mut guard) = mips.try_write() else {
+        return false;
+    };
+    if last.swap(frame, Relaxed) == frame {
+        return false;
+    }
+    let evicted = if let Some(m) = guard.as_mut() {
+        m.store.trim();
+        if std::ptr::eq(mips, &MIPS) {
+            sync_kept_bytes(m);
+        }
+        std::mem::take(&mut m.store.evicted)
+    } else {
+        Vec::new()
+    };
+    drop(guard);
+    drop(evicted);
+    true
+}
 
 /// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// (`Host::mips_send`), plus periodic idle-arena trimming for GPU detile
+/// scratch and upload staging pools.
 pub(crate) fn submission() {
+    let now = crate::host::now_ms();
+    let last_trim = LAST_ARENA_TRIM_MS.load(Relaxed);
+    if now.saturating_sub(last_trim) >= 1000
+        && LAST_ARENA_TRIM_MS
+            .compare_exchange(last_trim, now, Relaxed, Relaxed)
+            .is_ok()
+    {
+        crate::detile_gpu::trim_idle();
+        crate::texevents::trim_uploads(now);
+    }
     if !KEPT_NONEMPTY.load(Relaxed) {
         return;
     }
     let frame = crate::frame::current();
-    if LAST_TRIM_FRAME.load(Relaxed) == frame {
-        return;
-    }
-    with_mips(|m| m.store.trim());
+    let _ = try_trim(&MIPS, &LAST_TRIM_FRAME, frame);
 }
 
 /// Diagnostics builds with `VICTORYX_KEPT_CHECK=1` (read once): a change
@@ -2102,9 +2281,11 @@ struct Unsent {
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
-// SAFETY: the mapping of a live upload buffer the card only reads; it is
-// read under the handles' lock.
+// SAFETY: the mapping of a live upload buffer the card only reads; bytes are
+// immutable after detile and only read while the handles' lock keeps `_buffer`
+// alive (drop requires the write lock in `sent()`).
 unsafe impl Send for Unsent {}
+unsafe impl Sync for Unsent {}
 
 thread_local! {
     /// The loaded textures handed out on this thread since its last place
@@ -2205,7 +2386,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
         {
             *h = handle;
-            let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut queued = OPS.lock();
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);
         }
@@ -2219,7 +2400,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
 
 /// Whether `handle` is a loaded handle that lives.
 pub fn is_loaded(handle: u64) -> bool {
-    with_mips(|m| record(m, handle).is_ok_and(|r| r.loaded.is_some()))
+    with_mips_read(|m| m.is_some_and(|m| record_ref(m, handle).is_ok_and(|r| r.loaded.is_some())))
 }
 
 /// Whether the texture's memory field names loaded handle `handle`: true
@@ -2418,7 +2599,7 @@ pub(crate) fn placed_arena_textures(chunks: &[(usize, usize)]) {
 fn in_chunk(address: u64, view: bool, desc: &[u32; 14]) {
     let kind = if view { "view" } else { "object" };
     premise(ARENA, || format!("a texture {kind} at {address:#x}, in a resource's chunk, of description {desc:x?}"));
-    let mut seen = ARENA_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = ARENA_SEEN.lock();
     if seen.len() < ARENA_SAID && seen.insert((view, *desc)) {
         tracing::debug!(
             "mip handles: a texture {kind} in a resource's chunk of a description not seen there before \
@@ -2550,8 +2731,8 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
 /// placement, for a short texture). A resource object permanently invalidates
 /// this snapshot even after its last Release. Readers keep their own reference.
 pub fn placed_row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
-    with_mips(|m| {
-        let r = record(m, handle).ok()?;
+    with_mips_read(|m| {
+        let r = record_ref(m?, handle).ok()?;
         let bytes = r.loaded.as_ref()?.row_prefix.as_ref()?;
         (bytes.len() >= len.min(r.range.size as usize)).then(|| bytes.clone())
     })
@@ -2568,8 +2749,8 @@ pub fn placed_row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
 /// element.
 pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
     let _zone = vx_tracy::zone!("mips: a loaded texture's memory rebuilt");
-    let layout = with_mips(|m| match record(m, handle) {
-        Ok(r) if r.loaded.is_some() => r.shown.as_ref().map(|(_, shape, _)| shape.layout().clone()),
+    let layout = with_mips_read(|m| match m.map(|m| record_ref(m, handle)) {
+        Some(Ok(r)) if r.loaded.is_some() => r.shown.as_ref().map(|(_, shape, _)| shape.layout().clone()),
         _ => None,
     });
     let Some(layout) = layout else {
@@ -2910,7 +3091,12 @@ pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
     if notes.is_empty() {
         return Vec::new();
     }
-    let live: Vec<bool> = with_mips(|m| notes.iter().map(|&(h, ..)| record(m, h).is_ok_and(|r| r.loaded.is_some())).collect());
+    let live: Vec<bool> = with_mips_read(|m| {
+        notes
+            .iter()
+            .map(|&(h, ..)| m.is_some_and(|m| record_ref(m, h).is_ok_and(|r| r.loaded.is_some())))
+            .collect()
+    });
     let mut ranges = Vec::with_capacity(notes.len());
     for (&(_, at, len), live) in notes.iter().zip(live) {
         if !crate::pager::in_arena(at, len.max(1)) {
@@ -3109,7 +3295,9 @@ pub(crate) fn line(frames: f64) {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
         let mb = |i: usize| c[i] / 1e6;
         if c.iter().any(|&n| n > 0.0) {
-            let (live, buffers) = with_mips(|m| (m.slots.iter().filter(|s| s.record.is_some()).count(), m.buffers.len()));
+            let (live, buffers) = with_mips_read(|m| {
+                m.map_or((0, 0), |m| (m.slots.iter().filter(|s| s.record.is_some()).count(), m.buffers.len()))
+            });
             tracing::debug!(
                 "mip handles per frame: handed out {:.2} whole, {:.2} in place; level sets grown {:.2}, shrunk {:.2}; \
                  released {:.2}; reads into transient buffers {:.2}, {:.2} MB; detiled {:.2} MB (reads with no upload \
@@ -3155,7 +3343,9 @@ pub(crate) fn line(frames: f64) {
                 c[NOTES_UNUSED],
             );
         }
-        let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));
+        let (kept, kept_bytes, stored) = with_mips_read(|m| {
+            m.map_or((0, 0, 0), |m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()))
+        });
         let found = [FROM_SHOWN, FROM_KEPT, NOT_FOUND, KEPT_ENTERED, DROPPED, CHECK_COMPARED, CHECK_UNCOMPARED];
         if kept > 0 || found.iter().any(|&i| c[i] > 0.0) {
             let card = crate::cardmem::figures().map_or("not reported".to_owned(), |f| {
@@ -3230,5 +3420,200 @@ mod whole_levels_stay_tests {
         assert!(!stays_back(false, false, true));
         assert!(!stays_back(true, true, true));
         assert!(!stays_back(true, false, true));
+    }
+
+    #[test]
+    fn footprint_cache_key_matches_direct_d3d12_footprints() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12CreateDevice, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ID3D12Device,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC7_UNORM, DXGI_SAMPLE_DESC};
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: standard D3D12 device creation.
+        let Ok(()) = (unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }) else {
+            return;
+        };
+        let device = device.unwrap();
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 1024,
+            Height: 1024,
+            DepthOrArraySize: 1,
+            MipLevels: 11,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let cache = super::FootprintCache::new();
+        for sub in 0..11u32 {
+            let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
+            // SAFETY: valid device and resource desc.
+            unsafe {
+                device.GetCopyableFootprints(
+                    &desc,
+                    sub,
+                    1,
+                    0,
+                    Some(&mut fp),
+                    Some(&mut rows),
+                    Some(&mut row_bytes),
+                    Some(&mut bytes),
+                );
+            }
+            let first = cache.get_or_query(&device, &desc, sub).expect("first query");
+            let second = cache.get_or_query(&device, &desc, sub).expect("cached query");
+            for got in [first, second] {
+                assert_eq!(got.0.Footprint.RowPitch, fp.Footprint.RowPitch);
+                assert_eq!(got.0.Footprint.Width, fp.Footprint.Width);
+                assert_eq!(got.0.Footprint.Height, fp.Footprint.Height);
+                assert_eq!(got.1, rows);
+                assert_eq!(got.2, row_bytes);
+                assert_eq!(got.3, bytes);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark: mips FootprintCache vs GetCopyableFootprints + 4-thread RwLock vs Mutex"]
+    fn bench_mips_footprint_cache_and_rwlock() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Instant;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12CreateDevice, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ID3D12Device,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC7_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: standard D3D12 device creation.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12 device");
+        let device = device.unwrap();
+
+        let descs = [
+            (2048u64, 2048u32, 12u16, DXGI_FORMAT_BC7_UNORM),
+            (1024, 1024, 11, DXGI_FORMAT_BC7_UNORM),
+            (1024, 1024, 11, DXGI_FORMAT_BC1_UNORM),
+            (512, 512, 10, DXGI_FORMAT_BC5_UNORM),
+        ]
+        .map(|(w, h, m, f)| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: m,
+            Format: f,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        });
+
+        const ITERS: usize = 100_000;
+        let t_direct = Instant::now();
+        let mut s0 = 0u64;
+        for i in 0..ITERS {
+            let d = &descs[i & 3];
+            let sub = (i % 8) as u32;
+            let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
+            // SAFETY: valid device and resource desc.
+            unsafe {
+                device.GetCopyableFootprints(
+                    d,
+                    sub,
+                    1,
+                    0,
+                    Some(&mut fp),
+                    Some(&mut rows),
+                    Some(&mut row_bytes),
+                    Some(&mut bytes),
+                );
+            }
+            s0 = s0.wrapping_add(bytes);
+        }
+        let direct_ms = t_direct.elapsed().as_secs_f64() * 1e3;
+
+        let cache = super::FootprintCache::new();
+        for d in &descs {
+            for sub in 0..8u32 {
+                let _ = cache.get_or_query(&device, d, sub);
+            }
+        }
+        let t_cached = Instant::now();
+        let mut s1 = 0u64;
+        for i in 0..ITERS {
+            let d = &descs[i & 3];
+            let sub = (i % 8) as u32;
+            let (_, _, _, bytes) = cache.get_or_query(&device, d, sub).unwrap();
+            s1 = s1.wrapping_add(bytes);
+        }
+        let cached_ms = t_cached.elapsed().as_secs_f64() * 1e3;
+        std::hint::black_box((s0, s1));
+        eprintln!(
+            "mips GetCopyableFootprints ({ITERS} queries): direct={direct_ms:.2} ms | \
+             FootprintCache={cached_ms:.2} ms ({:.2}x)",
+            direct_ms / cached_ms
+        );
+
+        // 4-thread read concurrency: std::sync::Mutex vs parking_lot::RwLock.
+        const THREADS: usize = 4;
+        const READS: usize = 250_000;
+        let table: Vec<u64> = (0..4096).map(|i| i as u64 * 0x1000).collect();
+        let m_std = Arc::new(std::sync::Mutex::new(table.clone()));
+        let rw_pl = Arc::new(parking_lot::RwLock::new(table));
+
+        let b1 = Arc::new(Barrier::new(THREADS));
+        let t1 = Instant::now();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let m = m_std.clone();
+                let b = b1.clone();
+                s.spawn(move || {
+                    b.wait();
+                    let mut acc = 0u64;
+                    for i in 0..READS {
+                        let g = m.lock().unwrap();
+                        acc = acc.wrapping_add(g[(i + t) & 4095]);
+                    }
+                    std::hint::black_box(acc);
+                });
+            }
+        });
+        let mutex_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        let b2 = Arc::new(Barrier::new(THREADS));
+        let t2 = Instant::now();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let rw = rw_pl.clone();
+                let b = b2.clone();
+                s.spawn(move || {
+                    b.wait();
+                    let mut acc = 0u64;
+                    for i in 0..READS {
+                        let g = rw.read();
+                        acc = acc.wrapping_add(g[(i + t) & 4095]);
+                    }
+                    std::hint::black_box(acc);
+                });
+            }
+        });
+        let rwlock_ms = t2.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "mips state readers ({THREADS}t x {READS}): std::Mutex={mutex_ms:.2} ms | \
+             parking_lot::RwLock={rwlock_ms:.2} ms ({:.2}x)",
+            mutex_ms / rwlock_ms
+        );
     }
 }

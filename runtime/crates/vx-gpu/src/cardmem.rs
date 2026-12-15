@@ -127,6 +127,12 @@ impl Figures {
     pub(crate) fn reserve(&self) -> u64 {
         reserve_for(self.budget, crate::host::uma_opt())
     }
+
+    /// Whether current VRAM usage exceeds the process's budget.
+    #[inline]
+    pub(crate) fn over_budget(&self) -> bool {
+        self.budget != 0 && self.used > self.budget
+    }
 }
 
 /// [`Figures::reserve`] for a `budget`: on an AMD APU (`uma`) the card's
@@ -415,14 +421,22 @@ fn by_card() -> Option<&'static str> {
 }
 
 /// Whether [`share_pool`] may still become true by what a placement of the
-/// pool needs ([`share_pool_of`]): discrete NVIDIA card on native Windows
-/// only (AMD unaffected). Not before there are figures to go by.
+/// pool needs ([`share_pool_of`]): discrete NVIDIA or discrete AMD card on
+/// native Windows (AMD UMA / Strix Halo APUs stay on their own `uma_opt`
+/// path so RDNA 3.5 aliased-target edge halos remain excluded). Not before
+/// there are figures to go by.
 pub(crate) fn may_share_by_need() -> bool {
-    static NVIDIA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static DISCRETE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     share_asked().is_none()
         && figures().is_some()
         && !crate::host::on_wine()
-        && crate::host::host().is_some_and(|h| *NVIDIA.get_or_init(|| h.is_discrete_nvidia()))
+        && !crate::host::uma_opt()
+        && !crate::host::is_uma_if_ready()
+        && crate::host::host().is_some_and(|h| {
+            *DISCRETE.get_or_init(|| {
+                h.is_discrete_nvidia() || (h.is_amd() && h.adapter_memory() > 0)
+            })
+        })
 }
 
 /// Whether the members of a placement of the pool share memory, whose host
@@ -494,13 +508,17 @@ fn share_decision(
 }
 
 /// The budget under which the alias pool's host copies share memory natively
-/// ([`share_pool`]): kept at 10 GiB so 16 GB AMD GPUs avoid Tier-2 aliasing.
+/// ([`share_pool`]): kept at 10 GiB so 12–16 GB discrete GPUs share only by
+/// need ([`shares_by_need`]) when a placement would consume too much VRAM.
 const SHARE_UNDER: u64 = 10 << 30;
 /// Under Wine/Proton, cards up to 16 GB share by budget.
 const SHARE_UNDER_WINE: u64 = 16 << 30;
-/// Percentage of the budget past which a 12–16 GB discrete NVIDIA card on
-/// native Windows shares the alias pool by need ([`shares_by_need`]).
-const SHARE_OVER: u64 = 25;
+/// Percentage of the budget past which a 12–16 GB discrete GPU on native
+/// Windows shares the alias pool by need ([`shares_by_need`]): 20% catches
+/// 1440p/4K ~2.7–3.5 GiB pools on 16 GB cards (11.5–12.7 GiB WDDM budget)
+/// before WDDM spills to PCIe shared memory, while keeping smaller pools
+/// unshared and 20–24 GB GPUs untouched.
+const SHARE_OVER: u64 = 20;
 /// Upper budget bound for share-by-need: stops at 16 GiB so 20–24 GB cards
 /// keep dedicated memory per target.
 const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
@@ -735,6 +753,8 @@ mod tests {
         assert!(shares_by_need(true, mb(11323), mb(5500)).is_some());
         assert!(shares_by_need(true, mb(11323), mb(3400)).is_some());
         assert!(shares_by_need(true, mb(12200), mb(3400)).is_some());
+        // 16 GB discrete GPU at 1440p/4K (~2.76 GiB pool on 12 GiB WDDM budget = 23% > 20%).
+        assert!(shares_by_need(true, mb(12000), mb(2757)).is_some());
         assert!(shares_by_need(true, mb(11323), mb(1800)).is_none());
         assert!(shares_by_need(true, mb(23400), mb(5855)).is_none());
         assert!(shares_by_need(true, mb(23500), mb(5855)).is_none());
