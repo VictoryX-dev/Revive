@@ -39,11 +39,22 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 
 ## What's new
 
-> **Liquid-glass launcher, two front ends:** the desktop launcher has been redesigned around a sidebar (Play, Warm-up, Mods, Settings, Tools, Help & about), a search over every setting (**Ctrl+K**), a launch bar with **PLAY / CLOSE GAME** that says in plain words why the game can't start and how to fix it, and translucent glass panels over a background picture.
-> - **`launcher/`** (egui, `revive.exe`): the same design drawn natively, with the brand banner, frosted sidebar, run history, mods folder management, automatic save backups before every launch and settings export/import.
-> - **`launcher-web/`** (🟡 experimental, Tauri 2 + WebView2): the same pages and the same Rust logic behind an HTML/CSS front end, with real backdrop blur, a looping video background, a command palette and animated controls. Every animation and the video pause while the game runs, while the window is minimised or unfocused, and after 30 s idle, so it costs nothing in game. It writes exactly the same `launcher.toml`, start options and files as the egui launcher.
+> **New launcher (`revive.exe`), Nordic Slate & Cherry:** the launcher in the releases is now the web-UI launcher (`launcher-web/`, Tauri 2 + WebView2), built on the same Rust logic as before, so it writes the same `launcher.toml`, start options and files.
+> - **Pages:** Play, Warm-up, Mods, Settings, **Key bindings**, Tools, Help & about (keys 1–7), plus a search over every setting and action (**Ctrl+K**).
+> - **Launch bar:** **PLAY / CLOSE GAME** (F5). When the game can't start, it says why in plain words and offers **Fix it**.
+> - **Your game's own artwork:** the Play page shows the game's banner and icon, and a blurred, darkened copy behind the page. They are read at run time from your own game folder (`MicrosoftGame.Config`); ReVIve ships no game art.
+> - **Key bindings:** a graphical editor for `controls.ini`, with an on-screen keyboard and mouse. Click a slot and press a key or mouse button. Conflicts can be swapped or kept, and there are Classic PC / Modern PC / Custom profiles. A **Mouse & sensitivity** tab has look and aiming speed, invert, mouse camera mode, keyboard driving and a live preview.
+> - **Also in the launcher:** mods on/off and drag & drop to add one, automatic save backups before every launch, settings export/import, run history and a log viewer, and a crash report zip.
+> - **Looks:** a slate canvas, Alizarin Cherry accents and frosted glass panels, with the emblem in the sidebar. Animations pause while the game runs, so the launcher costs nothing in game.
+> - **Older installs:** a `victoryx.exe` left in the install folder now opens the new launcher too.
+> - **Requirement:** the launcher needs the Microsoft Edge WebView2 runtime. It is built into Windows 11; if it is missing, the launcher says so and links to Microsoft's download page.
+> - **The egui launcher** (`launcher/`) stays in the source as a fallback but is no longer shipped.
 
-> **Modern performance HUD and F10 menu:** the F9 HUD has a new look: a large frame-rate figure, a thin frame-time line graph that marks hitches, paired figures in two columns (1% / 0.1% lows, CPU / GPU), slim VRAM and RAM bars, a single warning line only when something needs attention, and darker glass panels with flat text that stay readable over bright scenes. 🔵 The HUD panel is also painted about three times faster than before (standard preset at 1080p: 2.8 ms → 1.0 ms per redraw), because its glass ground and the scaled banner are worked out once and reused. The F10 menu uses the same glass panels, the brand banner and a description pane for the selected option. Every preset, position, scale and theme option is unchanged; the game's own image is not touched.
+> **Modern performance HUD and F10 menu:** the F9 HUD has a new look in the same Nordic Slate & Cherry palette.
+> - **HUD:** a large frame-rate figure, a thin frame-time line graph that marks hitches, paired figures in two columns (1% / 0.1% lows, CPU / GPU), slim VRAM and RAM bars, and a single warning line only when something needs attention. Text is flat on dark slate panels, so it stays readable over bright scenes.
+> - 🔵 **Faster:** the HUD panel is painted about three times faster than before (standard preset at 1080p: 2.8 ms → 1.0 ms per redraw).
+> - **F10 menu:** the emblem, glass cards and a description pane for the selected option.
+> - **Unchanged:** every preset, position, scale and theme option still works, and the game's own image is not touched.
 
 > **Fewer streaming hitches:** 🟢 texture and buffer uploads on the copy queue no longer wait behind the host queues' work by default (`VICTORYX_PIECES_COPY_UNORDERED=0` restores the ordering). In A/B runs on the reference system this gave 8–12% higher average frame rates and cut the total hitch time of the benchmark route from about 3.6 s to 0.6 s.
 
@@ -59,7 +70,7 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 > - **Packed LZ4 pipeline blob cache:** Cached PSO blobs are LZ4-compressed (`VICBLOB2`) and stored in an append-only data/index pack container (`pack.rs`), cutting cache size and warm-up I/O.
 > - **Windows 11 `IoRing` DirectStorage & `libdeflate`:** Concurrent archive reads use Windows 11 `IoRing` (with `OVERLAPPED` fallback) and SIMD `libdeflate` decompression and CRC-32.
 > - **Low-overhead GPU & CPU hot paths:** 3-level 64 KiB page-indexed metadata tables (`watch`/`titleviews`), `WaitOnAddress` atomic waits, stack-allocated `SmallVec` range/barrier lists, `x86-64-v3` (AVX2/FMA/BMI2) codegen, AVX-512BW fast paths, `FxHashMap`, `XXH3-128` transient checksums, and texture-streaming pacing improvements.
-> - **Launcher & input:** Black/red/white desktop launcher with a game poster, **PLAY GAME** / **CLOSE GAME**, one-click **★ Best preset**, **Recommended for my PC**, **Fix Problems**, anonymized **Zip logs for a report**, and DualSense adaptive triggers, light bar and haptics coexisting cleanly with `SDL3.dll` for Switch Pro, 8BitDo and generic gamepads.
+> - **Input:** keyboard and mouse with a graphical key-binding editor in the launcher, and DualSense adaptive triggers, light bar and haptics coexisting cleanly with `SDL3.dll` for Switch Pro, 8BitDo and generic gamepads.
 
 ### How we label claims
 
@@ -82,17 +93,18 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 | **RAM** | 16 GB minimum (with SSD page file enabled); **32 GB** recommended |
 | **VRAM** | 16 GB+ for Series X profile; 8–12 GB for Series S profile (auto-selected by the launcher) |
 | **Storage** | Game dump on an SSD + ~6 GB free on `C:` for `%LOCALAPPDATA%\VictoryX\game\cache` |
+| **Launcher** | Microsoft Edge WebView2 runtime (built into Windows 11; on Windows 10 the launcher links to the download if it is missing) |
 
 ### Install steps
 
 1. **Download** the newest **`ReVIve-AMD-….msi`** from [Releases](https://github.com/VictoryX-dev/Revive/releases) (the portable `.zip` beside it contains the exact same build if you prefer extracting by hand).
 2. **Run the `.msi` installer.** ReVIve installs per-user into `%LOCALAPPDATA%\Programs\ReVIve` (you can choose any folder) with **no administrator rights required**, creates **Desktop and Start Menu shortcuts**, and registers cleanly in Windows Apps & Features. Because installers are not code-signed, if Windows SmartScreen warns, choose *More info* → *Run anyway*.
    - For scripted/unattended installs, standard Windows Installer flags work out of the box (e.g. `msiexec /i ReVIve-AMD-….msi /qn INSTALLFOLDER="D:\Games\ReVIve"`).
-3. **Launch ReVIve** from the Desktop or Start Menu shortcut. On the first start, the walkthrough asks for your dump's main executable, then press **PLAY GAME**. The first start compiles every pipeline up front (about 6–15 minutes with an on-screen progress counter; ~6.5 min on a 16-thread CPU) so gameplay has zero shader-compile stutters. Subsequent starts take seconds.
+3. **Launch ReVIve** from the Desktop or Start Menu shortcut. On the first start, the walkthrough asks for your dump's main executable, then press **PLAY** (or F5). The first start compiles every pipeline up front (about 6–15 minutes with an on-screen progress counter; ~6.5 min on a 16-thread CPU) so gameplay has zero shader-compile stutters. Subsequent starts take seconds.
 
 ### Automatic updates & uninstall
 
-- **In-launcher updates:** On startup, the launcher checks GitHub Releases for a newer `.msi` build. When one is available, **UPDATE TO …** appears at the bottom of the sidebar: one click downloads the `.msi`, closes the launcher, runs Windows Installer in place (preserving your chosen install folder, settings, saves and shader cache), and reopens ReVIve automatically.
+- **In-launcher updates:** On startup, the launcher checks GitHub Releases for a newer `.msi` build. When one is available, **Install update** appears in the top bar and in the sidebar status panel: one click downloads the `.msi`, closes the launcher, runs Windows Installer in place (preserving your chosen install folder, settings, saves and shader cache), and reopens ReVIve automatically.
 - **Clean uninstall:** Open **Windows Settings → Apps → Installed apps → ReVIve → Uninstall** (or run `msiexec /x`). Program files and shortcuts are removed cleanly; your saves, settings, logs and shader cache in `%LOCALAPPDATA%\VictoryX` are kept for future installs unless you delete that folder yourself.
 
 > **Note:** Saves from builds before `2026.12.06-r4` do not load in the current runtime core.
@@ -108,7 +120,7 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 | Upscaling & frame generation | 🟢 AMD FSR 4 (RX 9000) / FSR 3.1, smooth FSR frame generation on a dedicated present queue; NVIDIA DLSS on NVIDIA GPUs (DLLs not included) |
 | Storage & decompression | 🟢 Windows 11 `IoRing` async DirectStorage (`OVERLAPPED` fallback) + SIMD `libdeflate` |
 | Installer & updates | 🟢 Native Windows Installer (`.msi`) with shortcuts, Apps integration, `msiexec` CLI support and in-launcher GitHub updates |
-| Desktop launcher | 🟢 Game poster, PLAY / CLOSE GAME, ★ Best preset, Recommended for my PC, Fix Problems, anonymized report zip, full game settings |
+| Desktop launcher | 🟢 Web launcher (`revive.exe`): your game's artwork, PLAY / CLOSE GAME with Fix it, Quality and Performance profiles, Set up for this PC, graphical key bindings, mods, save backups, Fix problems, anonymized report zip, full game settings |
 | In-game UI (F10 & F9) | 🟢 F10 settings menu and F9 performance overlay |
 | Input | 🟢 Remappable keyboard & mouse, DualSense/DualShock 4 (USB & Bluetooth, adaptive triggers, light bar, haptics), Xbox & SDL3 gamepads |
 | Traversal frame pacing | 🟡 Improved significantly; short hitches remain when streaming into unloaded areas |
@@ -188,8 +200,8 @@ No game files are ever stored in this repository. The runtime refuses to write g
 
 The codebase is split into two independent Cargo workspaces plus the WiX MSI project:
 - **`runtime/`**: ten `vx-*` library crates and the `victory` front end (`revive-runtime.exe`), plus `shaders/replace/`, `locales/`, and `runtime/docs/`.
-- **`launcher/`**: the Windows desktop launcher (`revive.exe`, `eframe`/`egui`).
-- **`launcher-web/`**: the experimental web-UI launcher (Tauri 2, WebView2) that shares `launcher/`'s logic modules; see [launcher-web/CONTRACT.md](launcher-web/CONTRACT.md).
+- **`launcher-web/`**: the desktop launcher the releases ship as `revive.exe` (Tauri 2, WebView2). It compiles `launcher/`'s logic modules; see [launcher-web/CONTRACT.md](launcher-web/CONTRACT.md).
+- **`launcher/`**: the launcher logic both front ends share, and the egui front end (`eframe`/`egui`), kept as a fallback and no longer shipped.
 - **`packaging/msi/`**: the WiX Toolset v5 project (`ReVIve.wixproj`) that builds the standard Windows Installer (`.msi`).
 
 *See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full crate map and subsystem breakdown.*
@@ -206,7 +218,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for full details.
 - [x] Redesigned black/red/white launcher: game poster, Best preset, Recommended for my PC, Fix Problems, report zip
 - [x] Native Windows Installer (`.msi`) and automatic in-launcher GitHub updates
 - [x] Automated development pre-releases on every merge to `main`
-- [x] Liquid-glass launcher redesign (egui) and an experimental web-UI launcher (Tauri 2)
+- [x] Web-UI launcher shipped as `revive.exe` (Tauri 2): Nordic Slate & Cherry design, your game's own artwork, graphical key bindings
 - [x] Modern F9 performance HUD and F10 menu look
 - [ ] Fewer traversal streaming hitches (copy-queue ordering off by default is a first step)
 - [ ] Validation on NVIDIA GPUs and Intel CPUs
@@ -276,12 +288,12 @@ In short (Windows 10/11 x64 with Rust 1.98.1, Visual Studio C++ Build Tools, DXC
 cd runtime
 cargo build --release --locked -p victory
 
-# Desktop launcher (revive.exe)
-cd ..\launcher
+# Desktop launcher (revive.exe, the one the releases ship; needs the WebView2 runtime, built into Windows 11)
+cd ..\launcher-web
 cargo build --release --locked
 
-# Experimental web-UI launcher (also revive.exe; needs the WebView2 runtime, built into Windows 11)
-cd ..\launcher-web
+# egui launcher (fallback, not shipped)
+cd ..\launcher
 cargo build --release --locked
 ```
 
