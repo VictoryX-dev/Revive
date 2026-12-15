@@ -539,6 +539,7 @@ pub(crate) const SHADER_DATA_SOURCES: &[(&str, &str)] = &[
     ("emit/by_hash/fog_tile_bounds.rs", include_str!("../../../vx-shader/src/emit/by_hash/fog_tile_bounds.rs")),
     ("emit/by_hash/half_wave_lds.rs", include_str!("../../../vx-shader/src/emit/by_hash/half_wave_lds.rs")),
     ("emit/by_hash/idle_lds_reads.rs", include_str!("../../../vx-shader/src/emit/by_hash/idle_lds_reads.rs")),
+    ("emit/by_hash/lds_bytes.rs", include_str!("../../../vx-shader/src/emit/by_hash/lds_bytes.rs")),
     ("emit/by_hash/ordered_views.rs", include_str!("../../../vx-shader/src/emit/by_hash/ordered_views.rs")),
     ("emit/by_hash/own_barriers.rs", include_str!("../../../vx-shader/src/emit/by_hash/own_barriers.rs")),
     ("emit/by_hash/rules.rs", include_str!("../../../vx-shader/src/emit/by_hash/rules.rs")),

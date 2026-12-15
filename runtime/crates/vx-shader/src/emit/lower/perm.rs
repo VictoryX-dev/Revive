@@ -1084,11 +1084,10 @@ mod tests {
             });
 
             // 6. v_max_f32 / v_min_f32 on AMD fast path (verify hardware -0.0 < +0.0 & NaN).
-            let prev_amd = crate::emit::host_is_amd();
-            crate::emit::set_host_amd(true);
+            let prev_amd = crate::emit::lower::TEST_HOST_AMD.replace(Some(true));
             let max_sh = build_cs(&[vop2(0x10, 0, vgpr(1), 2)]);
             let min_sh = build_cs(&[vop2(0x0f, 0, vgpr(1), 2)]);
-            crate::emit::set_host_amd(prev_amd);
+            crate::emit::lower::TEST_HOST_AMD.set(prev_amd);
             let mm_cases = [
                 [(-0.0f32).to_bits(), 0.0f32.to_bits(), 0, 0],
                 [0.0f32.to_bits(), (-0.0f32).to_bits(), 0, 0],
@@ -1120,7 +1119,6 @@ mod tests {
                     // 7. v_cvt_pkrtz_f16_f32: finite-clamped `dx.op.legacyF32ToF16` must match
                     // RDNA2's RTZ half-float saturation (finite > 65504.0 -> ±0x7BFF, ±Inf -> ±0x7C00,
                     // NaN -> quiet NaN) bit-for-bit on hardware.
-                    crate::emit::set_host_amd(prev_amd);
                     let pkrtz_hw = build_cs(&[vop2(0x2f, 0, vgpr(1), 2)]);
                     let f16_cases_expected: [(u32, Option<u16>); 20] = [
                         (0.0f32.to_bits(), Some(0x0000)),
@@ -1171,12 +1169,11 @@ mod tests {
             // Translate `v_cvt_f16_f32 v0, v1` (RNE mode, VOP1 0x00a) both with
             // AMD carry-free RNE (`set_host_amd(true)`) and reference bitwise RNE
             // (`set_host_amd(false)`), and verify bit-for-bit equality on hardware + WARP.
-            let prev_amd = crate::emit::host_is_amd();
-            crate::emit::set_host_amd(true);
+            let prev_amd = crate::emit::lower::TEST_HOST_AMD.replace(Some(true));
             let carry_free = build_cs(&[vop1(0x00a, 0, vgpr(1))]);
-            crate::emit::set_host_amd(false);
+            crate::emit::lower::TEST_HOST_AMD.set(Some(false));
             let bitwise = build_cs(&[vop1(0x00a, 0, vgpr(1))]);
-            crate::emit::set_host_amd(prev_amd);
+            crate::emit::lower::TEST_HOST_AMD.set(prev_amd);
 
             assert!(
                 carry_free.dxil.len() < bitwise.dxil.len(),
@@ -1581,8 +1578,7 @@ mod tests {
             }
 
             let build_bench = |carry_free: bool| -> HostShader {
-                let prev = crate::emit::host_is_amd();
-                crate::emit::set_host_amd(carry_free);
+                let prev = crate::emit::lower::TEST_HOST_AMD.replace(Some(carry_free));
                 let mut w = vec![s_mov_b32(21, 5), s_mov_b32(5, 128)];
                 w.extend_from_slice(&s_load_dwordx4(8, 4));
                 w.extend([
@@ -1651,7 +1647,7 @@ mod tests {
                     }),
                     code: w.iter().flat_map(|x| x.to_le_bytes()).collect(),
                 });
-                crate::emit::set_host_amd(prev);
+                crate::emit::lower::TEST_HOST_AMD.set(prev);
                 sh
             };
 
