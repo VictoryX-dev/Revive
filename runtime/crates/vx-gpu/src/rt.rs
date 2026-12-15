@@ -1572,46 +1572,31 @@ fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
     }
 }
 
-/// Active GPU adapter vendor & AMD generation detected once via `GetAdapterLuid` + DXGI
-/// (avoids touching `host.rs` while letting `rt.rs` tune RDNA 4 and AMD update flags accurately).
-fn host_gpu_info() -> (bool, Option<crate::amdgen::AmdGen>) {
-    static INFO: OnceLock<(bool, Option<crate::amdgen::AmdGen>)> = OnceLock::new();
-    *INFO.get_or_init(|| {
+/// Whether the active D3D12 adapter is an AMD GPU (`VendorId == 0x1002`), detected once
+/// via `GetAdapterLuid` + DXGI (avoids touching `host.rs` while letting `rt.rs` apply
+/// AMD-specific update flag rules accurately).
+fn host_is_amd() -> bool {
+    static IS_AMD: OnceLock<bool> = OnceLock::new();
+    *IS_AMD.get_or_init(|| {
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
         let Some(h) = host() else {
-            return (false, None);
+            return false;
         };
         // SAFETY: queries LUID of live D3D12 device and resolves its DXGI adapter descriptor.
         unsafe {
             let luid = h.device.GetAdapterLuid();
             let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else {
-                return (false, None);
+                return false;
             };
             let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid) else {
-                return (false, None);
+                return false;
             };
             let Ok(desc) = adapter.GetDesc1() else {
-                return (false, None);
+                return false;
             };
-            if desc.VendorId == 0x1002 {
-                (true, crate::amdgen::generation(desc.DeviceId))
-            } else {
-                (false, None)
-            }
+            desc.VendorId == 0x1002
         }
     })
-}
-
-/// Whether the active D3D12 adapter is an AMD GPU (`VendorId == 0x1002`).
-#[inline]
-fn host_is_amd() -> bool {
-    host_gpu_info().0
-}
-
-/// Active discrete AMD GPU generation, if running on AMD (`AmdGen::Rdna4` for RX 9070 XT).
-#[inline]
-fn host_amd_gen() -> Option<crate::amdgen::AmdGen> {
-    host_gpu_info().1
 }
 
 /// Checks whether an existing structure `(top, updatable, build_flags, geom_sig)` can legally be
@@ -1703,9 +1688,10 @@ const SLAB_OWN: u64 = SLAB / 2;
 const REHYDRATE_COMPACT_MIN_BYTES: u64 = 4096;
 /// Minimum VRAM savings required to compact a BLAS already residing in a persistent slab.
 const REHYDRATE_COMPACT_MIN_SAVED: u64 = 2048;
-/// Amortized per-recording-call compaction copy budget (keeps compaction GPU cost <0.06 ms/frame).
-const COMPACT_BATCH_MAX_COUNT: usize = 24;
-const COMPACT_BATCH_MAX_BYTES: u64 = 8 << 20;
+/// Per-submission compaction copy budget: at most 4 BLASes or 16 MiB per submission;
+/// any remaining queued compactions drain on subsequent submissions so none are lost.
+const COMPACT_BATCH_MAX_COUNT: usize = 4;
+const COMPACT_BATCH_MAX_BYTES: u64 = 16 << 20;
 
 /// Whether static `rehydrated()` BLASes are transparently compacted after build using two-pool
 /// staging/persistent slabs and fence-gated publication. Defaults to `true` (saves ~33-35% BLAS
@@ -1902,9 +1888,62 @@ struct PendingCompact {
     lease: Arc<Lease>,
 }
 
-/// Completed static rehydrate builds queued for amortized compaction copy on upcoming lists.
-static COMPACT_READY: Mutex<VecDeque<PendingCompact>> = Mutex::new(VecDeque::new());
-/// Fast-path count mirroring `COMPACT_READY.len()` so empty checks cost 1 relaxed atomic load.
+/// Per-submission throttle state for [`drain_rehydrate_compactions`], keyed by
+/// `crate::host::started()` so multiple `record_jobs` calls in the same submission share a
+/// single [`COMPACT_BATCH_MAX_COUNT`] / [`COMPACT_BATCH_MAX_BYTES`] budget.
+struct CompactSubmissionBudget {
+    epoch: u64,
+    count: usize,
+    bytes: u64,
+}
+
+impl CompactSubmissionBudget {
+    const fn new() -> Self {
+        Self { epoch: u64::MAX, count: 0, bytes: 0 }
+    }
+
+    /// Resets consumed counters when `epoch` advances to a new submission, then pops up to the
+    /// remaining per-submission budget from `queue`, leaving excess items for later submissions.
+    /// Guarantees forward progress if the first item in a fresh submission exceeds the byte cap.
+    fn take_batch<T>(
+        &mut self,
+        epoch: u64,
+        queue: &mut VecDeque<T>,
+        size_of: impl Fn(&T) -> u64,
+    ) -> Vec<T> {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.count = 0;
+            self.bytes = 0;
+        }
+        let mut out = Vec::new();
+        while self.count < COMPACT_BATCH_MAX_COUNT {
+            let Some(front) = queue.front() else { break };
+            let sz = size_of(front);
+            if self.count > 0 && self.bytes.saturating_add(sz) > COMPACT_BATCH_MAX_BYTES {
+                break;
+            }
+            let Some(item) = queue.pop_front() else { break };
+            self.count += 1;
+            self.bytes = self.bytes.saturating_add(sz);
+            out.push(item);
+            if self.bytes >= COMPACT_BATCH_MAX_BYTES {
+                break;
+            }
+        }
+        out
+    }
+}
+
+struct CompactQueue {
+    ready: VecDeque<PendingCompact>,
+    budget: CompactSubmissionBudget,
+}
+
+/// Completed static rehydrate builds queued for per-submission throttled compaction copies.
+static COMPACT_READY: Mutex<CompactQueue> =
+    Mutex::new(CompactQueue { ready: VecDeque::new(), budget: CompactSubmissionBudget::new() });
+/// Fast-path count mirroring `COMPACT_READY.ready.len()` so empty checks cost 1 atomic load.
 static COMPACT_READY_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Fence-gated stage 1: dropped in `bury()` only AFTER the rehydrate build submission finishes
@@ -1919,7 +1958,7 @@ impl Drop for CompactReady {
         let entries = std::mem::take(&mut self.0);
         let n = entries.len() as u64;
         let mut q = COMPACT_READY.lock().unwrap_or_else(|e| e.into_inner());
-        q.extend(entries);
+        q.ready.extend(entries);
         COMPACT_READY_COUNT.fetch_add(n, Ordering::Release);
     }
 }
@@ -1985,24 +2024,23 @@ impl Drop for CompactPublish {
     }
 }
 
-/// Drains an amortized batch of fence-completed `rehydrated()` BLASes from [`COMPACT_READY`],
-/// recording `CopyRaytracingAccelerationStructure(..., COMPACT)` into tightly packed persistent
-/// [`SLABS`] and deferring [`MAP`] publication until `l`'s submission fence finishes.
+/// Drains a submission-throttled batch (at most [`COMPACT_BATCH_MAX_COUNT`] BLASes or
+/// [`COMPACT_BATCH_MAX_BYTES`] per submission epoch) of fence-completed `rehydrated()` BLASes
+/// from [`COMPACT_READY`], recording `CopyRaytracingAccelerationStructure(..., COMPACT)` into
+/// tightly packed persistent [`SLABS`] and deferring [`MAP`] publication until `l`'s submission
+/// fence finishes. Remaining queued BLASes drain on subsequent submissions so none are lost.
 fn drain_rehydrate_compactions(l4: &ID3D12GraphicsCommandList4, l: &HostList) {
     if COMPACT_READY_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut batch: Vec<PendingCompact> = Vec::new();
-    {
-        let mut q = COMPACT_READY.lock().unwrap_or_else(|e| e.into_inner());
-        let mut bytes = 0u64;
-        while batch.len() < COMPACT_BATCH_MAX_COUNT && bytes < COMPACT_BATCH_MAX_BYTES {
-            let Some(item) = q.pop_front() else { break };
-            bytes += item.src_len;
-            batch.push(item);
-        }
-        COMPACT_READY_COUNT.store(q.len() as u64, Ordering::Release);
-    }
+    let epoch = crate::host::started();
+    let batch = {
+        let mut guard = COMPACT_READY.lock().unwrap_or_else(|e| e.into_inner());
+        let q = &mut *guard;
+        let batch = q.budget.take_batch(epoch, &mut q.ready, |item| item.src_len);
+        COMPACT_READY_COUNT.store(q.ready.len() as u64, Ordering::Release);
+        batch
+    };
     if batch.is_empty() {
         return;
     }
@@ -3145,7 +3183,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
             // Rehydrated prebuilt BLASes are static non-updating world geometry; strip
-            // `PERFORM_UPDATE` and promote to `PREFER_FAST_TRACE` where enabled (NVIDIA & RDNA 4).
+            // `PERFORM_UPDATE` and promote to `PREFER_FAST_TRACE` where enabled (NVIDIA default).
             // When transparent rehydrate compaction is enabled, request `ALLOW_COMPACTION` for
             // static non-updatable BLASes >= 4 KiB so post-build compaction shrinks VRAM by ~33-35%.
             let base = effective_blas_flags(job.top, job.flags & !(PERFORM_UPDATE | ALLOW_COMPACTION), fast_trace);
@@ -3573,25 +3611,31 @@ fn tlas_fast_build() -> bool {
     })
 }
 
+/// Pure policy resolver for [`static_blas_fast_trace`]: defaults to `true` on NVIDIA GPUs
+/// only and `false` on AMD/Intel, with explicit `0`/`1` (`true`/`false`/`on`/`off`) override.
+#[inline]
+fn resolve_static_blas_fast_trace(is_nvidia: bool, override_env: Option<&str>) -> bool {
+    match override_env.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => true,
+        Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        _ => is_nvidia,
+    }
+}
+
 /// Whether static and rehydrated BLASes use `PREFER_FAST_TRACE` (ported from
-/// `larpcity/larp` #5498, GPL-3.0-or-later). Defaults to `true` on NVIDIA GPUs and AMD RDNA 4
-/// (RX 9000, verified zero build/size overhead on RX 9070 XT while preventing static BLASes
-/// from ever downgrading to `PREFER_FAST_BUILD`), and `false` on older AMD/Intel generations.
+/// `larpcity/larp` #5498, GPL-3.0-or-later). Defaults to `true` strictly on NVIDIA GPUs
+/// (where hardware RT cores benefit significantly) and `false` on AMD/Intel (including RDNA 4,
+/// where real-world streaming builds stay lighter with default flags).
 /// `VICTORYX_RT_FAST_TRACE=0|1` overrides the default.
 fn static_blas_fast_trace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let amd_gen = host_amd_gen();
-        let on = match std::env::var("VICTORYX_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
-            Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => true,
-            Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
-            _ => vx_shader::emit::host_nvidia() || amd_gen == Some(crate::amdgen::AmdGen::Rdna4),
-        };
+        let env = std::env::var("VICTORYX_RT_FAST_TRACE").ok();
+        let on = resolve_static_blas_fast_trace(vx_shader::emit::host_nvidia(), env.as_deref());
         tracing::info!(
             on,
             nvidia = vx_shader::emit::host_nvidia(),
-            ?amd_gen,
-            "ray tracing: static BLAS PREFER_FAST_TRACE (auto on NVIDIA & AMD RDNA 4; VICTORYX_RT_FAST_TRACE=0|1 overrides)"
+            "ray tracing: static BLAS PREFER_FAST_TRACE (auto on NVIDIA only; VICTORYX_RT_FAST_TRACE=0|1 overrides)"
         );
         on
     })
@@ -7705,6 +7749,66 @@ mod kept_whole_tests {
 #[cfg(test)]
 mod rt_optimization_tests {
     use super::*;
+
+    #[test]
+    fn static_blas_fast_trace_defaults_to_nvidia_only_with_env_override() {
+        assert!(resolve_static_blas_fast_trace(true, None));
+        assert!(!resolve_static_blas_fast_trace(false, None));
+        assert!(resolve_static_blas_fast_trace(false, Some("1")));
+        assert!(resolve_static_blas_fast_trace(false, Some("true")));
+        assert!(resolve_static_blas_fast_trace(false, Some("on")));
+        assert!(!resolve_static_blas_fast_trace(true, Some("0")));
+        assert!(!resolve_static_blas_fast_trace(true, Some("false")));
+        assert!(!resolve_static_blas_fast_trace(true, Some("off")));
+        assert!(!resolve_static_blas_fast_trace(false, Some("invalid")));
+        assert!(resolve_static_blas_fast_trace(true, Some("invalid")));
+    }
+
+    #[test]
+    fn compact_submission_budget_throttles_per_submission_without_dropping_items() {
+        // 1. Count cap: 10 x 1 MiB items drain as 4 + 4 + 2 across submissions;
+        //    repeated calls within the same submission take 0 additional items.
+        let mut budget = CompactSubmissionBudget::new();
+        let mut q: VecDeque<(usize, u64)> = (0..10).map(|i| (i, 1 << 20)).collect();
+        let b1 = budget.take_batch(1, &mut q, |x| x.1);
+        assert_eq!(b1.len(), 4);
+        assert_eq!(q.len(), 6);
+        assert!(budget.take_batch(1, &mut q, |x| x.1).is_empty());
+        assert_eq!(q.len(), 6);
+        let b2 = budget.take_batch(2, &mut q, |x| x.1);
+        assert_eq!(b2.len(), 4);
+        assert_eq!(q.len(), 2);
+        let b3 = budget.take_batch(3, &mut q, |x| x.1);
+        assert_eq!(b3.len(), 2);
+        assert!(q.is_empty());
+        let drained_ids: Vec<usize> = b1.into_iter().chain(b2).chain(b3).map(|x| x.0).collect();
+        assert_eq!(drained_ids, (0..10).collect::<Vec<_>>());
+
+        // 2. Byte cap: 3 x 6 MiB items take 2 (12 MiB <= 16 MiB) in submission 4 and
+        //    defer the 3rd (would exceed 16 MiB) to submission 5.
+        let mut q2: VecDeque<u64> = VecDeque::from([6 << 20, 6 << 20, 6 << 20]);
+        assert_eq!(budget.take_batch(4, &mut q2, |&sz| sz), vec![6 << 20, 6 << 20]);
+        assert!(budget.take_batch(4, &mut q2, |&sz| sz).is_empty());
+        assert_eq!(budget.take_batch(5, &mut q2, |&sz| sz), vec![6 << 20]);
+        assert!(q2.is_empty());
+
+        // 3. Single oversized (> 16 MiB) item makes forward progress alone in a fresh submission,
+        //    then defers subsequent items to the next submission.
+        let mut q3: VecDeque<u64> = VecDeque::from([20 << 20, 1 << 20]);
+        assert_eq!(budget.take_batch(6, &mut q3, |&sz| sz), vec![20 << 20]);
+        assert!(budget.take_batch(6, &mut q3, |&sz| sz).is_empty());
+        assert_eq!(budget.take_batch(7, &mut q3, |&sz| sz), vec![1 << 20]);
+        assert!(q3.is_empty());
+
+        // 4. Multiple calls in the same submission share the 4-BLAS budget when more arrive later.
+        let mut q4: VecDeque<u64> = VecDeque::from([1 << 20, 1 << 20]);
+        assert_eq!(budget.take_batch(8, &mut q4, |&sz| sz).len(), 2);
+        q4.extend([1 << 20, 1 << 20, 1 << 20, 1 << 20, 1 << 20]);
+        assert_eq!(budget.take_batch(8, &mut q4, |&sz| sz).len(), 2);
+        assert_eq!(q4.len(), 3);
+        assert_eq!(budget.take_batch(9, &mut q4, |&sz| sz).len(), 3);
+        assert!(q4.is_empty());
+    }
 
     #[test]
     fn rehydrate_compaction_plan_handles_staging_alignment_and_bounds() {
