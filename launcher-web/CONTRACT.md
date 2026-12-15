@@ -62,7 +62,7 @@ launcher-web/
   dev/mock/<page>.js     the mock handlers of that page's commands
 ```
 
-Pages: `play`, `warmup`, `mods`, `settings`, `tools`, `help` (sidebar order, keys 1-6).
+Pages: `play`, `warmup`, `mods`, `settings`, `keys`, `tools`, `help` (sidebar order, keys 1-7).
 
 ## Ownership
 
