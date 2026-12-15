@@ -11,7 +11,8 @@
 //!   consulted from [`crate::native::NativeProgram::patched_code`], which every translation
 //!   path builds its IR from). What follows – IR, structurisation, lowering – then treats the
 //!   program like any other. The key is the length and FNV-1a of the code, the only bytes
-//!   that path holds.
+//!   that path holds. Code replaced to keep more in LDS than the title's build of the program
+//!   allocates gets its LDS by the same key ([`LDS_BYTES`]).
 //! - Lowering rules ([`Rules`], [`TABLE`]): what the lowering does differently for the
 //!   program ([`rules`], entered in `emit` for every form tried). The key is the first 8
 //!   bytes of the BLAKE3 hash of the container's `DXIL` part (the console code and its stage
@@ -55,6 +56,25 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
+
+/// Shared memory required by replacement code on every host, keyed by the same
+/// `(length, FNV-1a)` as [`CODE`]. The last field is the allocation in bytes.
+/// Ported from `skuza-oss/vodka` / `LarpCity #5225` (GPL-3.0-or-later).
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
+/// Shared memory allocation in bytes for a compute program, applying [`LDS_BYTES`]
+/// when the program's code has a matching rule. Only hashes candidates whose
+/// byte length appears in [`LDS_BYTES`].
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    if !LDS_BYTES.iter().any(|e| e.0 == code.len()) {
+        return cs.lds_bytes();
+    }
+    lds_rule(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
+}
 
 const S_NOP: u32 = 0xBF80_0000;
 
@@ -363,7 +383,30 @@ pub(super) fn lowering(c: &Container) -> Lowering {
     lowering_of(hash(c))
 }
 
+/// `VICTORYX_CLASSIFIER_UINT`: emit the shadow and raster classifiers' packed tile-flag UAV
+/// (`user_data 4, dword 480`) as scalar `R32_UINT` instead of the default `float4` view.
+/// Defaults to `true` on AMD hosts (where tiled shadows and shaded regions require it) and
+/// `false` on NVIDIA / other hosts (where `R32_UINT` breaks tiled shadows and produces coarse
+/// dark shadow blocks on RTX cards; ported from `skuza-oss/vodka` #1159 / `MiniXS` #691,
+/// GPL-3.0-or-later). Set `1`/`on` or `0`/`off` to override; covered by [`crate::SWITCHES`].
+pub fn classifier_uint() -> bool {
+    match std::env::var("VICTORYX_CLASSIFIER_UINT")
+        .ok()
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => super::lower::host_is_amd(),
+    }
+}
+
 fn lowering_of(h: u64) -> Lowering {
+    lowering_of_with_uint(h, classifier_uint())
+}
+
+fn lowering_of_with_uint(h: u64, uint_enabled: bool) -> Lowering {
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -374,8 +417,10 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
-        // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+        // The shadow and raster classifiers access packed tile flags through R32_UINT on AMD
+        // hosts; NVIDIA breaks tiled shadows under R32_UINT (vodka #1159 / MiniXS #691).
+        uint_buffer: (uint_enabled
+            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
     }
 }
@@ -475,6 +520,11 @@ pub fn code_rules_digest(len: usize, fnv: u64) -> [u8; 32] {
         f.usize(*to);
         f.list(words, |f, &w| f.u32(w));
         f.bool(*every_host);
+        any = true;
+    }
+    if let Some(bytes) = lds_rule(len, fnv) {
+        f.u64(10);
+        f.u32(bytes);
         any = true;
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
@@ -606,6 +656,14 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.bool(*every_host);
         any = true;
     }
+    if let Some(bytes) = program
+        .as_ref()
+        .and_then(|p| lds_rule(p.code.len(), code_key(&p.code)))
+    {
+        f.u64(10);
+        f.u32(bytes);
+        any = true;
+    }
     any |= feed_static_rules(&c, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
@@ -699,5 +757,37 @@ mod tests {
                 .collect();
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
+    }
+
+    #[test]
+    fn classifier_uint_gates_only_the_three_classifiers() {
+        const CLASSIFIERS: [u64; 3] = [
+            0x9991e29feaa26e3e,
+            0x67353810417f6c19,
+            0x4e9b58cc637d9272,
+        ];
+        for h in CLASSIFIERS {
+            assert_eq!(lowering_of_with_uint(h, false).uint_buffer, None, "{h:016x} off");
+            assert_eq!(
+                lowering_of_with_uint(h, true).uint_buffer,
+                Some((4, 480)),
+                "{h:016x} on"
+            );
+        }
+        assert_eq!(lowering_of_with_uint(0x9991e29feaa26e3f, true).uint_buffer, None);
+        assert_eq!(lowering_of_with_uint(0x9991e29feaa26e3f, false).uint_buffer, None);
+        assert!(
+            crate::SWITCHES.contains(&"VICTORYX_CLASSIFIER_UINT"),
+            "VICTORYX_CLASSIFIER_UINT must be in SWITCHES so cache keys stay isolated"
+        );
+    }
+
+    #[test]
+    fn lds_bytes_rule_covers_full_res_reflection_resolves() {
+        assert_eq!(lds_rule(8512, 0x425f_4f8e_ab8c_7578), Some(4608));
+        assert_eq!(lds_rule(9728, 0x4a91_3b36_d8c4_f41d), Some(4608));
+        assert_eq!(lds_rule(8512, 0), None);
+        assert_ne!(code_rules_digest(8512, 0x425f_4f8e_ab8c_7578), NO_RULES);
+        assert_ne!(code_rules_digest(9728, 0x4a91_3b36_d8c4_f41d), NO_RULES);
     }
 }

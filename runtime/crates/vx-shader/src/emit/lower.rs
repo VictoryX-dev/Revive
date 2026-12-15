@@ -803,6 +803,9 @@ struct Lower<'a> {
     mesh_plan: Option<super::meshexact::Plan>,
     /// Mesh: class (`exact` or why no plan held) for the translation tally.
     mesh_class: Option<&'static str>,
+    /// Mesh: two reserved LDS dwords (`slot`, `slot + 1`) used to broadcast thread 0's
+    /// `(vertices, primitives)` to all waves when `!plan.group_uniform && threads > host_wave`.
+    pub(super) mesh_count_lds: Option<u32>,
     /// Mesh: `(vertices, primitives)` passed to `setMeshOutputCounts` at the plan's block exit.
     mesh_counts_set: Option<(V, V)>,
     /// Mesh (`verify`): DXIL block where `setMeshOutputCounts` was emitted.
@@ -3607,7 +3610,8 @@ impl<'a> Lower<'a> {
         let mut gone_slot: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            // (by hash: more than the header's, for code that keeps more there: `LDS_BYTES`)
+            s.lds_dwords = super::by_hash::lds_bytes(&x.native.code, &cs) / 4;
             // by hash: the LDS the program's own arrays take, short of what the console allocates
             let own_barriers = super::by_hash::current_lowering().own_barriers;
             if let Some(own) = own_barriers {
@@ -3790,20 +3794,9 @@ impl<'a> Lower<'a> {
             }
         }
         let mut no_barrier = HashSet::default();
-        let (mut mesh_mode, mut mesh_plan, mut mesh_class) = (MeshExact::Off, None, None);
+        let (mut mesh_mode, mut mesh_plan, mut mesh_class, mut mesh_count_lds) =
+            (MeshExact::Off, None, None, None);
         if let StageIo::Ms(ms) = &x.native.io {
-            mesh_mode = super::mesh_exact();
-            if mesh_mode != MeshExact::Off {
-                let blocks: std::collections::HashSet<usize> =
-                    x.io.exports.iter().map(|e| e.site.0).collect();
-                match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
-                    Ok(plan) => {
-                        mesh_plan = Some(plan);
-                        mesh_class = Some("exact");
-                    }
-                    Err(why) => mesh_class = Some(why),
-                }
-            }
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
@@ -3812,6 +3805,33 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            mesh_mode = super::mesh_exact();
+            if mesh_mode != MeshExact::Off {
+                let blocks: std::collections::HashSet<usize> =
+                    x.io.exports.iter().map(|e| e.site.0).collect();
+                match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
+                    Ok(plan) => {
+                        let host_wave = if host_runs_wave64() { 64 } else { 32 };
+                        if !plan.group_uniform && ms.threads > host_wave {
+                            // Multi-wave mesh group with non-provably-uniform counts:
+                            // reserve 2 LDS dwords (<= 28 KiB limit) to broadcast
+                            // thread 0's counts across waves before SetMeshOutputCounts.
+                            if s.lds_dwords + 2 <= 7168 {
+                                mesh_count_lds = Some(s.lds_dwords);
+                                s.lds_dwords += 2;
+                                mesh_plan = Some(plan);
+                                mesh_class = Some("exact (broadcast)");
+                            } else {
+                                mesh_class = Some("non-uniform counts");
+                            }
+                        } else {
+                            mesh_plan = Some(plan);
+                            mesh_class = Some("exact");
+                        }
+                    }
+                    Err(why) => mesh_class = Some(why),
+                }
+            }
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -3942,6 +3962,7 @@ impl<'a> Lower<'a> {
             mesh_mode,
             mesh_plan,
             mesh_class,
+            mesh_count_lds,
             mesh_counts_set: None,
             mesh_call: None,
             mesh_writes: Vec::new(),
@@ -6256,6 +6277,113 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// Emits the integer-only fast path for a constant `v_cmp_class_{f32,f16}` mask
+    /// (`larpcity/larp` #5519, GPL-3.0-or-later).
+    fn cmp_class_const(&mut self, x: V, f16: bool, raw_mask: u32) -> Option<V> {
+        cmp_class_const_with(self, x, f16, raw_mask)
+    }
+
+    /// Whether a whole-number rounding ([`RCP_QUANTIZERS`]) reads the reciprocal `inst`
+    /// writes after at most [`RCP_QUANT_DEPTH`] float multiplies or adds ([`RCP_CARRIERS`]);
+    /// moves, selects and phis count none. Ported from `SergeAx/larp` #3251 (GPL-3.0-or-later).
+    fn rcp_quantized(&self, inst: &Inst) -> bool {
+        let p = self.x.p;
+        let r = self.readers;
+        let mut best: HashMap<Value, u32> = HashMap::default();
+        let mut work: Vec<(Value, u32)> = inst
+            .writes
+            .iter()
+            .filter(|w| matches!(w.0, Reg::V(_)))
+            .map(|w| (w.1, 0))
+            .collect();
+        while let Some((val, depth)) = work.pop() {
+            if best.get(&val).is_some_and(|&d| d <= depth) {
+                continue;
+            }
+            best.insert(val, depth);
+            for &phi in r.phis.get(&val).into_iter().flatten() {
+                work.push((phi, depth));
+            }
+            for &(b, i) in r.insts.get(&val).into_iter().flatten() {
+                let u = &p.blocks[b].insts[i];
+                let operands = crate::ir::operand_reads(p, u);
+                let regs: Vec<Reg> = u
+                    .reads
+                    .iter()
+                    .filter(|rd| rd.1 == val && operands.contains(&rd.0))
+                    .map(|rd| rd.0)
+                    .collect();
+                if regs.is_empty() {
+                    continue;
+                }
+                if RCP_QUANTIZERS.contains(&u.name()) {
+                    return true;
+                }
+                let next = if is_type_neutral_passthrough(u, &regs) {
+                    depth
+                } else if RCP_CARRIERS.contains(&u.name()) && depth < RCP_QUANT_DEPTH {
+                    depth + 1
+                } else {
+                    continue;
+                };
+                for &(wr, w) in &u.writes {
+                    if matches!(wr, Reg::V(_) | Reg::S(_)) {
+                        work.push((w, next));
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Corrects `r` (the host's quotient `1 / a`, within 2.5 ULP) to the exact
+    /// round-to-nearest reciprocal for exponents `1..=RCP_EXP_MAX`.
+    /// Ported from `SergeAx/larp` #3251 (GPL-3.0-or-later).
+    fn rcp_rounded(&mut self, a: V, r: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let ab = self.as_int(a);
+        let r0 = self.as_int(r);
+        let (frac, hidden) = (k(self, 0x7F_FFFF), k(self, 0x80_0000));
+        let (zero, one, k23, k255) = (k(self, 0), k(self, 1), k(self, 23), k(self, 255));
+        let ma = self.s.m.bin(c, Bin::And, ab, frac);
+        let ma = self.s.m.bin(c, Bin::Or, ma, hidden);
+        let e = self.s.m.bin(c, Bin::LShr, ab, k23);
+        let e = self.s.m.bin(c, Bin::And, e, k255);
+        let e1 = self.s.m.bin(c, Bin::Sub, e, one);
+        let top = k(self, RCP_EXP_MAX - 1);
+        let normal = self.s.m.cmp(c, pred::IULE, e1, top);
+        let mr = self.s.m.bin(c, Bin::And, r0, frac);
+        let mr = self.s.m.bin(c, Bin::Or, mr, hidden);
+        let d = self.s.m.bin(c, Bin::Mul, ma, mr);
+        let (abs, exp) = (k(self, 0x7FFF_FFFF), k(self, 0x7F80_0000));
+        let inv = self.s.m.bin(c, Bin::And, r0, abs);
+        let inv = self.as_float(inv);
+        let scale = self.s.m.bin(c, Bin::And, ab, exp);
+        let scale = self.as_float(scale);
+        let inv = self.s.m.bin(c, Bin::Mul, inv, scale);
+        let ulp = self.s.m.f32(0x3400_0000);
+        let inv = self.s.m.bin(c, Bin::Mul, inv, ulp);
+        let df = self.s.m.cast(c, Cast::SiToFp, d, self.s.t.f32);
+        let off = self.s.m.bin(c, Bin::Mul, df, inv);
+        let off = self.unary(26, off);
+        let off = self.s.m.cast(c, Cast::FpToSi, off, self.s.t.i32);
+        let rb = self.s.m.bin(c, Bin::Sub, r0, off);
+        let mr = self.s.m.bin(c, Bin::And, rb, frac);
+        let mr = self.s.m.bin(c, Bin::Or, mr, hidden);
+        let d = self.s.m.bin(c, Bin::Mul, ma, mr);
+        let d2 = self.s.m.bin(c, Bin::Shl, d, one);
+        let nma = self.s.m.bin(c, Bin::Sub, zero, ma);
+        let high = self.s.m.cmp(c, pred::SGT, d2, ma);
+        let down = self.s.m.select(c, high, one, zero);
+        let rb = self.s.m.bin(c, Bin::Sub, rb, down);
+        let low = self.s.m.cmp(c, pred::SLT, d2, nma);
+        let up = self.s.m.select(c, low, one, zero);
+        let rb = self.s.m.bin(c, Bin::Add, rb, up);
+        let rb = self.s.m.select(c, normal, rb, r0);
+        self.as_float(rb)
+    }
+
     /// `f` narrowed to an f16 in the low bits as the console's 16-bit float results are:
     /// rounded as MODE's field for them says at this point ([`round16`]), toward zero
     /// where the program set that (the title does around its 16-bit interpolation), else
@@ -6355,71 +6483,47 @@ impl<'a> Lower<'a> {
         // RNE (`rtz == false`): on AMD GPUs, round |f| to exact f16 precision in
         // f32 and hand the already-exact half/inf/NaN to `legacyF32ToF16` (~10
         // instructions instead of ~45, carry-free to avoid AMD SDWA carry-chain
-        // fusion bugs). Off by default on NVIDIA (keeps the bitwise path below).
+        // fusion bugs). Off by default on NVIDIA (keeps the short exact path below).
         if f16_carry_free() {
             return self.f16_bits_carry_free_rne(f);
         }
+        // Fallback when neither native f16 nor carry-free RNE is active: exact
+        // short f32->f16 RNE using `Round_ne(|x| * 2^24)` for subnormals (~22 ops
+        // instead of 43-op bitwise denormal shifting; adapted from skuza-oss/vodka).
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
+        let (k13, k16) = (k(self, 13), k(self, 16));
         let t = self.s.m.bin(c, Bin::LShr, x, k16);
         let m = k(self, 0x8000);
         let sign = self.s.m.bin(c, Bin::And, t, m);
         let m = k(self, 0x7FFF_FFFF);
         let a = self.s.m.bin(c, Bin::And, x, m);
-        // Normal halves: the exponent rebased, the mantissa rounded.
+        // Normal halves: the exponent rebased, the mantissa rounded to nearest even.
         let bias = k(self, 0x3800_0000);
         let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
-        let normal = if rtz {
-            self.s.m.bin(c, Bin::LShr, rebased, k13)
-        } else {
-            let one = k(self, 1);
-            let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
-            let lsb = self.s.m.bin(c, Bin::And, lsb, one);
-            let half = k(self, 0xFFF);
-            let up = self.s.m.bin(c, Bin::Add, rebased, half);
-            let up = self.s.m.bin(c, Bin::Add, up, lsb);
-            self.s.m.bin(c, Bin::LShr, up, k13)
-        };
-        let (inf, big) = (k(self, 0x7C00), k(self, if rtz { 0x7BFF } else { 0x7C00 }));
+        let one = k(self, 1);
+        let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
+        let lsb = self.s.m.bin(c, Bin::And, lsb, one);
+        let half = k(self, 0xFFF);
+        let up = self.s.m.bin(c, Bin::Add, rebased, half);
+        let up = self.s.m.bin(c, Bin::Add, up, lsb);
+        let normal = self.s.m.bin(c, Bin::LShr, up, k13);
+        let inf = k(self, 0x7C00);
         let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
-        let normal = self.s.m.select(c, over, big, normal);
-        let infinity = k(self, 0x7F80_0000);
-        let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
-        let normal = self.s.m.select(c, is_inf, inf, normal);
-        // Denormal halves: the mantissa shifted into units of 2^-24.
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, a, k23);
-        let k126 = k(self, 126);
-        let s = self.s.m.bin(c, Bin::Sub, k126, e);
-        let far = self.s.m.cmp(c, pred::IUGT, s, k31);
-        let s = self.s.m.select(c, far, k31, s);
-        let (frac, hidden, zero) = (k(self, 0x7F_FFFF), k(self, 0x80_0000), k(self, 0));
-        let mant = self.s.m.bin(c, Bin::And, a, frac);
-        let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
-        let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
-        let mant = self.s.m.select(c, f32_denormal, zero, mant);
-        let q = self.s.m.bin(c, Bin::LShr, mant, s);
-        let den = if rtz {
-            q
-        } else {
-            let one = k(self, 1);
-            let s1 = self.s.m.bin(c, Bin::Sub, s, one);
-            let half = self.s.m.bin(c, Bin::LShr, mant, s1);
-            let half = self.s.m.bin(c, Bin::And, half, one);
-            let below = self.s.m.bin(c, Bin::Shl, one, s1);
-            let below = self.s.m.bin(c, Bin::Sub, below, one);
-            let rest = self.s.m.bin(c, Bin::And, mant, below);
-            let rest = self.s.m.cmp(c, pred::NE, rest, zero);
-            let rest = self.s.m.cast(c, Cast::ZExt, rest, self.s.t.i32);
-            let lsb = self.s.m.bin(c, Bin::And, q, one);
-            let tie = self.s.m.bin(c, Bin::Or, rest, lsb);
-            let up = self.s.m.bin(c, Bin::And, half, tie);
-            self.s.m.bin(c, Bin::Add, q, up)
-        };
+        let normal = self.s.m.select(c, over, inf, normal);
+        // Below the smallest normal half: |x| * 2^24 (exact exponent add), rounded
+        // to nearest even integer via DXIL Round_ne (op 26), gives the half's bits;
+        // f32 denormals map to 0.
+        let scale = k(self, 0x0C00_0000);
+        let scaled = self.s.m.bin(c, Bin::Add, a, scale);
+        let scaled = self.as_float(scaled);
+        let scaled = self.unary(26, scaled);
+        let den = self.s.m.cast(c, Cast::FpToUi, scaled, self.s.t.i32);
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
         let r = self.s.m.select(c, small, den, normal);
+        // NaN: keep the top of its payload, quieted (matching RDNA2).
+        let infinity = k(self, 0x7F80_0000);
         let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
         let payload = self.s.m.bin(c, Bin::LShr, a, k13);
         let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
@@ -8234,7 +8338,7 @@ impl<'a> Lower<'a> {
                 return None;
             }
             let bytes = at.checked_add(off)?;
-            if bytes % 4 != 0 || bytes / 4 >= cs.lds_bytes() / 4 {
+            if bytes % 4 != 0 || bytes / 4 >= super::by_hash::lds_bytes(&self.x.native.code, &cs) / 4 {
                 return None;
             }
             out.push((bytes, constant(data.get(e)?)?));
@@ -9619,6 +9723,58 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Reads `count` consecutive 32-bit dwords from raw buffer handle `h` starting
+    /// at byte offset `addr` with optional `view_shift` wrap guard `shift`.
+    ///
+    /// Adapted from Arkenoz PR #1088 via `skuza-oss/vodka` (GPL-3.0-or-later):
+    /// emits chunk-by-4 (`mask = 15`) or chunk-by-2 (`mask = 3`) `rawBufferLoad`
+    /// calls whenever `raw_chunk_cannot_wrap` proves the chunk's byte addresses
+    /// cannot wrap around 2^32, falling back to scalar (`mask = 1`) loads for
+    /// uncertain or wrapping addresses to match per-lane console semantics bit-for-bit.
+    fn raw_buffer_load_dwords(&mut self, h: V, addr: V, shift: Option<V>, count: u32) -> Vec<V> {
+        let b = self.cur;
+        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mut out = Vec::with_capacity(count as usize);
+        let mut pos = 0u32;
+        while pos < count {
+            let rem = count - pos;
+            let chunk_addr = if pos == 0 {
+                addr
+            } else if let Some((32, base)) = self.s.m.int_k(addr) {
+                self.s.m.i32((base as u32).wrapping_add(4 * pos))
+            } else {
+                let off = self.s.m.i32(4 * pos);
+                self.s.m.bin(b, Bin::Add, addr, off)
+            };
+            let n = if rem >= 4 && self.s.m.raw_chunk_cannot_wrap(chunk_addr, 4) {
+                4
+            } else if rem >= 2 && self.s.m.raw_chunk_cannot_wrap(chunk_addr, 2) {
+                2
+            } else {
+                1
+            };
+            let a = match shift {
+                Some(shift) => self.shifted(chunk_addr, shift),
+                None => chunk_addr,
+            };
+            let mask = self.s.m.i8(((1u32 << n) - 1) as u8);
+            let r = self.s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, a, u, mask, al],
+            );
+            for k in 0..n {
+                let x = self.s.m.extract(b, r, k);
+                out.push(self.as_int(x));
+            }
+            pos += n;
+        }
+        out
+    }
+
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Fields::Smem {
             data,
@@ -9693,10 +9849,6 @@ impl<'a> Lower<'a> {
         // `T#`, ray-tracing structure, or null slot). Only the load matching
         // the slot runs; non-buffer/non-CBV slots safely return 0 so a live
         // texture descriptor is never interpreted as a `V#` buffer descriptor.
-        let const_nonneg = matches!(
-            (addr, soffset, extra),
-            (V::Const(_), Operand::Scalar { code: NULL, .. }, None) if *offset >= 0
-        );
         let picked = match kind {
             None => self.slot_word(src)?,
             Some(_) => None,
@@ -9710,38 +9862,11 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            // Vectorize when there is no per-view shift, or when `addr` is a
-            // non-negative immediate (`<= 0x1F_FFFF`): `addr + 4*count + shift`
-            // stays well below 2^32 and cannot wrap around for later components.
-            let can_vec = shift.is_none() || const_nonneg;
-            let mut raw = Vec::with_capacity(count as usize);
-            let mut k = 0u32;
-            while k < count {
-                let n = if can_vec { (count - k).min(4) } else { 1 };
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8((1u8 << n) - 1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                for j in 0..n {
-                    let x = self.s.m.extract(b, r, j);
-                    let x = self.as_int(x);
-                    raw.push((x, zero));
-                }
-                k += n;
-            }
+            let raw: Vec<(V, V)> = self
+                .raw_buffer_load_dwords(h, addr, shift, count)
+                .into_iter()
+                .map(|x| (x, zero))
+                .collect();
             let raw = self.end_guarded(at, &raw);
             let cbv_bit = self.s.m.i32(super::shader::VIEW_CONSTANT);
             let cbv_masked = self.s.m.bin(self.cur, Bin::And, word, cbv_bit);
@@ -9777,33 +9902,12 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let can_vec = shift.is_none() || const_nonneg;
-            let c = self.cur;
-            let mut k = 0u32;
-            while k < count {
-                let n = if can_vec { (count - k).min(4) } else { 1 };
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8((1u8 << n) - 1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                for j in 0..n {
-                    let x = self.s.m.extract(c, r, j);
-                    let x = self.as_int(x);
-                    self.write(inst, Reg::S(code + (k + j) as u8), x, None);
-                }
-                k += n;
+            for (k, x) in self
+                .raw_buffer_load_dwords(h, addr, shift, count)
+                .into_iter()
+                .enumerate()
+            {
+                self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
         }
@@ -10087,7 +10191,9 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-        let mip = if image.is_some() && !uav {
+        // Emit mip 0 for image UAVs too (matching DXC; larpcity/larp #5255):
+        // an undef mip operand can fold to zero dimensions in downstream compilers.
+        let mip = if image.is_some() {
             self.s.m.i32(0)
         } else {
             self.s.m.undef(i32t)
@@ -12143,11 +12249,19 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // `AllowReciprocal` (`arcp`) lets the driver emit hardware `rcp`
-                // instead of a multi-instruction IEEE division while preserving NaN/Inf/sign semantics.
+                // Where a whole-number rounding reads `v_rcp_f32` soon after
+                // (`Self::rcp_quantized`, e.g. `ceil(w * rcp(w / 2))` in SSR),
+                // a 1-ULP overshoot becomes a full step; use exact division +
+                // `Self::rcp_rounded` (~1 in 90 reciprocals; SergeAx/larp #3251).
+                // Everywhere else keep `fmf::ARCP` for single-instruction hardware `rcp`.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin_fmf(c, Bin::SDiv, one, a, fmf::ARCP);
+                let r = if name == "v_rcp_f32" && self.rcp_quantized(inst) {
+                    let q = self.s.m.bin(c, Bin::SDiv, one, a);
+                    self.rcp_rounded(a, q)
+                } else {
+                    self.s.m.bin_fmf(c, Bin::SDiv, one, a, fmf::ARCP)
+                };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -13906,50 +14020,61 @@ impl<'a> Lower<'a> {
                     self.as_int(x)
                 };
                 let mask = self.src(inst, 1)?;
-                let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-                let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
-                    (10, 15, 0x1F, 0x03FF, 0x0200)
+                if let Some(mk) = self
+                    .s
+                    .m
+                    .int_k(mask)
+                    .filter(|(bits, _)| *bits == 32)
+                    .map(|(_, value)| value as u32)
+                    && let Some(fast) = self.cmp_class_const(x, f16, mk)
+                {
+                    fast
                 } else {
-                    (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
-                };
-                let (k_exp, k_sign, k_emax, mant, quiet) = (
-                    k(self, exp_sh),
-                    k(self, sign_sh),
-                    k(self, exp_mask),
-                    k(self, mant_mask),
-                    k(self, quiet_bit),
-                );
-                let e = self.s.m.bin(c, Bin::LShr, x, k_exp);
-                let e = self.s.m.bin(c, Bin::And, e, k_emax);
-                let m = self.s.m.bin(c, Bin::And, x, mant);
-                let neg = self.s.m.bin(c, Bin::LShr, x, k_sign);
-                let zero = k(self, 0);
-                let (e0, emax) = (
-                    self.s.m.cmp(c, pred::EQ, e, zero),
-                    self.s.m.cmp(c, pred::EQ, e, k_emax),
-                );
-                let m0 = self.s.m.cmp(c, pred::EQ, m, zero);
-                let q = self.s.m.bin(c, Bin::And, x, quiet);
-                let q = self.s.m.cmp(c, pred::NE, q, zero);
-                // Positive classes 6-9; negative ones are 11 minus those.
-                let (normal, inf, zero_c, denorm) =
-                    (k(self, 8), k(self, 9), k(self, 6), k(self, 7));
-                let t = self.s.m.select(c, m0, zero_c, denorm);
-                let t = self.s.m.select(c, e0, t, normal);
-                let t = self.s.m.select(c, emax, inf, t);
-                let eleven = k(self, 11);
-                let mirrored = self.s.m.bin(c, Bin::Sub, eleven, t);
-                let is_neg = self.s.m.cmp(c, pred::NE, neg, zero);
-                let t = self.s.m.select(c, is_neg, mirrored, t);
-                let (one, snan) = (k(self, 1), k(self, 0));
-                let nan_class = self.s.m.select(c, q, one, snan);
-                let yes = self.s.m.bool(true);
-                let nan = self.s.m.bin(c, Bin::Xor, m0, yes);
-                let nan = self.s.m.bin(c, Bin::And, nan, emax);
-                let t = self.s.m.select(c, nan, nan_class, t);
-                let bit = self.s.m.bin(c, Bin::LShr, mask, t);
-                let bit = self.s.m.bin(c, Bin::And, bit, one);
-                self.s.m.cmp(c, pred::NE, bit, zero)
+                    let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+                    let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
+                        (10, 15, 0x1F, 0x03FF, 0x0200)
+                    } else {
+                        (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
+                    };
+                    let (k_exp, k_sign, k_emax, mant, quiet) = (
+                        k(self, exp_sh),
+                        k(self, sign_sh),
+                        k(self, exp_mask),
+                        k(self, mant_mask),
+                        k(self, quiet_bit),
+                    );
+                    let e = self.s.m.bin(c, Bin::LShr, x, k_exp);
+                    let e = self.s.m.bin(c, Bin::And, e, k_emax);
+                    let m = self.s.m.bin(c, Bin::And, x, mant);
+                    let neg = self.s.m.bin(c, Bin::LShr, x, k_sign);
+                    let zero = k(self, 0);
+                    let (e0, emax) = (
+                        self.s.m.cmp(c, pred::EQ, e, zero),
+                        self.s.m.cmp(c, pred::EQ, e, k_emax),
+                    );
+                    let m0 = self.s.m.cmp(c, pred::EQ, m, zero);
+                    let q = self.s.m.bin(c, Bin::And, x, quiet);
+                    let q = self.s.m.cmp(c, pred::NE, q, zero);
+                    // Positive classes 6-9; negative ones are 11 minus those.
+                    let (normal, inf, zero_c, denorm) =
+                        (k(self, 8), k(self, 9), k(self, 6), k(self, 7));
+                    let t = self.s.m.select(c, m0, zero_c, denorm);
+                    let t = self.s.m.select(c, e0, t, normal);
+                    let t = self.s.m.select(c, emax, inf, t);
+                    let eleven = k(self, 11);
+                    let mirrored = self.s.m.bin(c, Bin::Sub, eleven, t);
+                    let is_neg = self.s.m.cmp(c, pred::NE, neg, zero);
+                    let t = self.s.m.select(c, is_neg, mirrored, t);
+                    let (one, snan) = (k(self, 1), k(self, 0));
+                    let nan_class = self.s.m.select(c, q, one, snan);
+                    let yes = self.s.m.bool(true);
+                    let nan = self.s.m.bin(c, Bin::Xor, m0, yes);
+                    let nan = self.s.m.bin(c, Bin::And, nan, emax);
+                    let t = self.s.m.select(c, nan, nan_class, t);
+                    let bit = self.s.m.bin(c, Bin::LShr, mask, t);
+                    let bit = self.s.m.bin(c, Bin::And, bit, one);
+                    self.s.m.cmp(c, pred::NE, bit, zero)
+                }
             }
             "f32" | "f16" => {
                 // Always false or true, NaNs included: constants, as for the
@@ -14639,8 +14764,10 @@ impl<'a> Lower<'a> {
             // in the first address: DXIL's dimensions; a channel DXIL leaves
             // out reads 1 (UAVs: one level).
             let h = self.handle(site, src, false, props)?;
+            // Emit mip 0 for image UAVs too (matching DXC; larpcity/larp #5255):
+            // an undef mip operand can fold to zero dimensions in downstream compilers.
             let mip = if uav {
-                self.s.m.undef(self.s.t.i32)
+                self.s.m.i32(0)
             } else {
                 addr_val(self, 0)?
             };
@@ -17253,6 +17380,229 @@ fn is_type_neutral_passthrough(u: &Inst, regs: &[Reg]) -> bool {
     }
 }
 
+/// Shared decision tree for constant-mask `v_cmp_class_{f32,f16}` lowering and
+/// exhaustive testing (`larpcity/larp` #5519, GPL-3.0-or-later).
+trait CmpClassBuilder {
+    type Value: Copy;
+
+    fn bit_and(&mut self, value: Self::Value, mask: u32) -> Self::Value;
+    fn wrapping_sub(&mut self, value: Self::Value, amount: u32) -> Self::Value;
+    fn compare(&mut self, predicate: u8, value: Self::Value, bound: u32) -> Self::Value;
+    fn boolean(&mut self, value: bool) -> Self::Value;
+    fn bit_xor(&mut self, left: Self::Value, right: Self::Value) -> Self::Value;
+}
+
+fn cmp_class_const_with<B: CmpClassBuilder>(
+    builder: &mut B,
+    x: B::Value,
+    f16: bool,
+    raw_mask: u32,
+) -> Option<B::Value> {
+    let m = raw_mask & 0x3FF;
+    let (sign_bit, abs_mask, inf, min_norm, quiet_bit) = if f16 {
+        (0x8000, 0x7FFF, 0x7C00, 0x0400, 0x0200)
+    } else {
+        (0x8000_0000, 0x7FFF_FFFF, 0x7F80_0000, 0x0080_0000, 0x0040_0000)
+    };
+
+    match m {
+        0x000 => return Some(builder.boolean(false)),
+        0x3FF => return Some(builder.boolean(true)),
+        0x3FC => {
+            let abs = builder.bit_and(x, abs_mask);
+            return Some(builder.compare(pred::IULE, abs, inf));
+        }
+        0x1F8 => {
+            let abs = builder.bit_and(x, abs_mask);
+            return Some(builder.compare(pred::IULT, abs, inf));
+        }
+        0x1FB => {
+            let abs = builder.bit_and(x, abs_mask);
+            return Some(builder.compare(pred::NE, abs, inf));
+        }
+        0x39F => {
+            let abs = builder.bit_and(x, abs_mask);
+            return Some(builder.compare(pred::NE, abs, 0));
+        }
+        _ => {}
+    }
+
+    let abs = |builder: &mut B| builder.bit_and(x, abs_mask);
+    let range = |builder: &mut B, value: B::Value, lo: u32, len: u32, inclusive: bool| {
+        let shifted = if lo == 0 {
+            value
+        } else {
+            builder.wrapping_sub(value, lo)
+        };
+        builder.compare(
+            if inclusive { pred::IULE } else { pred::IULT },
+            shifted,
+            len,
+        )
+    };
+    let emit_pos = |builder: &mut B, mask: u32| -> Option<B::Value> {
+        Some(match mask {
+            0x003 => {
+                let a = abs(builder);
+                builder.compare(pred::IUGT, a, inf)
+            }
+            0x002 => {
+                let a = abs(builder);
+                builder.compare(pred::IUGE, a, inf | quiet_bit)
+            }
+            0x001 => {
+                let a = abs(builder);
+                range(builder, a, inf + 1, quiet_bit - 1, false)
+            }
+            0x204 => {
+                let a = abs(builder);
+                builder.compare(pred::EQ, a, inf)
+            }
+            0x207 => {
+                let a = abs(builder);
+                builder.compare(pred::IUGE, a, inf)
+            }
+            0x060 => {
+                let a = abs(builder);
+                builder.compare(pred::EQ, a, 0)
+            }
+            0x040 => builder.compare(pred::EQ, x, 0),
+            0x020 => builder.compare(pred::EQ, x, sign_bit),
+            0x200 => builder.compare(pred::EQ, x, inf),
+            0x004 => builder.compare(pred::EQ, x, sign_bit | inf),
+            0x108 => {
+                let a = abs(builder);
+                range(builder, a, min_norm, inf - min_norm, false)
+            }
+            0x090 => {
+                let a = abs(builder);
+                range(builder, a, 1, min_norm - 1, false)
+            }
+            0x0F0 => {
+                let a = abs(builder);
+                builder.compare(pred::IULT, a, min_norm)
+            }
+            0x30C => {
+                let a = abs(builder);
+                range(builder, a, min_norm, inf - min_norm, true)
+            }
+            0x1C0 => builder.compare(pred::IULT, x, inf),
+            0x3C0 => builder.compare(pred::IULE, x, inf),
+            0x180 => range(builder, x, 1, inf - 1, false),
+            0x380 => range(builder, x, 1, inf, false),
+            0x100 => range(builder, x, min_norm, inf - min_norm, false),
+            0x080 => range(builder, x, 1, min_norm - 1, false),
+            0x0C0 => builder.compare(pred::IULT, x, min_norm),
+            0x038 => range(builder, x, sign_bit, inf, false),
+            0x03C => range(builder, x, sign_bit, inf, true),
+            0x018 => range(builder, x, sign_bit + 1, inf - 1, false),
+            0x01C => range(builder, x, sign_bit + 1, inf, false),
+            0x008 => range(builder, x, sign_bit | min_norm, inf - min_norm, false),
+            0x010 => range(builder, x, sign_bit + 1, min_norm - 1, false),
+            0x030 => range(builder, x, sign_bit, min_norm, false),
+            _ => return None,
+        })
+    };
+
+    if let Some(result) = emit_pos(builder, m) {
+        return Some(result);
+    }
+    if let Some(inverse) = emit_pos(builder, 0x3FF ^ m) {
+        let yes = builder.boolean(true);
+        return Some(builder.bit_xor(inverse, yes));
+    }
+    None
+}
+
+impl CmpClassBuilder for Lower<'_> {
+    type Value = V;
+
+    fn bit_and(&mut self, value: V, mask: u32) -> V {
+        let mask = self.s.m.i32(mask);
+        self.s.m.bin(self.cur, Bin::And, value, mask)
+    }
+
+    fn wrapping_sub(&mut self, value: V, amount: u32) -> V {
+        let amount = self.s.m.i32(amount);
+        self.s.m.bin(self.cur, Bin::Sub, value, amount)
+    }
+
+    fn compare(&mut self, predicate: u8, value: V, bound: u32) -> V {
+        let bound = self.s.m.i32(bound);
+        self.s.m.cmp(self.cur, predicate, value, bound)
+    }
+
+    fn boolean(&mut self, value: bool) -> V {
+        self.s.m.bool(value)
+    }
+
+    fn bit_xor(&mut self, left: V, right: V) -> V {
+        self.s.m.bin(self.cur, Bin::Xor, left, right)
+    }
+}
+
+/// The largest exponent field [`Lower::rcp_rounded`] corrects.
+const RCP_EXP_MAX: u32 = 251;
+
+/// Roundings to a whole number: a reciprocal they read soon after is corrected.
+const RCP_QUANTIZERS: &[&str] = &[
+    "v_ceil_f32",
+    "v_floor_f32",
+    "v_trunc_f32",
+    "v_rndne_f32",
+    "v_fract_f32",
+    "v_cvt_u32_f32",
+    "v_cvt_i32_f32",
+    "v_cvt_flr_i32_f32",
+    "v_cvt_rpi_i32_f32",
+];
+
+/// Maximum [`RCP_CARRIERS`] hops from `v_rcp_f32` to a rounding.
+const RCP_QUANT_DEPTH: u32 = 1;
+
+/// Float operations a reciprocal's error carries through on its way to a rounding.
+const RCP_CARRIERS: &[&str] = &[
+    "v_mul_f32",
+    "v_mul_legacy_f32",
+    "v_mac_f32",
+    "v_mac_legacy_f32",
+    "v_fmac_f32",
+    "v_fmac_legacy_f32",
+    "v_mad_f32",
+    "v_madak_f32",
+    "v_madmk_f32",
+    "v_mad_legacy_f32",
+    "v_fma_f32",
+    "v_fmaak_f32",
+    "v_fmamk_f32",
+    "v_fma_legacy_f32",
+    "v_add_f32",
+    "v_sub_f32",
+    "v_subrev_f32",
+    "v_min_f32",
+    "v_max_f32",
+];
+
+/// [`Lower::rcp_rounded`] on CPU bits, for unit testing.
+#[cfg(test)]
+fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
+    let e = a >> 23 & 0xFF;
+    if !(1..=RCP_EXP_MAX).contains(&e) {
+        return r;
+    }
+    let ma = a & 0x7F_FFFF | 0x80_0000;
+    let d = ma.wrapping_mul(r & 0x7F_FFFF | 0x80_0000) as i32;
+    let inv = f32::from_bits(r & 0x7FFF_FFFF)
+        * f32::from_bits(a & 0x7F80_0000)
+        * f32::from_bits(0x3400_0000);
+    let off = (d as f32 * inv).round_ties_even() as i32;
+    let rb = r.wrapping_sub(off as u32);
+    let d2 = (ma.wrapping_mul(rb & 0x7F_FFFF | 0x80_0000) << 1) as i32;
+    let t = ma as i32;
+    rb.wrapping_sub(u32::from(d2 > t))
+        .wrapping_add(u32::from(d2 < -t))
+}
+
 /// Whether `u` consumes `regs` unambiguously as integer data (integer ALU,
 /// integer compare/convert, bit shift/extract, or memory address/coordinate).
 fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
@@ -19090,6 +19440,137 @@ mod skipped_scalars_tests {
             let on = lower_cs(&region, false, false, true);
             let off = lower_cs(&region, false, false, false);
             assert_eq!(on, off, "src={src}: identical origin must not change DXIL");
+        }
+    }
+}
+
+#[cfg(test)]
+mod cmp_class_and_rcp_tests {
+    use super::{CmpClassBuilder, cmp_class_const_with, pred, rcp_rounded_bits};
+
+    struct Eval;
+
+    impl CmpClassBuilder for Eval {
+        type Value = u32;
+
+        fn bit_and(&mut self, value: u32, mask: u32) -> u32 {
+            value & mask
+        }
+
+        fn wrapping_sub(&mut self, value: u32, amount: u32) -> u32 {
+            value.wrapping_sub(amount)
+        }
+
+        fn compare(&mut self, predicate: u8, value: u32, bound: u32) -> u32 {
+            let holds = match predicate {
+                pred::IULE => value <= bound,
+                pred::IULT => value < bound,
+                pred::IUGT => value > bound,
+                pred::IUGE => value >= bound,
+                pred::EQ => value == bound,
+                pred::NE => value != bound,
+                _ => panic!("unexpected cmp predicate {predicate}"),
+            };
+            u32::from(holds)
+        }
+
+        fn boolean(&mut self, value: bool) -> u32 {
+            u32::from(value)
+        }
+
+        fn bit_xor(&mut self, left: u32, right: u32) -> u32 {
+            left ^ right
+        }
+    }
+
+    fn ref_cmp_class(x: u32, f16: bool, mask: u32) -> bool {
+        let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
+            (10, 15, 0x1F, 0x03FF, 0x0200)
+        } else {
+            (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
+        };
+        let e = (x >> exp_sh) & exp_mask;
+        let m = x & mant_mask;
+        let neg = (x >> sign_sh) & 1 != 0;
+        let class = if e == exp_mask && m != 0 {
+            if x & quiet_bit != 0 { 1 } else { 0 }
+        } else {
+            let pos = if e == exp_mask {
+                9
+            } else if e == 0 {
+                if m == 0 { 6 } else { 7 }
+            } else {
+                8
+            };
+            if neg { 11 - pos } else { pos }
+        };
+        ((mask >> class) & 1) != 0
+    }
+
+    #[test]
+    fn cmp_class_const_fast_paths_match_reference_exhaustively() {
+        let mut fast_masks = 0usize;
+        let mut eval = Eval;
+        for m in 0..=0x3FFu32 {
+            if cmp_class_const_with(&mut eval, 0, true, m).is_none() {
+                continue;
+            }
+            fast_masks += 1;
+            for bits in 0..=0xFFFFu32 {
+                assert_eq!(
+                    cmp_class_const_with(&mut eval, bits, true, m).map(|r| r != 0),
+                    Some(ref_cmp_class(bits, true, m)),
+                    "f16 mismatch for mask={m:#05x} bits={bits:#06x}"
+                );
+            }
+            let f32_cases = [
+                0x0000_0000, 0x0000_0001, 0x0040_0000, 0x007F_FFFF, 0x0080_0000, 0x3F80_0000,
+                0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001, 0x7FBF_FFFF, 0x7FC0_0000, 0x7FFF_FFFF,
+                0x8000_0000, 0x8000_0001, 0x8040_0000, 0x807F_FFFF, 0x8080_0000, 0xBF80_0000,
+                0xFF7F_FFFF, 0xFF80_0000, 0xFF80_0001, 0xFFBF_FFFF, 0xFFC0_0000, 0xFFFF_FFFF,
+            ];
+            for bits in f32_cases {
+                assert_eq!(
+                    cmp_class_const_with(&mut eval, bits, false, m).map(|r| r != 0),
+                    Some(ref_cmp_class(bits, false, m)),
+                    "f32 mismatch for mask={m:#05x} bits={bits:#010x}"
+                );
+            }
+        }
+        assert!(fast_masks >= 56, "expected >= 56 fast masks, got {fast_masks}");
+    }
+
+    #[test]
+    fn rcp_rounded_fixes_ssr_overshoot_within_2_5_ulp() {
+        let rounded = |a: f32| ((1.0 / f64::from(a)) as f32).to_bits();
+        let mut values = vec![984.0f32, 992.0, 1000.0, 1.0, 2.0, 0.5, 3.0, 0.1, -7.3];
+        values.extend([1.0f32.next_up(), 2.0f32.next_down(), 2.0f32.next_up()]);
+        values.extend([f32::MIN_POSITIVE, f32::MIN_POSITIVE * 1.5, 2.0f32.powi(124) * 1.7]);
+        let mut x = 0x1234_5678u32;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let e = 1 + x % 251;
+            values.push(f32::from_bits(x & 0x807F_FFFF | e << 23));
+        }
+        for a in values {
+            let want = rounded(a);
+            let exact = 1.0 / f64::from(a);
+            let ulp = f64::from_bits(exact.abs().to_bits() >> 52 << 52) / f64::from(1 << 23);
+            for off in -6i32..=6 {
+                let r = want.wrapping_add_signed(off);
+                let err = (f64::from(f32::from_bits(r)) - exact).abs();
+                if r & 0x7F80_0000 != 0 && err <= 2.5 * ulp {
+                    assert_eq!(rcp_rounded_bits(a.to_bits(), r), want, "1/{a:e}, {off} off");
+                }
+            }
+        }
+        assert_eq!(rcp_rounded_bits(984.0f32.to_bits(), 0x3A85_3409), 0x3A85_3408);
+        assert_eq!(rcp_rounded_bits(2.0f32.to_bits(), 0x3EFF_FFFB), 0x3F00_0000);
+        for a in [0.0f32, -0.0, 1e-40, f32::INFINITY, f32::NAN, 2.0f32.powi(125), f32::MAX] {
+            let r = (1.0 / a).to_bits();
+            assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}");
         }
     }
 }

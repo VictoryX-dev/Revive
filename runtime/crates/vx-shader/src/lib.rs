@@ -99,6 +99,7 @@ pub fn sources() -> &'static [&'static str] {
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
     "VICTORYX_BVH_FENCES",
+    "VICTORYX_CLASSIFIER_UINT",
     "VICTORYX_COHERENT_VIEWS",
     "VICTORYX_DEFER_DISCARDS",
     "VICTORYX_F16_CARRY_FREE",

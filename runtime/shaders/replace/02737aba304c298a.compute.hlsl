@@ -353,9 +353,7 @@ void comp_main()
                 RayDesc site1_ray = {site1_origin, _687c, site1_direction, site1_tmax};
                 RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;
                 site1_q.TraceRayInline(scene0, 128u, 213u, site1_ray);
-                while (site1_q.Proceed())
-                {
-                }
+                site1_q.Proceed();
                 site1_hit = site1_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                 site1_t = site1_q.CommittedRayT();
                 site1_front = site1_q.CommittedTriangleFrontFace();

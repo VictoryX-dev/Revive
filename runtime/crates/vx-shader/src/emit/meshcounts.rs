@@ -85,6 +85,40 @@ impl Lower<'_> {
         let v = self.s.m.select(c, v_in, vr, mv);
         let p_in = self.s.m.cmp(c, pred::IULT, pr, mp);
         let p = self.s.m.select(c, p_in, pr, mp);
+        // DXIL MeshShader spec forbids emitting indices when numVertices == 0:
+        // clamp numPrimitives to 0 whenever numVertices == 0 so mesh_pre_cull
+        // never calls emitIndices(_, 0, 0, 0) out of bounds.
+        let zero = self.s.m.i32(0);
+        let v_zero = self.s.m.cmp(c, pred::EQ, v, zero);
+        let p = self.s.m.select(c, v_zero, zero, p);
+        // Multi-wave threadgroup uniformity guard (DirectX-Specs/d3d/MeshShader.md):
+        // when counts are not provably group-uniform and threads > host_wave_size,
+        // broadcast thread 0's counts through 2 reserved LDS dwords + group sync.
+        let (v, p) = if let Some(slot) = self.mesh_count_lds {
+            let flat = self.mesh_thread();
+            let is_t0 = self.s.m.cmp(self.cur, pred::EQ, flat, zero);
+            let at = self.begin_guarded(Some(is_t0));
+            let lds = self.s.lds();
+            let k0 = self.s.m.i32(slot);
+            let p0 = self.s.m.element(self.cur, lds, k0);
+            self.s.m.store(self.cur, p0, v);
+            let k1 = self.s.m.i32(slot + 1);
+            let p1 = self.s.m.element(self.cur, lds, k1);
+            self.s.m.store(self.cur, p1, p);
+            self.end_guarded(at, &[]);
+            let c2 = self.cur;
+            let mode = self.s.m.i32(super::MEETING_MODE);
+            let void = self.s.t.void;
+            self.s.op(c2, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            let p0 = self.s.m.element(c2, lds, k0);
+            let bv = self.s.m.load(c2, p0);
+            let p1 = self.s.m.element(c2, lds, k1);
+            let bp = self.s.m.load(c2, p1);
+            (bv, bp)
+        } else {
+            (v, p)
+        };
+        let c = self.cur;
         self.mesh_counts_set = Some((v, p));
         if self.mesh_mode == MeshExact::Live {
             let void = self.s.t.void;
@@ -148,13 +182,16 @@ impl Lower<'_> {
 pub(super) fn settled(parts: &Parts, l: &Lowered) {
     let Some(class) = l.mesh_class else { return };
     meshexact::tally(class);
-    if meshexact::mesh_exact() != MeshExact::Verify || class != "exact" {
+    if meshexact::mesh_exact() != MeshExact::Verify || (class != "exact" && class != "exact (broadcast)") {
         return;
     }
     let Some(mine) = &l.mesh_shape else { return };
     let other = meshexact::with_mode(MeshExact::Live, || super::lower(parts));
     let same = match other {
-        Ok(o) => o.mesh_class == Some("exact") && o.mesh_shape.as_ref().is_some_and(|s| alike(mine, s)),
+        Ok(o) => {
+            matches!(o.mesh_class, Some("exact" | "exact (broadcast)"))
+                && o.mesh_shape.as_ref().is_some_and(|s| alike(mine, s))
+        }
         Err(_) => false,
     };
     meshexact::tally_shape(same, crate::emit::by_hash::current_hash());

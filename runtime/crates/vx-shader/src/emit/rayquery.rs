@@ -37,6 +37,15 @@ use crate::native::RootType;
 /// setting this static flag lets the GPU driver/RT cores take the hardware
 /// triangle-only traversal fast path.
 const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+/// `RAY_FLAG_FORCE_OPAQUE` (`0x01`), `RAY_FLAG_FORCE_NON_OPAQUE` (`0x02`), and
+/// `RAY_FLAG_CULL_NON_OPAQUE` (`0x80`): when traversal forces all triangles
+/// opaque or culls non-opaque geometry (without `FORCE_NON_OPAQUE`) alongside
+/// `SKIP_PROCEDURAL_PRIMITIVES`, `Proceed()` cannot yield any candidate hit and
+/// completes BVH traversal in a single straight-line call without a loop
+/// back-edge (DXR 1.1 spec).
+const RAY_FLAG_FORCE_OPAQUE: u32 = 0x01;
+const RAY_FLAG_FORCE_NON_OPAQUE: u32 = 0x02;
+const RAY_FLAG_CULL_NON_OPAQUE: u32 = 0x80;
 
 /// What [`Lower::ray_query`] gives.
 struct Traced {
@@ -125,8 +134,9 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let clamp_tmin = !matches!(site.tmin, Tmin::Const(f) if f.to_bits() == 0);
         let (valid, tmin) = emit_ray_valid(&mut self.s, c, tmin, clamp_tmin, tmax, origin, direction);
-        let (trace, walk, done, join) =
-            (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        let opaque_only = (site.flags & (RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_NON_OPAQUE)) != 0
+            && (site.flags & RAY_FLAG_FORCE_NON_OPAQUE) == 0;
+        let (trace, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
@@ -137,10 +147,19 @@ impl<'a> Lower<'a> {
         args.extend(direction);
         args.push(tmax);
         self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
-        self.s.m.terminate(trace, Term::Br(walk));
-        // Every candidate is an opaque triangle: nothing to decide between the steps.
-        let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-        self.s.m.terminate(walk, Term::CondBr(more, walk, done));
+        let done = if opaque_only {
+            // Triangle-only opaque/cull-non-opaque queries never yield candidates:
+            // one straight-line Proceed() finishes traversal without a loop back-edge
+            // that would pin VGPRs across the query on RDNA 4 dynamic VGPR hardware.
+            let _ = self.s.op(trace, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+            trace
+        } else {
+            let (walk, done) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(trace, Term::Br(walk));
+            let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+            self.s.m.terminate(walk, Term::CondBr(more, walk, done));
+            done
+        };
         let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
@@ -419,17 +438,24 @@ impl<'a> Lower<'a> {
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
         let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
         let fields = self.query_fields(d, rq, true);
-        // (for the samples: the geometry index itself)
-        let geometry = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
         let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
-        let mut values = vec![(hit, fls), (t, no_t), (front, fls), (geometry, zero)];
+        // Only emit the unshifted CommittedGeometryIndex query when diagnostics
+        // hit sampling is enabled; otherwise it is dead work alongside `fields`.
+        let sample = sites::counted() && s.site < SAMPLE_SITES;
+        let mut values = vec![(hit, fls), (t, no_t), (front, fls)];
+        if sample {
+            let geometry = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+            values.push((geometry, zero));
+        }
         values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
         values.extend(fields.iter().map(|&v| (v, zero)));
         let out = self.end_guarded(gate, &values);
         let j = self.cur;
-        let (hit, t, front, geometry) = (out[0], self.as_int(out[1]), out[2], out[3]);
-        let bary: Vec<V> = out[4..4 + 2 * usize::from(needs_bary)].iter().map(|&v| self.as_int(v)).collect();
-        let fields: Vec<V> = out[4 + 2 * usize::from(needs_bary)..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect();
+        let (hit, t, front) = (out[0], self.as_int(out[1]), out[2]);
+        let geometry = if sample { out[3] } else { zero };
+        let base = 3 + usize::from(sample);
+        let bary: Vec<V> = out[base..base + 2 * usize::from(needs_bary)].iter().map(|&v| self.as_int(v)).collect();
+        let fields: Vec<V> = out[base + 2 * usize::from(needs_bary)..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect();
         let kind = self.hit_kind(j, front);
         let (mut regs, mut vals) = (Vec::new(), Vec::new());
         for &(reg, meaning) in site.outputs {

@@ -63,7 +63,9 @@ use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
     V, for_each_operand, pred, successors,
 };
-use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+use crate::emit::shader::{
+    CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES,
+};
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -1156,10 +1158,22 @@ impl Module {
         };
         let normal = |v: V| self.is_provably_nonzero_finite_f32(v);
         let nonneg = |v: V| self.is_provably_nonneg_f32(v) && self.is_provably_finite_f32(v);
+        // Arkenoz #1065: integer-to-float conversion (`UiToFp`/`SiToFp`) yields only `+0.0`
+        // or a finite normal number (never `-0.0`, denormal, Inf, or NaN). Multiplying by a
+        // positive normal constant gives exact `+0.0` at zero, so the zero guard is redundant.
+        let is_int_to_fp = |v: V| {
+            matches!(
+                self.op_of(v),
+                Some(&Op::Cast(Cast::UiToFp | Cast::SiToFp, _))
+            )
+        };
+        let is_pos_normal_k = |v: V| self.float_k(v).is_some_and(|k| k > 0.0 && k.is_normal());
+        let scaled_int = (is_int_to_fp(x) && is_pos_normal_k(y))
+            || (is_int_to_fp(y) && is_pos_normal_k(x));
         if let Some(z) = tested(c)
             && (z == x || z == y)
         {
-            if normal(z) || (nonneg(x) && nonneg(y)) {
+            if normal(z) || (nonneg(x) && nonneg(y)) || scaled_int {
                 return LegacyGuard::Product;
             }
             return LegacyGuard::Keep;
@@ -1170,7 +1184,7 @@ impl Module {
             && ((z1 == x && z2 == y) || (z1 == y && z2 == x))
         {
             let (n1, n2) = (normal(z1), normal(z2));
-            return if (n1 && n2) || (nonneg(x) && nonneg(y)) {
+            return if (n1 && n2) || (nonneg(x) && nonneg(y)) || scaled_int {
                 LegacyGuard::Product
             } else if n1 {
                 LegacyGuard::Only(c2)
@@ -1235,6 +1249,23 @@ impl Module {
                 };
                 if direct.is_some() {
                     return direct;
+                }
+                // `x & k == x` when every bit cleared by `k` within `x`'s possible range is
+                // already provably zero (from shifts, masks, or alignment).
+                if op == Bin::And
+                    && let Some((x, k)) = match (ka, kb) {
+                        (None, Some(k)) => Some((a, k)),
+                        (Some(k), None) => Some((b, k)),
+                        _ => None,
+                    }
+                {
+                    let max = self.unsigned_max(x, bits, 6);
+                    let possible = u64::MAX.checked_shr(max.leading_zeros()).unwrap_or(0);
+                    let cleared = possible & !k;
+                    let count = u64::BITS - cleared.leading_zeros();
+                    if self.low_bits_zero(x, count, 4) {
+                        return Some(x);
+                    }
                 }
                 // Collapse nested constant bitmasks: `(x & m1) & m2 -> x & (m1 & m2)`
                 // and redundant constant OR masks: `(x | m1) | m2 -> x | m1` when `(m1 | m2) == m1`.
@@ -1388,6 +1419,16 @@ impl Module {
                     && self.type_of(x) == ty
                 {
                     return Some(x);
+                }
+                // Unsigned wrap check `(x + y) <u x` (or `<u y`) is always false when
+                // `x + y` is provably unable to wrap (e.g. `Lower::shifted` on bounded offsets).
+                if p == pred::IULT
+                    && let Some(&Op::Bin(Bin::Add, x, y, 0)) = self.op_of(a)
+                    && (b == x || b == y)
+                    && let Some(bits) = self.int_bits(self.type_of(a))
+                    && self.add_cannot_wrap(x, y, bits, 8)
+                {
+                    return Some(self.bool(false));
                 }
                 None
             }
@@ -1610,7 +1651,7 @@ impl Module {
                         if k == u32::MAX {
                             return Some(var);
                         }
-                        if self.max_u32(var, 4) <= k {
+                        if self.unsigned_max(var, 32, 6) <= u64::from(k) {
                             return Some(var);
                         }
                         if let V::Inst(vid) = var {
@@ -1643,6 +1684,15 @@ impl Module {
                         None
                     }
                     39 => {
+                        // UMax(x + y, x) == x + y when `x + y` cannot wrap.
+                        for (sum, term) in [(a, b), (b, a)] {
+                            if let Some(&Op::Bin(Bin::Add, x, y, 0)) = self.op_of(sum)
+                                && (term == x || term == y)
+                                && self.add_cannot_wrap(x, y, 32, 8)
+                            {
+                                return Some(sum);
+                            }
+                        }
                         // UMax(x, k) identities.
                         match (ka, kb) {
                             (None, Some(0)) => Some(a),
@@ -1659,51 +1709,329 @@ impl Module {
         }
     }
 
-    /// Conservative unsigned 32-bit upper bound for value `v` (`u32::MAX` if unknown).
-    /// Used by `UMin(v, k)` elision to drop redundant `rawBufferLoad` bounds clamps on
-    /// values already bounded by shifts, masks, or earlier `UMin` clamps (such as
-    /// `t252`/`t253`/`t255` host-table byte offsets).
-    pub(super) fn max_u32(&self, v: V, depth: u8) -> u32 {
-        if let Some((_, x)) = self.int_k(v) {
-            return x as u32;
-        }
-        if depth == 0 {
-            return u32::MAX;
-        }
-        let V::Inst(id) = v else {
-            return u32::MAX;
+    fn op_of(&self, v: V) -> Option<&Op> {
+        let V::Inst(i) = v else { return None };
+        Some(&self.insts[i as usize].op)
+    }
+
+    fn call_args(&self, v: V, expected: &str) -> Option<&[V]> {
+        let &Op::Call(f, ref args) = self.op_of(v)? else {
+            return None;
         };
-        match &self.insts[id as usize].op {
-            Op::Bin(Bin::And, a, b, 0) => {
-                self.max_u32(*a, depth - 1).min(self.max_u32(*b, depth - 1))
+        (self.funcs[f as usize].name == expected).then_some(args.as_slice())
+    }
+
+    fn undef_value(&self, v: V) -> bool {
+        let V::Const(i) = v else { return false };
+        matches!(self.consts[i as usize].1, Const::Undef)
+    }
+
+    fn binary_i32_operands(&self, op: &Op, opcode: u64) -> Option<(V, V)> {
+        let Op::Call(f, args) = op else { return None };
+        let &[code, a, b] = args.as_slice() else {
+            return None;
+        };
+        (self.int_k(code) == Some((32, opcode))
+            && self.funcs[*f as usize].name == "dx.op.binary.i32")
+            .then_some((a, b))
+    }
+
+    /// Returns the host-table SRV slot (`SLOT_TABLES`, `SLOT_SHIFTS`, `SLOT_STRIDES`)
+    /// when `handle` is an annotated `createHandleFromBinding` of one of those tables.
+    fn host_table_slot(&self, handle: V) -> Option<u8> {
+        let annotated = self.call_args(handle, "dx.op.annotateHandle")?;
+        let made = self.call_args(*annotated.get(1)?, "dx.op.createHandleFromBinding")?;
+        let V::Const(bind) = *made.get(1)? else {
+            return None;
+        };
+        let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
+            return None;
+        };
+        let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+            Const::Int(x) => Some(x as u64 & 0xffff_ffff),
+            _ => None,
+        };
+        let slot = field(0)?;
+        if field(2)? != u64::from(ROOT_CBV_SPACE) || field(3)? != 0 {
+            return None;
+        }
+        [SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES]
+            .into_iter()
+            .find(|&s| u64::from(s) == slot)
+    }
+
+    /// Returns the host-table SRV slot if `v` is an enabled dword extracted from a
+    /// `rawBufferLoad` on a host table (`SLOT_TABLES`, `SLOT_SHIFTS`, `SLOT_STRIDES`).
+    fn host_table_dword(&self, mut v: V) -> Option<u8> {
+        if let Some(&Op::Cast(Cast::Bitcast, bits)) = self.op_of(v) {
+            v = bits;
+        }
+        let &Op::Extract(load, lane @ 0..=3) = self.op_of(v)? else {
+            return None;
+        };
+        let &[_, handle, _, unused, mask, _] = self
+            .call_args(load, "dx.op.rawBufferLoad.f32")
+            .or_else(|| self.call_args(load, "dx.op.rawBufferLoad.i32"))?
+        else {
+            return None;
+        };
+        if !self.undef_value(unused) || self.int_k(mask)?.1 & (1 << lane) == 0 {
+            return None;
+        }
+        self.host_table_slot(handle)
+    }
+
+    /// `lower::in_heap` multiplies a tagged table entry by 16 to use its low 28 bits
+    /// as a byte offset inside the host heap view, capped at [`CONSTANTS_REACH`].
+    fn is_heap_view_offset(&self, condition: V, offset: V) -> bool {
+        let word = match self.op_of(condition) {
+            Some(&Op::Cmp(pred::SLT, word, zero)) if self.int_k(zero) == Some((32, 0)) => word,
+            Some(&Op::Cmp(pred::NE, tag, zero)) if self.int_k(zero) == Some((32, 0)) => {
+                let Some(&Op::Bin(Bin::LShr, word, top, 0)) = self.op_of(tag) else {
+                    return false;
+                };
+                if self.int_k(top) != Some((32, 31)) {
+                    return false;
+                }
+                word
             }
-            Op::Bin(Bin::LShr, a, b, 0) => match self.int_k(*b) {
-                Some((_, s)) if (s as u32) < 32 => self.max_u32(*a, depth - 1) >> (s as u32),
-                _ => u32::MAX,
-            },
-            Op::Bin(Bin::Shl, a, b, 0) => match self.int_k(*b) {
-                Some((_, s)) if (s as u32) < 32 => {
-                    let s = s as u32;
-                    let ma = self.max_u32(*a, depth - 1);
-                    if ma <= (u32::MAX >> s) {
-                        ma << s
-                    } else {
-                        u32::MAX
+            _ => return false,
+        };
+        let Some(&Op::Bin(Bin::Shl, entry, four, 0)) = self.op_of(offset) else {
+            return false;
+        };
+        word == entry
+            && self.int_k(four) == Some((32, 4))
+            && self.host_table_dword(word) == Some(SLOT_TABLES)
+    }
+
+    /// Conservative unsigned upper bound for integer address expressions (`mask(bits)` if
+    /// unknown). Adapted from Arkenoz / `skuza-oss/vodka` (GPL-3.0-or-later).
+    pub(super) fn unsigned_max(&self, v: V, bits: u32, depth: u32) -> u64 {
+        if let Some((_, k)) = self.int_k(v) {
+            return k;
+        }
+        let full = mask(bits);
+        let V::Inst(i) = v else { return full };
+        if depth == 0 {
+            return full;
+        }
+        let bound = |x| self.unsigned_max(x, bits, depth - 1);
+        let constant = |x| self.int_k(x).map(|(_, k)| k);
+        let op = &self.insts[i as usize].op;
+        match *op {
+            Op::Bin(Bin::And, a, b, 0) => {
+                let a = bound(a);
+                if a == 0 { 0 } else { a.min(bound(b)) }
+            }
+            Op::Bin(Bin::Or | Bin::Xor, a, b, 0) => {
+                let possible = |x| {
+                    constant(x).unwrap_or_else(|| {
+                        u64::MAX.checked_shr(bound(x).leading_zeros()).unwrap_or(0)
+                    })
+                };
+                let a = possible(a);
+                if a == full { full } else { a | possible(b) }
+            }
+            Op::Bin(Bin::Add, a, b, 0) => bound(a).saturating_add(bound(b)).min(full),
+            Op::Bin(Bin::Mul, a, b, 0) => bound(a).saturating_mul(bound(b)).min(full),
+            Op::Bin(Bin::LShr | Bin::Shl, a, b, 0) => {
+                let Some(n) = constant(b).filter(|&n| n < u64::from(bits)) else {
+                    return full;
+                };
+                let max = bound(a);
+                if matches!(op, Op::Bin(Bin::LShr, ..)) {
+                    max >> n
+                } else if max <= full >> n {
+                    max << n
+                } else {
+                    full & (full << n)
+                }
+            }
+            Op::Cast(Cast::ZExt, x) => {
+                let Some(from) = self.int_bits(self.type_of(x)) else {
+                    return full;
+                };
+                self.unsigned_max(x, from, depth - 1)
+            }
+            Op::Select(c, a, b) => {
+                let a_max = if bits == 32 && self.is_heap_view_offset(c, a) {
+                    CONSTANTS_REACH
+                } else {
+                    bound(a)
+                };
+                if a_max == full {
+                    full
+                } else {
+                    a_max.max(bound(b))
+                }
+            }
+            Op::Phi(ref incoming) if !incoming.is_empty() => {
+                let mut max = 0;
+                for &(x, _) in incoming {
+                    max = max.max(bound(x));
+                    if max == full {
+                        break;
                     }
                 }
-                _ => u32::MAX,
-            },
-            Op::Select(_, t, f) => self.max_u32(*t, depth - 1).max(self.max_u32(*f, depth - 1)),
-            Op::Call(f, args)
-                if self.funcs[*f as usize].name == "dx.op.binary.i32"
-                    && args.len() == 3
-                    && self.int_k(args[0]) == Some((32, 40)) =>
-            {
-                self.max_u32(args[1], depth - 1)
-                    .min(self.max_u32(args[2], depth - 1))
+                max
             }
-            _ => u32::MAX,
+            Op::Extract(..) | Op::Cast(Cast::Bitcast, _)
+                if self.int_bits(self.type_of(v)) == Some(32)
+                    && self.host_table_dword(v) == Some(SLOT_SHIFTS) =>
+            {
+                // Raw view shifts are in {0, 4, 8, 12}; structure slots hold 0x80 (128).
+                // Bounding at 128 is sound for every `SLOT_SHIFTS` entry.
+                128
+            }
+            Op::Call(f, ref args) => {
+                let name = self.funcs[f as usize].name.as_str();
+                if name == "dx.op.legacyF32ToF16"
+                    && args.first().and_then(|&o| self.int_k(o)) == Some((32, 130))
+                {
+                    0xFFFF
+                } else if name == "dx.op.tertiary.i32"
+                    && args.len() == 4
+                    && self.int_k(args[0]) == Some((32, 52))
+                    && let Some((_, w)) = self.int_k(args[1])
+                {
+                    let w = (w as u32) & 31;
+                    (1u64 << w) - 1
+                } else if name == "dx.op.tertiary.i32"
+                    && let &[opcode, a, b, c] = args.as_slice()
+                    && self.int_k(opcode) == Some((32, 49))
+                {
+                    bound(a)
+                        .saturating_mul(bound(b))
+                        .saturating_add(bound(c))
+                        .min(full)
+                } else if let Some((a, b)) = self.binary_i32_operands(op, 40) {
+                    bound(a).min(bound(b))
+                } else if let Some((a, b)) = self.binary_i32_operands(op, 39) {
+                    bound(a).max(bound(b))
+                } else {
+                    full
+                }
+            }
+            _ => full,
         }
+    }
+
+    fn add_cannot_wrap(&self, a: V, b: V, bits: u32, depth: u32) -> bool {
+        self.unsigned_max(a, bits, depth)
+            .checked_add(self.unsigned_max(b, bits, depth))
+            .is_some_and(|max| max <= mask(bits))
+    }
+
+    fn low_bits_zero(&self, v: V, count: u32, depth: u32) -> bool {
+        if count == 0 {
+            return true;
+        }
+        if let Some((_, k)) = self.int_k(v) {
+            return k.trailing_zeros() >= count;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let aligned = |x| self.low_bits_zero(x, count, depth - 1);
+        match self.op_of(v) {
+            Some(&Op::Bin(Bin::Shl, x, s, 0)) => self.int_k(s).is_some_and(|(bits, s)| {
+                s < u64::from(bits)
+                    && self.low_bits_zero(x, count.saturating_sub(s as u32), depth - 1)
+            }),
+            Some(&Op::Bin(Bin::Mul, a, b, 0)) => {
+                if let Some((_, k)) = self.int_k(a) {
+                    k == 0
+                        || self.low_bits_zero(b, count.saturating_sub(k.trailing_zeros()), depth - 1)
+                } else if let Some((_, k)) = self.int_k(b) {
+                    k == 0
+                        || self.low_bits_zero(a, count.saturating_sub(k.trailing_zeros()), depth - 1)
+                } else {
+                    aligned(a) || aligned(b)
+                }
+            }
+            Some(&Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b, 0))
+            | Some(&Op::Select(_, a, b)) => aligned(a) && aligned(b),
+            Some(&Op::Bin(Bin::And, a, b, 0)) => aligned(a) || aligned(b),
+            Some(Op::Phi(incoming)) if !incoming.is_empty() => {
+                incoming.iter().all(|&(inc, _)| {
+                    if inc == v {
+                        return true;
+                    }
+                    if let Some(&Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b, 0)) =
+                        self.op_of(inc)
+                    {
+                        if a == v && aligned(b) {
+                            return true;
+                        }
+                        if b == v && aligned(a) {
+                            return true;
+                        }
+                    }
+                    aligned(inc)
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// Splits a 32-bit byte address `v` into `(base, const_offset)` where
+    /// `v == base.wrapping_add(const_offset)` (or `base | const_offset` with
+    /// disjoint low bits).
+    fn aligned_const_offset(&self, v: V) -> Option<(V, u32)> {
+        let &Op::Bin(op, a, b, 0) = self.op_of(v)? else {
+            return None;
+        };
+        if !matches!(op, Bin::Add | Bin::Or) {
+            return None;
+        }
+        let (base, k) = if let Some((32, k)) = self.int_k(b) {
+            (a, k as u32)
+        } else if let Some((32, k)) = self.int_k(a) {
+            (b, k as u32)
+        } else {
+            return None;
+        };
+        if op == Bin::Or {
+            let m = u32::BITS - k.leading_zeros();
+            if m >= 32 || !self.low_bits_zero(base, m, 6) {
+                return None;
+            }
+        }
+        Some((base, k))
+    }
+
+    /// Returns `true` iff reading `n` consecutive dwords (`n` in `1..=4`) starting
+    /// at 32-bit byte offset `chunk_addr` cannot wrap around 2^32 between lanes
+    /// `0..n` (so a single `rawBufferLoad` with `mask = (1 << n) - 1` matches
+    /// per-lane 32-bit wrapping scalar loads bit-for-bit).
+    /// Adapted from Arkenoz #1088 via `skuza-oss/vodka` (GPL-3.0-or-later).
+    pub(crate) fn raw_chunk_cannot_wrap(&self, chunk_addr: V, n: u32) -> bool {
+        if n <= 1 {
+            return true;
+        }
+        let span = 4 * (n - 1);
+        if self.unsigned_max(chunk_addr, 32, 8) <= u64::from(u32::MAX - span) {
+            return true;
+        }
+        let min_bits = if n <= 2 { 3 } else { 4 };
+        if self.low_bits_zero(chunk_addr, min_bits, 8) {
+            return true;
+        }
+        if let Some((base, off)) = self.aligned_const_offset(chunk_addr) {
+            for bits in min_bits..=12 {
+                let align = 1u32 << bits;
+                if (off & (align - 1)) + 4 * n <= align && self.low_bits_zero(base, bits, 8) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Conservative unsigned 32-bit upper bound for value `v` (`u32::MAX` if unknown).
+    pub(super) fn max_u32(&self, v: V, depth: u8) -> u32 {
+        self.unsigned_max(v, 32, u32::from(depth)).min(u64::from(u32::MAX)) as u32
     }
 
     /// [`LICM`]: Budgeted Loop-Invariant Code Motion for descriptor-table loads
@@ -7193,5 +7521,86 @@ mod exact_const_fold_tests {
         ] {
             assert_eq!(fold_bitcast(bits), Some(bits), "{bits:#010x}");
         }
+    }
+
+    #[test]
+    fn raw_chunk_cannot_wrap_proves_aligned_and_bounded_chunks() {
+        let (mut m, b) = kit();
+        let i32t = m.int(32);
+        let tid_ty = m.func_ty(i32t, vec![i32t]);
+        m.ptr(tid_ty);
+        let tid_fn = m.function("dx.op.flattenedThreadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
+        let k96 = m.i32(96);
+        let x = m.call(b, tid_fn, vec![k96]);
+
+        // Unbounded arbitrary address can wrap for n > 1.
+        assert!(m.raw_chunk_cannot_wrap(x, 1));
+        assert!(!m.raw_chunk_cannot_wrap(x, 2));
+        assert!(!m.raw_chunk_cannot_wrap(x, 4));
+
+        // 16-byte aligned base: (x << 4) + 0 cannot wrap for n = 4.
+        let k4 = m.i32(4);
+        let aligned16 = m.bin(b, Bin::Shl, x, k4);
+        assert!(m.raw_chunk_cannot_wrap(aligned16, 4));
+        assert!(m.raw_chunk_cannot_wrap(aligned16, 2));
+
+        // 16-byte aligned base + 8: fits 2 dwords inside the 16-byte block, not 4.
+        let k8 = m.i32(8);
+        let aligned16_plus8 = m.bin(b, Bin::Add, aligned16, k8);
+        assert!(m.raw_chunk_cannot_wrap(aligned16_plus8, 2));
+        assert!(!m.raw_chunk_cannot_wrap(aligned16_plus8, 4));
+
+        // 32-byte aligned base + 16: fits 4 dwords inside the 32-byte block.
+        let k5 = m.i32(5);
+        let aligned32 = m.bin(b, Bin::Shl, x, k5);
+        let k16 = m.i32(16);
+        let aligned32_plus16 = m.bin(b, Bin::Add, aligned32, k16);
+        assert!(m.raw_chunk_cannot_wrap(aligned32_plus16, 4));
+
+        // Bounded index (x & 0xFFFF) * 4 cannot wrap for n = 4.
+        let k_mask = m.i32(0xFFFF);
+        let masked = m.bin(b, Bin::And, x, k_mask);
+        let k2 = m.i32(2);
+        let bounded = m.bin(b, Bin::Shl, masked, k2);
+        assert!(m.raw_chunk_cannot_wrap(bounded, 4));
+
+        // Constant near u32::MAX wraps at n = 4.
+        let near_max = m.i32(u32::MAX - 8);
+        assert!(!m.raw_chunk_cannot_wrap(near_max, 4));
+        assert!(m.raw_chunk_cannot_wrap(near_max, 2));
+    }
+
+    #[test]
+    fn nonwrapping_add_cmp_and_scaled_int_guard_fold_cleanly() {
+        let (mut m, b) = kit();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let tid_ty = m.func_ty(i32t, vec![i32t]);
+        m.ptr(tid_ty);
+        let tid_fn = m.function("dx.op.flattenedThreadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
+        let k96 = m.i32(96);
+        let x = m.call(b, tid_fn, vec![k96]);
+
+        // Bounded offset + small shift: wrap check `(off + shift) <u shift` folds to false.
+        let k_mask = m.i32(0x000F_FFFF);
+        let off = m.bin(b, Bin::And, x, k_mask);
+        let shift = m.i32(12);
+        let sum = m.bin(b, Bin::Add, off, shift);
+        let V::Inst(wrap_cmp) = m.cmp(b, pred::IULT, sum, shift) else {
+            unreachable!()
+        };
+        let mut changed = false;
+        assert_eq!(m.simplify(wrap_cmp, &mut changed), Some(m.bool(false)));
+
+        // Arkenoz #1065: `select(SiToFp(x) == 0.0, 0.0, SiToFp(x) * 0.003921569)` -> product.
+        let xf = m.cast(b, Cast::SiToFp, x, f32t);
+        let zero = m.f32(0);
+        let scale = m.f32((1.0f32 / 255.0f32).to_bits());
+        let prod = m.bin(b, Bin::Mul, xf, scale);
+        let is_zero = m.cmp(b, pred::OEQ, xf, zero);
+        let V::Inst(sel) = m.select(b, is_zero, zero, prod) else {
+            unreachable!()
+        };
+        assert_eq!(m.simplify(sel, &mut changed), Some(prod));
     }
 }

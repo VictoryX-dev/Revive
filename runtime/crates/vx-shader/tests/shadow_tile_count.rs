@@ -238,9 +238,9 @@ fn the_classifier_reads_and_marks_the_tile_list_as_unsigned_words() {
         "the classifier's read of a tile word"
     );
     assert_eq!(
-        line(&lines, "void typed_rw_store("),
-        "void typed_rw_store(uint e, uint i, uint w) { heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)] = w; }",
-        "the classifier's store of a tile word"
+        line(&lines, "void mark_tile("),
+        "void mark_tile(uint e, uint i) { InterlockedOr(heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)], 0x4000u); }",
+        "the classifier's atomic mark of a tile word"
     );
     let all = lines.join("\n");
     assert!(!all.contains("RWBuffer<float4>"), "a float4 typed view");
