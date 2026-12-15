@@ -883,7 +883,7 @@ impl HostPipeline {
                     Ok(None) => {}
                     Ok(Some(mut linked)) => {
                         let bytes = std::mem::take(&mut linked.dxil);
-                        if linked != original.host {
+                        if !same_binding_abi(&linked, &original.host) {
                             return refuse("linked mesh binding ABI changed", shaders);
                         }
                         stage_dxils[0] = std::borrow::Cow::Owned(bytes);
@@ -895,7 +895,7 @@ impl HostPipeline {
                                 .map_err(|e| tracing::warn!(?shaders, %e, "pixel signature link failed"))
                                 .ok()?;
                             let bytes = std::mem::take(&mut compact.dxil);
-                            if compact != pixel.host {
+                            if !same_binding_abi(&compact, &pixel.host) {
                                 return refuse("linked pixel binding ABI changed", shaders);
                             }
                             stage_dxils[1] = std::borrow::Cow::Owned(bytes);
@@ -1554,6 +1554,85 @@ fn translation(s: &Shader, quad: bool, lists: bool, lean: bool) -> Option<&Trans
 /// the stages with root SRVs of table constant views read those through the
 /// lists instead, as before they had them: a pipeline that fit then still fits.
 /// Ported from `larpcity/larp#3458` (GPL-3.0-or-later).
+/// Compares every binding/ABI field of two [`vx_shader::emit::HostShader`]
+/// descriptors while ignoring `dxil` payload bytes (which may differ or be
+/// moved out when re-linking a mesh/pixel signature pair). Destructures every
+/// field exhaustively so adding a new ABI field fails to compile until checked.
+fn same_binding_abi(a: &vx_shader::emit::HostShader, b: &vx_shader::emit::HostShader) -> bool {
+    let vx_shader::emit::HostShader {
+        stage: a_stage,
+        dxil: _,
+        user_data: a_user_data,
+        samplers: a_samplers,
+        static_samplers: a_static_samplers,
+        root_cbvs: a_root_cbvs,
+        root_srvs: a_root_srvs,
+        root_uavs: a_root_uavs,
+        root_indexed_views: a_root_indexed_views,
+        half_views: a_half_views,
+        half_accesses: a_half_accesses,
+        lds_meetings: a_lds_meetings,
+        constant_reads: a_constant_reads,
+        slot_views: a_slot_views,
+        direct_constants: a_direct_constants,
+        promoted_cbvs: a_promoted_cbvs,
+        promoted_srvs: a_promoted_srvs,
+        promoted_table_srvs: a_promoted_table_srvs,
+        promoted_bundle: a_promoted_bundle,
+        promoted_samplers: a_promoted_samplers,
+        promoted_table_uavs: a_promoted_table_uavs,
+        raw_uav_shift_base: a_raw_uav_shift_base,
+        packed_shifts: a_packed_shifts,
+    } = a;
+    let vx_shader::emit::HostShader {
+        stage: b_stage,
+        dxil: _,
+        user_data: b_user_data,
+        samplers: b_samplers,
+        static_samplers: b_static_samplers,
+        root_cbvs: b_root_cbvs,
+        root_srvs: b_root_srvs,
+        root_uavs: b_root_uavs,
+        root_indexed_views: b_root_indexed_views,
+        half_views: b_half_views,
+        half_accesses: b_half_accesses,
+        lds_meetings: b_lds_meetings,
+        constant_reads: b_constant_reads,
+        slot_views: b_slot_views,
+        direct_constants: b_direct_constants,
+        promoted_cbvs: b_promoted_cbvs,
+        promoted_srvs: b_promoted_srvs,
+        promoted_table_srvs: b_promoted_table_srvs,
+        promoted_bundle: b_promoted_bundle,
+        promoted_samplers: b_promoted_samplers,
+        promoted_table_uavs: b_promoted_table_uavs,
+        raw_uav_shift_base: b_raw_uav_shift_base,
+        packed_shifts: b_packed_shifts,
+    } = b;
+    a_stage == b_stage
+        && a_user_data == b_user_data
+        && a_samplers == b_samplers
+        && a_static_samplers == b_static_samplers
+        && a_root_cbvs == b_root_cbvs
+        && a_root_srvs == b_root_srvs
+        && a_root_uavs == b_root_uavs
+        && a_root_indexed_views == b_root_indexed_views
+        && a_half_views == b_half_views
+        && a_half_accesses == b_half_accesses
+        && a_lds_meetings == b_lds_meetings
+        && a_constant_reads == b_constant_reads
+        && a_slot_views == b_slot_views
+        && a_direct_constants == b_direct_constants
+        && a_promoted_cbvs == b_promoted_cbvs
+        && a_promoted_srvs == b_promoted_srvs
+        && a_promoted_table_srvs == b_promoted_table_srvs
+        && a_promoted_bundle == b_promoted_bundle
+        && a_promoted_samplers == b_promoted_samplers
+        && a_promoted_table_uavs == b_promoted_table_uavs
+        && a_raw_uav_shift_base == b_raw_uav_shift_base
+        && a_packed_shifts == b_packed_shifts
+}
+
 fn bindings(
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
     force_unreplaced_vs: bool,
@@ -2550,6 +2629,31 @@ mod direct_tests {
 
         d.StencilWriteMask = 0;
         assert!(super::depth_stencil_is_read_only(&d));
+    }
+
+    #[test]
+    fn same_binding_abi_ignores_dxil_and_catches_abi_changes() {
+        let mut a = vx_shader::emit::host::stub_ps();
+        let mut b = a.clone();
+        a.dxil = vec![1, 2, 3, 4];
+        b.dxil.clear();
+        assert!(super::same_binding_abi(&a, &b));
+
+        let mut c = a.clone();
+        c.promoted_cbvs.push((128, 1, 0));
+        assert!(!super::same_binding_abi(&a, &c));
+
+        let mut d = a.clone();
+        d.packed_shifts = true;
+        assert!(!super::same_binding_abi(&a, &d));
+
+        let mut e = a.clone();
+        e.root_srvs.push(128);
+        assert!(!super::same_binding_abi(&a, &e));
+
+        let mut f = a.clone();
+        f.promoted_bundle = 2;
+        assert!(!super::same_binding_abi(&a, &f));
     }
 }
 

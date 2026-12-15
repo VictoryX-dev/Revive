@@ -9526,6 +9526,7 @@ impl State {
         if p.compute || p.mesh {
             return;
         }
+        list.flush_pending_barriers();
         crate::hudless::before_target_draw(list, target as This, p, triangle);
     }
 
