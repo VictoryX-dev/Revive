@@ -1971,3 +1971,7 @@ mod seed_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "created/foreseen_tests.rs"]
+mod foreseen_tests;

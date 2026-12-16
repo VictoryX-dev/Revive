@@ -182,6 +182,58 @@ impl GraphicsState {
         self.targets.NumRenderTargets > 0 && !tests_depth
     }
 
+    /// The state the title is likely to create next for the same shaders, in
+    /// play and for a draw of the same frame, so that the driver compiles it
+    /// while the frame stands (200 to 700 ms each on an RX 9070 XT). Of 39 such
+    /// creations in 8 minutes 33 were one of these two:
+    ///
+    /// - a material of the six-target geometry pass, again with the first
+    ///   target alone and 16-bit depth;
+    /// - a depth-only one with 16-bit depth (a shadow's), again with both
+    ///   faces and conservative rasterization.
+    ///
+    /// Only a guess at what to make ahead: what a draw gets is always made
+    /// from the title's own description.
+    pub(crate) fn foreseen(&self) -> Option<GraphicsState> {
+        const DEPTH32_STENCIL: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        // An input layout's names are pointed into: not copied here, and
+        // neither kind has one (both are drawn by mesh shaders).
+        if !self.inputs.is_empty() || self.samples.Count != 1 {
+            return None;
+        }
+        let first = self.targets.RTFormats[0];
+        let mut next = GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs: Vec::new(),
+            names: Vec::new(),
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+            described: OnceLock::new(),
+        };
+        match self.targets.NumRenderTargets {
+            6 if first == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB && self.depth_format == DEPTH32_STENCIL => {
+                next.targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+                next.targets.RTFormats[0] = first;
+                next.depth_format = DXGI_FORMAT_D16_UNORM;
+            }
+            0 if self.depth_format == DXGI_FORMAT_D16_UNORM
+                && self.rasterizer.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF =>
+            {
+                next.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+                next.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+            }
+            _ => return None,
+        }
+        Some(next)
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///

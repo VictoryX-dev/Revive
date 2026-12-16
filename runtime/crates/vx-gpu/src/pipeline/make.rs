@@ -89,6 +89,9 @@ pub(crate) struct Pending {
     /// A worker took it from that lane ([`Queue::pop_play`]) and has not
     /// counted it off yet ([`left_worker`]).
     play_taken: AtomicBool,
+    /// Foreseen from one drawn in an earlier run ([`Pending::foreseen`]): made
+    /// while the title is held at its menu.
+    foreseen: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -138,6 +141,7 @@ impl Pending {
             counts_for_hold: AtomicBool::new(false),
             play_listed: AtomicBool::new(false),
             play_taken: AtomicBool::new(false),
+            foreseen: AtomicBool::new(false),
             base: None,
             split: Mutex::new(None),
         }
@@ -163,9 +167,20 @@ impl Pending {
             counts_for_hold: AtomicBool::new(false),
             play_listed: AtomicBool::new(false),
             play_taken: AtomicBool::new(false),
+            foreseen: AtomicBool::new(false),
             base: Some(base.clone()),
             split: Mutex::new(None),
         }
+    }
+
+    /// The pipeline the title is likely to create with the same shaders once
+    /// it draws with this one ([`GraphicsState::foreseen`]).
+    pub(super) fn foreseen(&self) -> Option<Pending> {
+        if self.base.is_some() {
+            return None;
+        }
+        let next = self.graphics.as_deref()?.foreseen()?;
+        Some(Pending::new(self.shaders.clone(), Some(Arc::new(next))))
     }
 
     /// What identifies it across runs ([`key_of`]).
@@ -857,6 +872,7 @@ fn is_background_tier(p: &Pending, priority: u8) -> bool {
         || p.computes()
         || p.base.is_some()
         || p.world.load(Ordering::Relaxed)
+        || p.foreseen.load(Ordering::Relaxed)
         || keep_graphics_pipelines()
         || hold_all_pipelines()
         || !keep_drawn_pipelines_enabled()
@@ -886,6 +902,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(&p.key);
+            if warm_background() == WarmBackground::InPlay && !PLAY_ENDED.load(Ordering::Relaxed) {
+                DRAWN_NOW.lock().push(p.clone());
+            }
         }
     }
     if p.made.get().is_none() {
@@ -1907,13 +1926,22 @@ fn listed() {
         let mut hold_compute: Vec<Arc<Pending>> = Vec::new();
         let mut hold_graphics: Vec<Arc<Pending>> = Vec::new();
         let mut bg_batch: Vec<Arc<Pending>> = Vec::new();
+        // What the title may create next of those drawn before, and of the
+        // rest ([`Pending::foreseen`]).
+        let (mut foreseen, mut foreseen_undrawn): (Vec<Pending>, Vec<Pending>) = Default::default();
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
-            if in_play_bg && !p.computes() && drawn_before(p.key()) {
-                drawn_shaders.extend(p.shaders.iter().map(shader_id));
+            if in_play_bg && !p.computes() {
+                let drawn = drawn_before(p.key());
+                if drawn {
+                    drawn_shaders.extend(p.shaders.iter().map(shader_id));
+                }
+                if let Some(next) = p.foreseen() {
+                    if drawn { &mut foreseen } else { &mut foreseen_undrawn }.push(next);
+                }
             }
             // Fast-path Warm::Skip directly in `listed()` for unasked non-resident
             // graphics pipelines whose blob is already on disk per the manifest,
@@ -1958,6 +1986,16 @@ fn listed() {
             }
             p
         }));
+        // Only now: the list itself has some of them, and is handed on first.
+        let mut foreseen_held = 0u64;
+        for next in foreseen {
+            let p = shared(next);
+            if !drawn_before(p.key()) && !p.foreseen.swap(true, Ordering::Relaxed) {
+                hold_graphics.push(p);
+                foreseen_held += 1;
+            }
+        }
+        queued += foreseen_held;
         // Stream hold-tier pipelines (compute first, since compute PSOs take the
         // longest to compile) in chunks so D3D12 PSO workers start compiling after
         // ~1-2 s while shader translation overlaps on remaining chunks.
@@ -2009,6 +2047,7 @@ fn listed() {
             background_tier = bg_batch.len(),
             background_deferred = bg_deferred,
             quad_mask_variants = variants,
+            foreseen = foreseen_held,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
@@ -2016,7 +2055,8 @@ fn listed() {
         LISTED_QUEUED.store(true, Ordering::Relaxed);
         if in_play_bg {
             // This thread has nothing left to queue: it goes on as the lane's.
-            play_lane(&drawn_shaders);
+            let last: Vec<_> = foreseen_undrawn.into_iter().map(shared).filter(|p| !p.play_listed.swap(true, Ordering::Relaxed)).collect();
+            play_lane(&drawn_shaders, last);
         }
     });
     if let Err(e) = spawned {
@@ -2582,6 +2622,10 @@ fn left_worker(p: &Pending) {
 /// ([`take_handed`]).
 static PLAY_HANDED: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
 
+/// Graphics pipelines drawn for the first time in this run, for the lane to
+/// make what the title may create next of them ([`Pending::foreseen`]).
+static DRAWN_NOW: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
+
 /// The lane made in play has ended for this run ([`end_lane`]).
 static PLAY_ENDED: AtomicBool = AtomicBool::new(false);
 
@@ -2643,16 +2687,30 @@ fn play_order(jobs: &mut [Arc<Pending>], drawn_shaders: &FxHashSet<usize>) {
 /// left for it, in its order. Not among them: what `VICTORYX_SKIP_PIPELINES`
 /// leaves out, and (`struck`) what the driver's compiler crashed on once
 /// ([`strikes`]), which its first draw tries again rather than this lane.
+/// Ahead of them what is foreseen of those drawn since ([`DRAWN_NOW`]): the
+/// title may draw with it any moment.
 fn take_handed(drawn_shaders: &FxHashSet<usize>, struck: &FxHashSet<String>) -> Vec<Arc<Pending>> {
     let mut jobs = std::mem::take(&mut *PLAY_HANDED.lock());
-    jobs.retain(|p| {
-        left_for_play(p)
-            && !p.shaders.is_empty()
-            && super::skipped_shader(&p.shaders).is_none()
-            && !struck.contains(&p.key)
-    });
+    jobs.retain(|p| lane_takes(p, struck));
     play_order(&mut jobs, drawn_shaders);
-    jobs
+    let drawn = std::mem::take(&mut *DRAWN_NOW.lock());
+    let mut first: Vec<_> = drawn.iter().filter_map(|p| p.foreseen()).map(shared).collect();
+    // Not left out for being in the lane already: it stands far back there,
+    // and is taken once, wherever it is met first ([`left_for_play`]).
+    first.retain(|p| {
+        p.play_listed.store(true, Ordering::Relaxed);
+        lane_takes(p, struck)
+    });
+    first.append(&mut jobs);
+    first
+}
+
+/// Whether the lane made in play may make `p` ([`take_handed`]).
+fn lane_takes(p: &Pending, struck: &FxHashSet<String>) -> bool {
+    left_for_play(p)
+        && !p.shaders.is_empty()
+        && super::skipped_shader(&p.shaders).is_none()
+        && !struck.contains(&p.key)
 }
 
 /// How many workers the lane made in play has at once: a sixth of the
@@ -2727,7 +2785,10 @@ fn play_ends(compiler_crashes: u64, disk_free: Option<u64>) -> Option<&'static s
 ///
 /// What is left is made in a later run: the warm manifest names those that
 /// have a blob (`super::manifest`), and [`listed`] hands those on no more.
-fn play_lane(drawn_shaders: &FxHashSet<usize>) {
+///
+/// `last` is made after all the others: what is foreseen of the listed ones
+/// no draw asked for ([`Pending::foreseen`]).
+fn play_lane(drawn_shaders: &FxHashSet<usize>, mut last: Vec<Arc<Pending>>) {
     /// Between two looks at the lane: how soon it goes on after a pause.
     const TICK: Duration = Duration::from_millis(250);
     const IDLE_TICK: Duration = Duration::from_secs(1);
@@ -2758,6 +2819,9 @@ fn play_lane(drawn_shaders: &FxHashSet<usize>) {
     }
     let struck = strikes();
     let mut fresh = take_handed(drawn_shaders, &struck);
+    last.retain(|p| lane_takes(p, &struck));
+    play_order(&mut last, drawn_shaders);
+    fresh.append(&mut last);
     let mut of = fresh.len();
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let cap = play_workers_for(logical, STEADY_WORKERS.load(Ordering::Relaxed));
@@ -2829,6 +2893,7 @@ fn end_lane() {
     };
     drop(left);
     PLAY_HANDED.lock().clear();
+    DRAWN_NOW.lock().clear();
 }
 
 /// At the title's end (`super::save_pipeline_cache`), before the blobs'
