@@ -505,7 +505,7 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// 32 lower-case hex digits as 16 bytes; `None` for anything else.
-pub(super) fn hex16(text: &str) -> Option<[u8; 16]> {
+fn hex16(text: &str) -> Option<[u8; 16]> {
     let digits = text.as_bytes();
     if digits.len() != 32 {
         return None;
@@ -551,7 +551,6 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/blobs.rs", include_str!("blobs.rs")),
     ("pipeline/blobs/pack.rs", include_str!("blobs/pack.rs")),
     ("pipeline/created.rs", include_str!("created.rs")),
-    ("pipeline/drivermade.rs", include_str!("drivermade.rs")),
     ("pipeline/host.rs", include_str!("host.rs")),
     ("pipeline/make.rs", include_str!("make.rs")),
     ("pipeline/manifest.rs", include_str!("manifest.rs")),

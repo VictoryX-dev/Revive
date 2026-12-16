@@ -1093,7 +1093,6 @@ mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
-mod drivermade;
 mod make;
 pub(crate) use make::{lower_background_thread_priority, set_glass_safe};
 mod manifest;

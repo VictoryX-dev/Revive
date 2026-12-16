@@ -267,9 +267,7 @@ impl Pending {
             super::manifest::mode(),
             skip_manifest,
             expected.is_some(),
-            expected
-                .as_deref()
-                .is_some_and(|name| super::blobs::on_disk(name) && !super::drivermade::lacks_hex(name)),
+            expected.as_deref().is_some_and(super::blobs::on_disk),
         );
         let skip = decision == super::manifest::Warm::Skip;
         let warmed = warm_or_make(
@@ -1842,13 +1840,6 @@ fn listed() {
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
-        if warm_background() == WarmBackground::InPlay
-            && !crate::host::on_wine()
-            && crate::host::host().is_some_and(|h| h.is_amd())
-            && let Some(dir) = super::blobs::entries_dir()
-        {
-            super::drivermade::load(dir);
-        }
         let with_variant = super::created::quads();
         let [mut queued, mut variants, mut fast_skipped, mut bg_deferred] = [0u64; 4];
         let can_fast_skip = super::manifest::mode() == super::manifest::Mode::On
@@ -1880,7 +1871,7 @@ fn listed() {
                 && !keep_drawn_pipeline(p.key())
                 && p.asked.load(Ordering::Relaxed) == u64::MAX
                 && super::manifest::expected_bytes(p.key())
-                    .is_some_and(|name| super::blobs::on_disk_bytes(&name) && !super::drivermade::lacks(&name))
+                    .is_some_and(|name| super::blobs::on_disk_bytes(&name))
                 && p.skip_if_unqueued();
             if is_fast_skipped {
                 super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
@@ -2681,9 +2672,7 @@ fn play_ends(compiler_crashes: u64, disk_free: Option<u64>) -> Option<&'static s
 /// [`play_ends`] and at the title's end ([`end_play_lane`]).
 ///
 /// What is left is made in a later run: the warm manifest names those that
-/// have a blob (`super::manifest`), and [`listed`] hands those on no more. On
-/// AMD, whose blobs hold no code, only those the driver made for this program
-/// as well (`super::drivermade`).
+/// have a blob (`super::manifest`), and [`listed`] hands those on no more.
 fn play_lane(drawn_shaders: &FxHashSet<usize>) {
     /// Between two looks at the lane: how soon it goes on after a pause.
     const TICK: Duration = Duration::from_millis(250);
@@ -2765,10 +2754,10 @@ fn play_lane(drawn_shaders: &FxHashSet<usize>) {
         }
         if left == 0 && !all_made {
             all_made = true;
-            tracing::info!(done, driver_made = super::drivermade::count(), s, "pipelines in play: all made in the background");
+            tracing::info!(done, s, "pipelines in play: all made in the background");
         } else if !all_made && said.elapsed() >= SAY_EVERY && done != said_done {
             (said, said_done) = (Instant::now(), done);
-            tracing::info!(done, left, driver_made = super::drivermade::count(), s, paused_for_memory = low, "pipelines in play: made in the background so far");
+            tracing::info!(done, left, s, paused_for_memory = low, "pipelines in play: made in the background so far");
         }
         std::thread::sleep(if left == 0 { IDLE_TICK } else { TICK });
         fresh = take_handed(drawn_shaders, &struck);

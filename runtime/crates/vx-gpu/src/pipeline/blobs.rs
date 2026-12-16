@@ -331,7 +331,6 @@ pub(crate) fn save_created() {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
         None => {}
     }
-    super::drivermade::flush();
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -799,10 +798,7 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && kind != "compute" && !warm_from_blobs()
-        && store.is_some_and(|store| store.on_disk(name))
-        && !super::drivermade::lacks_hex(name)
-    {
+    if WARMING.get().0 && kind != "compute" && !warm_from_blobs() && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
@@ -820,7 +816,6 @@ fn pipeline_in<T>(
                     let driver = created.elapsed();
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
-                    super::drivermade::note(name, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -870,7 +865,6 @@ fn pipeline_in<T>(
     crate::host::drivercache::uncached_pipeline_created();
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
-    super::drivermade::note(name, driver);
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
@@ -1152,9 +1146,7 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && LAST_SAVE_WRITTEN.load(Relaxed) == written && !super::manifest::unsaved()
-        && !super::drivermade::unsaved()
-    {
+    if !super::created::waiting() && LAST_SAVE_WRITTEN.load(Relaxed) == written && !super::manifest::unsaved() {
         return;
     }
     LAST_SAVE_MS.store(now, Relaxed);
