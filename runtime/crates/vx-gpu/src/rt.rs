@@ -4575,14 +4575,35 @@ struct Header {
     descs: u64,
 }
 
-/// Whether per-frame top-level AS builds force `PREFER_FAST_BUILD` consistently in
-/// `header()` (prebuild, sizing, and build). Defaults to `true`; `VICTORYX_RT_TLAS_FAST_BUILD=0`
-/// restores verbatim title flags.
-fn tlas_fast_build() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("VICTORYX_RT_TLAS_FAST_BUILD")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+/// What the top level's builds prefer, consistently in `header()` (prebuild, sizing, and
+/// build).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopLevel {
+    /// The title's own flags.
+    Title,
+    /// `PREFER_FAST_BUILD`: it is built anew every frame.
+    FastBuild,
+    /// `PREFER_FAST_TRACE`: every ray of the frame goes through it. After
+    /// ByBogdy/victory-bogdy V2.4 (GPL-3.0-or-later), where it is the default.
+    FastTrace,
+}
+
+/// `VICTORYX_RT_TLAS_FAST_BUILD`: unset or `1` the fast build, `0` the title's flags, `trace`
+/// the fast trace.
+fn parse_top_level(value: Option<&str>) -> TopLevel {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false") => TopLevel::Title,
+        Some("trace") => TopLevel::FastTrace,
+        _ => TopLevel::FastBuild,
+    }
+}
+
+fn top_level() -> TopLevel {
+    static PREFERS: OnceLock<TopLevel> = OnceLock::new();
+    *PREFERS.get_or_init(|| {
+        let prefers = parse_top_level(std::env::var("VICTORYX_RT_TLAS_FAST_BUILD").ok().as_deref());
+        tracing::info!(?prefers, "ray tracing: the top level's builds (VICTORYX_RT_TLAS_FAST_BUILD=0|1|trace)");
+        prefers
     })
 }
 
@@ -4630,7 +4651,7 @@ fn effective_blas_flags(top: bool, flags: u32, fast_trace: bool) -> u32 {
 
 /// Parses the 6 raw dwords (24 bytes) of a D3D12 acceleration structure inputs header.
 #[inline]
-fn parse_header_words(w: [u32; 6], fast_trace: bool, tlas_fast: bool) -> Result<Header, Refusal> {
+fn parse_header_words(w: [u32; 6], fast_trace: bool, top_level: TopLevel) -> Result<Header, Refusal> {
     let (kind, raw_flags, count, layout) = (w[0], w[1], w[2], w[3]);
     let descs = u64::from(w[4]) | (u64::from(w[5]) << 32);
     if count > 0 && layout != 0 {
@@ -4638,17 +4659,18 @@ fn parse_header_words(w: [u32; 6], fast_trace: bool, tlas_fast: bool) -> Result<
     }
     let top = kind == 0;
     let mut flags = effective_blas_flags(top, raw_flags, fast_trace);
-    if top && tlas_fast {
+    if top && top_level != TopLevel::Title {
         // Per-frame TLAS is rebuilt from scratch every frame; `PREFER_FAST_BUILD` (0x08)
         // avoids expensive SAH/PLOC builds while keeping prebuild and build sizes matched.
-        flags = (flags & !(PREFER_FAST_TRACE | ALLOW_COMPACTION | 0x10)) | PREFER_FAST_BUILD;
+        let prefer = if top_level == TopLevel::FastTrace { PREFER_FAST_TRACE } else { PREFER_FAST_BUILD };
+        flags = (flags & !(PREFER_FAST_TRACE | PREFER_FAST_BUILD | ALLOW_COMPACTION | 0x10)) | prefer;
     }
     Ok(Header { top, flags, count, descs })
 }
 
 fn header(at: u64) -> Result<Header, Refusal> {
     let words = read::<[u32; 6]>(at).ok_or(Refusal::Unreadable)?;
-    parse_header_words(words, static_blas_fast_trace(), tlas_fast_build())
+    parse_header_words(words, static_blas_fast_trace(), top_level())
 }
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
@@ -9191,17 +9213,28 @@ mod rt_optimization_tests {
 
     #[test]
     fn parse_header_and_describe_words_match_expected_layout() {
-        let h = parse_header_words([1, PREFER_FAST_BUILD | ALLOW_COMPACTION, 4, 0, 0x1234, 0x1], true, true).unwrap();
+        let h = parse_header_words([1, PREFER_FAST_BUILD | ALLOW_COMPACTION, 4, 0, 0x1234, 0x1], true, TopLevel::FastBuild).unwrap();
         assert!(!h.top);
         assert_eq!(h.flags, PREFER_FAST_TRACE | ALLOW_COMPACTION);
         assert_eq!(h.count, 4);
         assert_eq!(h.descs, 0x1_0000_1234);
 
-        let ht = parse_header_words([0, PREFER_FAST_TRACE | ALLOW_COMPACTION, 128, 0, 0x2000, 0], true, true).unwrap();
+        let ht = parse_header_words([0, PREFER_FAST_TRACE | ALLOW_COMPACTION, 128, 0, 0x2000, 0], true, TopLevel::FastBuild).unwrap();
         assert!(ht.top);
         assert_eq!(ht.flags, PREFER_FAST_BUILD);
+        let words = [0, PREFER_FAST_BUILD | ALLOW_COMPACTION, 128, 0, 0x2000, 0];
+        assert_eq!(parse_header_words(words, false, TopLevel::FastTrace).unwrap().flags, PREFER_FAST_TRACE);
+        assert_eq!(parse_header_words(words, false, TopLevel::Title).unwrap().flags, PREFER_FAST_BUILD | ALLOW_COMPACTION);
+        for (value, prefers) in [
+            (None, TopLevel::FastBuild),
+            (Some("1"), TopLevel::FastBuild),
+            (Some(" off "), TopLevel::Title),
+            (Some("Trace"), TopLevel::FastTrace),
+        ] {
+            assert_eq!(parse_top_level(value), prefers, "{value:?}");
+        }
 
-        assert_eq!(parse_header_words([1, 0, 2, 1, 0x1000, 0], false, false).err(), Some(Refusal::Layout));
+        assert_eq!(parse_header_words([1, 0, 2, 1, 0x1000, 0], false, TopLevel::Title).err(), Some(Refusal::Layout));
 
         let w = [
             0, 1, 0x4000, 0, 53, 16, 302, 150, 0x8000, 0, 0xA000, 0, 0x8008, 0,
