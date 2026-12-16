@@ -49,6 +49,7 @@ use crate::affinity;
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+use super::split::{self, Step};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -91,6 +92,9 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// What its making took, where a draw or dispatch asked for it first
+    /// (`super::split`).
+    split: Mutex<Option<Box<split::Split>>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -135,6 +139,7 @@ impl Pending {
             play_listed: AtomicBool::new(false),
             play_taken: AtomicBool::new(false),
             base: None,
+            split: Mutex::new(None),
         }
     }
 
@@ -159,6 +164,7 @@ impl Pending {
             play_listed: AtomicBool::new(false),
             play_taken: AtomicBool::new(false),
             base: Some(base.clone()),
+            split: Mutex::new(None),
         }
     }
 
@@ -187,6 +193,7 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
+        let making = split::Making::begin();
         // The driver's compiler crashed on this pipeline before: never made,
         // without waking a worker. Ported from RedHex, from eikkapine/jaxe
         // amd 09023980 (issue #208: amdxc64.dll+0x861b9f).
@@ -320,6 +327,10 @@ impl Pending {
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
+            }
+            // Before it is seen made: the waiting thread reads it then.
+            if self.asked.load(Ordering::Relaxed) != u64::MAX {
+                *self.split.lock() = Some(Box::new(making.end()));
             }
             let _ = self.made.set(made);
         } else {
@@ -1154,6 +1165,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    if waited >= SPLIT_WAIT && !holding_input() {
+        say_split(p, started, waited, frame);
+    }
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -1198,6 +1212,46 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
 
 /// A wait for a pipeline long enough to be seen as a hitch.
 const LONG_WAIT: Duration = Duration::from_millis(250);
+
+/// A wait for a pipeline long enough to say where its time went ([`say_split`]).
+const SPLIT_WAIT: Duration = Duration::from_millis(50);
+
+/// Says where the time of a wait in play went: for the first 400.
+fn say_split(p: &Pending, started: Instant, waited: Duration, frame: u64) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if nth > 400 {
+        return;
+    }
+    let Some(split) = p.split.lock().as_deref().copied() else {
+        tracing::info!(ms = waited.as_millis() as u64, nth, frame, pso = %p.key(), "pipeline wait: no times of its making");
+        return;
+    };
+    let ms = |d: Duration| format!("{:.1}", d.as_secs_f64() * 1e3);
+    let (queued, under_way, woken) = split::around(&split, started, started + waited);
+    tracing::info!(
+        ms = %ms(waited),
+        before_it_began = %ms(queued),
+        under_way_already = %ms(under_way),
+        making = %ms(split.ended - split.began),
+        translate = %ms(split.of(Step::Translate)),
+        link = %ms(split.of(Step::Link)),
+        root = %ms(split.of(Step::Root)),
+        read = %ms(split.of(Step::Read)),
+        driver = %ms(split.of(Step::Driver)),
+        blob = %ms(split.of(Step::Blob)),
+        other = %ms(split.other()),
+        processor = %ms(split.processor),
+        woken_after = %ms(woken),
+        queued_others = waiting(),
+        warmed = p.warmed.load(Ordering::Relaxed),
+        world = p.world.load(Ordering::Relaxed),
+        nth,
+        frame,
+        pso = %p.key(),
+        "pipeline wait: where its time went"
+    );
+}
 
 /// Whether a wait of `waited` is said in the log ([`wait_for`]): a long one
 /// once the title has its input (while it is held at its menu every draw

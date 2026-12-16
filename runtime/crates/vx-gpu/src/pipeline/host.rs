@@ -880,12 +880,9 @@ impl HostPipeline {
             let original = picked[0];
             let stage_lean = bound[0].lean || bound[0].lists;
             if !original.replaced && !ms.container.is_empty() {
-                let linked = vx_shader::emit::link_mesh(
-                    &ms.container,
-                    &stage_dxils[0],
-                    &stage_dxils[1],
-                    stage_lean,
-                );
+                let linked = super::split::time(super::split::Step::Link, || {
+                    vx_shader::emit::link_mesh(&ms.container, &stage_dxils[0], &stage_dxils[1], stage_lean)
+                });
                 match linked {
                     Ok(None) => {}
                     Ok(Some(mut linked)) => {
@@ -898,7 +895,9 @@ impl HostPipeline {
                         let pixel = picked[1];
                         let ps_lean = bound[1].lean || bound[1].lists;
                         if !pixel.replaced && !ps.container.is_empty() {
-                            let mut compact = vx_shader::emit::link_pixel(&ps.container, masked, ps_lean)
+                            let mut compact = super::split::time(super::split::Step::Link, || {
+                                vx_shader::emit::link_pixel(&ps.container, masked, ps_lean)
+                            })
                                 .map_err(|e| tracing::warn!(?shaders, %e, "pixel signature link failed"))
                                 .ok()?;
                             let bytes = std::mem::take(&mut compact.dxil);
@@ -969,7 +968,10 @@ impl HostPipeline {
         // signature (larpcity/larp #2206 / Androtim/MiniXS #480, GPL-3.0-or-later) so
         // NVIDIA's DXCache cannot serve stale pre-upgrade entries. No-op on AMD/Intel/Wine.
         samplers.extend(super::samplers::sentinel(&places));
-        let (root, root_blob_arc) = match root_signature(&host.device, &params, &samplers, compute.is_some(), mesh.is_some()) {
+        let signed = super::split::time(super::split::Step::Root, || {
+            root_signature(&host.device, &params, &samplers, compute.is_some(), mesh.is_some())
+        });
+        let (root, root_blob_arc) = match signed {
             Ok(root) => root,
             Err(e) if retry_lean(can_reduce, &e) => {
                 tracing::warn!(error = %e, ?shaders, dwords, quad, "host root signature: retrying invalid layout without promotions");

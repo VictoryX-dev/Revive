@@ -421,9 +421,11 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     }
     let began = std::time::Instant::now();
     let mut made_here = false;
-    let t = cell.get_or_init(|| {
-        made_here = true;
-        init()
+    let t = split::time(split::Step::Translate, || {
+        cell.get_or_init(|| {
+            made_here = true;
+            init()
+        })
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
@@ -1098,6 +1100,7 @@ pub(crate) use make::{lower_background_thread_priority, set_glass_safe};
 mod manifest;
 pub(crate) use manifest::{PIPELINE_SOURCES, SHADER_DATA_SOURCES};
 pub(crate) mod samplers;
+mod split;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
