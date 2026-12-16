@@ -15317,10 +15317,54 @@ fn buffers() -> u32 {
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the swap chain presents on a queue of its own (`VICTORYX_PRESENT_QUEUE`, on unless
-/// `0`): [`Host::present_queue`].
+/// When the swap chain presents on a queue of its own (`VICTORYX_PRESENT_QUEUE`,
+/// [`Host::present_queue`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnQueue {
+    /// `0`: never.
+    Never,
+    /// `1`: always.
+    Always,
+    /// Unset: while frames are generated, whose pictures are shown from there
+    /// at even times. Without them every other present came late by most of a
+    /// frame and the next right behind it: over a street at 2560x1440 on an
+    /// RX 9070 XT the frame time changed by 23 ms from one frame to the next
+    /// (95th percentile, mean of 16 glides) against 9 ms on the graphics queue
+    /// (12), the 1 % low was 24 fps against 26 and the average the same.
+    WithFrameGeneration,
+}
+
+fn parse_own_queue(value: Option<&str>) -> OwnQueue {
+    match value.map(str::trim) {
+        Some("0") => OwnQueue::Never,
+        Some("1") => OwnQueue::Always,
+        _ => OwnQueue::WithFrameGeneration,
+    }
+}
+
+impl OwnQueue {
+    fn now(self, generating: bool) -> bool {
+        match self {
+            OwnQueue::Never => false,
+            OwnQueue::Always => true,
+            OwnQueue::WithFrameGeneration => generating,
+        }
+    }
+}
+
+fn own_queue_mode() -> OwnQueue {
+    static MODE: OnceLock<OwnQueue> = OnceLock::new();
+    *MODE.get_or_init(|| parse_own_queue(std::env::var("VICTORYX_PRESENT_QUEUE").ok().as_deref()))
+}
+
+/// Whether a queue of the swap chain's own is made at all.
 fn present_queue_wanted() -> bool {
-    std::env::var("VICTORYX_PRESENT_QUEUE").map_or(true, |v| v.trim() != "0")
+    own_queue_mode() != OwnQueue::Never
+}
+
+/// Whether the swap chain is to be on its own queue as frame generation is asked for now.
+fn apart_wanted() -> bool {
+    own_queue_mode().now(crate::dlssfg::asked_for())
 }
 
 /// Whether the swap chain in use was made on [`Host::present_queue`]: frame generation then
@@ -15385,7 +15429,8 @@ impl PresentQueue {
             Ok(p) => {
                 tracing::info!(
                     "swap chain: presents on a queue of its own (high priority), so that frame generation's pictures \
-                     reach the screen at their times (VICTORYX_PRESENT_QUEUE=0: on the graphics queue)"
+                     reach the screen at their times (VICTORYX_PRESENT_QUEUE=0: on the graphics queue); unset, only while \
+                     frames are generated"
                 );
                 Some(p)
             }
@@ -15572,6 +15617,42 @@ impl Host {
                 false
             }
         }
+    }
+
+    /// Lets the swap chain go when frame generation was turned on or off since it was made and
+    /// its queue is to be another one ([`apart_wanted`]): the caller makes it again, on that.
+    /// Not while frames are still generated, nor one of AMD's, Intel's or Streamline's proxies.
+    /// A window takes no second swap chain while the first lives, so one that something still
+    /// holds stays as it is, for the rest of the run.
+    fn follow_frame_generation(&self, presenter: &mut Option<Presenter>, frame: u64) {
+        static STAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let Some(p) = presenter.as_mut() else { return };
+        let apart = apart_wanted();
+        if apart == presents_apart()
+            || self.present_queue.is_none()
+            || p.fsr_proxy.is_some()
+            || crate::slfg::live()
+            || crate::dlssfg::generated_each() != 0
+            || STAYS.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        // As before a resize: nothing of ours still holds a back buffer.
+        settle_now(WHY_SYNC);
+        p.wait_ahead();
+        crate::dlssfg::before_resize();
+        self.present_queue_idle();
+        // SAFETY: no back buffer is held and every submission was waited for; the same size and
+        // format, which only succeeds where that is so.
+        let free = unsafe { p.swap_chain.ResizeBuffers(buffers(), p.width, p.height, p.format, swap_chain_flags()) };
+        let held = references(&p.swap_chain);
+        if free.is_err() || held != 1 {
+            STAYS.store(true, Ordering::Relaxed);
+            tracing::warn!(?free, held, frame, "swap chain: still in use, it stays on its queue for this run");
+            return;
+        }
+        tracing::info!(own_queue = apart, frame, "swap chain: made again on another queue, frame generation was turned on or off");
+        *presenter = None;
     }
 
     /// Waits until everything sent to the present queue has run (at most 2 s: a removed device
@@ -17073,6 +17154,7 @@ impl Host {
             }
             *presenter = None;
         }
+        self.follow_frame_generation(&mut presenter, frame);
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -17428,7 +17510,8 @@ impl Host {
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
             // Not Streamline's proxy: on the present queue, if there is one.
-            let own_queue = self.present_queue().unwrap_or(&self.queues[crate::queues::GRAPHICS]);
+            let apart = self.present_queue.is_some() && apart_wanted();
+            let own_queue = self.present_queue().filter(|_| apart).unwrap_or(&self.queues[crate::queues::GRAPHICS]);
             let graphics_queue = &self.queues[crate::queues::GRAPHICS];
             let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
@@ -17441,7 +17524,7 @@ impl Host {
                 }
                 Some(Err(e)) => {
                     crate::slfg::swap_chain_made(false, Some(&e));
-                    PRESENTS_APART.store(self.present_queue.is_some(), Ordering::Relaxed);
+                    PRESENTS_APART.store(apart, Ordering::Relaxed);
                     (
                         factory
                             .CreateSwapChainForHwnd(own_queue, hwnd, &desc, None, None)?
@@ -17455,7 +17538,7 @@ impl Host {
                         (chain, Some(proxy))
                     }
                     None => {
-                        PRESENTS_APART.store(self.present_queue.is_some(), Ordering::Relaxed);
+                        PRESENTS_APART.store(apart, Ordering::Relaxed);
                         (
                             factory
                                 .CreateSwapChainForHwnd(own_queue, hwnd, &desc, None, None)?
@@ -17488,7 +17571,12 @@ impl Host {
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
+            // Once for a window: a swap chain made again for it ([`Host::follow_frame_generation`])
+            // leaves it as the player has it since.
+            static PLACED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let placed = PLACED.swap(hwnd.0 as usize, Ordering::Relaxed) == hwnd.0 as usize;
             match display_mode.as_str() {
+                _ if placed => {}
                 "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
                     let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                         Some(hwnd),
@@ -17511,6 +17599,7 @@ impl Host {
                 height,
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
+                own_queue = presents_apart(),
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
@@ -21030,5 +21119,23 @@ mod mips_send_wave_tests {
         assert_eq!(check(&[refresh], 8, &plan), None);
         assert_eq!(check(&[refresh, exact], 8, &plan), Some((WHY_READ, Some(17))));
         assert_eq!(check(&[exact], 0, &plan), Some((WHY_READ, Some(17))));
+    }
+}
+
+#[cfg(test)]
+mod own_queue_tests {
+    use super::{OwnQueue, parse_own_queue};
+
+    #[test]
+    fn the_swap_chain_has_its_own_queue_while_frames_are_generated_unless_told() {
+        for value in [None, Some(""), Some("auto"), Some("yes")] {
+            assert_eq!(parse_own_queue(value), OwnQueue::WithFrameGeneration, "{value:?}");
+        }
+        assert_eq!(parse_own_queue(Some(" 0 ")), OwnQueue::Never);
+        assert_eq!(parse_own_queue(Some("1")), OwnQueue::Always);
+        for generating in [false, true] {
+            assert_eq!(OwnQueue::WithFrameGeneration.now(generating), generating);
+            assert!(!OwnQueue::Never.now(generating) && OwnQueue::Always.now(generating));
+        }
     }
 }

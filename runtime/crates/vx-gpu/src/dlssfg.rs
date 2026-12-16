@@ -364,6 +364,11 @@ fn wanted() -> (Generator, u32) {
 static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
 
+/// Whether frames are to be generated from the next present on.
+pub(crate) fn asked_for() -> bool {
+    wanted().1 != 0
+}
+
 /// The frames generated to each of the title's now (0: off).
 pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
