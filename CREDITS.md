@@ -135,6 +135,7 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - The vertex range check of CPU-expanded rectangle lists summed in 64 bits (82b5623).
   - An unordered access barrier on a depth texture holds its colour twin until the list is
     reset (c3a9cd2).
+  - 16-bit rectangle corners rounded to nearest even, NaN kept (735b23a).
 
 ## Projects larp builds on (as larp credits them)
 
