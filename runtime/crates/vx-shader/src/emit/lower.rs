@@ -3377,8 +3377,10 @@ pub fn amd_fast_fp_override() -> Option<bool> {
 /// cones) is active:
 /// - `Some(false)` forces it off on any adapter (A/B switch / rollback).
 /// - `Some(true)` forces it on (explicit opt-in / testing).
-/// - `None` (auto) enables it strictly on AMD RDNA 4 (`is_amd && is_rdna4`);
-///   RDNA 2/3 and non-AMD GPUs stay strictly IEEE-exact by default.
+/// - `None` (auto) leaves it off on every adapter: the console's programs
+///   compute with exact float rules, and fast-math (reassociation, reciprocals,
+///   contraction) changes results; the picture must stay the console's. jaxe
+///   (MrEikka/jaxe, GPL-3.0-or-later) never turns it on either.
 ///
 /// Ported from `VGLALALA/vodka-rdna` (`c9d5ed1f`, GPL-3.0-or-later).
 pub fn resolve_amd_fast_fp(
@@ -3388,12 +3390,15 @@ pub fn resolve_amd_fast_fp(
 ) -> bool {
     match override_env {
         Some(on) => on,
-        None => is_amd && is_rdna4,
+        None => {
+            let _ = (is_amd, is_rdna4);
+            false
+        }
     }
 }
 
 /// Whether selective RDNA 4 fast-FP is enabled for shader lowering/optimisation
-/// (`VICTORYX_AMD_FAST_FP=0|1`, defaulting ON on AMD RDNA 4 only).
+/// (`VICTORYX_AMD_FAST_FP=0|1`, off unless asked for).
 /// Ported from `VGLALALA/vodka-rdna` (`c9d5ed1f`, GPL-3.0-or-later).
 pub fn host_amd_fast_fp() -> bool {
     #[cfg(test)]
@@ -21294,8 +21299,8 @@ mod table_preshift_and_f16_tests {
             assert!(!rdna2_device(id), "{id:#x} should not be RDNA 2");
         }
 
-        // AMD fast-FP resolution: auto ON strictly for AMD RDNA 4, OFF for RDNA 2/3 & non-AMD.
-        assert!(resolve_amd_fast_fp(true, true, None));
+        // AMD fast-FP resolution: auto OFF on every adapter; only an explicit Some(true) turns it on.
+        assert!(!resolve_amd_fast_fp(true, true, None));
         assert!(!resolve_amd_fast_fp(true, false, None));
         assert!(!resolve_amd_fast_fp(false, false, None));
         assert!(!resolve_amd_fast_fp(false, true, None));

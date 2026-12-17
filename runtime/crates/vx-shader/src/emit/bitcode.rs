@@ -254,7 +254,7 @@ pub(crate) struct Module {
     /// Keep the non-uniform flag on `dx.op.createHandleFromHeap` intact on AMD hosts
     /// (`iceboerg00/larp-amd` `9fc9808c`, GPL-3.0-or-later).
     pub(crate) keep_non_uniform: bool,
-    /// Selective fast-FP mode (`VICTORYX_AMD_FAST_FP`, default ON on AMD RDNA 4):
+    /// Selective fast-FP mode (`VICTORYX_AMD_FAST_FP=1`; off unless asked for):
     /// emits LLVM `fast` (`0x1f`) on non-strict `f32` `Add`/`Sub`/`Mul` and enables
     /// non-strict `fmul + fadd -> FMad` contraction (`VGLALALA/vodka-rdna` `c9d5ed1f`,
     /// GPL-3.0-or-later).

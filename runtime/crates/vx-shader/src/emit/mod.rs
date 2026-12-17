@@ -297,11 +297,9 @@ pub fn amd_strict_fp() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `VICTORYX_SHADER_OPT`:
-/// - unset: every pass. On AMD hosts (`amd_strict_fp()`), `FAST_MUL_LEGACY` is
-///   left out and `FAST_FP` emits NaN/Inf-safe fast-math flags (`0x19`:
-///   `UnsafeAlgebra | nsz | arcp`, without `nnan`/`ninf`); `VICTORYX_AMD_FAST_FP=1`
-///   restores full `0x1f` + `FAST_MUL_LEGACY`, and `VICTORYX_AMD_FAST_FP=0`
-///   disables `FAST_FP`.
+/// - unset: every pass. On AMD hosts `FAST_FP` and `FAST_MUL_LEGACY` are left
+///   out (exact float math) unless `VICTORYX_AMD_FAST_FP=1`, which restores full
+///   `0x1f` + `FAST_MUL_LEGACY`.
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -346,11 +344,9 @@ pub fn shader_opt() -> u32 {
             match env_override {
                 Some(true) => passes |= bitcode::opt::FAST_FP | FAST_MUL_LEGACY,
                 Some(false) => {}
-                None if lower::host_is_amd() => {
-                    // Safe AMD Fast-FP (`0x19` via `amd_strict_fp()`): keep `FAST_FP`
-                    // on and strip `FAST_MUL_LEGACY` (`VGLALALA/vodka-rdna` `72a4ee1e`).
-                    passes = (passes | bitcode::opt::FAST_FP) & !FAST_MUL_LEGACY;
-                }
+                // Unasked, no fast-math on any card ([`bitcode::opt::ALL`] has
+                // neither bit): exact float rules, as the console computes.
+                // (Before: safe fast-FP `0x19` on AMD.)
                 None => {}
             }
             passes
@@ -2201,14 +2197,14 @@ mod no_live_quads_tests {
     }
 
     #[test]
-    fn amd_strict_fp_and_shader_opt_keep_safe_fast_fp_and_strip_legacy_mul() {
+    fn amd_shader_opt_is_exact_unless_fast_fp_is_asked_for() {
         let prev_amd = super::lower::TEST_HOST_AMD.replace(Some(true));
         let prev_fp = super::lower::TEST_AMD_FAST_FP.replace(None);
 
-        // AMD default: safe 0x19 FAST_FP on, FAST_MUL_LEGACY off.
+        // AMD default: exact, neither FAST_FP nor FAST_MUL_LEGACY.
         assert!(super::amd_strict_fp());
         let opts = super::shader_opt();
-        assert_ne!(opts & super::bitcode::opt::FAST_FP, 0);
+        assert_eq!(opts & super::bitcode::opt::FAST_FP, 0);
         assert_eq!(opts & super::FAST_MUL_LEGACY, 0);
 
         // AMD with explicit VICTORYX_AMD_FAST_FP=1: full 0x1f + FAST_MUL_LEGACY.
