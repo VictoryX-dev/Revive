@@ -82,6 +82,10 @@ fn output_name(desc: &DXGI_OUTPUT_DESC1) -> String {
 /// Ryzen desktop, so the first output is often the 400-nit panel and the
 /// dedicated card's display is never read.
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
+    // SAFETY: the factory, adapters and outputs are COM references owned by
+    // this block; each loop stops at the first error, every call borrows only
+    // those references, and `GetDesc1` returns a plain value copy, so no
+    // result outlives the interface that made it.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
         let pq = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
@@ -176,6 +180,10 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     } else {
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
     };
+    // SAFETY: `swap_chain` is a live `IDXGISwapChain3` reference lent by the
+    // caller for the chain being presented and `cs` is one of the DXGI
+    // colour-space constants; the call takes both by value and its HRESULT is
+    // checked before `HDR_ACTIVE` is set.
     let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
     HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
     if want_hdr {
