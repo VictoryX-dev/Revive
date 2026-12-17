@@ -388,6 +388,8 @@ pub(crate) struct Layer {
     /// the order they run (their number: behind all of them). Set by
     /// [`layers_before`].
     at: Option<usize>,
+    /// Among them, and ahead of every other ([`layer_with`]).
+    first: bool,
     /// Sent ahead: how it was sent, a submission of its own. Among the
     /// submission's lists, it is sent as they are.
     sent: Sending,
@@ -428,11 +430,12 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
             };
             let zones = OnList::default();
             zones.marks().stamps = Some(stamps);
-            Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
+            Layer { list: 0, zones, queue: 0, ahead: false, at: None, first: false, sent: Sending::default() }
         }
     };
     layer.zones.reset();
     (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
+    layer.first = false;
     layer.sent = Sending::default();
     marked(list, &layer.zones, key(name), None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
@@ -653,6 +656,20 @@ pub(crate) fn layers_before(run: usize, queue: usize) {
     });
 }
 
+/// `list`, one of the layer's own begun with `ahead` off, goes to `queue` in the call of its
+/// submission's lists, ahead of them all (`crate::host`'s `SentWith`).
+pub(crate) fn layer_with(list: &ID3D12GraphicsCommandList, queue: usize) {
+    if !on() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && !x.ahead) {
+            (layer.at, layer.queue, layer.first) = (Some(0), queue, true);
+        }
+    });
+}
+
 /// At the end of a submission's preparing on host queue `queue`, with
 /// `runs` title lists: the lists of the layer's own it recorded, those not
 /// placed yet behind every title list, in the order the queues run them
@@ -664,7 +681,7 @@ pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
     }
     layers_before(runs, queue);
     let mut layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
-    layers.sort_by_key(|l| (l.at.unwrap_or(0), !l.ahead));
+    layers.sort_by_key(|l| (l.at.unwrap_or(0), !l.ahead, !l.first));
     layers
 }
 
