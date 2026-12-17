@@ -46,7 +46,7 @@ To keep hosted Windows CI fast without sacrificing coverage:
 `.github/ci-exceptions.psd1` is the single source of truth for exceptions, printed in every job log and summary:
 
 - **Formatting (`FmtGated`):** `cargo fmt --check` fails CI for **vx-pe** and **vx-pipeline**. Other crates and the launcher report differing file counts without failing. Format a crate in its own commit, then add it to `FmtGated`.
-- **Clippy (`ClippyGated`):** Runs over `runtime/` with default and `--all-features`, failing on warnings in **vx-pe** and **vx-pipeline**. Other crates are reported, not gated.
+- **Clippy (`ClippyGated`):** Runs over `runtime/` with default and `--all-features`, failing on warnings in **vx-core**, **vx-formats**, **vx-pe**, **vx-pipeline** and **vx-tracy**. Other crates are reported, not gated.
 - **Quarantined tests (`Quarantine`):** Skipped by exact name only, never via `continue-on-error`. Currently empty.
 
 ### Tests that need a GPU

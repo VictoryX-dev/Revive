@@ -13,7 +13,7 @@
     # fails the build for these runtime packages (clean on the source revision).
     # The other packages and the launcher still have warnings: listed in the log, not gated, no lint is allowed
     # wholesale to make them pass.
-    ClippyGated = @('vx-pe', 'vx-pipeline')
+    ClippyGated = @('vx-core', 'vx-formats', 'vx-pe', 'vx-pipeline', 'vx-tracy')
 
     # Tests skipped by exact name. Kind:
     #   flaky          passes and fails on the same tree (order, timing, load)
