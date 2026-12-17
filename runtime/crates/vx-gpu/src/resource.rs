@@ -383,9 +383,10 @@ pub(crate) struct Twin {
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
-    /// [`twin_plane_resource`]) since they were made: what shaders write a
-    /// twin through. For the memory line ([`census`]): twins made with
-    /// their depth texture that nothing ever asked for.
+    /// [`uav_barrier_twin`], [`twin_plane_resource`]) since they were
+    /// made: what shaders write a twin through. For the memory line
+    /// ([`census`]): twins made with their depth texture that nothing ever
+    /// asked for.
     #[cfg(feature = "diagnostics")]
     asked: [std::sync::atomic::AtomicBool; 2],
 }
@@ -423,6 +424,25 @@ pub(crate) fn twin_resource<'a>(
     // SAFETY: as in `host_resource`: the twin lives as long as the host
     // copy, which a depth texture keeps until the title releases it.
     twin.as_ref().map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+}
+
+/// The twin of `this`, for an unordered access barrier on it, as a handle
+/// the list keeps ([`crate::host::HostList::holds_twin`]). The barrier names
+/// the twin's texture raw. Unlike a view, the barrier alone held nothing,
+/// so the title releasing the depth texture before the list ran freed the
+/// texture the barrier names.
+///
+/// Ported from MrEikka/jaxe c3a9cd2 (GPL-3.0-or-later).
+pub(crate) fn uav_barrier_twin(this: This) -> Option<std::sync::Arc<Twin>> {
+    if this.is_null() {
+        return None;
+    }
+    let (_, twin) = hosted_ref(this, true)?;
+    #[cfg(feature = "diagnostics")]
+    if let Some(t) = twin {
+        t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    twin.clone()
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture

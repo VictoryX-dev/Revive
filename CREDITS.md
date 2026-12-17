@@ -129,10 +129,12 @@ which licence. Nothing listed here is presented as ReVIve's own.
 - **Project:** jaxe, a fork of this runtime, https://git.gtahub.st/MrEikka/jaxe, by
   **MrEikka**; commit 22318a8.
 - **Licence:** GPL-3.0-or-later.
-- **What was taken** (each port says so in a comment; behaviour as the console's):
+- **What was taken** (each port says so in a comment):
   - "All remaining" mips or slices after a non-zero start clamped to the texture in depth
     twin copies (735b23a), and the same clamp in our layout tracking.
   - The vertex range check of CPU-expanded rectangle lists summed in 64 bits (82b5623).
+  - An unordered access barrier on a depth texture holds its colour twin until the list is
+    reset (c3a9cd2).
 
 ## Projects larp builds on (as larp credits them)
 
