@@ -139,6 +139,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - In the loader, address space held next to the game image for our hook pages (c3a9cd2).
   - Copies of title memory reserved in card memory in one atomic step, and the share of the
     budget they may fill as a switch (`VICTORYX_PLACE_LIMIT`).
+  - Copies placed by the use before a mid-game frame reset for 20 s after it
+    (`VICTORYX_PLACE_AT_RESET`).
 
 ## Projects larp builds on (as larp credits them)
 

@@ -452,6 +452,20 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
+    // For [`RESET_GRACE`] after a frame reset other than the first (the
+    // upscaler or its quality changed mid-game) the line is the target, by
+    // the use at the reset: the title makes its render-size set again while
+    // the old one is still being released, so the use is past the budget
+    // for seconds. Without this every copy made then went to PC memory and
+    // stayed there for the rest of the run (31-33 fps before the change, 19
+    // after). Ported from MrEikka/jaxe 22318a8 (GPL-3.0-or-later).
+    if let Some(at_reset) = after_reset() {
+        let may = reserve_placement(&PLACED_SINCE_RESET, f.used.min(at_reset), f.target(), bytes);
+        if may {
+            PLACED_SINCE.fetch_add(bytes, Relaxed);
+        }
+        return may;
+    }
     reserve_placement(&PLACED_SINCE, f.used, place_limit(&f, crate::host::uma_opt(), place_percent()), bytes)
 }
 
@@ -511,6 +525,58 @@ fn place_percent() -> Option<u64> {
 fn parse_place_percent(value: Option<&std::ffi::OsStr>) -> Option<u64> {
     let percent = value?.to_str()?.trim().trim_end_matches('%').trim().parse::<u64>().ok()?;
     (1..=100).contains(&percent).then_some(percent)
+}
+
+/// How long after a frame reset copies are placed by the use before it
+/// ([`frame_reset`]). Long enough for the title to release the old
+/// render-size set and make the new one, then the usual limit holds again.
+const RESET_GRACE: Duration = Duration::from_secs(20);
+/// The title's frame resets so far; the first is the start's.
+static RESETS: AtomicU64 = AtomicU64::new(0);
+/// When the last frame reset past the first was, and the use then.
+static GRACE: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+/// The bytes [`may_place`] allowed since the last frame reset, in its grace.
+static PLACED_SINCE_RESET: AtomicU64 = AtomicU64::new(0);
+
+/// The title's frame reset (`crate::dlss::resetting`). The first is the
+/// start's and changes nothing. After a later one, copies are placed up to
+/// the target by the use before it for [`RESET_GRACE`] ([`may_place`]), and
+/// then by the usual limit again. On unless `VICTORYX_PLACE_AT_RESET=0` (or
+/// `off`). Ported from MrEikka/jaxe 22318a8 (GPL-3.0-or-later).
+pub(crate) fn frame_reset() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let n = RESETS.fetch_add(1, Relaxed) + 1;
+    if n < 2 {
+        return;
+    }
+    if !crate::perf_flags::env_bool(&ON, "VICTORYX_PLACE_AT_RESET", "copies placed by the use before a frame reset") {
+        return;
+    }
+    let Some(f) = figures() else { return };
+    PLACED_SINCE_RESET.store(0, Relaxed);
+    *GRACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), f.used));
+    tracing::info!(
+        "card memory: frame reset {n} at a use of {} MB of a target of {} MB: for {} s copies of title memory are \
+         placed on the card up to the target",
+        f.used >> 20,
+        f.target() >> 20,
+        RESET_GRACE.as_secs()
+    );
+}
+
+/// The use at the last frame reset, while within [`RESET_GRACE`] of it.
+/// Before a second reset (every run that changes no setting) no lock is
+/// taken.
+fn after_reset() -> Option<u64> {
+    if RESETS.load(Relaxed) < 2 {
+        return None;
+    }
+    in_grace(*GRACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner), Instant::now())
+}
+
+/// The use at the reset of `grace` if `now` is within [`RESET_GRACE`] of it.
+fn in_grace(grace: Option<(Instant, u64)>, now: Instant) -> Option<u64> {
+    grace.and_then(|(at, used)| (now.saturating_duration_since(at) < RESET_GRACE).then_some(used))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -910,10 +976,11 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 mod tests {
     use super::{
         BudgetWindow, CARD_OVER_MOST, COPY_PACK_UNDER, Figures, LOWER_FRAMES, MOST_PRESSURE, Pressure, RAISE_FRAMES,
-        Sample, format_host_memory, host_memory_mb, packs_on, parse_place_percent, place_limit, reserve_for,
-        reserve_placement, share_decision, shares_by_need, uma_budget_cap, uma_figures,
+        RESET_GRACE, Sample, format_host_memory, host_memory_mb, in_grace, packs_on, parse_place_percent, place_limit,
+        reserve_for, reserve_placement, share_decision, shares_by_need, uma_budget_cap, uma_figures,
     };
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
 
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;
@@ -1121,6 +1188,32 @@ mod tests {
         assert_eq!(placed.load(Relaxed), 8);
         assert!(!reserve_placement(&placed, 25, 24, 0));
         assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn the_grace_after_a_frame_reset_ends_after_twenty_seconds() {
+        let at = Instant::now();
+        assert_eq!(in_grace(None, at), None);
+        assert_eq!(in_grace(Some((at, 7 * GB)), at), Some(7 * GB));
+        assert_eq!(in_grace(Some((at, 7 * GB)), at + RESET_GRACE - Duration::from_millis(1)), Some(7 * GB));
+        assert_eq!(in_grace(Some((at, 7 * GB)), at + RESET_GRACE), None);
+        // a clock read before the reset is still in it
+        assert_eq!(in_grace(Some((at + Duration::from_secs(1), GB)), at), Some(GB));
+    }
+
+    #[test]
+    fn in_the_grace_copies_fill_to_the_target_by_the_use_at_the_reset() {
+        // 16 GB card: target 15 GB, usual line 12.8 GB. At the reset 11 GB
+        // were in use; the old render-size set pushes the use to 15.5 GB.
+        let f = Figures { budget: 16 * GB, system: 16 * GB, used: 31 * GB / 2 };
+        let at_reset = 11 * GB;
+        let placed = AtomicU64::new(0);
+        // the usual line refuses everything
+        assert!(!reserve_placement(&placed, f.used, place_limit(&f, false, None), MB));
+        // the grace line takes up to 4 GB past the use at the reset
+        assert!(reserve_placement(&placed, f.used.min(at_reset), f.target(), 4 * GB - MB));
+        assert!(reserve_placement(&placed, f.used.min(at_reset), f.target(), MB));
+        assert!(!reserve_placement(&placed, f.used.min(at_reset), f.target(), 1));
     }
 
     #[test]

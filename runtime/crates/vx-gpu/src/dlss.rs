@@ -387,6 +387,7 @@ pub(crate) fn adjust_sampler_mip_bias(desc: D3D12_SAMPLER_DESC, native_bias: f32
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    crate::cardmem::frame_reset();
     MIP_BIAS_RATIO.clear();
     crate::rr::reset_guides(None);
     let asked = asked_for();
