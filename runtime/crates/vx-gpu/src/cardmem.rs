@@ -862,9 +862,10 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 mod tests {
     use super::{
         BudgetWindow, CARD_OVER_MOST, COPY_PACK_UNDER, Figures, LOWER_FRAMES, MOST_PRESSURE, Pressure, RAISE_FRAMES,
-        Sample, format_host_memory, host_memory_mb, packs_on, place_limit, reserve_for, share_decision,
-        shares_by_need, uma_budget_cap, uma_figures,
+        Sample, format_host_memory, host_memory_mb, packs_on, parse_alias_share_override, place_limit, reserve_for,
+        share_decision, shares_by_need, uma_budget_cap, uma_figures,
     };
+    use std::ffi::OsStr;
 
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;
@@ -1073,5 +1074,37 @@ mod tests {
         assert_eq!(why(None, false, Some(gib(12)), true), Some("the card's budget is under 16 GB"));
         assert_eq!(why(None, false, Some(gib(12)), false), None);
         assert_eq!(why(Some(false), true, Some(gib(8)), true), None);
+    }
+
+    #[test]
+    fn alias_share_override_takes_the_switch_words_whatever_their_case_and_padding() {
+        let parse = |v: &str| parse_alias_share_override(Some(OsStr::new(v)));
+        for v in ["1", "true", "TRUE", "On", " yes ", "yes\r\n", " 1 "] {
+            assert_eq!(parse(v), Some(true), "{v:?} should turn sharing on");
+        }
+        for v in ["0", "false", "FALSE", "off", "No", " 0 ", "0\r", " off "] {
+            assert_eq!(parse(v), Some(false), "{v:?} should turn sharing off");
+        }
+    }
+
+    #[test]
+    fn alias_share_override_ignores_unset_empty_and_other_values() {
+        assert_eq!(parse_alias_share_override(None), None);
+        for v in ["", "   ", "2", "00", "online", "yes no", "\"1\""] {
+            assert_eq!(
+                parse_alias_share_override(Some(OsStr::new(v))),
+                None,
+                "{v:?} should not be an override"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alias_share_override_ignores_a_value_that_is_not_utf16_text() {
+        use std::os::windows::ffi::OsStringExt;
+        // `on` with a lone surrogate in it.
+        let value = std::ffi::OsString::from_wide(&[0x6F, 0xD800, 0x6E]);
+        assert_eq!(parse_alias_share_override(Some(&value)), None);
     }
 }
