@@ -539,13 +539,12 @@ fn scan_stores(program: &vx_shader::NativeProgram) -> (bool, bool, bool) {
                     img_store = true;
                 }
             }
-            Encoding::Sop1 => {
+            Encoding::Sop1
                 if (!buf_store || !addr_store)
-                    && name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"))
-                {
-                    buf_store = true;
-                    addr_store = true;
-                }
+                    && name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) =>
+            {
+                buf_store = true;
+                addr_store = true;
             }
             _ => {}
         }
