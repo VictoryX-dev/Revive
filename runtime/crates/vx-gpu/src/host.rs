@@ -570,6 +570,28 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
     })
 }
 
+/// What a queue's clock of `hz` ticks a second reads at `now` of the CPU's clock (`cpu_hz`), when it read `card` at
+/// `then`.
+fn clock_now(card: u64, then: u64, now: u64, hz: u64, cpu_hz: u64) -> u64 {
+    let since = u128::from(now.saturating_sub(then)) * u128::from(hz) / u128::from(cpu_hz.max(1));
+    card + since as u64
+}
+
+#[cfg(test)]
+mod clock_now_tests {
+    use super::clock_now;
+
+    #[test]
+    fn a_queues_clock_runs_on_from_an_old_reading() {
+        // 10 MHz on the CPU, 100 MHz on the card: 5 ms later.
+        assert_eq!(clock_now(1_000, 20_000, 70_000, 100_000_000, 10_000_000), 501_000);
+        assert_eq!(clock_now(1_000, 20_000, 20_000, 100_000_000, 10_000_000), 1_000);
+        // A reading from after `now`, and clocks that ran for a month.
+        assert_eq!(clock_now(1_000, 20_001, 20_000, 100_000_000, 10_000_000), 1_000);
+        assert_eq!(clock_now(0, 0, 25_920_000_000_000, 100_000_000, 10_000_000), 259_200_000_000_000);
+    }
+}
+
 #[cfg(test)]
 mod copy_runs_tests {
     use super::*;
@@ -10569,13 +10591,19 @@ impl Host {
     }
 
     /// What host queue `queue`'s clock reads now, the clock its lists'
-    /// timestamps are taken from, and its ticks a second.
+    /// timestamps are taken from, and its ticks a second. The pair of clocks
+    /// the host gives may be some milliseconds old: what the CPU's clock has
+    /// run since is added.
     pub(crate) fn queue_clock(&self, queue: usize) -> Option<(u64, u64)> {
         let (mut card, mut ours) = (0, 0);
         // SAFETY: plain queries of our queue.
         unsafe {
             self.queues[queue].GetClockCalibration(&mut card, &mut ours).ok()?;
-            Some((card, self.queues[queue].GetTimestampFrequency().ok()?))
+            let hz = self.queues[queue].GetTimestampFrequency().ok()?;
+            let (mut now, mut cpu_hz) = (0i64, 0i64);
+            windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut now);
+            windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut cpu_hz);
+            Some((clock_now(card, ours, now as u64, hz, cpu_hz as u64), hz))
         }
     }
 

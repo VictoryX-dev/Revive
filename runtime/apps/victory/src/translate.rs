@@ -198,6 +198,15 @@ pub fn run(
     vx_shader::emit::set_host_uses_native_f16(
         vx_shader::emit::host_native_f16_override() == Some(true),
     );
+    // `VICTORYX_TRANSLATE_AS=rdna4`: as the runtime does on an AMD RX 9000 card, so that what a
+    // card of that kind gets can be looked at offline (`--list` with `VICTORYX_EMIT_DUMP`).
+    let as_rdna4 = std::env::var("VICTORYX_TRANSLATE_AS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("rdna4"));
+    if as_rdna4 {
+        vx_shader::emit::set_host_max_wave(64);
+        vx_shader::emit::set_host_amd(true);
+        vx_shader::emit::set_host_amd_rdna4(true);
+        vx_shader::emit::set_host_uses_native_f16(vx_shader::emit::host_native_f16_override() != Some(false));
+    }
     // Point samples are loads only when the switch says `1`: the host's own default (under
     // Wine on NVIDIA) needs the device, which only `--pipelines` makes (and it decides again).
     let said = vx_core::switch::word(
