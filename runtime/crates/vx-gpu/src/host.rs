@@ -3715,6 +3715,35 @@ fn record_plane_pass(
     }
 }
 
+/// The subresources of a depth plane of `mips` by `slices` that a twin
+/// copy of `sub` (a barrier's range, as the title gave it) names: one
+/// index, every index for `u32::MAX`, or each mip and slice of a range.
+/// The title gives "all that remain" as a count of `u32::MAX` after a
+/// non-zero first mip or slice (`[1, u32::MAX, ..]`). Release builds do
+/// not check overflow, so the plain sum wrapped to a small end and the
+/// copy named nothing, leaving the twin with stale depth. The end is
+/// therefore clamped to the shape instead of added past it. An index or
+/// range outside the shape names nothing.
+///
+/// Ported from MrEikka/jaxe 735b23a (GPL-3.0-or-later).
+fn twin_copy_indices(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
+    let Some(count) = mips.checked_mul(slices) else {
+        return Vec::new();
+    };
+    if sub[1] == 0 {
+        return match sub[0] {
+            u32::MAX => (0..count).collect(),
+            index if index < count => vec![index],
+            _ => Vec::new(),
+        };
+    }
+    let mip_end = sub[0].saturating_add(sub[1]).min(mips);
+    let slice_end = sub[2].saturating_add(sub[3]).min(slices);
+    (sub[2]..slice_end)
+        .flat_map(|slice| (sub[0]..mip_end).map(move |mip| mip + slice * mips))
+        .collect()
+}
+
 /// Records into `list` the copy of the subresources `sub` (a barrier's
 /// range) of depth texture `depth` into its colour twin (`colour`) or of
 /// the twin's into the depth texture, each side where a copy may read or
@@ -3759,14 +3788,16 @@ fn record_twin_copy(
         unsafe {
             if whole {
                 list.CopyResource(to, from);
-            } else if sub[1] == 0 {
-                list.CopyTextureRegion(&subresource(to, sub[0]), 0, 0, 0, &subresource(from, sub[0]), None);
             } else {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        let index = mip + slice * mips;
-                        list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
-                    }
+                for index in twin_copy_indices(sub, mips, slices) {
+                    list.CopyTextureRegion(
+                        &subresource(to, index),
+                        0,
+                        0,
+                        0,
+                        &subresource(from, index),
+                        None,
+                    );
                 }
             }
         }
@@ -3810,6 +3841,74 @@ fn record_twin_copy(
             list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
         }
         list.ResourceBarrier(&[transition(through, source, common)]);
+    }
+}
+
+/// Ported from MrEikka/jaxe 735b23a (GPL-3.0-or-later).
+#[cfg(test)]
+mod twin_copy_indices_tests {
+    use super::twin_copy_indices;
+
+    /// What the copy named before the range was clamped, for a range whose
+    /// sums do not overflow.
+    fn unclamped(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
+        let mut indices = Vec::new();
+        for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
+            for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                indices.push(mip + slice * mips);
+            }
+        }
+        indices
+    }
+
+    #[test]
+    fn a_range_inside_the_shape_names_what_it_named_before() {
+        for sub in [
+            [0, 1, 0, 1, 0, 1],
+            [1, 2, 0, 3, 0, 1],
+            [0, 4, 2, 1, 0, 1],
+            [2, 5, 1, 9, 0, 1],
+        ] {
+            assert_eq!(
+                twin_copy_indices(sub, 4, 3),
+                unclamped(sub, 4, 3),
+                "{sub:?}"
+            );
+        }
+        assert_eq!(twin_copy_indices([1, 2, 1, 2, 0, 1], 4, 3), [5, 6, 9, 10]);
+    }
+
+    #[test]
+    fn all_that_remain_after_a_first_mip_or_slice_is_clamped_to_the_shape() {
+        // The range the title sends (see the barriers tests): from mip 1,
+        // all that remain, of slice 0.
+        assert_eq!(
+            twin_copy_indices([1, u32::MAX, 0, 1, 0, 1], 4, 3),
+            [1, 2, 3]
+        );
+        assert_eq!(twin_copy_indices([0, 1, 1, u32::MAX, 0, 1], 4, 3), [4, 8]);
+        assert_eq!(
+            twin_copy_indices([3, u32::MAX, 2, u32::MAX, 0, 1], 4, 3),
+            [11]
+        );
+    }
+
+    #[test]
+    fn an_index_names_itself_inside_the_shape_and_none_outside_it() {
+        assert_eq!(twin_copy_indices([11, 0, 0, 0, 0, 0], 4, 3), [11]);
+        assert!(twin_copy_indices([12, 0, 0, 0, 0, 0], 4, 3).is_empty());
+        assert_eq!(
+            twin_copy_indices([u32::MAX, 0, 0, 0, 0, 0], 2, 2),
+            [0, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn a_range_starting_past_the_shape_or_of_no_slices_names_none() {
+        assert!(twin_copy_indices([4, 1, 0, 1, 0, 1], 4, 3).is_empty());
+        assert!(twin_copy_indices([0, 1, 3, 1, 0, 1], 4, 3).is_empty());
+        assert!(twin_copy_indices([0, 1, 0, 0, 0, 1], 4, 3).is_empty());
+        assert!(twin_copy_indices([0, 1, 0, 1, 0, 1], u32::MAX, u32::MAX).is_empty());
     }
 }
 
@@ -20234,9 +20333,12 @@ fn resolve_layouts_now_sourced(
                 *slot = (layout, true);
             }
         } else {
-            for plane in sub[4]..(sub[4] + sub[5].max(1)).min(planes) {
-                for slice in sub[2]..(sub[2] + sub[3].max(1)).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+            // A count may be `u32::MAX` ("all that remain") after a non-zero
+            // start: a plain sum wraps in release builds and names nothing,
+            // so each end is clamped as `twin_copy_indices` clamps it.
+            for plane in sub[4]..sub[4].saturating_add(sub[5].max(1)).min(planes) {
+                for slice in sub[2]..sub[2].saturating_add(sub[3].max(1)).min(slices) {
+                    for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
                         let idx = (mip + slice * mips + plane * mips * slices) as usize;
                         if let Some(slot) = each.get_mut(idx) {
                             *slot = (layout, true);
@@ -20312,6 +20414,32 @@ fn resolve_layouts_for_read_copy(
             .collect()
     } else {
         all.map(|layout| vec![(crate::barriers::WHOLE, layout)])
+    }
+}
+
+#[cfg(test)]
+mod layouts_now_sourced_tests {
+    use super::resolve_layouts_now_sourced;
+
+    /// "All that remain" from mip 1 (the range the title sends) moves mips
+    /// 1 to 3 of slice 0, not nothing as the wrapped sum did.
+    #[test]
+    fn all_that_remain_after_a_first_mip_is_clamped_to_the_shape() {
+        let (before, after) = (7, 9);
+        let resolved = resolve_layouts_now_sourced(
+            [4, 3, 1],
+            &[(crate::barriers::WHOLE, before)],
+            &[([1, u32::MAX, 0, 1, 0, 1], after)],
+        );
+        assert_eq!(resolved.len(), 12);
+        for (i, &(sub, layout, in_list)) in resolved.iter().enumerate() {
+            assert_eq!(sub, [i as u32, 0, 0, 0, 0, 0]);
+            if (1..4).contains(&i) {
+                assert_eq!((layout, in_list), (after, true), "{i}");
+            } else {
+                assert_eq!((layout, in_list), (before, false), "{i}");
+            }
+        }
     }
 }
 

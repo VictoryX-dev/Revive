@@ -1995,9 +1995,15 @@ impl HostTexture {
                 *l = layout;
             }
         } else {
-            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+            // A count may be `u32::MAX` ("all that remain") after a non-zero
+            // first mip, slice or plane. A plain sum wraps in release builds
+            // and the range names nothing, so the layouts kept here would go
+            // stale and later barriers would start from the wrong layout.
+            // Clamped as jaxe clamps its twin copies (MrEikka/jaxe 735b23a,
+            // GPL-3.0-or-later).
+            for plane in sub[4]..sub[4].saturating_add(sub[5]).min(planes) {
+                for slice in sub[2]..sub[2].saturating_add(sub[3]).min(slices) {
+                    for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
                         layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
                     }
                 }

@@ -124,6 +124,15 @@ which licence. Nothing listed here is presented as ReVIve's own.
     (`retype_float_phis`; a join that takes a signalling-NaN constant or is read as an
     integer stays `i32`).
 
+## Fixes from jaxe
+
+- **Project:** jaxe, a fork of this runtime, https://git.gtahub.st/MrEikka/jaxe, by
+  **MrEikka**; commit 22318a8.
+- **Licence:** GPL-3.0-or-later.
+- **What was taken** (each port says so in a comment; behaviour as the console's):
+  - "All remaining" mips or slices after a non-zero start clamped to the texture in depth
+    twin copies (735b23a), and the same clamp in our layout tracking.
+
 ## Projects larp builds on (as larp credits them)
 
 | Project | Licence | What |
