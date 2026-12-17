@@ -81,6 +81,10 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     };
     // A DLL indexes its TLS properly; only an exe assumes index 0.
     if !loaded.info.is_dll() {
+        // Room for our hook pages, held before anything else takes the
+        // address space around the image (ported from MrEikka/jaxe
+        // c3a9cd2, GPL-3.0-or-later).
+        crate::tls::reserve_near(loaded.base(), loaded.info.size_of_image as usize);
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }

@@ -136,6 +136,7 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - An unordered access barrier on a depth texture holds its colour twin until the list is
     reset (c3a9cd2).
   - 16-bit rectangle corners rounded to nearest even, NaN kept (735b23a).
+  - In the loader, address space held next to the game image for our hook pages (c3a9cd2).
 
 ## Projects larp builds on (as larp credits them)
 
