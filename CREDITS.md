@@ -137,6 +137,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     reset (c3a9cd2).
   - 16-bit rectangle corners rounded to nearest even, NaN kept (735b23a).
   - In the loader, address space held next to the game image for our hook pages (c3a9cd2).
+  - Copies of title memory reserved in card memory in one atomic step, and the share of the
+    budget they may fill as a switch (`VICTORYX_PLACE_LIMIT`).
 
 ## Projects larp builds on (as larp credits them)
 

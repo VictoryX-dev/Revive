@@ -445,24 +445,72 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
+/// under four fifths of the budget (`VICTORYX_PLACE_LIMIT` may say another
+/// share, [`place_limit`]). Copies are made as the world loads, before its
+/// textures and targets are on the card: the rest is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= place_limit(&f, crate::host::uma_opt());
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    reserve_placement(&PLACED_SINCE, f.used, place_limit(&f, crate::host::uma_opt(), place_percent()), bytes)
+}
+
+/// Takes `bytes` of the room under `limit` past `used` and what `placed`
+/// holds, in one step: two threads that test and then add apart can both
+/// take the last of it. Ported from MrEikka/jaxe 22318a8 (GPL-3.0-or-later).
+fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
+    placed
+        .fetch_update(Relaxed, Relaxed, |current| {
+            let next = current.checked_add(bytes)?;
+            (next <= limit.checked_sub(used)?).then_some(next)
+        })
+        .is_ok()
 }
 
 /// What the use may come to by placing copies in the card's memory: on an
-/// AMD APU the target, elsewhere four fifths of the budget. The UMA arm is
-/// ported from neon-agi/tequila 3b383a4 (GPL-3.0-or-later).
-fn place_limit(f: &Figures, uma: bool) -> u64 {
-    if uma { f.target() } else { f.budget / 10 * 8 }
+/// AMD APU the target; elsewhere four fifths of the budget, or `percent` of
+/// it (`VICTORYX_PLACE_LIMIT`) held to the target. The UMA arm is ported
+/// from neon-agi/tequila 3b383a4 (GPL-3.0-or-later); the share and the hold
+/// to the target from MrEikka/jaxe 22318a8 (GPL-3.0-or-later), which places
+/// up to nine tenths on budgets of 9 GiB or more.
+fn place_limit(f: &Figures, uma: bool, percent: Option<u64>) -> u64 {
+    match percent {
+        _ if uma => f.target(),
+        // Unset: exactly the limit as it was, in whole tenths.
+        None => f.budget / 10 * 8,
+        Some(percent) => f.target().min((u128::from(f.budget) * u128::from(percent) / 100) as u64),
+    }
+}
+
+/// `VICTORYX_PLACE_LIMIT`: the percent of the budget copies of title
+/// memory may fill the card to, 1 to 100 (held to the target); unset or
+/// any other value, four fifths. More keeps more copies on the card, where
+/// it reads them without crossing the bus, but leaves less room for the
+/// textures and targets made later: past the budget the system moves memory
+/// out, a stall of many frames (jaxe keeps four fifths under 9 GiB for
+/// that). Read once.
+fn place_percent() -> Option<u64> {
+    static PERCENT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        let raw = std::env::var_os("VICTORYX_PLACE_LIMIT");
+        let percent = parse_place_percent(raw.as_deref());
+        match (percent, raw) {
+            (Some(p), _) => tracing::info!(
+                "card memory: copies of title memory placed up to {p}% of the budget (VICTORYX_PLACE_LIMIT)"
+            ),
+            (None, Some(raw)) if !raw.to_string_lossy().trim().is_empty() => {
+                tracing::warn!("VICTORYX_PLACE_LIMIT: {raw:?} is not a percent from 1 to 100; four fifths");
+            }
+            (None, _) => {}
+        }
+        percent
+    })
+}
+
+/// A percent from 1 to 100, a trailing `%` allowed; `None` for anything else.
+fn parse_place_percent(value: Option<&std::ffi::OsStr>) -> Option<u64> {
+    let percent = value?.to_str()?.trim().trim_end_matches('%').trim().parse::<u64>().ok()?;
+    (1..=100).contains(&percent).then_some(percent)
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -862,9 +910,10 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 mod tests {
     use super::{
         BudgetWindow, CARD_OVER_MOST, COPY_PACK_UNDER, Figures, LOWER_FRAMES, MOST_PRESSURE, Pressure, RAISE_FRAMES,
-        Sample, format_host_memory, host_memory_mb, packs_on, place_limit, reserve_for, share_decision,
-        shares_by_need, uma_budget_cap, uma_figures,
+        Sample, format_host_memory, host_memory_mb, packs_on, parse_place_percent, place_limit, reserve_for,
+        reserve_placement, share_decision, shares_by_need, uma_budget_cap, uma_figures,
     };
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;
@@ -1015,12 +1064,74 @@ mod tests {
     #[test]
     fn the_placement_limit_is_the_target_on_an_apu_and_four_fifths_elsewhere() {
         let f = Figures { budget: 16 * GB, system: 16 * GB, used: 0 };
-        assert_eq!(place_limit(&f, true), 15 * GB);
+        assert_eq!(place_limit(&f, true, None), 15 * GB);
         // not UMA: today's limit, four fifths of the budget in whole tenths
-        assert_eq!(place_limit(&f, false), 16 * GB / 10 * 8);
+        assert_eq!(place_limit(&f, false, None), 16 * GB / 10 * 8);
         let small = Figures { budget: 3 * GB + 7, system: 4 * GB, used: GB };
-        assert_eq!(place_limit(&small, true), small.target());
-        assert_eq!(place_limit(&small, false), (3 * GB + 7) / 10 * 8);
+        assert_eq!(place_limit(&small, true, None), small.target());
+        assert_eq!(place_limit(&small, false, None), (3 * GB + 7) / 10 * 8);
+    }
+
+    #[test]
+    fn an_asked_placement_share_is_held_to_the_target_and_leaves_an_apu_alone() {
+        let f = Figures { budget: 16 * GB, system: 16 * GB, used: 0 };
+        // jaxe's nine tenths
+        assert_eq!(place_limit(&f, false, Some(90)), 16 * GB * 9 / 10);
+        assert_eq!(place_limit(&f, false, Some(50)), 8 * GB);
+        // past the target (15 of 16 GB) it is the target
+        assert_eq!(place_limit(&f, false, Some(100)), f.target());
+        assert_eq!(place_limit(&f, false, Some(95)), f.target());
+        assert_eq!(place_limit(&f, true, Some(50)), f.target());
+        // no figure overflows
+        let huge = Figures { budget: u64::MAX, system: u64::MAX, used: 0 };
+        assert_eq!(place_limit(&huge, false, Some(100)), huge.target());
+    }
+
+    #[test]
+    fn the_placement_share_reads_a_percent_from_1_to_100() {
+        use std::ffi::OsStr;
+        let read = |s: &str| parse_place_percent(Some(OsStr::new(s)));
+        assert_eq!(parse_place_percent(None), None);
+        assert_eq!(read("90"), Some(90));
+        assert_eq!(read(" 85% "), Some(85));
+        assert_eq!(read("1"), Some(1));
+        assert_eq!(read("100"), Some(100));
+        for bad in ["", "0", "101", "-5", "0.9", "ninety"] {
+            assert_eq!(read(bad), None, "{bad:?}");
+        }
+    }
+
+    /// Ported from MrEikka/jaxe 22318a8 (GPL-3.0-or-later).
+    #[test]
+    fn only_one_racing_request_can_take_the_last_bytes() {
+        let placed = AtomicU64::new(0);
+        let barrier = std::sync::Barrier::new(8);
+        let winners = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        reserve_placement(&placed, 16, 24, 8)
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| usize::from(w.join().unwrap())).sum::<usize>()
+        });
+        assert_eq!(winners, 1);
+        assert_eq!(placed.load(Relaxed), 8);
+        assert!(!reserve_placement(&placed, 25, 24, 0));
+        assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn a_placement_is_taken_exactly_up_to_the_limit() {
+        // the same line as the test-then-add it replaced: used + placed + bytes <= limit
+        let placed = AtomicU64::new(0);
+        assert!(reserve_placement(&placed, 10, 30, 12));
+        assert!(reserve_placement(&placed, 10, 30, 8));
+        assert!(!reserve_placement(&placed, 10, 30, 1));
+        assert_eq!(placed.load(Relaxed), 20);
+        assert!(reserve_placement(&placed, 10, 30, 0));
     }
 
     #[test]
