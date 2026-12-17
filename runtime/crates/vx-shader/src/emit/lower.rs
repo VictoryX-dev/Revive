@@ -2930,6 +2930,49 @@ pub fn host_amd_rdna4() -> bool {
     HOST_AMD_RDNA4.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: override [`mesh_wave32_asked`] on this thread (`None`: as set).
+    pub(crate) static TEST_MESH_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `VICTORYX_MESH_WAVE32` is `1` (also `on`, `true` or `yes`): mesh programs that ran
+/// in waves of 32 on the console declare SM 6.6 `[WaveSize(32)]` on an AMD RDNA 4 card
+/// ([`mesh_wave_size`]). Off when unset. Part of the shader cache's key (`crate::SWITCHES`).
+pub fn mesh_wave32_asked() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_WAVE32.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var_os("VICTORYX_MESH_WAVE32").is_some_and(|v| {
+            matches!(
+                v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        })
+    })
+}
+
+/// The wave size a mesh program declares: none, as before, unless [`mesh_wave32_asked`] on an
+/// RDNA 4 card ([`host_amd_rdna4`]), where a program the console ran in waves of 32 declares
+/// 32. AMD's RDNA 4 compiler makes an undeclared mesh shader run in waves of 64, which leaves
+/// mesh pipelines with much shared memory and many registers at few waves per SIMD (jaxe
+/// measured about 75% occupancy, above 93% with the size declared). With it the host's wave
+/// is the console's, and the mesh code reads no other lane, so it computes the same.
+/// Past the letter of DXIL: Microsoft's validator (SDK 10.0.26100) allows `WaveSize` only on
+/// compute and node shaders. The container's own hash (`super::container`) lets it through,
+/// and AMD's driver takes it (jaxe ships it on RDNA cards), which is why it is a switch.
+/// Ported from MrEikka/jaxe 22318a8 (GPL-3.0-or-later).
+fn mesh_wave_size(console_wave64: bool) -> Option<u32> {
+    mesh_wave_size_for(mesh_wave32_asked(), host_amd_rdna4(), console_wave64)
+}
+
+fn mesh_wave_size_for(asked: bool, rdna4: bool, console_wave64: bool) -> Option<u32> {
+    (asked && rdna4 && !console_wave64).then_some(32)
+}
+
 /// Whether the AMD repeated-test fold (`bitcode::opt` `Module::thread`, an
 /// RDNA 3/3.5 driver miscompile workaround) is enabled: on by default on AMD
 /// GPUs, off on NVIDIA; `VICTORYX_REPEATED_TESTS=0|1` overrides.
@@ -4101,6 +4144,9 @@ impl<'a> Lower<'a> {
         let (mut mesh_mode, mut mesh_plan, mut mesh_class, mut mesh_count_lds) =
             (MeshExact::Off, None, None, None);
         if let StageIo::Ms(ms) = &x.native.io {
+            if let Some(wave) = mesh_wave_size(x.native.wave64) {
+                s.wave_size = Some(wave);
+            }
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
@@ -4115,8 +4161,9 @@ impl<'a> Lower<'a> {
                     x.io.exports.iter().map(|e| e.site.0).collect();
                 match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
                     Ok(plan) => {
-                        // Mesh shaders do not declare `WaveSize(64)` (`s.wave_size` is None),
-                        // so both NVIDIA and AMD RDNA execute `ms_6_6` in Wave32 natively.
+                        // Mesh shaders do not declare `WaveSize(64)` (`s.wave_size` is None, or
+                        // 32 by `VICTORYX_MESH_WAVE32`), so the counts are broadcast for host
+                        // waves of 32.
                         let host_wave = if !host_uses_wave32() && s.wave_size == Some(64) {
                             64
                         } else {

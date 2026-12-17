@@ -141,6 +141,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     budget they may fill as a switch (`VICTORYX_PLACE_LIMIT`).
   - Copies placed by the use before a mid-game frame reset for 20 s after it
     (`VICTORYX_PLACE_AT_RESET`).
+  - Mesh shaders of console 32-lane waves declaring `WaveSize(32)` on RDNA 4
+    (`VICTORYX_MESH_WAVE32`).
 
 ## Projects larp builds on (as larp credits them)
 

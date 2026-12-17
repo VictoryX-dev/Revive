@@ -2764,6 +2764,13 @@ fn create() -> windows::core::Result<Host> {
         vx_shader::emit::set_host_amd(is_amd);
         vx_shader::emit::set_host_rdna2(is_rdna2);
         vx_shader::emit::set_host_amd_rdna4(is_rdna4);
+        if vx_shader::emit::mesh_wave32_asked() {
+            if is_rdna4 {
+                tracing::info!("host device: mesh programs of console 32-lane waves declare WaveSize(32) (VICTORYX_MESH_WAVE32)");
+            } else {
+                tracing::info!("host device: VICTORYX_MESH_WAVE32 is for AMD RDNA 4 cards only; mesh programs are left as they are");
+            }
+        }
         #[cfg(windows)]
         drivercache::start();
         let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();

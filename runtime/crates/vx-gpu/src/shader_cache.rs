@@ -804,6 +804,9 @@ pub(crate) fn build() -> &'static [u8; 32] {
             u8::from(vx_shader::emit::limit_exit_pixel()),
             u8::from(vx_shader::emit::loop_exit()),
             u8::from(vx_shader::emit::join_edges()),
+            // `VICTORYX_MESH_WAVE32` takes effect only on an RDNA 4 card, which the rest
+            // does not tell apart from other AMD cards
+            u8::from(vx_shader::emit::mesh_wave32_asked() && vx_shader::emit::host_amd_rdna4()),
         ]);
         for name in vx_shader::SWITCHES {
             hash.update(name.as_bytes());
