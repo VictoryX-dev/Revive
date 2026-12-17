@@ -821,6 +821,9 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
                 )
             };
             move_all(context);
+            // A machine frame (an exception or a callback in between) gives the
+            // stack pointer as it was, not in the copy.
+            context.Rsp = moved(context.Rsp);
         }
         if context.Rip == 0 {
             break;

@@ -984,7 +984,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
+            let began = std::time::Instant::now();
             submit_cut(this, lists);
+            if crate::list::thin_on() {
+                crate::list::thin_sent(began.elapsed());
+            }
             return;
         }
         crate::submitahead::drain(crate::submitahead::Drain::Other);

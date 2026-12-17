@@ -3431,6 +3431,11 @@ pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
     thin::submitted(lists)
 }
 
+/// The time a submission took after [`thin_submitted`].
+pub(crate) fn thin_sent(time: std::time::Duration) {
+    thin::sent(time);
+}
+
 /// Held around the title's rewrite of a global block's table: excludes draws
 /// from reading persistent tables written during the rewrite.
 pub fn thin_drain() -> Option<impl Sized> {

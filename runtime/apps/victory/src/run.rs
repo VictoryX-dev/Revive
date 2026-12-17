@@ -224,6 +224,8 @@ pub fn run(
     vx_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     vx_hle::modules::d3d12x::stacks_at_stall(vx_loader::dump_stacks);
+    // Where the processor's time goes (`VICTORYX_CPU_SAMPLES`).
+    vx_loader::sample_cpu();
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.

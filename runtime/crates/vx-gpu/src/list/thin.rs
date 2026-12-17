@@ -84,6 +84,7 @@ pub(crate) fn on() -> bool {
 }
 
 mod adapt;
+mod waits;
 
 /// `VICTORYX_DEFER_LISTS=auto` ([`adapt`]).
 static AUTO: OnceLock<bool> = OnceLock::new();
@@ -899,6 +900,10 @@ pub(crate) struct Recording {
     /// Packed `(slot + 1) | (epoch << 8)` of the worker currently translating
     /// this recording (0 when none), for instant priority inheritance.
     owner: AtomicU64,
+    /// When a submission first waited for it, and when it was done
+    /// ([`waits::now`]; 0: not yet).
+    asked_at: AtomicU64,
+    finished: AtomicU64,
 }
 
 #[derive(Default)]
@@ -955,6 +960,8 @@ impl Recording {
             handed_words: AtomicU64::new(0),
             translated_words: AtomicU64::new(0),
             owner: AtomicU64::new(0),
+            asked_at: AtomicU64::new(0),
+            finished: AtomicU64::new(0),
         }
     }
 
@@ -1086,6 +1093,7 @@ impl Recording {
                         } else {
                             Vec::new()
                         };
+                        self.finished.store(waits::now(), Relaxed);
                         self.done.store(true, Release);
                         drop(inner);
                         give_back(kept);
@@ -1142,6 +1150,7 @@ impl Recording {
             if wake_done {
                 self.moved.notify_all();
             }
+            let timed = waits::Chunk::begin(chunk.len());
             // Allocate/pop the host back-list off `self.inner` so recording and
             // submitting threads never stall behind `BACKS` or `CreateCommandList`.
             if need_back {
@@ -1167,6 +1176,7 @@ impl Recording {
                 #[cfg(test)]
                 None,
             );
+            timed.end(self.asked_at.load(Relaxed), !TRANSLATOR.get());
             prev = Some((chunk, closed));
         }
     }
@@ -1471,6 +1481,7 @@ fn resolve_slots(out: &mut Vec<This>, slots: Vec<(usize, Arc<Recording>)>) {
 /// recordings largest-first to the front of [`READY`], wakes idle workers, and
 /// lets the submitting thread steal & translate queued work before waiting.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    let began = std::time::Instant::now();
     let prioritize = early_priority();
     let by_size = largest_first();
     let demand_boost = priority_mode() == PriorityMode::Demand;
@@ -1522,6 +1533,17 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     if !pending.is_empty() {
+        waits::add(waits::Count::Waited, 1);
+        waits::add(waits::Count::Lists, pending.len() as u64);
+        let asked = waits::now();
+        for r in &pending {
+            let _ = r.asked_at.compare_exchange(0, asked, Relaxed, Relaxed);
+        }
+        let left = || {
+            pending.iter().map(|r| r.handed_words.load(Relaxed).saturating_sub(r.translated_words.load(Relaxed)))
+        };
+        waits::add(waits::Count::Words, left().sum());
+        waits::add(waits::Count::Largest, left().max().unwrap_or(0));
         // Immediately elevate any worker already translating an in-flight
         // recording from this batch so it runs in parallel with our inline work.
         if demand_boost {
@@ -1534,7 +1556,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         let (first, wake) = promote_pending(&mut pending, &READY, by_size);
         wake_workers(wake);
         if let Some(rec) = first {
+            let at = std::time::Instant::now();
             rec.run_guarded();
+            waits::add_time(waits::Count::Own, at.elapsed());
         }
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
@@ -1557,7 +1581,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                     found
                 };
                 if let Some(rec) = claimed {
+                    let at = std::time::Instant::now();
                     rec.run_guarded();
+                    waits::add_time(waits::Count::Own, at.elapsed());
                     continue;
                 }
                 // All remaining recordings are closed and actively running on
@@ -1572,9 +1598,12 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             // All remaining recordings are actively running on `vx-list-*`
             // threads; wait on the first (largest) one.
             let target = &pending[0];
+            let at = waits::now();
             let inner = held(&target.inner);
             if !target.done() {
                 let notified = target.wait_for_change(inner, std::time::Duration::from_millis(5));
+                let ends = pending.iter().map(|r| if r.done() { r.finished.load(Relaxed) } else { u64::MAX });
+                waits::asleep(at, waits::now(), ends);
                 if !notified {
                     check_ready = true;
                 }
@@ -1582,7 +1611,15 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     resolve_slots(&mut out, slots);
+    waits::add(waits::Count::Calls, 1);
+    waits::waited(began.elapsed());
+    waits::line_due();
     out
+}
+
+/// The time the rest of a submission took, its lists translated.
+pub(crate) fn sent(time: std::time::Duration) {
+    waits::add_time(waits::Count::Rest, time);
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the
