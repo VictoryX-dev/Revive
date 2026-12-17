@@ -73,4 +73,4 @@ Neither the `.msi` installer nor `revive.exe` / `revive-runtime.exe` is EV code-
 - **Evidence class:** 🟢 Confirmed in the tree
 
 - Automated real-GPU rendering regression fixtures have not yet been rebuilt for the current runtime core.
-- Only `vx-pe` and `vx-pipeline` are currently gated in `.github/ci-exceptions.psd1` (`FmtGated` / `ClippyGated`); other crates are checked and reported without failing CI.
+- `.github/ci-exceptions.psd1` gates `FmtGated` on `vx-pe` and `vx-pipeline`, and `ClippyGated` on `vx-core`, `vx-formats`, `vx-pe`, `vx-pipeline` and `vx-tracy`; other crates are checked and reported without failing CI.
