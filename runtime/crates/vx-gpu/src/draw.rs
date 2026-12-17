@@ -3159,6 +3159,19 @@ fn index_view_size(size: u32, left: u64) -> Option<u32> {
     Some(backed_view_size(size, left))
 }
 
+/// Whether the vertices `first..first + count` fit a buffer of `size` bytes
+/// at `stride` bytes a vertex. Summed in u64: in u32 a range past 4 Gi
+/// vertices wrapped to a small end and a draw running past the end of its
+/// buffer was not refused (it read the memory after it).
+///
+/// Ported from MrEikka/jaxe 82b5623 (GPL-3.0-or-later).
+#[inline]
+fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
+    (u64::from(first) + u64::from(count))
+        .checked_mul(stride)
+        .is_some_and(|len| len <= size)
+}
+
 /// A kind of root argument a bind sends a host list ([`Sent`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -9755,7 +9768,7 @@ impl State {
             let from = v.address + u64::from(first) * stride;
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
+                || !vertices_fit(first, count, stride, u64::from(v.size))
                 || crate::shadow::find(from, rects * 3 * stride).is_none()
             {
                 once!(slot, "rectangles: vertices outside their buffer, not drawn");
@@ -11250,6 +11263,17 @@ mod root_view_and_clamp_tests {
         ] {
             assert_eq!(backed_view_size(size, left), expected, "size {size}, left {left}");
         }
+    }
+
+    /// A rectangle list's vertex range is checked in u64: one whose end
+    /// wraps in u32 is refused, one inside its buffer fits exactly up to
+    /// the last byte (ported from MrEikka/jaxe 82b5623, GPL-3.0-or-later).
+    #[test]
+    fn a_wrapped_vertex_range_does_not_fit() {
+        assert!(!vertices_fit(0xFFFF_FFF0, 0x20, 4, 4096));
+        assert!(vertices_fit(100, 300, 16, 6400));
+        assert!(!vertices_fit(100, 301, 16, 6400));
+        assert!(!vertices_fit(u32::MAX, u32::MAX, u64::MAX, u64::MAX));
     }
 
     /// An index view the copy backs is bound cut to it; one at the copy's

@@ -132,6 +132,7 @@ which licence. Nothing listed here is presented as ReVIve's own.
 - **What was taken** (each port says so in a comment; behaviour as the console's):
   - "All remaining" mips or slices after a non-zero start clamped to the texture in depth
     twin copies (735b23a), and the same clamp in our layout tracking.
+  - The vertex range check of CPU-expanded rectangle lists summed in 64 bits (82b5623).
 
 ## Projects larp builds on (as larp credits them)
 
