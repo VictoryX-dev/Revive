@@ -1810,10 +1810,14 @@ unsafe fn store_diff_32(d_ptr: *mut u8, sv: std::arch::x86_64::__m256i, mask: i3
     }
     if mask == 0 {
         // All 32 bytes changed: one unaligned 256-bit store.
+        // SAFETY: `d_ptr` is valid for writes of 32 bytes (caller contract)
+        // and `sv` is an in-register value; the store is unaligned.
         unsafe { _mm256_storeu_si256(d_ptr.cast(), sv) };
         return 32;
     }
     let mut tmp = [0u8; 32];
+    // SAFETY: `tmp` is a 32-byte array on this frame and the unaligned store
+    // writes exactly 32 bytes into it.
     unsafe { _mm256_storeu_si256(tmp.as_mut_ptr().cast(), sv) };
     let mut diff = !(mask as u32);
     let mut written = 0usize;
@@ -1856,7 +1860,11 @@ unsafe fn diff_copy_avx2(dst: *mut u8, src: &[u8]) -> usize {
         if _mm256_movemask_epi8(_mm256_and_si256(eq0, eq1)) != -1 {
             let m0 = _mm256_movemask_epi8(eq0);
             let m1 = _mm256_movemask_epi8(eq1);
+            // SAFETY: `i + 64 <= n`: `dst.add(i)` is valid for 32 bytes and
+            // `dst.add(i + 32)` for the next 32; AVX2 is enabled on this fn.
             written += unsafe { store_diff_32(dst.add(i), sv0, m0) };
+            // SAFETY: same range (`i + 64 <= n`), and `store_diff_32` needs
+            // only its 32-byte write window and AVX2.
             written += unsafe { store_diff_32(dst.add(i + 32), sv1, m1) };
         }
         i += 64;
@@ -1871,11 +1879,15 @@ unsafe fn diff_copy_avx2(dst: *mut u8, src: &[u8]) -> usize {
         };
         let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(sv, dv));
         if mask != -1 {
+            // SAFETY: `i + 32 <= n` so `dst.add(i)` is valid for 32 bytes;
+            // AVX2 is enabled on this function.
             written += unsafe { store_diff_32(dst.add(i), sv, mask) };
         }
         i += 32;
     }
     if i < n {
+        // SAFETY: `dst.add(i)` is valid for the `n - i` bytes of `&src[i..]`
+        // (caller contract); the scalar tail needs no target feature.
         written += unsafe { diff_copy_scalar(dst.add(i), &src[i..]) };
     }
     written
@@ -1908,10 +1920,16 @@ unsafe fn diff_copy_avx512(dst: *mut u8, src: &[u8]) -> usize {
         let neq1 = _mm512_cmpneq_epi8_mask(sv1, dv1);
         if (neq0 | neq1) != 0 {
             if neq0 != 0 {
+                // SAFETY: `i + 128 <= n` so `dst.add(i)` is valid for 64 bytes;
+                // the mask store touches only bytes whose bit in `neq0` is
+                // set, and AVX-512F/BW are enabled on this function.
                 unsafe { _mm512_mask_storeu_epi8(dst.add(i).cast(), neq0, sv0) };
                 written += neq0.count_ones() as usize;
             }
             if neq1 != 0 {
+                // SAFETY: `i + 128 <= n` so `dst.add(i + 64)` is valid for
+                // 64 bytes; the mask store touches only bytes whose bit in
+                // `neq1` is set, under AVX-512F/BW.
                 unsafe { _mm512_mask_storeu_epi8(dst.add(i + 64).cast(), neq1, sv1) };
                 written += neq1.count_ones() as usize;
             }
@@ -1928,6 +1946,9 @@ unsafe fn diff_copy_avx512(dst: *mut u8, src: &[u8]) -> usize {
         };
         let neq = _mm512_cmpneq_epi8_mask(sv, dv);
         if neq != 0 {
+            // SAFETY: `i + 64 <= n` so `dst.add(i)` is valid for 64 bytes;
+            // the mask store touches only bytes whose bit in `neq` is set,
+            // under AVX-512F/BW.
             unsafe { _mm512_mask_storeu_epi8(dst.add(i).cast(), neq, sv) };
             written += neq.count_ones() as usize;
         }
@@ -4788,6 +4809,9 @@ fn direct_taken_upload(shadow: &Shadow, why: Upload) {
                 // write-back mapping of at least `n` bytes, written only
                 // under `direct_lock`.
                 let src = unsafe { std::slice::from_raw_parts(start as *const u8, n) };
+                // SAFETY: `dst` is the copy's write-back mapping of `n` bytes
+                // and `src` is `n` bytes of committed title memory made above;
+                // both are held under `direct_lock`.
                 unsafe { diff_copy_wb(dst, src) };
             } else {
                 let mut buf = [0u8; CHUNK];
