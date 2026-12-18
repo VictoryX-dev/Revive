@@ -795,4 +795,40 @@ mod tests {
         assert_eq!(discover_xess(Some(&pkg)), Some(pkg.join("xess")));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn game_exe_check_wants_a_real_exe_with_shaders_beside_it() {
+        let dir = std::env::temp_dir().join(format!("vx-game-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(matches!(check_game_exe(None), Check::Bad(_)));
+        let exe = dir.join("game.exe");
+        assert!(matches!(check_game_exe(Some(&exe)), Check::Bad(_)));
+        std::fs::write(&exe, b"x").unwrap();
+        assert!(matches!(check_game_exe(Some(&exe)), Check::Warn(_)));
+        std::fs::write(dir.join("shaders.rpf"), b"x").unwrap();
+        assert!(matches!(check_game_exe(Some(&exe)), Check::Ok(_)));
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, b"x").unwrap();
+        assert!(matches!(check_game_exe(Some(&notes)), Check::Bad(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dlss_folder_needs_the_nvngx_dll() {
+        let dir = std::env::temp_dir().join(format!("vx-dlss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (check, found) = check_dlss(None);
+        assert!(matches!(check, Check::Warn(_)) && !found);
+        let (check, found) = check_dlss(Some(&dir));
+        assert!(matches!(check, Check::Bad(_)) && !found);
+        std::fs::write(dir.join(DLSS_DLL), b"x").unwrap();
+        let (check, found) = check_dlss(Some(&dir));
+        assert!(matches!(check, Check::Ok(_)) && found);
+        let missing = dir.join("missing");
+        let (check, found) = check_dlss(Some(&missing));
+        assert!(matches!(check, Check::Bad(_)) && !found);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
