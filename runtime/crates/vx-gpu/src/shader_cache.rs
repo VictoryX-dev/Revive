@@ -631,6 +631,10 @@ fn read_exact_at_overlapped(file: &File, buf: &mut [u8], mut offset: u64) -> io:
     let mut dst = buf;
     while !dst.is_empty() {
         let chunk = dst.len().min(u32::MAX as usize) as u32;
+        // SAFETY: `OVERLAPPED` is C plain data (integers, a union of two
+        // integer-only halves, and pointers); all-zero is a valid value with
+        // null pointers and zero offsets, and the fields this read uses are
+        // set right below.
         let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
         ov.Anonymous.Anonymous.Offset = offset as u32;
         ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
@@ -640,10 +644,16 @@ fn read_exact_at_overlapped(file: &File, buf: &mut [u8], mut offset: u64) -> io:
         // until `GetOverlappedResult` completes synchronously.
         let ok = unsafe { ReadFile(handle, dst.as_mut_ptr(), chunk, &mut read, &mut ov) };
         if ok == 0 {
+            // SAFETY: `GetLastError` reads the calling thread's last-error code;
+            // it takes no pointers and writes nothing.
             let err = unsafe { GetLastError() };
             if err != ERROR_IO_PENDING {
                 return Err(io::Error::from_raw_os_error(err as i32));
             }
+            // SAFETY: `handle` is the caller's file opened with
+            // `FILE_FLAG_OVERLAPPED`; `ov` and `read` are live locals of this
+            // frame, kept alive until this waiting (`bWait = 1`) call returns,
+            // and `ov` names the event of this read.
             let done = unsafe { GetOverlappedResult(handle, &ov, &mut read, 1) };
             if done == 0 {
                 return Err(io::Error::last_os_error());
