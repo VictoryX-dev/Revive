@@ -2867,12 +2867,18 @@ fn create() -> windows::core::Result<Host> {
 /// default adapter if `IDXGIFactory6` enumeration yields none.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut last_err: Option<windows::core::Error> = None;
+    // SAFETY: `CreateDXGIFactory2` with flags 0 and the `IDXGIFactory6` IID
+    // has no pointer arguments; it returns a COM interface.
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
+        // SAFETY: `factory` is a live COM interface and `idx` only counts up
+        // from 0; the call returns a COM interface or an error.
         while let Ok(adapter) = unsafe {
             factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
         } {
             idx += 1;
+            // SAFETY: `adapter` is the live COM interface just returned;
+            // `GetDesc1` fills a value struct and takes no pointers.
             let desc = unsafe { adapter.GetDesc1() }.ok();
             if let Some(ref d) = desc
                 && (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
@@ -2889,6 +2895,9 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
             let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
             let mut candidate: Option<ID3D12Device> = None;
+            // SAFETY: `&adapter` is a live COM adapter and `&mut candidate`
+            // is a local out-pointer that `D3D12CreateDevice` fills with a
+            // COM device on success; the feature level is a plain constant.
             let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
                 .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
             match created {
@@ -2948,6 +2957,8 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
         }
     }
     let mut device: Option<ID3D12Device> = None;
+    // SAFETY: a null adapter selects the default device; `&mut device` is a
+    // local out-pointer filled with a COM device on success.
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
     let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
     enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
@@ -9140,6 +9151,9 @@ impl Host {
         };
         if let Err(e) = compiled {
             if let Some(errors) = errors {
+                // SAFETY: `errors` is the live error blob filled by
+                // `D3DCompile`; its buffer stays valid while the blob lives,
+                // and `text` is only read in this scope.
                 let text = unsafe {
                     std::slice::from_raw_parts(
                         errors.GetBufferPointer().cast::<u8>(),
@@ -13790,10 +13804,10 @@ impl HostList {
             Dest: at + offset,
             Value: 0,
         });
+        self.mark_work();
         // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList2); the
         // buffer is the list's own and in the common state at the start of
         // every recording.
-        self.mark_work();
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
@@ -13821,9 +13835,9 @@ impl HostList {
         else {
             return;
         };
+        self.mark_work();
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
-        self.mark_work();
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
@@ -14676,6 +14690,8 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let remaining = len - offset;
         // SAFETY: the query inspects an address and fills a local structure.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `VirtualQuery` accepts any address value and only writes
+        // the local `info` (passed with its own size); it does not read `at`.
         let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
             .saturating_sub(at as usize).min(remaining);
@@ -17616,7 +17632,11 @@ impl Host {
     pub(crate) fn adapter_memory(&self) -> u64 {
         self.adapter
             .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .and_then(|a| {
+                // SAFETY: `a` is the live host adapter COM interface;
+                // `GetDesc1` fills a value struct and takes no pointers.
+                unsafe { a.GetDesc1() }.ok()
+            })
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
@@ -17630,7 +17650,11 @@ impl Host {
     pub(crate) fn adapter_shared_memory(&self) -> u64 {
         self.adapter
             .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .and_then(|a| {
+                // SAFETY: `a` is the live host adapter COM interface;
+                // `GetDesc1` fills a value struct and takes no pointers.
+                unsafe { a.GetDesc1() }.ok()
+            })
             .map_or(0, |d| d.SharedSystemMemory as u64)
     }
 
@@ -17649,7 +17673,11 @@ impl Host {
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
             .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .and_then(|a| {
+                // SAFETY: `a` is the live host adapter COM interface;
+                // `GetDesc1` fills a value struct and takes no pointers.
+                unsafe { a.GetDesc1() }.ok()
+            })
             .is_some_and(|d| d.VendorId == 0x1002)
     }
 
@@ -17657,7 +17685,11 @@ impl Host {
     pub(crate) fn is_nvidia(&self) -> bool {
         self.adapter
             .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .and_then(|a| {
+                // SAFETY: `a` is the live host adapter COM interface;
+                // `GetDesc1` fills a value struct and takes no pointers.
+                unsafe { a.GetDesc1() }.ok()
+            })
             .is_some_and(|d| d.VendorId == 0x10de)
     }
 
@@ -17665,7 +17697,11 @@ impl Host {
     pub(crate) fn is_discrete_nvidia(&self) -> bool {
         self.adapter
             .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .and_then(|a| {
+                // SAFETY: `a` is the live host adapter COM interface;
+                // `GetDesc1` fills a value struct and takes no pointers.
+                unsafe { a.GetDesc1() }.ok()
+            })
             .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
     }
 
