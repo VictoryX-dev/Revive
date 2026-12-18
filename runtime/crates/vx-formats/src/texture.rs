@@ -1601,6 +1601,8 @@ fn detile_strip_2<const STRIP: usize, const RUN: usize, const BLOCK_CHUNKS: usiz
         // SAFETY: `STRIP == 64` so `&[[u8; STRIP]]` has identical layout to `&[[u8; 64]]`,
         // and `has_avx512bw()` confirmed AVX-512F/BW/VL support.
         let tile64 = unsafe { std::slice::from_raw_parts(tile.as_ptr().cast::<[u8; 64]>(), tile.len()) };
+        // SAFETY: `has_avx512bw()` confirmed AVX-512F/BW/VL support at
+        // runtime and `tile64` is the `[u8; 64]` view made just above.
         unsafe {
             detile_strip_2x32_avx512::<BLOCK_CHUNKS>(tile64, col_strips, y_chunk, dst, row_pitch);
         }
@@ -1635,6 +1637,8 @@ fn tile_strip_2<const STRIP: usize, const RUN: usize, const BLOCK_CHUNKS: usize>
         // SAFETY: `STRIP == 64` so `&mut [[u8; STRIP]]` has identical layout to `&mut [[u8; 64]]`,
         // and `has_avx512bw()` confirmed AVX-512F/BW/VL support.
         let tile64 = unsafe { std::slice::from_raw_parts_mut(tile.as_mut_ptr().cast::<[u8; 64]>(), tile.len()) };
+        // SAFETY: `has_avx512bw()` confirmed AVX-512F/BW/VL support at
+        // runtime and `tile64` is the `[u8; 64]` view made just above.
         unsafe {
             tile_strip_2x32_avx512::<BLOCK_CHUNKS>(tile64, col_strips, y_chunk, src, row_pitch);
         }
