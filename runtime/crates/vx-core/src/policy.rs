@@ -120,3 +120,89 @@ fn normalize(path: &Path) -> PathBuf {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{PolicyError, ROOT_MARKER, ensure_outside_repo, normalize, resolve};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A fresh directory under the system temp dir, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "vx-policy-test-{name}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn normalize_drops_current_and_resolves_parent_components_lexically() {
+        assert_eq!(normalize(Path::new("a/./b/../c")), Path::new("a").join("c"));
+        assert_eq!(normalize(Path::new("a/b/../../c")), PathBuf::from("c"));
+        assert_eq!(normalize(Path::new("./a/./b")), Path::new("a").join("b"));
+    }
+
+    #[test]
+    fn resolve_appends_a_missing_tail_to_the_canonical_existing_prefix() {
+        let dir = Scratch::new("tail");
+        let missing = dir.path().join("cache").join("sub").join("file.bin");
+        let got = resolve(&missing).expect("a missing tail under an existing dir resolves");
+        let want = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .join("cache")
+            .join("sub")
+            .join("file.bin");
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn ensure_outside_repo_accepts_a_path_outside_any_marked_tree() {
+        let dir = Scratch::new("outside");
+        let path = dir.path().join("cache").join("out.bin");
+        assert!(
+            ensure_outside_repo(&path).is_ok(),
+            "an unmarked temp dir is outside every source tree"
+        );
+    }
+
+    #[test]
+    fn ensure_outside_repo_refuses_paths_under_a_marked_tree() {
+        let dir = Scratch::new("marked");
+        std::fs::write(dir.path().join(ROOT_MARKER), b"marker").unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let existing = dir.path().join("work");
+        std::fs::create_dir_all(&existing).unwrap();
+        let missing = existing.join("out.bin");
+        for path in [&existing, &missing] {
+            match ensure_outside_repo(path) {
+                Err(PolicyError::InsideRepo {
+                    path: refused,
+                    root: refused_root,
+                }) => {
+                    assert_eq!(&refused, path);
+                    assert_eq!(refused_root, root);
+                }
+                other => panic!("{path:?}: expected InsideRepo, got {other:?}"),
+            }
+        }
+    }
+}
