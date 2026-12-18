@@ -138,6 +138,9 @@ unsafe fn com_add_ref(ptr: This) {
     // SAFETY: every console/host COM object starts with a vtable pointer whose
     // slot 1 is `extern "system" fn(This) -> u32` (`AddRef`).
     let vtable = unsafe { (*ptr).table() };
+    // SAFETY: slot 1 of a COM vtable is `extern "system" fn(This) -> u32`
+    // (`IUnknown::AddRef`); the transmute keeps that ABI and the call only
+    // borrows `ptr`.
     let add_ref: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*vtable.add(1)) };
     add_ref(ptr);
 }
@@ -151,7 +154,12 @@ unsafe fn com_release(ptr: This) {
     if ptr.is_null() {
         return;
     }
+    // SAFETY: `ptr` is a live COM object per the caller contract above, so it
+    // starts with its vtable pointer.
     let vtable = unsafe { (*ptr).table() };
+    // SAFETY: slot 2 of a COM vtable is `extern "system" fn(This) -> u32`
+    // (`IUnknown::Release`); the transmute keeps that ABI and the call only
+    // borrows `ptr`.
     let release: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*vtable.add(2)) };
     release(ptr);
 }

@@ -263,6 +263,7 @@ fn make_ready() -> Option<Ready> {
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
+    // SAFETY: `counts` is a live buffer owned by `Ready` for the process lifetime.
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
     Some(Ready {
         device,
