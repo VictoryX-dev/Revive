@@ -977,9 +977,9 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             COPY_SOURCE
         },
     );
+    list.mark_work();
     // SAFETY: an open host list; title textures are bracketed into a copy-source
     // layout when needed; our two copies rest in `INPUT_REST`.
-    list.mark_work();
     unsafe {
         crate::barriers::record_textures7(&list.list7, &to_copy);
         list.list.ResourceBarrier(&[

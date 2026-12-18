@@ -218,6 +218,9 @@ fn give(wanted: u8) {
             let status = if api.streamline {
                 crate::slfg::reflex_set(u32::from(on) + u32::from(boost))
             } else {
+                // SAFETY: `api.device` is the host device the API was loaded
+                // with (a live D3D12 device for the call) and `mode` is a live
+                // stack structure of the version it names, lent for the call.
                 unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
             };
             if status != 0 {

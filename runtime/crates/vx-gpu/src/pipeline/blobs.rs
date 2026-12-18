@@ -896,6 +896,8 @@ fn pipeline_in<T>(
 fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
     // SAFETY: a live pipeline; the blob is copied out before it is released.
     let blob = unsafe { pso.GetCachedBlob()? };
+    // SAFETY: `blob` is the live blob returned above; `GetBufferSize` reads
+    // its length field only and borrows the blob for this call.
     let size = unsafe { blob.GetBufferSize() };
     if size == 0 {
         return Ok(Arc::from([]));
