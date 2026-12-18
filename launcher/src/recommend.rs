@@ -172,4 +172,80 @@ mod tests {
         hw.selected_gpu = Some(0);
         assert!(pc_warnings(&hw).is_empty(), "{:?}", pc_warnings(&hw));
     }
+
+    #[test]
+    fn nvidia_gets_dlss_reflex_and_balanced_on_a_4k_screen_plus_series_s_gi() {
+        let mut hw = owner_pc();
+        hw.memory.commit_limit_bytes = 64 << 30;
+        hw.gpus = vec![gpu(
+            0,
+            "NVIDIA GeForce RTX 5060 Laptop GPU",
+            VENDOR_NVIDIA,
+            0x2D19,
+            8.0,
+            Some(0),
+        )];
+        hw.selected_gpu = Some(0);
+        hw.monitor = Some(crate::hw::MonitorInfo {
+            width: 3840,
+            height: 2160,
+            refresh_hz: 60,
+        });
+        let s = settings(&hw, false);
+        assert!(s.contains(&("upscaler", "dlss")), "{s:?}");
+        assert!(s.contains(&("upscaler_mode", "balanced")), "{s:?}");
+        assert!(s.contains(&("texture_detail", "full")), "{s:?}");
+        assert!(s.contains(&("reflex", "on")), "{s:?}");
+        assert!(!s.iter().any(|(k, _)| *k == "antilag2"), "{s:?}");
+        assert!(!s.iter().any(|(k, _)| *k == "global_illumination_quality"), "{s:?}");
+        let series = settings(&hw, true);
+        assert!(
+            series.contains(&("global_illumination_quality", "medium")),
+            "{series:?}"
+        );
+    }
+
+    #[test]
+    fn small_cards_drop_texture_detail_and_big_cards_get_the_best_preset() {
+        let mut hw = owner_pc();
+        hw.memory.commit_limit_bytes = 64 << 30;
+        hw.gpus = vec![gpu(0, "AMD Radeon RX 6500 XT", VENDOR_AMD, 0x743F, 6.0, Some(0))];
+        hw.selected_gpu = Some(0);
+        hw.monitor = Some(crate::hw::MonitorInfo {
+            width: 2560,
+            height: 1440,
+            refresh_hz: 165,
+        });
+        let s = settings(&hw, false);
+        assert!(s.contains(&("upscaler_mode", "balanced")), "{s:?}");
+        assert!(s.contains(&("texture_detail", "1 level down")), "{s:?}");
+        assert!(s.contains(&("antilag2", "off")), "{s:?}");
+        assert!(best(&hw).contains(&("texture_detail", "1 level down")));
+
+        hw.gpus = vec![gpu(0, "NVIDIA GeForce RTX 4080", VENDOR_NVIDIA, 0x2704, 16.0, Some(0))];
+        hw.selected_gpu = Some(0);
+        let s = settings(&hw, false);
+        assert!(s.contains(&("upscaler_mode", "quality")), "{s:?}");
+        assert!(s.contains(&("texture_detail", "full")), "{s:?}");
+        assert_eq!(
+            best(&hw),
+            vec![
+                ("upscaler", "dlss"),
+                ("upscaler_mode", "ultra quality"),
+                ("upscaler_sharpening", "0.3"),
+                ("frame_generation", "off"),
+                ("texture_detail", "full"),
+                ("reflex", "on"),
+            ]
+        );
+    }
+
+    #[test]
+    fn explain_names_the_card_and_the_settings_it_would_set() {
+        let hw = owner_pc();
+        let text = explain(&hw);
+        assert!(text.contains("AMD Radeon RX 9070 XT (16 GB)"), "{text}");
+        assert!(text.contains("upscaler = fsr"), "{text}");
+        assert!(text.contains("antilag2 = off"), "{text}");
+    }
 }
