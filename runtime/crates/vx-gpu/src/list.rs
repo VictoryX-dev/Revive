@@ -1258,8 +1258,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     host.len(),
                 )
             };
-            // SAFETY: an open list and live resources.
             list.mark_work();
+            // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
         }
     }
@@ -1358,9 +1358,9 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
     crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    list.mark_work();
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
-    list.mark_work();
     unsafe {
         if std::sync::Arc::ptr_eq(&from, &to) {
             // One buffer: through one of the list's own.
@@ -1448,9 +1448,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             .unwrap_or_default();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
-        // SAFETY: an open list and live textures.
         list.mark_work();
         crate::barriers::record_textures7(&list.list7, &to_copy);
+        // SAFETY: an open list and live textures.
         unsafe { list.list.CopyResource(to, from) };
         crate::barriers::record_textures7(&list.list7, &back_from_copy);
     } else if let (Some((to, a)), Some((from, b))) = (
@@ -1667,10 +1667,10 @@ extern "system" fn copy_texture_region(
         assert!(size_of::<[u32; 6]>() == size_of::<D3D12_BOX>());
         assert!(align_of::<[u32; 6]>() == align_of::<D3D12_BOX>());
     };
-    // SAFETY: an open list; both locations in the host's layout, naming
-    // live resources; the box is the title's (same layout).
     list.mark_work();
     crate::barriers::record_textures7(&list.list7, &copy_bracket.0);
+    // SAFETY: an open list; both locations in the host's layout, naming
+    // live resources; the box is the title's (same layout).
     unsafe {
         list.list.CopyTextureRegion(
             (&raw const to_location).cast(),
@@ -1714,9 +1714,9 @@ fn owned_footprint_source(
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
     };
+    list.mark_work();
     // SAFETY: an open list; the range lies in the live copy (checked
     // above); `through` is fresh, so in the common state until this copy.
-    list.mark_work();
     unsafe {
         list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
         list.list.ResourceBarrier(&[crate::host::transition(
@@ -1798,12 +1798,12 @@ fn read_back(
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        list.mark_work();
+        crate::barriers::record_textures7(&list.list7, &to_copy);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
         // title's.
-        list.mark_work();
-        crate::barriers::record_textures7(&list.list7, &to_copy);
         unsafe {
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
@@ -1834,11 +1834,11 @@ fn read_back(
             src.resource, src.footprint.offset as u32, dst.resource, dst.footprint.offset
         )
     });
+    list.mark_work();
+    crate::barriers::record_textures7(&list.list7, &to_copy);
     // SAFETY: an open list; both locations in the host's layout (asserted
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
-    list.mark_work();
-    crate::barriers::record_textures7(&list.list7, &to_copy);
     unsafe {
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
@@ -1915,9 +1915,9 @@ pub(crate) fn copy_into_block(
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     }
+    list.mark_work();
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
-    list.mark_work();
     unsafe {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(buffer),
@@ -1982,8 +1982,8 @@ extern "system" fn resolve(
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
-        // SAFETY: an open list and live textures; the region is inside both.
         list.mark_work();
+        // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
@@ -2061,8 +2061,8 @@ extern "system" fn clear_rtv(
     crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
     const RENDER_TARGET: u32 = 0x4;
     let rtv = host.rtv_with_bounds(0, Some(texture), Some(bounds), record.desc().as_ref());
-    // SAFETY: an open list, a fresh view of a live texture.
     list.mark_work();
+    // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
         list.list.ClearRenderTargetView(rtv, color, rects);
@@ -2125,8 +2125,8 @@ extern "system" fn clear_dsv(
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
-    // SAFETY: an open list, a fresh view of a live texture.
     list.mark_work();
+    // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
             .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
