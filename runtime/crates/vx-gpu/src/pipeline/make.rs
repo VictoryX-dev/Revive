@@ -2485,6 +2485,9 @@ fn total_ram_gib() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut mem = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        // SAFETY: `MEMORYSTATUSEX` is a C plain-data structure of integers;
+        // all-zero is a valid value, `dwLength` is set above and the output
+        // fields are written by the call below before they are read.
         ..unsafe { std::mem::zeroed() }
     };
     // SAFETY: `dwLength` is initialized to the struct's exact size.
@@ -2829,10 +2832,10 @@ fn boost_maker_in(p: &Pending, locks: &[Mutex<()>], marks: &[AtomicU8], raise: i
 fn boost_maker(p: &Pending) {
     let raised = boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, |i| {
         let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
-        // SAFETY: a handle of ours with the right to set the priority, never closed.
         if handle == 0 {
             return false;
         }
+        // SAFETY: a handle of ours with the right to set the priority, never closed.
         let ok = unsafe {
             use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
             SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) != 0

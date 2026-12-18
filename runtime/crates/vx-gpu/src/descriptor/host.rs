@@ -4397,6 +4397,8 @@ fn buffer_srv_on(
     // for shaders (`typeless_as_float`).
     // SAFETY: a buffer view's union member.
     let typed = window.is_none() && {
+        // SAFETY: `desc` is a buffer view's descriptor (`buffer_srv_on` is
+        // called for buffer SRVs only) and the union's active member is `Buffer`.
         let b = unsafe { desc.Anonymous.Buffer };
         b.StructureByteStride == 0 && b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 == 0
     };
