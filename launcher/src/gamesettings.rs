@@ -690,4 +690,33 @@ mod tests {
         }
         assert!(look.contains("TEXTS: [(&str, &str, f32); 4]"));
     }
+
+    #[test]
+    fn an_ini_keeps_duplicates_until_set_replaces_the_last_and_remove_clears_all() {
+        let mut ini = Ini::parse("[picture]\nframe_rate = 30\nframe_rate = 60 ; cap\nother = 1\n");
+        assert_eq!(ini.get("frame_rate"), Some("60"));
+        ini.set("frame_rate", "120", Some("picture"));
+        assert_eq!(ini.text(), "[picture]\nframe_rate = 30\nframe_rate = 120\nother = 1\n");
+        ini.remove("frame_rate");
+        assert_eq!(ini.text(), "[picture]\nother = 1\n");
+    }
+
+    #[test]
+    fn entry_lines_ignore_comments_and_headers_and_trim_values() {
+        let ini =
+            Ini::parse("  ; comment\n# hash\n[picture]\n  frame_rate   =   60   ; cap # tail\nempty =\nnoequals\n");
+        assert_eq!(ini.get("frame_rate"), Some("60"));
+        assert_eq!(ini.get("empty"), Some(""));
+        assert_eq!(ini.get("noequals"), None);
+    }
+
+    #[test]
+    fn parse_value_accepts_choice_names_case_insensitively_and_numbers_with_rounding_slack() {
+        let upscaler = SETTINGS.iter().find(|s| s.key == "upscaler").unwrap();
+        assert_eq!(parse_value(upscaler, "FSR"), Some(Some(2)));
+        assert_eq!(parse_value(upscaler, "XeSS"), Some(Some(4)));
+        assert_eq!(parse_value(upscaler, "2.00009"), Some(Some(2)));
+        assert_eq!(parse_value(upscaler, "2.001"), None);
+        assert_eq!(parse_value(upscaler, "maybe"), None);
+    }
 }
