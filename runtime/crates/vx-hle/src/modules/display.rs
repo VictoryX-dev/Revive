@@ -167,3 +167,74 @@ static CAPTURE_VTABLE: Methods<6> = Methods([
     missing::<4> as *const (),    // 0x20 diagnostic clip
     take_screenshot as *const (), // 0x28
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::{null, null_mut};
+
+    #[test]
+    fn interfaces_bind_each_provider_to_its_own_object() {
+        assert_eq!(INTERFACES.len(), 3);
+        let first = &INTERFACES[0];
+        assert_eq!(first.0, HDR_PROVIDER);
+        assert_eq!(first.1, HDR_IID);
+        assert!(std::ptr::eq(first.2, &HDR_OBJECT));
+        let second = &INTERFACES[1];
+        assert_eq!(second.0, SHELL);
+        assert_eq!(second.1, SHELL);
+        assert!(std::ptr::eq(second.2, &SHELL_OBJECT));
+        let third = &INTERFACES[2];
+        assert_eq!(third.0, CAPTURE_PROVIDER);
+        assert_eq!(third.1, CAPTURE_IID_2026);
+        assert!(std::ptr::eq(third.2, &CAPTURE_OBJECT));
+        let guids = [
+            HDR_PROVIDER,
+            HDR_IID,
+            SHELL,
+            CAPTURE_PROVIDER,
+            CAPTURE_IID_2026,
+        ];
+        for (i, a) in guids.iter().enumerate() {
+            for b in &guids[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn launching_a_uri_is_not_supported() {
+        assert_eq!(NOT_SUPPORTED, -2147024846);
+        let uri = c"https://example.invalid/x";
+        assert_eq!(launch_uri(null(), null(), uri.as_ptr()), NOT_SUPPORTED);
+        let user = 0u8;
+        assert_eq!(
+            launch_uri(null(), &user as *const u8 as *const c_void, uri.as_ptr()),
+            NOT_SUPPORTED
+        );
+        assert_eq!(launch_uri(null(), null(), null()), NOT_SUPPORTED);
+    }
+
+    #[test]
+    fn screenshots_are_not_supported_and_null_deferrals_are_rejected() {
+        let mut result = 0u8;
+        let user = 0u8;
+        assert_eq!(
+            take_screenshot(null(), null(), &mut result as *mut u8 as *mut c_void),
+            NOT_SUPPORTED
+        );
+        assert_eq!(
+            take_screenshot(
+                null(),
+                &user as *const u8 as *const c_void,
+                &mut result as *mut u8 as *mut c_void
+            ),
+            NOT_SUPPORTED
+        );
+        assert_eq!(take_screenshot(null(), null(), null_mut()), NOT_SUPPORTED);
+        let _ = result;
+        let e_invalidarg = super::super::xasync::E_INVALIDARG;
+        assert_eq!(acquire_deferral(null(), null_mut()), e_invalidarg);
+        close_deferral(null(), null_mut());
+    }
+}
