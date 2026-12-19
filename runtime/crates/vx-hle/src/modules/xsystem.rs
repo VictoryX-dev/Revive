@@ -279,5 +279,48 @@ mod device_type {
         }
     }
 
+    #[cfg(test)]
+    mod tests {
+        use super::is;
+
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        #[test]
+        fn a_key_name_is_matched_as_ascii_case_insensitive_utf16() {
+            assert!(!is(std::ptr::null(), "oem"));
+            assert!(is(wide("oem").as_ptr(), "oem"));
+            assert!(is(wide("Oem").as_ptr(), "OEM"));
+            assert!(is(wide("").as_ptr(), ""));
+            assert!(!is(wide("oem ").as_ptr(), "oem"));
+            assert!(!is(wide("oem").as_ptr(), "oem2"));
+            assert!(!is(wide("\u{c9}").as_ptr(), "\u{e9}"));
+        }
+    }
 }
 pub(crate) use device_type::module;
+
+#[cfg(test)]
+mod tests {
+    use super::{device_type, text};
+
+    #[test]
+    fn text_is_utf8_in_a_zeroed_sixty_four_byte_buffer() {
+        assert_eq!(text("Xbox"), {
+            let mut want = [0u8; 64];
+            want[..4].copy_from_slice(b"Xbox");
+            want
+        });
+        assert_eq!(text(""), [0u8; 64]);
+        let full = "a".repeat(64);
+        assert_eq!(text(&full), [b'a'; 64]);
+    }
+
+    #[test]
+    fn console_mode_gives_the_two_series_codes() {
+        use vx_gpu::console::Console;
+        assert_eq!(device_type::console_mode(Console::SeriesX), 0x64);
+        assert_eq!(device_type::console_mode(Console::SeriesS), 0x60);
+    }
+}
