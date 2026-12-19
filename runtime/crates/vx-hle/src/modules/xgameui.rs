@@ -243,3 +243,26 @@ static VTABLE: Methods<20> = Methods([
     text_entry_size as *const (),     // 0x90
     text_entry_result as *const (),   // 0x98
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limit_counts_unicode_characters_not_utf8_bytes() {
+        assert_eq!(limit("héllo", 2), "hé");
+        assert_eq!(limit("aé中", 2), "aé");
+        assert_eq!(limit("é", 1), "é");
+        assert_eq!(limit("a\u{301}b", 2), "a\u{301}");
+        assert_eq!(limit("abc", 5), "abc");
+    }
+
+    #[test]
+    fn zero_or_large_limits_keep_the_whole_string() {
+        let long = "aé中".repeat(10);
+        assert_eq!(limit(&long, 0), long);
+        assert_eq!(limit(&long, u32::MAX), long);
+        assert_eq!(limit("", 0), "");
+        assert_eq!(limit("", 3), "");
+    }
+}
