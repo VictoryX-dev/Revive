@@ -48,3 +48,34 @@ pub fn current() -> Console {
         Console::SeriesX
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_memory_matches_the_published_figures_for_each_console() {
+        assert_eq!(Console::default(), Console::SeriesX);
+        assert_eq!(
+            Console::SeriesX.title_memory(),
+            (10_737_418_240, 3_758_096_384)
+        );
+        assert_eq!(Console::SeriesS.title_memory(), (0, 8_153_726_976));
+    }
+
+    #[test]
+    fn names_distinguish_both_consoles() {
+        assert_eq!(Console::SeriesX.name(), "Xbox Series X");
+        assert_eq!(Console::SeriesS.name(), "Xbox Series S");
+    }
+
+    #[test]
+    fn current_defaults_to_series_x_and_follows_set() {
+        let prior = current();
+        set(Console::SeriesS);
+        assert_eq!(current(), Console::SeriesS);
+        set(Console::SeriesX);
+        assert_eq!(current(), Console::SeriesX);
+        set(prior);
+    }
+}
