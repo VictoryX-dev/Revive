@@ -92,3 +92,56 @@ pub fn vertex_map(k: u32) -> u32 {
 
 /// What a triangle the ray misses returns.
 pub const MISS: [f32; 4] = [f32::INFINITY, 1.0, 0.0, 0.0];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertex_map_encodes_each_triangle_in_four_bit_nibbles() {
+        let expected = [0x210u32, 0x231, 0x432, 0x042];
+        for k in 0..4u32 {
+            assert_eq!(vertex_map(k), expected[k as usize], "triangle {k}");
+            let vertices = TRIANGLE_VERTICES[k as usize];
+            assert_eq!(
+                vertex_map(k),
+                vertices[0] | vertices[1] << 4 | vertices[2] << 8
+            );
+            for (i, &vertex) in vertices.iter().enumerate() {
+                assert_eq!((vertex_map(k) >> (4 * i)) & 0xF, vertex, "nibble {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn vertex_map_masks_to_the_four_triangles() {
+        let expected = [0x210u32, 0x231, 0x432, 0x042];
+        for k in 0..32u32 {
+            assert_eq!(
+                vertex_map(k),
+                expected[(k & 3) as usize],
+                "k {k} wraps to triangle {}",
+                k & 3
+            );
+        }
+        assert_eq!(vertex_map(4), 0x210);
+        assert_eq!(vertex_map(7), 0x042);
+        assert_eq!(vertex_map(0xFFFF_FFFC), 0x210);
+        assert_eq!(vertex_map(u32::MAX), 0x042);
+    }
+
+    #[test]
+    fn descriptor_bits_and_miss_payload_match_the_console_layout() {
+        assert_eq!(NONE, 0xFFFF_FFFF);
+        assert_eq!(BOX_SORT, 1 << 31);
+        assert_eq!(RETURN_BARYCENTRICS, 1 << 24);
+        assert_eq!(DESCRIPTOR_TYPE, 8);
+        assert_eq!(
+            TRIANGLE_VERTICES,
+            [[0, 1, 2], [1, 3, 2], [2, 3, 4], [2, 4, 0]]
+        );
+        assert_eq!(MISS.len(), 4);
+        assert_eq!(MISS[0], f32::INFINITY);
+        assert_eq!(&MISS[1..], &[1.0, 0.0, 0.0]);
+    }
+}
