@@ -119,3 +119,137 @@ static VTABLE: Methods<22> = Methods([
     missing::<20> as *const (),     // 0xa0
     create_stream as *const (),     // 0xa8 from SSML
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::{null, null_mut};
+
+    use super::super::xasync::E_NOT_SUFFICIENT_BUFFER;
+
+    fn le16(bytes: &[u8], at: usize) -> u16 {
+        u16::from_le_bytes([bytes[at], bytes[at + 1]])
+    }
+
+    fn le32(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    }
+
+    #[test]
+    fn interface_binds_the_accessibility_provider_to_its_object() {
+        assert_eq!(INTERFACES.len(), 1);
+        let entry = &INTERFACES[0];
+        assert_eq!(entry.0, PROVIDER);
+        assert_eq!(entry.1, IID);
+        assert!(std::ptr::eq(entry.2, &OBJECT));
+        assert_ne!(PROVIDER, IID);
+    }
+
+    #[test]
+    fn synths_and_streams_share_fixed_handles_and_reject_null_outputs() {
+        let mut synth = null();
+        assert_eq!(create(null(), &mut synth), S_OK);
+        assert!(!synth.is_null());
+        let mut synth_again = null();
+        assert_eq!(create(null(), &mut synth_again), S_OK);
+        assert_eq!(synth, synth_again);
+        assert_eq!(
+            create(null(), null_mut()),
+            super::super::xasync::E_INVALIDARG
+        );
+
+        let mut stream = null();
+        assert_eq!(
+            create_stream(null(), synth, c"Hello narration".as_ptr(), &mut stream),
+            S_OK
+        );
+        assert!(!stream.is_null());
+        let mut stream_again = null();
+        assert_eq!(
+            create_stream(null(), synth, null(), &mut stream_again),
+            S_OK
+        );
+        assert_eq!(stream, stream_again);
+        assert_eq!(
+            create_stream(null(), synth, c"x".as_ptr(), null_mut()),
+            super::super::xasync::E_INVALIDARG
+        );
+
+        assert_eq!(close(null(), synth), S_OK);
+        assert_eq!(close(null(), stream), S_OK);
+        assert_eq!(close(null(), null()), S_OK);
+        assert_eq!(set_default_voice(null(), synth), S_OK);
+        assert_eq!(set_default_voice(null(), null()), S_OK);
+        assert_eq!(set_custom_voice(null(), synth, c"voice".as_ptr()), S_OK);
+        assert_eq!(set_custom_voice(null(), null(), null()), S_OK);
+        assert_eq!(enumerate_voices(null(), null_mut(), null()), S_OK);
+    }
+
+    #[test]
+    fn stream_size_and_empty_wave_header_are_sixteen_khz_mono_pcm() {
+        let mut size = 0usize;
+        assert_eq!(stream_size(null(), null(), &mut size), S_OK);
+        assert_eq!(size, 44);
+        assert_eq!(
+            stream_size(null(), null(), null_mut()),
+            super::super::xasync::E_INVALIDARG
+        );
+
+        let mut bytes = [0xCCu8; 64];
+        let mut used = 0usize;
+        assert_eq!(
+            stream_data(null(), null(), bytes.len(), bytes.as_mut_ptr(), &mut used),
+            S_OK
+        );
+        assert_eq!(used, 44);
+        assert!(bytes[44..].iter().all(|&b| b == 0xCC));
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(le32(&bytes, 4), 36);
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert_eq!(&bytes[12..16], b"fmt ");
+        assert_eq!(le32(&bytes, 16), 16);
+        assert_eq!(le16(&bytes, 20), 1);
+        assert_eq!(le16(&bytes, 22), 1);
+        assert_eq!(le32(&bytes, 24), 16_000);
+        assert_eq!(le32(&bytes, 28), 32_000);
+        assert_eq!(le16(&bytes, 32), 2);
+        assert_eq!(le16(&bytes, 34), 16);
+        assert_eq!(&bytes[36..40], b"data");
+        assert_eq!(le32(&bytes, 40), 0);
+
+        let mut exact = [0u8; 44];
+        assert_eq!(
+            stream_data(null(), null(), exact.len(), exact.as_mut_ptr(), null_mut()),
+            S_OK
+        );
+        assert_eq!(&exact[..], &bytes[..44]);
+    }
+
+    #[test]
+    fn stream_data_refuses_a_null_or_short_buffer_without_touching_it() {
+        let mut bytes = [0xAAu8; 44];
+        let mut used = 0x1234usize;
+        assert_eq!(
+            stream_data(null(), null(), 43, bytes.as_mut_ptr(), &mut used),
+            E_NOT_SUFFICIENT_BUFFER
+        );
+        assert!(bytes.iter().all(|&b| b == 0xAA));
+        assert_eq!(used, 0x1234);
+        assert_eq!(
+            stream_data(null(), null(), bytes.len(), null_mut(), &mut used),
+            E_NOT_SUFFICIENT_BUFFER
+        );
+        assert_eq!(used, 0x1234);
+        assert_eq!(
+            stream_data(null(), null(), 100, null_mut(), null_mut()),
+            E_NOT_SUFFICIENT_BUFFER
+        );
+        let mut zero = [0x55u8; 44];
+        assert_eq!(
+            stream_data(null(), null(), 0, zero.as_mut_ptr(), &mut used),
+            E_NOT_SUFFICIENT_BUFFER
+        );
+        assert!(zero.iter().all(|&b| b == 0x55));
+        assert_eq!(used, 0x1234);
+    }
+}
