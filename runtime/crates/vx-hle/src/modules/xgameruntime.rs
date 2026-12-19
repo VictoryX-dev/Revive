@@ -278,3 +278,119 @@ pub(crate) fn module() -> HleModule {
         ],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+
+    use super::*;
+    use crate::modules::xpackage;
+
+    #[test]
+    fn guid_formats_in_hyphenated_lowercase_hex() {
+        let g = Guid::new(
+            0x0b9d_556e,
+            0xab70,
+            0x43f4,
+            [0xba, 0xa0, 0x99, 0x99, 0xac, 0x4c, 0xb0, 0x40],
+        );
+        assert_eq!(g.to_string(), "0b9d556e-ab70-43f4-baa0-9999ac4cb040");
+        assert_eq!(
+            Guid::new(0, 0, 0, [0; 8]).to_string(),
+            "00000000-0000-0000-0000-000000000000"
+        );
+    }
+
+    #[test]
+    fn put_writes_through_non_null_and_refuses_null() {
+        let mut value = 0u32;
+        assert_eq!(put(&mut value, 0xdead_beef), S_OK);
+        assert_eq!(value, 0xdead_beef);
+        assert_eq!(put(std::ptr::null_mut::<u32>(), 1), xasync::E_INVALIDARG);
+    }
+
+    #[test]
+    fn put_string_requires_room_for_the_text_and_its_nul() {
+        let mut buffer = [0xAAu8; 8];
+        let mut used = 0usize;
+        assert_eq!(put_string("abc", 4, buffer.as_mut_ptr(), &mut used), S_OK);
+        assert_eq!(&buffer[..4], b"abc\0");
+        assert_eq!(used, 4);
+        assert_eq!(&buffer[4..], &[0xAA; 4]);
+
+        let mut utf8 = [0u8; 3];
+        assert_eq!(
+            put_string("é", 3, utf8.as_mut_ptr(), std::ptr::null_mut()),
+            S_OK
+        );
+        assert_eq!(utf8, [0xC3, 0xA9, 0]);
+
+        let mut small = [0x55u8; 3];
+        assert_eq!(
+            put_string("abc", small.len(), small.as_mut_ptr(), &mut used),
+            xasync::E_NOT_SUFFICIENT_BUFFER
+        );
+        assert_eq!(small, [0x55; 3]);
+        assert_eq!(
+            put_string("", 1, std::ptr::null_mut(), &mut used),
+            xasync::E_NOT_SUFFICIENT_BUFFER
+        );
+        let mut empty = [0xFFu8; 1];
+        assert_eq!(
+            put_string("", 1, empty.as_mut_ptr(), std::ptr::null_mut()),
+            S_OK
+        );
+        assert_eq!(empty, [0]);
+    }
+
+    #[test]
+    fn text_accepts_null_and_reads_c_strings_lossily() {
+        assert_eq!(text(std::ptr::null()), None);
+        let hello = CString::new("hello").unwrap();
+        assert_eq!(text(hello.as_ptr()), Some("hello".to_owned()));
+        let empty = CString::new("").unwrap();
+        assert_eq!(text(empty.as_ptr()), Some(String::new()));
+        let invalid = CString::new(vec![0xff, b'a']).unwrap();
+        assert_eq!(text(invalid.as_ptr()), Some("\u{fffd}a".to_owned()));
+    }
+
+    #[test]
+    fn query_api_impl_answers_known_interfaces_and_refuses_the_rest() {
+        let mut object: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            QueryApiImpl(&xpackage::PROVIDER, &xpackage::IID_2026, &mut object),
+            S_OK
+        );
+        assert_eq!(
+            object,
+            (&xpackage::OBJECT as *const Object).cast_mut().cast()
+        );
+        assert_eq!(
+            QueryApiImpl(
+                &xpackage::PROVIDER,
+                &xpackage::IID_2026,
+                std::ptr::null_mut()
+            ),
+            NOT_SUPPORTED
+        );
+
+        let unknown = Guid::new(1, 2, 3, [4; 8]);
+        let mut refused: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            QueryApiImpl(&unknown, &unknown, &mut refused),
+            NOT_SUPPORTED
+        );
+        assert!(refused.is_null());
+        assert_eq!(
+            QueryApiImpl(std::ptr::null(), std::ptr::null(), &mut refused),
+            NOT_SUPPORTED
+        );
+    }
+
+    #[test]
+    fn token_increases_with_each_call() {
+        let first = token();
+        let second = token();
+        assert!(second > first);
+    }
+}
