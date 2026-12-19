@@ -373,3 +373,239 @@ pub(crate) fn report() {
         if outside.is_empty() { "none".to_owned() } else { outside.join("; ") },
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn creation(len: usize, borrowed: bool, verdict: Verdict) -> Creation {
+        Creation {
+            len,
+            borrowed,
+            verdict,
+            chain: [0; DEPTH],
+            flags: None,
+        }
+    }
+
+    fn records(rows: &[(usize, usize, bool, Verdict)]) -> BTreeMap<(usize, u64), Creation> {
+        rows.iter()
+            .enumerate()
+            .map(|(i, &(start, len, borrowed, verdict))| {
+                ((start, i as u64 + 1), creation(len, borrowed, verdict))
+            })
+            .collect()
+    }
+
+    fn spans(v: &[Desc]) -> Vec<(usize, usize)> {
+        v.iter().map(|d| (d.start, d.len)).collect()
+    }
+
+    #[test]
+    fn verdict_words_name_outcomes_and_borrowed_memory() {
+        assert_eq!(
+            Verdict::Registered(Heap::WcHeap).words(false),
+            "registered (write-combined heap)"
+        );
+        assert_eq!(
+            Verdict::Registered(Heap::Coherent).words(false),
+            "registered (coherent heap)"
+        );
+        assert_eq!(Verdict::Out(Out::GpuWrite).words(false), "a GPU-write bind");
+        assert_eq!(
+            Verdict::Out(Out::Readback).words(false),
+            "the readback mark"
+        );
+        assert_eq!(
+            Verdict::Out(Out::Elsewhere).words(false),
+            "memory partly outside the two heaps"
+        );
+        assert_eq!(
+            Verdict::Out(Out::Over).words(false),
+            "over memory another registered buffer holds"
+        );
+        assert_eq!(
+            Verdict::Out(Out::Api).words(false),
+            "an API resource made for it"
+        );
+        assert_eq!(Verdict::Texture.words(false), "no class (a texture)");
+        assert_eq!(Verdict::Undecided.words(false), "no class (not decided)");
+        assert_eq!(
+            Verdict::Texture.words(true),
+            "borrowed memory, no class (a texture)"
+        );
+        assert_eq!(
+            Verdict::Registered(Heap::Coherent).words(true),
+            "borrowed memory, registered (coherent heap)"
+        );
+    }
+
+    #[test]
+    fn kind_words_format_flags_verdict_and_creator_chain() {
+        let chain = [0u64; DEPTH];
+        let kind = (
+            false,
+            Verdict::Registered(Heap::Coherent),
+            Some((0x18u16, 0x1bu16, true)),
+            chain,
+        );
+        assert_eq!(
+            Desc::kind_words(&kind),
+            "bind 0x18, mem_flags 0x1b (CPU's kind 3, GPU's kind 3, the readback mark), a ring member, registered (coherent heap), created by (no frame outside the layer)"
+        );
+
+        let kind = (true, Verdict::Out(Out::GpuWrite), None, chain);
+        assert_eq!(
+            Desc::kind_words(&kind),
+            "flags not read, borrowed memory, a GPU-write bind, created by (no frame outside the layer)"
+        );
+
+        let kind = (false, Verdict::Texture, Some((0u16, 2u16, false)), chain);
+        assert_eq!(
+            Desc::kind_words(&kind),
+            "bind 0x0, mem_flags 0x2 (CPU's kind 2, GPU's kind 0), no class (a texture), created by (no frame outside the layer)"
+        );
+
+        let desc = Desc {
+            start: 0x120,
+            len: 64,
+            borrowed: false,
+            verdict: Verdict::Texture,
+            flags: None,
+            chain,
+        };
+        assert_eq!(
+            desc.words(),
+            "64 B at 0x120, flags not read, no class (a texture), created by (no frame outside the layer)"
+        );
+    }
+
+    #[test]
+    fn innermost_picks_the_smallest_covering_creation() {
+        let m = records(&[
+            (0x100, 0x100, false, Verdict::Texture),
+            (0x110, 0x40, true, Verdict::Registered(Heap::Coherent)),
+            (0x120, 0x10, true, Verdict::Registered(Heap::WcHeap)),
+            (0x130, 0x20, true, Verdict::Out(Out::Over)),
+        ]);
+
+        let d = innermost(&m, 0x125).unwrap();
+        assert_eq!(spans(&[d]), vec![(0x120, 0x10)]);
+        assert!(d.borrowed);
+        assert!(matches!(d.verdict, Verdict::Registered(Heap::WcHeap)));
+
+        for at in [0x130, 0x14f] {
+            let d = innermost(&m, at).unwrap();
+            assert_eq!(spans(&[d]), vec![(0x130, 0x20)], "at {at:#x}");
+            assert!(matches!(d.verdict, Verdict::Out(Out::Over)));
+        }
+        for at in [0x100, 0x150, 0x1ff] {
+            let d = innermost(&m, at).unwrap();
+            assert_eq!(spans(&[d]), vec![(0x100, 0x100)], "at {at:#x}");
+            assert!(!d.borrowed);
+            assert!(matches!(d.verdict, Verdict::Texture));
+        }
+        let d = innermost(&m, 0x110).unwrap();
+        assert_eq!(spans(&[d]), vec![(0x110, 0x40)]);
+        assert!(matches!(d.verdict, Verdict::Registered(Heap::Coherent)));
+
+        assert!(innermost(&m, 0x0f).is_none());
+        assert!(innermost(&m, 0x200).is_none());
+        assert!(innermost(&BTreeMap::new(), 0x100).is_none());
+    }
+
+    fn with_map<T>(rows: &[(usize, usize, bool, Verdict)], f: impl FnOnce() -> T) -> T {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = {
+            let mut map = creations();
+            std::mem::take(&mut *map)
+        };
+        {
+            let mut map = creations();
+            *map = records(rows);
+        }
+        let result = f();
+        {
+            let mut map = creations();
+            *map = saved;
+        }
+        result
+    }
+
+    #[test]
+    fn meeting_reports_overlaps_by_start_up_to_the_limit() {
+        let rows = [
+            (0x100, 0x100, false, Verdict::Texture),
+            (0x120, 0x40, true, Verdict::Out(Out::Over)),
+            (0x180, 0x20, false, Verdict::Texture),
+            (0x300, 0x10, false, Verdict::Texture),
+            (0x50, 0x100, false, Verdict::Out(Out::Elsewhere)),
+        ];
+        with_map(&rows, || {
+            let (v, n) = meeting(0x180, 0x190, 10);
+            assert_eq!(n, 2);
+            assert_eq!(spans(&v), vec![(0x100, 0x100), (0x180, 0x20)]);
+
+            let (v, n) = meeting(0x180, 0x190, 1);
+            assert_eq!(n, 2);
+            assert_eq!(spans(&v), vec![(0x180, 0x20)]);
+
+            let (v, n) = meeting(0x50, 0x150, 10);
+            assert_eq!(n, 3);
+            assert_eq!(
+                spans(&v),
+                vec![(0x50, 0x100), (0x100, 0x100), (0x120, 0x40)]
+            );
+
+            let (v, n) = meeting(0x1a0, 0x1c0, 10);
+            assert_eq!(
+                n, 1,
+                "the creation ending at the range start is not meeting"
+            );
+            assert_eq!(spans(&v), vec![(0x100, 0x100)]);
+        });
+    }
+
+    #[test]
+    fn pieces_split_meeting_edges_and_pick_the_innermost() {
+        let rows = [
+            (0x100, 0x100, false, Verdict::Texture),
+            (0x120, 0x40, true, Verdict::Out(Out::Over)),
+            (0x180, 0x20, false, Verdict::Registered(Heap::Coherent)),
+        ];
+        with_map(&rows, || {
+            let got: Vec<(usize, usize, Option<(usize, usize)>)> = pieces(0x110, 0x1b0)
+                .into_iter()
+                .map(|(a, b, d)| (a, b, d.map(|d| (d.start, d.len))))
+                .collect();
+            assert_eq!(
+                got,
+                vec![
+                    (0x110, 0x120, Some((0x100, 0x100))),
+                    (0x120, 0x160, Some((0x120, 0x40))),
+                    (0x160, 0x180, Some((0x100, 0x100))),
+                    (0x180, 0x1a0, Some((0x180, 0x20))),
+                    (0x1a0, 0x1b0, Some((0x100, 0x100))),
+                ]
+            );
+
+            let got: Vec<(usize, usize, Option<(usize, usize)>)> = pieces(0x101, 0x103)
+                .into_iter()
+                .map(|(a, b, d)| (a, b, d.map(|d| (d.start, d.len))))
+                .collect();
+            assert_eq!(got, vec![(0x101, 0x103, Some((0x100, 0x100)))]);
+
+            let outside = pieces(0x400, 0x410);
+            assert_eq!(outside.len(), 1);
+            assert_eq!((outside[0].0, outside[0].1), (0x400, 0x410));
+            assert!(outside[0].2.is_none());
+        });
+        with_map(&[], || {
+            let none = pieces(0x10, 0x20);
+            assert_eq!(none.len(), 1);
+            assert_eq!((none[0].0, none[0].1), (0x10, 0x20));
+            assert!(none[0].2.is_none());
+        });
+    }
+}
