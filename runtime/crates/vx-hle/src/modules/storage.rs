@@ -164,3 +164,70 @@ static VTABLE: Methods<8> = Methods([
     prompt_for_space as *const (), // 0x30
     prompt_result as *const (),    // 0x38
 ]);
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "vx-storage-test-{}-{tag}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn used_bytes_returns_zero_for_a_missing_or_empty_directory() {
+        let dir = TempDir::new("empty");
+        assert_eq!(used_bytes(dir.path()), 0);
+        assert_eq!(used_bytes(&dir.path().join("absent")), 0);
+    }
+
+    #[test]
+    fn used_bytes_sums_nested_files_and_ignores_empty_ones() {
+        let dir = TempDir::new("nested");
+        let root = dir.path();
+        std::fs::write(root.join("a.txt"), b"abc").unwrap();
+        std::fs::write(root.join("empty"), b"").unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("b.bin"), [0u8; 5]).unwrap();
+        let deep = sub.join("deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("c"), b"1234567").unwrap();
+
+        assert_eq!(used_bytes(root), 15);
+        assert_eq!(used_bytes(&sub), 12);
+        assert_eq!(used_bytes(&deep), 7);
+    }
+
+    #[test]
+    fn disk_free_reports_space_for_an_existing_directory_and_unknown_for_a_missing_one() {
+        let dir = TempDir::new("free");
+        let free = disk_free(dir.path());
+        assert!(free > 0, "free={free}");
+        assert_ne!(free, u64::MAX);
+        assert_eq!(disk_free(&dir.path().join("absent")), u64::MAX);
+    }
+}
