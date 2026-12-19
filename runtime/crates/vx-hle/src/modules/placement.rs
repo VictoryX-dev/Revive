@@ -1776,4 +1776,38 @@ mod tests {
             div_off / div_on
         );
     }
+
+    #[test]
+    fn parse_cpu_set_buffer_skips_foreign_records_and_stops_on_bad_sizes() {
+        let mut raw = vec![0u8; 76];
+        // A non-CpuSetInformation record (Type = 1) is skipped.
+        raw[0..4].copy_from_slice(&32u32.to_le_bytes());
+        raw[4..8].copy_from_slice(&1u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&0x111u32.to_le_bytes());
+        // A valid record with a 40-byte stride and a 4-byte partial tail after it.
+        raw[32..36].copy_from_slice(&40u32.to_le_bytes());
+        raw[40..44].copy_from_slice(&0x200u32.to_le_bytes());
+        raw[44..46].copy_from_slice(&2u16.to_le_bytes());
+        raw[46] = 5;
+        raw[47] = 2;
+        raw[48] = 3;
+        raw[50] = 1;
+        assert_eq!(
+            super::parse_cpu_set_buffer(&raw),
+            vec![make_entry(0x200, 2, 5, 3, 1)]
+        );
+
+        // A zero size must not loop; an undersized or overlong record stops the walk.
+        let mut zero_size = vec![0u8; 32];
+        zero_size[0..4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(super::parse_cpu_set_buffer(&zero_size).is_empty());
+
+        let mut too_small = vec![0u8; 32];
+        too_small[0..4].copy_from_slice(&16u32.to_le_bytes());
+        assert!(super::parse_cpu_set_buffer(&too_small).is_empty());
+
+        let mut truncated = vec![0u8; 20];
+        truncated[0..4].copy_from_slice(&32u32.to_le_bytes());
+        assert!(super::parse_cpu_set_buffer(&truncated).is_empty());
+    }
 }
