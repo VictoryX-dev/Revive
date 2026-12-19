@@ -75,3 +75,100 @@ fn name_before(file: &[u8], nul: usize) -> Option<&str> {
         .find(|&l| usize::from(file[l]) == nul - l)
         .and_then(|l| std::str::from_utf8(&file[l + 1..nul]).ok())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record_bytes(name: &[u8], kind: u8, unpacked: u32, packed: &[u8]) -> Vec<u8> {
+        let n = 12 + packed.len() as u32;
+        let mut out = vec![name.len() as u8 + 1];
+        out.extend_from_slice(name);
+        out.push(0);
+        out.push(kind);
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&MARKER);
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&unpacked.to_le_bytes());
+        out.extend_from_slice(packed);
+        out
+    }
+
+    fn marker_at(file: &[u8]) -> usize {
+        file.windows(4).position(|w| w == MARKER).expect("marker")
+    }
+
+    #[test]
+    fn is_sgd5_finds_the_magic_anywhere_in_the_file() {
+        assert!(!is_sgd5(&record_bytes(b"PS_A", 0x32, 0, &[])));
+        let mut archive = b"header".to_vec();
+        archive.extend_from_slice(MAGIC);
+        archive.extend_from_slice(b"body");
+        assert!(is_sgd5(&archive));
+    }
+
+    #[test]
+    fn records_read_header_fields_and_unpack_a_stored_block() {
+        // Final stored deflate block with LEN 0: a valid empty payload.
+        let packed = [0x01, 0x00, 0x00, 0xFF, 0xFF];
+        let bytes = record_bytes(b"PS_A", 0x32, 0, &packed);
+        let recs: Vec<_> = records(&bytes).collect();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].offset, 11);
+        assert_eq!(recs[0].name, Some("PS_A"));
+        assert_eq!(recs[0].kind, 0x32);
+        assert_eq!(recs[0].unpack(), Some(Vec::new()));
+
+        let mut corrupt = bytes.clone();
+        let corrupt_at = marker_at(&corrupt);
+        corrupt[corrupt_at + 12] = 0x00;
+        let rec = records(&corrupt).next().expect("record");
+        assert_eq!(rec.unpack(), None);
+    }
+
+    #[test]
+    fn records_allow_a_missing_name_and_keep_multiple_records_in_order() {
+        let packed = [0x01, 0x00, 0x00, 0xFF, 0xFF];
+        let prefix = b"junk";
+        let first = record_bytes(b"PS_A", 0x32, 0, &packed);
+        let mut second = record_bytes(b"PS_B", 0x41, 0, &packed);
+        let second_at = prefix.len() + first.len() + marker_at(&second);
+        second[5] = b'X';
+
+        let mut archive = prefix.to_vec();
+        archive.extend_from_slice(&first);
+        archive.extend_from_slice(&second);
+        let recs: Vec<_> = records(&archive).collect();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(
+            (recs[0].offset, recs[0].name, recs[0].kind),
+            (prefix.len() + 11, Some("PS_A"), 0x32)
+        );
+        assert_eq!(
+            (recs[1].offset, recs[1].name, recs[1].kind),
+            (second_at, None, 0x41)
+        );
+    }
+
+    #[test]
+    fn records_reject_bad_sizes_and_truncated_payloads() {
+        let base = record_bytes(b"PS_A", 0x32, 0, &[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+
+        let mut mismatch = base.clone();
+        let at = marker_at(&mismatch);
+        mismatch[at - 4] = mismatch[at - 4].wrapping_add(1);
+        assert_eq!(records(&mismatch).count(), 0);
+
+        let mut too_short = base.clone();
+        too_short[at - 4..at].copy_from_slice(&11u32.to_le_bytes());
+        too_short[at + 4..at + 8].copy_from_slice(&11u32.to_le_bytes());
+        assert_eq!(records(&too_short).count(), 0);
+
+        let oversized = record_bytes(b"PS_A", 0x32, (64 << 20) + 1, &[]);
+        assert_eq!(records(&oversized).count(), 0);
+
+        let mut truncated = base;
+        truncated.pop();
+        assert_eq!(records(&truncated).count(), 0);
+    }
+}
