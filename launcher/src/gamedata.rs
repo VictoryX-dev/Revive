@@ -541,4 +541,28 @@ mod tests {
         assert!(has_saves(&d));
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn cache_stats_counts_pipeline_and_shader_files_recursively() {
+        let d = temp("stats");
+        assert_eq!(cache_stats(&d), CacheStats::default());
+        std::fs::create_dir_all(d.join("pipelines").join("nested")).unwrap();
+        std::fs::create_dir_all(d.join("shaders").join("nested")).unwrap();
+        std::fs::create_dir_all(d.join("images")).unwrap();
+        std::fs::write(d.join("pipelines").join("a.bin"), vec![0u8; 100]).unwrap();
+        std::fs::write(d.join("pipelines").join("nested").join("b.bin"), vec![1u8; 50]).unwrap();
+        std::fs::write(d.join("shaders").join("c.bin"), vec![2u8; 7]).unwrap();
+        std::fs::write(d.join("shaders").join("nested").join("e.bin"), vec![3u8; 9]).unwrap();
+        std::fs::write(d.join("images").join("d.bin"), vec![4u8; 3]).unwrap();
+        std::fs::write(d.join("root.txt"), b"12345").unwrap();
+        assert_eq!(
+            cache_stats(&d),
+            CacheStats {
+                pipeline_files: 2,
+                shader_files: 2,
+                bytes: 100 + 50 + 7 + 9 + 3 + 5,
+            }
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
