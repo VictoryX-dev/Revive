@@ -187,3 +187,76 @@ static EVENTS_VTABLE: Methods<4> = Methods([
     add_ref as *const (),
     write_event as *const (), // 0x18
 ]);
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    fn os(items: &[&str]) -> Vec<std::ffi::OsString> {
+        items.iter().map(std::ffi::OsString::from).collect()
+    }
+
+    #[test]
+    fn relaunch_args_replace_the_title_exe_and_append_new_arguments() {
+        let ours = os(&[
+            "run",
+            "C:\\old\\game.exe",
+            "--option",
+            "--",
+            "old title arg",
+        ]);
+        let out = relaunch_args(
+            ours,
+            OsStr::new("C:\\old\\game.exe"),
+            "D:\\new\\game.exe",
+            "  one\ttwo  ",
+        );
+        assert_eq!(
+            out,
+            os(&["run", "D:\\new\\game.exe", "--option", "--", "one", "two"])
+        );
+    }
+
+    #[test]
+    fn relaunch_args_drop_earlier_title_args_and_keep_options() {
+        let ours = os(&["run", "--windowed", "--", "stale", "--also-stale"]);
+        let out = relaunch_args(ours, OsStr::new("C:\\old\\game.exe"), "", "fresh");
+        assert_eq!(out, os(&["run", "--windowed", "--", "fresh"]));
+    }
+
+    #[test]
+    fn relaunch_args_do_not_add_a_separator_without_new_arguments() {
+        let ours = os(&["run", "C:\\old\\game.exe", "--", "stale"]);
+        let out = relaunch_args(
+            ours,
+            OsStr::new("C:\\old\\game.exe"),
+            "D:\\new\\game.exe",
+            "   ",
+        );
+        assert_eq!(out, os(&["run", "D:\\new\\game.exe"]));
+
+        let out = relaunch_args(
+            os(&["run", "C:\\old\\game.exe"]),
+            OsStr::new("C:\\old\\game.exe"),
+            "",
+            "",
+        );
+        assert_eq!(out, os(&["run", "C:\\old\\game.exe"]));
+    }
+
+    #[test]
+    fn features_served_are_exactly_the_available_areas() {
+        for feature in 0..22 {
+            let expected = !matches!(feature, 17 | 21);
+            assert_eq!(
+                is_feature_available(std::ptr::null(), feature),
+                expected,
+                "feature {feature}"
+            );
+        }
+        assert!(!is_feature_available(std::ptr::null(), 22));
+        assert!(!is_feature_available(std::ptr::null(), u32::MAX));
+    }
+}
