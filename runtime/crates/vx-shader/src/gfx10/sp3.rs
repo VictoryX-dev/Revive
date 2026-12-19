@@ -657,3 +657,230 @@ fn valu(name: &str, v: &Valu, encoding: Encoding) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flags_text(cache: Cache, dlc_first: bool) -> String {
+        let mut out = String::new();
+        flags(&mut out, &cache, dlc_first);
+        out
+    }
+
+    #[test]
+    fn scalar_names_cover_register_ranges_and_special_codes() {
+        assert_eq!(scalar_name(0), "s0");
+        assert_eq!(scalar_name(105), "s105");
+        assert_eq!(scalar_name(106), "vcc_lo");
+        assert_eq!(scalar_name(107), "vcc_hi");
+        assert_eq!(scalar_name(108), "ttmp0");
+        assert_eq!(scalar_name(123), "ttmp15");
+        assert_eq!(scalar_name(124), "m0");
+        assert_eq!(scalar_name(125), "null");
+        assert_eq!(scalar_name(126), "exec_lo");
+        assert_eq!(scalar_name(127), "exec_hi");
+        assert_eq!(scalar_name(128), "exec_hi");
+        assert_eq!(scalar_name(255), "exec_hi");
+    }
+
+    #[test]
+    fn const_names_cover_integers_floats_and_source_specials() {
+        for (code, expected) in [
+            (128u8, "0"),
+            (129, "1"),
+            (192, "64"),
+            (193, "-1"),
+            (194, "-2"),
+            (208, "-16"),
+            (240, "0.5"),
+            (241, "-0.5"),
+            (242, "1.0"),
+            (243, "-1.0"),
+            (244, "2.0"),
+            (245, "-2.0"),
+            (246, "4.0"),
+            (247, "-4.0"),
+            (248, "0.15915494"),
+            (235, "src_shared_base"),
+            (236, "src_shared_limit"),
+            (237, "src_private_base"),
+            (238, "src_private_limit"),
+            (239, "src_pops_exiting_wave_id"),
+            (251, "src_vccz"),
+            (252, "src_execz"),
+            (253, "src_scc"),
+            (254, "src_lds_direct"),
+            (0, "<src 0>"),
+            (127, "<src 127>"),
+            (209, "<src 209>"),
+            (234, "<src 234>"),
+            (249, "<src 249>"),
+            (255, "<src 255>"),
+        ] {
+            assert_eq!(const_name(code), expected, "code {code}");
+        }
+    }
+
+    #[test]
+    fn operand_display_formats_registers_ranges_literals_and_attributes() {
+        assert_eq!(Operand::Scalar { code: 7, dwords: 1 }.to_string(), "s7");
+        assert_eq!(
+            Operand::Scalar { code: 7, dwords: 4 }.to_string(),
+            "s[7:10]"
+        );
+        assert_eq!(
+            Operand::Scalar {
+                code: 106,
+                dwords: 2
+            }
+            .to_string(),
+            "vcc"
+        );
+        assert_eq!(
+            Operand::Scalar {
+                code: 126,
+                dwords: 2
+            }
+            .to_string(),
+            "exec"
+        );
+        assert_eq!(
+            Operand::Scalar {
+                code: 108,
+                dwords: 3
+            }
+            .to_string(),
+            "ttmp[0:2]"
+        );
+        assert_eq!(
+            Operand::Scalar {
+                code: 123,
+                dwords: 2
+            }
+            .to_string(),
+            "ttmp[15:16]"
+        );
+        assert_eq!(
+            Operand::Scalar {
+                code: 125,
+                dwords: 9
+            }
+            .to_string(),
+            "null"
+        );
+        assert_eq!(Operand::Vector { reg: 0, dwords: 1 }.to_string(), "v0");
+        assert_eq!(Operand::Vector { reg: 5, dwords: 4 }.to_string(), "v[5:8]");
+        assert_eq!(Operand::Const(128).to_string(), "0");
+        assert_eq!(Operand::Const(193).to_string(), "-1");
+        assert_eq!(Operand::Const(248).to_string(), "0.15915494");
+        assert_eq!(Operand::Const(249).to_string(), "<src 249>");
+        assert_eq!(Operand::Literal(0xDEAD_BEEF).to_string(), "lit(0xdeadbeef)");
+        assert_eq!(Operand::Literal(0).to_string(), "lit(0x00000000)");
+        for (chan, axis) in ['x', 'y', 'z', 'w'].into_iter().enumerate() {
+            assert_eq!(
+                Operand::Attr {
+                    index: 3,
+                    chan: chan as u8,
+                    high: true
+                }
+                .to_string(),
+                format!("attr3.{axis}")
+            );
+        }
+        assert_eq!(
+            Operand::Attr {
+                index: 255,
+                chan: 6,
+                high: false
+            }
+            .to_string(),
+            "attr255.z"
+        );
+    }
+
+    #[test]
+    fn hardware_register_and_waitcount_names_use_the_encoded_fields() {
+        assert_eq!(hwreg(1 | 31 << 11), "hwreg(HW_REG_MODE)");
+        assert_eq!(hwreg(20 | 31 << 11), "hwreg(HW_REG_SHADER_FLAT_SCRATCH_LO)");
+        assert_eq!(hwreg(21 | 31 << 11), "hwreg(HW_REG_SHADER_FLAT_SCRATCH_HI)");
+        assert_eq!(hwreg(25 | 31 << 11), "hwreg(HW_REG_POPS_PACKER)");
+        assert_eq!(hwreg(1 | 1 << 6 | 31 << 11), "hwreg(HW_REG_MODE, 1, 32)");
+        assert_eq!(hwreg(5 | 2 << 6 | 3 << 11), "hwreg(5, 2, 4)");
+        assert_eq!(hwreg(0), "hwreg(0, 0, 1)");
+        assert_eq!(hwreg(0xFFFF), "hwreg(63, 31, 32)");
+
+        assert_eq!(waitcnt(0xFFFF), "0xffff");
+        assert_eq!(waitcnt(0), "0x0000");
+        assert_eq!(waitcnt(0x3F75), "vmcnt(5)");
+        assert_eq!(waitcnt(0xFF75), "vmcnt(53)");
+        assert_eq!(waitcnt(0xFF2F), "expcnt(2)");
+        assert_eq!(waitcnt(0xC57F), "lgkmcnt(5)");
+        assert_eq!(waitcnt(0xC52F), "expcnt(2) & lgkmcnt(5)");
+        assert_eq!(waitcnt(0xC00F), "expcnt(0) & lgkmcnt(0)");
+    }
+
+    #[test]
+    fn sendmsg_names_messages_operations_and_special_case() {
+        assert_eq!(sendmsg(0), "sendmsg(0, GS_OP_NOP, 0)");
+        assert_eq!(sendmsg(3), "sendmsg(MSG_GS_DONE, GS_OP_NOP)");
+        assert_eq!(
+            sendmsg(3 | 1 << 4 | 2 << 8),
+            "sendmsg(MSG_GS_DONE, GS_OP_CUT, 2)"
+        );
+        assert_eq!(
+            sendmsg(2 | 1 << 4 | 2 << 8),
+            "sendmsg(MSG_GS, GS_OP_CUT, 2)"
+        );
+        assert_eq!(
+            sendmsg(7 | 3 << 4 | 3 << 8),
+            "sendmsg(MSG_ORDERED_PS_DONE, GS_OP_EMIT_CUT, 3)"
+        );
+        assert_eq!(sendmsg(9), "sendmsg(MSG_GS_ALLOC_REQ, GS_OP_NOP, 0)");
+        assert_eq!(sendmsg(15 | 4 << 4 | 1 << 8), "sendmsg(15, 4, 1)");
+        assert_eq!(sendmsg(0xFF), "sendmsg(15, 7, 0)");
+    }
+
+    #[test]
+    fn buffer_formats_and_cache_flags_follow_the_table_and_order() {
+        assert_eq!(buffer_format(0), "BUF_FMT_INVALID");
+        assert_eq!(buffer_format(1), "BUF_FMT_8_UNORM");
+        assert_eq!(buffer_format(13), "BUF_FMT_16_FLOAT");
+        assert_eq!(buffer_format(20), "BUF_FMT_32_UINT");
+        assert_eq!(buffer_format(21), "BUF_FMT_32_SINT");
+        assert_eq!(buffer_format(22), "BUF_FMT_32_FLOAT");
+        assert_eq!(buffer_format(77), "BUF_FMT_32_32_32_32_FLOAT");
+        assert_eq!(buffer_format(78), "78");
+        assert_eq!(buffer_format(255), "255");
+
+        assert_eq!(flags_text(Cache::default(), false), "");
+        assert_eq!(flags_text(Cache::default(), true), "");
+        let glc = Cache {
+            glc: true,
+            slc: false,
+            dlc: false,
+        };
+        assert_eq!(flags_text(glc, false), "glc");
+        assert_eq!(flags_text(glc, true), "glc");
+        let all = Cache {
+            glc: true,
+            slc: true,
+            dlc: true,
+        };
+        assert_eq!(flags_text(all, false), "glc slc dlc");
+        assert_eq!(flags_text(all, true), "dlc glc slc");
+        let slc = Cache {
+            glc: false,
+            slc: true,
+            dlc: false,
+        };
+        assert_eq!(flags_text(slc, true), "slc");
+        let dlc = Cache {
+            glc: false,
+            slc: false,
+            dlc: true,
+        };
+        assert_eq!(flags_text(dlc, false), "dlc");
+        assert_eq!(flags_text(dlc, true), "dlc");
+    }
+}
