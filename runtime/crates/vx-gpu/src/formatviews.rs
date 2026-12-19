@@ -192,3 +192,38 @@ pub(crate) fn report(frames: f64) {
         at(N::TitleLists),
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{casts_for, pair};
+
+    #[test]
+    fn only_the_tables_pair_is_a_cast_pair() {
+        assert!(pair(42, 67));
+        assert!(!pair(67, 42));
+        assert!(!pair(42, 42));
+        assert!(!pair(0, 0));
+    }
+
+    #[test]
+    fn a_table_cast_needs_unordered_access_no_depth_and_one_sample() {
+        const DEPTH: u32 = 0x2;
+        const UNORDERED: u32 = 0x4;
+        assert_eq!(casts_for(42, UNORDERED, 1, &[]), vec![67]);
+        assert_eq!(casts_for(42, UNORDERED, 0, &[]), vec![67]);
+        assert!(casts_for(42, 0, 1, &[]).is_empty());
+        assert!(casts_for(42, UNORDERED | DEPTH, 1, &[]).is_empty());
+        assert!(casts_for(42, UNORDERED, 2, &[]).is_empty());
+        assert!(casts_for(67, UNORDERED, 1, &[]).is_empty());
+    }
+
+    #[test]
+    fn the_titles_list_is_converted_and_deduplicated_against_the_casts() {
+        // 118 is the title's PC alias for format 45.
+        assert_eq!(
+            casts_for(10, 0, 1, &[0, 10, 118, 118, 45, 67]),
+            vec![45, 67]
+        );
+        assert_eq!(casts_for(42, 0x4, 1, &[118, 67, 42]), vec![67, 45]);
+    }
+}
