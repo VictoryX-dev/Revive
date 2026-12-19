@@ -833,3 +833,85 @@ pub(crate) fn collapsible_card(
     });
     ui.add_space(14.0);
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{Fixed, plain_help, plain_label, pretty_choice};
+
+    #[test]
+    fn pretty_choice_names_known_tokens_case_insensitively() {
+        for (raw, want) in [
+            ("OFF", "Off"),
+            ("On", "On"),
+            ("fsr", "FSR"),
+            ("DLSS", "DLSS"),
+            ("xEsS", "XeSS"),
+            ("dittosr", "DittoSR"),
+            ("xefg", "XeFG"),
+            ("mvfg", "MVFG"),
+            ("ditto", "Ditto"),
+            ("AUTO-SOFT", "Auto (soft)"),
+            ("compute", "Compute queue"),
+            ("graphics", "Graphics queue"),
+            ("boost", "Boost"),
+            ("auto", "Auto"),
+            ("mnk", "Keyboard & mouse"),
+            ("pad", "Gamepad"),
+            ("ngx", "Built-in"),
+            ("streamline", "Streamline"),
+            ("series-x", "Series X"),
+            ("SERIES-S", "Series S"),
+        ] {
+            assert_eq!(pretty_choice(raw), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn pretty_choice_capitalises_the_first_letter_of_unknown_words_only() {
+        assert_eq!(pretty_choice("hello world"), "Hello World");
+        assert_eq!(pretty_choice("one two three"), "One Two Three");
+        assert_eq!(pretty_choice("ULTRA"), "ULTRA");
+        assert_eq!(pretty_choice("\u{e9}t\u{e9} bas"), "\u{c9}t\u{e9} Bas");
+        assert_eq!(pretty_choice("1st"), "1st");
+        assert_eq!(pretty_choice(""), "");
+    }
+
+    #[test]
+    fn plain_label_and_help_answer_known_keys_and_none_else() {
+        assert_eq!(plain_label("upscaler_mode"), Some("Upscaling quality"));
+        assert_eq!(plain_label("card_budget"), Some("Video memory budget"));
+        assert_eq!(plain_label("no_such_key"), None);
+        assert_eq!(
+            plain_help("resolution"),
+            Some("The size the game draws at. Higher is sharper, but slower.")
+        );
+        assert_eq!(
+            plain_help("card_budget"),
+            Some("Video memory the game plans with. Lower it if other programs share the card.")
+        );
+        assert_eq!(plain_help("no_such_key"), None);
+    }
+
+    #[test]
+    fn fixed_first_formats_env_values_and_dash_flags_for_the_run_plan() {
+        let mut env = BTreeMap::new();
+        env.insert("VK_ICD_FILENAMES".to_owned(), "/tmp/icd.json".to_owned());
+        env.insert("EMPTY".to_owned(), String::new());
+        let args: Vec<String> = ["x", "--foo", "bar", "--foo", "baz", "--last"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let fixed = Fixed { env: &env, args: &args };
+        assert_eq!(
+            fixed.first("VK_ICD_FILENAMES").as_deref(),
+            Some("VK_ICD_FILENAMES=/tmp/icd.json")
+        );
+        assert_eq!(fixed.first("EMPTY").as_deref(), Some("EMPTY="));
+        assert_eq!(fixed.first("MISSING"), None);
+        assert_eq!(fixed.first("--foo").as_deref(), Some("--foo bar"));
+        assert_eq!(fixed.first("--last").as_deref(), Some("--last "));
+        assert_eq!(fixed.first("--absent"), None);
+    }
+}
