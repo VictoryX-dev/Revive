@@ -999,6 +999,18 @@ mod tests {
     }
 
     #[test]
+    fn reserve_for_clamps_non_uma_between_least_and_most_and_fixes_uma() {
+        assert_eq!(reserve_for(0, false), 256 * MB);
+        assert_eq!(reserve_for(2 * GB, false), 256 * MB);
+        assert_eq!(reserve_for(4 * GB, false), 256 * MB);
+        assert_eq!(reserve_for(8 * GB, false), 512 * MB);
+        assert_eq!(reserve_for(32 * GB, false), GB);
+        assert_eq!(reserve_for(u64::MAX, false), GB);
+        assert_eq!(reserve_for(8 * GB, true), 128 * MB);
+        assert_eq!(reserve_for(u64::MAX, true), 128 * MB);
+    }
+
+    #[test]
     fn uma_figures_with_no_shared_memory_reported_count_the_own_budget_once() {
         // The adapter reports no shared memory (cap 0) but the segments do:
         // the own budget already holds them, so neither half the shared budget
