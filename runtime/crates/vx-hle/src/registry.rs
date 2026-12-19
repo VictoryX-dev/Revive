@@ -61,3 +61,43 @@ pub(crate) fn lookup(dll: &str, name: &str) -> Option<usize> {
         .find(|e| e.name == name)
         .map(|e| e.address)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{HleModule, lookup};
+
+    fn module(name: &'static str, dlls: &'static [&'static str]) -> HleModule {
+        HleModule {
+            name,
+            dlls,
+            exports: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn serves_matches_names_case_insensitively_and_wildcards_only_as_a_prefix() {
+        let exact = module("exact", &["kernel32.dll"]);
+        assert!(exact.serves("kernel32.dll"));
+        assert!(exact.serves("KERNEL32.DLL"));
+        assert!(!exact.serves("kernel32"));
+        assert!(!exact.serves("kernel32.dll "));
+        let wild = module("wild", &["api-ms-win-core-*", "kernelbase.dll"]);
+        assert!(wild.serves("API-MS-WIN-CORE-LIBRARYLOADER-L1-2-0.DLL"));
+        assert!(wild.serves("api-ms-win-core-"));
+        assert!(wild.serves("kernelbase.dll"));
+        assert!(!wild.serves("api-ms-win-corex"));
+        assert!(!wild.serves("api-ms-win-core.dll"));
+        let literal_star = module("literal", &["api-ms-win-*.dll"]);
+        assert!(literal_star.serves("api-ms-win-*.dll"));
+        assert!(!literal_star.serves("api-ms-win-core-x.dll"));
+    }
+
+    #[test]
+    fn lookup_finds_an_export_under_every_served_dll_of_its_module() {
+        let by_alias = lookup("KERNELBASE.DLL", "GetModuleHandleW");
+        assert!(by_alias.is_some());
+        assert_eq!(lookup("kernel32.dll", "GetModuleHandleW"), by_alias);
+        assert_eq!(lookup("kernel32.dll", "NoSuchExportVx"), None);
+        assert_eq!(lookup("no-such-module.dll", "GetModuleHandleW"), None);
+    }
+}
