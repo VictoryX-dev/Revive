@@ -424,3 +424,58 @@ mod windows_gdi {
         Some(alpha)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{GLYPHS, HEIGHT, WIDTH, glyph, rows};
+
+    const BOX: [u8; HEIGHT] = [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F, 0, 0];
+
+    #[test]
+    fn every_ascii_glyph_is_nine_rows_of_five_marks() {
+        assert_eq!(GLYPHS.len(), 0x7F - 0x20);
+        for (i, text) in GLYPHS.iter().enumerate() {
+            let parts: Vec<&str> = text.split('/').collect();
+            assert_eq!(parts.len(), HEIGHT, "glyph {:#x}", i + 0x20);
+            for row in parts {
+                assert_eq!(row.len(), WIDTH, "glyph {:#x}: {row:?}", i + 0x20);
+                assert!(
+                    row.bytes().all(|b| b == b'.' || b == b'#'),
+                    "glyph {:#x}: {row:?}",
+                    i + 0x20
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rows_maps_marks_to_bits_left_column_high() {
+        assert_eq!(rows(' '), [0u8; HEIGHT]);
+        // Row ".###." is bits 0,1,1,1,0 from the left (bit 4).
+        assert_eq!(rows('A'), [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11, 0, 0]);
+        assert_eq!(rows('!'), [0x04, 0x04, 0x04, 0x04, 0x04, 0, 0x04, 0, 0]);
+        assert_eq!(rows('~'), [0, 0, 0x08, 0x15, 0x02, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn characters_outside_the_printable_ascii_font_draw_the_box() {
+        for c in ['\0', '\n', '\u{7f}', '\u{e9}', '\u{4e2d}', '\u{1f600}'] {
+            assert_eq!(rows(c), BOX, "{c:?}");
+        }
+        assert_ne!(rows('\u{7e}'), BOX);
+    }
+
+    #[test]
+    fn glyph_smooths_a_diagonal_but_leaves_an_isolated_pixel_alone() {
+        // "/" steps (4,1) -> (3,2): its corner pixel (4,2) takes the colour of the
+        // left neighbour for its lower-left subpixel only.
+        let slash = glyph('/');
+        assert!(slash[4][8]);
+        assert!(!slash[4][9]);
+        // The stem of "!" keeps all four subpixels of a set pixel and none of a clear one.
+        let bang = glyph('!');
+        assert!(bang[2][4] && bang[2][5] && bang[3][4] && bang[3][5]);
+        assert!(!bang[10][4] && !bang[10][5] && !bang[11][4] && !bang[11][5]);
+        assert!(glyph(' ').iter().all(|r| r.iter().all(|&p| !p)));
+    }
+}
