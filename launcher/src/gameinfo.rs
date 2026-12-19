@@ -137,4 +137,29 @@ mod tests {
         assert!(info.splash.is_some_and(|p| p.ends_with("splash.png")));
         assert!(info.logo.is_some_and(|p| p.ends_with("logo.png")));
     }
+
+    #[test]
+    fn roman_values_accept_one_to_thirty_and_reject_other_words() {
+        assert_eq!(roman("I"), Some(1));
+        assert_eq!(roman("IV"), Some(4));
+        assert_eq!(roman("IX"), Some(9));
+        assert_eq!(roman("XIV"), Some(14));
+        assert_eq!(roman("XXI"), Some(21));
+        assert_eq!(roman("XXX"), Some(30));
+        assert_eq!(roman("XXXI"), None);
+        assert_eq!(roman("XXXX"), None);
+        assert_eq!(roman("iv"), None);
+        assert_eq!(roman("ABC"), None);
+        assert_eq!(roman(""), None);
+    }
+
+    #[test]
+    fn attr_reads_trimmed_values_unescapes_entities_and_rejects_empty_or_missing() {
+        let text = r#"<X DefaultDisplayName=" Moon &amp; Stars " PublisherDisplayName="" Icon="it&apos;s" Other="no close" />"#;
+        assert_eq!(attr(text, "DefaultDisplayName").as_deref(), Some("Moon & Stars"));
+        assert_eq!(attr(text, "PublisherDisplayName"), None);
+        assert_eq!(attr(text, "Icon").as_deref(), Some("it's"));
+        assert_eq!(attr(text, "Missing"), None);
+        assert_eq!(attr("Broken=\"no end", "Broken"), None);
+    }
 }
