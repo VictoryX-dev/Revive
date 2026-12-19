@@ -163,3 +163,27 @@ pub fn start_launch_detached(d: &Derived) -> anyhow::Result<(PathBuf, Vec<String
     })?;
     Ok((log, notes))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::HashCache;
+
+    #[test]
+    fn hash_cache_reuses_an_unchanged_file_and_rehashes_a_rewritten_one() {
+        let d = std::env::temp_dir().join(format!("vx-hashcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("runtime.exe");
+        std::fs::write(&f, b"one").unwrap();
+        let mut c = HashCache::default();
+        let h1 = c.get(&f).unwrap();
+        assert_eq!(h1.len(), 64);
+        assert_eq!(c.get(&f), Some(h1.clone()));
+        std::fs::write(&f, b"a longer body").unwrap();
+        let h2 = c.get(&f).unwrap();
+        assert_ne!(h1, h2);
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(c.get(&f), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
