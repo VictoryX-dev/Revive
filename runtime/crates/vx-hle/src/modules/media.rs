@@ -462,3 +462,38 @@ pub(crate) fn module() -> HleModule {
         exports: vec![hle_export!(MFCreateSourceResolver)],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{percent_decode, with_nul};
+
+    #[test]
+    fn percent_decode_unescapes_valid_sequences_in_one_pass() {
+        assert_eq!(percent_decode("%41"), "A");
+        assert_eq!(percent_decode("%2f%2F"), "//");
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("%2b"), "+");
+        assert_eq!(percent_decode("%2520"), "%20");
+        assert_eq!(percent_decode("%e2%82%ac"), "\u{20ac}");
+        assert_eq!(percent_decode("a+b%20c"), "a+b c");
+        assert_eq!(percent_decode("\u{e9}%20\u{e9}"), "\u{e9} \u{e9}");
+        assert_eq!(percent_decode(""), "");
+    }
+
+    #[test]
+    fn percent_decode_keeps_bad_escapes_and_invalid_utf8_lossily() {
+        assert_eq!(percent_decode("%"), "%");
+        assert_eq!(percent_decode("%4"), "%4");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("50%"), "50%");
+        assert_eq!(percent_decode("%FF"), "\u{fffd}");
+        assert_eq!(percent_decode("%C3%28"), "\u{fffd}(");
+    }
+
+    #[test]
+    fn with_nul_appends_a_terminator() {
+        assert_eq!(with_nul(&[]), vec![0]);
+        assert_eq!(with_nul(&[0x41, 0x42]), vec![0x41, 0x42, 0]);
+        assert_eq!(with_nul(&[0]), vec![0, 0]);
+    }
+}
