@@ -877,3 +877,100 @@ pub(crate) fn module() -> HleModule {
         ],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, SocketAddr};
+
+    use super::{loopback, loopback_name, raw_ip, socket_addr};
+
+    #[test]
+    fn socket_addr_reads_ipv4_and_ipv6_with_a_big_endian_port_and_length_checks() {
+        let mut v4 = [0u8; 16];
+        v4[..4].copy_from_slice(&[2, 0, 0x1f, 0x90]);
+        v4[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        let mut v4_long = [0u8; 20];
+        v4_long[..16].copy_from_slice(&v4);
+        assert_eq!(
+            socket_addr(v4.as_ptr(), 16),
+            Some("127.0.0.1:8080".parse::<SocketAddr>().unwrap())
+        );
+        assert_eq!(
+            socket_addr(v4_long.as_ptr(), 20),
+            socket_addr(v4.as_ptr(), 16)
+        );
+        assert_eq!(socket_addr(v4.as_ptr(), 12), None);
+        assert_eq!(socket_addr(std::ptr::null(), 16), None);
+        assert_eq!(socket_addr(v4.as_ptr(), -1), None);
+        assert_eq!(socket_addr(v4.as_ptr(), 3), None);
+        let mut unknown = v4;
+        unknown[0] = 3;
+        assert_eq!(socket_addr(unknown.as_ptr(), 16), None);
+        let mut v6 = [0u8; 28];
+        v6[..4].copy_from_slice(&[23, 0, 0x01, 0xbb]);
+        v6[23] = 1;
+        assert_eq!(
+            socket_addr(v6.as_ptr(), 28),
+            Some("[::1]:443".parse::<SocketAddr>().unwrap())
+        );
+        assert_eq!(socket_addr(v6.as_ptr(), 16), None);
+    }
+
+    #[test]
+    fn raw_ip_reads_the_first_four_or_sixteen_bytes_by_family() {
+        let v4 = [10u8, 0, 0, 1];
+        let longer = [10u8, 0, 0, 1, 9, 9, 9, 9];
+        assert_eq!(
+            raw_ip(v4.as_ptr().cast(), 4, 2),
+            Some("10.0.0.1".parse::<IpAddr>().unwrap())
+        );
+        assert_eq!(
+            raw_ip(longer.as_ptr().cast(), 8, 2),
+            raw_ip(v4.as_ptr().cast(), 4, 2)
+        );
+        assert_eq!(raw_ip(v4.as_ptr().cast(), 3, 2), None);
+        assert_eq!(raw_ip(v4.as_ptr().cast(), 4, 99), None);
+        assert_eq!(raw_ip(std::ptr::null(), 4, 2), None);
+        assert_eq!(raw_ip(v4.as_ptr().cast(), -1, 2), None);
+        let mut v6 = [0u8; 16];
+        v6[15] = 1;
+        assert_eq!(
+            raw_ip(v6.as_ptr().cast(), 16, 23),
+            Some("::1".parse::<IpAddr>().unwrap())
+        );
+        assert_eq!(raw_ip(v6.as_ptr().cast(), 15, 23), None);
+    }
+
+    #[test]
+    fn loopback_names_and_addresses_cover_both_families_and_mapped_v4() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(loopback(ip("127.0.0.1")));
+        assert!(loopback(ip("127.8.9.10")));
+        assert!(loopback(ip("::1")));
+        assert!(loopback(ip("::ffff:127.0.0.1")));
+        assert!(!loopback(ip("10.0.0.1")));
+        assert!(!loopback(ip("::ffff:10.0.0.1")));
+        for name in [
+            "localhost",
+            "LocalHost",
+            "127.0.0.1",
+            "127.8.9.10",
+            "::1",
+            "[::1]",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(loopback_name(name), "{name}");
+        }
+        for name in [
+            "",
+            "localhost.",
+            "localhost:80",
+            "10.0.0.1",
+            "192.168.1.1",
+            "example.com",
+            "[2001:db8::1]",
+        ] {
+            assert!(!loopback_name(name), "{name}");
+        }
+    }
+}
