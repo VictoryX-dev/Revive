@@ -72,3 +72,141 @@ impl StaticSampler {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_words_decode_to_defaults() {
+        let sampler = StaticSampler::from_words([0; 4]);
+        assert_eq!(
+            sampler,
+            StaticSampler {
+                filter: 0,
+                address: [1, 1, 1],
+                mip_lod_bias: 0.0,
+                max_anisotropy: 1,
+                comparison: 1,
+                border: 0,
+                min_lod: 0.0,
+                max_lod: 0.0,
+            }
+        );
+    }
+
+    #[test]
+    fn address_modes_and_anisotropy_decode_from_word_zero() {
+        let forms = [1, 2, 3, 5, 3, 5, 4, 5];
+        for mode in 0..8u32 {
+            let w0 = mode | mode << 3 | mode << 6;
+            let sampler = StaticSampler::from_words([w0, 0, 0, 0]);
+            assert_eq!(sampler.address, [forms[mode as usize]; 3], "mode {mode}");
+        }
+        assert_eq!(
+            StaticSampler::from_words([0 | 1 << 3 | 2 << 6, 0, 0, 0]).address,
+            [1, 2, 3]
+        );
+        assert_eq!(
+            StaticSampler::from_words([3 | 4 << 3 | 5 << 6, 0, 0, 0]).address,
+            [5, 3, 5]
+        );
+        assert_eq!(
+            StaticSampler::from_words([6 | 7 << 3, 0, 0, 0]).address,
+            [4, 5, 1]
+        );
+        let anisotropy = [1, 2, 4, 8, 16, 16, 16, 16];
+        for bits in 0..8u32 {
+            let sampler = StaticSampler::from_words([bits << 9, 0, 0, 0]);
+            assert_eq!(
+                sampler.max_anisotropy, anisotropy[bits as usize],
+                "bits {bits}"
+            );
+        }
+    }
+
+    #[test]
+    fn comparison_reduction_and_border_decode_from_word_zero_and_three() {
+        for bits in 0..8u32 {
+            let sampler = StaticSampler::from_words([bits << 12, 0, 0, 0]);
+            assert_eq!(sampler.comparison, bits + 1, "comparison {bits}");
+            assert_eq!(sampler.max_anisotropy, 1);
+        }
+        let reductions = [0, 2, 3, 0];
+        for bits in 0..4u32 {
+            let sampler = StaticSampler::from_words([bits << 29, 0, 0, 0]);
+            assert_eq!(
+                sampler.filter,
+                reductions[bits as usize] << 7,
+                "reduction {bits}"
+            );
+        }
+        let anisotropic = StaticSampler::from_words([2 << 29, 0, 2 << 20, 0]);
+        assert_eq!(anisotropic.filter, 0x55 | 3 << 7);
+        let borders = [0, 1, 2, 0];
+        for bits in 0..4u32 {
+            let sampler = StaticSampler::from_words([0, 0, 0, bits << 30]);
+            assert_eq!(sampler.border, borders[bits as usize], "border {bits}");
+        }
+    }
+
+    #[test]
+    fn filter_combines_magnification_minification_mip_and_reduction() {
+        for mag in 0..4u32 {
+            for min in 0..4u32 {
+                for mip in 0..4u32 {
+                    let w2 = mag << 20 | min << 22 | mip << 26;
+                    let expected = if mag >= 2 || min >= 2 {
+                        0x55
+                    } else {
+                        (min & 1) << 4 | (mag & 1) << 2 | u32::from(mip == 2)
+                    };
+                    let sampler = StaticSampler::from_words([0, 0, w2, 0]);
+                    assert_eq!(sampler.filter, expected, "mag {mag} min {min} mip {mip}");
+                }
+            }
+        }
+        for bits in 0..4u32 {
+            let reductions = [0, 2, 3, 0];
+            let sampler = StaticSampler::from_words([bits << 29, 0, 3 << 22, 0]);
+            assert_eq!(sampler.filter, 0x55 | reductions[bits as usize] << 7);
+        }
+    }
+
+    #[test]
+    fn lod_range_comes_from_word_one_unless_the_mip_filter_is_absent() {
+        let w1 = 0x180 | 0x500 << 12;
+        let sampler = StaticSampler::from_words([0, w1, 1 << 26, 0]);
+        assert_eq!(sampler.min_lod, 1.5);
+        assert_eq!(sampler.max_lod, 5.0);
+        assert_eq!(sampler.filter, 0);
+
+        let full = StaticSampler::from_words([0, 0xFFF << 12, 2 << 26, 0]);
+        assert_eq!(full.min_lod, 0.0);
+        assert_eq!(full.max_lod, 4095.0 / 256.0);
+        assert_eq!(full.filter, 1);
+
+        let no_mip = StaticSampler::from_words([0, w1, 0, 0]);
+        assert_eq!(no_mip.min_lod, 0.0);
+        assert_eq!(no_mip.max_lod, 0.0);
+    }
+
+    #[test]
+    fn lod_bias_sign_extends_fourteen_bits_from_word_two() {
+        let cases = [
+            (0u32, 0.0f32),
+            (1, 1.0 / 256.0),
+            (0x100, 1.0),
+            (0x1FFF, 8191.0 / 256.0),
+            (0x2000, -32.0),
+            (0x3FFF, -1.0 / 256.0),
+        ];
+        for (bits, expected) in cases {
+            let sampler = StaticSampler::from_words([0, 0, bits, 0]);
+            assert_eq!(sampler.mip_lod_bias, expected, "bias bits {bits:#x}");
+        }
+        let with_high = StaticSampler::from_words([0, 0, 0x3FFF | 3 << 22, 0]);
+        assert_eq!(with_high.mip_lod_bias, -1.0 / 256.0);
+        assert_eq!(with_high.filter, 0x55);
+    }
+}
