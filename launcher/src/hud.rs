@@ -906,4 +906,37 @@ mod tests {
         take("hud_scale", "120", &mut pending);
         assert!(pending.is_empty());
     }
+
+    #[test]
+    fn size_at_1080_sizes_minimal_and_compact_horizontal_bars() {
+        let mut c = Config {
+            preset: Preset::Minimal,
+            ..Default::default()
+        };
+        assert_eq!(size_at_1080(&c), (148.0, 32.0));
+        c.preset = Preset::Compact;
+        assert_eq!(size_at_1080(&c), (412.0, 32.0));
+        // A custom bar drops the zero-width VramPools cell but keeps the standard cells.
+        c.preset = Preset::Custom;
+        c.widgets = vec![Widget::VramPools, Widget::Resolution];
+        c.layout = Orientation::Horizontal;
+        assert_eq!(size_at_1080(&c), (237.0, 32.0));
+    }
+
+    #[test]
+    fn size_at_1080_adds_vertical_rows_for_beside_fps_and_a_header() {
+        let mut c = Config {
+            preset: Preset::Custom,
+            widgets: vec![Widget::FrameTime, Widget::Vram],
+            layout: Orientation::Vertical,
+            header: false,
+            ..Default::default()
+        };
+        assert_eq!(size_at_1080(&c), (272.0, 73.0));
+        c.header = true;
+        assert_eq!(size_at_1080(&c), (272.0, 101.0));
+        // Beside the FPS widget, the frame time shares its row; VramPools is the tall row.
+        c.widgets = vec![Widget::Fps, Widget::FrameTime, Widget::VramPools];
+        assert_eq!(size_at_1080(&c), (272.0, 221.0));
+    }
 }
