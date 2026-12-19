@@ -417,6 +417,42 @@ mod tests {
         assert!(!is_this_build(&r, ""));
     }
 
+    #[test]
+    fn newest_skips_short_or_non_hex_installer_commits_and_falls_back() {
+        let releases = serde_json::json!([
+            { "tag_name": "short-commit", "draft": false, "assets": [
+                { "name": "ReVIve-AMD-2026.12.11-r11-abc.msi", "browser_download_url": "https://x/short", "size": 1 } ] },
+            { "tag_name": "non-hex-commit", "draft": false, "assets": [
+                { "name": "ReVIve-AMD-2026.12.10-r10-zzzzzzz.msi", "browser_download_url": "https://x/nonhex", "size": 2 } ] },
+            { "tag_name": "older-good", "draft": false, "assets": [
+                { "name": "ReVIve-AMD-2026.12.09-r8-1a2b3c4.msi", "browser_download_url": "https://x/good", "size": 3 } ] }
+        ]);
+        let r = newest(&releases).unwrap();
+        assert_eq!(
+            (r.tag.as_str(), r.commit.as_str(), r.url.as_str()),
+            ("older-good", "1a2b3c4", "https://x/good")
+        );
+    }
+
+    #[test]
+    fn is_this_build_matches_a_shorter_or_longer_commit_and_rejects_empty_ones() {
+        let r = Release {
+            tag: "t".into(),
+            setup_name: "s".into(),
+            url: "u".into(),
+            size: 0,
+            commit: "1a2b3c4d".into(),
+        };
+        assert!(is_this_build(&r, "1A2B"));
+        assert!(is_this_build(&r, "1a2b3c4d5e"));
+        assert!(!is_this_build(&r, "1a2b3c5"));
+        let empty = Release {
+            commit: String::new(),
+            ..r.clone()
+        };
+        assert!(!is_this_build(&empty, "1a2b3c4d"));
+    }
+
     /// The real API, over WinHTTP (network: run with --ignored).
     #[test]
     #[ignore]
