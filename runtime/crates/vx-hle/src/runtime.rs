@@ -220,3 +220,107 @@ pub fn use_console_timers() {
         timeBeginPeriod(1);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_manifest_reads_title_id_store_id_and_storage_quota() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<!-- generated -->
+<Game version="1">
+  <TitleId>6C0F1A2B</TitleId>
+  <StoreId>9NBLGGH4R3S2</StoreId>
+  <PersistentLocalStorage>
+    <SizeMB>512</SizeMB>
+    <Other><Nested/></Other>
+  </PersistentLocalStorage>
+</Game>"#;
+        let title = Title::from_manifest(xml);
+        assert_eq!(title.id, 0x6C0F_1A2B);
+        assert_eq!(title.store_id, "9NBLGGH4R3S2");
+        assert_eq!(title.storage_bytes, 512 << 20);
+        assert_eq!(title.storage, PathBuf::new());
+    }
+
+    #[test]
+    fn from_manifest_defaults_missing_or_invalid_values() {
+        assert_eq!(Title::from_manifest(""), Title::default());
+        let invalid = Title::from_manifest(
+            r#"<Game><TitleId>6C0F1A2G</TitleId><StoreId></StoreId><PersistentLocalStorage><SizeMB>-5</SizeMB></PersistentLocalStorage></Game>"#,
+        );
+        assert_eq!(invalid.id, 0);
+        assert_eq!(invalid.store_id, "");
+        assert_eq!(invalid.storage_bytes, 0);
+        let lower = Title::from_manifest(
+            "<Game><TitleId>abcdef</TitleId><PersistentLocalStorage><SizeMB>1</SizeMB></PersistentLocalStorage></Game>",
+        );
+        assert_eq!(lower.id, 0xAB_CDEF);
+        assert_eq!(lower.storage_bytes, 1 << 20);
+    }
+
+    #[test]
+    fn elements_tracks_nesting_and_decodes_predefined_entities() {
+        let xml = r#"<?xml version="1.0"?>
+<!-- <Game><TitleId>BAD</TitleId></Game> -->
+<Game config="x"><TitleId>ABC</TitleId><Name>A &amp; B &lt;tag&gt; &quot;q&quot; &apos;a&apos;</Name><Empty/><Wrap><![CDATA[<TitleId>BAD</TitleId>]]><Leaf>ok</Leaf></Wrap></Game>"#;
+        assert_eq!(
+            elements(xml),
+            vec![
+                ("Game".to_string(), String::new()),
+                ("Game/TitleId".to_string(), "ABC".to_string()),
+                ("Game/Name".to_string(), "A & B <tag> \"q\" 'a'".to_string()),
+                ("Game/Empty".to_string(), String::new()),
+                ("Game/Wrap".to_string(), String::new()),
+                ("Game/Wrap/Leaf".to_string(), "ok".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn image_paths_replace_and_are_found_by_file_name_case_insensitively() {
+        let file = format!("VxRuntimeTest-{}.exe", std::process::id());
+        let base = (std::process::id() as usize) << 16 | 0x1234;
+        let old = PathBuf::from(format!(r"C:\Titles\Old\{file}"));
+        let new = PathBuf::from(format!(r"C:\Titles\New\{file}"));
+        set_image_path(base, &old);
+        assert_eq!(image_path(base), Some(old.clone()));
+        assert_eq!(image_named(&file.to_ascii_uppercase()), Some(base));
+        assert_eq!(image_named("VxRuntimeTest-missing.exe"), None);
+
+        set_image_path(base, &new);
+        assert_eq!(image_path(base), Some(new));
+        assert_eq!(
+            IMAGE_PATHS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(b, _)| *b == base)
+                .count(),
+            1
+        );
+
+        forget_image(base);
+        assert_eq!(image_path(base), None);
+        assert_eq!(image_named(&file), None);
+    }
+
+    #[test]
+    fn saves_and_settings_are_siblings_of_the_storage_folder() {
+        let title = Title {
+            storage: PathBuf::from(r"C:\VxData\Title\storage"),
+            ..Title::default()
+        };
+        assert_eq!(title.saves(), PathBuf::from(r"C:\VxData\Title\saves"));
+        assert_eq!(
+            title.settings_file(),
+            PathBuf::from(r"C:\VxData\Title\settings.ini")
+        );
+        assert_eq!(Title::default().saves(), PathBuf::from("saves"));
+        assert_eq!(
+            Title::default().settings_file(),
+            PathBuf::from("settings.ini")
+        );
+    }
+}
