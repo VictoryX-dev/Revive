@@ -322,3 +322,213 @@ static DEVICE_VTABLE: Methods<6> = Methods([
     register as *const (),        // 0x20 device association changed
     unregister as *const (),      // 0x28
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_returns_the_single_user_and_compare_distinguishes_handles() {
+        let mut copy: Handle = std::ptr::null();
+        assert_eq!(
+            duplicate(std::ptr::null(), std::ptr::null(), &mut copy),
+            S_OK
+        );
+        assert_eq!(copy, user());
+        assert_eq!(compare(std::ptr::null(), copy, user()), 0);
+        let local = User;
+        let other = &local as *const User;
+        assert_eq!(compare(std::ptr::null(), copy, other), 1);
+        assert_eq!(compare(std::ptr::null(), other, user()), 1);
+        close(std::ptr::null(), other);
+    }
+
+    #[test]
+    fn local_id_and_xuid_find_only_the_offline_user() {
+        let mut local = 99u64;
+        assert_eq!(get_local_id(std::ptr::null(), user(), &mut local), S_OK);
+        assert_eq!(local, LOCAL_ID);
+        let mut found_user: Handle = std::ptr::null();
+        assert_eq!(
+            find_by_local_id(std::ptr::null(), LOCAL_ID, &mut found_user),
+            S_OK
+        );
+        assert_eq!(found_user, user());
+        let mut absent: Handle = std::ptr::null();
+        assert_eq!(
+            find_by_local_id(std::ptr::null(), 0, &mut absent),
+            USER_NOT_FOUND
+        );
+        assert!(absent.is_null());
+
+        let mut xuid = 0u64;
+        assert_eq!(get_id(std::ptr::null(), user(), &mut xuid), S_OK);
+        assert_eq!(xuid, XUID);
+        assert_eq!(xuid, 0x0009_0000_0000_0001);
+        assert_eq!(find_by_id(std::ptr::null(), XUID, &mut found_user), S_OK);
+        assert_eq!(found_user, user());
+        assert_eq!(
+            find_by_id(std::ptr::null(), XUID + 1, &mut absent),
+            USER_NOT_FOUND
+        );
+        assert!(absent.is_null());
+        assert_eq!(
+            find_by_local_id(std::ptr::null(), LOCAL_ID, std::ptr::null_mut()),
+            xasync::E_INVALIDARG
+        );
+    }
+
+    #[test]
+    fn user_is_signed_in_an_adult_not_a_guest_and_has_every_privilege() {
+        let mut guest = true;
+        assert_eq!(get_is_guest(std::ptr::null(), user(), &mut guest), S_OK);
+        assert!(!guest);
+        let mut state = 99u32;
+        assert_eq!(get_state(std::ptr::null(), user(), &mut state), S_OK);
+        assert_eq!(state, 0);
+        let mut age = 0u32;
+        assert_eq!(get_age_group(std::ptr::null(), user(), &mut age), S_OK);
+        assert_eq!(age, 3);
+
+        let mut has = false;
+        let mut reason = 99u32;
+        assert_eq!(
+            check_privilege(std::ptr::null(), user(), 0, 0, &mut has, &mut reason),
+            S_OK
+        );
+        assert!(has);
+        assert_eq!(reason, 0);
+        let mut has = false;
+        assert_eq!(
+            check_privilege(
+                std::ptr::null(),
+                user(),
+                0,
+                0,
+                &mut has,
+                std::ptr::null_mut()
+            ),
+            S_OK
+        );
+        assert!(has);
+        let mut reason = 99u32;
+        assert_eq!(
+            check_privilege(
+                std::ptr::null(),
+                user(),
+                0,
+                0,
+                std::ptr::null_mut(),
+                &mut reason
+            ),
+            xasync::E_INVALIDARG
+        );
+        assert_eq!(reason, 0);
+    }
+
+    #[test]
+    fn gamertag_components_share_the_name_except_the_empty_modern_suffix() {
+        let mut buffer = [0xAAu8; 16];
+        let mut used = 0usize;
+        assert_eq!(
+            get_gamertag(
+                std::ptr::null(),
+                user(),
+                0,
+                buffer.len(),
+                buffer.as_mut_ptr(),
+                &mut used
+            ),
+            S_OK
+        );
+        assert_eq!(&buffer[..7], b"Player\0");
+        assert_eq!(used, 7);
+        assert_eq!(&buffer[7..], &[0xAA; 9]);
+
+        for component in [1, 3, u32::MAX] {
+            let mut same = [0xAAu8; 8];
+            let mut used = 0usize;
+            assert_eq!(
+                get_gamertag(
+                    std::ptr::null(),
+                    user(),
+                    component,
+                    same.len(),
+                    same.as_mut_ptr(),
+                    &mut used
+                ),
+                S_OK
+            );
+            assert_eq!(&same[..7], b"Player\0");
+            assert_eq!(used, 7);
+        }
+
+        let mut suffix = [0xAAu8; 4];
+        let mut used = 0usize;
+        assert_eq!(
+            get_gamertag(
+                std::ptr::null(),
+                user(),
+                2,
+                suffix.len(),
+                suffix.as_mut_ptr(),
+                &mut used
+            ),
+            S_OK
+        );
+        assert_eq!(suffix[0], 0);
+        assert_eq!(used, 1);
+        assert_eq!(&suffix[1..], &[0xAA; 3]);
+
+        let mut small = [0x55u8; 4];
+        let mut used = 0usize;
+        assert_eq!(
+            get_gamertag(
+                std::ptr::null(),
+                user(),
+                0,
+                small.len(),
+                small.as_mut_ptr(),
+                &mut used
+            ),
+            xasync::E_NOT_SUFFICIENT_BUFFER
+        );
+        assert_eq!(small, [0x55; 4]);
+    }
+
+    #[test]
+    fn change_registrations_get_increasing_tokens_and_no_device_is_associated() {
+        let mut first = 0u64;
+        let mut second = 0u64;
+        assert_eq!(
+            register(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut first
+            ),
+            S_OK
+        );
+        assert_eq!(
+            register(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut second
+            ),
+            S_OK
+        );
+        assert!(first > 0);
+        assert!(second > first);
+        assert!(unregister(std::ptr::null(), first, true));
+
+        let mut handle = user();
+        assert_eq!(
+            find_for_device(std::ptr::null(), std::ptr::null(), &mut handle),
+            USER_NOT_FOUND
+        );
+        assert_eq!(handle, user());
+    }
+}
