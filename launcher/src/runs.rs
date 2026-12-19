@@ -225,6 +225,34 @@ mod tests {
     }
 
     #[test]
+    fn durations_and_ages_cover_seconds_and_yesterday_boundaries() {
+        assert_eq!(duration_text(0), "0 s");
+        assert_eq!(duration_text(40), "40 s");
+        assert_eq!(duration_text(60), "1 min");
+        assert_eq!(duration_text(3600), "1 h 00 min");
+        assert_eq!(ago(100, 100), "just now");
+        assert_eq!(ago(100, 160), "1 min ago");
+        assert_eq!(ago(100, 100 + 3599), "59 min ago");
+        assert_eq!(ago(100, 100 + 3600), "1 h ago");
+        assert_eq!(ago(100, 100 + 86_400), "yesterday");
+        assert_eq!(ago(100, 100 + 172_799), "yesterday");
+        assert_eq!(ago(100, 100 + 172_800), "2 days ago");
+        assert_eq!(ago(100, 50), "just now");
+    }
+
+    #[test]
+    fn log_lines_are_classified_as_errors_or_warnings() {
+        for line in ["error: boom", "thread panicked", "failed to load", "ERROR"] {
+            assert!(is_error(line), "{line}");
+        }
+        assert!(!is_error("all good"));
+        for line in ["a warn here", "warning: y", "Warning!"] {
+            assert!(is_warning(line), "{line}");
+        }
+        assert!(!is_warning("all good"));
+    }
+
+    #[test]
     fn runs_are_listed_newest_first() {
         let d = std::env::temp_dir().join(format!("vx-runs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
