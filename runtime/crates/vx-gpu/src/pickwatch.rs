@@ -180,3 +180,55 @@ pub(crate) fn floats(program: &str, table: u64, values: [f32; 4]) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{named, parse};
+
+    #[test]
+    fn named_reads_a_slot_and_dword_from_the_switch_text() {
+        assert_eq!(named("s0+672"), Some((0, 672)));
+        assert_eq!(named("s1+0"), Some((1, 0)));
+        assert_eq!(named("s10+4294967295"), Some((10, u32::MAX)));
+        for bad in ["s256+0", "x0+1", "s0", "s+1", "s0+", "s-1+0", "s0+0x10"] {
+            assert_eq!(named(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_reads_the_glass_example_with_and_without_constants() {
+        let w = parse("b37565055f2f7d3b:u14:s0+672:0,4,20:s1+0@16").unwrap();
+        assert_eq!(w.hash, "b37565055f2f7d3b");
+        assert_eq!(w.user, 14);
+        assert_eq!(w.heap_view, (0, 672));
+        assert_eq!(w.offsets, vec![0, 4, 20]);
+        assert_eq!(w.constants, Some(((1, 0), 16)));
+        let plain = parse("ABCDEF:u0:s2+4:8").unwrap();
+        assert_eq!(plain.hash, "abcdef");
+        assert_eq!(plain.user, 0);
+        assert_eq!(plain.heap_view, (2, 4));
+        assert_eq!(plain.offsets, vec![8]);
+        assert_eq!(plain.constants, None);
+    }
+
+    #[test]
+    fn parse_rejects_malformed_switch_text() {
+        for bad in [
+            "",
+            "abc",
+            "abc:u1",
+            "abc:u1:s0+0",
+            "abc:u1:s0+0:",
+            ":u1:s0+0:0",
+            "abc:x1:s0+0:0",
+            "abc:u1:s0+0:x",
+            "abc:u1:s0+0:0,4:extra",
+            "abc:u1:s0+0:0@16",
+            "abc:u1:s0+0:0:s1+0",
+            "abc:u1:s0+0:0:s1+0@",
+            "abc:u1:s0+0:0:s1+0@16:more",
+        ] {
+            assert!(parse(bad).is_none(), "{bad:?} parsed");
+        }
+    }
+}
