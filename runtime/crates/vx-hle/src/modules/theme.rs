@@ -109,3 +109,32 @@ mod imp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, wants_dark};
+
+    #[test]
+    fn the_mode_reads_one_zero_and_otherwise_auto() {
+        assert_eq!(Mode::parse(None), Mode::Auto);
+        assert_eq!(Mode::parse(Some("1")), Mode::Dark);
+        assert_eq!(Mode::parse(Some("0")), Mode::Off);
+        assert_eq!(Mode::parse(Some(" 1\t")), Mode::Dark);
+        assert_eq!(Mode::parse(Some(" 0 ")), Mode::Off);
+        for auto in ["", "auto", "2", "true", "dark", "off"] {
+            assert_eq!(Mode::parse(Some(auto)), Mode::Auto, "{auto:?}");
+        }
+    }
+
+    #[test]
+    fn dark_is_forced_off_is_none_and_auto_follows_the_light_flag() {
+        assert_eq!(wants_dark(Mode::Dark, Some(1)), Some(true));
+        assert_eq!(wants_dark(Mode::Dark, None), Some(true));
+        assert_eq!(wants_dark(Mode::Off, Some(0)), None);
+        assert_eq!(wants_dark(Mode::Off, None), None);
+        // AppsUseLightTheme == 0 means dark apps, so the title bar goes dark.
+        assert_eq!(wants_dark(Mode::Auto, Some(0)), Some(true));
+        assert_eq!(wants_dark(Mode::Auto, Some(1)), Some(false));
+        assert_eq!(wants_dark(Mode::Auto, None), Some(false));
+    }
+}
