@@ -1563,3 +1563,142 @@ fn draw_bar(
         at += bw + 8.0 * k;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Badge, DASH, SMALL, chip_text, delta, gb, group_of, mode, scale_for, size, state_colour, t,
+        tenth, warning_line, whole,
+    };
+    use crate::overlay::hud::config::{Theme, Widget};
+
+    #[test]
+    fn whole_and_tenth_drop_or_keep_the_decimal_and_dash_non_finite() {
+        assert_eq!(whole(None), DASH);
+        assert_eq!(whole(Some(f32::NAN)), DASH);
+        assert_eq!(whole(Some(f32::INFINITY)), DASH);
+        assert_eq!(whole(Some(12.6)), "13");
+        assert_eq!(whole(Some(0.0)), "0");
+        assert_eq!(tenth(0.0), "0.0");
+        assert_eq!(tenth(99.94), "99.9");
+        assert_eq!(tenth(99.95), "100");
+        assert_eq!(tenth(120.0), "120");
+    }
+
+    #[test]
+    fn sizes_use_whole_mb_below_a_gib_and_gb_with_a_decimal_from_there() {
+        assert_eq!(size(0), ("0".into(), "MB"));
+        assert_eq!(size((1 << 20) - 1), ("0".into(), "MB"));
+        assert_eq!(size(1 << 20), ("1".into(), "MB"));
+        assert_eq!(size((1 << 30) - 1), ("1023".into(), "MB"));
+        assert_eq!(size(1 << 30), ("1.0".into(), "GB"));
+        assert_eq!(size(1536 << 20), ("1.5".into(), "GB"));
+        assert_eq!(gb(1 << 30), 1.0);
+        assert_eq!(gb(512 << 20), 0.5);
+    }
+
+    #[test]
+    fn mode_names_the_nearest_scale() {
+        for (scale, key) in [
+            (1.0, "hud.mode.native"),
+            (0.77, "hud.mode.ultra_quality"),
+            (2.0 / 3.0, "hud.mode.quality"),
+            (0.58, "hud.mode.balanced"),
+            (0.5, "hud.mode.performance"),
+            (1.0 / 3.0, "hud.mode.ultra_performance"),
+        ] {
+            assert_eq!(mode(scale), t(key), "{scale}");
+        }
+        assert_eq!(mode(0.99), t("hud.mode.native"));
+        assert_eq!(mode(0.1), t("hud.mode.ultra_performance"));
+    }
+
+    #[test]
+    fn widget_groups_keep_lows_loads_memory_and_pacing_together() {
+        assert_eq!(group_of(Widget::Low1), 1);
+        assert_eq!(group_of(Widget::Low01), 1);
+        assert_eq!(group_of(Widget::MinMaxAvg), 1);
+        assert_eq!(group_of(Widget::Gpu), 2);
+        assert_eq!(group_of(Widget::Cpu), 2);
+        assert_eq!(group_of(Widget::Vram), 3);
+        assert_eq!(group_of(Widget::VramPools), 3);
+        assert_eq!(group_of(Widget::Ram), 3);
+        assert_eq!(group_of(Widget::Hitches), 4);
+        assert_eq!(group_of(Widget::Pacing), 4);
+        assert_eq!(group_of(Widget::Fps), 5);
+        assert_eq!(group_of(Widget::FrameTime), 5);
+        assert_eq!(group_of(Widget::Graph), 5);
+    }
+
+    #[test]
+    fn delta_shows_signed_changes_from_sixteen_mib_and_colours_growth() {
+        let p = Theme::Revive.palette();
+        assert_eq!(delta(None, &p), None);
+        assert_eq!(delta(Some((16 << 20) - 1), &p), None);
+        assert_eq!(
+            delta(Some(-(16 << 20)), &p),
+            Some(("\u{2212}16 MB".into(), SMALL, p.label))
+        );
+        assert_eq!(
+            delta(Some(32 << 20), &p),
+            Some(("+32 MB".into(), SMALL, p.label))
+        );
+        assert_eq!(
+            delta(Some(64 << 20), &p),
+            Some(("+64 MB".into(), SMALL, p.label))
+        );
+        assert_eq!(delta(Some((64 << 20) + 1), &p).unwrap().2, p.warn);
+        assert_eq!(delta(Some(256 << 20), &p).unwrap().2, p.warn);
+        assert_eq!(delta(Some((256 << 20) + 1), &p).unwrap().2, p.bad);
+        assert_eq!(delta(Some(-(300 << 20)), &p).unwrap().2, p.label);
+        assert_eq!(
+            delta(Some(1 << 30), &p),
+            Some(("+1.0 GB".into(), SMALL, p.bad))
+        );
+    }
+
+    #[test]
+    fn scale_follows_height_and_percent_with_clamps() {
+        assert_eq!(scale_for(1080, 100), 1.0);
+        assert_eq!(scale_for(2160, 100), 2.0);
+        assert_eq!(scale_for(540, 100), 0.5);
+        assert_eq!(scale_for(100, 100), 0.5);
+        assert_eq!(scale_for(1080, 50), 0.5);
+        assert_eq!(scale_for(1080, 150), 1.5);
+        assert_eq!(scale_for(1080, 1000), 6.0);
+        assert_eq!(scale_for(1080, 1), 0.3);
+    }
+
+    #[test]
+    fn chips_are_caps_and_state_colour_maps_good_only() {
+        assert_eq!(chip_text("bal 2x"), "BAL 2X");
+        let p = Theme::Revive.palette();
+        assert_eq!(state_colour(p.warn, &p), p.warn);
+        assert_eq!(state_colour(p.bad, &p), p.bad);
+        assert_eq!(state_colour(p.label, &p), p.good);
+        assert_eq!(state_colour(p.good, &p), p.good);
+    }
+
+    #[test]
+    fn the_warning_line_joins_warnings_is_none_without_them_and_bad_wins() {
+        let p = Theme::Revive.palette();
+        assert_eq!(warning_line(&[], &p), None);
+        let plain: Vec<Badge> = vec![("ok".into(), p.good, false)];
+        assert_eq!(warning_line(&plain, &p), None);
+        let warns: Vec<Badge> = vec![
+            ("ok".into(), p.good, false),
+            ("low".into(), p.warn, true),
+            ("vram".into(), p.warn, true),
+        ];
+        assert_eq!(
+            warning_line(&warns, &p),
+            Some(("low  \u{b7}  vram".into(), p.warn))
+        );
+        let with_bad: Vec<Badge> =
+            vec![("low".into(), p.warn, true), ("drops".into(), p.bad, true)];
+        assert_eq!(
+            warning_line(&with_bad, &p),
+            Some(("low  \u{b7}  drops".into(), p.bad))
+        );
+    }
+}
