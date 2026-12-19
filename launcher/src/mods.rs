@@ -150,4 +150,27 @@ mod tests {
         assert_eq!(f[2], user_folder());
         assert_eq!(folders(None), vec![user_folder()]);
     }
+
+    #[test]
+    fn set_on_is_a_noop_when_already_there_and_refuses_to_overwrite() {
+        let d = std::env::temp_dir().join(format!("vx-mods-edges-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("mod.asi");
+        std::fs::write(&path, b"body").unwrap();
+        let on = ModFile {
+            path: path.clone(),
+            name: "mod.asi".into(),
+            on: true,
+            size: 4,
+        };
+        assert_eq!(set_on(&on, true), Ok(path.clone()));
+        assert_eq!(std::fs::read(&path).unwrap(), b"body");
+        let off_path = d.join("mod.asi.off");
+        std::fs::write(&off_path, b"old").unwrap();
+        let err = set_on(&on, false).unwrap_err();
+        assert!(err.contains("is already there"), "{err}");
+        assert!(path.is_file() && off_path.is_file());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
