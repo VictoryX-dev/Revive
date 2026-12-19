@@ -78,9 +78,37 @@ pub fn crc32(data: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use super::{crc32, write_png};
+
     #[test]
     fn crc_of_iend() {
         // Every PNG ends with this chunk and CRC.
-        assert_eq!(super::crc32(b"IEND"), 0xAE42_6082);
+        assert_eq!(crc32(b"IEND"), 0xAE42_6082);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0);
+    }
+
+    #[test]
+    fn a_written_png_creates_its_folder_and_decodes_to_the_same_pixels() {
+        let d = std::env::temp_dir().join(format!("vx-shot-{}-new", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let path = d.join("shot.png");
+        let px: [u8; 8] = [255, 0, 0, 255, 0, 255, 0, 128];
+        write_png(&path, 2, 1, &px).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let img = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (2, 1));
+        assert_eq!(img.as_raw(), &px);
+        // More than one stored block (65535 bytes): a wide row spills into two blocks.
+        let wide = vec![7u8; 40_000 * 4];
+        let big = d.join("wide.png");
+        write_png(&big, 40_000, 1, &wide).unwrap();
+        let img = image::load_from_memory(&std::fs::read(&big).unwrap())
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(img.dimensions(), (40_000, 1));
+        assert_eq!(img.as_raw(), &wide);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
