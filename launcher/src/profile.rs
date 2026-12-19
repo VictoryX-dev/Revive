@@ -914,4 +914,26 @@ mod tests {
         assert!(d.notes.iter().any(|n| n.starts_with("GPU:") && n.ends_with(", unified memory (APU))")), "{:?}", d.notes);
         assert!(d.notes.iter().any(|n| n.contains("auto: unified memory, 12.0 GB usable of 7.8 GB carveout")), "{:?}", d.notes);
     }
+
+    #[test]
+    fn stream_budget_boundaries_pin_each_vram_tier_and_console_cap() {
+        let g = GIB;
+        assert_eq!(stream_budget_for(15 * g, Console::SeriesX), None);
+        assert_eq!(stream_budget_for(15 * g - 1, Console::SeriesX), Some(3000));
+        assert_eq!(stream_budget_for(SERIES_X_VRAM_BYTES, Console::SeriesX), Some(3000));
+        assert_eq!(stream_budget_for(SERIES_X_VRAM_BYTES, Console::SeriesS), None);
+        assert_eq!(stream_budget_for(SERIES_X_VRAM_BYTES - 1, Console::SeriesS), Some(2500));
+        assert_eq!(stream_budget_for(9 * g, Console::SeriesX), Some(2500));
+        assert_eq!(stream_budget_for(9 * g - 1, Console::SeriesX), Some(2000));
+        assert_eq!(stream_budget_for(7 * g, Console::SeriesX), Some(2000));
+        assert_eq!(stream_budget_for(7 * g - 1, Console::SeriesX), Some(1500));
+    }
+
+    #[test]
+    fn gb_rounds_to_tenths_of_a_gibibyte() {
+        assert_eq!(gb(0), "0.0 GB");
+        assert_eq!(gb(GIB), "1.0 GB");
+        assert_eq!(gb(1536 << 20), "1.5 GB");
+        assert_eq!(gb(19968 << 20), "19.5 GB");
+    }
 }
