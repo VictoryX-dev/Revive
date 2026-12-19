@@ -158,3 +158,104 @@ static VTABLE: Methods<18> = Methods([
     register as *const (),             // 0x80 hint changed (never)
     unregister as *const (),           // 0x88
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::{null, null_mut};
+
+    fn filled_hint() -> ConnectivityHint {
+        ConnectivityHint {
+            level: 9,
+            cost: 4,
+            interface_type: 7,
+            initialized: false,
+            approaching_data_limit: true,
+            over_data_limit: true,
+            roaming: true,
+        }
+    }
+
+    #[test]
+    fn interfaces_bind_both_iids_to_the_offline_object() {
+        assert_eq!(INTERFACES.len(), 2);
+        let first = &INTERFACES[0];
+        assert_eq!(first.0, PROVIDER);
+        assert_eq!(first.1, PROVIDER);
+        assert!(std::ptr::eq(first.2, &OBJECT));
+        let second = &INTERFACES[1];
+        assert_eq!(second.0, PROVIDER);
+        assert_eq!(second.1, IID_2026);
+        assert!(std::ptr::eq(second.2, &OBJECT));
+        assert_ne!(PROVIDER, IID_2026);
+        assert_eq!(UNREACHABLE, -2147023665);
+    }
+
+    #[test]
+    fn udp_port_reports_3074_and_refuses_a_null_output() {
+        let mut port = 0u16;
+        assert_eq!(udp_port(null(), &mut port), 0);
+        assert_eq!(port, 3074);
+        assert_eq!(udp_port(null(), null_mut()), xasync::E_INVALIDARG);
+    }
+
+    #[test]
+    fn connectivity_hint_always_reports_initialized_and_offline() {
+        let mut hint = filled_hint();
+        assert_eq!(connectivity_hint(null(), &mut hint), 0);
+        assert_eq!(
+            hint,
+            ConnectivityHint {
+                level: 1,
+                cost: 0,
+                interface_type: 0,
+                initialized: true,
+                approaching_data_limit: false,
+                over_data_limit: false,
+                roaming: false,
+            }
+        );
+        assert_eq!(connectivity_hint(null(), null_mut()), xasync::E_INVALIDARG);
+    }
+
+    #[test]
+    fn certificates_never_verify_offline() {
+        let request = 0u8;
+        let info = 0u8;
+        assert_eq!(verify_certificate(null(), null_mut(), null()), UNREACHABLE);
+        assert_eq!(
+            verify_certificate(
+                null(),
+                &request as *const u8 as *mut c_void,
+                &info as *const u8 as *const c_void,
+            ),
+            UNREACHABLE
+        );
+        assert_eq!(UNREACHABLE, 0x8007_04CF_u32 as i32);
+    }
+
+    #[test]
+    fn hint_registration_returns_increasing_tokens_and_always_unregisters() {
+        let mut first = 0u64;
+        assert_eq!(register(null(), null(), null_mut(), null(), &mut first), 0);
+        assert_ne!(first, 0);
+        let mut second = 0u64;
+        assert_eq!(
+            register(
+                null(),
+                &0u8 as *const u8 as *const c_void,
+                null_mut(),
+                &0u8 as *const u8 as *const c_void,
+                &mut second
+            ),
+            0
+        );
+        assert!(second > first);
+        assert_eq!(
+            register(null(), null(), null_mut(), null(), null_mut()),
+            xasync::E_INVALIDARG
+        );
+        assert!(unregister(null(), first, true));
+        assert!(unregister(null(), 0, false));
+    }
+}
