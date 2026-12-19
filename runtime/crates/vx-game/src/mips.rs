@@ -452,3 +452,44 @@ const MIPS: &[Mips] = &[Mips {
 pub fn mips(blake3_hex: &str) -> Option<&'static Mips> {
     MIPS.iter().find(|m| m.blake3.eq_ignore_ascii_case(blake3_hex))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn every_build_is_found_by_its_exact_hash_in_either_case() {
+        assert!(!MIPS.is_empty());
+        let mut seen = HashSet::new();
+        for entry in MIPS {
+            assert!(seen.insert(entry.blake3), "duplicate hash {}", entry.blake3);
+            assert_eq!(entry.blake3.len(), 64);
+            assert!(
+                entry
+                    .blake3
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            );
+            assert_eq!(mips(entry.blake3).unwrap().blake3, entry.blake3);
+            let upper = entry.blake3.to_ascii_uppercase();
+            assert_eq!(mips(&upper).unwrap().blake3, entry.blake3);
+        }
+    }
+
+    #[test]
+    fn unknown_or_malformed_hashes_are_refused() {
+        assert!(mips("").is_none());
+        assert!(mips("not a hash").is_none());
+        let known = MIPS[0].blake3;
+        assert!(mips(&known[..known.len() - 1]).is_none());
+        assert!(mips(&format!("{known}0")).is_none());
+        assert!(mips(&format!(" {known}")).is_none());
+        let mut changed = known.as_bytes().to_vec();
+        changed[63] = if changed[63] == b'3' { b'4' } else { b'3' };
+        let changed = String::from_utf8(changed).unwrap();
+        assert_ne!(changed, known);
+        assert!(mips(&changed).is_none());
+    }
+}
