@@ -310,3 +310,240 @@ static VTABLE: Methods<40> = Methods([
     mount_result as *const (),          // 0x130
     enumerate as *const (),             // 0x138
 ]);
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+
+    use super::*;
+
+    fn reference(text: &str) -> CString {
+        CString::new(text).unwrap()
+    }
+
+    fn another_id() -> CString {
+        let other = if identifier() == "FFFFFFFF" {
+            "00000000"
+        } else {
+            "FFFFFFFF"
+        };
+        reference(other)
+    }
+
+    #[test]
+    fn identifier_is_upper_hex_and_current_identifier_writes_it_terminated() {
+        let id = identifier();
+        assert_eq!(id.len(), 8);
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+        );
+
+        let mut buffer = [0xAAu8; 16];
+        assert_eq!(
+            current_identifier(std::ptr::null(), buffer.len(), buffer.as_mut_ptr()),
+            S_OK
+        );
+        assert_eq!(&buffer[..8], id.as_bytes());
+        assert_eq!(buffer[8], 0);
+        assert_eq!(&buffer[9..], &[0xAA; 7]);
+
+        let mut exact = [0x55u8; 9];
+        assert_eq!(
+            current_identifier(std::ptr::null(), exact.len(), exact.as_mut_ptr()),
+            S_OK
+        );
+        assert_eq!(&exact[..8], id.as_bytes());
+        assert_eq!(exact[8], 0);
+
+        let mut small = [0x55u8; 8];
+        assert_eq!(
+            current_identifier(std::ptr::null(), small.len(), small.as_mut_ptr()),
+            xasync::E_NOT_SUFFICIENT_BUFFER
+        );
+        assert_eq!(small, [0x55; 8]);
+    }
+
+    #[test]
+    fn create_monitor_accepts_only_our_identifier() {
+        let ours = reference(&identifier());
+        let other = another_id();
+        let mut found: *const c_void = std::ptr::null();
+        assert_eq!(
+            create_monitor(
+                std::ptr::null(),
+                ours.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut found
+            ),
+            S_OK
+        );
+        assert_eq!(found, monitor());
+
+        assert_eq!(
+            create_monitor(
+                std::ptr::null(),
+                other.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut found
+            ),
+            NO_PACKAGE
+        );
+        assert_eq!(
+            create_monitor(
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut found
+            ),
+            NO_PACKAGE
+        );
+        assert_eq!(
+            create_monitor(
+                std::ptr::null(),
+                ours.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut()
+            ),
+            xasync::E_INVALIDARG
+        );
+        close_monitor(std::ptr::null(), found);
+    }
+
+    #[test]
+    fn availability_estimate_and_chunk_calls_accept_only_our_package() {
+        let ours = reference(&identifier());
+        let other = another_id();
+        let mut state = 77u32;
+        assert_eq!(
+            find_availability(
+                std::ptr::null(),
+                ours.as_ptr(),
+                0,
+                std::ptr::null(),
+                &mut state
+            ),
+            S_OK
+        );
+        assert_eq!(state, 0);
+        assert_eq!(
+            find_availability(
+                std::ptr::null(),
+                other.as_ptr(),
+                0,
+                std::ptr::null(),
+                &mut state
+            ),
+            NO_PACKAGE
+        );
+        assert_eq!(
+            find_availability(
+                std::ptr::null(),
+                ours.as_ptr(),
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut()
+            ),
+            xasync::E_INVALIDARG
+        );
+
+        assert_eq!(
+            change_order(std::ptr::null(), ours.as_ptr(), 0, std::ptr::null()),
+            S_OK
+        );
+        assert_eq!(
+            change_order(std::ptr::null(), other.as_ptr(), 0, std::ptr::null()),
+            NO_PACKAGE
+        );
+        assert_eq!(
+            uninstall_chunks(std::ptr::null(), ours.as_ptr(), 0, std::ptr::null()),
+            S_OK
+        );
+        assert_eq!(
+            uninstall_chunks(std::ptr::null(), other.as_ptr(), 0, std::ptr::null()),
+            NO_PACKAGE
+        );
+
+        let mut bytes = 99u64;
+        let mut confirm = true;
+        assert_eq!(
+            estimate_download(
+                std::ptr::null(),
+                ours.as_ptr(),
+                0,
+                std::ptr::null(),
+                &mut bytes,
+                &mut confirm
+            ),
+            S_OK
+        );
+        assert_eq!(bytes, 0);
+        assert!(!confirm);
+
+        let mut confirm = true;
+        assert_eq!(
+            estimate_download(
+                std::ptr::null(),
+                other.as_ptr(),
+                0,
+                std::ptr::null(),
+                &mut bytes,
+                &mut confirm
+            ),
+            NO_PACKAGE
+        );
+        assert!(confirm);
+
+        let mut confirm = true;
+        assert_eq!(
+            estimate_download(
+                std::ptr::null(),
+                ours.as_ptr(),
+                0,
+                std::ptr::null(),
+                &mut bytes,
+                std::ptr::null_mut()
+            ),
+            S_OK
+        );
+        assert_eq!(bytes, 0);
+
+        assert_eq!(
+            estimate_download(
+                std::ptr::null(),
+                ours.as_ptr(),
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                &mut confirm
+            ),
+            xasync::E_INVALIDARG
+        );
+
+        assert!(is_packaged(std::ptr::null()));
+    }
+
+    #[test]
+    fn mount_and_uninstall_report_nothing_to_mount_or_remove() {
+        assert_eq!(
+            mount_path(std::ptr::null(), std::ptr::null(), 0, std::ptr::null_mut()),
+            xasync::E_INVALIDARG
+        );
+        close_mount(std::ptr::null(), std::ptr::null());
+        let other = another_id();
+        assert!(!uninstall_package(std::ptr::null(), other.as_ptr()));
+        assert!(!uninstall_package(std::ptr::null(), std::ptr::null()));
+    }
+}
