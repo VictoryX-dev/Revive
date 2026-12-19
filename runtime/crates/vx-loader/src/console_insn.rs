@@ -819,3 +819,95 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     REPLACING.store(false, std::sync::atomic::Ordering::Release);
     replaced
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_mask_treats_zero_as_sixty_four_bits_and_masks_the_length() {
+        assert_eq!(field_mask(0), u64::MAX);
+        assert_eq!(field_mask(1), 1);
+        assert_eq!(field_mask(6), 63);
+        assert_eq!(field_mask(63), 0x7FFF_FFFF_FFFF_FFFF);
+        assert_eq!(field_mask(64), u64::MAX);
+        assert_eq!(field_mask(65), 1);
+    }
+
+    #[test]
+    fn extrq_extracts_the_field_and_truncates_past_bit_sixty_three() {
+        let value = 0xABCD_EF01_2345_6789u64;
+        assert_eq!(extrq(value, 16, 16), 0x2345);
+        assert_eq!(extrq(value, 8, 56), 0xAB);
+        assert_eq!(extrq(value, 16, 60), 0xA);
+        assert_eq!(extrq(value, 0, 8), value >> 8);
+        assert_eq!(extrq(value, 64, 0), value);
+        assert_eq!(extrq(value, 16, 64), 0x6789);
+    }
+
+    #[test]
+    fn insertq_replaces_only_the_field_at_index_even_when_it_runs_past_the_top() {
+        assert_eq!(
+            insertq(0xAAAA_BBBB_CCCC_DDDD, 0x1122, 8, 8),
+            0xAAAA_BBBB_CCCC_22DD
+        );
+        assert_eq!(insertq(0, u64::MAX, 16, 60), 0xF000_0000_0000_0000);
+        assert_eq!(insertq(u64::MAX, 0, 8, 64), 0xFFFF_FFFF_FFFF_FF00);
+        assert_eq!(insertq(7, 9, 0, 0), 9);
+        assert_eq!(insertq(0, u64::MAX, 6, 4), 0x3F0);
+    }
+
+    #[test]
+    fn field_of_reads_length_from_bits_five_to_zero_and_index_from_thirteen_to_eight() {
+        let control = 0xABCD_EF00_0000_0000u64 | (37 << 8) | 21;
+        assert_eq!(field_of(control), (21, 37));
+        assert_eq!(field_of((63 << 8) | 63), (63, 63));
+        assert_eq!(field_of((64 << 8) | 64), (0, 0));
+    }
+
+    #[test]
+    fn cmp_flags_matches_unsigned_and_signed_subtraction_cases() {
+        assert_eq!(cmp_flags(0, 1), CF | PF | AF | SF);
+        assert_eq!(cmp_flags(5, 5), PF | ZF);
+        assert_eq!(cmp_flags(2, 1), 0);
+        assert_eq!(
+            cmp_flags(0x7FFF_FFFF_FFFF_FFFF, 0x8000_0000_0000_0000),
+            CF | PF | SF | OF
+        );
+        assert_eq!(cmp_flags(0x8000_0000_0000_0000, 0), PF | SF);
+    }
+
+    #[test]
+    fn zero_loop_run_counts_lines_until_a_cmp_reaches_the_limit_or_max() {
+        let run = zero_loop_run(0, 200, 5);
+        assert_eq!(run.iterations, 4);
+        assert_eq!(run.rax, 256);
+        assert_eq!(run.flags, AF);
+        assert!(!run.more);
+
+        let run = zero_loop_run(0, 1000, 2);
+        assert_eq!(run.iterations, 2);
+        assert_eq!(run.rax, 128);
+        assert_eq!(run.flags, CF | AF | SF);
+        assert!(run.more);
+
+        let run = zero_loop_run(300, 200, 5);
+        assert_eq!(run.iterations, 1);
+        assert_eq!(run.rax, 364);
+        assert!(!run.more);
+
+        let run = zero_loop_run(10, 1000, 0);
+        assert_eq!(run.iterations, 1);
+        assert_eq!(run.rax, 74);
+        assert!(run.more);
+    }
+
+    #[test]
+    fn zero_loop_run_reports_the_wrapped_value_after_rax_crosses_the_top() {
+        let run = zero_loop_run(u64::MAX - 10, u64::MAX, 5);
+        assert_eq!(run.iterations, 1);
+        assert_eq!(run.rax, 53);
+        assert_eq!(run.flags, CF | PF | AF);
+        assert!(run.more);
+    }
+}
