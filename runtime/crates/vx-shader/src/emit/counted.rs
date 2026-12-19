@@ -232,3 +232,171 @@ impl<'a> Counted<'a> {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Block, Exit, Program};
+
+    fn block(offset: usize, preds: Vec<usize>, exit: Exit) -> Block {
+        Block {
+            offset,
+            preds,
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit,
+        }
+    }
+
+    #[test]
+    fn holds_compares_relations_signed_and_unsigned() {
+        let all = [Rel::Eq, Rel::Ne, Rel::Gt, Rel::Ge, Rel::Lt, Rel::Le];
+        let results = |signed: bool, a: u32, b: u32| -> Vec<bool> {
+            all.into_iter()
+                .map(|rel| holds(rel, signed, a, b))
+                .collect()
+        };
+        assert_eq!(
+            results(false, 3, 3),
+            vec![true, false, false, true, false, true]
+        );
+        assert_eq!(
+            results(false, 4, 3),
+            vec![false, true, true, true, false, false]
+        );
+        assert_eq!(
+            results(false, 3, 4),
+            vec![false, true, false, false, true, true]
+        );
+        assert_eq!(
+            results(true, 3, 3),
+            vec![true, false, false, true, false, true]
+        );
+        assert_eq!(
+            all.into_iter()
+                .map(|rel| holds(rel, true, u32::MAX, 0))
+                .collect::<Vec<_>>(),
+            vec![false, true, false, false, true, true],
+            "-1 is below 0 signed"
+        );
+        assert_eq!(
+            all.into_iter()
+                .map(|rel| holds(rel, false, u32::MAX, 0))
+                .collect::<Vec<_>>(),
+            vec![false, true, true, true, false, false],
+            "u32::MAX is above 0 unsigned"
+        );
+        assert_eq!(
+            all.into_iter()
+                .map(|rel| holds(rel, true, 0x8000_0000, 0x7FFF_FFFF))
+                .collect::<Vec<_>>(),
+            vec![false, true, false, false, true, true]
+        );
+        assert_eq!(
+            all.into_iter()
+                .map(|rel| holds(rel, false, 0x8000_0000, 0x7FFF_FFFF))
+                .collect::<Vec<_>>(),
+            vec![false, true, true, true, false, false]
+        );
+        assert!(holds(Rel::Eq, true, 0x8000_0000, 0x8000_0000));
+    }
+
+    #[test]
+    fn immediate_accepts_integer_constants_and_literals_only() {
+        for (op, expected) in [
+            (Operand::Const(127), None),
+            (Operand::Const(128), Some(0)),
+            (Operand::Const(129), Some(1)),
+            (Operand::Const(192), Some(64)),
+            (Operand::Const(193), Some(u32::MAX)),
+            (Operand::Const(194), Some(u32::MAX - 1)),
+            (Operand::Const(208), Some(0xFFFF_FFF0)),
+            (Operand::Const(209), None),
+            (Operand::Const(239), None),
+            (Operand::Const(240), None),
+            (Operand::Const(248), None),
+            (Operand::Const(251), None),
+            (Operand::Literal(0), Some(0)),
+            (Operand::Literal(0xDEAD_BEEF), Some(0xDEAD_BEEF)),
+            (Operand::Scalar { code: 5, dwords: 1 }, None),
+            (Operand::Vector { reg: 1, dwords: 1 }, None),
+            (
+                Operand::Attr {
+                    index: 1,
+                    chan: 0,
+                    high: false,
+                },
+                None,
+            ),
+        ] {
+            assert_eq!(immediate(op), expected, "{op:?}");
+        }
+    }
+
+    #[test]
+    fn empty_counted_lookups_yield_nothing_and_values_stand() {
+        let p = Program {
+            wave64: false,
+            vgprs: 0,
+            blocks: Vec::new(),
+            inputs: Vec::new(),
+        };
+        let counted = Counted::new(&p);
+        let v = Value(7);
+        assert!(counted.inst(v).is_none());
+        assert_eq!(counted.source(v), v);
+        assert_eq!(counted.plus(v), (v, 0));
+        assert_eq!(counted.constant(v), None);
+    }
+
+    #[test]
+    fn passes_rejects_headers_without_one_simple_latch() {
+        fn checked(blocks: Vec<Block>, back: impl Fn(usize) -> bool) -> Option<u32> {
+            let p = Program {
+                wave64: false,
+                vgprs: 0,
+                blocks,
+                inputs: Vec::new(),
+            };
+            Counted::new(&p).passes(0, back)
+        }
+
+        let p = vec![block(0, Vec::new(), Exit::End)];
+        assert_eq!(checked(p, |_| true), None);
+
+        let p = vec![
+            block(0, vec![1, 2], Exit::End),
+            block(4, Vec::new(), Exit::End),
+            block(8, Vec::new(), Exit::End),
+        ];
+        assert_eq!(checked(p, |_| true), None, "two back edges");
+
+        for exit in [
+            Exit::End,
+            Exit::Jump(0),
+            Exit::Indirect,
+            Exit::Branch {
+                taken: 0,
+                not_taken: 0,
+            },
+        ] {
+            let p = vec![block(0, vec![1], Exit::End), block(4, Vec::new(), exit)];
+            assert_eq!(checked(p, |q| q == 1), None, "{exit:?}");
+        }
+
+        let p = vec![
+            block(0, vec![1], Exit::End),
+            block(4, Vec::new(), Exit::End),
+        ];
+        assert_eq!(checked(p, |_| false), None, "no back edge recognised");
+
+        for (taken, not_taken) in [(0, 2), (2, 0)] {
+            let p = vec![
+                block(0, vec![1], Exit::End),
+                block(4, Vec::new(), Exit::Branch { taken, not_taken }),
+                block(8, Vec::new(), Exit::End),
+            ];
+            assert_eq!(checked(p, |q| q == 1), None, "no branch instruction");
+        }
+    }
+}
