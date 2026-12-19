@@ -2406,3 +2406,79 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_integer_constants_cover_their_two_ranges_and_gaps() {
+        for code in 128..=192u8 {
+            assert_eq!(inline(code), Some(u32::from(code - 128)), "code {code}");
+        }
+        for code in 193..=208u8 {
+            assert_eq!(
+                inline(code),
+                Some((192 - i32::from(code)) as u32),
+                "code {code}"
+            );
+        }
+        assert_eq!(inline(128), Some(0));
+        assert_eq!(inline(192), Some(64));
+        assert_eq!(inline(193), Some(u32::MAX));
+        assert_eq!(inline(208), Some(-16i32 as u32));
+
+        for code in (0..128).chain(209..=239).chain(249..=255) {
+            assert_eq!(inline(code), None, "code {code}");
+        }
+    }
+
+    #[test]
+    fn inline_float_constants_have_the_expected_bits() {
+        let expected = [
+            (240u8, 0.5f32),
+            (241, -0.5),
+            (242, 1.0),
+            (243, -1.0),
+            (244, 2.0),
+            (245, -2.0),
+            (246, 4.0),
+            (247, -4.0),
+        ];
+        for (code, value) in expected {
+            assert_eq!(inline(code), Some(value.to_bits()), "code {code}");
+        }
+        assert_eq!(inline(240), Some(0x3F00_0000));
+        assert_eq!(inline(242), Some(0x3F80_0000));
+        assert_eq!(inline(247), Some(0xC080_0000));
+        assert_eq!(inline(248), Some(0x3E22_F983));
+        assert_eq!(inline(249), None);
+    }
+
+    #[test]
+    fn lane_of_reads_constants_and_literals_only() {
+        assert_eq!(lane_of(Operand::Const(128)), Some(0));
+        assert_eq!(lane_of(Operand::Const(192)), Some(64));
+        assert_eq!(lane_of(Operand::Const(193)), Some(u32::MAX));
+        assert_eq!(lane_of(Operand::Const(208)), Some(-16i32 as u32));
+        assert_eq!(lane_of(Operand::Const(240)), Some(0.5f32.to_bits()));
+        assert_eq!(lane_of(Operand::Const(248)), Some(0x3E22_F983));
+        assert_eq!(lane_of(Operand::Const(249)), None);
+        assert_eq!(lane_of(Operand::Const(127)), None);
+
+        assert_eq!(lane_of(Operand::Literal(0)), Some(0));
+        assert_eq!(lane_of(Operand::Literal(0xDEAD_BEEF)), Some(0xDEAD_BEEF));
+        assert_eq!(lane_of(Operand::Literal(u32::MAX)), Some(u32::MAX));
+
+        assert_eq!(lane_of(Operand::Scalar { code: 0, dwords: 1 }), None);
+        assert_eq!(lane_of(Operand::Vector { reg: 1, dwords: 2 }), None);
+        assert_eq!(
+            lane_of(Operand::Attr {
+                index: 3,
+                chan: 2,
+                high: true
+            }),
+            None
+        );
+    }
+}
