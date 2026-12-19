@@ -187,3 +187,137 @@ pub(crate) fn report(frames: f64) {
         at(N::Unhandled),
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SENTINEL: u32 = 0xA5A5_1234;
+
+    fn buffer_shader(format: u32, dimension: u32) -> View {
+        let mut desc = [0u32; 10];
+        desc[0] = format;
+        desc[1] = dimension;
+        desc[9] = SENTINEL;
+        View::Shader(1, Some(desc))
+    }
+
+    #[test]
+    fn unsigned_twin_maps_only_the_six_sixteen_bit_formats() {
+        let pairs = [(10, 12), (14, 12), (34, 36), (38, 36), (54, 57), (59, 57)];
+        for format in 0..=255u32 {
+            let expected = pairs
+                .iter()
+                .find(|&&(from, _)| from == format)
+                .map(|&(_, to)| to);
+            assert_eq!(unsigned_twin(format), expected, "format {format}");
+        }
+        assert_eq!(unsigned_twin(0x1000), None);
+    }
+
+    #[test]
+    fn twin_swaps_the_format_word_of_shader_unordered_and_placed_buffer_views() {
+        for (from, to) in [(10, 12), (14, 12), (34, 36), (38, 36), (54, 57), (59, 57)] {
+            let shader = twin(&buffer_shader(from, BUFFER)).unwrap();
+            match shader {
+                View::Shader(r, Some(desc)) => {
+                    assert_eq!(r, 1);
+                    assert_eq!(desc[0], to);
+                    assert_eq!(desc[1], BUFFER);
+                    assert_eq!(desc[9], SENTINEL);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+
+            let mut desc = [0u32; 10];
+            desc[0] = from;
+            desc[1] = BUFFER;
+            desc[9] = SENTINEL;
+            let unordered = twin(&View::Unordered(2, 3, Some(desc))).unwrap();
+            match unordered {
+                View::Unordered(r, c, Some(desc)) => {
+                    assert_eq!((r, c), (2, 3));
+                    assert_eq!(desc[0], to);
+                    assert_eq!(desc[1], BUFFER);
+                    assert_eq!(desc[9], SENTINEL);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+
+            let mut resource = [0u32; 14];
+            resource[0] = BUFFER;
+            resource[13] = SENTINEL;
+            let mut desc = [0u32; 16];
+            desc[0] = from;
+            desc[1] = BUFFER;
+            desc[15] = SENTINEL;
+            let placed = twin(&View::Placed(false, resource, desc)).unwrap();
+            match placed {
+                View::Placed(unordered, resource, desc) => {
+                    assert!(!unordered);
+                    assert_eq!(resource[0], BUFFER);
+                    assert_eq!(resource[13], SENTINEL);
+                    assert_eq!(desc[0], to);
+                    assert_eq!(desc[1], BUFFER);
+                    assert_eq!(desc[15], SENTINEL);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn twin_refuses_non_buffer_missing_desc_unsigned_and_other_formats() {
+        assert_eq!(twin(&buffer_shader(12, BUFFER)), None);
+        assert_eq!(twin(&buffer_shader(10, 4)), None);
+        assert_eq!(twin(&buffer_shader(10, 0)), None);
+        assert_eq!(twin(&buffer_shader(0, BUFFER)), None);
+        assert_eq!(twin(&buffer_shader(28, BUFFER)), None);
+        assert_eq!(twin(&View::Shader(1, None)), None);
+        assert_eq!(twin(&View::Unordered(2, 3, None)), None);
+        assert_eq!(twin(&View::Constant(0x1000, 64)), None);
+        assert_eq!(twin(&View::Sampler([0; 13])), None);
+        assert_eq!(twin(&View::ConsoleSampler([0; 27])), None);
+
+        let mut resource = [0u32; 14];
+        resource[0] = 4;
+        let mut desc = [0u32; 16];
+        desc[0] = 10;
+        desc[1] = BUFFER;
+        assert_eq!(twin(&View::Placed(false, resource, desc)), None);
+
+        resource[0] = BUFFER;
+        desc[1] = 4;
+        assert_eq!(twin(&View::Placed(false, resource, desc)), None);
+
+        desc[1] = BUFFER;
+        desc[0] = 12;
+        assert_eq!(twin(&View::Placed(false, resource, desc)), None);
+    }
+
+    #[test]
+    fn looked_serves_unsigned_views_twins_and_nothing_else() {
+        assert_eq!(looked(None), None);
+        for format in UNSIGNED {
+            assert_eq!(looked(Some(&buffer_shader(format, BUFFER))), None);
+        }
+        for (from, to) in [(10, 12), (34, 36), (59, 57)] {
+            match looked(Some(&buffer_shader(from, BUFFER))) {
+                Some(View::Shader(_, Some(desc))) => assert_eq!(desc[0], to),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let mut resource = [0u32; 14];
+        resource[0] = BUFFER;
+        let mut desc = [0u32; 16];
+        desc[0] = 14;
+        desc[1] = BUFFER;
+        match looked(Some(&View::Placed(false, resource, desc))) {
+            Some(View::Placed(_, _, desc)) => assert_eq!(desc[0], 12),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(looked(Some(&buffer_shader(28, BUFFER))), None);
+        assert_eq!(looked(Some(&buffer_shader(10, 4))), None);
+        assert_eq!(looked(Some(&View::Constant(0x1000, 64))), None);
+    }
+}
