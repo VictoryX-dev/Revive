@@ -168,6 +168,17 @@ mod tests {
     }
 
     #[test]
+    fn scrub_skips_single_character_names_and_handles_non_ascii_text() {
+        let n = vec![
+            ("Jane".to_owned(), "<user>"),
+            ("XY".to_owned(), "<x>"),
+            ("A".to_owned(), "<a>"),
+        ];
+        assert_eq!(scrub("İstanbul and Jane", &n), "İstanbul and <user>");
+        assert_eq!(scrub("A XY", &n), "A <x>");
+    }
+
+    #[test]
     fn the_zip_has_its_end_record() {
         let z = zip(&[("a.txt".into(), b"hello".to_vec())]);
         assert_eq!(&z[..4], &0x0403_4b50u32.to_le_bytes());
