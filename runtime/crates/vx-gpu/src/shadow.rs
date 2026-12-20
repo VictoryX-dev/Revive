@@ -5375,8 +5375,8 @@ pub(crate) fn copies(address: u64, buffer: &ID3D12Resource) -> bool {
 }
 
 /// The title buffer holding `address`, as (start, length), without making
-/// its copy (diagnostics: which buffer a dropped program's root view names).
-#[cfg(feature = "diagnostics")]
+/// its copy (diagnostics: which buffer a dropped program's root view names;
+/// `crate::bufahead`: whether the copy [`find`] would make fits its frame).
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
     buffers()
         .range(..=(address, usize::MAX))

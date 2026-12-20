@@ -27,6 +27,13 @@
 //!   would have had time for (the share to expect from `1`).
 //! - `1`: a worker makes the copies ahead, within [`FRAME_BYTES`] and
 //!   [`FRAME_ITEMS`] a frame and [`IDLE_BYTES`] made but not bound yet.
+//!   Both are charged with the copy made ([`charge`]), which can be far
+//!   larger than the range noted (a constant view's 64 KiB finds the copy
+//!   of its whole title buffer). A range is started only if its whole
+//!   title buffer fits what is left of the frame's bytes (one larger than
+//!   them is left to its draw); a copy larger than its buffer (a 4 MiB
+//!   window outside buffers, a heap's shared copy) can pass the limit by
+//!   that one copy, the copy the draw would have made anyway.
 //!
 //! Ported from larp-more-better/larp-more-better 2f3d9c9
 //! (`crates/larp-gpu/src/bufahead.rs`, GPL-3.0-or-later), written anew: its
@@ -313,12 +320,15 @@ fn worker() {
         };
         let frame = crate::frame::current();
         age(frame);
-        if !budget.fits(frame, len) {
+        // The copy `find` makes is of the whole title buffer holding the
+        // range: one larger than a frame's bytes is left to its draw.
+        let whole = crate::shadow::extent(address).map_or(len, |(_, bytes)| charge(len, bytes));
+        if whole > FRAME_BYTES || !budget.fits(frame, whole) {
             add(C::PastFrame, 1);
             set_state(address, State::Skipped);
             continue;
         }
-        if UNBOUND.load(Relaxed) > IDLE_BYTES {
+        if UNBOUND.load(Relaxed).saturating_add(whole) > IDLE_BYTES {
             add(C::PastIdle, 1);
             set_state(address, State::Skipped);
             continue;
@@ -334,20 +344,34 @@ fn worker() {
             continue;
         };
         if MADE.get() {
+            let bytes = charge(len, copy.span().1);
             add(C::Made, 1);
-            add(C::MadeBytes, len);
+            add(C::MadeBytes, bytes);
             add(C::MadeNs, ns);
-            budget.spend(len);
-            UNBOUND.fetch_add(len, Relaxed);
+            budget.spend(bytes);
+            UNBOUND.fetch_add(bytes, Relaxed);
             AHEAD
                 .lock()
                 .get_or_insert_with(HashMap::new)
-                .insert(Arc::as_ptr(&copy) as usize, Ahead { copy: Arc::downgrade(&copy), bytes: len, frame });
+                .insert(Arc::as_ptr(&copy) as usize, Ahead { copy: Arc::downgrade(&copy), bytes, frame });
         } else {
             add(C::Found, 1);
         }
         set_state(address, State::Done);
     }
+}
+
+/// The bytes a making ahead of `asked` bytes is charged against the frame's
+/// and the unbound limits, its copy being `copy` bytes of title memory
+/// (`Shadow::span`): the copy's, which is what the making cost in memory
+/// and upload. `find` copies the innermost title buffer holding the range
+/// whole, or a 4 MiB window outside buffers, so a small constant view's
+/// range can make a copy of hundreds of MB; charged with the range alone,
+/// the limits would let a frame make GBs. Never less than the range asked.
+/// (A copy fed in a heap's shared copy is charged whole too: the limits
+/// then only hold the worker back sooner.)
+fn charge(asked: u64, copy: u64) -> u64 {
+    asked.max(copy)
 }
 
 /// Forgets the copies made ahead that went, or that no bind found for
@@ -514,6 +538,22 @@ mod tests {
         }
         assert!(!b.fits(2, 1));
         assert!(b.fits(3, 1));
+    }
+
+    #[test]
+    fn a_making_is_charged_with_its_copy_not_the_range_asked() {
+        // A constant view's 64 KiB in a 256 MiB title buffer: the copy.
+        assert_eq!(charge(64 << 10, 256 << 20), 256 << 20);
+        // A window outside buffers: 4 MiB.
+        assert_eq!(charge(256, 4 << 20), 4 << 20);
+        // Never less than asked.
+        assert_eq!(charge(0x2000, 0x1000), 0x2000);
+        // Charged, one such copy closes the frame and the unbound room.
+        let mut b = Budget::default();
+        assert!(b.fits(1, 64 << 10));
+        b.spend(charge(64 << 10, 256 << 20));
+        assert!(!b.fits(1, 256));
+        assert!(charge(64 << 10, 256 << 20) > IDLE_BYTES);
     }
 
     #[test]
