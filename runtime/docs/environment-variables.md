@@ -258,3 +258,11 @@ The metrics are the layer's own counts, nothing is added to a frame's work: the 
 | `VICTORYX_BENCH_COORDS` | `1` | unset (off) | Logs the player's position every 5 s and appends a `[[spot]]` to `%LOCALAPPDATA%\VictoryX\bench_bookmarks.toml` on Ctrl+F11. |
 | `VICTORYX_RT` | `0`, `off` | unset (automatic) | Host ray tracing off, as on a device below ray-tracing tier 1.1 (structures not built, ray-query dispatches dropped). For measurements with and without it. |
 | `VICTORYX_VIEW_AGE` | `0`/`off`, `1`/`on` | on under Wine on NVIDIA, off elsewhere | A streamed texture's host view is made ahead in a scratch heap, and its title slot waits until every submission started before the view was made has finished, so no in-flight list reads a view younger than itself (NVIDIA under Wine/Proton `vkd3d-proton`: Xid 109 / Xid 31 hangs, ported from `larpcity/larp#5655`). An off word counts young writes in the log (`view age` line) without holding; an on word forces the hold on outside NVIDIA+Wine. |
+
+<!-- batch B10 -->
+### Submission and list CPU
+Each switch below keeps today's behaviour unless set. The `submission CPU per frame` debug line (once a second) counts the work each would save on a play: host lists sent per title submission and how many of them are preludes or copy-backs, deferred recordings that only set state, submissions that waited on translations with a cut at a memory wait behind their first list, and the bytes the alias pool zeroed by clear and by copy.
+
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `VICTORYX_BUDGET_ZERO_AT_CLOSE` | `0`, `1` | `0` (off) | The card's copy of a list's indirect budget is zeroed at the end of the list's run (a copy from zeros after the notes are copied out), and a recording whose last submitted run did that starts on it without a zero and two transitions of its own before its first clamp. A run of the list on the other queue goes behind its last one. Ported from `larp-more-better/larp-more-better` 2f3d9c9. |

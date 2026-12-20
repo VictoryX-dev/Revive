@@ -220,6 +220,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // counted. Read at record time and reaches no pipeline description, so an
     // A/B of it keeps the warm manifest.
     "VICTORYX_VIEW_AGE",
+    // batch B10: submission and list CPU switches (`submitcpu`), read at
+    // record and submit time; no pipeline description sees them.
+    "VICTORYX_BUDGET_ZERO_AT_CLOSE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

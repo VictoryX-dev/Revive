@@ -191,6 +191,11 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Where the vehicles' two-layer buffer pool's allocate and free lie in the title, from
     `vehfree.rs`'s account of a title job spinning 22 s in the free-list walk: named in the
     stall observer's title-thread samples and in crash reports (`vx-loader` `title_sample`).
+  - The card's copy of a list's indirect budget zeroed at the end of the list's run, after its
+    notes are copied out, and a recording that starts on such a copy doing no zero of its own,
+    as a switch (`VICTORYX_BUDGET_ZERO_AT_CLOSE`); with its tests, written for our lists. Our
+    zero there is a copy from zeros (its `WriteBufferImmediate` path ran ahead of the copy
+    out on an RDNA card in our test).
 
 ## Pipeline workers from VIctory Bogdy
 

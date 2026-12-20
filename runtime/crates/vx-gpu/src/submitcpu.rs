@@ -1,7 +1,7 @@
 //! The submission and list work of the processor: what it counts once a
 //! second, and the switches of the ports from the forks that change it.
 //!
-//! Why the counts: each switch here saves the processor (or the card a
+//! Why the counts: each switch below saves the processor (or the card a
 //! barrier) a little, and each is in the class of change (submission order,
 //! list boundaries, state across submissions) that cost us a week of flicker
 //! before. They stay off until a measured run shows the work they save is
@@ -10,8 +10,59 @@
 //! only state, title submissions whose lists were still being translated
 //! when a cut at a memory wait was known, and the bytes of the alias pool's
 //! zeroing done by a clear and by a copy.
+//!
+//! Every switch is read once, and each is off (today's behaviour) unless set.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Whether `value` turns a switch that is off by default on: `1`, `on`,
+/// `true` or `yes`, trimmed, any case.
+fn on_word(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|w| v.eq_ignore_ascii_case(w)))
+}
+
+/// Whether `value` turns a switch that is on by default off: `0`, `off`,
+/// `false` or `no`, trimmed, any case.
+fn off_word(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| ["0", "off", "false", "no"].iter().any(|w| v.eq_ignore_ascii_case(w)))
+}
+
+fn read_once(cell: &OnceLock<bool>, var: &str, default: bool) -> bool {
+    *cell.get_or_init(|| {
+        let value = std::env::var(var).ok();
+        let on = if default { !off_word(value.as_deref()) } else { on_word(value.as_deref()) };
+        if on != default {
+            tracing::info!(on, "submission CPU: {var} set");
+        }
+        on
+    })
+}
+
+/// `VICTORYX_BUDGET_ZERO_AT_CLOSE=1`: the indirect budget a list's clamps
+/// charge is zeroed at the end of the list's run, ready for the next one,
+/// instead of in the middle of the list before its first clamp
+/// (`crate::host` `HostList::budget`). Off by default.
+pub(crate) fn budget_zero_at_close() -> bool {
+    #[cfg(test)]
+    if let Some(on) = tests::BUDGET_AT_CLOSE.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    read_once(&ON, "VICTORYX_BUDGET_ZERO_AT_CLOSE", false)
+}
+
+/// Whether a list may start on a budget the end of its last run zeroed: only
+/// when zeroing at close is on and that run was submitted with the zero
+/// recorded. Otherwise the list zeroes the budget itself before its first
+/// clamp, as before.
+pub(crate) fn zero_at_begin(at_close: bool, primed: bool) -> bool {
+    !(at_close && primed)
+}
 
 /// Counts of the last second, read by [`line`].
 static LISTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -44,14 +95,16 @@ pub(crate) fn pure_state_closed() {
     THIN[PURE_STATE].fetch_add(1, Relaxed);
 }
 
-/// A pure-state recording was marked done without a list of ours.
+/// A pure-state recording was marked done without a list of ours
+/// (`VICTORYX_THIN_EMPTY_ELIDE`).
 #[allow(dead_code)]
 pub(crate) fn empty_elided() {
     THIN[ELIDED].fetch_add(1, Relaxed);
 }
 
 /// A title submission's lists had a cut at a memory wait and some lists
-/// before the cut were still being translated when it was known.
+/// before the cut were still being translated when the submission began to
+/// wait for them.
 pub(crate) fn cut_in_flight() {
     THIN[CUT_IN_FLIGHT].fetch_add(1, Relaxed);
 }
@@ -91,4 +144,54 @@ pub(crate) fn line(frames: f64) {
         per(zeroed[0]) / 1e6,
         per(zeroed[1]) / 1e6,
     );
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    thread_local! {
+        /// A test's own value of [`budget_zero_at_close`] on its thread.
+        pub(crate) static BUDGET_AT_CLOSE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Runs `f` with [`budget_zero_at_close`] as `on` on this thread.
+    pub(crate) fn with_budget_zero_at_close<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                BUDGET_AT_CLOSE.with(|c| c.set(self.0));
+            }
+        }
+        let _restore = Restore(BUDGET_AT_CLOSE.with(|c| c.replace(Some(on))));
+        f()
+    }
+
+    #[test]
+    fn off_by_default_switches_take_only_on_words() {
+        for v in ["1", "on", " TRUE ", "Yes"] {
+            assert!(on_word(Some(v)), "{v}");
+        }
+        for v in [None, Some(""), Some("0"), Some("off"), Some("2"), Some("auto")] {
+            assert!(!on_word(v), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn on_by_default_switches_take_only_off_words() {
+        for v in ["0", "off", " FALSE ", "No"] {
+            assert!(off_word(Some(v)), "{v}");
+        }
+        for v in [None, Some(""), Some("1"), Some("on"), Some("2")] {
+            assert!(!off_word(v), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_zeroes_its_own_budget_unless_a_zeroed_run_was_submitted() {
+        assert!(zero_at_begin(false, false));
+        assert!(zero_at_begin(false, true));
+        assert!(zero_at_begin(true, false));
+        assert!(!zero_at_begin(true, true));
+    }
 }
