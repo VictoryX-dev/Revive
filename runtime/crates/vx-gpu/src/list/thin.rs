@@ -181,6 +181,12 @@ pub(super) struct Front {
     /// Only `CLOSE` or abandonment releases them, and `begin` clears the
     /// cache via `leave` before accepting binds for a new recording.
     retained_cache: [usize; 32],
+    /// A command of this recording is not pure state ([`is_pure_state_op`]):
+    /// its translation may be seen outside the list.
+    has_work: bool,
+    /// Words of this recording were handed over before its close: a list of
+    /// ours may hold them, or work recorded on it from outside the stream.
+    handed_any: bool,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -247,6 +253,8 @@ impl Front {
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
         self.unrecorded.clear();
+        self.has_work = false;
+        self.handed_any = false;
         self.closed = false;
         self.submitted = false;
         self.retain(pipeline);
@@ -258,6 +266,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.has_work |= !is_pure_state_op(op);
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= chunk() {
@@ -297,6 +306,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.has_work |= !is_pure_state_op(op);
         let mut payload_words = args.len();
         for blob in blobs {
             payload_words += blob.len().div_ceil(8);
@@ -322,6 +332,7 @@ impl Front {
         let words = if self.closed {
             std::mem::take(&mut self.words)
         } else {
+            self.handed_any = true;
             std::mem::replace(&mut self.words, take_word_buf())
         };
         let word_count = words.len() as u64;
@@ -362,6 +373,11 @@ impl Front {
     fn close(&mut self) {
         if self.closed {
             return;
+        }
+        // Counted for the frame line (`crate::submitcpu`): a recording that holds
+        // only state commands since its reset, with nothing handed over.
+        if !self.has_work && !self.handed_any && self.recording.is_some() {
+            crate::submitcpu::pure_state_closed();
         }
         self.put(CLOSE, &[]);
         self.closed = true;
@@ -1610,7 +1626,14 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             }
         }
     }
+    let waited = !slots.is_empty();
     resolve_slots(&mut out, slots);
+    // For the frame line (`crate::submitcpu`): lists were still being translated
+    // when this call began, and the submission is cut at a memory wait after its
+    // first list, so the lists before the cut could have gone to the card first.
+    if waited && out.iter().position(|&l| super::cut_list(l)).is_some_and(|at| at > 0) {
+        crate::submitcpu::cut_in_flight();
+    }
     waits::add(waits::Count::Calls, 1);
     waits::waited(began.elapsed());
     waits::line_due();
@@ -1896,6 +1919,41 @@ const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
 
+/// Whether translating `op` only changes the state of the list of ours it is
+/// made on: a list that records nothing else does nothing when run (D3D12
+/// lists inherit no state), and nothing outside it sees the translation.
+/// The reset only keeps its pipeline. Not pure: setting a pipeline (first
+/// use, warming), the topology (says once), tables (persistent layouts),
+/// targets (the views behind them), uploads (blocks handed to the title),
+/// barriers (layouts), every command the card runs, and any op not named.
+/// Diagnostics builds count quad masks and note root views and their
+/// writers at translation, so those are not pure there. Ported from
+/// skuza-oss/vodka b96831a (GPL-3.0-or-later) `is_pure_state_op`, checked
+/// against what our translation of each does.
+const fn is_pure_state_op(op: u64) -> bool {
+    matches!(
+        op,
+        RESET
+            | CLOSE
+            | VIEWPORTS
+            | SCISSORS
+            | BLEND_FACTOR
+            | HEAPS
+            | COMPUTE_CONSTANTS
+            | GRAPHICS_CONSTANTS
+            | INDEX_BUFFER
+            | VERTEX_BUFFERS
+            | ROOT_VIEW
+    ) || op == Plain::COMPUTE_CONSTANT as u64
+        || op == Plain::GRAPHICS_CONSTANT as u64
+        || (!cfg!(feature = "diagnostics")
+            && (op == Plain::STENCIL_REF as u64
+                || op == Plain::DEPTH_BOUNDS as u64
+                || op == Plain::QUAD_MASK as u64
+                || op == Plain::COMPUTE_VIEW as u64
+                || op == Plain::GRAPHICS_VIEW as u64))
+}
+
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
     if items.is_null() || count == 0 {
@@ -2060,6 +2118,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
     // Write header, `[count, 1]`, group heads, and record blobs straight into
     // `f.words` with zero intermediate `Vec` allocations.
+    f.has_work = true;
     f.words.reserve(1 + payload_words);
     f.words.push(BARRIER_GROUPS | (payload_words as u64) << 16);
     f.words.push(u64::from(count));
@@ -3837,5 +3896,81 @@ mod upload_tests {
             "list::LIST_COUNTERS 4T x {DRAW_ITERS} draws: shared atomic={old_cnt_us:.1} us vs 16x128B sharded={new_cnt_us:.1} us, speedup={:.2}x",
             old_cnt_us / new_cnt_us.max(0.01),
         );
+    }
+}
+
+#[cfg(test)]
+mod pure_state_tests {
+    use super::*;
+
+    /// Every op up to the last one of ours, with the ones whose translation
+    /// may be seen outside the list named by hand.
+    #[test]
+    fn only_state_setters_are_pure_state() {
+        let mut work = vec![
+            Plain::TOPOLOGY as u64,
+            Plain::SET_PIPELINE as u64,
+            Plain::DRAW as u64,
+            Plain::DRAW_INDEXED as u64,
+            Plain::DISPATCH as u64,
+            Plain::DISPATCH_X as u64,
+            Plain::DISPATCH_MESH as u64,
+            Plain::DISPATCH_MESH_X as u64,
+            Plain::COPY_BUFFER as u64,
+            Plain::COPY_RESOURCE as u64,
+            Plain::COPY_RESOURCE_X as u64,
+            Plain::COPY_MEMORY as u64,
+            Plain::RESOLVE as u64,
+            Plain::BEGIN_QUERY as u64,
+            Plain::END_QUERY as u64,
+            Plain::RESOLVE_QUERIES as u64,
+            Plain::EXECUTE_INDIRECT as u64,
+            Plain::WRITE32 as u64,
+            Plain::WRITE64 as u64,
+            Plain::WAIT_VALUE as u64,
+            Plain::WAIT_VALUE64 as u64,
+            Plain::SYNC_CACHE as u64,
+            Plain::SYNC_WAIT as u64,
+            UPLOAD,
+            BARRIER,
+            BARRIER_GROUPS,
+            TARGETS,
+            CLEAR_RTV,
+            CLEAR_DSV,
+            COPY_TEXTURE,
+            TABLE,
+        ];
+        if cfg!(feature = "diagnostics") {
+            work.extend([
+                Plain::STENCIL_REF as u64,
+                Plain::DEPTH_BOUNDS as u64,
+                Plain::QUAD_MASK as u64,
+                Plain::COMPUTE_VIEW as u64,
+                Plain::GRAPHICS_VIEW as u64,
+            ]);
+        }
+        for op in 0..=ROOT_VIEW {
+            assert_eq!(is_pure_state_op(op), !work.contains(&op), "op {op}");
+        }
+        assert!((ROOT_VIEW + 1..0x1_0000).all(|op| !is_pure_state_op(op)));
+    }
+
+    #[test]
+    fn a_front_knows_whether_it_holds_only_state_and_whether_it_handed_any() {
+        let mut f = Front::default();
+        f.begin(0, std::ptr::null());
+        let recording = f.recording.clone().unwrap();
+        f.put(VIEWPORTS, &[0]);
+        f.put(Plain::GRAPHICS_CONSTANT as u64, &[0, 1, 0]);
+        f.put_with(GRAPHICS_CONSTANTS, &[0, 0], &[]);
+        assert!(!f.has_work && !f.handed_any);
+        // Kept from the translating threads: this test only looks at the front.
+        held(&recording.inner).scheduled = true;
+        f.hand_over();
+        assert!(f.handed_any && !f.has_work);
+        f.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+        assert!(f.has_work);
+        f.begin(0, std::ptr::null());
+        assert!(!f.has_work && !f.handed_any, "a new recording starts with neither");
     }
 }

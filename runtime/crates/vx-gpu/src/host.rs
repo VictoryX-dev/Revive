@@ -11552,6 +11552,9 @@ impl Host {
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
+        // The sync and fill lists before title lists, and the copy-back list behind them,
+        // for the frame line (`crate::submitcpu`).
+        let (mut prelude_lists, mut behind_lists) = (0usize, 0usize);
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -11590,9 +11593,11 @@ impl Host {
                 && let Some(sync) = self.sync_list(queue, this_submission)
             {
                 lists.push(Some(sync));
+                prelude_lists += 1;
             }
             if let Some(prelude) = list.prelude(&mut noted) {
                 lists.push(Some(prelude));
+                prelude_lists += 1;
             }
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
@@ -11628,6 +11633,7 @@ impl Host {
         if !own {
             if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
                 lists.push(Some(behind));
+                behind_lists += 1;
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
@@ -11740,6 +11746,7 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        crate::submitcpu::submission(lists.len(), prelude_lists, behind_lists);
         // The signal behind the sends: with some of them in this submission's own lists, the
         // first one behind those.
         let sends_in_lists = with.as_ref().is_some_and(|with| !with.lists.is_empty());
@@ -16216,6 +16223,7 @@ impl Meter {
             );
         }
         late_line(frames);
+        crate::submitcpu::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
         #[cfg(feature = "diagnostics")]

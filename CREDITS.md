@@ -170,6 +170,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Level 0 of a CPU-readable streamed texture detiled once per slice, for the title's CPU
     image and the upload alike (3377e4e); VODKA adapted it from EmanuelErnesto's
     larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
+  - Which commands of a deferred list only set state (b96831a `is_pure_state_op`), checked against
+    our translation of each, for a count of such recordings on the frame line (`list/thin.rs`).
 
 ## Fixes from larp-more-better
 

@@ -17,6 +17,8 @@
 
 mod submitzones;
 mod submitahead;
+// batch B10
+mod submitcpu;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
