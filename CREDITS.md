@@ -192,6 +192,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     as `VICTORYX_CHILD_GUARD`.
   - The stochastic reflections' destroy freeing an object both tile lists name once, the
     destroy guard alone of `rtultra.rs`, as `VICTORYX_SR_DESTROY_GUARD`.
+  - The task graph's batch-context pool made four times the title's count (`jobpool.rs`), as
+    `VICTORYX_JOBPOOL_SCALE`.
 
 ## Pipeline workers from VIctory Bogdy
 
