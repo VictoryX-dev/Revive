@@ -1412,7 +1412,30 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+// batch B3: the third count is of first binds that, once they held the
+// lock, found the table written by the thread they waited for.
+
+/// Whether a bind that waited for the lock looks at the block's byte again
+/// before it drains and rewrites (`VICTORYX_GLOBAL_TABLE_RECHECK`, on
+/// unless `0`). The thread it waited for set the byte before it let the
+/// lock go, and with the byte set the title's function only binds the
+/// table's address: it writes no entry, so there is nothing for the drain
+/// to keep apart, and the drain's wait for deferred translation is spared.
+/// Ported from skuza-oss/vodka da4549a (GPL-3.0-or-later), without its 64
+/// lock stripes.
+fn global_table_recheck() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORYX_GLOBAL_TABLE_RECHECK").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether block `index`'s table is written this frame: the title's byte
+/// for it.
+fn global_table_written(index: usize) -> bool {
+    index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+        // SAFETY: the title's array of a byte per block, in its image.
+        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0
+}
 thread_local! {
     /// This thread is inside a bind that holds the lock (a block's setter
     /// may bind another block).
@@ -1440,10 +1463,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    if global_table_written(index) || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
@@ -1461,6 +1481,15 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
             GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
         }
     };
+    // batch B3: the thread waited for may have written the table meanwhile.
+    if global_table_recheck() && global_table_written(index) {
+        drop(held);
+        let spared = GLOBAL_TABLE_COUNTS[2].fetch_add(1, Ordering::Relaxed) + 1;
+        if spared.is_power_of_two() {
+            tracing::debug!("global tables: {spared} binds so far found the table written by the thread they waited for");
+        }
+        return original(context, block);
+    }
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     // Lists written down (`VICTORYX_DEFER_LISTS`): keep rewritten persistent
     // tables from draws being translated until this rewrite finishes.
@@ -3217,5 +3246,45 @@ mod tests {
             assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
             assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
         }
+    }
+}
+
+// batch B3
+#[cfg(test)]
+mod global_table_recheck_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static BOUND: AtomicU64 = AtomicU64::new(0);
+
+    extern "system" fn bind(_: u64, block: u64) -> u64 {
+        BOUND.fetch_add(1, Ordering::Relaxed);
+        block + 1
+    }
+
+    /// A bind that waited while another thread wrote the block's table
+    /// finds the byte set once it holds the lock: it binds and neither
+    /// drains nor counts a rewrite.
+    #[test]
+    fn a_bind_that_waited_for_the_writer_only_binds() {
+        static BYTES: [std::sync::atomic::AtomicU8; 4] = [const { std::sync::atomic::AtomicU8::new(0) }; 4];
+        GLOBAL_TABLE_WRITTEN[0].store(BYTES.as_ptr() as usize, Ordering::Relaxed);
+        GLOBAL_TABLE_WRITTEN[1].store(BYTES.len(), Ordering::Relaxed);
+        GLOBAL_TABLE_BINDS[0].store(bind as *const () as usize, Ordering::Release);
+        let waited = GLOBAL_TABLE_COUNTS[1].load(Ordering::Relaxed);
+        let rewrites = GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed);
+        let writer = GLOBAL_TABLE_LOCK.lock().unwrap();
+        let binder = std::thread::spawn(|| global_table_bound::<0>(0, 2));
+        // The binder counts its wait just before it blocks on the lock.
+        while GLOBAL_TABLE_COUNTS[1].load(Ordering::Relaxed) == waited {
+            std::thread::yield_now();
+        }
+        BYTES[2].store(1, Ordering::Relaxed);
+        drop(writer);
+        assert_eq!(binder.join().unwrap(), 3);
+        assert_eq!(BOUND.load(Ordering::Relaxed), 1);
+        assert_eq!(GLOBAL_TABLE_COUNTS[2].load(Ordering::Relaxed), 1);
+        assert_eq!(GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed), rewrites, "no rewrite counted");
+        assert!(GLOBAL_TABLE_LOCK.try_lock().is_ok(), "the lock let go");
     }
 }

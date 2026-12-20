@@ -173,6 +173,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - More room in the title's draw-record pool, inside the region it already commits, and
     scratch records once it is spent instead of an access violation (15449c1), as
     `VICTORYX_RECORD_POOL`.
+  - A first bind of a global table that waited for the writer looking at the written byte
+    again before it drains, as `VICTORYX_GLOBAL_TABLE_RECHECK`.
 
 ## Fixes from larp-more-better
 
