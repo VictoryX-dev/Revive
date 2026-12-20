@@ -298,3 +298,94 @@ pub(crate) fn report() {
         if uses.is_empty() { "none".to_owned() } else { uses.join(", ") },
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_words_number_counter_and_ring_words() {
+        assert_eq!(flags_words(None), "no title TLS block");
+        assert_eq!(flags_words(Some(0x6)), "flags 0x6");
+        assert_eq!(flags_words(Some(0)), "flags 0x0");
+        assert_eq!(number(None), "?");
+        assert_eq!(number(Some(0)), "0");
+        assert_eq!(number(Some(u32::MAX)), "4294967295");
+        assert_eq!(counter_words(None), "?");
+        assert_eq!(counter_words(Some(7)), "7 (advanced at frame 0)");
+        assert_eq!(
+            counter_words(Some((5u64 << 32) | 7)),
+            "7 (advanced at frame 5)"
+        );
+        assert_eq!(
+            counter_words(Some(u64::MAX)),
+            "4294967295 (advanced at frame 4294967295)"
+        );
+        assert_eq!(ring_words(0), "title+0x0");
+        assert_eq!(ring_words(0x1234), "title+0x1234");
+        assert_eq!(SAY, 4);
+    }
+
+    #[test]
+    fn chain_words_names_a_missing_chain() {
+        // No ring watch was set in this process, so the title's image is unknown.
+        assert_eq!(in_title(0x1000), None);
+        assert_eq!(chain_words(&[0; DEPTH]), "(no frame outside the layer)");
+        assert_eq!(
+            chain_words(&[0x1234, 0x5678, 0, 0, 0, 0]),
+            "0x1234 < 0x5678"
+        );
+    }
+
+    #[test]
+    fn opened_counts_opens_and_tracks_members() {
+        RINGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *OPENS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let members = [0x1000, 0x2000, 0x3000];
+        opened(0x40, 0x5000, Some(1), members, 3, 11);
+        opened(0x40, 0x5000, Some(1), members, 3, 12);
+        // A lock of no member leaves the members' opens alone.
+        opened(0x40, 0x5000, None, members, 3, 13);
+        {
+            let rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(rings.len(), 1);
+            let r = &rings[0];
+            assert_eq!((r.name, r.ring, r.count), (0x40, 0x5000, 3));
+            assert_eq!(r.members, members);
+            assert!(r.opens[0].is_none());
+            let open = r.opens[1].expect("the member's last open");
+            assert_eq!(open.counter, 12);
+            let default = State::default();
+            assert_eq!(
+                (open.state.flags, open.state.live, open.state.snapshot),
+                (default.flags, default.live, default.snapshot)
+            );
+            assert!(r.opens[2].is_none());
+        }
+        // New members start with no open seen; the latest open is kept.
+        let other = [0x7000, 0x8000, 0x9000];
+        opened(0x40, 0x5000, Some(2), other, 2, 14);
+        {
+            let rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
+            let r = &rings[0];
+            assert_eq!(r.members, other);
+            assert_eq!(r.count, 2);
+            assert!(r.opens[0].is_none());
+            assert!(r.opens[1].is_none());
+            assert_eq!(r.opens[2].expect("the new member's open").counter, 14);
+        }
+        // Another ring gets its own entry.
+        opened(0x80, 0x6000, Some(0), other, 1, 15);
+        assert_eq!(RINGS.lock().unwrap_or_else(|e| e.into_inner()).len(), 2);
+        {
+            let opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
+            let opens = opens.as_ref().expect("opens counted");
+            // With no ring watch the thread state is unknown: flags None, live != snapshot.
+            assert_eq!(opens.get(&(0x40, None, false)), Some(&4));
+            assert_eq!(opens.get(&(0x80, None, false)), Some(&1));
+            assert_eq!(opens.len(), 2);
+        }
+        RINGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *OPENS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
