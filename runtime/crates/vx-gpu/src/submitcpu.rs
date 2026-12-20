@@ -58,10 +58,11 @@ pub(crate) fn budget_zero_at_close() -> bool {
 
 /// `VICTORYX_CARD_CLOCK_OWN_FENCES`: the card's clock (the busy share of
 /// the frame line and the HUD) sends a signal of its own on a queue's clock
-/// fence behind every send, as it always did. `0`: a send that signals a
-/// fence right behind its lists (every submission does) is watched by that
-/// signal instead (`crate::host` `ClockMark`), one `Signal` call less on
-/// the submitting thread each. On by default until the busy share is
+/// fence behind every send, as it always did. `0`: a title submission,
+/// which signals the host's fence right behind its lists, is watched by
+/// that signal instead (`crate::host` `ClockMark`), one `Signal` call less
+/// on the submitting thread each; the clock then waits for both fences
+/// (`crate::host` `ClockMarks`). On by default until the busy share is
 /// checked against the old way on a play.
 pub(crate) fn card_clock_own_fences() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
