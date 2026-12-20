@@ -23,6 +23,7 @@ mod poolfull;
 mod record_room;
 mod run;
 mod shader;
+mod spinfix;
 mod subrender;
 mod translate;
 mod vehpool;

@@ -284,6 +284,7 @@ pub fn run(
     unsafe { vx_hle::recguard::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::constheap::install(&hash, image.base());
     crate::vehpool::install(&hash, image.base(), image.info().size_of_image as usize);
+    crate::spinfix::install(&hash, image.base());
     // Direct 1:1 mouse camera (`VICTORYX_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vx_hle::mousehook::install(image.base()) };

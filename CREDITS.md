@@ -198,6 +198,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     `VICTORYX_JOBPOOL_SCALE`.
   - A watch on the record sets' 16-bit capacity overflow, and the option to drop a set's
     oldest records before it (`recguard.rs`), as `VICTORYX_RECSET_GUARD`.
+  - Its spin fixes for the title's recursive lock, job-queue pop and frame heaps' allocator
+    (`hooks.rs`), as `VICTORYX_TTAS_SPINFIX`.
 
 ## Pipeline workers from VIctory Bogdy
 
