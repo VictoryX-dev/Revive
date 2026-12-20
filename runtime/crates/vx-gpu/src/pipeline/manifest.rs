@@ -292,6 +292,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_COMPILE_LOOKAHEAD",
     // The warm order by the waits of earlier runs (`super::waited`).
     "VICTORYX_WARM_BY_WAITS",
+    // Whether a draw waits for its pipeline (`make::async_geometry`).
+    "VICTORYX_ASYNC_GEOMETRY",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

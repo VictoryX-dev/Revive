@@ -915,6 +915,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if skips_unmade_geometry(p) {
+            // `VICTORYX_ASYNC_GEOMETRY`: drawn with nothing while it is made.
+            note_geometry_left_out(frame);
+            if let Some(began) = first_wait {
+                super::waited::note(&p.key, began.elapsed());
+            }
+            return p.made.get()?.as_ref();
+        }
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
@@ -953,6 +961,84 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::waited::note(&p.key, began.elapsed());
     }
     p.made.get()?.as_ref()
+}
+
+/// `VICTORYX_ASYNC_GEOMETRY=1` (off by default; IT LOWERS THE PICTURE): a
+/// draw in play whose pipeline is not made yet is left out rather than
+/// waited for ([`ready`]), if the pipeline draws depth-tested to colour
+/// targets (`GraphicsState::draws_depth_tested_colour`: world geometry and
+/// its materials) and what it draws does not last ([`Pending::lasting`]: no
+/// dispatch, culling or bake). Its workers make it meanwhile, as asked for.
+///
+/// Every such first draw then shows nothing for the frames the making
+/// takes: geometry pops in, the temporal filter's history holds the gap for
+/// a few frames, and what the title carries over from it can stay wrong. The
+/// console waits; so does ReVIve without this, and its variant prediction
+/// already makes the measured first-draw freezes go. For remaining freezes
+/// on a cold cache, and for the user to choose, never as a default.
+/// Shadow and other depth-only passes, screen passes and effects still wait:
+/// a shadow cascade cached with casters left out stays so for its lifetime.
+///
+/// After skuza-oss/vodka 6ac2444 (GPL-3.0-or-later), its asynchronous
+/// geometry (`is_async_geometry`, where its own default skips the wait).
+fn async_geometry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORYX_ASYNC_GEOMETRY").as_deref().map(str::trim) == Ok("1");
+        if on {
+            tracing::warn!(
+                "pipelines (VICTORYX_ASYNC_GEOMETRY): draws of world geometry whose pipeline is still being made are \
+                 left out in play; the picture differs from the console's in those frames"
+            );
+        }
+        on
+    })
+}
+
+/// Whether [`ready`] leaves out a draw with `p` while `p` is made
+/// ([`async_geometry`]).
+fn skips_unmade_geometry(p: &Pending) -> bool {
+    async_geometry()
+        && geometry_left_out(
+            holding_input(),
+            p.base.is_some(),
+            p.lasting(),
+            p.graphics.as_deref().is_some_and(GraphicsState::draws_depth_tested_colour),
+        )
+}
+
+/// [`skips_unmade_geometry`] with the switch on: in play, not a quad mask
+/// variant (those draw with their base pipeline meanwhile), not lasting,
+/// depth-tested colour.
+fn geometry_left_out(holding: bool, quad_variant: bool, lasting: bool, depth_tested_colour: bool) -> bool {
+    !holding && !quad_variant && !lasting && depth_tested_colour
+}
+
+/// Draws left out by [`async_geometry`]: in all, and in the frame being
+/// counted (its number and count), said a line per frame for the first
+/// [`GEOMETRY_FRAMES_SAID`] frames that had any.
+static GEOMETRY_LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+static GEOMETRY_FRAME: Mutex<(u64, u64, u64)> = Mutex::new((u64::MAX, 0, 0));
+const GEOMETRY_FRAMES_SAID: u64 = 400;
+
+fn note_geometry_left_out(frame: u64) {
+    let total = GEOMETRY_LEFT_OUT.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut counted = GEOMETRY_FRAME.lock();
+    let (at, count, said) = &mut *counted;
+    if *at == frame {
+        *count += 1;
+        return;
+    }
+    if *count != 0 && *said < GEOMETRY_FRAMES_SAID {
+        *said += 1;
+        tracing::info!(
+            frame = *at,
+            draws = *count,
+            total = total - 1,
+            "pipelines: draws of geometry left out while their pipelines are made (VICTORYX_ASYNC_GEOMETRY)"
+        );
+    }
+    (*at, *count) = (frame, 1);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5114,6 +5200,18 @@ mod tests {
         assert_eq!(queue.play_making, 2);
         queue.play.push_back(pending("vertex", "e"));
         assert!(queue.pop_play(2, false).is_none(), "the cap");
+    }
+
+    #[test]
+    fn only_world_geometry_in_play_is_left_out_while_made() {
+        assert!(geometry_left_out(false, false, false, true));
+        assert!(!geometry_left_out(true, false, false, true), "at the menu's hold every draw waits");
+        assert!(!geometry_left_out(false, true, false, true), "a quad mask variant has its base pipeline");
+        assert!(!geometry_left_out(false, false, true, true), "a lasting draw (cull, bake) waits");
+        assert!(!geometry_left_out(false, false, false, false), "depth only, screen passes, effects wait");
+        // Off unless asked: the switch is read once and is not set for tests.
+        let p = graphics_pending(&[&program("vertex", "geometry")], 1);
+        assert!(!skips_unmade_geometry(&p));
     }
 
     #[test]

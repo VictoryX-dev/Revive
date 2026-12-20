@@ -175,6 +175,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     switches only the HLE and core crates read on the list (`vx-gpu` `pipeline/manifest.rs`).
   - A pipeline worker passing over queued pipelines whose new shaders another worker is
     compiling, within a lookahead, as a switch (`VICTORYX_COMPILE_DEDUP`) (e29d946).
+  - Draws of world geometry left out while their pipeline is made, as an opt-in switch that
+    lowers the picture (`VICTORYX_ASYNC_GEOMETRY`, off by default) (6ac2444).
 
 ## Fixes from larp-more-better
 

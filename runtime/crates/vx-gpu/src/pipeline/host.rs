@@ -182,6 +182,16 @@ impl GraphicsState {
         self.targets.NumRenderTargets > 0 && !tests_depth
     }
 
+    /// Whether it draws depth-tested to colour targets: the world's geometry
+    /// and its materials, the draws `VICTORYX_ASYNC_GEOMETRY` may leave out
+    /// while their pipeline is made (`super::make::skips_unmade_geometry`).
+    /// Not a depth-only pass (a shadow map's casters, missing from a cached
+    /// cascade for its lifetime) and not a screen pass or an effect.
+    pub(crate) fn draws_depth_tested_colour(&self) -> bool {
+        let tests_depth = self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN;
+        self.targets.NumRenderTargets > 0 && tests_depth
+    }
+
     /// The state the title is likely to create next for the same shaders, in
     /// play and for a draw of the same frame, so that the driver compiles it
     /// while the frame stands (200 to 700 ms each on an RX 9070 XT). Of 39 such
@@ -2368,6 +2378,21 @@ mod quad_mask_tests {
         assert!(!state.draws_without_depth());
         state.depth.DepthEnable = false.into();
         assert!(state.draws_without_depth());
+    }
+
+    #[test]
+    fn only_depth_tested_colour_draws_are_geometry_left_out_while_made() {
+        let mut state = GraphicsState::default();
+        state.depth.DepthEnable = true.into();
+        state.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert!(!state.draws_depth_tested_colour(), "depth only: a shadow's casters");
+        state.targets.NumRenderTargets = 1;
+        assert!(state.draws_depth_tested_colour());
+        state.depth_format = DXGI_FORMAT_UNKNOWN;
+        assert!(!state.draws_depth_tested_colour(), "no depth target");
+        state.depth_format = DXGI_FORMAT_D32_FLOAT;
+        state.depth.DepthEnable = false.into();
+        assert!(!state.draws_depth_tested_colour(), "a screen pass or an effect");
     }
 
     #[test]
