@@ -278,3 +278,112 @@ fn not(s: &mut Shader, a: V) -> V {
     let (entry, on) = (s.entry, s.m.bool(true));
     s.m.bin(entry, Bin::Xor, a, on)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn element(kind: u8, comp: u8, row: Option<u32>, col: u8, cols: u8) -> SigElement {
+        SigElement {
+            name: String::from("attr"),
+            index: 0,
+            kind,
+            comp,
+            interp: 0,
+            row,
+            col,
+            cols,
+            usage: 0,
+            half: false,
+        }
+    }
+
+    fn position() -> SigElement {
+        element(3, 9, Some(0), 0, 4)
+    }
+
+    fn reason(result: Result<Vec<u8>, ShaderError>) -> &'static str {
+        match result {
+            Err(ShaderError::Unsupported { what, .. }) => what,
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok(_) => panic!("unexpected success"),
+        }
+    }
+
+    #[test]
+    fn build_rejects_outputs_without_a_register() {
+        let mut bad = position();
+        bad.row = None;
+        assert_eq!(
+            reason(build(vec![bad], &[])),
+            "a rectangle list output without a register"
+        );
+        let mut bad = element(0, 5, None, 0, 1);
+        bad.name = String::from("second");
+        assert_eq!(
+            reason(build(vec![position(), bad], &[])),
+            "a rectangle list output without a register"
+        );
+    }
+
+    #[test]
+    fn build_requires_a_four_component_position() {
+        let missing = "a rectangle list without a four-component position";
+        assert_eq!(reason(build(Vec::new(), &[])), missing);
+        assert_eq!(
+            reason(build(vec![element(0, 9, Some(0), 0, 4)], &[])),
+            missing
+        );
+        assert_eq!(
+            reason(build(vec![element(3, 5, Some(0), 0, 4)], &[])),
+            missing
+        );
+        assert_eq!(
+            reason(build(vec![element(3, 9, Some(0), 0, 3)], &[])),
+            missing
+        );
+    }
+
+    #[test]
+    fn build_refuses_a_primitive_id_that_shares_a_register() {
+        let ps = [element(10, 5, Some(0), 0, 1)];
+        assert_eq!(
+            reason(build(vec![position()], &ps)),
+            "a rectangle list whose primitive id shares a register with a vertex output"
+        );
+        // In another register it is added as an output: the build succeeds.
+        let ps_far = [element(10, 5, Some(1), 0, 1)];
+        let bytes = build(vec![position()], &ps_far).expect("free register");
+        assert!(bytes.starts_with(b"DXBC"));
+        // The vertex shader already writing one needs none added.
+        let outputs = vec![position(), element(10, 5, Some(0), 0, 1)];
+        let bytes = build(outputs, &ps).expect("already present");
+        assert!(bytes.starts_with(b"DXBC"));
+    }
+
+    #[test]
+    fn build_limits_the_total_output_components() {
+        let mut outputs = vec![position()];
+        for row in 1..=41 {
+            outputs.push(element(4, 5, Some(row), 0, 4));
+        }
+        let bytes = build(outputs, &[]).expect("168 scalars fit");
+        assert!(bytes.starts_with(b"DXBC"));
+        let mut over = vec![position()];
+        for row in 1..=42 {
+            over.push(element(4, 5, Some(row), 0, 4));
+        }
+        assert_eq!(
+            reason(build(over, &[])),
+            "a rectangle list with more output components than a geometry shader emits"
+        );
+    }
+
+    #[test]
+    fn minimal_build_is_a_dxbc_container_and_bad_input_is_refused() {
+        let bytes = build(vec![position()], &[]).expect("minimal rectangle shader");
+        assert!(bytes.starts_with(b"DXBC"));
+        assert!(crate::dxbc::Container::parse(&bytes).is_ok());
+        assert!(rect_list_gs(&[], None).is_err());
+    }
+}
