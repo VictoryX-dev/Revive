@@ -1316,6 +1316,18 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    // batch B3: the title's crash guards and its own lock's spin.
+    /// The draw-record pool's room (`apps/victory` `record_room.rs`).
+    pub record_room: Option<RecordRoom>,
+    /// The element pool whose empty take traps (`apps/victory` `poolfull.rs`).
+    pub pool_full: Option<PoolFull>,
+    /// The task graph's batch contexts (`apps/victory` `jobpool.rs`).
+    pub job_pool: Option<JobPool>,
+    /// The vehicles' two-layer buffer pool's update (`apps/victory` `vehpool.rs`).
+    pub vehicle_pool: Option<VehiclePool>,
+    /// The title's lock, its job-queue pop and its frame heaps' allocator
+    /// (`apps/victory` `spinfix.rs`).
+    pub spin_fixes: Option<SpinFixes>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2057,7 +2069,215 @@ const HOOKS: &[Hooks] = &[Hooks {
             0x20, 0xC5, 0xF8, 0x77, 0xC3,
         ],
     }),
+    // batch B3
+    record_room: Some(RecordRoom {
+        // `call frame_heaps_lay_out` (title+0xCC_8170).
+        laid_out: CallSite { rva: 0xCB_A720, bytes: [0xE8, 0x4B, 0xDA, 0x00, 0x00] },
+        records: 0x77A_E2F8,
+        bytes: 0x77A_E300,
+        region: 0x77A_EB08,
+        region_size: 0x77A_EB18,
+        record: 48,
+        most: 40_000,
+        // mov [rsi], eax; mov rax, rdi.
+        taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
+        none: 0x6BA_7C30,
+        pool: 0x8F2_37C8,
+    }),
+    pool_full: Some(PoolFull {
+        // push r15, r14, rsi, rdi, rbp, rbx.
+        take: Function { rva: 0xC3_2580, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
+        trap: Load {
+            rva: 0xC3_263B,
+            old: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xCC, 0x31, 0xFF],
+            new: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xEB, 0xF7, 0xCC],
+        },
+        pool: 0xA9E_C960,
+        storage_at: 0x0,
+        count_at: 0xC,
+        in_use_at: 0x10,
+        head_at: 0x20,
+        empty: 0x1_FFFE,
+    }),
+    job_pool: Some(JobPool {
+        // `call pool_size_lookup` (title+0x50C_EF40) in the batch pool's maker.
+        size_lookup: CallSite { rva: 0x5AD_A160, bytes: [0xE8, 0xDB, 0x4D, 0x5F, 0xFF] },
+        lookup: 0x50C_EF40,
+        hash: 0x2B86_8553,
+        element_size: 0x9660,
+    }),
+    vehicle_pool: Some(VehiclePool {
+        update_call: CallSite { rva: 0x82_CD41, bytes: [0xE8, 0x3A, 0x36, 0x39, 0x00] },
+        acquire: 0x4B40,
+        release: Function { rva: 0x4D9_DAB0, entry: &[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10], rip_relative: &[] },
+        nodes_lock: 0x76B_8E70,
+        checks: &[
+            // alloc_front: movzx eax, word [head]; mov r8, [nodes].
+            (0x262_6835, &[0x0F, 0xB7, 0x05, 0xF4, 0x87, 0xA6, 0x06, 0x4C, 0x8B, 0x05, 0xDD, 0x87, 0xA6, 0x06]),
+            // unlink_free: the previous node's next store.
+            (0x262_6911, &[0x66, 0x42, 0x89, 0x54, 0x88, 0x04, 0x89, 0xD2, 0x48, 0x8D, 0x14, 0x92]),
+            // free_node: the walk back over physical neighbours.
+            (0xAD_523B, &[0x47, 0x0F, 0xB7, 0x44, 0x87, 0x02, 0xEB, 0xEA]),
+            // The task graph's wait.
+            (
+                0x509_8975,
+                &[
+                    0xF0, 0x0F, 0xC1, 0x41, 0x48, 0x85, 0xC0, 0x74, 0x12, 0x48, 0x8B, 0x41, 0x50, 0x48, 0x89, 0xCE, 0x48,
+                    0x89, 0xC1, 0xE8, 0x43, 0xFB, 0x0D, 0xFB,
+                ],
+            ),
+            // The vehicles' compute graph, then the stream release graph.
+            (0x6C_5354, &[0x48, 0x8B, 0x0D, 0x7D, 0xE2, 0xD2, 0x08, 0xE8, 0x30, 0x00, 0x00, 0x00]),
+            (0x67_B735, &[0x48, 0x8B, 0x35, 0x04, 0xF6, 0x32, 0x09, 0x8A, 0x86, 0xF8, 0x06, 0x00]),
+        ],
+    }),
+    spin_fixes: Some(SpinFixes {
+        // push r15, r14, rsi, rdi, rbp, rbx; sub rsp, 28h.
+        lock: Function {
+            rva: 0x4B40,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        slow_wait: 0xA7_C330,
+        thread_id: 0x10D_65A0,
+        thread_id_at: 0x1454,
+        // mov eax, [rcx+4]; mov r8d, eax; mov edx, eax.
+        pop: Function { rva: 0x4D9_DA60, entry: &[0x8B, 0x41, 0x04, 0x41, 0x89, 0xC0, 0x89, 0xC2], rip_relative: &[] },
+        // push r15 .. rbx; sub rsp, 38h.
+        frame_heap_alloc: Function {
+            rva: 0x3_1E30,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38],
+            rip_relative: &[],
+        },
+        frame_heap_aligns: 0x620_85C0,
+        frame_heap_bias: 0x77A_E2A0,
+        frame_heap_base: 0x77A_E310,
+        frame_heap_buffers: 0x77A_E1D0,
+        frame_heap_buffer_stride: 0x18,
+        frame_heap_state: 0x77A_E340,
+    }),
 }];
+
+// batch B3: offsets and bytes ported from skuza-oss/vodka 15449c1 (`RecordRoom`),
+// larp-more-better/larp-more-better 2f3d9c9 (`PoolFull`, `JobPool`, `SpinFixes`)
+// and PengVIn bd66bed (`VehiclePool`), all GPL-3.0-or-later; each compared with
+// the retail image's disassembly.
+/// The room of the title's 48-byte draw-record pool (the pool
+/// `gpupool_record48_rebuild_q` writes, [`RecordPool`]), laid out once
+/// behind the frame heaps of one memory region the title reserves and
+/// commits whole (`apps/victory` `record_room.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct RecordRoom {
+    /// The call of the function that lays the frame heaps out; the pool is
+    /// made from the extent it leaves, after it returns.
+    pub laid_out: CallSite,
+    /// Offsets in the image: the records' address (u64) and their size in
+    /// bytes (u32).
+    pub records: usize,
+    pub bytes: usize,
+    /// The region's address and its size in bytes (u64 each); the records
+    /// are the last thing the title puts in it.
+    pub region: usize,
+    pub region_size: usize,
+    /// A record's size, and the most records the title's code is safe with:
+    /// the list of those given back in a frame (title+0x8F7_1F50, filled by
+    /// title+0xB_4480) has this many places and no check, though the pool's
+    /// 17-bit index could count 131,071.
+    pub record: usize,
+    pub most: usize,
+    /// In the pool's allocator, behind its lock: `mov [rsi], eax` (the
+    /// record's index, to the caller) and `mov rax, rdi` (its address).
+    /// With no record left `rdi` is null here, and the record is written
+    /// through it next (the access violation at title+0x4F3_FC13).
+    pub taken: Function,
+    /// The index (u32) of the record that stands for none: made first, what
+    /// a set is created with, never given back.
+    pub none: usize,
+    /// The global that points at the pool object: +0 a byte per record, set
+    /// while it is taken; +0x24 the records (u32).
+    pub pool: usize,
+}
+
+/// One of the title's element pools whose take traps when it is empty
+/// (`apps/victory` `poolfull.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct PoolFull {
+    /// `take(kind, source, key, flag, extra) -> element or 0`.
+    pub take: Function,
+    /// The take's own empty return (`xor edi, edi; jmp` to its epilogue),
+    /// the `int3` both pool checks branch to and the `xor edi, edi` after
+    /// it: `new` makes the trap a short jump back to the empty return.
+    pub trap: Load,
+    /// The global that points at the pool, and in the pool its storage
+    /// pointer, element count, elements in use and free-list head.
+    pub pool: usize,
+    pub storage_at: usize,
+    pub count_at: usize,
+    pub in_use_at: usize,
+    pub head_at: usize,
+    /// The free-list head's low 32 bits when no element is free.
+    pub empty: u32,
+}
+
+/// The frame task graph's pool of parallel-for batch contexts, made once
+/// at boot (`apps/victory` `jobpool.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct JobPool {
+    /// The pool maker's one call of the title's pool-size lookup
+    /// `(table, buckets, hash, default) -> count`, and the lookup.
+    pub size_lookup: CallSite,
+    pub lookup: usize,
+    /// The pool's hash in the title's pool-size config.
+    pub hash: u32,
+    /// The bytes of one context (the maker's `mov r8d, 9660h`).
+    pub element_size: u32,
+}
+
+/// The vehicles' two-layer GPU buffer pool (`apps/victory` `vehpool.rs`):
+/// the per-object update `+0xBC_0380` takes the pool's nodes lock in three
+/// separate steps, which lets two jobs allocate the same node.
+#[derive(Debug, Clone, Copy)]
+pub struct VehiclePool {
+    /// The update's one call (`(object, size, object + 0x50) -> rax`).
+    pub update_call: CallSite,
+    /// The title's recursive lock's acquire and release, `(lock)`, and the
+    /// nodes lock.
+    pub acquire: usize,
+    pub release: Function,
+    pub nodes_lock: usize,
+    /// Other code of the pool, compared too before anything is placed:
+    /// offset in the image and bytes.
+    pub checks: &'static [(usize, &'static [u8])],
+}
+
+/// The title's recursive lock, its job-queue pop and its frame heaps'
+/// allocator, as `apps/victory` `spinfix.rs` replaces them.
+#[derive(Debug, Clone, Copy)]
+pub struct SpinFixes {
+    /// `sys_cs_lock(lock)`: owner word at +0 (thread id << 32 | holders,
+    /// `0xFFFF_FFFF_0000_0000` free), recursion at +0x10, spin count at
+    /// +0x1C; it tries `lock cmpxchg` every spin.
+    pub lock: Function,
+    /// `sys_cs_wait(lock, thread id, seen) -> al`: the slow waiter the lock
+    /// calls once its spins are spent (al != 0: it holds the lock).
+    pub slow_wait: usize,
+    /// The thread id function and where the title's TLS block caches it.
+    pub thread_id: usize,
+    pub thread_id_at: usize,
+    /// `job_queue_pop(queue) -> item or 0`: a 2,048-slot bounded queue
+    /// (pop position +4, sequences +8, items +0x2008).
+    pub pop: Function,
+    /// `frame_heap_alloc(size, reverse, class, align, heap) -> address`.
+    pub frame_heap_alloc: Function,
+    /// Its alignment table (u64 per class), and per heap: bias (u32),
+    /// base, buffer (at a stride) and the packed head/top state (u64).
+    pub frame_heap_aligns: usize,
+    pub frame_heap_bias: usize,
+    pub frame_heap_base: usize,
+    pub frame_heap_buffers: usize,
+    pub frame_heap_buffer_stride: usize,
+    pub frame_heap_state: usize,
+}
 
 /// The title's clearing of a large object by five `CLZERO` loops from `+0x40`
 /// to `+0x7440`, two 32-byte zero stores at `+0xDA40` and `+0xDAC0`, `sfence`,
@@ -2137,5 +2357,64 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    // batch B3
+    const RETAIL: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    /// The record pool's room names the call that lays the frame heaps out,
+    /// a taken site after the record rebuild's entry, and no more records
+    /// than the list of those given back in a frame has places for.
+    #[test]
+    fn the_record_room_names_the_frame_heaps_layout() {
+        assert!(hooks(&RETAIL[..63]).and_then(|h| h.record_room).is_none());
+        let table = hooks(RETAIL).expect("retail");
+        let room = table.record_room.expect("record room");
+        let events = table.heap_events.expect("heap events");
+        assert_eq!(room.record, events.record_pool.record);
+        assert!(events.record_rebuild.rva + events.record_rebuild.entry.len() <= room.taken.rva);
+        let [op, rel @ ..] = room.laid_out.bytes;
+        assert_eq!(op, 0xE8);
+        assert_eq!((room.laid_out.rva + 5).checked_add_signed(i32::from_le_bytes(rel) as isize), Some(0xCC_8170));
+        // A count and 40,000 places: 0x27108 bytes a frame.
+        assert_eq!(8 + room.most * 4, 0x2_7108);
+        // An index has 17 bits; all of them set ends the free list.
+        assert!(room.most < 0x1_FFFF);
+    }
+
+    /// The trap becomes a short jump back to the take's empty return, and
+    /// nothing else of the ten bytes changes.
+    #[test]
+    fn the_pool_trap_jumps_back_to_the_empty_return() {
+        let p = hooks(RETAIL).and_then(|h| h.pool_full).expect("pool full");
+        assert_eq!(p.trap.old.len(), p.trap.new.len());
+        assert_eq!(p.trap.old[..7], p.trap.new[..7]);
+        assert_eq!(p.trap.old[7], 0xCC);
+        // `EB F7` at +7 lands at +7 + 2 - 9 = +0: `xor edi, edi; jmp` to the epilogue.
+        assert_eq!(p.trap.new[7..9], [0xEB, 0xF7]);
+        assert_eq!(7 + 2 + i8::from_le_bytes([p.trap.new[8]]) as isize, 0);
+        assert_eq!(p.trap.old[..2], [0x31, 0xFF]);
+    }
+
+    /// The job pool's and the vehicle pool's call sites name the functions
+    /// they are said to call.
+    #[test]
+    fn the_retargeted_calls_name_their_functions() {
+        let table = hooks(RETAIL).expect("retail");
+        let calls_to = |site: CallSite| {
+            let [op, rel @ ..] = site.bytes;
+            assert_eq!(op, 0xE8);
+            (site.rva + 5).checked_add_signed(i32::from_le_bytes(rel) as isize)
+        };
+        let jobs = table.job_pool.expect("job pool");
+        assert_eq!(calls_to(jobs.size_lookup), Some(jobs.lookup));
+        let vehicles = table.vehicle_pool.expect("vehicle pool");
+        assert_eq!(calls_to(vehicles.update_call), Some(0xBC_0380));
+        assert_eq!(vehicles.checks.len(), 6);
+        let spin = table.spin_fixes.expect("spin fixes");
+        assert_eq!(vehicles.acquire, spin.lock.rva);
+        // The pager takes the same lock.
+        let pager = table.stream_pager.expect("stream pager");
+        assert_eq!((pager.lock_fn, pager.unlock_fn), (spin.lock.rva, vehicles.release.rva));
     }
 }
