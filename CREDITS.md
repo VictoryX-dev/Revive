@@ -194,6 +194,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     destroy guard alone of `rtultra.rs`, as `VICTORYX_SR_DESTROY_GUARD`.
   - The task graph's batch-context pool made four times the title's count (`jobpool.rs`), as
     `VICTORYX_JOBPOOL_SCALE`.
+  - A watch on the record sets' 16-bit capacity overflow, and the option to drop a set's
+    oldest records before it (`recguard.rs`), as `VICTORYX_RECSET_GUARD`.
 
 ## Pipeline workers from VIctory Bogdy
 

@@ -280,6 +280,8 @@ pub fn run(
     // SAFETY: as above.
     unsafe { vx_hle::crashguard::install_sr_destroy(&hash, image.base()) };
     crate::jobpool::install(&hash, image.base());
+    // SAFETY: the mapped title image of that size; no title thread runs yet.
+    unsafe { vx_hle::recguard::install(&hash, image.base(), image.info().size_of_image as usize) };
     // Direct 1:1 mouse camera (`VICTORYX_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vx_hle::mousehook::install(image.base()) };
