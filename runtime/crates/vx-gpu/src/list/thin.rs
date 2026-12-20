@@ -376,8 +376,27 @@ impl Front {
         }
         // Counted for the frame line (`crate::submitcpu`): a recording that holds
         // only state commands since its reset, with nothing handed over.
-        if !self.has_work && !self.handed_any && self.recording.is_some() {
+        if !self.has_work
+            && !self.handed_any
+            && let Some(recording) = &self.recording
+        {
             crate::submitcpu::pure_state_closed();
+            // With `VICTORYX_THIN_EMPTY_ELIDE=1`: such a recording leaves
+            // nothing on the card (state does not pass from one list to the
+            // next), so it is done here, with no list of ours and no turn on
+            // a translating thread; a submission of it names no list. Not with
+            // the profiler or the card's zones on: a list's reset marks it
+            // there. Ported from skuza-oss/vodka b96831a (GPL-3.0-or-later).
+            if crate::submitcpu::thin_empty_elide() && !vx_tracy::ON && !crate::cardzones::times() {
+                self.closed = true;
+                recording.mark_empty_done();
+                self.retained_cache.fill(0);
+                self.words.clear();
+                give_back(vec![std::mem::take(&mut self.words)]);
+                release_refs(std::mem::take(&mut self.refs));
+                crate::submitcpu::empty_elided();
+                return;
+            }
         }
         self.put(CLOSE, &[]);
         self.closed = true;
@@ -997,6 +1016,23 @@ impl Recording {
         self.done.load(Acquire)
     }
 
+    /// Done with nothing handed over and no list of ours
+    /// (`VICTORYX_THIN_EMPTY_ELIDE`): closed, and whoever waits for it is
+    /// told. Its back stays null, which a submission passes over
+    /// ([`submitted`]).
+    fn mark_empty_done(&self) {
+        let mut inner = held(&self.inner);
+        debug_assert!(!inner.scheduled && inner.back == 0 && inner.chunks.is_empty());
+        inner.closed = true;
+        self.finished.store(waits::now(), Relaxed);
+        self.done.store(true, Release);
+        let wake = self.waiters.load(Acquire) != 0;
+        drop(inner);
+        if wake {
+            self.moved.notify_all();
+        }
+    }
+
     /// The list of ours it went to (null: none yet).
     fn back(&self) -> This {
         let p = self.back_ptr.load(Acquire);
@@ -1203,6 +1239,14 @@ impl Drop for Recording {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
+            // Frame generation's inputs are kept by the list of ours a
+            // submission will name; that list's next reset would let go of
+            // the inputs of a recording the title gave up, but with empty
+            // recordings done without one it may be long in coming. Ported
+            // from skuza-oss/vodka b96831a (GPL-3.0-or-later).
+            if *self.abandoned.get_mut() {
+                crate::dlssfg::discard_recording(inner.back as This);
+            }
             if !inner.closed {
                 // Left in the middle.
                 super::close(inner.back as This);
@@ -3972,5 +4016,98 @@ mod pure_state_tests {
         assert!(f.has_work);
         f.begin(0, std::ptr::null());
         assert!(!f.has_work && !f.handed_any, "a new recording starts with neither");
+    }
+}
+
+/// `VICTORYX_THIN_EMPTY_ELIDE`: which recordings are done at their close
+/// with no list of ours, and what a submission of them names. After
+/// skuza-oss/vodka b96831a's tests (GPL-3.0-or-later), for our fronts.
+#[cfg(test)]
+mod empty_elide_tests {
+    use super::super::*;
+    use super::*;
+    use crate::submitcpu::tests::with_empty_elide;
+
+    fn elided_here() -> bool {
+        !vx_tracy::ON && !crate::cardzones::times()
+    }
+
+    #[test]
+    fn a_recording_of_state_only_is_done_at_its_close_with_nothing_handed() {
+        with_empty_elide(true, || {
+            let mut f = Front::default();
+            f.begin(0, std::ptr::null());
+            let recording = f.recording.clone().unwrap();
+            f.put(VIEWPORTS, &[0]);
+            f.put(Plain::COMPUTE_CONSTANT as u64, &[0, 42, 0]);
+            if !elided_here() {
+                return;
+            }
+            f.close();
+            assert!(recording.done() && held(&recording.inner).closed);
+            assert_eq!(recording.handed.load(Acquire), 0);
+            assert!(recording.back().is_null());
+            assert!(!held(&READY).queue.iter().any(|r| Arc::ptr_eq(r, &recording)));
+            assert_eq!(f.words.capacity(), 0, "the stream went back to the pool");
+            assert!(f.refs.is_empty() && f.retained_cache.iter().all(|&p| p == 0));
+            // A second close changes nothing.
+            f.close();
+            assert_eq!(recording.handed.load(Acquire), 0);
+        });
+    }
+
+    #[test]
+    fn work_or_a_hand_over_keeps_the_translation() {
+        for on in [false, true] {
+            with_empty_elide(on, || {
+                // Off: every recording is handed over at its close.
+                let mut f = Front::default();
+                f.begin(0, std::ptr::null());
+                let recording = f.recording.clone().unwrap();
+                held(&recording.inner).scheduled = true;
+                f.put(VIEWPORTS, &[0]);
+                if on {
+                    f.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+                }
+                f.close();
+                assert!(!recording.done(), "on {on}");
+                assert_eq!(recording.handed.load(Acquire), 1);
+                assert_eq!(held(&recording.inner).chunks.back().and_then(|c| c.last()), Some(&CLOSE));
+            });
+        }
+        with_empty_elide(true, || {
+            // Words handed over before the close (a list of ours may hold
+            // work recorded on it from outside the stream).
+            let mut f = Front::default();
+            f.begin(0, std::ptr::null());
+            let recording = f.recording.clone().unwrap();
+            held(&recording.inner).scheduled = true;
+            f.put(VIEWPORTS, &[0]);
+            f.hand_over();
+            f.close();
+            assert!(!recording.done());
+            assert_eq!(recording.handed.load(Acquire), 2);
+        });
+    }
+
+    #[test]
+    fn a_submission_names_no_list_for_an_elided_recording() {
+        with_empty_elide(true, || {
+            let mut list = boxed(0, std::ptr::null(), Made::Front);
+            let this: This = (&raw mut *list).cast_const().cast();
+            assert_eq!(list_reset(this, this, std::ptr::null()), S_OK);
+            viewports(this, 1, &D3D12_VIEWPORT::default());
+            let recording = locked_front(this).recording.clone().unwrap();
+            assert_eq!(list_close(this), S_OK);
+            if !elided_here() {
+                return;
+            }
+            assert!(recording.done());
+            assert!(submitted(&[this]).is_empty());
+            assert!(super::submitted_as(this).is_null());
+            // Reset again and given up: nothing is left behind.
+            assert_eq!(list_reset(this, this, std::ptr::null()), S_OK);
+            assert_eq!(Arc::strong_count(&recording), 1);
+        });
     }
 }

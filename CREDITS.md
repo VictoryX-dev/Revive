@@ -181,6 +181,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - The card's clock watching the fence a submission signals behind its lists instead of a
     signal of its own per send, as a switch (`VICTORYX_CARD_CLOCK_OWN_FENCES=0`) (294efd7
     `ClockMark`).
+  - A deferred recording of state commands only done at its close with no list of ours, as a
+    switch (`VICTORYX_THIN_EMPTY_ELIDE`), and frame generation's inputs of a recording the
+    title gave up let go when its list of ours is (b96831a).
 
 ## Fixes from larp-more-better
 

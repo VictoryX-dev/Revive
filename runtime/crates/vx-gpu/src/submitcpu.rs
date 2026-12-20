@@ -68,6 +68,19 @@ pub(crate) fn card_clock_own_fences() -> bool {
     read_once(&ON, "VICTORYX_CARD_CLOCK_OWN_FENCES", true)
 }
 
+/// `VICTORYX_THIN_EMPTY_ELIDE=1`: a deferred recording that holds only
+/// state commands since its reset, with nothing handed over, is done at its
+/// close with no list of ours and no translation (`crate::list::thin`). Off
+/// by default.
+pub(crate) fn thin_empty_elide() -> bool {
+    #[cfg(test)]
+    if let Some(on) = tests::EMPTY_ELIDE.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    read_once(&ON, "VICTORYX_THIN_EMPTY_ELIDE", false)
+}
+
 /// Whether a list may start on a budget the end of its last run zeroed: only
 /// when zeroing at close is on and that run was submitted with the zero
 /// recorded. Otherwise the list zeroes the budget itself before its first
@@ -109,7 +122,6 @@ pub(crate) fn pure_state_closed() {
 
 /// A pure-state recording was marked done without a list of ours
 /// (`VICTORYX_THIN_EMPTY_ELIDE`).
-#[allow(dead_code)]
 pub(crate) fn empty_elided() {
     THIN[ELIDED].fetch_add(1, Relaxed);
 }
@@ -165,6 +177,20 @@ pub(crate) mod tests {
     thread_local! {
         /// A test's own value of [`budget_zero_at_close`] on its thread.
         pub(crate) static BUDGET_AT_CLOSE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        /// A test's own value of [`thin_empty_elide`] on its thread.
+        pub(crate) static EMPTY_ELIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Runs `f` with [`thin_empty_elide`] as `on` on this thread.
+    pub(crate) fn with_empty_elide<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                EMPTY_ELIDE.with(|c| c.set(self.0));
+            }
+        }
+        let _restore = Restore(EMPTY_ELIDE.with(|c| c.replace(Some(on))));
+        f()
     }
 
     /// Runs `f` with [`budget_zero_at_close`] as `on` on this thread.

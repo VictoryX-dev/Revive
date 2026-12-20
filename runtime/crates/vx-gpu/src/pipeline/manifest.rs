@@ -224,6 +224,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // record and submit time; no pipeline description sees them.
     "VICTORYX_BUDGET_ZERO_AT_CLOSE",
     "VICTORYX_CARD_CLOCK_OWN_FENCES",
+    "VICTORYX_THIN_EMPTY_ELIDE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
