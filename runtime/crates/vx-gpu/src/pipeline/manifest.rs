@@ -98,6 +98,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_LEAVE_OUT",
     "VICTORYX_DEFER_CACHED_COMPUTE",
     "VICTORYX_HOLD_ALL_PIPELINES",
+    "VICTORYX_LAZY_PIPELINES",
+    "VICTORYX_PIPELINE_ASK_AHEAD",
     "VICTORYX_BG_PROCESSING",
     "VICTORYX_GPU_DETILE",
     "VICTORYX_TEX_BLOCK_MB",
@@ -1393,6 +1395,9 @@ mod tests {
             "VICTORYX_DATA_DIR",
             "VICTORYX_DSTORAGE_WORKERS",
             "VICTORYX_WARM_BACKGROUND",
+            "VICTORYX_HOLD_ALL_PIPELINES",
+            "VICTORYX_LAZY_PIPELINES",
+            "VICTORYX_PIPELINE_ASK_AHEAD",
             "VICTORYX_TRAINER",
         ] {
             assert!(!affects_blobs(OsStr::new(key)), "{key} should not invalidate warm-manifest-v1.bin");
