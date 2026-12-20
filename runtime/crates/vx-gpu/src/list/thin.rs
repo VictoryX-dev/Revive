@@ -3811,7 +3811,7 @@ mod upload_tests {
             return;
         };
         let mut back = super::super::back_list_boxed(0);
-        back.recorded.get_mut().host = host.new_list().ok().map(HostLease::new);
+        back.recorded.get_mut().host = host.new_list().ok().map(|l| HostLease::new(Box::new(l)));
         let back_this: This = (&raw mut *back).cast_const().cast();
         // Build a 128-command stream of state setters (constants, root views, tables, index buffer).
         let mut rec_list = closed_list();

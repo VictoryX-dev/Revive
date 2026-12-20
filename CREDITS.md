@@ -172,6 +172,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
     larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
   - Which commands of a deferred list only set state (b96831a `is_pure_state_op`), checked against
     our translation of each, for a count of such recordings on the frame line (`list/thin.rs`).
+  - A title list's draw state and the idle host lists boxed, so a submission and the idle pool
+    hand over a pointer, and the reset of a list whose state came cleared from the pool binding
+    only its pipeline (823ce57).
 
 ## Fixes from larp-more-better
 
