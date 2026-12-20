@@ -379,3 +379,130 @@ pub(crate) fn at_assertion(block: usize) -> String {
     ));
     line
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_bits_and_word_offsets_are_distinct() {
+        assert_eq!(STATE, 0b111);
+        assert_eq!(SMALL_SEEN, 1 << 3);
+        assert_eq!(SMALL_SEEN & STATE, 0);
+        for state in [NONE, TESTING, ARMED, NOT_SET, NOT_FIRING] {
+            assert_eq!(state & !STATE, 0);
+        }
+        let mut seen = [NONE, TESTING, ARMED, NOT_SET, NOT_FIRING];
+        seen.sort_unstable();
+        assert_eq!(seen, [0, 1, 2, 3, 4]);
+        assert_eq!(WORDS, [0x188, 0x198, 0x1a8]);
+        assert!(WORDS.iter().all(|w| w % 8 == 0));
+        assert_eq!(SMALL, 0x1_0000);
+        assert_eq!(LOGGED_SMALL, 16);
+        assert_eq!(CONTEXT_DEBUG, 0x10);
+        assert_eq!(DR6_STEP, 1 << 14);
+    }
+
+    #[test]
+    fn dr7_constants_enable_three_local_write_watches_of_eight_bytes() {
+        assert_eq!(DR7_OURS, (1 << 0) | (1 << 2) | (1 << 4) | (0x999 << 16));
+        assert_eq!(DR7_MASK, 0b11_1111 | (0xfff << 16));
+        assert_eq!(DR7_OURS & !DR7_MASK, 0);
+        assert_eq!(DR7_OURS & DR7_MASK, DR7_OURS);
+        // Local enables only, no global ones.
+        assert_eq!(DR7_OURS & 0b10_1010, 0);
+        // Each of DR0..DR2 has R/W = 01 (write) and LEN = 10 (8 bytes).
+        for i in 0..3 {
+            assert_eq!(DR7_OURS >> (16 + 4 * i) & 0b1111, 0b1001);
+        }
+    }
+
+    #[test]
+    fn count_and_bump_use_three_non_overlapping_20_bit_fields() {
+        assert_eq!(COUNT_SHIFT, [4, 24, 44]);
+        assert_eq!(COUNT_MAX, 0xf_ffff);
+        for word in 0..3 {
+            assert_eq!(count(0, word), 0);
+            assert_eq!(bump(0, word), 1 << COUNT_SHIFT[word]);
+            assert_eq!(count(bump(0, word), word), 1);
+        }
+        let mut state = SMALL_SEEN | ARMED;
+        for word in 0..3 {
+            state = bump(state, word);
+        }
+        assert_eq!(state & STATE, ARMED);
+        assert_ne!(state & SMALL_SEEN, 0);
+        for word in 0..3 {
+            assert_eq!(count(state, word), 1);
+        }
+        // A field saturates at COUNT_MAX and leaves the rest alone.
+        let full = (COUNT_MAX << COUNT_SHIFT[1]) | ARMED | (3 << COUNT_SHIFT[0]);
+        assert_eq!(count(full, 1), COUNT_MAX);
+        assert_eq!(bump(full, 1), full);
+        assert_eq!(count(bump(full, 1), 0), 3);
+        assert_eq!(bump(full, 1) & STATE, ARMED);
+        // One below the top still increments to it, in the highest field.
+        let almost = (COUNT_MAX - 1) << COUNT_SHIFT[2];
+        assert_eq!(bump(almost, 2), COUNT_MAX << COUNT_SHIFT[2]);
+        assert_eq!(count(bump(almost, 2), 2), COUNT_MAX);
+    }
+
+    #[test]
+    fn at_assertion_names_the_arming_outcome_and_small_values() {
+        install();
+        let mut words = [0u64; 0x1b0 / 8];
+        let base = words.as_mut_ptr() as usize;
+        let set = |state: usize| {
+            let slot = *SLOT.get().expect("install gave a TLS slot");
+            set_state(slot, state);
+        };
+        set(NONE);
+        let text = at_assertion(base);
+        assert!(text.starts_with(
+            "  TLS write watch: this thread was never armed; hits on this thread: +0x188 0, +0x198 0, +0x1a8 0; \
+             small-value write recorded on this thread: no"
+        ));
+        assert!(!text.contains("no watched write on this thread left"));
+        set(TESTING);
+        assert!(at_assertion(base).contains("this thread was armed, its test writes running"));
+        set(ARMED | (1 << 4) | (2 << 24) | SMALL_SEEN);
+        assert!(at_assertion(base).contains(
+            "this thread was armed; hits on this thread: +0x188 1, +0x198 2, +0x1a8 0; \
+             small-value write recorded on this thread: yes"
+        ));
+        set(NOT_SET);
+        assert!(
+            at_assertion(base).contains("this thread's debug registers did not read back as set")
+        );
+        set(NOT_FIRING);
+        assert!(at_assertion(base).contains(
+            "this thread's debug registers read back as set but its test writes did not fire"
+        ));
+
+        // A small value in a word with no small write recorded on this thread is called out.
+        let small_base = base;
+        let write = |base: usize, word: usize, value: u64| {
+            // SAFETY: `word` is one of WORDS, inside the 0x1b0-byte test block.
+            unsafe { ((base + word) as *mut u64).write_volatile(value) };
+        };
+        write(small_base, WORDS[1], 0x1234);
+        set(NONE);
+        let text = at_assertion(small_base);
+        assert!(text.contains("small-value write recorded on this thread: no"));
+        assert!(text.contains("a word holds a small value no watched write on this thread left"));
+        // Exactly SMALL is a pointer, not a small value; and a recorded write silences the note.
+        write(small_base, WORDS[1], SMALL);
+        assert!(!at_assertion(small_base).contains("a word holds a small value"));
+        write(small_base, WORDS[1], 0x1234);
+        set(SMALL_SEEN);
+        assert!(!at_assertion(small_base).contains("a word holds a small value"));
+
+        // The process-wide counts close the line.
+        let c = tls_watch_counts();
+        let tail = format!(
+            "; in the process: {} threads armed, {} not set, {} not firing, {} hits, {} small",
+            c.threads_armed, c.threads_not_set, c.threads_not_firing, c.hits, c.small_hits
+        );
+        assert!(at_assertion(base).ends_with(&tail));
+    }
+}
