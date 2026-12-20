@@ -10918,12 +10918,22 @@ impl Host {
     /// the queue it is given. With `unmaps` (mappings taken out) the queue
     /// goes behind every compute flight in the air first
     /// ([`Host::graphics_send`]): a list that holds nothing of the tiles
-    /// may still run there. New mappings need no wait: nothing sent before
+    /// may still run there; and behind every upload sent to the copy queue
+    /// so far ([`Host::behind_copies`], unless `VICTORYX_UNMAP_AFTER_COPIES`
+    /// is `0`): an upload still in flight into a chunk must not see its
+    /// tiles taken out and handed to another chunk. Unmaps are rare (a chunk
+    /// idle for 2 s, a buffer ended), and the wait is skipped where the copy
+    /// queue is done. After skuza-oss/vodka ad61e45 (tiles_send)
+    /// (GPL-3.0-or-later). New mappings need no wait: nothing sent before
     /// them reaches their tiles. Either way the send is marked, so that every
     /// compute submission from here on goes behind it ([`Host::sends_signal`]).
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         if unmaps {
             self.graphics_send(crate::queues::SEND_TILES, |_| false);
+            // batch B4
+            if unmap_after_copies() {
+                self.behind_copies(crate::queues::GRAPHICS);
+            }
         } else {
             self.sends_made.store(true, Ordering::Relaxed);
         }
@@ -21351,4 +21361,14 @@ mod sent_with_tests {
         ahead_of(&mut first, &mut lists, &mut ends);
         assert_eq!((lists.len(), ends), (5, vec![3, 4]), "nothing to put ahead changes nothing");
     }
+}
+
+// batch B4
+/// Whether tile unmaps go behind the copy queue's uploads ([`Host::tiles_send`]): on unless
+/// `VICTORYX_UNMAP_AFTER_COPIES` is `0` or `off`.
+fn unmap_after_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(vx_core::switch::word("VICTORYX_UNMAP_AFTER_COPIES", &["0", "1", "off", "on"]), Some("0" | "off"))
+    })
 }

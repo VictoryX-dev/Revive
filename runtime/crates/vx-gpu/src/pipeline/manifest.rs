@@ -226,6 +226,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_ALIAS_COPY_BARRIERS",
     "VICTORYX_ALIAS_DIRECT",
     "VICTORYX_RT_VISIBLE_READERS",
+    "VICTORYX_UNMAP_AFTER_COPIES",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
