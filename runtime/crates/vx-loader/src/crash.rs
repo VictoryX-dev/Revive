@@ -573,9 +573,10 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         text.push('\n');
     };
     line(format!(
-        "ReVIve: {what} {:#010x} at {}{detail}",
+        "ReVIve: {what} {:#010x} at {}{}{detail}",
         code as u32,
-        locate(at)
+        locate(at),
+        crate::title_sample::known_suffix(at)
     ));
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
@@ -600,7 +601,15 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R15
     ));
     for (i, pc) in unwind(*context).into_iter().enumerate() {
-        line(format!("  #{i:<2} {}", locate(pc as usize)));
+        line(format!("  #{i:<2} {}{}", locate(pc as usize), crate::title_sample::known_suffix(pc as usize)));
+    }
+    // Title functions often have no unwind data, so the walk above stops at
+    // the first of them: the title's return addresses on the stack say which
+    // title code called down to the fault (the vehicle pool's, for one).
+    if code == EXCEPTION_ACCESS_VIOLATION
+        && let Some(returns) = crate::title_sample::title_returns_here(context.Rsp as usize)
+    {
+        line(format!("  title returns on the stack: {returns}"));
     }
     // A breakpoint is a title assertion. One of them fires on a pointer
     // read from the thread's static block (the texture-request job's lists

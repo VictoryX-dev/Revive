@@ -38,6 +38,7 @@ pub mod resolve;
 mod samples;
 mod stacks;
 mod threads;
+mod title_sample;
 mod thunks;
 mod tls;
 #[cfg(feature = "diagnostics")]
@@ -58,6 +59,7 @@ pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use samples::sample_cpu;
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
+pub use title_sample::sample_title_threads;
 pub use thunks::UnimplementedPolicy;
 pub use tls::{same_code, title_tls_index};
 #[cfg(feature = "diagnostics")]

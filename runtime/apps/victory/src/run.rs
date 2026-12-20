@@ -224,6 +224,8 @@ pub fn run(
     vx_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     vx_hle::modules::d3d12x::stacks_at_stall(vx_loader::dump_stacks);
+    // Where the title's threads are once a stall passes 5 s.
+    vx_hle::modules::d3d12x::title_samples_at_stall(vx_loader::sample_title_threads);
     // Where the processor's time goes (`VICTORYX_CPU_SAMPLES`).
     vx_loader::sample_cpu();
     #[cfg(feature = "diagnostics")]

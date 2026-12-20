@@ -180,6 +180,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - The families of mask bit-walk loops its `bounded_loops` proves to end on their own
     (lowest-bit clears, `m & (m - 1)`, constant shifts), recognised on the console's scalar
     code so such loops get no iteration limit, as a switch (`VICTORYX_BOUNDED_LOOPS`).
+  - Where the vehicles' two-layer buffer pool's allocate and free lie in the title, from
+    `vehfree.rs`'s account of a title job spinning 22 s in the free-list walk: named in the
+    stall observer's title-thread samples and in crash reports (`vx-loader` `title_sample`).
 
 ## Pipeline workers from VIctory Bogdy
 
@@ -199,6 +202,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
 - **What was taken** (each port says so in a comment):
   - Its benchmark summary's hitch rule, a frame time over `max(2 × median, median + 8 ms)`,
     as the `hitches` and `worst_hitch_ms` fields of `BENCH_FRAMES` (`vx-gpu` `bench_frames`).
+  - Where the vehicle pool's per-object update and the title lock's acquire lie in the title
+    (`vehicle_pool.rs`), named in title-thread samples and crash reports.
 
 ## Projects larp builds on (as larp credits them)
 

@@ -1121,6 +1121,13 @@ pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
 
+/// `sample` says where each title thread is (`vx_loader::sample_title_threads`),
+/// a line per thread; the stall observer calls it once per stall, after
+/// 5 s without a frame (`crate::stall`).
+pub fn title_samples_at_stall(sample: fn() -> Vec<String>) {
+    crate::stall::title_samples_with(sample);
+}
+
 pub use make::configure_graphics_pipeline_residency;
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title

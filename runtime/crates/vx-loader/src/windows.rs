@@ -85,6 +85,9 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // address space around the image (ported from MrEikka/jaxe
         // c3a9cd2, GPL-3.0-or-later).
         crate::tls::reserve_near(loaded.base(), loaded.info.size_of_image as usize);
+        // Where title code lies, for stall samples and crash reports
+        // (`title_sample`).
+        crate::title_sample::title_mapped(loaded.base(), loaded.info.size_of_image as usize);
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
