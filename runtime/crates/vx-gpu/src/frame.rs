@@ -331,7 +331,13 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
-    let mut flip_guard = if kind == FLIP && limit >= interval && !even_pacing() && framepace::enabled() {
+    let generating = crate::dlssfg::running().is_some() || crate::slfg::live();
+    let mut flip_guard = if kind == FLIP && generating {
+        if let Ok(mut pacer) = PACER.try_lock() {
+            *pacer = framepace::Pacer::default();
+        }
+        None
+    } else if kind == FLIP && limit >= interval && !even_pacing() && framepace::enabled() {
         PACER.try_lock().ok()
     } else {
         None

@@ -9328,6 +9328,7 @@ mod exact_const_fold_tests {
 
     #[test]
     fn dxil_derivative_unary_opcodes_classify_as_lanes() {
+        use crate::emit::shader::Shader;
         let mut s = Shader::new(false);
         let b = s.entry;
         let f32t = s.t.f32;

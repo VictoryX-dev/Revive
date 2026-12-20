@@ -3370,12 +3370,16 @@ impl PlacedEvicted {
             return;
         }
         let mut map = PLACED_TEXTURES.write();
+        let mut removed = 0u64;
         for &(at, len) in ranges {
-            self.take_from(&mut map, at, len);
+            removed += self.take_from(&mut map, at, len);
+        }
+        if removed != 0 {
+            PLACED_TEXTURES_COUNT.fetch_sub(removed, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
-    fn take_from(&mut self, map: &mut PlacedTable, at: u64, len: u64) {
+    fn take_from(&mut self, map: &mut PlacedTable, at: u64, len: u64) -> u64 {
         let start = self.changed.len();
         self.changed.extend(map.range(at..at.saturating_add(len)).map(|(&address, _)| address));
         let mut count = 0u64;
@@ -3386,9 +3390,7 @@ impl PlacedEvicted {
                 count += 1;
             }
         }
-        if count != 0 {
-            PLACED_TEXTURES_COUNT.fetch_sub(count, std::sync::atomic::Ordering::Relaxed);
-        }
+        count
     }
 
     fn finish(&mut self, retire: impl FnOnce(Vec<std::sync::Arc<Placed>>)) {
