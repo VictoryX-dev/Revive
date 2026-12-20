@@ -410,3 +410,341 @@ static VTABLE: Methods<76> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::xasync::{E_INVALIDARG, E_NOT_SUFFICIENT_BUFFER};
+    use super::*;
+    use std::ffi::CString;
+
+    fn block() -> AsyncBlock {
+        AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }
+    }
+
+    #[test]
+    fn interfaces_constants_contexts_and_registration() {
+        assert_eq!(INTERFACES.len(), 2);
+        assert_eq!(INTERFACES[0].0, PROVIDER);
+        assert_eq!(INTERFACES[0].1, IID_2026);
+        assert_eq!(INTERFACES[1].0, PROVIDER);
+        assert_eq!(INTERFACES[1].1, DURABLES_IID);
+        assert_ne!(IID_2026, DURABLES_IID);
+        assert_ne!(PROVIDER, IID_2026);
+        assert!(std::ptr::eq(INTERFACES[0].2, &OBJECT));
+        assert!(std::ptr::eq(INTERFACES[1].2, &OBJECT));
+        assert_eq!(NETWORK_ERROR, 0x8924_5301_u32 as i32);
+
+        let this: This = &OBJECT;
+        let mut context: Handle = std::ptr::null();
+        assert_eq!(
+            create_context(this, std::ptr::null(), std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+        assert_eq!(create_context(this, std::ptr::null(), &mut context), S_OK);
+        assert!(!context.is_null());
+        let mut again: Handle = std::ptr::null();
+        assert_eq!(create_context(this, std::ptr::null(), &mut again), S_OK);
+        assert_eq!(context, again);
+        close(this, context);
+
+        assert_eq!(
+            register(
+                this,
+                context,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut()
+            ),
+            E_INVALIDARG
+        );
+        let mut first = 0u64;
+        let mut second = 0u64;
+        assert_eq!(
+            register(
+                this,
+                context,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut first
+            ),
+            S_OK
+        );
+        assert_eq!(
+            register(
+                this,
+                context,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut second
+            ),
+            S_OK
+        );
+        assert!(first > 0);
+        assert!(second > first);
+        assert!(unregister(this, context, first, false));
+        assert!(unregister(this, context, second, true));
+    }
+
+    #[test]
+    fn offline_async_calls_finish_with_network_error() {
+        let this: This = &OBJECT;
+        let store = CString::new("SOME-STORE-ID").unwrap();
+        let mut b = block();
+        assert_eq!(
+            associated_products_async(this, std::ptr::null(), 1, 20, &mut b),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, false), NETWORK_ERROR);
+        assert_eq!(status(this, &mut b), NETWORK_ERROR);
+
+        let mut b = block();
+        assert_eq!(
+            consumable_balance_async(this, std::ptr::null(), store.as_ptr(), &mut b),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, false), NETWORK_ERROR);
+
+        let mut b = block();
+        assert_eq!(
+            report_fulfillment_async(
+                this,
+                std::ptr::null(),
+                store.as_ptr(),
+                1,
+                std::ptr::null(),
+                &mut b
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, false), NETWORK_ERROR);
+
+        let mut b = block();
+        assert_eq!(
+            user_id_async(
+                this,
+                std::ptr::null(),
+                store.as_ptr(),
+                store.as_ptr(),
+                &mut b
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, false), NETWORK_ERROR);
+
+        let mut b = block();
+        assert_eq!(
+            purchase_ui_async(
+                this,
+                std::ptr::null(),
+                store.as_ptr(),
+                store.as_ptr(),
+                store.as_ptr(),
+                &mut b
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, false), NETWORK_ERROR);
+
+        let mut b = block();
+        assert_eq!(
+            product_page_ui_async(this, std::ptr::null(), store.as_ptr(), &mut b),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, false), NETWORK_ERROR);
+
+        let mut b = block();
+        assert_eq!(
+            redeem_ui_async(
+                this,
+                std::ptr::null(),
+                store.as_ptr(),
+                std::ptr::null(),
+                0,
+                false,
+                &mut b
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, false), NETWORK_ERROR);
+
+        let mut b = block();
+        assert_eq!(updates_async(this, std::ptr::null(), &mut b), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, false), NETWORK_ERROR);
+
+        let mut b = block();
+        assert_eq!(
+            install_async(this, std::ptr::null(), std::ptr::null(), 0, &mut b),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, false), NETWORK_ERROR);
+    }
+
+    #[test]
+    fn entitled_query_enumerates_empty_and_rejects_a_second_result() {
+        let this: This = &OBJECT;
+        let mut context: Handle = std::ptr::null();
+        assert_eq!(create_context(this, std::ptr::null(), &mut context), S_OK);
+
+        let mut b = block();
+        assert_eq!(entitled_products_async(this, context, 0, 0, &mut b), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, false), S_OK);
+        assert_eq!(
+            query_result(this, &mut b, std::ptr::null_mut()),
+            E_NOT_SUFFICIENT_BUFFER
+        );
+        let mut query: Handle = std::ptr::null();
+        assert_eq!(query_result(this, &mut b, &mut query), S_OK);
+        assert!(!query.is_null());
+        assert_ne!(query, context);
+        assert_eq!(
+            query_result(this, &mut b, &mut query),
+            E_ILLEGAL_METHOD_CALL
+        );
+
+        assert_eq!(
+            enumerate_products(this, query, std::ptr::null_mut(), std::ptr::null()),
+            S_OK
+        );
+        assert!(!has_more_pages(this, query));
+        let mut b = block();
+        assert_eq!(next_page_async(this, query, &mut b), S_OK);
+        assert_eq!(
+            xasync::XAsyncGetStatus(&mut b, false),
+            E_ILLEGAL_METHOD_CALL
+        );
+    }
+
+    #[test]
+    fn package_licence_is_valid_only_for_our_identifier() {
+        let this: This = &OBJECT;
+        let ours = CString::new(xpackage::identifier()).unwrap();
+        let other = CString::new("NOT-OUR-PACKAGE").unwrap();
+        let mut context: Handle = std::ptr::null();
+        assert_eq!(create_context(this, std::ptr::null(), &mut context), S_OK);
+
+        let mut b = block();
+        assert_eq!(
+            license_for_package_async(this, context, ours.as_ptr(), &mut b),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, false), S_OK);
+        assert_eq!(
+            license_result(this, &mut b, std::ptr::null_mut()),
+            E_NOT_SUFFICIENT_BUFFER
+        );
+        let mut licence: Handle = std::ptr::null();
+        assert_eq!(license_result(this, &mut b, &mut licence), S_OK);
+        assert!(is_license_valid(this, licence));
+        assert_eq!(
+            license_result(this, &mut b, &mut licence),
+            E_ILLEGAL_METHOD_CALL
+        );
+
+        let mut b = block();
+        assert_eq!(
+            license_for_package_async(this, context, other.as_ptr(), &mut b),
+            S_OK
+        );
+        let mut invalid: Handle = std::ptr::null();
+        assert_eq!(license_result(this, &mut b, &mut invalid), S_OK);
+        assert_ne!(invalid, licence);
+        assert!(!is_license_valid(this, invalid));
+        assert!(!is_license_valid(this, std::ptr::null()));
+
+        let mut b = block();
+        assert_eq!(
+            license_for_package_async(this, context, std::ptr::null(), &mut b),
+            S_OK
+        );
+        let mut null_package: Handle = std::ptr::null();
+        assert_eq!(license_result(this, &mut b, &mut null_package), S_OK);
+        assert!(!is_license_valid(this, null_package));
+
+        let durable = CString::new("DURABLE-STORE-ID").unwrap();
+        let mut b = block();
+        assert_eq!(
+            license_for_durables_async(this, context, durable.as_ptr(), &mut b),
+            S_OK
+        );
+        let mut durable_licence: Handle = licence;
+        assert_eq!(license_result(this, &mut b, &mut durable_licence), S_OK);
+        assert!(!is_license_valid(this, durable_licence));
+        let mut b = block();
+        assert_eq!(
+            license_for_durables_async(this, context, std::ptr::null(), &mut b),
+            S_OK
+        );
+        let mut no_durable: Handle = licence;
+        assert_eq!(license_result(this, &mut b, &mut no_durable), S_OK);
+        assert!(!is_license_valid(this, no_durable));
+    }
+
+    #[test]
+    fn game_licence_result_is_a_full_active_non_trial_licence() {
+        let this: This = &OBJECT;
+        let mut b = block();
+        assert_eq!(game_license_async(this, std::ptr::null(), &mut b), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, false), S_OK);
+        assert_eq!(
+            game_license_result(this, &mut b, std::ptr::null_mut()),
+            E_NOT_SUFFICIENT_BUFFER
+        );
+        let mut out: GameLicense = unsafe { std::mem::zeroed() };
+        assert_eq!(game_license_result(this, &mut b, &mut out), S_OK);
+        let mut again: GameLicense = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            game_license_result(this, &mut b, &mut again),
+            E_ILLEGAL_METHOD_CALL
+        );
+
+        let expected = format!("{}/0010", runtime::title().store_id);
+        let mut sku = [0u8; 18];
+        let len = expected.len().min(17);
+        sku[..len].copy_from_slice(&expected.as_bytes()[..len]);
+        assert_eq!(out.sku_store_id, sku);
+        assert!(out.is_active);
+        assert!(!out.is_trial_owned_by_this_user);
+        assert!(!out.is_disc_license);
+        assert!(!out.is_trial);
+        assert_eq!(out.trial_seconds_remaining, 0);
+        assert_eq!(out.trial_unique_id, [0; 64]);
+        assert_eq!(out.expiration, 0);
+    }
+
+    #[test]
+    fn package_identifier_rejects_unknown_and_empty_store() {
+        let this: This = &OBJECT;
+        let unknown = CString::new("UNKNOWN-STORE").unwrap();
+        let mut buffer = [0xAAu8; 32];
+        assert_eq!(
+            package_identifier(this, unknown.as_ptr(), buffer.len(), buffer.as_mut_ptr()),
+            xpackage::NO_PACKAGE
+        );
+        assert_eq!(buffer, [0xAAu8; 32]);
+        assert_eq!(
+            package_identifier(this, std::ptr::null(), buffer.len(), buffer.as_mut_ptr()),
+            xpackage::NO_PACKAGE
+        );
+        assert_eq!(buffer, [0xAAu8; 32]);
+        let title_store = CString::new(runtime::title().store_id).unwrap();
+        if runtime::title().store_id.is_empty() {
+            assert_eq!(
+                package_identifier(
+                    this,
+                    title_store.as_ptr(),
+                    buffer.len(),
+                    buffer.as_mut_ptr()
+                ),
+                xpackage::NO_PACKAGE
+            );
+        }
+    }
+}
