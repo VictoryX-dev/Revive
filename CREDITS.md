@@ -180,6 +180,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     the latter to iPixzl's #3186), under the same switch.
   - Each split lighting part's own copy of the phase's viewport (f202b48; VODKA credits it to
     uttogg's #3051), under the same switch.
+  - The mirror temporal filter weights Part A/A2 uploads, carried to Part B's context where the
+    mirror is resolved (7fc1ea0, VODKA's #3543), under the same switch.
 
 ## Fixes from larp-more-better
 
