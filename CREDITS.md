@@ -170,6 +170,25 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Level 0 of a CPU-readable streamed texture detiled once per slice, for the title's CPU
     image and the upload alike (3377e4e); VODKA adapted it from EmanuelErnesto's
     larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
+  - Batch B4, GPU correctness: the title's queued barriers flushed before an indirect clamp
+    (0ed001f); the trail map and in-scattering dispatches run in parts (0f303afc7d91c03a,
+    1a90e86251be0059, 731a39171b568298); a read unlock of the title's write-combined memory
+    leaves the write locks' open counts as they are (79a6612, #5466); freed view slots retired
+    in two phases, stamped only by a submission with itself, 4 frames
+    (`VICTORYX_SLOT_TWO_PHASE`) (8df4d24, after recompdev/tequila 49973e7); both operands of a
+    legacy aliasing or UAV barrier held until the list has run (0baee1c, which took it from
+    mynzjerko's larp f93a07e9 via ByBogdy); texture barriers around a placed view's alias
+    copies (`VICTORYX_ALIAS_COPY_BARRIERS`) (613d1d9) and, as a switch, one direct copy for
+    textures alike but for formats of one copy family (`VICTORYX_ALIAS_DIRECT`) (fb9c548);
+    thin 3D layouts' mips report their own padded depth (25f7ef9); the relay stops landing
+    flights once the device is removed (d0ac26f); reads of the card-owned frame heaps before
+    the first flip take the card's copy, and a range past the address space counts as
+    touching them (60e4ffd); ray-query bindings to the build their list can see, as a switch
+    (`VICTORYX_RT_VISIBLE_READERS`) (07bf934, #3295); one global UAV barrier past 32 scoped
+    ones (da49dd6); the sun-tile guard's unpromoted bindings on every vendor
+    (`VICTORYX_SUN_TILE_GUARD`) (1280548, #2571); the constant-view counters counted only
+    when a line reads them (45c0aaf); tile unmaps behind the copy queue's uploads
+    (`VICTORYX_UNMAP_AFTER_COPIES`) (ad61e45).
 
 ## Fixes from larp-more-better
 
@@ -183,6 +202,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Where the vehicles' two-layer buffer pool's allocate and free lie in the title, from
     `vehfree.rs`'s account of a title job spinning 22 s in the free-list walk: named in the
     stall observer's title-thread samples and in crash reports (`vx-loader` `title_sample`).
+  - Batch B4: a split indirect dispatch run in only as many parts as the largest render size
+    seen needs, as a switch (`VICTORYX_SMART_SPLIT`), from its own split by the size of the
+    screen.
 
 ## Pipeline workers from VIctory Bogdy
 
