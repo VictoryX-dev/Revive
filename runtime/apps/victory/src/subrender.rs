@@ -686,11 +686,78 @@ mod tests {
         }
         assert_eq!(segment_prefix_bound(bound, 43, 1), None);
 
+        // Four ways with VICTORYX_SUBRENDER_A2_FIRST=1: B trades places with A2.
+        let (a2, b) = (PART_A2_PHASE.addr(), PART_B_PHASE.addr());
+        let order = LightingOrder::new(true, true, 0, true, false).unwrap();
         let mut tasks = [13, 22, 17, 12, 93];
-        order_lighting_producer(&mut tasks, 12, 22);
+        order.order_wave(&mut tasks, [(12, a2), (22, b)].into_iter());
         assert_eq!(tasks, [13, 12, 17, 22, 93]);
-        order_lighting_producer(&mut tasks, 12, 27);
+        // A consumer that is not queued moves nothing.
+        order.order_wave(&mut tasks, [(12, a2), (27, b)].into_iter());
         assert_eq!(tasks, [13, 12, 17, 22, 93]);
+    }
+
+    #[test]
+    fn lighting_wave_puts_the_producer_ahead_of_c() {
+        let source = 0x5000;
+        let (a2, b, c) = (PART_A2_PHASE.addr(), PART_B_PHASE.addr(), PART_C_PHASE.addr());
+        // Three ways: Part A's instance produces; four ways: A2 does.
+        for (four_way, producer_task) in [(false, 11), (true, 22)] {
+            let order = LightingOrder::new(true, four_way, source, false, true).unwrap();
+            let ready = [(11, source), (22, a2), (33, c)];
+            let mut out = [33, 11, 22];
+            order.order_wave(&mut out, ready.into_iter());
+            let c_at = out.iter().position(|&t| t == 33).unwrap();
+            let p_at = out.iter().position(|&t| t == producer_task).unwrap();
+            assert!(p_at < c_at, "{four_way}: {out:?}");
+            // Not B: only A2_FIRST orders B.
+            let mut out = [44, 11, 22];
+            order.order_wave(&mut out, [(11, source), (22, a2), (44, b)].into_iter());
+            assert_eq!(out, [44, 11, 22]);
+        }
+    }
+
+    #[test]
+    fn lighting_order_needs_a_producer_and_a_consumer_to_keep_behind_it() {
+        let source = 0x5000;
+        // VICTORYX_SPLIT_FIXES=0 (C does not count) and no A2_FIRST: no rule,
+        // as before the fixes.
+        assert_eq!(LightingOrder::new(true, false, source, false, false), None);
+        assert_eq!(LightingOrder::new(true, true, source, false, false), None);
+        // Three ways, A2_FIRST alone: B's producer in three ways is not A2.
+        assert_eq!(LightingOrder::new(true, false, source, true, false), None);
+        // The source is taken (0) in three ways: nothing to order.
+        assert_eq!(LightingOrder::new(true, false, 0, false, true), None);
+        // Two ways: no C.
+        assert_eq!(LightingOrder::new(false, false, source, true, true), None);
+        let order = LightingOrder::new(true, true, 0, true, true).unwrap();
+        assert_eq!((order.producer, order.before_b, order.before_c), (PART_A2_PHASE.addr(), true, true));
+    }
+
+    #[test]
+    fn a_worker_runs_the_producer_before_a_consumer_it_would_block_on() {
+        let source = 0x5000;
+        let c = PART_C_PHASE.addr();
+        for (four_way, producer) in [(false, source), (true, PART_A2_PHASE.addr())] {
+            let order = LightingOrder::new(true, four_way, source, false, true).unwrap();
+            // C at the head and the producer queued at slot 2: the producer goes first.
+            assert_eq!(order.worker_pick(Some(c), 0, 0, Some(2)), 2);
+            // C earned the hoist from slot 1: its producer at slot 2 takes it.
+            assert_eq!(order.worker_pick(Some(99), c, 1, Some(2)), 2);
+            // The producer is running already: C may go.
+            assert_eq!(order.worker_pick(Some(99), c, 1, None), 1);
+            // The producer is at the head: nothing moves ahead of it.
+            assert_eq!(order.worker_pick(Some(producer), c, 1, None), 0);
+            // Anything else is the weight's pick.
+            assert_eq!(order.worker_pick(Some(99), 77, 3, Some(2)), 3);
+            assert_eq!(order.worker_pick(None, 77, 0, Some(2)), 0);
+        }
+        // B is a consumer only with A2_FIRST in four ways.
+        let b = PART_B_PHASE.addr();
+        let a2_first = LightingOrder::new(true, true, source, true, true).unwrap();
+        assert_eq!(a2_first.worker_pick(Some(99), b, 1, Some(2)), 2);
+        let c_only = LightingOrder::new(true, true, source, false, true).unwrap();
+        assert_eq!(c_only.worker_pick(Some(99), b, 1, Some(2)), 1);
     }
 
     #[test]
@@ -1020,6 +1087,138 @@ mod tests {
         for (a, b) in [(1u64, 2u64), (0xDEAD_BEEF, 0x1234_5678_9ABC), (u64::MAX, 7)] {
             // SAFETY: the stub passes through (no split tier on this thread).
             assert_eq!(unsafe { vx_test_site_5120(a, b) }, a.wrapping_mul(3) ^ b);
+        }
+    }
+
+    // As `vx_test_site_5120`, for `vx_light_at_3f`, whose frame is larger
+    // and which writes `rdi` on a redirect: on the way through, rsp and every
+    // register the title keeps (here rdi, rsi, r12) come back unchanged.
+    std::arch::global_asm!(
+        "
+        .globl vx_test_site_3f
+    vx_test_site_3f:
+        push rbx
+        push rdi
+        push rsi
+        push r12
+        sub rsp, 0x28
+        mov rbx, r8
+        mov rdi, r9
+        mov r12, r9
+        mov rsi, rsp
+        jmp vx_light_at_3f
+        .globl vx_test_resume_3f
+    vx_test_resume_3f:
+        cmp rsi, rsp
+        jne 2f
+        cmp rdi, r12
+        jne 2f
+        add rsp, 0x28
+        pop r12
+        pop rsi
+        pop rdi
+        pop rbx
+        ret
+    2:
+        ud2
+        "
+    );
+
+    unsafe extern "C" {
+        fn vx_test_site_3f(a: u64, b: u64, this: u64, rdi: u64) -> u64;
+        fn vx_test_resume_3f();
+    }
+
+    #[test]
+    fn light_3f_stub_passes_through_with_stack_and_rdi_intact() {
+        LIGHT_MARKER_TARGET.store(fake_5120_callee as *const () as usize, Ordering::Release);
+        LIGHT_3F_RESUME.store(vx_test_resume_3f as *const () as usize, Ordering::Release);
+        assert_eq!(TLS_LIGHT_ROLE.with(Cell::get), 0);
+        for (a, b, this, rdi) in [(5u64, 9u64, 0x1000_0040, 0xCAFE_F00D_0000_0001), (0xDEAD_BEEF, 3, 0x7FF0_0000, 0)] {
+            // SAFETY: no split role on this thread, so the stub makes the call.
+            assert_eq!(unsafe { vx_test_site_3f(a, b, this, rdi) }, a.wrapping_mul(3) ^ b);
+        }
+    }
+
+    #[test]
+    fn a2_resumes_with_the_titles_dil_and_b_and_c_with_this() {
+        let null_cell = 0usize;
+        let mut object = vec![0u64; 0x260 / 8];
+        let cell = object.as_ptr() as usize;
+        let set = |object: &mut Vec<u64>, at_248: u64, at_8: u32| {
+            object[0x248 / 8] = at_248;
+            object[1] = u64::from(at_8);
+        };
+        // SAFETY: `null_cell` is a readable null; `cell` points to an object
+        // covering +0x250.
+        unsafe {
+            assert_eq!(read_light_a2_dil(&null_cell), 0);
+            for (at_248, at_8, dil) in [(0, 0, 0), (0x1234, 0, 0), (0, 1, 0), (0x1234, 1, 1), (u64::MAX, u32::MAX, 1)] {
+                set(&mut object, at_248, at_8);
+                assert_eq!(read_light_a2_dil(&cell), dil, "{at_248:#x} {at_8:#x}");
+            }
+            let this = 0x7FF6_1234_5670;
+            set(&mut object, 0, 0);
+            assert_eq!(split_resume_rdi(4, true, this, &cell), 0);
+            // Before the fixes (or without the checked code): `this`.
+            assert_eq!(split_resume_rdi(4, false, this, &cell), this);
+            for role in [2, 3] {
+                assert_eq!(split_resume_rdi(role, true, this, &cell), this);
+            }
+        }
+    }
+
+    #[test]
+    fn four_way_checks_cover_the_dil_code_a2_rebuilds() {
+        let load = &LIGHT_4WAY_TARGET_CHECKS[0];
+        // mov rax, [rip + disp32] reads the cell `on_light_at_3f` reads.
+        assert_eq!(load.expected[..3], [0x48, 0x8B, 0x05]);
+        let disp = i32::from_le_bytes(load.expected[3..7].try_into().unwrap());
+        assert_eq!((load.rva + 7).wrapping_add_signed(disp as isize), LIGHT_DIL_CELL);
+        // The two fields it tests are the two `read_light_a2_dil` reads.
+        assert_eq!(load.expected[10..12], [0x48, 0x02]);
+        assert_eq!(load.expected[21], 0x08);
+        for test in &LIGHT_4WAY_TARGET_CHECKS[2..] {
+            assert_eq!(test.expected, [0x40, 0x84, 0xFF], "{}", test.name);
+        }
+        // Each check fails closed on any changed byte.
+        for check in &LIGHT_4WAY_TARGET_CHECKS {
+            let mut image = check.expected.to_vec();
+            let local = [ByteCheck { rva: 0, ..*check }];
+            // SAFETY: `image` covers the whole check at offset 0.
+            assert!(unsafe { verify_byte_checks(image.as_ptr() as usize, &local) }.is_ok());
+            for i in 0..image.len() {
+                image[i] ^= 0x10;
+                // SAFETY: as above.
+                assert!(unsafe { verify_byte_checks(image.as_ptr() as usize, &local) }.is_err());
+                image[i] ^= 0x10;
+            }
+        }
+    }
+
+    #[test]
+    fn a_parts_wait_for_another_part_is_left_out_of_its_weight() {
+        // With the fixes: B's and C's waits, whatever the tier.
+        assert_eq!(blocked_part_of_run(2, true, false, false, 700, 900), 700);
+        assert_eq!(blocked_part_of_run(3, true, false, false, 700, 900), 900);
+        assert_eq!(blocked_part_of_run(3, true, true, true, 700, 900), 900);
+        for kind in [0, 1, 5] {
+            assert_eq!(blocked_part_of_run(kind, true, true, true, 700, 900), 0);
+        }
+        // Without: B's only in four ways with A2_FIRST, as before.
+        assert_eq!(blocked_part_of_run(2, false, true, true, 700, 900), 700);
+        assert_eq!(blocked_part_of_run(2, false, true, false, 700, 900), 0);
+        assert_eq!(blocked_part_of_run(2, false, false, true, 700, 900), 0);
+        assert_eq!(blocked_part_of_run(3, false, true, true, 700, 900), 0);
+    }
+
+    #[test]
+    fn split_fixes_are_on_unless_turned_off() {
+        for on in [None, Some("1"), Some(""), Some("yes"), Some("maybe")] {
+            assert!(parse_split_fixes(on), "{on:?}");
+        }
+        for off in ["0", " off ", "FALSE", "No"] {
+            assert!(!parse_split_fixes(Some(off)), "{off:?}");
         }
     }
 
@@ -1648,6 +1847,32 @@ const LIGHT_3WAY_TARGET_CHECKS: [ByteCheck; 1] = [
     ByteCheck { name: "lighting 0x63ab target", rva: 0x015B_63AB, expected: &[0x49, 0x8B, 0x4D, 0x00, 0xBA, 0x01, 0x00, 0x00, 0x00] },
 ];
 
+/// The cell holding the object Part A1's `dil` predicate is read from.
+const LIGHT_DIL_CELL: usize = 0x08FD_C570;
+/// The code Part A2 skips and `on_light_at_3f` stands in for
+/// (`VICTORYX_SPLIT_FIXES`): A1 computes `dil` at 0x15b4dd8..0x15b4e0c, and
+/// A2 tests it three times before 0x15b59ed sets `rdi` to `this` again.
+/// Checked before the 4-way tier goes in, so the predicate it rebuilds is
+/// the one the title computes.
+const LIGHT_4WAY_TARGET_CHECKS: [ByteCheck; 5] = [
+    // mov rax, [rip + 0x7a27791] (the cell) / cmp qword [rax + 0x248], 0 /
+    // setne dil / cmp dword [rax + 8], 0 / setne sil
+    ByteCheck {
+        name: "lighting dil load",
+        rva: 0x015B_4DD8,
+        expected: &[
+            0x48, 0x8B, 0x05, 0x91, 0x77, 0xA2, 0x07, 0x48, 0x83, 0xB8, 0x48, 0x02, 0x00, 0x00, 0x00, 0x40, 0x0F, 0x95, 0xC7, 0x83,
+            0x78, 0x08, 0x00, 0x40, 0x0F, 0x95, 0xC6,
+        ],
+    },
+    // and dil, sil
+    ByteCheck { name: "lighting dil and", rva: 0x015B_4E09, expected: &[0x40, 0x20, 0xF7] },
+    // test dil, dil (three times in A2)
+    ByteCheck { name: "lighting dil test 1", rva: 0x015B_57E8, expected: &[0x40, 0x84, 0xFF] },
+    ByteCheck { name: "lighting dil test 2", rva: 0x015B_5875, expected: &[0x40, 0x84, 0xFF] },
+    ByteCheck { name: "lighting dil test 3", rva: 0x015B_59EA, expected: &[0x40, 0x84, 0xFF] },
+];
+
 const SITE_P11_58: CallSitePatch = CallSitePatch { name: "p11_at_58", rva: 0x0125_8B62, expected: [0xE8, 0xE9, 0x0E, 0x11, 0xFF] };
 const SITE_P11_6D: CallSitePatch = CallSitePatch { name: "p11_at_6d", rva: 0x0125_90BA, expected: [0xE8, 0x91, 0x09, 0x11, 0xFF] };
 const P11_TARGET_CHECKS: [ByteCheck; 3] = [
@@ -1770,13 +1995,92 @@ fn a2_first_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("VICTORYX_SUBRENDER_A2_FIRST").as_deref() == Ok("1"))
 }
 
-fn order_lighting_producer(tasks: &mut [usize], a2: usize, b: usize) {
-    let a2_at = tasks.iter().position(|&task| task == a2);
-    let b_at = tasks.iter().position(|&task| task == b);
-    if let (Some(a2_at), Some(b_at)) = (a2_at, b_at)
-        && b_at < a2_at
-    {
-        tasks.swap(b_at, a2_at);
+/// Which lighting part a worker must start before which while the split
+/// runs. A consumer that starts before its producer only blocks its worker
+/// on the condvar; with few free workers the producer then queues behind it
+/// and the frame's lighting stretches. The producer is Part A's exact
+/// instance in three ways (until a worker takes it) and Part A2 in four.
+/// Part C waits for it (`VICTORYX_LIGHTING_3WAY_SYNC`, `past46` and later)
+/// whenever `VICTORYX_SPLIT_FIXES` is on; Part B only with
+/// `VICTORYX_SUBRENDER_A2_FIRST=1`, the one rule there was before.
+///
+/// Ported from skuza-oss/vodka 6fe66ca and f202b48 (GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LightingOrder {
+    producer: usize,
+    before_b: bool,
+    before_c: bool,
+}
+
+impl LightingOrder {
+    /// The rule for the frame now queued, if any.
+    fn current(split_3way: bool, split_4way: bool) -> Option<Self> {
+        // A2 is a static phase: once it has finished it cannot be queued,
+        // and there is nothing left to keep ahead of.
+        if split_4way && LIGHT_IN_FLIGHT.load(Ordering::Acquire) & LIGHT_PART_A2 == 0 {
+            return None;
+        }
+        let c_waits = split_fixes_enabled() && lighting_3way_sync() != ThreeWaySync::None;
+        Self::new(split_3way, split_4way, LIGHT_SRC_PHASE.load(Ordering::Acquire), a2_first_enabled(), c_waits)
+    }
+
+    fn new(split_3way: bool, split_4way: bool, source: usize, a2_first: bool, c_waits: bool) -> Option<Self> {
+        let producer = if split_4way { PART_A2_PHASE.addr() } else { source };
+        let before_b = split_4way && a2_first;
+        let before_c = split_3way && c_waits;
+        (producer != 0 && (before_b || before_c)).then_some(Self { producer, before_b, before_c })
+    }
+
+    fn is_consumer(&self, phase: usize) -> bool {
+        (self.before_b && phase == PART_B_PHASE.addr()) || (self.before_c && phase == PART_C_PHASE.addr())
+    }
+
+    /// After the wave is ordered by weight: every ready consumer that ended
+    /// up ahead of the ready producer trades places with it. `ready` gives
+    /// `(task, phase)` of the wave's ready tasks.
+    fn order_wave(&self, out: &mut [usize], ready: impl Iterator<Item = (usize, usize)>) {
+        let (mut producer, mut consumers) = (None, [None; 2]);
+        for (task, phase) in ready {
+            if phase == self.producer {
+                producer = Some(task);
+            } else if self.before_b && phase == PART_B_PHASE.addr() {
+                consumers[0] = Some(task);
+            } else if self.before_c && phase == PART_C_PHASE.addr() {
+                consumers[1] = Some(task);
+            }
+        }
+        let Some(producer) = producer else {
+            return;
+        };
+        for consumer in consumers.into_iter().flatten() {
+            let producer_at = out.iter().position(|&task| task == producer);
+            let consumer_at = out.iter().position(|&task| task == consumer);
+            if let (Some(p), Some(c)) = (producer_at, consumer_at)
+                && c < p
+            {
+                out.swap(c, p);
+            }
+        }
+    }
+
+    /// A worker with a hoist credit: the queue slot to move to the head
+    /// (0 for none), given the weight-based pick `pick` and its phase, the
+    /// head's phase if it is ready, and the producer's slot if it is queued.
+    /// A consumer's weight may earn the hoist, but its ready producer takes
+    /// that slot even when it weighs less.
+    fn worker_pick(&self, ready_head: Option<usize>, pick_phase: usize, pick: usize, producer_at: Option<usize>) -> usize {
+        if let Some(at) = producer_at
+            && ready_head.is_some_and(|phase| self.is_consumer(phase))
+        {
+            return at;
+        }
+        if pick != 0 && self.is_consumer(pick_phase) {
+            if ready_head == Some(self.producer) {
+                return 0;
+            }
+            return producer_at.unwrap_or(pick);
+        }
+        pick
     }
 }
 
@@ -1934,6 +2238,24 @@ fn lpt_schedule_wave(tasks: &[(usize, u32, u8)], mode: LptMode, limit: usize, ou
 thread_local! {
     static TLS_DYN_HOISTED: Cell<bool> = const { Cell::new(false) };
     static TLS_B_BLOCKED_US: Cell<u64> = const { Cell::new(0) };
+    /// Part C's time on the condvar this run, as `TLS_B_BLOCKED_US` is B's.
+    static TLS_C_BLOCKED_US: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The part of a lighting part's run spent waiting for another part,
+/// which is not its work. Its weight (the EMA the scheduler hoists by) left
+/// with the wait in would make a waiting B or C look heavier than its
+/// producer, hoist it ahead, and so make it wait longer: a convoy that feeds
+/// itself. Before `VICTORYX_SPLIT_FIXES`, only B's wait in four ways with
+/// `VICTORYX_SUBRENDER_A2_FIRST=1` was left out.
+///
+/// After skuza-oss/vodka 6fe66ca (GPL-3.0-or-later).
+fn blocked_part_of_run(light_kind: u8, fixes: bool, four_way: bool, a2_first: bool, b_us: u64, c_us: u64) -> u64 {
+    match light_kind {
+        2 if fixes || (four_way && a2_first) => b_us,
+        3 if fixes => c_us,
+        _ => 0,
+    }
 }
 
 fn lpt_dynamic_pop_enabled() -> bool {
@@ -2170,8 +2492,12 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
         SEGMENT_BOUND.store(0, Ordering::Relaxed);
     }
 
+    let order = LightingOrder::current(
+        SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+        SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+    );
     let mode = lpt_mode();
-    if mode != LptMode::Off && (room > 0 || a2_first_enabled()) {
+    if mode != LptMode::Off && (room > 0 || order.is_some()) {
         // SAFETY: we exclusively hold `queue_mutex` and workers have not yet been woken.
         unsafe {
             let ring = (base + 0x9C3_BA30) as *mut usize;
@@ -2268,23 +2594,14 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let mut out: [usize; 128] = [0; 128];
                 let initial = lpt_schedule_wave(&tasks[..count], mode, limit, &mut out[..count]);
 
-                if a2_first_enabled() && split_4way {
-                    let mut a2 = None;
-                    let mut b = None;
-                    for &(task, weight, _) in &tasks[..count] {
-                        if weight == 0 {
-                            continue;
-                        }
-                        let phase = (task as *const usize).read();
-                        if phase == PART_A2_PHASE.addr() {
-                            a2 = Some(task);
-                        } else if phase == PART_B_PHASE.addr() {
-                            b = Some(task);
-                        }
-                    }
-                    if let (Some(a2), Some(b)) = (a2, b) {
-                        order_lighting_producer(&mut out[..count], a2, b);
-                    }
+                if let Some(order) = order {
+                    // Weight 0: not ready (or no task), so neither a producer
+                    // nor a consumer this wave can start.
+                    let ready = tasks[..count]
+                        .iter()
+                        .filter(|&&(_, weight, _)| weight != 0)
+                        .map(|&(task, _, _)| (task, (task as *const usize).read()));
+                    order.order_wave(&mut out[..count], ready);
                 }
                 grant_initial_credits(&ACTIVE_DYN_HOISTED, &INITIAL_HOISTS, initial as u32, credit_tracking);
 
@@ -2399,15 +2716,18 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         // The head runs next either way: its real readiness decides whether
         // it is skipped, not whether it could itself have been hoisted.
         let (head_ready, _, head_w) = lpt_eval_phase(head_phase, base, use_ema, fast, allow_dep);
-        let favor_a2 = a2_first_enabled() && SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
-        let a2 = PART_A2_PHASE.addr();
-        let b = PART_B_PHASE.addr();
+        let order = LightingOrder::current(
+            SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+            SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+        );
         let write_idx = ((base + 0x9C3_BE48) as *const u32).read_volatile() as u64 & 127;
         let stamp = (revision / EMA_WRITE_DONE) << 7 | write_idx;
         let stable_bound = fast && revision.is_multiple_of(EMA_WRITE_DONE) && stamp < (1 << 34);
+        // A bound says only that nothing behind the head outweighs it; a
+        // producer may still have to go ahead of a consumer, so scan then.
         if stable_bound
             && head_ready
-            && !favor_a2
+            && order.is_none()
             && let Some(bound) = segment_prefix_bound(SEGMENT_BOUND.load(Ordering::Relaxed), stamp, slot0)
             && (bound < DYN_HEAVY_US || bound <= head_w)
             && revision == WEIGHT_REVISION.load(Ordering::Acquire)
@@ -2419,7 +2739,8 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         let mut best_w = 0u32;
         let mut bound = 0u32;
         let mut segment_end = (slot0 + count) & 127;
-        let (mut a2_pick, mut b_pick) = (None, None);
+        let mut best_phase = 0usize;
+        let mut producer_at = None;
         for j in 1..count {
             let ptr = ring.add((read_idx + 1 + j) & 127).read();
             if ptr == 0 {
@@ -2430,17 +2751,13 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             let (_, hoistable, w) = lpt_eval_phase(phase, base, use_ema, fast, allow_dep);
             bound = bound.max(w);
             if hoistable {
-                if favor_a2 {
-                    if phase == a2 {
-                        a2_pick = Some((j, w));
-                    }
-                    if phase == b {
-                        b_pick = Some(j);
-                    }
+                if order.is_some_and(|order| phase == order.producer) {
+                    producer_at = Some(j);
                 }
                 if w > best_w {
                     best_w = w;
                     best_j = j;
+                    best_phase = phase;
                 }
             }
         }
@@ -2453,21 +2770,15 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             SEGMENT_BOUND.store(packed, Ordering::Relaxed);
         }
 
-        let mut prioritize_producer = false;
-        if let Some((a2_j, a2_w)) = a2_pick {
-            prioritize_producer = head_ready && head_phase == b;
-            if prioritize_producer || b_pick == Some(best_j) {
-                best_j = a2_j;
-                if prioritize_producer {
-                    best_w = a2_w;
-                }
-            }
-        } else if favor_a2 && head_ready && head_phase == a2 && b_pick == Some(best_j) {
-            return res;
+        // A ready head is passed over only for a task that is heavy and
+        // heavier than it; an unready head for the heaviest ready task.
+        if head_ready && (best_w < DYN_HEAVY_US || best_w <= head_w) {
+            best_j = 0;
         }
-        let should_hoist = best_j > 0
-            && (prioritize_producer || !head_ready || (best_w >= DYN_HEAVY_US && best_w > head_w));
-        if should_hoist {
+        if let Some(order) = order {
+            best_j = order.worker_pick(head_ready.then_some(head_phase), best_phase, best_j, producer_at);
+        }
+        if best_j > 0 {
             let best_ptr = ring.add((read_idx + 1 + best_j) & 127).read();
             // Rotate ring[0..=best_j] right by 1 so all remaining tasks preserve exact FIFO order.
             for k in (1..=best_j).rev() {
@@ -2546,6 +2857,20 @@ fn lighting_boost_enabled() -> bool {
             Some("0" | "false" | "off" | "no")
         )
     })
+}
+
+/// `VICTORYX_SPLIT_FIXES`, on unless `0`/`off`/`false`/`no`: the split
+/// lighting and phase 11 parts give the title what it has when the phase
+/// runs whole on one thread, as on the console (each fix says what). Off
+/// keeps the split as it was before them, for an A/B; the sync default
+/// (`VICTORYX_LIGHTING_3WAY_SYNC`) is not part of it.
+fn parse_split_fixes(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
+}
+
+fn split_fixes_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_split_fixes(std::env::var("VICTORYX_SPLIT_FIXES").ok().as_deref()))
 }
 
 fn lighting_split_enabled() -> bool {
@@ -2955,20 +3280,22 @@ fn light_wait_past_46() {
         return;
     }
     let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
-    let prof = lighting_prof_enabled();
-    let time_wait = prof || a2_first_enabled();
-    let start = time_wait.then(light_prof_now_us);
+    let start = light_prof_now_us();
     let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
     while g.0 == my_epoch && !g.1 {
         g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
     }
     drop(g);
-    if let Some(start) = start {
-        let elapsed = light_prof_now_us().saturating_sub(start);
-        TLS_B_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
-        if prof {
-            LIGHT_PROF_B_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
-        }
+    note_blocked(&TLS_B_BLOCKED_US, &LIGHT_PROF_B_WAIT_US, start);
+}
+
+/// Adds the time since `start` (a blocking wait) to this part's blocked
+/// time, and to the profiler's sum with `VICTORYX_LIGHTING_PROF=1`.
+fn note_blocked(tls: &'static std::thread::LocalKey<Cell<u64>>, prof: &AtomicU64, start: u64) {
+    let elapsed = light_prof_now_us().saturating_sub(start);
+    tls.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
+    if lighting_prof_enabled() {
+        prof.fetch_add(elapsed, Ordering::Relaxed);
     }
 }
 
@@ -2976,13 +3303,13 @@ fn light_wait_part_c() {
     // `None` never gets here: it turns three ways off (`allow_three_way`).
     // Should a Part C run anyway, it waits as for `Past46`, never not at all.
     let mode = lighting_3way_sync();
-    let t0 = if lighting_prof_enabled() { light_prof_now_us() } else { 0 };
     let ready_fast = || match mode {
         ThreeWaySync::None | ThreeWaySync::Past46 => PAST_46_FAST.load(Ordering::Acquire),
         ThreeWaySync::Past47 => PAST_47_FAST.load(Ordering::Acquire),
         ThreeWaySync::Full => PART_A_DONE_FAST.load(Ordering::Acquire) && PART_B_DONE_FAST.load(Ordering::Acquire),
     };
     if !ready_fast() {
+        let start = light_prof_now_us();
         let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
         let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
         while g.0 == my_epoch
@@ -2994,9 +3321,8 @@ fn light_wait_part_c() {
         {
             g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
         }
-    }
-    if t0 != 0 {
-        LIGHT_PROF_C_WAIT_US.fetch_add(light_prof_now_us().saturating_sub(t0), Ordering::Relaxed);
+        drop(g);
+        note_blocked(&TLS_C_BLOCKED_US, &LIGHT_PROF_C_WAIT_US, start);
     }
 }
 
@@ -3004,16 +3330,15 @@ fn light_wait_at_4e(role: u8) {
     if role != 2 {
         return;
     }
-    let t0 = if lighting_prof_enabled() { light_prof_now_us() } else { 0 };
     if !PART_A_DONE_FAST.load(Ordering::Acquire) {
+        let start = light_prof_now_us();
         let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
         let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
         while g.0 == my_epoch && !g.3 {
             g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
         }
-    }
-    if t0 != 0 {
-        LIGHT_PROF_B_WAIT_US.fetch_add(light_prof_now_us().saturating_sub(t0), Ordering::Relaxed);
+        drop(g);
+        note_blocked(&TLS_B_BLOCKED_US, &LIGHT_PROF_B_WAIT_US, start);
     }
 }
 
@@ -3350,15 +3675,70 @@ unsafe fn bind_static_cbv(base: usize, gctx: usize, id_rva: usize, cbv_rva: usiz
     }
 }
 
+/// Whether Part A2 resumes with the title's own `dil` (`VICTORYX_SPLIT_FIXES`,
+/// set once `LIGHT_4WAY_TARGET_CHECKS` passed and the 4-way tier went in).
+static A2_DIL_EXACT: AtomicBool = AtomicBool::new(false);
+
+/// Part A1's predicate at 0x15b4dd8..0x15b4e0c, which Part A2 tests:
+/// `dil = [p + 0x248] != 0 && [p + 8] != 0` for `p = [cell]`, 0 when `p` is
+/// null. Part A2 starts after it, on another thread, so it is computed again
+/// there. Before, A2 resumed with `rdi = this`, whose low byte is not the
+/// predicate, so A2 ran or skipped the three blocks it guards as the title
+/// would not have.
+///
+/// Ported from skuza-oss/vodka 6fe66ca (GPL-3.0-or-later).
+///
+/// # Safety
+/// `cell` is readable, and a non-null pointer in it covers `+0x250`.
+unsafe fn read_light_a2_dil(cell: *const usize) -> usize {
+    // SAFETY: per the contract.
+    unsafe {
+        let p = cell.read();
+        if p == 0 {
+            return 0;
+        }
+        let a = ((p + 0x248) as *const u64).read() != 0;
+        let b = ((p + 0x8) as *const u32).read() != 0;
+        usize::from(a && b)
+    }
+}
+
+/// What `rdi` holds where a split part resumes the title: Part A2 the
+/// predicate A1 left in `dil` (when `exact`), the others `this` (B and C
+/// resume past 0x15b59ed, which sets `rdi = rbx`).
+///
+/// # Safety
+/// As [`read_light_a2_dil`] when `role == 4 && exact`.
+unsafe fn split_resume_rdi(role: u8, exact: bool, this_ptr: usize, dil_cell: *const usize) -> usize {
+    if role == 4 && exact {
+        // SAFETY: per the contract.
+        unsafe { read_light_a2_dil(dil_cell) }
+    } else {
+        this_ptr
+    }
+}
+
 /// Called by `vx_light_at_3f` (`0x15b4b71`). For Part A2 (`role == 4`),
 /// Part B (`role == 2`), or Part C (`role == 3`), binds the pure per-thread
-/// `gctx` deferred lighting globals (zero draws) and returns the target jump address.
-extern "C" fn on_light_at_3f() -> usize {
+/// `gctx` deferred lighting globals (zero draws), writes the `rdi` the part
+/// resumes with to `out_rdi` ([`split_resume_rdi`]; `this_ptr` is the
+/// title's `rbx`) and returns the target jump address.
+extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
     let role = TLS_LIGHT_ROLE.with(Cell::get);
     if role != 2 && role != 3 && role != 4 {
         return 0;
     }
     let base = LPT_BASE.load(Ordering::Relaxed);
+    // SAFETY: `out_rdi` is the stub's own stack slot; the cell is in the
+    // mapped image, its code checked with `LIGHT_4WAY_TARGET_CHECKS`.
+    unsafe {
+        out_rdi.write(split_resume_rdi(
+            role,
+            A2_DIL_EXACT.load(Ordering::Relaxed),
+            this_ptr,
+            (base + LIGHT_DIL_CELL) as *const usize,
+        ));
+    }
     // SAFETY: called on Part A2/B/C's subrender worker after Prolog initialized TLS
     // and `gctx`; these helpers are verified pure per-thread `gctx` bindings
     // with zero draws and zero shared global writes.
@@ -3561,6 +3941,10 @@ unsafe extern "C" {
 //
 // Stack: the title's call site has rsp 16-aligned; four pushes keep it so,
 // and `sub rsp, 0x60` reserves the 32-byte shadow space plus xmm0..xmm3.
+// `vx_light_at_3f` takes 0x70: one more 16-byte row, whose first quadword
+// is the slot its helper writes the resumed part's `rdi` to (it starts as
+// the title's `rdi`; the helper gets `rbx`, the phase's `this`). `rdi` is
+// only set from it on a redirect, where the title expects its own value.
 std::arch::global_asm!(
     "
     .globl vx_light_at_3f
@@ -3569,17 +3953,21 @@ vx_light_at_3f:
     push rdx
     push r8
     push r9
-    sub rsp, 0x60
+    sub rsp, 0x70
     movups [rsp + 0x20], xmm0
     movups [rsp + 0x30], xmm1
     movups [rsp + 0x40], xmm2
     movups [rsp + 0x50], xmm3
+    mov [rsp + 0x60], rdi
+    mov rcx, rbx
+    lea rdx, [rsp + 0x60]
     call {on_3f}
     movups xmm0, [rsp + 0x20]
     movups xmm1, [rsp + 0x30]
     movups xmm2, [rsp + 0x40]
     movups xmm3, [rsp + 0x50]
-    add rsp, 0x60
+    mov r10, [rsp + 0x60]
+    add rsp, 0x70
     pop r9
     pop r8
     pop rdx
@@ -3589,7 +3977,7 @@ vx_light_at_3f:
     call qword ptr [rip + {marker_target}]
     jmp qword ptr [rip + {resume_3f}]
 1:
-    mov rdi, rbx
+    mov rdi, r10
     jmp rax
 
     .globl vx_light_at_5120
@@ -3957,6 +4345,8 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
 
     if light_kind == 2 {
         TLS_B_BLOCKED_US.with(|wait| wait.set(0));
+    } else if light_kind == 3 {
+        TLS_C_BLOCKED_US.with(|wait| wait.set(0));
     }
 
     // SAFETY: `base + 0x43c4370` is `subrender_exec_task`.
@@ -3967,11 +4357,15 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     if track_ema
         && let Some(slot) = ema_slot
     {
-        let elapsed = if is_4way && light_kind == 2 && a2_first_enabled() {
-            dt.saturating_sub(TLS_B_BLOCKED_US.with(Cell::get))
-        } else {
-            dt
-        };
+        let blocked = blocked_part_of_run(
+            light_kind,
+            split_fixes_enabled(),
+            is_4way,
+            a2_first_enabled(),
+            TLS_B_BLOCKED_US.with(Cell::get),
+            TLS_C_BLOCKED_US.with(Cell::get),
+        );
+        let elapsed = dt.saturating_sub(blocked);
         lpt_ema_update(slot, elapsed.min(u64::from(u32::MAX)) as u32);
     }
 
@@ -4194,8 +4588,17 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                         }
                     }
                     if three_way_ok && lighting_split_4way_enabled() {
-                        match install_sites(base, &[(SITE_LIGHT_5120, jump(vx_light_at_5120 as *const () as usize))]) {
+                        // With the fixes, A2 rebuilds A1's `dil`: the code it
+                        // copies must be the title's, or no 4-way at all.
+                        let exact_dil = split_fixes_enabled();
+                        let checked =
+                            if exact_dil { verify_byte_checks(base, &LIGHT_4WAY_TARGET_CHECKS) } else { Ok(()) };
+                        let four_way = checked.and_then(|()| {
+                            install_sites(base, &[(SITE_LIGHT_5120, jump(vx_light_at_5120 as *const () as usize))])
+                        });
+                        match four_way {
                             Ok(()) => {
+                                A2_DIL_EXACT.store(exact_dil, Ordering::Release);
                                 SPLIT_4WAY_INSTALLED.store(true, Ordering::Release);
                                 four_way_ok = true;
                             }
@@ -4203,8 +4606,9 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                         }
                     }
                     tracing::info!(
-                        "lighting split: installed (3-way={three_way_ok} 4-way={four_way_ok} sync={:?}: A1=0x3e..0x15b511b, A2=0x15b5120..0x48, B=0x49..0x4b, C=0x15b63ab..0x53)",
+                        "lighting split: installed (3-way={three_way_ok} 4-way={four_way_ok} sync={:?} fixes={}: A1=0x3e..0x15b511b, A2=0x15b5120..0x48, B=0x49..0x4b, C=0x15b63ab..0x53)",
                         lighting_3way_sync(),
+                        split_fixes_enabled(),
                     );
                 }
                 Err(e) => tracing::warn!("lighting split: not placed, falling back to unsplit: {e}"),

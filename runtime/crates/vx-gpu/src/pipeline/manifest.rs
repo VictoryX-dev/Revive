@@ -227,6 +227,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_LIGHTING_SPLIT_3WAY",
     "VICTORYX_LIGHTING_SPLIT_4WAY",
     "VICTORYX_LIGHTING_3WAY_SYNC",
+    "VICTORYX_SPLIT_FIXES",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

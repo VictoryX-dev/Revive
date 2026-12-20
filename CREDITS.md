@@ -172,6 +172,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
     larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
   - The lighting split's Part C waits until Part A has passed marker 0x46 unless told
     otherwise, and a request for no wait turns the 3-way and 4-way splits off (6fe66ca).
+  - The split lighting's Part A2 resuming with Part A1's own `dil` predicate, a worker starting
+    the producer part before a part that waits for it, and a part's wait left out of its
+    scheduling weight (6fe66ca, f202b48), as `VICTORYX_SPLIT_FIXES`.
 
 ## Fixes from larp-more-better
 
