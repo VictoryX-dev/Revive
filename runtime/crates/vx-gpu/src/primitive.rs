@@ -152,3 +152,204 @@ fn f32_to_half(v: f32) -> u16 {
     let half = (exp as u32) << 10;
     sign | (half + ((man + 0x1000) >> 13)) as u16
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f32_bytes(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn f32s(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect()
+    }
+
+    #[test]
+    fn expand_rects_writes_two_triangles_and_computes_the_fourth_vertex() {
+        // Two rectangles, 3 F32 positions per vertex.
+        let mut src = Vec::new();
+        src.extend(f32_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 10.0, 20.0, 30.0]));
+        src.extend(f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]));
+        let mut dst = vec![0xAAu8; 12 * 12 + 4];
+        expand_rects(&src, &mut dst, 12, &[(0, 6)]);
+        let out: Vec<f32> = f32s(&dst[..12 * 12]);
+        assert_eq!(
+            out,
+            vec![
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 10.0, 20.0, 30.0, 1.0, 2.0, 3.0, 10.0, 20.0, 30.0,
+                7.0, 17.0, 27.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                1.0, 0.0, -1.0, 1.0, 0.0,
+            ]
+        );
+        assert_eq!(&dst[12 * 12..], &[0xAA; 4]);
+    }
+
+    #[test]
+    fn expand_rects_leaves_extra_vertices_and_unknown_components() {
+        let stride = 24;
+        let mut src = vec![0u8; 3 * stride];
+        // F32 x at offset 8, plus an unknown format at 0 and a leading field.
+        for (i, v) in src.chunks_exact_mut(stride).enumerate() {
+            v[..4].copy_from_slice(&(100 + i as u32).to_le_bytes());
+            v[8..12].copy_from_slice(&(i as f32 + 1.0).to_le_bytes());
+        }
+        let mut dst = vec![0xEEu8; 6 * stride + 8];
+        expand_rects(&src, &mut dst, stride, &[(0, 999), (8, 41)]);
+        let first = &dst[..stride];
+        let fourth = &dst[5 * stride..6 * stride];
+        // The unknown format at offset 0 keeps the first vertex's bytes.
+        assert_eq!(&fourth[..4], &first[..4]);
+        // 1 + 3 - 2 = 2.
+        assert_eq!(f32::from_le_bytes(fourth[8..12].try_into().unwrap()), 2.0);
+        assert_eq!(&fourth[12..], &first[12..]);
+        assert_eq!(&dst[6 * stride..], &[0xEE; 8]);
+    }
+
+    #[test]
+    fn expand_rects_reads_and_clamps_half_and_unorm_kinds() {
+        // F16 x2 at offset 0.
+        let mut src = vec![0u8; 3 * 8];
+        for (i, v) in src.chunks_exact_mut(8).enumerate() {
+            let h = [0x3C00u16, 0x3800, 0x4000][i]; // 1.0, 0.5, 2.0
+            v[..2].copy_from_slice(&h.to_le_bytes());
+        }
+        let mut dst = vec![0u8; 6 * 8];
+        expand_rects(&src, &mut dst, 8, &[(0, 34)]);
+        let fourth = &dst[5 * 8..];
+        assert_eq!(fourth[..2], 0x4100u16.to_le_bytes()); // 2.5
+        assert_eq!(&fourth[2..], &dst[..8][2..]);
+
+        // Unorm8 x4 at offset 0: 0 + 255 - 64 = 191.
+        let mut src = vec![0u8; 3 * 4];
+        src[..4].copy_from_slice(&[0, 0, 0, 0]);
+        src[4..8].copy_from_slice(&[64, 0, 0, 0]);
+        src[8..12].copy_from_slice(&[255, 255, 255, 255]);
+        let mut dst = vec![0u8; 6 * 4];
+        expand_rects(&src, &mut dst, 4, &[(0, 28)]);
+        assert_eq!(&dst[20..24], &[191, 255, 255, 255]);
+
+        // Unorm16 x2 at offset 0: 0 + 0xFFFF - 0 -> 1.0 (clamped from 1.0), and overflow clamps.
+        let mut src = vec![0u8; 3 * 4];
+        src[0..2].copy_from_slice(&0x8000u16.to_le_bytes());
+        src[2..4].copy_from_slice(&0x8000u16.to_le_bytes());
+        src[4..6].copy_from_slice(&0x0000u16.to_le_bytes());
+        src[6..8].copy_from_slice(&0x0000u16.to_le_bytes());
+        src[8..10].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        src[10..12].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        let mut dst = vec![0u8; 6 * 4];
+        expand_rects(&src, &mut dst, 4, &[(0, 35)]);
+        let got: Vec<u16> = dst[20..24]
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        assert_eq!(got, vec![0xFFFF, 0xFFFF]);
+    }
+
+    #[test]
+    fn expand_rects_stops_components_at_the_vertex_end() {
+        // One F32 component of a 4-component format fits before stride 12.
+        let mut src = Vec::new();
+        src.extend(f32_bytes(&[0.0, 0.0, 9.0]));
+        src.extend(f32_bytes(&[0.0, 0.0, 8.0]));
+        src.extend(f32_bytes(&[0.0, 0.0, 20.0]));
+        let mut dst = vec![0u8; 6 * 12];
+        expand_rects(&src, &mut dst, 12, &[(8, 2)]);
+        let fourth = &dst[5 * 12..];
+        assert_eq!(f32s(&fourth[8..12]), vec![21.0]);
+        assert_eq!(&fourth[..8], &dst[..8]);
+
+        // An element at or past stride writes nothing.
+        let mut dst = vec![0u8; 6 * 12];
+        expand_rects(&src, &mut dst, 12, &[(12, 2), (16, 6)]);
+        assert_eq!(&dst[5 * 12..], &dst[..12]);
+
+        // Short input or output leaves room for whole rectangles only.
+        let mut dst = vec![0x77u8; 6 * 12];
+        expand_rects(&src[..13], &mut dst, 12, &[(0, 6)]);
+        assert_eq!(dst, vec![0x77u8; 72]);
+        let mut dst = vec![0x77u8; 5 * 12];
+        expand_rects(&src, &mut dst, 12, &[(0, 6)]);
+        assert_eq!(dst, vec![0x77u8; 60]);
+        let mut dst = vec![0x77u8; 6 * 12];
+        expand_rects(&src, &mut dst, 12, &[]);
+        assert_eq!(&dst[5 * 12..], &dst[..12]);
+    }
+
+    #[test]
+    fn component_table_and_kind_widths() {
+        let table = [
+            (2, 4, 4),
+            (6, 3, 4),
+            (16, 2, 4),
+            (41, 1, 4),
+            (10, 4, 2),
+            (34, 2, 2),
+            (54, 1, 2),
+            (11, 4, 2),
+            (35, 2, 2),
+            (28, 4, 1),
+            (29, 4, 1),
+            (87, 4, 1),
+            (91, 4, 1),
+        ];
+        for (format, count, bytes) in table {
+            let (n, kind) = components(format).expect("known format");
+            assert_eq!((n, kind.bytes()), (count, bytes), "format {format}");
+        }
+        for format in [
+            0, 1, 3, 4, 5, 7, 8, 9, 12, 13, 14, 15, 17, 40, 42, 55, 86, 92, 255,
+        ] {
+            assert!(components(format).is_none(), "format {format}");
+        }
+        let f = f32_bytes(&[1.5, -2.0]);
+        assert_eq!(Kind::F32.read(&f, 0), 1.5);
+        assert_eq!(Kind::F32.read(&f, 1), -2.0);
+        let mut out = [0u8; 8];
+        Kind::F32.write(&mut out, 1, 0.25);
+        assert_eq!(f32::from_le_bytes(out[4..8].try_into().unwrap()), 0.25);
+        assert_eq!(Kind::Unorm8.read(&[0, 51, 255], 1), 51.0 / 255.0);
+        assert_eq!(Kind::Unorm16.read(&[255, 255], 0), 1.0);
+    }
+
+    #[test]
+    fn half_conversions_cover_normals_subnormals_and_rounding() {
+        assert_eq!(half_to_f32(0x0000).to_bits(), 0.0f32.to_bits());
+        assert_eq!(half_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(half_to_f32(0x3C00), 1.0);
+        assert_eq!(half_to_f32(0xB800), -0.5);
+        assert_eq!(half_to_f32(0x0400), 2f32.powi(-14));
+        assert_eq!(half_to_f32(0x7BFF), 65504.0);
+        assert_eq!(half_to_f32(0x0001), 2f32.powi(-24));
+        assert_eq!(half_to_f32(0x83FF), -1023.0 * 2f32.powi(-24));
+        assert_eq!(half_to_f32(0x7C00), f32::INFINITY);
+        assert_eq!(half_to_f32(0xFC00), f32::NEG_INFINITY);
+        let nan = half_to_f32(0x7E00);
+        assert!(nan.is_nan());
+        assert_eq!(nan.to_bits(), 0x7FC0_0000);
+
+        assert_eq!(f32_to_half(0.0), 0x0000);
+        assert_eq!(f32_to_half(-0.0), 0x8000);
+        assert_eq!(f32_to_half(1.0), 0x3C00);
+        assert_eq!(f32_to_half(-0.5), 0xB800);
+        assert_eq!(f32_to_half(65504.0), 0x7BFF);
+        assert_eq!(f32_to_half(65520.0), 0x7C00);
+        assert_eq!(f32_to_half(f32::INFINITY), 0x7C00);
+        assert_eq!(f32_to_half(f32::NEG_INFINITY), 0xFC00);
+        assert_eq!(f32_to_half(2f32.powi(-14)), 0x0400);
+        // Normal halfway values round up (man + 0x1000); subnormals round to even.
+        assert_eq!(f32_to_half(f32::from_bits(0x3F80_1000)), 0x3C01);
+        assert_eq!(f32_to_half(f32::from_bits(0x3F80_3000)), 0x3C02);
+        // Subnormals round to even too; below half the smallest subnormal is zero.
+        assert_eq!(f32_to_half(2f32.powi(-24)), 0x0001);
+        assert_eq!(f32_to_half(1.5 * 2f32.powi(-24)), 0x0002);
+        assert_eq!(f32_to_half(2.5 * 2f32.powi(-24)), 0x0002);
+        assert_eq!(f32_to_half(1023.0 * 2f32.powi(-24)), 0x03FF);
+        assert_eq!(f32_to_half(2f32.powi(-25)), 0x0000);
+        assert_eq!(f32_to_half(-2f32.powi(-25)), 0x8000);
+        assert_eq!(f32_to_half(-1.5 * 2f32.powi(-24)), 0x8002);
+    }
+}
