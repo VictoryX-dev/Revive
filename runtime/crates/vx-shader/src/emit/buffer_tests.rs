@@ -357,6 +357,67 @@ pub(super) mod gpu {
         }
     }
 
+    /// The record of what each table entry's list word is taken as
+    /// ([`super::super::take_last_heap_kinds`]), which the differential GPU test binds by: a
+    /// raw store and a typed store through a descriptor the code picks from table 1 at an
+    /// offset it computes (`s3`, so every entry of the table, and no promotion to a root view
+    /// of its own), each with its handle's props; nothing for the fixture's own store at
+    /// entry 0, which goes through a promoted view, nor for a descriptor picked from the view
+    /// heap itself; and nothing left after a take.
+    #[test]
+    fn heap_kinds_name_the_handles_made_of_each_list_word() {
+        use super::super::{EVERY_ENTRY, HEAP_PICKED, take_last_heap_kinds};
+        let _ = take_last_heap_kinds();
+        // s[12:15] = the descriptor at byte s3 of table 1; v5 = 0 (element 0).
+        let picked = |access: [u32; 2]| {
+            let mut body = vec![vop1(0x001, 5, 128)];
+            body.extend(s_load_dwordx4_at(12, 4, 3));
+            body.extend(access);
+            build_cs(&body, false)
+        };
+        // buffer_store_dword v1, off, s[12:15]: a raw store.
+        let shader = picked(buffer_store_dword(1, 12, 0));
+        assert_eq!(shader.slot_views, [(1, EVERY_ENTRY)]);
+        assert_eq!(take_last_heap_kinds(), [(1, EVERY_ENTRY, (0x100b, 0))]);
+        assert!(take_last_heap_kinds().is_empty(), "a take empties the record");
+        // buffer_store_format_xyzw v[1:4], v5, s[12:15] idxen: a typed store of four floats.
+        picked(mubuf(0x07, 1, 5, 12, true, 0));
+        assert_eq!(take_last_heap_kinds(), [(1, EVERY_ENTRY, (0x100a, 0x409))]);
+        // The same store through a descriptor picked from the view heap (`s6`) at a slot the
+        // code computes is no list word's, but a slot computed from data.
+        let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128)];
+        body.extend(s_load_dwordx4_at(12, 6, 3));
+        body.extend(mubuf(0x07, 1, 5, 12, true, 0));
+        build_cs(&body, true);
+        assert_eq!(take_last_heap_kinds(), [(HEAP_PICKED, EVERY_ENTRY, (0x100a, 0x409))]);
+    }
+
+    /// [`super::super::with_pinned_heap_picks`]: a handle whose heap slot the program computes
+    /// from its data reads the pinned slot of its kind instead, a constant; outside it, the
+    /// computed slot (negative case); and a handle of a table's list word is left as it is.
+    #[test]
+    fn pinned_heap_picks_read_a_constant_slot_per_kind() {
+        use super::super::{pinned_heap_pick_slot, with_pinned_heap_picks};
+        let base = 700_000;
+        let pinned = pinned_heap_pick_slot(base, (0x100a, 0x409));
+        let listing = |pin: bool, heap: bool| {
+            let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128)];
+            body.extend(s_load_dwordx4_at(12, if heap { 6 } else { 4 }, 3));
+            body.extend(mubuf(0x07, 1, 5, 12, true, 0));
+            let build = || {
+                build_cs(&body, heap);
+                crate::emit::shader::LISTING.with(|l| l.take())
+            };
+            let text = if pin { with_pinned_heap_picks(base, build) } else { build() };
+            let _ = super::super::take_last_heap_kinds();
+            text
+        };
+        let names = |text: &str| text.contains(&format!("{pinned}"));
+        assert!(names(&listing(true, true)), "pinned: the slot of its kind");
+        assert!(!names(&listing(false, true)), "not pinned: the computed slot");
+        assert!(!names(&listing(true, false)), "a table's word: not pinned");
+    }
+
     /// One GPU test at a time (several at once on WARP have hung or
     /// crashed the test process in cool_fox's runs).
     pub(in crate::emit) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());

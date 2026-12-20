@@ -148,6 +148,18 @@ pub fn with_promote_cbvs_disabled<R>(f: impl FnOnce() -> R) -> R {
 }
 
 thread_local! {
+    /// See [`super::with_pinned_heap_picks`]: the first slot of the pinned ones, if any.
+    pub(super) static PINNED_PICKS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// What the last lowering finished on this thread made of the tables' list words
+    /// ([`super::take_last_heap_kinds`]).
+    pub(super) static HEAP_KINDS: std::cell::RefCell<Vec<(u8, u32, (u32, u32))>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
     static MESH_INPUTS: std::cell::RefCell<Vec<SigElement>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -942,6 +954,11 @@ struct Lower<'a> {
     /// entry of a table ([`super::EVERY_ENTRY`]) where one was made at a
     /// place the code does not fix. ([`super::HostShader::slot_views`].)
     slot_entries: std::collections::BTreeSet<(u8, u32)>,
+    /// Every handle made of a table's list word, as lowered so far: the table entry (as in
+    /// [`Self::slot_entries`]) and the handle's resource properties. For the host-free
+    /// description of what each list word must name ([`super::take_last_heap_kinds`]); the
+    /// translation does not read it.
+    heap_kinds: std::collections::BTreeSet<(u8, u32, (u32, u32))>,
     /// The constant views read through root SRVs of their own ([`direct::Direct`]).
     direct: &'a direct::Direct,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
@@ -4276,6 +4293,7 @@ impl<'a> Lower<'a> {
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
+            heap_kinds: Default::default(),
             direct,
             halves_only: Default::default(),
             promoted_cbvs: BTreeMap::new(),
@@ -5208,6 +5226,7 @@ impl<'a> Lower<'a> {
         {
             LOOP_BARRIERS.set(true);
         }
+        HEAP_KINDS.set(std::mem::take(&mut self.heap_kinds).into_iter().collect());
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs: Vec<u8> = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -11550,6 +11569,10 @@ impl<'a> Lower<'a> {
         if sampler {
             return index;
         }
+        self.note_kind(src, props);
+        if let Some(slot) = self.pinned_pick(src, props) {
+            return slot;
+        }
         if props != (11, 0) {
             self.note_slot(src);
             if self.packed_shifts && self.through_tables(src, false) {
@@ -11597,6 +11620,69 @@ impl<'a> Lower<'a> {
     /// from a fixed place; every entry of the table where the place is not
     /// fixed (an offset the code computes, a lane's own entry).
     fn note_slot(&mut self, src: &Source) {
+        for place in self.table_entries(src) {
+            self.slot_entries.insert(place);
+        }
+    }
+
+    /// Notes that a handle with `props` is made of the list words of what `src` names
+    /// ([`Self::heap_kinds`]).
+    fn note_kind(&mut self, src: &Source, props: (u32, u32)) {
+        for (slot, entry) in self.table_entries(src) {
+            self.heap_kinds.insert((slot, entry, props));
+        }
+        if self.heap_picked(src) {
+            // (A handle that may also take a table's word: [`Self::pinned_pick`] leaves it.)
+            let only = self.heap_picked_only(src);
+            let entry = if only { super::EVERY_ENTRY } else { super::EVERY_ENTRY - 1 };
+            self.heap_kinds.insert((super::HEAP_PICKED, entry, props));
+        }
+    }
+
+    /// Whether every descriptor `src` may name is one the program computes the heap slot of
+    /// from its data ([`Self::heap_picked`]).
+    fn heap_picked_only(&self, src: &Source) -> bool {
+        src.leaves().into_iter().all(|leaf| match leaf {
+            Source::Loaded { load, .. } | Source::Fetched { load, .. } => self
+                .scalar
+                .get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| p.root == RootType::ResourceHeap),
+            _ => false,
+        })
+    }
+
+    /// Inside [`super::with_pinned_heap_picks`] (a test that binds no title descriptors): the
+    /// slot a handle with `props` whose slot the program computes from its data reads
+    /// instead ([`super::pinned_heap_pick_slot`]), so each kind of view such a handle takes
+    /// has a slot of its own. None outside it, and for a handle that may also take a
+    /// table's word.
+    fn pinned_pick(&mut self, src: &Source, props: (u32, u32)) -> Option<V> {
+        let base = PINNED_PICKS.get()?;
+        self.heap_picked_only(src).then(|| self.s.m.i32(super::pinned_heap_pick_slot(base, props)))
+    }
+
+    /// Whether a handle made of `src` may take a view heap slot the program computes from
+    /// its data (a descriptor loaded through a root parameter of type `ResourceHeap`): any
+    /// slot of the title's, so a host without the title's descriptors must have a view of
+    /// that kind at every one of them ([`super::HEAP_PICKED`]).
+    fn heap_picked(&self, src: &Source) -> bool {
+        src.leaves().into_iter().any(|leaf| {
+            let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
+                return false;
+            };
+            self.scalar
+                .get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| p.root == RootType::ResourceHeap)
+        })
+    }
+
+    /// The table entries (root parameter, entry) whose list words a handle made of `src`
+    /// takes: the entry the code loads from a fixed place; [`super::EVERY_ENTRY`] of the
+    /// table where the place is not fixed (an offset the code computes, a lane's own entry).
+    fn table_entries(&self, src: &Source) -> Vec<(u8, u32)> {
+        let mut out = Vec::new();
         for leaf in src.leaves() {
             let (Source::Loaded { load, first } | Source::Fetched { load, first }) = leaf else {
                 continue;
@@ -11614,8 +11700,9 @@ impl<'a> Lower<'a> {
                 && a.dynamic.is_none()
                 && !self.x.res.waterfall.loads.contains(load);
             let entry = if fixed { (a.offset / 4 + u32::from(*first)) / 8 } else { super::EVERY_ENTRY };
-            self.slot_entries.insert((rp.slot, entry));
+            out.push((rp.slot, entry));
         }
+        out
     }
 
     /// A table list's word `entry` read either way, in the current block:
@@ -11730,6 +11817,8 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let zero = self.s.m.i32(0);
+        self.note_kind(src, (11, 0));
+        let entry = self.pinned_pick(src, (11, 0)).unwrap_or(entry);
         let (in_heap, slot, offset) = self.in_heap(entry);
         let at = self.s.m.select(c, in_heap, offset, zero);
         let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
@@ -20201,9 +20290,14 @@ pub(super) mod int_image_load_tests {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        for (host_wave32, expected) in [(true, (32u32, 32u32)), (false, (64u32, 64u32))] {
+        // (Inside `with_undeclared_wave_size`: the same code, no wave size declared.)
+        for (host_wave32, undeclared, expected) in [
+            (true, false, (32u32, 32u32)),
+            (false, false, (64u32, 64u32)),
+            (false, true, (0, u32::MAX)),
+        ] {
             let was = super::TEST_HOST_WAVE32.replace(Some(host_wave32));
-            let res = (|| {
+            let lower_it = || {
                 let p = ir::build(&native.code, native.wave64, native.vgprs)?;
                 let st = structure::structure(&p)?;
                 let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
@@ -20219,9 +20313,16 @@ pub(super) mod int_image_load_tests {
                     prims: Vec::new(),
                     mesh_stride: 0,
                 })
-            })();
+            };
+            let res = if undeclared {
+                super::super::with_undeclared_wave_size(lower_it)
+            } else {
+                lower_it()
+            };
             super::TEST_HOST_WAVE32.set(was);
             let lowered = res.expect("permlane-only wave64 program lowers");
+            let wave = if host_wave32 { 32 } else { 64 };
+            assert_eq!(lowered.wave_size, Some(wave), "the code keeps its wave size");
             let psv = Container::parse(&lowered.dxil)
                 .expect("DXBC")
                 .part(FourCC::PSV0)

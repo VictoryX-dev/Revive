@@ -17,6 +17,11 @@ thread_local! {
     pub(crate) static LISTING: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
+thread_local! {
+    /// See [`super::with_undeclared_wave_size`].
+    pub(crate) static UNDECLARED_WAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
@@ -1557,7 +1562,7 @@ impl Shader {
                 }
             }
         }
-        if let Some(n) = self.wave_size {
+        if let Some(n) = self.wave_size.filter(|_| !UNDECLARED_WAVE.get()) {
             props.push(i32c(&mut self, 11));
             let n = Some(i32c(&mut self, n));
             props.push(self.m.md_node(vec![n]));
@@ -1678,7 +1683,7 @@ impl Shader {
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
-            wave_size: self.wave_size,
+            wave_size: self.wave_size.filter(|_| !UNDECLARED_WAVE.get()),
             deps: view_id_deps.as_deref(),
         });
         let hash = [0u8; 20];
