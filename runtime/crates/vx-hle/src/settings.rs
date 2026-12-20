@@ -1142,8 +1142,8 @@ const UPSCALER_DEFERRED: &str =
 
 /// When a menu change of the upscaler or its mode is taken: at the title's
 /// frame reset while DLSS, FSR or DittoSR answers and the reset is hooked
-/// (`live`), unless it is deferred (`defer`, a hang guard: off by default,
-/// `VICTORYX_DEFER_UPSCALER_RESET=auto` on AMD hosts, `1` on all). The
+/// (`live`), unless it is deferred (`defer`, a hang guard: by default on AMD hosts,
+/// `VICTORYX_DEFER_UPSCALER_RESET=auto`; `1` on all, `0` on none). The
 /// menu saves the change in all three cases and says when it is taken.
 /// Ported from skuza-oss/vodka (`LARP_DEFER_UPSCALER_RESET`) via
 /// VGLALALA/vodka-rdna (GPL-3.0-or-later).

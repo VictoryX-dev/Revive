@@ -289,13 +289,12 @@ const DEFER_RESET_WORDS: [&str; 9] = ["auto", "1", "on", "true", "yes", "0", "of
 /// which makes the upscaler's context and the render-size targets again
 /// while frames are in flight.
 ///
-/// `VICTORYX_DEFER_UPSCALER_RESET`: unset, empty, `0` (or another off word)
-/// or a value that is none of its words never defers, so F10 changes are
-/// taken live as before (the default until the change of when they apply is
-/// agreed); `auto` defers on AMD hosts only; `1` (or another on word) on
-/// every host. Read once; the host is asked at each call (the menu asks
-/// after the device is made). Before the device is made, `auto` does not
-/// defer.
+/// `VICTORYX_DEFER_UPSCALER_RESET`: `auto` (the default: unset, empty, or a
+/// value that is none of its words) defers on AMD hosts only; `1` (or another
+/// on word) on every host; `0` (or another off word) never defers, so F10
+/// changes are taken live as before. Read once; the host is asked at each
+/// call (the menu asks after the device is made). Before the device is made,
+/// `auto` does not defer.
 ///
 /// Ported from skuza-oss/vodka (`LARP_DEFER_UPSCALER_RESET`) via
 /// VGLALALA/vodka-rdna (GPL-3.0-or-later).
@@ -312,16 +311,14 @@ pub fn defer_reset() -> bool {
 }
 
 /// What a word of [`DEFER_RESET_WORDS`] asks for: `None` (`auto`) leaves it
-/// to the host; no word (unset, empty, or a value that is none of them) is
-/// the default, off.
+/// to the host, and so does no word (unset, empty, or a value that is none of
+/// them): `auto` is the default.
 fn defer_reset_asked(word: Option<&str>) -> Option<bool> {
-    let Some(word) = word else {
-        return Some(false);
-    };
+    let word = word?;
     match word.to_ascii_lowercase().as_str() {
         "1" | "on" | "true" | "yes" => Some(true),
-        "auto" => None,
-        _ => Some(false),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
     }
 }
 
@@ -709,16 +706,19 @@ mod defer_reset_tests {
     }
 
     #[test]
-    fn upscaler_changes_stay_live_unless_asked_to_wait_for_the_next_start() {
+    fn upscaler_changes_wait_for_the_next_start_on_amd_by_default() {
         for (amd, value, wanted) in [
-            // Off by default on every host: F10 changes are taken live.
-            (true, None, false),
+            // `auto` by default: AMD hosts wait, others take F10 changes live.
+            (true, None, true),
             (false, None, false),
-            (true, Some(""), false),
+            (true, Some(""), true),
+            (false, Some(""), false),
+            (true, Some("maybe"), true),
+            (false, Some("maybe"), false),
+            // Off words: live on every host.
             (true, Some("0"), false),
             (true, Some("off"), false),
-            (true, Some("maybe"), false),
-            (false, Some("maybe"), false),
+            (true, Some("No"), false),
             // `auto`: on AMD hosts only.
             (true, Some("auto"), true),
             (true, Some(" AUTO "), true),
