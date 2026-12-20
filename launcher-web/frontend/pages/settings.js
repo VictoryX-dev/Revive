@@ -101,7 +101,7 @@ export function mount(el, api, opts = {}) {
       ? `<b>${esc(p.matching)}</b><span class="muted">· every setting as the profile sets it</span>`
       : `<span class="dot err"></span><b>Custom</b><span class="muted">· ${p.differ} setting${p.differ === 1 ? '' : 's'} differ from ${esc(p.base)}</span>${ui.link(`Back to ${p.base}`, { act: 'profile', red: true, data: { name: p.base } })}`;
     return `<div class="profiles" data-key="profiles"><div><div class="h2">Profile</div><div class="sub">Sets several settings at once. Each one stays yours to change.</div></div>
-      <div><div class="grid2">${cards}</div><div class="hstack pline">${line}</div></div></div>`;
+      <div><div class="grid3">${cards}</div><div class="hstack pline">${line}</div></div></div>`;
   };
 
   const catList = () => v.categories.map((c, i) => `<button class="cat${i === cat ? ' on' : ''}" data-key="cat-${i}" data-act="cat" data-i="${i}" title="${esc(c.about)}${c.changes ? `\n${c.changes} changed from the defaults.` : ''}">${icon(c.icon, 16)}<span>${esc(c.name)}</span>${c.changes ? `<span class="n">${c.changes}</span>` : ''}</button>`).join('');
