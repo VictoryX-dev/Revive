@@ -632,27 +632,65 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 
 #[track_caller]
 fn take_aligned(device: &ID3D12Device, kind: Kind, len: u64, align: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    if let Some(found) = take_found(kind, len, align) {
+    let mut made_short = false;
+    let piece = one_maker(
+        &GROWING[kind as usize],
+        GROWTH_WAIT,
+        [&GROWTH[WAITED], &GROWTH[WAITED_OUT]],
+        || take_found(kind, len, align),
+        || {
+            let piece = make_and_take(device, kind, len);
+            made_short = piece.is_some() && HEAP - len < 2 * MOST;
+            piece
+        },
+    );
+    if made_short && kind == Kind::Upload && grow_one() {
+        ask_ahead();
+    }
+    piece
+}
+
+/// The miss protocol of [`take_aligned`] (module comment, "One maker a
+/// kind"), apart from heaps so that a test can run it with a pool of its
+/// own: `look` for room; on a miss take `growing`, or wait for its holder
+/// up to `wait` (counted in `waits`: waited, waited in vain), and `look`
+/// again, since the holder's heap almost always has room; only then
+/// `make`, still holding `growing`, so that the made heap is installed
+/// before another miss of the kind looks. `look` gives `None` for "make
+/// one".
+fn one_maker<T>(
+    growing: &Mutex<()>,
+    wait: Duration,
+    waits: [&AtomicU64; 2],
+    mut look: impl FnMut() -> Option<T>,
+    make: impl FnOnce() -> T,
+) -> T {
+    if let Some(found) = look() {
         return found;
     }
-    // A miss: made by one thread of the kind at a time (module comment, "One
-    // maker a kind"). One that finds another making waits for its heap,
-    // then looks for room in it before making one.
-    let growing = match GROWING[kind as usize].try_lock() {
+    let _growing = match growing.try_lock() {
         Some(g) => Some(g),
         None => {
-            GROWTH[WAITED].fetch_add(1, Ordering::Relaxed);
+            waits[0].fetch_add(1, Ordering::Relaxed);
             let _zone = vx_tracy::zone!("heaps: waiting for another thread's heap");
-            let g = GROWING[kind as usize].try_lock_for(GROWTH_WAIT);
+            let g = growing.try_lock_for(wait);
             if g.is_none() {
-                GROWTH[WAITED_OUT].fetch_add(1, Ordering::Relaxed);
+                waits[1].fetch_add(1, Ordering::Relaxed);
             }
             g
         }
     };
-    if let Some(found) = take_found(kind, len, align) {
+    if let Some(found) = look() {
         return found;
     }
+    make()
+}
+
+/// A heap of `kind` made for a take of `len` that found no room, installed
+/// with its first piece cut; `None` if the driver refused it ([`Refusal`]).
+/// Called holding the kind's [`GROWING`] lock ([`one_maker`]).
+#[track_caller]
+fn make_and_take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let heap = match create(device, kind) {
         Ok(heap) => heap,
         Err(error) => {
@@ -687,10 +725,6 @@ fn take_aligned(device: &ID3D12Device, kind: Kind, len: u64, align: u64) -> Opti
         }
         install(&mut pool, made)
     };
-    drop(growing);
-    if kind == Kind::Upload && grow_one() && HEAP - len < 2 * MOST {
-        ask_ahead();
-    }
     Some((heap, number, 0))
 }
 
@@ -1201,24 +1235,117 @@ mod growth_tests {
         assert!(choose_upload_spares_to_release(spares, later, UPLOAD_BURST_SPARES, Duration::from_secs(60)).is_empty());
     }
 
+    /// A pool of [`Heap<()>`] for [`one_maker`]: its `look` and `make` as
+    /// `take_aligned` has them, pieces as (heap number, offset).
+    struct TestPool {
+        heaps: Mutex<Vec<Heap<()>>>,
+        made: AtomicU64,
+    }
+
+    const PIECE: u64 = 4 * STEP;
+    const TEST_HEAP: u64 = 4 * PIECE;
+
+    impl TestPool {
+        fn new() -> Self {
+            TestPool { heaps: Mutex::new(Vec::new()), made: AtomicU64::new(0) }
+        }
+
+        fn look(&self) -> Option<(usize, u64)> {
+            let mut heaps = self.heaps.lock();
+            heaps.iter_mut().enumerate().find_map(|(i, h)| {
+                let (start, n) = h.first_fit_aligned(PIECE, STEP)?;
+                Some((i, h.cut_aligned(start, n, PIECE, STEP)))
+            })
+        }
+
+        fn make(&self) -> (usize, u64) {
+            self.made.fetch_add(1, Ordering::Relaxed);
+            let mut heap = heap_with_free(&[(0, TEST_HEAP)]);
+            let at = heap.cut_aligned(0, TEST_HEAP, PIECE, STEP);
+            let mut heaps = self.heaps.lock();
+            heaps.push(heap);
+            (heaps.len() - 1, at)
+        }
+    }
+
+    fn counts(waits: &[AtomicU64; 2]) -> [u64; 2] {
+        waits.each_ref().map(|c| c.load(Ordering::Relaxed))
+    }
+
+    /// Two misses at once: the first makes the heap holding the growth lock,
+    /// the second waits for it, looks again and is cut a piece of that heap,
+    /// so the driver is asked once. The maker is held inside `make` until
+    /// the second has counted its wait, so the order is certain.
     #[test]
     fn a_second_miss_waits_for_the_first_makers_heap() {
-        // The growth lock is held by the maker; a second thread gets it only
-        // after the maker installed its heap, and then finds room.
-        let kind = Kind::ReadBack as usize;
-        let made = std::sync::atomic::AtomicBool::new(false);
+        let (pool, growing) = (&TestPool::new(), &Mutex::new(()));
+        let waits = &[const { AtomicU64::new(0) }; 2];
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel::<()>();
+        // Long enough that no loaded machine waits it out.
+        let wait = Duration::from_secs(60);
         std::thread::scope(|s| {
-            let maker = GROWING[kind].lock();
-            let waiter = s.spawn(|| {
-                let g = GROWING[kind].try_lock_for(GROWTH_WAIT);
-                assert!(g.is_some(), "the maker lets go well within the wait");
-                made.load(Ordering::Acquire)
+            let maker = s.spawn(move || {
+                one_maker(growing, wait, waits.each_ref(), || pool.look().map(Some), || {
+                    entered_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    Some(pool.make())
+                })
             });
-            std::thread::sleep(Duration::from_millis(50));
-            made.store(true, Ordering::Release);
-            drop(maker);
-            assert!(waiter.join().unwrap(), "the waiter looks again only after the heap is in");
+            entered.recv().unwrap();
+            let waiter = s.spawn(move || {
+                one_maker(growing, wait, waits.each_ref(), || pool.look().map(Some), || Some(pool.make()))
+            });
+            while waits[0].load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            go.send(()).unwrap();
+            assert_eq!(maker.join().unwrap(), Some((0, 0)));
+            assert_eq!(waiter.join().unwrap(), Some((0, PIECE)), "a piece of the maker's heap");
         });
+        assert_eq!(pool.made.load(Ordering::Relaxed), 1, "one heap made for two misses");
+        assert_eq!(pool.heaps.lock().len(), 1);
+        assert_eq!(counts(waits), [1, 0]);
+    }
+
+    /// A miss that finds room makes nothing and waits for nobody; one that
+    /// finds none and the growth lock free makes the heap without waiting.
+    #[test]
+    fn a_miss_alone_makes_at_once_and_a_hit_makes_nothing() {
+        let pool = TestPool::new();
+        let growing = Mutex::new(());
+        let waits = [const { AtomicU64::new(0) }; 2];
+        let take = || one_maker(&growing, GROWTH_WAIT, waits.each_ref(), || pool.look().map(Some), || Some(pool.make()));
+        assert_eq!(take(), Some((0, 0)));
+        assert_eq!(take(), Some((0, PIECE)));
+        assert_eq!(pool.made.load(Ordering::Relaxed), 1);
+        assert_eq!(counts(&waits), [0, 0]);
+        // A look that says none may be made now gives that, not a heap.
+        let refused = one_maker(&growing, GROWTH_WAIT, waits.each_ref(), || Some(None::<(usize, u64)>), || unreachable!());
+        assert_eq!(refused, None);
+    }
+
+    /// A maker that never lets go is waited for `wait` at most; the waiter
+    /// then makes a heap of its own, as before the growth lock, and the
+    /// wait in vain is counted.
+    #[test]
+    fn a_miss_that_waits_in_vain_makes_its_own_heap() {
+        let pool = TestPool::new();
+        let growing = Mutex::new(());
+        let waits = [const { AtomicU64::new(0) }; 2];
+        let stuck = growing.lock();
+        let wait = Duration::from_millis(30);
+        let started = Instant::now();
+        let piece = std::thread::scope(|s| {
+            s.spawn(|| one_maker(&growing, wait, waits.each_ref(), || pool.look().map(Some), || Some(pool.make())))
+                .join()
+                .unwrap()
+        });
+        assert!(started.elapsed() >= wait);
+        drop(stuck);
+        assert_eq!(piece, Some((0, 0)));
+        assert_eq!(pool.made.load(Ordering::Relaxed), 1);
+        assert_eq!(counts(&waits), [1, 1]);
     }
 }
 
