@@ -47,6 +47,8 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `VICTORYX_GAME_DIR` | The user's dump of the title (outside the repository) |
 | `VICTORYX_PIPELINE_CACHE_DIR` | Puts the compiled pipeline cache in its own folder, e.g. on another drive |
 | `VICTORYX_SHADER_REPLACE` | Folder of compiled replacement shaders; `0` runs every shader as translated (for bisecting) |
+| `VICTORYX_HOLD_ALL_PIPELINES` | On by default: every listed pipeline is made at the menu's hold, so none is compiled at an area change in play (one long first start after an update that changes the translation); `0` (or `VICTORYX_LAZY_PIPELINES=1`) is the quick start that compiles never-drawn pipelines at their first draw |
+| `VICTORYX_PIPELINE_ASK_AHEAD` | On by default: a pipeline a list binds before it is made is started on the workers at the bind, not at the draw; `0` turns it off |
 | `VICTORYX_PRELOAD_THREADS` | Worker threads for pipeline compilation (`low`, `medium`, `high`, `max` or a number) |
 | `VICTORYX_HOLD_ALL_PIPELINES` | On by default: every listed and created pipeline is made at the start, none left to its first draw (one long first start after an update that changes translation). `0` (or `VICTORYX_LAZY_PIPELINES=1`) leaves those no earlier run drew to their first draw: a quick start, compile hitches in play |
 | `VICTORYX_PIPELINE_ASK_AHEAD` | On by default: a pipeline not made yet is asked for when the title binds it, ahead of its draw; `0` asks at the draw only |

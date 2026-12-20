@@ -1397,6 +1397,9 @@ mod tests {
             "VICTORYX_DATA_DIR",
             "VICTORYX_DSTORAGE_WORKERS",
             "VICTORYX_WARM_BACKGROUND",
+            "VICTORYX_HOLD_ALL_PIPELINES",
+            "VICTORYX_LAZY_PIPELINES",
+            "VICTORYX_PIPELINE_ASK_AHEAD",
             "VICTORYX_TRAINER",
         ] {
             assert!(!affects_blobs(OsStr::new(key)), "{key} should not invalidate warm-manifest-v1.bin");

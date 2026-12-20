@@ -296,6 +296,13 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - A pixel program's difference of two quad reads that is a fine derivative lowered as that
     derivative, the fine patterns only, as a switch (`VICTORYX_QUAD_DERIVS`) (250f2de,
     `fold_quad_derivatives`).
+  - Full pipeline preparation by default (v0.8.1, da4549a; its launcher's `prepareMode`
+    `full` with `lazyPipelines` off): every listed pipeline and every one the title creates
+    is made before the input is let go, not only those drawn in earlier runs, with lazy
+    preparation an opt-out. Its `larp-gpu` `pipeline/make.rs` `lazy_pipelines` and
+    `preload_on_creation` became `vx-gpu` `pipeline/make.rs` `hold_all_asked`, as a switch
+    on by default (`VICTORYX_HOLD_ALL_PIPELINES`, `0` to opt out), with its
+    `LARP_LAZY_PIPELINES` as `VICTORYX_LAZY_PIPELINES`.
 
 ## Fixes from larp-more-better
 
