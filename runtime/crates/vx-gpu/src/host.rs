@@ -224,6 +224,54 @@ fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate:
     keep_small_kind(crate::allocators::DIRECT, number, (lease, list), held);
 }
 
+/// [`Host::texture_send`]'s closed lists (the mip handles' copies, then the texture events'
+/// uploads), sent to the graphics queue in one `ExecuteCommandLists` call ([`TexSends::send`])
+/// and kept for submission `number` after it (adapted from `Glypto/Sauce` `2b7940a`,
+/// GPL-3.0-or-later).
+struct TexSends {
+    number: u64,
+    closed: Vec<Option<ID3D12CommandList>>,
+    smalls: Vec<Small>,
+}
+
+impl TexSends {
+    fn new(number: u64) -> Self {
+        Self { number, closed: Vec::new(), smalls: Vec::new() }
+    }
+
+    fn add(&mut self, list: ID3D12CommandList, small: Small) {
+        self.closed.push(Some(list));
+        self.smalls.push(small);
+    }
+
+    fn send(&mut self, host: &Host) {
+        if !self.closed.is_empty() {
+            let closed = std::mem::take(&mut self.closed);
+            crate::submitzones::host(|| {
+                // SAFETY: closed lists of the layer's graphics queue; their resources
+                // are kept until the submission finishes (`keep_small`, the parts' retires).
+                unsafe { host.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&closed) };
+            });
+            host.card_sent(crate::queues::GRAPHICS);
+        }
+        for small in self.smalls.drain(..) {
+            keep_small(self.number, small, Vec::new());
+        }
+    }
+}
+
+impl Drop for TexSends {
+    fn drop(&mut self) {
+        if !self.closed.is_empty() {
+            tracing::error!(lists = self.closed.len(), "texture sends: closed lists dropped without being sent");
+            self.closed.clear();
+        }
+        for small in self.smalls.drain(..) {
+            keep_small(self.number, small, Vec::new());
+        }
+    }
+}
+
 /// Keeps `copy`, closed and sent ahead of submission `number` on the copy
 /// queue ([`COPY_LISTS`]).
 fn keep_copy(number: u64, (lease, list): Small) {
@@ -8528,8 +8576,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let t0 = std::time::Instant::now();
         // The mip handles' first: a handle's slots are made again after its
-        // texture's copies, under the same holds.
-        self.mips_send(number);
+        // texture's copies, under the same holds. Both parts' lists go to the
+        // graphics queue in one `ExecuteCommandLists` call (`TexSends::send`).
+        let mut sends = TexSends::new(number);
+        self.mips_send(number, &mut sends);
         #[cfg(feature = "diagnostics")]
         let t1 = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -8539,8 +8589,9 @@ impl Host {
             {
                 drain_counts = (drained.uploads.len(), drained.mirrors.len(), drained.unbind.len());
             }
-            self.texture_drain(number, drained);
+            self.texture_drain(number, drained, &mut sends);
         }
+        sends.send(self);
         #[cfg(feature = "diagnostics")]
         let t2 = std::time::Instant::now();
         let due = crate::texevents::due();
@@ -8577,7 +8628,7 @@ impl Host {
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
-    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
+    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained, sends: &mut TexSends) {
         #[cfg(feature = "diagnostics")]
         let m0 = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -8651,22 +8702,20 @@ impl Host {
                         list.ResourceBarrier(&to_read);
                     }
                     crate::cardzones::layer_close(&list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
+                    crate::submitzones::host(|| -> windows::core::Result<ID3D12CommandList> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                        Ok(())
-                    })?;
-                    Ok(())
+                        Ok(list.cast()?)
+                    })
                 })()
             };
-            if let Err(e) = sent {
-                fail(format_args!("the texture events' uploads could not be sent ({e})"));
-            }
+            let closed = match sent {
+                Ok(c) => c,
+                Err(e) => fail(format_args!("the texture events' uploads could not be sent ({e})")),
+            };
             for (h, _) in &textures {
                 h.set_sent(number);
             }
-            keep_small(number, (lease, list), Vec::new());
-            self.card_sent(crate::queues::GRAPHICS);
+            sends.add(closed, (lease, list));
         }
         #[cfg(feature = "diagnostics")]
         let m1 = std::time::Instant::now();
@@ -8715,7 +8764,7 @@ impl Host {
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
-    fn mips_send(&self, number: u64) {
+    fn mips_send(&self, number: u64, sends: &mut TexSends) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
@@ -8955,17 +9004,16 @@ impl Host {
                     list.ResourceBarrier(&d3d_barriers);
                 }
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
+                crate::submitzones::host(|| -> windows::core::Result<ID3D12CommandList> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
-                Ok(())
+                    Ok(list.cast()?)
+                })
             })()
         };
-        if let Err(e) = sent {
-            fail(format_args!("the mip handles' copies could not be sent ({e})"));
-        }
+        let closed = match sent {
+            Ok(c) => c,
+            Err(e) => fail(format_args!("the mip handles' copies could not be sent ({e})")),
+        };
         for s in &seen {
             s.hosted.drained();
         }
@@ -8979,8 +9027,7 @@ impl Host {
             // sent from here on (`crate::mips::level_image`).
             crate::mips::sent(*handle);
         }
-        keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        sends.add(closed, (lease, list));
         // Until this submission has finished (it is counted started).
         if !buffers.is_empty() {
             retire_release(retired_bytes, buffers);
