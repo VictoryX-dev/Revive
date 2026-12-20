@@ -5054,12 +5054,15 @@ impl<'a> Lower<'a> {
         }
         // Loop headers count iterations (`LOOP_LIMIT`), but those of loops
         // that count to a literal (`super::counted`): they end by what
-        // the code states.
+        // the code states; with `VICTORYX_BOUNDED_LOOPS`, those that walk
+        // the bits of a scalar mask too.
         let mut counted = None;
         for &b in &order {
             let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
-            let header = p.blocks[b].preds.iter().any(|&q| back(q))
-                && counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();
+            let header = p.blocks[b].preds.iter().any(|&q| back(q)) && {
+                let c = counted.get_or_insert_with(|| super::counted::Counted::new(p));
+                c.passes(b, back).is_none() && !(super::counted::bounded_loops() && c.walk_passes(b, back).is_some())
+            };
             if header {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);

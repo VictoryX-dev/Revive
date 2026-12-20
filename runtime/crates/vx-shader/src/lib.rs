@@ -141,6 +141,7 @@ pub fn sources() -> &'static [&'static str] {
 pub const SWITCHES: &[&str] = &[
     "VICTORYX_ABI_WIDE_LOADS",
     "VICTORYX_AMD_FAST_FP",
+    "VICTORYX_BOUNDED_LOOPS",
     "VICTORYX_BOUNDED_ROOT_BYTES",
     "VICTORYX_BUNDLE_TABLE_SRVS",
     "VICTORYX_BVH_FENCES",

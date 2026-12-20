@@ -171,6 +171,16 @@ which licence. Nothing listed here is presented as ReVIve's own.
     image and the upload alike (3377e4e); VODKA adapted it from EmanuelErnesto's
     larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
 
+## Fixes from larp-more-better
+
+- **Project:** larp-more-better, a larp fork, https://github.com/larp-more-better/larp-more-better;
+  commit 2f3d9c9.
+- **Licence:** GPL-3.0-or-later.
+- **What was taken** (each port says so in a comment):
+  - The families of mask bit-walk loops its `bounded_loops` proves to end on their own
+    (lowest-bit clears, `m & (m - 1)`, constant shifts), recognised on the console's scalar
+    code so such loops get no iteration limit, as a switch (`VICTORYX_BOUNDED_LOOPS`).
+
 ## Projects larp builds on (as larp credits them)
 
 | Project | Licence | What |
