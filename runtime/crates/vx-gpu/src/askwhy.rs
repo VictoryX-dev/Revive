@@ -990,4 +990,143 @@ mod on {
             );
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn union_drops_empty_intervals_sorts_and_joins() {
+            assert_eq!(union(vec![]), Vec::<(usize, usize)>::new());
+            assert_eq!(union(vec![(5, 5), (9, 3)]), vec![]);
+            assert_eq!(union(vec![(0, 4)]), vec![(0, 4)]);
+            assert_eq!(union(vec![(20, 30), (0, 10)]), vec![(0, 10), (20, 30)]);
+            // Touching and overlapping intervals join; gaps stay apart.
+            assert_eq!(union(vec![(0, 10), (10, 20)]), vec![(0, 20)]);
+            assert_eq!(union(vec![(0, 10), (5, 15)]), vec![(0, 15)]);
+            assert_eq!(union(vec![(0, 100), (10, 20), (30, 40)]), vec![(0, 100)]);
+            assert_eq!(
+                union(vec![(0, 10), (11, 20), (20, 25)]),
+                vec![(0, 10), (11, 25)]
+            );
+            assert_eq!(
+                union(vec![(7, 9), (1, 3), (3, 4), (0, 1)]),
+                vec![(0, 4), (7, 9)]
+            );
+        }
+
+        #[test]
+        fn minus_removes_sorted_joined_intervals() {
+            let a = &[(0, 10), (20, 30)];
+            assert_eq!(minus(a, &[]), a.to_vec());
+            assert_eq!(minus(&[], &[(0, 10)]), vec![]);
+            assert_eq!(minus(a, &[(0, 10)]), vec![(20, 30)]);
+            assert_eq!(minus(a, &[(0, 30)]), vec![]);
+            assert_eq!(minus(a, &[(10, 20)]), a.to_vec());
+            // Head, tail and middle cuts, and a cut that runs past the end.
+            assert_eq!(minus(&[(0, 10)], &[(0, 4)]), vec![(4, 10)]);
+            assert_eq!(minus(&[(0, 10)], &[(6, 10)]), vec![(0, 6)]);
+            assert_eq!(minus(&[(0, 10)], &[(4, 6)]), vec![(0, 4), (6, 10)]);
+            assert_eq!(
+                minus(&[(0, 10)], &[(4, 6), (8, 9)]),
+                vec![(0, 4), (6, 8), (9, 10)]
+            );
+            assert_eq!(minus(&[(0, 10)], &[(0, 3), (3, 10)]), vec![]);
+            assert_eq!(minus(&[(5, 15)], &[(0, 7), (13, 20)]), vec![(7, 13)]);
+        }
+
+        #[test]
+        fn over_counts_bytes_inside_an_interval() {
+            let v = &[(10, 20), (30, 50)];
+            assert_eq!(over(&[], 0, 100), 0);
+            assert_eq!(over(v, 0, 5), 0);
+            assert_eq!(over(v, 10, 20), 10);
+            assert_eq!(over(v, 0, 100), 30);
+            assert_eq!(over(v, 15, 35), 10);
+            assert_eq!(over(v, 5, 15), 5);
+            assert_eq!(over(v, 20, 30), 0);
+            assert_eq!(over(v, 45, 100), 5);
+            assert_eq!(over(v, 50, 60), 0);
+            assert_eq!(over(v, 35, 35), 0);
+        }
+
+        #[test]
+        fn word_tables_match_their_counts() {
+            assert_eq!(WHO_WORDS.len(), WHOS);
+            assert_eq!(EVENT_WORDS.len(), EVENTS);
+            assert_eq!(NONE_WORDS.len(), NONES);
+            assert_eq!(REASON_WORDS.len(), REASONS);
+            assert_eq!(MIX_WORDS.len(), MIX);
+            assert_eq!(super::super::WHO_WORDS.len(), super::super::WHOS);
+        }
+
+        #[test]
+        fn mb_is_megabytes_per_frame() {
+            assert_eq!(mb(0, 4.0), 0.0);
+            assert!((mb(1_000_000, 2.0) - 0.5).abs() < 1e-12);
+            assert!((mb(3_000_000, 4.0) - 0.75).abs() < 1e-12);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod ask_tests {
+    use super::*;
+
+    #[test]
+    fn ask_records_who_and_the_declared_size() {
+        let a = Ask::sized(Who::TableSrv, 4096);
+        assert_eq!(a.who(), Who::TableSrv);
+        assert_eq!(a.declared(), Some(4096));
+        assert_eq!(a.who_words(), "table SRV");
+        assert_eq!(Ask::new(Who::Fill, None).declared(), None);
+        assert_eq!(Ask::sizeless(Who::CopySource).declared(), None);
+        // u64::MAX is the "unknown" sentinel, even when passed as a size.
+        assert_eq!(Ask::sized(Who::RtWhole, u64::MAX).declared(), None);
+        assert_eq!(Ask::new(Who::RootSrv, Some(0)).declared(), Some(0));
+    }
+
+    #[test]
+    fn every_who_has_a_word() {
+        let whos = [
+            Who::RootSrvSized,
+            Who::RootSrv,
+            Who::RootCbv,
+            Who::RootUav,
+            Who::Vertex,
+            Who::Index,
+            Who::TableSrv,
+            Who::TableUav,
+            Who::TableCbv,
+            Who::TableOther,
+            Who::HeapViews,
+            Who::Indirect,
+            Who::CopySource,
+            Who::CopyDest,
+            Who::Fill,
+            Who::RtRange,
+            Who::RtWhole,
+        ];
+        assert_eq!(whos.len(), WHOS);
+        for (i, &who) in whos.iter().enumerate() {
+            assert_eq!(who as usize, i);
+            let a = Ask::sizeless(who);
+            assert_eq!(a.who(), who);
+            assert_eq!(a.who_words(), WHO_WORDS[i]);
+            assert!(!a.who_words().is_empty());
+        }
+    }
+}
+
+#[cfg(all(test, not(feature = "diagnostics")))]
+mod ask_tests {
+    use super::*;
+
+    #[test]
+    fn ask_is_zero_sized_without_diagnostics() {
+        assert_eq!(std::mem::size_of::<Ask>(), 0);
+        let _ = Ask::new(Who::Fill, Some(16));
+        let _ = Ask::sized(Who::RootSrv, 8);
+        let _ = Ask::sizeless(Who::CopyDest);
+    }
 }
