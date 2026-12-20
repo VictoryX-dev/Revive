@@ -301,7 +301,7 @@ which licence. Nothing listed here is presented as ReVIve's own.
     send-as-prepared weight of 512 up to 16 frame threads, as a switch
     (`VICTORYX_SEND_AS_PREPARED_MAX_INFLIGHT`) (`should_split`).
   - A deferred submission's lists ahead of its first memory wait sent once translated, as a
-    switch, on (`VICTORYX_THIN_PREFIX_SEND`), with a gate of ours between it and global table
+    switch, off (`VICTORYX_THIN_PREFIX_SEND`), with a gate of ours between it and global table
     rewrites so that it cannot hang, and the submitting thread translating the smallest of its
     lists while idle workers take the rest (`VICTORYX_THIN_STEAL_SMALLEST`).
   - The prelude work of title lists not sent shared in one list of ours ahead of the next one

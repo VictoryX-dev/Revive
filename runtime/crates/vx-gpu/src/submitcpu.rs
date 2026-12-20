@@ -307,8 +307,10 @@ pub(crate) fn mark_reused() {
 /// prefixes sent; refused because a global table rewrite was under way
 /// (or on the thread itself), because another call held the title queue,
 /// because the queue held work; rewrites that waited at the gate for a
-/// submission whose prefix went, and their microseconds.
-static PREFIX: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// submission whose prefix went, and their microseconds; refused because a
+/// pipeline asked for was still being made; the longest gate wait
+/// (microseconds, the most over the line's frames, not a sum).
+static PREFIX: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// What [`prefix`] counts.
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -319,11 +321,17 @@ pub(crate) enum Prefix {
     QueueHeld = 3,
     GateWaits = 4,
     GateWaitUs = 5,
+    PipelinePending = 6,
+    GateWaitMaxUs = 7,
 }
 
-/// Counts `n` of `what` for the frame line.
+/// Counts `n` of `what` for the frame line ([`Prefix::GateWaitMaxUs`]: keeps
+/// the most `n` seen).
 pub(crate) fn prefix(what: Prefix, n: u64) {
-    PREFIX[what as usize].fetch_add(n, Relaxed);
+    match what {
+        Prefix::GateWaitMaxUs => PREFIX[what as usize].fetch_max(n, Relaxed),
+        _ => PREFIX[what as usize].fetch_add(n, Relaxed),
+    };
 }
 
 /// The alias pool's zeroing of textures taken into use after a discard
@@ -353,8 +361,8 @@ pub(crate) fn line(frames: f64) {
          elided), submissions waiting on translations at or behind a cut at a memory wait with lists ahead of it \
          {:.2}; alias pool zeroed by clears {:.2} MB, by copies {:.2} MB; barrier-only title lists folded {:.1}, \
          prelude lists shared by runs {:.1}, fence values reused {:.2}; prefixes sent {:.2}, refused for a table \
-         rewrite {:.2}, a busy queue {:.2}, held work {:.2}; rewrites waiting for a prefix's submission {:.2} \
-         ({:.3} ms)",
+         rewrite {:.2}, a busy queue {:.2}, held work {:.2}, a pipeline being made {:.2}; rewrites waiting for a \
+         prefix's submission {:.2} ({:.3} ms, the longest {:.3} ms)",
         per(lists[SUBMISSIONS]),
         per(lists[SENT]),
         lists[SENT] as f64 / (lists[SUBMISSIONS].max(1)) as f64,
@@ -372,8 +380,10 @@ pub(crate) fn line(frames: f64) {
         per(prefix[Prefix::Rewriting as usize]),
         per(prefix[Prefix::QueueBusy as usize]),
         per(prefix[Prefix::QueueHeld as usize]),
+        per(prefix[Prefix::PipelinePending as usize]),
         per(prefix[Prefix::GateWaits as usize]),
         per(prefix[Prefix::GateWaitUs as usize]) / 1e3,
+        prefix[Prefix::GateWaitMaxUs as usize] as f64 / 1e3,
     );
     // At info while a switch whose A/B reads it is on.
     if fold_preludes() || group_mark_reuse() || crate::list::thin_prefix_send() {

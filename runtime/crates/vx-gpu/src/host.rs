@@ -8323,9 +8323,12 @@ impl Host {
         let pool_ref = if kind == crate::allocators::COMPUTE { &COMPUTE_SMALL_LISTS } else { &SMALL_LISTS };
         let kept = {
             let mut pool = pool_ref.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
-            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+            // Those whose submission has finished give their allocators back,
+            // and the host copies their fills read (the card is done with
+            // them): not kept, for an idle entry, until it is used again.
+            for (_, lease, _, held) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
                 *lease = None;
+                held.clear();
             }
             pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };

@@ -551,7 +551,6 @@ fn largest_first() -> bool {
     *ENABLED.get_or_init(|| default_on_flag(std::env::var("VICTORYX_THIN_LARGEST_FIRST").ok().as_deref()))
 }
 
-#[cfg(test)]
 fn default_off_flag(asked: Option<&str>) -> bool {
     asked.map(str::trim).is_some_and(|v| {
         v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
@@ -570,36 +569,45 @@ fn steal_smallest() -> bool {
     *ENABLED.get_or_init(|| default_on_flag(std::env::var("VICTORYX_THIN_STEAL_SMALLEST").ok().as_deref()))
 }
 
-/// `VICTORYX_THIN_PREFIX_SEND` (on by default, `0` off): the lists of a
+/// `VICTORYX_THIN_PREFIX_SEND` (off by default, `1` on): the lists of a
 /// submission ahead of its first cut at a memory wait go to the card as soon
 /// as they are translated, while the lists at and behind the cut still are
 /// (with `VICTORYX_READBACKS_WHOLE`, only once the cut list is translated and
 /// has host lists). The order of sends and signals is that of the whole
 /// submission: the title queue's guest order is held from that send until the
-/// rest is queued.
+/// rest is on the queue's line.
 ///
 /// That guest order is held while the submission waits for translation,
 /// which waits for no table write lock: a prefix goes only through the
 /// [`Gate`] ([`try_open`]), which it passes only while no global table
 /// rewrite is under way, and a rewrite takes its first table lock only once
-/// every submission whose prefix went has queued its rest
+/// every submission whose prefix went has its rest translated
 /// ([`Rewriting::begin`]). The prefix is never waited for: the gate and the
 /// queue's guest order are only tried, and on a refusal the submission goes
 /// as it does with the switch off. So no title thread inside a rewrite can
 /// keep a submission holding the guest order from finishing, and no wait of
 /// a title thread on that guest order or the gate waits for a title thread.
-/// Ported from `skuza-oss/vodka` (`list/thin.rs`, `queue.rs`,
-/// GPL-3.0-or-later); the gate is ours.
+/// Nor does a prefix go while a pipeline asked for is being made
+/// (`crate::pipeline::asked_unmade`): the rest's translation could wait for
+/// that compile with the gate open.
+///
+/// Off by default: while on, the title queue's signals, waits and presents
+/// take its guest order, and a rewrite may wait at the gate; on until an A/B
+/// shows the gain outweighs those waits (the frame line's gate waits, the
+/// frame waits' signal, wait and present times). Ported from
+/// `skuza-oss/vodka` (`list/thin.rs`, `queue.rs`, GPL-3.0-or-later); the gate
+/// is ours.
 pub(crate) fn prefix_send() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| default_on_flag(std::env::var("VICTORYX_THIN_PREFIX_SEND").ok().as_deref()))
+    *ENABLED.get_or_init(|| default_off_flag(std::env::var("VICTORYX_THIN_PREFIX_SEND").ok().as_deref()))
 }
 
 /// Between submissions whose prefix went to the card ahead of their rest
 /// ([`prefix_send`]) and global table rewrites ([`Rewriting`]): either a
 /// prefix's submission is open, or a rewrite holds table locks, never both.
 /// A rewrite registers first (from then on no prefix opens), then waits for
-/// the open submissions to queue their rests; a prefix never waits here.
+/// the open submissions to have their rests translated; a prefix never
+/// waits here.
 pub(crate) struct Gate {
     state: std::sync::Mutex<GateState>,
     /// The last open submission closed.
@@ -614,7 +622,7 @@ struct GateState {
     rewriting: usize,
 }
 
-/// A submission whose prefix went, until its rest is queued (dropped).
+/// A submission whose prefix went, until its rest is translated (dropped).
 pub(crate) struct Open(&'static Gate);
 
 impl Gate {
@@ -678,7 +686,7 @@ impl Drop for Open {
 static GATE: Gate = Gate::new();
 
 /// A submission whose prefix may go now ([`Gate::try_open`]); held until its
-/// rest is queued.
+/// rest is translated.
 pub(crate) fn try_open() -> Option<Open> {
     GATE.try_open()
 }
@@ -2179,6 +2187,7 @@ impl Rewriting {
         {
             crate::submitcpu::prefix(crate::submitcpu::Prefix::GateWaits, 1);
             crate::submitcpu::prefix(crate::submitcpu::Prefix::GateWaitUs, waited.as_micros() as u64);
+            crate::submitcpu::prefix(crate::submitcpu::Prefix::GateWaitMaxUs, waited.as_micros() as u64);
         }
         REWRITING.set(true);
         Rewriting { _thread: std::marker::PhantomData, _raised: Raised::begin(), gated: gate }
@@ -3515,10 +3524,14 @@ mod table_lock_tests {
             assert!(until(|| gate.counts().1 == 1));
             let read = LOCKS[TABLE][0].0.read().unwrap_or_else(|e| e.into_inner());
             drop(read);
+            // The rest is translated: the gate goes, the guest order stays
+            // until the rest is queued. B takes its table meanwhile: it no
+            // longer waits for the queueing.
+            drop(open);
+            assert!(until(|| !free(TABLE)), "the rewrite goes once the rest is translated");
+            done_tx.send("submission").unwrap();
             // The rest is queued.
             drop(held);
-            drop(open);
-            done_tx.send("submission").unwrap();
         });
         ready.recv_timeout(std::time::Duration::from_secs(5)).expect("A is open");
         std::thread::spawn(move || {

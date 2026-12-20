@@ -2355,6 +2355,19 @@ fn finished(p: &Pending) {
     }
 }
 
+/// Whether a draw's translation may wait for a pipeline compile now: one
+/// outside the background lane is queued and not made (asked for by a draw,
+/// or bound ahead of one, or of the hold tier: [`HOLD_WAITING`]), or a title
+/// thread waits for one ([`IN_WAIT`]) or makes one ([`HERE_NOW`]). The
+/// prefix send (`VICTORYX_THIN_PREFIX_SEND`) goes only while not, so that a
+/// rewrite does not wait at its gate behind a compile. Conservative (any
+/// pipeline, not only the submission's), one look at three counters.
+pub(crate) fn asked_unmade() -> bool {
+    HOLD_WAITING.load(Ordering::Relaxed) != 0
+        || IN_WAIT.load(Ordering::Relaxed) != 0
+        || HERE_NOW.load(Ordering::Relaxed) != 0
+}
+
 /// Starts the thread that shows the queue's progress across the top of
 /// the picture while pipelines are being made, a bar and "made / of" for
 /// the batch since the queue was last empty (while the title is held, and
