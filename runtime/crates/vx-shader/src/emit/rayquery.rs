@@ -433,20 +433,36 @@ impl<'a> Lower<'a> {
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(d, pred::EQ, status, one);
         let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
-        let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
-        let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
-        let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
-        let fields = self.query_fields(d, rq, true);
+        // The triangle and instance getters require a committed hit; DXR leaves
+        // them undefined on a miss and RDNA 4 hung when reading them unguarded.
         let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
+        let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
         // Only emit the unshifted CommittedGeometryIndex query when diagnostics
         // hit sampling is enabled; otherwise it is dead work alongside `fields`.
         let sample = sites::counted() && s.site < SAMPLE_SITES;
+        let on_hit = self.begin_guarded(Some(hit));
+        let r = self.cur;
+        let front = self.s.op(r, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+        let bary = needs_bary.then(|| self.query_barycentrics(r, rq, true));
+        let fields = self.query_fields(r, rq, true);
+        let mut read = vec![(front, fls)];
+        if sample {
+            let geometry = self.s.op(r, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+            read.push((geometry, zero));
+        }
+        read.extend(bary.iter().flatten().map(|&v| (v, no_t)));
+        read.extend(fields.iter().map(|&v| (v, zero)));
+        let read = self.end_guarded(on_hit, &read);
+        let front = read[0];
+        let geometry = if sample { read[1] } else { zero };
+        let read_base = 1 + usize::from(sample);
+        let bary: Vec<V> = read[read_base..read_base + 2 * usize::from(needs_bary)].to_vec();
+        let fields: Vec<V> = read[read_base + 2 * usize::from(needs_bary)..].to_vec();
         let mut values = vec![(hit, fls), (t, no_t), (front, fls)];
         if sample {
-            let geometry = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
             values.push((geometry, zero));
         }
-        values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
+        values.extend(bary.iter().map(|&v| (v, no_t)));
         values.extend(fields.iter().map(|&v| (v, zero)));
         let out = self.end_guarded(gate, &values);
         let j = self.cur;
@@ -715,5 +731,27 @@ mod tests {
         assert!(!opaque_straight_line(RAY_FLAG_FORCE_NON_OPAQUE));
         assert!(!opaque_straight_line(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_FORCE_NON_OPAQUE));
         assert!(!opaque_straight_line(RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_FORCE_NON_OPAQUE));
+    }
+
+    /// The committed triangle and instance getters (front face 192, barycentrics, fields,
+    /// geometry index 209) are read only under the committed-hit guard, never in the block
+    /// that reads the status: DXR leaves them undefined on a miss, and RDNA 4 hung on such
+    /// reads (VODKA's ray-query guard).
+    #[test]
+    fn committed_triangle_getters_run_only_on_a_committed_hit() {
+        let source = include_str!("rayquery.rs");
+        let code = &source[..source.find("#[cfg(test)]").expect("tests")];
+        assert_eq!(code.matches("self.begin_guarded(Some(hit))").count(), 1);
+        for unguarded in [
+            "op(done, \"rayQuery_StateScalar.i1\"",
+            "query_barycentrics(done,",
+            "query_fields(done,",
+            "op(d, \"rayQuery_StateScalar.i1\"",
+            "query_barycentrics(d,",
+            "query_fields(d,",
+            "op(d, \"rayQuery_StateScalar.i32\", Attr::ReadOnly, i32t, 209",
+        ] {
+            assert!(!code.contains(unguarded), "{unguarded}");
+        }
     }
 }
