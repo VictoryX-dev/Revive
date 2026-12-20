@@ -2108,7 +2108,12 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     vehicle_pool: Some(VehiclePool {
         update_call: CallSite { rva: 0x82_CD41, bytes: [0xE8, 0x3A, 0x36, 0x39, 0x00] },
-        acquire: 0x4B40,
+        // push r15, r14, rsi, rdi, rbp, rbx; sub rsp, 28h (the lock `spin_fixes` replaces).
+        acquire: Function {
+            rva: 0x4B40,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
         release: Function { rva: 0x4D9_DAB0, entry: &[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10], rip_relative: &[] },
         nodes_lock: 0x76B_8E70,
         checks: &[
@@ -2241,8 +2246,9 @@ pub struct VehiclePool {
     /// The update's one call (`(object, size, object + 0x50) -> rax`).
     pub update_call: CallSite,
     /// The title's recursive lock's acquire and release, `(lock)`, and the
-    /// nodes lock.
-    pub acquire: usize,
+    /// nodes lock. Both are called directly, so both entries are compared
+    /// before anything is placed.
+    pub acquire: Function,
     pub release: Function,
     pub nodes_lock: usize,
     /// Other code of the pool, compared too before anything is placed:
@@ -2412,7 +2418,8 @@ mod tests {
         assert_eq!(calls_to(vehicles.update_call), Some(0xBC_0380));
         assert_eq!(vehicles.checks.len(), 6);
         let spin = table.spin_fixes.expect("spin fixes");
-        assert_eq!(vehicles.acquire, spin.lock.rva);
+        assert_eq!(vehicles.acquire.rva, spin.lock.rva);
+        assert_eq!(vehicles.acquire.entry, spin.lock.entry);
         // The pager takes the same lock.
         let pager = table.stream_pager.expect("stream pager");
         assert_eq!((pager.lock_fn, pager.unlock_fn), (spin.lock.rva, vehicles.release.rva));

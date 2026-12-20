@@ -16,9 +16,11 @@
 //! for each other. That is a timing change, hence off until a soak shows
 //! the crash it is for, and an A/B shows no loss.
 //!
-//! Every byte the change relies on (the call, the release's first
-//! instructions, and six places of the pool's code) is compared with the
-//! retail build's before it is placed; any other build keeps the title's.
+//! Every byte the change relies on (the call, the acquire's and the
+//! release's first instructions, and six places of the pool's code) is
+//! compared with the retail build's before it is placed; any other build
+//! keeps the title's. The acquire is compared before `spinfix` (installed
+//! after this) may replace its entry; ours then reaches the same lock.
 //!
 //! Ported from PengVIn bd66bed (`crates/pengvin-loader/src/vehicle_pool.rs`,
 //! its lock alone; GPL-3.0-or-later).
@@ -85,6 +87,8 @@ pub fn install(hash: &str, base: usize, size: usize) {
         return;
     };
     let mut checks: Vec<(usize, &[u8])> = p.checks.to_vec();
+    // `update_locked` calls both directly.
+    checks.push((p.acquire.rva, p.acquire.entry));
     checks.push((p.release.rva, p.release.entry));
     checks.push((p.update_call.rva, &p.update_call.bytes[..]));
     let differ = differences(base, size, &checks);
@@ -93,7 +97,7 @@ pub fn install(hash: &str, base: usize, size: usize) {
         tracing::warn!("vehicle pool lock: not placed, the image differs at {}", at.join(", "));
         return;
     }
-    ACQUIRE.store(base + p.acquire, Relaxed);
+    ACQUIRE.store(base + p.acquire.rva, Relaxed);
     RELEASE.store(base + p.release.rva, Relaxed);
     UPDATE.store(call_target(base + p.update_call.rva, &p.update_call.bytes), Relaxed);
     LOCK.store(base + p.nodes_lock, Relaxed);
@@ -126,7 +130,7 @@ mod tests {
             .and_then(|h| h.vehicle_pool)
             .expect("the retail build's");
         assert_eq!(call_target(table.update_call.rva, &table.update_call.bytes), 0xBC_0380);
-        assert_eq!(table.acquire, 0x4B40);
+        assert_eq!(table.acquire.rva, 0x4B40);
     }
 
     /// A recursive lock of ours standing in for the title's: holder count.
