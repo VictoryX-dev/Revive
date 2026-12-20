@@ -59,3 +59,47 @@ pub(crate) fn log(frames: f64) {
         said.join(", ")
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    fn reset() {
+        *MADE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    #[test]
+    fn at_counts_per_what_and_call_site() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        for _ in 0..2 {
+            at("buffer", 100);
+        }
+        at("heap", 4096);
+        at("buffer", 1);
+        let made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = made.as_ref().expect("entries");
+        let mut seen: Vec<(&str, u64, u64)> = map
+            .iter()
+            .map(|(&(what, _), &(count, bytes))| (what, count, bytes))
+            .collect();
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec![("buffer", 1, 1), ("buffer", 2, 200), ("heap", 1, 4096)]
+        );
+    }
+
+    #[test]
+    fn log_drains_the_map_and_tolerates_empty() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        at("buffer", 1024);
+        log(2.0);
+        assert!(MADE.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        log(1.0);
+        assert!(MADE.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+    }
+}
