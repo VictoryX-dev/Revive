@@ -1101,6 +1101,13 @@ mod manifest;
 pub(crate) use manifest::{PIPELINE_SOURCES, SHADER_DATA_SOURCES};
 pub(crate) mod samplers;
 mod split;
+mod waited;
+
+/// The title presented a frame: the lane made in play stands back after a
+/// slow one (`make::note_present`, `VICTORYX_WARM_BACKOFF_MS`).
+pub(crate) fn note_present() {
+    make::note_present();
+}
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1172,6 +1179,10 @@ pub fn save_pipeline_cache() {
     make::end_play_lane();
     blobs::end();
     blobs::save_created();
+    // What first draws waited for in this run (`VICTORYX_WARM_BY_WAITS`).
+    waited::save();
+    // How much of the waits in play was reading blobs from disk.
+    make::say_wait_reads();
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).

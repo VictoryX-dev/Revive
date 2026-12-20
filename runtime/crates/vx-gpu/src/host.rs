@@ -16109,6 +16109,9 @@ impl Meter {
         // The title's own frames (not the generated ones), for `VICTORYX_BENCH`:
         // one relaxed load while no measurement window is open.
         crate::bench_frames::record_present();
+        // batch B8: a slow frame makes the pipelines made in play stand back
+        // (`VICTORYX_WARM_BACKOFF_MS`); one load while that is off.
+        crate::pipeline::note_present();
         self.frame_at_with(hwnd, std::time::Instant::now(), proxy_chain);
     }
 

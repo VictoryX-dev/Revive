@@ -244,6 +244,95 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_STORAGE_WRITES_AHEAD",
     "VICTORYX_MIPS_READ_POOL",
     "VICTORYX_MIPS_SENT_BATCH",
+    // batch B8
+    // The launcher's start options and every switch read only by the HLE and
+    // core crates (input, mouse and map, DualSense, audio and XMA, the title's
+    // settings, test hooks): none reaches a pipeline description, and with one
+    // missing here a change of the input mode in the launcher threw the warm
+    // manifest away for one slow start. The test
+    // `hle_and_core_switches_are_runtime_only` keeps this list whole.
+    // Ported from skuza-oss/vodka 60e4ffd (GPL-3.0-or-later), whose list names
+    // its own; the names here are ours.
+    "VICTORYX_ADS_SENS",
+    "VICTORYX_AUDIO_ASYNC",
+    "VICTORYX_AUDIO_LOGICAL_CAP",
+    "VICTORYX_AUDIO_TIMING",
+    "VICTORYX_CONTROLS",
+    "VICTORYX_DARK_TITLE",
+    "VICTORYX_DENORMALS",
+    "VICTORYX_DSTORAGE_CACHE_CHECK",
+    "VICTORYX_DSTORAGE_CACHE_GB",
+    "VICTORYX_DS_LIGHTBAR",
+    "VICTORYX_DS_TOUCHPAD",
+    "VICTORYX_DS_TRIGGER_RUMBLE",
+    "VICTORYX_DS_TRIGGER_STRENGTH",
+    "VICTORYX_DUALSENSE",
+    "VICTORYX_FLIGHT_MOUSE",
+    "VICTORYX_HAPTICS_GAIN_DB",
+    "VICTORYX_HAPTICS_LOG",
+    "VICTORYX_IME_DETACH",
+    "VICTORYX_INPUT_SCRIPT",
+    "VICTORYX_KEYBOARD_DRIVING",
+    "VICTORYX_LMB_MELEE",
+    "VICTORYX_MAP_DRAG_INVERT",
+    "VICTORYX_MAP_DRAG_SENS",
+    "VICTORYX_MAP_MOUSE",
+    "VICTORYX_MAP_WHEEL_INVERT",
+    "VICTORYX_MENU_PREVIEWS",
+    "VICTORYX_MENU_SHOT",
+    "VICTORYX_MOUSE_CAMERA_SENS",
+    "VICTORYX_MOUSE_INVERT_Y",
+    "VICTORYX_MOUSE_SENS",
+    "VICTORYX_NATIVE_OUTPUT",
+    "VICTORYX_NATIVE_SIZE",
+    "VICTORYX_PAD_EFFECTS_LOG",
+    "VICTORYX_PAD_SECONDS",
+    "VICTORYX_RELAUNCHED_FROM",
+    "VICTORYX_RESOLUTION",
+    "VICTORYX_SDL_PATH",
+    "VICTORYX_STICK_DRAG_RANGE",
+    "VICTORYX_TEST",
+    "VICTORYX_TEST_663_UPSCALER_SCALE",
+    "VICTORYX_TEST_GAME_EXE",
+    "VICTORYX_VEHICLE_AUTO_CENTER",
+    "VICTORYX_VOICE_LOG",
+    "VICTORYX_WALK_KEY",
+    "VICTORYX_WALK_SCALE",
+    "VICTORYX_WHEEL_SCROLL_INVERT",
+    "VICTORYX_WHEEL_SENS",
+    "VICTORYX_XMA_DUMP",
+    "VICTORYX_XMA_MMCSS",
+    "VICTORYX_XMA_PRIORITY",
+    // Read in this crate, but on the present path only: the letterbox of
+    // the shown picture (`planes::aspect_viewport`) and the frame
+    // generation backend (`slfg`), which proxies the device and leaves
+    // every title pipeline's description as it was.
+    "VICTORYX_STRETCH",
+    "VICTORYX_FG_BACKEND",
+    // When the pipelines made in play are taken (`make::warm_backoff`).
+    "VICTORYX_WARM_BACKOFF_MS",
+    // The order queued pipelines are taken in (`make::compile_lookahead`).
+    "VICTORYX_COMPILE_DEDUP",
+    "VICTORYX_COMPILE_LOOKAHEAD",
+    // The warm order by the waits of earlier runs (`super::waited`).
+    "VICTORYX_WARM_BY_WAITS",
+    // Whether a draw waits for its pipeline (`make::async_geometry`).
+    "VICTORYX_ASYNC_GEOMETRY",
+    // The rest of the launcher's start options (`menu_choices` in the app's
+    // `run.rs`): the HUD panel's look (`overlay::hud`, drawn by its own
+    // pipeline on the shown picture), the frame generation unlocker
+    // (`mfg`, a patch of the DLSS-G library's gate) and its DLL, and the
+    // queue XeFG runs on (`xefg`). None reaches a title pipeline's
+    // description; `launcher_start_options_are_runtime_only` keeps the
+    // launcher's whole table here.
+    "VICTORYX_PANEL_CORNER",
+    "VICTORYX_PANEL_OPACITY",
+    "VICTORYX_PANEL_SCALE",
+    "VICTORYX_PANEL_COLOR",
+    "VICTORYX_PANEL_SMALL_DETAIL",
+    "VICTORYX_MFG_UNLOCKER",
+    "VICTORYX_MFG_UNLOCKER_DLL",
+    "VICTORYX_XEFG_QUEUE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
@@ -584,6 +673,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/manifest.rs", include_str!("manifest.rs")),
     ("pipeline/samplers.rs", include_str!("samplers.rs")),
     ("pipeline/split.rs", include_str!("split.rs")),
+    ("pipeline/waited.rs", include_str!("waited.rs")),
     ("primitive.rs", include_str!("../primitive.rs")),
     ("resource.rs", include_str!("../resource.rs")),
     ("root.rs", include_str!("../root.rs")),
@@ -976,6 +1066,120 @@ mod tests {
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
+    }
+
+    /// The `VICTORYX_` names written in the `.rs` files under `dir`.
+    fn switch_names_under(dir: &Path, names: &mut std::collections::BTreeSet<String>) {
+        const PREFIX: &str = "VICTORYX_";
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                switch_names_under(&path, names);
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let mut rest = text.as_str();
+            while let Some(at) = rest.find(PREFIX) {
+                let tail = &rest[at + PREFIX.len()..];
+                let len = tail
+                    .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                    .unwrap_or(tail.len());
+                let name = &tail[..len];
+                // A name cut short to be completed at run time (`VICTORYX_DS_`)
+                // is no switch of its own.
+                if !name.is_empty() && !name.ends_with('_') {
+                    names.insert(format!("{PREFIX}{name}"));
+                }
+                rest = &tail[len..];
+            }
+        }
+    }
+
+    /// Every switch only the HLE and core crates read is runtime-only: a
+    /// switch added there and not to [`RUNTIME_ONLY`] would throw the warm
+    /// manifest away whenever it is changed, though no pipeline description
+    /// follows from it. One the GPU crate or the translator also names is
+    /// left to [`runtime_knobs_never_name_a_description_input`] and to
+    /// whoever adds it.
+    #[test]
+    fn hle_and_core_switches_are_runtime_only() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut theirs = std::collections::BTreeSet::new();
+        for name in ["vx-hle", "vx-core"] {
+            switch_names_under(&crates.join(name).join("src"), &mut theirs);
+        }
+        let mut ours = std::collections::BTreeSet::new();
+        for name in ["vx-gpu", "vx-shader"] {
+            switch_names_under(&crates.join(name).join("src"), &mut ours);
+        }
+        assert!(!theirs.is_empty() && !ours.is_empty(), "the sources were not found under {}", crates.display());
+        let missing: Vec<_> = theirs
+            .difference(&ours)
+            .filter(|name| affects_blobs(OsStr::new(name.as_str())))
+            .collect();
+        assert!(missing.is_empty(), "add these to RUNTIME_ONLY: {missing:?}");
+    }
+
+    /// The whole switch names written right after each `marker` in `text`.
+    fn names_after(text: &str, marker: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(marker) {
+            let tail = &rest[at + marker.len()..];
+            let len = tail
+                .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                .unwrap_or(tail.len());
+            if len > 0 && tail[len..].starts_with('"') && !tail[..len].ends_with('_') {
+                names.push(format!("VICTORYX_{}", &tail[..len]));
+            }
+            rest = &tail[len..];
+        }
+        names
+    }
+
+    /// Every switch the launcher's start options set is runtime-only: the
+    /// table in the app's `menu_choices` (`("key", "VICTORYX_…", …)`), the
+    /// variables it sets by name (`VICTORYX_HUD`), and the start rows of the
+    /// title's settings menu (`first: Some("VICTORYX_…")`). Changing any of
+    /// them in the launcher must keep the warm manifest. The HLE test above
+    /// leaves out the names the GPU crate also reads (the HUD panel, frame
+    /// generation); this one does not, so a new launcher option cannot bring
+    /// the slow start back.
+    #[test]
+    fn launcher_start_options_are_runtime_only() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |path: &str| {
+            let path = root.join(path);
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        };
+        let run = read("apps/victory/src/run.rs");
+        let rows = read("crates/vx-hle/src/settings/extra.rs");
+        let table = names_after(&run, "\", \"VICTORYX_");
+        let set = names_after(&run, "set_var(\"VICTORYX_");
+        let start = names_after(&rows, "first: Some(\"VICTORYX_");
+        // The scan still finds the tables it is about.
+        assert!(table.len() >= 20 && table.iter().any(|n| n == "VICTORYX_PANEL_COLOR"), "{table:?}");
+        assert!(set.iter().any(|n| n == "VICTORYX_HUD"), "{set:?}");
+        assert!(start.len() >= 20 && start.iter().any(|n| n == "VICTORYX_CONTROLS"), "{start:?}");
+        let mut missing: Vec<_> = table
+            .iter()
+            .chain(&set)
+            .chain(&start)
+            .filter(|name| affects_blobs(OsStr::new(name.as_str())))
+            .collect();
+        missing.sort();
+        missing.dedup();
+        assert!(missing.is_empty(), "add these to RUNTIME_ONLY: {missing:?}");
+    }
+
+    #[test]
+    fn names_after_takes_whole_quoted_names_only() {
+        let text = r#"("a", "VICTORYX_A_1", x) ("b", "VICTORYX_DS_" + k) ("c", "VICTORYX_B")"#;
+        assert_eq!(names_after(text, "\", \"VICTORYX_"), ["VICTORYX_A_1", "VICTORYX_B"]);
     }
 
     fn name(n: u8) -> [u8; 16] {

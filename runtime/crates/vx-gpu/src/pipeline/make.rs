@@ -892,9 +892,15 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
+    // This run's first ask of a graphics pipeline: how long it stands is
+    // kept for the next start's order (`super::waited`).
+    let mut first_wait = None;
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
+        if !p.computes() && super::waited::on() {
+            first_wait = Some(Instant::now());
+        }
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
@@ -909,6 +915,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if skips_unmade_geometry(p) {
+            // `VICTORYX_ASYNC_GEOMETRY`: drawn with nothing while it is made.
+            note_geometry_left_out(frame);
+            if let Some(began) = first_wait {
+                super::waited::note(&p.key, began.elapsed());
+            }
+            return p.made.get()?.as_ref();
+        }
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
@@ -943,7 +957,88 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
+    if let Some(began) = first_wait {
+        super::waited::note(&p.key, began.elapsed());
+    }
     p.made.get()?.as_ref()
+}
+
+/// `VICTORYX_ASYNC_GEOMETRY=1` (off by default; IT LOWERS THE PICTURE): a
+/// draw in play whose pipeline is not made yet is left out rather than
+/// waited for ([`ready`]), if the pipeline draws depth-tested to colour
+/// targets (`GraphicsState::draws_depth_tested_colour`: world geometry and
+/// its materials) and what it draws does not last ([`Pending::lasting`]: no
+/// dispatch, culling or bake). Its workers make it meanwhile, as asked for.
+///
+/// Every such first draw then shows nothing for the frames the making
+/// takes: geometry pops in, the temporal filter's history holds the gap for
+/// a few frames, and what the title carries over from it can stay wrong. The
+/// console waits; so does ReVIve without this, and its variant prediction
+/// already makes the measured first-draw freezes go. For remaining freezes
+/// on a cold cache, and for the user to choose, never as a default.
+/// Shadow and other depth-only passes, screen passes and effects still wait:
+/// a shadow cascade cached with casters left out stays so for its lifetime.
+///
+/// After skuza-oss/vodka 6ac2444 (GPL-3.0-or-later), its asynchronous
+/// geometry (`is_async_geometry`, where its own default skips the wait).
+fn async_geometry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORYX_ASYNC_GEOMETRY").as_deref().map(str::trim) == Ok("1");
+        if on {
+            tracing::warn!(
+                "pipelines (VICTORYX_ASYNC_GEOMETRY): draws of world geometry whose pipeline is still being made are \
+                 left out in play; the picture differs from the console's in those frames"
+            );
+        }
+        on
+    })
+}
+
+/// Whether [`ready`] leaves out a draw with `p` while `p` is made
+/// ([`async_geometry`]).
+fn skips_unmade_geometry(p: &Pending) -> bool {
+    async_geometry()
+        && geometry_left_out(
+            holding_input(),
+            p.base.is_some(),
+            p.lasting(),
+            p.graphics.as_deref().is_some_and(GraphicsState::draws_depth_tested_colour),
+        )
+}
+
+/// [`skips_unmade_geometry`] with the switch on: in play, not a quad mask
+/// variant (those draw with their base pipeline meanwhile), not lasting,
+/// depth-tested colour.
+fn geometry_left_out(holding: bool, quad_variant: bool, lasting: bool, depth_tested_colour: bool) -> bool {
+    !holding && !quad_variant && !lasting && depth_tested_colour
+}
+
+/// Draws left out by [`async_geometry`]: in all, and in the frame being
+/// counted (its number and count), said a line per frame for the first
+/// [`GEOMETRY_FRAMES_SAID`] frames that had any.
+static GEOMETRY_LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+static GEOMETRY_FRAME: Mutex<(u64, u64, u64)> = Mutex::new((u64::MAX, 0, 0));
+const GEOMETRY_FRAMES_SAID: u64 = 400;
+
+fn note_geometry_left_out(frame: u64) {
+    let total = GEOMETRY_LEFT_OUT.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut counted = GEOMETRY_FRAME.lock();
+    let (at, count, said) = &mut *counted;
+    if *at == frame {
+        *count += 1;
+        return;
+    }
+    if *count != 0 && *said < GEOMETRY_FRAMES_SAID {
+        *said += 1;
+        tracing::info!(
+            frame = *at,
+            draws = *count,
+            total = total - 1,
+            "pipelines: draws of geometry left out while their pipelines are made (VICTORYX_ASYNC_GEOMETRY)"
+        );
+    }
+    (*at, *count) = (frame, 1);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1164,6 +1259,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 DONE_WAITERS.fetch_sub(1, Ordering::SeqCst);
             }
         }
+        back_off_play();
         DONE_WAITERS.fetch_add(1, Ordering::SeqCst);
         let _wg = WaitGuard;
         let (lock, done) = &DONE;
@@ -1186,6 +1282,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     if waited >= SPLIT_WAIT && !holding_input() {
         say_split(p, started, waited, frame);
+    }
+    if !holding_input() {
+        note_wait_read(p, waited);
     }
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
@@ -1234,6 +1333,76 @@ const LONG_WAIT: Duration = Duration::from_millis(250);
 
 /// A wait for a pipeline long enough to say where its time went ([`say_split`]).
 const SPLIT_WAIT: Duration = Duration::from_millis(50);
+
+/// Each wait in play ([`wait_for`]): how long it was and how much of its
+/// pipeline's making read the blob from disk (`Step::Read`), in µs; `None`
+/// for a wait with no times of its making. At most [`WAIT_READS_KEPT`].
+static WAIT_READS: Mutex<Vec<Option<(u32, u32)>>> = Mutex::new(Vec::new());
+const WAIT_READS_KEPT: usize = 1 << 16;
+
+/// Notes the blob read's part of a wait in play ([`say_wait_reads`]).
+fn note_wait_read(p: &Pending, waited: Duration) {
+    let us = |d: Duration| u32::try_from(d.as_micros()).unwrap_or(u32::MAX);
+    let read = p.split.lock().as_deref().map(|split| split.of(Step::Read));
+    let mut reads = WAIT_READS.lock();
+    if reads.len() < WAIT_READS_KEPT {
+        reads.push(read.map(|read| (us(waited), us(read))));
+    }
+}
+
+/// What the blob reads were of the waits in play ([`wait_reads`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct WaitReads {
+    waits: usize,
+    /// Of them, those with no times of their making.
+    untimed: usize,
+    /// Of the timed ones: the read's ms at the median and at 95%, the read's
+    /// share of the wait at the median and at 95%, and how many read for a
+    /// millisecond or more.
+    read_ms: [f64; 2],
+    share: [f64; 2],
+    over_1_ms: usize,
+}
+
+fn wait_reads(samples: &[Option<(u32, u32)>]) -> WaitReads {
+    let timed: Vec<(u32, u32)> = samples.iter().flatten().copied().collect();
+    let at = |sorted: &[f64], q: f64| {
+        sorted.get(((sorted.len() as f64 - 1.0) * q).round() as usize).copied().unwrap_or(0.0)
+    };
+    let mut read_ms: Vec<f64> = timed.iter().map(|&(_, read)| f64::from(read) / 1e3).collect();
+    let mut share: Vec<f64> =
+        timed.iter().map(|&(waited, read)| if waited == 0 { 0.0 } else { (f64::from(read) / f64::from(waited)).min(1.0) }).collect();
+    read_ms.sort_by(f64::total_cmp);
+    share.sort_by(f64::total_cmp);
+    WaitReads {
+        waits: samples.len(),
+        untimed: samples.len() - timed.len(),
+        read_ms: [at(&read_ms, 0.5), at(&read_ms, 0.95)],
+        share: [at(&share, 0.5), at(&share, 0.95)],
+        over_1_ms: timed.iter().filter(|&&(_, read)| read >= 1_000).count(),
+    }
+}
+
+/// At the end of a run: how much of the waits for pipelines in play was the
+/// read of their blobs from disk, one file each. If it is a millisecond or
+/// more at 95%, packing the blobs into one file (as larp-more-better does,
+/// a GPL-3.0-or-later fork) is worth its format; if not, it is not.
+pub(super) fn say_wait_reads() {
+    let reads = wait_reads(&WAIT_READS.lock());
+    if reads.waits == 0 {
+        return;
+    }
+    tracing::info!(
+        waits = reads.waits,
+        untimed = reads.untimed,
+        read_ms_p50 = format_args!("{:.2}", reads.read_ms[0]),
+        read_ms_p95 = format_args!("{:.2}", reads.read_ms[1]),
+        read_share_p50 = format_args!("{:.3}", reads.share[0]),
+        read_share_p95 = format_args!("{:.3}", reads.share[1]),
+        read_over_1_ms = reads.over_1_ms,
+        "pipeline waits in play: their blobs' reads from disk"
+    );
+}
 
 /// Says where the time of a wait in play went: for the first 400.
 fn say_split(p: &Pending, started: Instant, waited: Duration, frame: u64) {
@@ -1584,6 +1753,7 @@ fn until_made(p: &Pending, left: Duration) {
             DONE_WAITERS.fetch_sub(1, Ordering::SeqCst);
         }
     }
+    back_off_play();
     DONE_WAITERS.fetch_add(1, Ordering::SeqCst);
     let _wg = WaitGuard;
     let (lock, done) = &DONE;
@@ -2001,6 +2171,9 @@ fn listed() {
         // ~1-2 s while shader translation overlaps on remaining chunks.
         const PRETRANSLATE_CHUNK: usize = 256;
         let hold_tier = hold_compute.len() + hold_graphics.len();
+        if super::waited::on() {
+            order_by_waits(&mut hold_graphics);
+        }
         hold_compute.extend(hold_graphics);
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
         let pretranslate_threads = pretranslate_threads_for(logical);
@@ -2465,6 +2638,16 @@ struct Queue {
     /// paused), and how many are.
     play_cap: usize,
     play_making: usize,
+    /// The shaders ([`stage_keys`]) whose first pipeline a worker is making
+    /// now, with that worker, until it comes for its next one
+    /// ([`Queue::done`]); kept only with `VICTORYX_COMPILE_DEDUP`.
+    compiling: Vec<(usize, usize)>,
+    /// Every shader a worker has begun a pipeline of ([`Queue::begin`]).
+    compile_started: Option<FxHashSet<usize>>,
+    /// How far into the queued lanes [`Queue::pop`] looks for a pipeline
+    /// none of whose shaders is in [`Queue::compiling`] ([`compile_lookahead`],
+    /// 0: it takes the first); `None` until first read.
+    lookahead: Option<usize>,
 }
 
 impl Queue {
@@ -2477,6 +2660,26 @@ impl Queue {
             play: VecDeque::new(),
             play_cap: 0,
             play_making: 0,
+            compiling: Vec::new(),
+            compile_started: None,
+            lookahead: None,
+        }
+    }
+
+    /// Worker `worker` made what it took last: its shaders are free for the
+    /// others ([`Queue::compiling`]).
+    fn done(&mut self, worker: usize) {
+        self.compiling.retain(|&(w, _)| w != worker);
+    }
+
+    /// Worker `worker` begins `p`: those of its shaders no worker began a
+    /// pipeline of before are being compiled by it ([`Queue::compiling`]).
+    fn begin(&mut self, worker: usize, p: &Pending) {
+        let started = self.compile_started.get_or_insert_with(FxHashSet::default);
+        for key in stage_keys(p) {
+            if started.insert(key) {
+                self.compiling.push((worker, key));
+            }
         }
     }
 
@@ -2508,23 +2711,24 @@ impl Queue {
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.done(worker);
+        let lookahead = *self.lookahead.get_or_insert_with(compile_lookahead);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
+        // A queued entry can have been asked for since, and claimed. Only the
+        // graphics lanes look ahead: one asked for goes first whatever it
+        // shares, and a compute pipeline is the slowest to wait for.
         let p = requested
             .or_else(|| {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
-            .or_else(|| {
-                std::iter::from_fn(|| self.queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
-            .or_else(|| {
-                std::iter::from_fn(|| self.background_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })?;
+            .or_else(|| pop_queued(&mut self.queued, &self.compiling, lookahead))
+            .or_else(|| pop_queued(&mut self.background_queued, &self.compiling, lookahead))?;
+        if lookahead != 0 {
+            self.begin(worker, &p);
+        }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
         Some(p)
@@ -2551,6 +2755,72 @@ impl Queue {
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
 
+/// What the workers tell `p`'s shaders apart by ([`Queue::compiling`]): each
+/// shared container, never freed (`super::shader`), and the low bit for a
+/// quad mask variant's pixel stage, which is a program of its own.
+fn stage_keys(p: &Pending) -> impl Iterator<Item = usize> + '_ {
+    let quad = p.base.is_some();
+    p.shaders
+        .iter()
+        .map(move |s| shader_id(s) | usize::from(quad && s.stage == "pixel"))
+}
+
+/// The next queued pipeline of `lane`: the first one none of whose shaders
+/// another worker is compiling ([`Queue::compiling`]) among the first
+/// `lookahead`, else the first. With `lookahead` 0 the first, as before
+/// `VICTORYX_COMPILE_DEDUP`.
+///
+/// A material's variants stand side by side in the queue and share their
+/// shaders. Two workers that take two of them at once both stand for the
+/// same translation (one makes it, the other waits on it,
+/// `super::Shader::translated`) and give the driver the same new programs
+/// at the same time; taking a pipeline of other shaders meanwhile keeps
+/// them both working. Only the order the queued are taken in changes.
+///
+/// Ported from skuza-oss/vodka e29d946 (GPL-3.0-or-later), its compile
+/// deduplication (larpcity/larp#4434, a cold-cache processor saving measured
+/// by its own users on other cards; not measured here).
+fn pop_queued(lane: &mut VecDeque<Arc<Pending>>, compiling: &[(usize, usize)], lookahead: usize) -> Option<Arc<Pending>> {
+    let queued = |p: &Arc<Pending>| p.queue_state.load(Ordering::Relaxed) == QUEUED;
+    while lane.front().is_some_and(|p| !queued(p)) {
+        lane.pop_front();
+    }
+    if lookahead == 0 || compiling.is_empty() {
+        return lane.pop_front();
+    }
+    let free = |p: &Arc<Pending>| !stage_keys(p).any(|key| compiling.iter().any(|&(_, c)| c == key));
+    let at = lane.iter().take(lookahead).position(|p| queued(p) && free(p)).unwrap_or(0);
+    lane.remove(at)
+}
+
+/// How far [`pop_queued`] looks: `VICTORYX_COMPILE_LOOKAHEAD` (default 256,
+/// 1 to 4096) with `VICTORYX_COMPILE_DEDUP` on, else 0.
+fn compile_lookahead() -> usize {
+    static LOOKAHEAD: OnceLock<usize> = OnceLock::new();
+    *LOOKAHEAD.get_or_init(|| {
+        let lookahead = parse_compile_lookahead(
+            std::env::var("VICTORYX_COMPILE_DEDUP").ok().as_deref(),
+            std::env::var("VICTORYX_COMPILE_LOOKAHEAD").ok().as_deref(),
+        );
+        if lookahead != 0 {
+            tracing::info!(
+                lookahead,
+                "pipelines: a worker takes a queued pipeline whose new shaders no other worker is compiling (VICTORYX_COMPILE_DEDUP)"
+            );
+        }
+        lookahead
+    })
+}
+
+fn parse_compile_lookahead(dedup: Option<&str>, lookahead: Option<&str>) -> usize {
+    const DEFAULT: usize = 256;
+    let on = dedup.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    if !on {
+        return 0;
+    }
+    lookahead.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0).map_or(DEFAULT, |n| n.min(4096))
+}
+
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
@@ -2558,6 +2828,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
     // to release the pipeline it is making ([`Pending::make`]).
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
+    }
+    if priority == REQUESTED {
+        back_off_play();
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
@@ -2591,7 +2864,7 @@ fn next(worker: usize) -> (Arc<Pending>, bool) {
         if let Some(p) = queue.pop(worker) {
             return (p, false);
         }
-        if let Some(p) = queue.pop_play(worker, others_wanted()) {
+        if let Some(p) = queue.pop_play(worker, others_wanted() || play_paused()) {
             return (p, true);
         }
         AVAILABLE.wait(&mut queue);
@@ -2602,6 +2875,126 @@ fn next(worker: usize) -> (Arc<Pending>, bool) {
 /// made, or a thread waits for any: the lane hands out none meanwhile.
 fn others_wanted() -> bool {
     WAITING.load(Ordering::Relaxed) != 0 || DONE_WAITERS.load(Ordering::Relaxed) != 0
+}
+
+/// How long the lane made in play stands back after a sign that the title
+/// needs the processors (`VICTORYX_WARM_BACKOFF_MS`, only with
+/// `VICTORYX_WARM_BACKGROUND=auto`): `None` while it does not.
+///
+/// [`others_wanted`] holds the lane back only while urgent work is queued
+/// or waited for at that instant. In an area change the title asks for its
+/// pipelines one after another, and a background compile of 0.2 to 0.7 s
+/// that starts in the gap between two of them still runs when the next one
+/// comes; a slow frame says the same of the title's own threads. After
+/// either the lane takes nothing new for a while ([`back_off_play`]).
+/// Pipelines it is making then are finished.
+///
+/// Ported from PengVIn bd66bed (GPL-3.0-or-later), its warm-up pacing
+/// (`back_off`, 750 ms, and its slow-frame test); its pressure readings are
+/// Linux's and are not taken.
+fn warm_backoff() -> Option<Duration> {
+    static BACKOFF: OnceLock<Option<Duration>> = OnceLock::new();
+    *BACKOFF.get_or_init(|| {
+        let raw = std::env::var("VICTORYX_WARM_BACKOFF_MS").ok();
+        let backoff = parse_warm_backoff(raw.as_deref()).filter(|_| warm_background() == WarmBackground::InPlay);
+        if let Some(d) = backoff {
+            tracing::info!(
+                ms = d.as_millis() as u64,
+                "pipelines in play: the lane stands back after an urgent pipeline or a slow frame (VICTORYX_WARM_BACKOFF_MS)"
+            );
+        }
+        backoff
+    })
+}
+
+/// The back-off PengVIn uses ([`warm_backoff`]).
+const WARM_BACKOFF_DEFAULT: Duration = Duration::from_millis(750);
+
+/// The words `VICTORYX_WARM_BACKOFF_MS` takes: unset, `0` or `off` for none
+/// (the lane as it was), `on` for [`WARM_BACKOFF_DEFAULT`], or milliseconds
+/// (up to a minute).
+fn parse_warm_backoff(raw: Option<&str>) -> Option<Duration> {
+    let raw = raw?.trim().to_ascii_lowercase();
+    match raw.as_str() {
+        "" | "0" | "off" | "false" | "no" => None,
+        "on" | "true" | "yes" => Some(WARM_BACKOFF_DEFAULT),
+        ms => ms.parse::<u64>().ok().filter(|&ms| ms > 0).map(|ms| Duration::from_millis(ms.min(60_000))),
+    }
+}
+
+/// Microseconds since the first look at this clock: the lane's pause and the
+/// presents' pace are kept in these.
+fn pace_now_us() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Until when (in [`pace_now_us`]) the lane made in play takes nothing new;
+/// 0: never paused.
+static PLAY_PAUSE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// A pipeline is urgent, or a frame was slow: the lane takes nothing new for
+/// [`warm_backoff`] from now (later, if it was paused longer already).
+fn back_off_play() {
+    if let Some(d) = warm_backoff() {
+        let until = pace_now_us().saturating_add(u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
+        PLAY_PAUSE_UNTIL.fetch_max(until, Ordering::Relaxed);
+    }
+}
+
+/// Whether the lane made in play stands back now ([`back_off_play`]).
+fn play_paused() -> bool {
+    paused_at(PLAY_PAUSE_UNTIL.load(Ordering::Relaxed), pace_now_us())
+}
+
+fn paused_at(until_us: u64, now_us: u64) -> bool {
+    until_us > now_us
+}
+
+/// The pace of the title's presents: a frame much slower than the usual is a
+/// sign that its threads want the processors ([`note_present`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct Pace {
+    /// The last present (0: none yet) and the usual time between two, in µs
+    /// (0: not known yet).
+    last_us: u64,
+    usual_us: u64,
+}
+
+impl Pace {
+    /// Frames this short or long say nothing of the usual pace: a burst of
+    /// presents, or a load or a pause.
+    const USUAL_FROM_US: u64 = 1_000;
+    const USUAL_TO_US: u64 = 150_000;
+
+    /// A present at `now_us`: whether the frame it ends was slow, over one and
+    /// a half times the usual plus 2 ms. The usual follows frames of 1 to 150 ms
+    /// at 1/32 a frame.
+    fn present(&mut self, now_us: u64) -> bool {
+        let last = std::mem::replace(&mut self.last_us, now_us);
+        if last == 0 {
+            return false;
+        }
+        let frame = now_us.saturating_sub(last);
+        let slow = self.usual_us != 0 && frame > self.usual_us.saturating_mul(3) / 2 + 2_000;
+        if (Self::USUAL_FROM_US..=Self::USUAL_TO_US).contains(&frame) {
+            self.usual_us = if self.usual_us == 0 { frame } else { (self.usual_us * 31 + frame) / 32 };
+        }
+        slow
+    }
+}
+
+/// The title presented a frame (`crate::host`): one that was slow makes the
+/// lane made in play stand back ([`back_off_play`]). Nothing without
+/// [`warm_backoff`].
+pub(crate) fn note_present() {
+    if warm_backoff().is_none() {
+        return;
+    }
+    static PACE: Mutex<Pace> = Mutex::new(Pace { last_us: 0, usual_us: 0 });
+    if PACE.lock().present(pace_now_us()) {
+        back_off_play();
+    }
 }
 
 /// A worker is done with `p` (or lost with it, [`lost`]): counted as finished
@@ -2676,11 +3069,28 @@ fn play_rank(shared: usize, of: usize, effect: bool) -> u8 {
 /// that a worker keeps its translation from one to the next ([`Passing`]).
 /// Each key is made once, on the lane's own thread.
 fn play_order(jobs: &mut [Arc<Pending>], drawn_shaders: &FxHashSet<usize>) {
+    let by_waits = super::waited::on();
     jobs.sort_by_cached_key(|p| {
         let shared = p.shaders.iter().filter(|s| drawn_shaders.contains(&shader_id(s))).count();
         let effect = p.graphics.as_deref().is_some_and(GraphicsState::draws_without_depth);
-        (play_rank(shared, p.shaders.len(), effect), p.shaders.last().map(shader_id))
+        // Ahead of the rank, with `VICTORYX_WARM_BY_WAITS`: what first draws
+        // of earlier runs waited for longest and most often ([`order_by_waits`]).
+        let waited = if by_waits { super::waited::priority_of(&p.key) } else { 0 };
+        (
+            std::cmp::Reverse(waited),
+            play_rank(shared, p.shaders.len(), effect),
+            p.shaders.last().map(shader_id),
+        )
     });
+}
+
+/// Puts `jobs` in the order of what first draws of earlier runs waited for
+/// longest and most often (`super::waited`, `VICTORYX_WARM_BY_WAITS`), the
+/// list's own order among equals. The menu's hold makes all of them before
+/// the world in any order; this one counts where it ends with some still
+/// unmade ([`HOLD_STUCK`]).
+fn order_by_waits(jobs: &mut [Arc<Pending>]) {
+    jobs.sort_by_cached_key(|p| std::cmp::Reverse(super::waited::priority_of(&p.key)));
 }
 
 /// What was handed to the lane made in play since the last time and is still
@@ -2856,7 +3266,9 @@ fn play_lane(drawn_shaders: &FxHashSet<usize>, mut last: Vec<Arc<Pending>>) {
                 queue.play.push_front(p);
             }
             queue.play_cap = if low || ends.is_some() { 0 } else { cap };
-            if !others_wanted() {
+            // Paused ([`back_off_play`]): the workers are woken again at the
+            // first tick after the pause.
+            if !others_wanted() && !play_paused() {
                 for _ in 0..queue.play_cap.saturating_sub(queue.play_making).min(queue.play.len()) {
                     AVAILABLE.notify_one();
                 }
@@ -3541,6 +3953,8 @@ fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
             if let Some(role) = hold_role
                 && leaves(role.index, role.steady, holding)
             {
+                // Its shaders are no longer being compiled by it.
+                QUEUE.lock().done(slot);
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
@@ -4192,6 +4606,8 @@ fn lost(slot: usize) {
     let Some(p) = job else {
         return;
     };
+    // Asleep in the driver for good: what it compiled is free for the others.
+    QUEUE.lock().done(slot);
     GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
     tracing::error!(
         key = p.key,
@@ -4661,6 +5077,74 @@ mod tests {
     }
 
     #[test]
+    fn with_dedup_a_worker_passes_over_the_new_shaders_another_compiles() {
+        let [vs, ps, other_vs] = [program("vertex", "vs"), program("pixel", "ps"), program("vertex", "other")];
+        let base = graphics_pending(&[&vs, &ps], 1);
+        let shared = graphics_pending(&[&vs, &ps], 1);
+        let other = graphics_pending(&[&other_vs], 1);
+        let mut queue = Queue::new();
+        queue.lookahead = Some(256);
+        for p in [&base, &shared, &other] {
+            queue.push(p, QUEUED);
+        }
+        queue.push(&base, REQUESTED);
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &base));
+        assert_eq!(queue.compiling.len(), 2, "both shaders are new");
+        assert!(Arc::ptr_eq(&queue.pop(1).unwrap(), &other), "the one sharing worker 0's shaders waits");
+        queue.done(1);
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &shared));
+        assert!(queue.compiling.is_empty(), "begun before: compiled by none now");
+
+        // A quad mask variant's pixel stage is a program of its own.
+        let quad = Arc::new(Pending::quad_of(&base));
+        queue.push(&quad, QUEUED);
+        assert!(Arc::ptr_eq(&queue.pop(1).unwrap(), &quad));
+        assert_eq!(queue.compiling, [(1, shader_id(&ps) | 1)]);
+        let again = Arc::new(Pending::quad_of(&base));
+        queue.push(&again, REQUESTED);
+        assert!(Arc::ptr_eq(&queue.pop(1).unwrap(), &again), "one asked for never waits for another");
+        assert!(queue.compiling.is_empty());
+    }
+
+    #[test]
+    fn without_dedup_or_past_the_lookahead_the_first_queued_goes() {
+        let [vs, ps, other_vs] = [program("vertex", "vs"), program("pixel", "ps"), program("vertex", "other")];
+        for (lookahead, second) in [(0, "shared"), (1, "shared"), (2, "other")] {
+            let base = graphics_pending(&[&vs, &ps], 1);
+            let shared = graphics_pending(&[&vs, &ps], 1);
+            let other = graphics_pending(&[&other_vs], 1);
+            let mut queue = Queue::new();
+            queue.lookahead = Some(lookahead);
+            for p in [&base, &shared, &other] {
+                queue.push(p, QUEUED);
+            }
+            assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &base));
+            let taken = queue.pop(1).unwrap();
+            let wanted = if second == "shared" { &shared } else { &other };
+            assert!(Arc::ptr_eq(&taken, wanted), "lookahead {lookahead}");
+            if lookahead == 0 {
+                assert!(queue.compiling.is_empty(), "nothing is kept without the switch");
+            }
+        }
+        // A worker that leaves gives its shaders back.
+        let mut queue = Queue::new();
+        queue.compiling.extend([(2, 10), (3, 11)]);
+        queue.done(3);
+        assert_eq!(queue.compiling, [(2, 10)]);
+    }
+
+    #[test]
+    fn the_dedup_switch_is_off_unless_asked_and_bounds_its_lookahead() {
+        assert_eq!(parse_compile_lookahead(None, Some("64")), 0);
+        assert_eq!(parse_compile_lookahead(Some("0"), None), 0);
+        assert_eq!(parse_compile_lookahead(Some("1"), None), 256);
+        assert_eq!(parse_compile_lookahead(Some(" on "), Some("64")), 64);
+        assert_eq!(parse_compile_lookahead(Some("yes"), Some("0")), 256);
+        assert_eq!(parse_compile_lookahead(Some("true"), Some("100000")), 4096);
+        assert_eq!(parse_compile_lookahead(Some("1"), Some("many")), 256);
+    }
+
+    #[test]
     fn the_lane_made_in_play_takes_those_near_drawn_ones_then_effects_then_the_rest() {
         let [vs, drawn_vs] = [program("vertex", "vs"), program("vertex", "drawn vs")];
         let [ps, drawn_ps] = [program("pixel", "ps"), program("pixel", "drawn ps")];
@@ -4716,6 +5200,74 @@ mod tests {
         assert_eq!(queue.play_making, 2);
         queue.play.push_back(pending("vertex", "e"));
         assert!(queue.pop_play(2, false).is_none(), "the cap");
+    }
+
+    #[test]
+    fn only_world_geometry_in_play_is_left_out_while_made() {
+        assert!(geometry_left_out(false, false, false, true));
+        assert!(!geometry_left_out(true, false, false, true), "at the menu's hold every draw waits");
+        assert!(!geometry_left_out(false, true, false, true), "a quad mask variant has its base pipeline");
+        assert!(!geometry_left_out(false, false, true, true), "a lasting draw (cull, bake) waits");
+        assert!(!geometry_left_out(false, false, false, false), "depth only, screen passes, effects wait");
+        // Off unless asked: the switch is read once and is not set for tests.
+        let p = graphics_pending(&[&program("vertex", "geometry")], 1);
+        assert!(!skips_unmade_geometry(&p));
+    }
+
+    #[test]
+    fn the_blob_reads_of_the_waits_in_play_are_told_at_the_median_and_95_percent() {
+        assert_eq!(wait_reads(&[]), WaitReads::default());
+        // Twenty timed waits of 10 ms reading 0.0 to 1.9 ms, and one untimed.
+        let mut samples: Vec<Option<(u32, u32)>> = (0..20).map(|i| Some((10_000, i * 100))).collect();
+        samples.push(None);
+        samples.push(Some((0, 0)));
+        let reads = wait_reads(&samples);
+        assert_eq!((reads.waits, reads.untimed), (22, 1));
+        assert_eq!(reads.over_1_ms, 10);
+        assert!((reads.read_ms[0] - 0.9).abs() < 1e-9, "{:?}", reads.read_ms);
+        assert!((reads.read_ms[1] - 1.8).abs() < 1e-9, "{:?}", reads.read_ms);
+        assert!((reads.share[0] - 0.09).abs() < 1e-9, "{:?}", reads.share);
+        // A read longer than its wait (made before the wait began) is all of it.
+        assert_eq!(wait_reads(&[Some((1_000, 5_000))]).share, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn the_back_off_is_off_unless_asked_and_takes_ms_or_on() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some(" no "), Some("soon"), Some("-5")] {
+            assert_eq!(parse_warm_backoff(off), None, "{off:?}");
+        }
+        assert_eq!(parse_warm_backoff(Some("on")), Some(WARM_BACKOFF_DEFAULT));
+        assert_eq!(parse_warm_backoff(Some("750")), Some(Duration::from_millis(750)));
+        assert_eq!(parse_warm_backoff(Some(" 200 ")), Some(Duration::from_millis(200)));
+        assert_eq!(parse_warm_backoff(Some("999999")), Some(Duration::from_secs(60)), "a minute at most");
+        assert!(paused_at(1_000, 999));
+        assert!(!paused_at(1_000, 1_000));
+        assert!(!paused_at(0, 0), "never paused");
+    }
+
+    #[test]
+    fn a_frame_half_again_as_slow_as_the_usual_plus_2_ms_is_slow() {
+        let mut pace = Pace::default();
+        let mut at = 1_000_000;
+        assert!(!pace.present(at), "the first present has no frame");
+        for _ in 0..64 {
+            at += 20_000;
+            assert!(!pace.present(at));
+        }
+        assert_eq!(pace.usual_us, 20_000);
+        // 1.5 x 20 ms + 2 ms = 32 ms.
+        assert!(!{ pace }.present(at + 32_000), "at the line");
+        at += 32_001;
+        assert!(pace.present(at), "past it");
+        // A load of seconds is slow, and leaves the usual pace as it was.
+        let usual = pace.usual_us;
+        at += 3_000_000;
+        assert!(pace.present(at));
+        assert_eq!(pace.usual_us, usual);
+        // So does a burst of presents under a millisecond apart.
+        at += 500;
+        assert!(!pace.present(at));
+        assert_eq!(pace.usual_us, usual);
     }
 
     #[test]

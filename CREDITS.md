@@ -228,6 +228,13 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - A count per bucket of the descriptor slots the texture registry knows, so that a slot it
     cannot know is torn down without the registry's lock (be442fa), as a switch
     (`VICTORYX_TEXEVENTS_SHOWN_BIT`).
+  - Its idea of naming every runtime-only switch, so that a launcher setting does not throw
+    the warm pipeline manifest away (60e4ffd): our own names, with a test that keeps the
+    switches only the HLE and core crates read on the list (`vx-gpu` `pipeline/manifest.rs`).
+  - A pipeline worker passing over queued pipelines whose new shaders another worker is
+    compiling, within a lookahead, as a switch (`VICTORYX_COMPILE_DEDUP`) (e29d946).
+  - Draws of world geometry left out while their pipeline is made, as an opt-in switch that
+    lowers the picture (`VICTORYX_ASYNC_GEOMETRY`, off by default) (6ac2444).
 
 ## Fixes from larp-more-better
 
@@ -274,6 +281,12 @@ which licence. Nothing listed here is presented as ReVIve's own.
     (`vehicle_pool.rs`), named in title-thread samples and crash reports.
   - Its staging pool's memory of the most blocks in use over 300 s (7ae3cb1), for the texture
     upload arenas (`VICTORYX_UPLOAD_HOLD_S`).
+  - Its warm-up pacing: background pipeline work stands back 750 ms after an urgent compile
+    or a frame over 1.5 times the usual plus 2 ms, as a switch for the pipelines made in play
+    (`VICTORYX_WARM_BACKOFF_MS`, `vx-gpu` `pipeline/make.rs`; 9293224).
+  - Its wait history: the worst first-draw wait of a pipeline, decayed by 1/8 a run, times
+    the runs that drew it, as the warm order of the next start, as a switch
+    (`VICTORYX_WARM_BY_WAITS`, `vx-gpu` `pipeline/waited.rs`; 9293224).
 
 ## Projects larp builds on (as larp credits them)
 
