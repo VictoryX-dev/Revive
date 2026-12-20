@@ -2,9 +2,11 @@
 //! GPU yet, so only signals (the title's, later our queues') move one.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -34,6 +36,9 @@ struct Fence {
     /// `WaitOnAddress(&self.value)` so [`set`] skips `WakeByAddressAll` on
     /// the common 0-waiter path.
     null_waiters: AtomicU32,
+    /// The highest value a queue was told to signal ([`submitted`]): a
+    /// title poll for a value up to it will see it set ([`wait_polled`]).
+    submitted: AtomicU64,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -55,8 +60,15 @@ pub(crate) extern "system" fn create(
         flags,
         waiters: Mutex::new(Vec::new()),
         null_waiters: AtomicU32::new(0),
+        submitted: AtomicU64::new(0),
     });
-    object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
+    let hr = object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out);
+    if poll_sleep() && hr == S_OK && !out.is_null() {
+        // SAFETY: checked non-null; `hand_out` wrote the new fence there.
+        let this = unsafe { out.read() };
+        polled().get_or_insert_with(HashMap::new).insert((&raw const self::fence(this).value) as usize, this as usize);
+    }
+    hr
 }
 
 fn set_event(event: usize) {
@@ -73,7 +85,18 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Fence>(this)
+    if !poll_sleep() {
+        return object::release_boxed::<Fence>(this);
+    }
+    // Found by its value's address ([`wait_polled`]): the last release
+    // takes it off that list, under the list's lock, before it is freed.
+    object::release_boxed_held::<Fence, _>(this, || {
+        let mut list = polled();
+        if let Some(list) = list.as_mut() {
+            list.remove(&((&raw const fence(this).value) as usize));
+        }
+        list
+    })
 }
 
 /// Owned COM reference to a [`Fence`], preventing use-after-free when a queue
@@ -196,6 +219,103 @@ pub(crate) fn set(this: This, value: u64) {
         }
     }
 }
+/// A queue was told to signal the fence to `value`: it will be set there
+/// once what the queue runs before it has run.
+pub(crate) fn submitted(this: This, value: u64) {
+    fence(this).submitted.fetch_max(value, Ordering::AcqRel);
+}
+
+/// `VICTORYX_FENCE_POLL_SLEEP`: `1`, `on`, `true` or `yes`; read once. With
+/// it the title's fence poll sleeps on the fence (`vx_loader::fence_poll`,
+/// [`wait_polled`]).
+pub fn poll_sleep() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORYX_FENCE_POLL_SLEEP")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// Fences by the address of their value (with [`poll_sleep`] only).
+static POLLED: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+
+fn polled() -> MutexGuard<'static, Option<HashMap<usize, usize>>> {
+    POLLED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The longest a title poll sleeps here, and the slice it sleeps in: the
+/// poll then tests the value itself, as it would after its `Sleep(0)`.
+const POLL_SLEEP_MOST: Duration = Duration::from_millis(2);
+const POLL_SLEEP_SLICE_MS: u32 = 1;
+
+/// The title's fence poll (`vx_loader::fence_poll`): sleeps until the fence
+/// whose value is at `address` reaches `target`; true if it has. False at
+/// once, for the title's `Sleep(0)`, unless `address` is one of our fences
+/// and a queue was told to signal it to `target` or more: then it will be
+/// set ([`set`], which wakes this), and the sleep ends there, after
+/// [`POLL_SLEEP_MOST`] at the latest. Ported from PengVIn
+/// (rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b) bd66bed `d3d12x/fence.rs`
+/// `wait_polled` (GPL-3.0-or-later).
+pub extern "C" fn wait_polled(address: u64, target: u64) -> bool {
+    let this = {
+        let list = polled();
+        let Some(&this) = list.as_ref().and_then(|l| l.get(&(address as usize))) else {
+            return false;
+        };
+        // A fence whose last reference is gone is being freed: not ours to wait on.
+        if !object::add_ref_live(this as This) {
+            return false;
+        }
+        this as This
+    };
+    let reached = fence(this).sleep_until(target, POLL_SLEEP_MOST);
+    release(this);
+    reached
+}
+
+impl Fence {
+    /// Sleeps until the value reaches `target`, for at most `most`, in
+    /// slices; only if a queue was told to signal that far. Whether it has.
+    fn sleep_until(&self, target: u64, most: Duration) -> bool {
+        if self.value.load(Ordering::Acquire) >= target {
+            return true;
+        }
+        if self.submitted.load(Ordering::Acquire) < target {
+            return false;
+        }
+        struct Waiting<'a>(&'a AtomicU32);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        // Counted before the value is looked at again, so a [`set`] after
+        // that look wakes the wait.
+        self.null_waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&self.null_waiters);
+        let end = Instant::now() + most;
+        loop {
+            let mut now = self.value.load(Ordering::SeqCst);
+            if now >= target {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            // SAFETY: `self.value` is a live 8-byte `AtomicU64`; the wait
+            // ends at once if it no longer holds `now`.
+            unsafe {
+                windows_sys::Win32::System::Threading::WaitOnAddress(
+                    (&raw const self.value).cast::<c_void>(),
+                    (&raw mut now).cast::<c_void>(),
+                    size_of::<u64>(),
+                    POLL_SLEEP_SLICE_MS,
+                );
+            }
+        }
+    }
+}
+
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     set(this, value);
     // A queue may have waited for it: what it held runs now.
@@ -402,5 +522,44 @@ mod tests {
         set(retained.as_this(), 42);
         assert_eq!(value(retained.as_this()), 42);
         drop(retained);
+    }
+
+    #[test]
+    fn a_poll_sleeps_only_for_a_value_a_queue_was_told_to_signal() {
+        let f = TestFence::new(3);
+        let started = Instant::now();
+        assert!(fence(f.ptr()).sleep_until(3, Duration::from_secs(5)), "reached: at once");
+        assert!(!fence(f.ptr()).sleep_until(4, Duration::from_secs(5)), "not submitted: the title's Sleep(0)");
+        assert!(started.elapsed() < Duration::from_secs(1), "neither slept");
+        submitted(f.ptr(), 4);
+        let started = Instant::now();
+        assert!(!fence(f.ptr()).sleep_until(4, Duration::from_millis(2)), "submitted, never set: gives up");
+        assert!(started.elapsed() >= Duration::from_millis(2));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(fence(f.ptr()).null_waiters.load(Ordering::SeqCst), 0, "no waiter left counted");
+    }
+
+    #[test]
+    fn a_poll_asleep_wakes_when_the_fence_is_set() {
+        let f = Arc::new(TestFence::new(0));
+        submitted(f.ptr(), 9);
+        submitted(f.ptr(), 7);
+        assert_eq!(fence(f.ptr()).submitted.load(Ordering::Acquire), 9, "the highest one counts");
+        let setter = {
+            let f = Arc::clone(&f);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                set(f.ptr(), 9);
+            })
+        };
+        // Long enough that only the set ends it.
+        assert!(fence(f.ptr()).sleep_until(9, Duration::from_secs(10)));
+        setter.join().unwrap();
+    }
+
+    #[test]
+    fn an_address_that_is_no_fence_of_ours_falls_back_to_the_title_sleep() {
+        let other = AtomicU64::new(0);
+        assert!(!wait_polled((&raw const other) as u64, 1));
     }
 }
