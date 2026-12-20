@@ -1457,6 +1457,12 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 /// A wait of the layer's own: what follows it, and why.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
+    /// After a dispatch of `CS_DistanceWindowEmissivesCulling`
+    /// (`VICTORYX_NIGHT_WINDOW_BARRIER`): its visibility list and draw
+    /// arguments ordered before later work on this queue. Ported from
+    /// victory-bogdy V2.7.0 (GPL-3.0-only), `BOGDY_AMD_NIGHT_BARRIER`, after the
+    /// community's PR #72 to victory-bogdy.
+    WindowVisibility,
     /// After the clamp's dispatch, before the executions read its scratch
     /// (`crate::indirect`).
     ClampAfter,
@@ -1473,8 +1479,18 @@ pub(crate) enum Wait {
 }
 
 impl Wait {
+    /// The wait after a compute dispatch of the program `hash`, when the
+    /// night window barrier is `on`: after `CS_DistanceWindowEmissivesCulling`
+    /// (`a1f6cdf8874960a9`), its compute UAV writes ordered before later work.
+    /// Ported from victory-bogdy V2.7.0 (GPL-3.0-only), `BOGDY_AMD_NIGHT_BARRIER`.
+    pub(crate) fn after_compute(hash: &str, on: bool) -> Option<Self> {
+        (on && hash == WINDOW_VISIBILITY_SHADER).then_some(Self::WindowVisibility)
+    }
+
     /// The global barrier it is: from the accesses that may have written
     /// what follows reads, to the access that follows.
+    /// - After the window visibility dispatch: its compute writes before;
+    ///   anything after (draws and execute-indirect included).
     /// - After the clamp: its compute writes before; the fetch after.
     /// - Before a copy: earlier accesses, including copies and uploads
     ///   recorded outside this helper; the copy after, named by its sync.
@@ -1488,6 +1504,9 @@ impl Wait {
     /// it), so such a wait names what follows by its sync.
     fn global(self) -> Global {
         match self {
+            Wait::WindowVisibility => {
+                Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] }
+            }
             Wait::ClampAfter => Global {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
@@ -1503,6 +1522,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
+            Wait::WindowVisibility => "after the window visibility dispatch",
             Wait::ClampAfter => "after a clamp",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
@@ -1514,6 +1534,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn site(self) -> usize {
         match self {
+            Wait::WindowVisibility => stats::SITE_WINDOW_VISIBILITY,
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
@@ -1521,6 +1542,50 @@ impl Wait {
             Wait::Dump => stats::SITE_DUMP,
         }
     }
+}
+
+/// The program `CS_DistanceWindowEmissivesCulling`: it writes the visibility
+/// list and draw arguments of the lit windows by UAV. Building windows and
+/// lights flickered at night on RDNA 4 cards in victory-bogdy (its issues
+/// #49, #50, #51, #62, #135); the missing ordering is the diagnosis of the
+/// community's PR #72 to victory-bogdy, not shown by a capture. (The same hash
+/// is in vx-shader's `by_hash::stripped_gone` list, which changes only how
+/// the program is lowered, not its ordering.) Ported from victory-bogdy
+/// V2.7.0 (GPL-3.0-only), `BOGDY_AMD_NIGHT_BARRIER`.
+const WINDOW_VISIBILITY_SHADER: &str = "a1f6cdf8874960a9";
+
+/// The switch of [`night_window_barrier_on`].
+pub(crate) const NIGHT_WINDOW_BARRIER_VAR: &str = "VICTORYX_NIGHT_WINDOW_BARRIER";
+
+/// Whether `value` of `VICTORYX_NIGHT_WINDOW_BARRIER` leaves the barrier on:
+/// on unless `0`/`off`/`false`/`no`.
+fn night_window_barrier_for(value: Option<&str>) -> bool {
+    !value
+        .map(str::trim)
+        .is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off)))
+}
+
+/// `VICTORYX_NIGHT_WINDOW_BARRIER` (on by default; `0`/`off`/`false`/`no` =
+/// no wait): a global barrier after each dispatch of
+/// [`WINDOW_VISIBILITY_SHADER`], so its writes are ordered before the draws
+/// and executions that read them. Ordering only, so exact: it can only bring
+/// the picture closer to the console's. On every vendor (victory-bogdy turns it
+/// on on AMD only, where the flicker was reported; the ordering is what D3D12
+/// asks for on any card). Read once; runtime-only. Ported from victory-bogdy
+/// V2.7.0 (GPL-3.0-only), `BOGDY_AMD_NIGHT_BARRIER`, after the community's PR #72.
+pub(crate) fn night_window_barrier_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var(NIGHT_WINDOW_BARRIER_VAR).ok();
+        let on = night_window_barrier_for(value.as_deref());
+        tracing::info!(
+            on,
+            asked = value.is_some(),
+            "night window barrier: a global barrier after each window visibility dispatch \
+             (VICTORYX_NIGHT_WINDOW_BARRIER; on by default, 0 = off)"
+        );
+        on
+    })
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -2500,7 +2565,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const SITE_WINDOW_VISIBILITY: usize = 34;
+    const COUNTERS: usize = 35;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -2668,7 +2734,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp; {:.1} of these between \
+             clamp, {:.1} after the window visibility dispatch; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -2678,6 +2744,7 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_WINDOW_VISIBILITY],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -2688,6 +2755,34 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Ported from victory-bogdy V2.7.0 (GPL-3.0-only), BOGDY_AMD_NIGHT_BARRIER's tests.
+    #[test]
+    fn should_order_the_window_visibility_writes_only_when_the_night_window_barrier_is_on() {
+        let wait = Wait::after_compute("a1f6cdf8874960a9", true);
+        assert!(wait == Some(Wait::WindowVisibility));
+        let order = Wait::WindowVisibility.global();
+        assert!(order.global_takes() && order.orders_indirect());
+        assert_eq!(order.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
+        assert_eq!(order.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+        // Valid as it is on a compute list too.
+        assert!(sanitize_compute_global(order) == order);
+        // Off: no wait; another program: no wait.
+        assert!(Wait::after_compute("a1f6cdf8874960a9", false).is_none());
+        assert!(Wait::after_compute("577248728544d74b", true).is_none());
+        assert!(Wait::after_compute("A1F6CDF8874960A9", true).is_none(), "the hash is logged lowercase");
+    }
+
+    #[test]
+    fn should_keep_the_night_window_barrier_on_unless_turned_off() {
+        assert!(night_window_barrier_for(None));
+        for v in ["1", "on", " ON ", "true", "yes", "", "2"] {
+            assert!(night_window_barrier_for(Some(v)), "{v:?}");
+        }
+        for v in ["0", "off", " OFF ", "false", "FALSE", "no"] {
+            assert!(!night_window_barrier_for(Some(v)), "{v:?}");
+        }
+    }
 
     #[test]
     fn copy_source_holds_only_compatible_layouts() {

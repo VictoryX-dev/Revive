@@ -446,6 +446,27 @@ which licence. Nothing listed here is presented as ReVIve's own.
   (`runtime/crates/vx-gpu/d3d12ma/D3D12MemAlloc.cpp`) and the optional priority
   switches of the list translators (`runtime/crates/vx-gpu/src/list/thin.rs`).
 
+## Ports from VIctory Bogdy V2.7.0
+
+- **Project:** VIctory Bogdy, https://github.com/ByBogdy/victory-bogdy, by **ByBogdy**;
+  release V2.7.0 (its published source, one commit, 2318db0).
+- **Licence:** GPL-3.0-only (its `Cargo.toml` and NOTICE.md: "GPL-3.0-only as a whole"). The
+  ported code is used under version 3 of the GPL.
+- **What was taken** (each port says so in a comment):
+  - The barrier after the window visibility culling dispatch (`BOGDY_AMD_NIGHT_BARRIER`, V2.6.0)
+    as `VICTORYX_NIGHT_WINDOW_BARRIER`: `runtime/crates/vx-gpu/src/barriers.rs`
+    (`Wait::WindowVisibility`, `Wait::after_compute`) and `draw.rs` (`order_compute_output`),
+    with its tests. victory-bogdy made it after the community's PR #72 to victory-bogdy (its
+    issues #49, #50, #51, #62, #135: building windows and lights flickering at night); its
+    NOTICE.md names no author for that PR. Here on every vendor, not AMD only.
+  - The order in which kept mip textures are dropped (`BOGDY_TEX_KEEP_HOT`, V2.6.0) as
+    `VICTORYX_TEX_KEEP_HOT`, off by default: `victim`, the hot side of the keys and the marking
+    of taken-back textures in `runtime/crates/vx-gpu/src/mips.rs`, with tests adapted from its
+    own. Not taken: its steps of the VRAM guard and its byte hold (`BOGDY_TEX_KEEP_RECENT`),
+    which this runtime has no counterpart of; its 10 s recent window is used for the order only.
+  - Not taken: `BOGDY_COPY_SLAB_REUSE` (tied to an unexplained GPU hang there) and the changes
+    that alter the picture (anisotropy, night shadow levels).
+
 ## AI-assisted engineering
 
 ReVIve is developed with substantial AI assistance. AI coding assistants wrote
