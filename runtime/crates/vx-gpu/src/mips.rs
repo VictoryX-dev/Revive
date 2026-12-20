@@ -3035,14 +3035,51 @@ thread_local! {
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
 pub(crate) fn sent(handle: u64) {
+    with_mips(|m| mark_sent(m, handle));
+}
+
+/// [`sent`] for every handle of one drain, under one take of the MIPS write
+/// lock: a streaming burst sends many handles per submission, and a take
+/// per handle (each with its kept-bytes sync) made the submit thread queue
+/// behind the storage workers that many times. The marks land a few
+/// microseconds later than one by one, within the same drain; a reader of
+/// a level meanwhile still reads the upload memory, which stays until the
+/// mark ([`level_image`]).
+///
+/// After `skuza-oss/vodka` `c4a948a` (GPL-3.0-or-later), which defers the
+/// marks instead; batching keeps their order.
+pub(crate) fn sent_all(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
     with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
+        for &handle in handles {
+            mark_sent(m, handle);
         }
     });
+}
+
+/// `VICTORYX_MIPS_SENT_BATCH`: [`sent_all`] at the drain (default), or `0`
+/// for one [`sent`] per handle as before. Read once.
+pub(crate) fn sent_batched() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("VICTORYX_MIPS_SENT_BATCH")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if off {
+            tracing::info!("mips: sent handles marked one by one (VICTORYX_MIPS_SENT_BATCH=0)");
+        }
+        !off
+    })
+}
+
+fn mark_sent(m: &mut Mips, handle: u64) {
+    if let Ok(r) = record(m, handle)
+        && let Some(l) = r.loaded.as_mut()
+    {
+        l.unsent = None;
+        l.sent = true;
+    }
 }
 
 /// A reader's plain image of title level `level` of loaded handle
