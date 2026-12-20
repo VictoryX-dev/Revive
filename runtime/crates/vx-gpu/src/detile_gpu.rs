@@ -147,15 +147,29 @@ fn output_buffer_in<T: Clone>(
     let mut pool = scratch.lock();
     // 1. Pack into an already-active arena from the same frame so same-frame
     //    mips share one retire hold and minimize state transitions.
+    //    Best fit: the fullest arena the mip fits in, not the first one. First
+    //    fit cuts the free space into small tails, so a later large mip of the
+    //    same burst finds no room and grows a new 16 MiB arena or falls back to
+    //    the CPU detile. Best fit keeps the largest tail whole. Placement only;
+    //    the bytes written are the same.
+    //    Ported from `skuza-oss/vodka` `25f7ef9` (GPL-3.0-or-later).
+    let mut best: Option<(&Arc<Scratch<T>>, u64)> = None;
     for arena in &pool.arenas {
         if Arc::strong_count(arena) > 1 && arena.frame.load(Ordering::Relaxed) == frame {
             let at = arena.used.load(Ordering::Relaxed);
-            if at + len <= SCRATCH_BYTES {
-                arena.used.store(at + len, Ordering::Relaxed);
-                arena.idle_since.store(0, Ordering::Relaxed);
-                return Some((arena.buffer.clone(), at, arena.clone()));
+            if at + len <= SCRATCH_BYTES && best.is_none_or(|(_, fullest)| at > fullest) {
+                best = Some((arena, at));
+                if at + len == SCRATCH_BYTES {
+                    // Nothing fits tighter than an exact fill.
+                    break;
+                }
             }
         }
+    }
+    if let Some((arena, at)) = best {
+        arena.used.store(at + len, Ordering::Relaxed);
+        arena.idle_since.store(0, Ordering::Relaxed);
+        return Some((arena.buffer.clone(), at, arena.clone()));
     }
     // 2. Prefer a retired idle arena over re-pinning an older in-flight arena.
     //    The pool is the only owner once all submitted work has retired; only
@@ -624,6 +638,69 @@ mod tests {
         assert!(!Arc::ptr_eq(&second.2, &reused.2));
         assert!(reserve(SCRATCH_BYTES + 1).is_none());
         assert!(reserve(u64::MAX).is_none());
+    }
+
+    #[test]
+    fn scratch_best_fit_keeps_the_large_tail_for_a_later_mip() {
+        for limit in [2, 3] {
+            let pool = Mutex::new(ScratchPool::new());
+            let take = |mib: u64| output_buffer_in(&pool, mib << 20, 1, limit, Some).unwrap();
+            let nine = take(9);
+            let twelve = take(12);
+            // First fit would put 4 MiB after the 9 and leave 3 + 4 MiB tails,
+            // so the 7 MiB mip would need a new arena or the CPU.
+            let four = take(4);
+            assert!(Arc::ptr_eq(&four.2, &twelve.2));
+            assert_eq!(four.1, 12 << 20);
+            let seven = take(7);
+            assert!(Arc::ptr_eq(&seven.2, &nine.2));
+            assert_eq!(seven.1, 9 << 20);
+            assert_eq!(pool.lock().arenas.len(), 2);
+        }
+    }
+
+    #[test]
+    fn scratch_best_fit_ties_go_to_the_earlier_arena() {
+        let pool = Mutex::new(ScratchPool::new());
+        let first = output_buffer_in(&pool, 9 << 20, 1, 2, Some).unwrap();
+        let second = output_buffer_in(&pool, 9 << 20, 1, 2, Some).unwrap();
+        let small = output_buffer_in(&pool, 1, 1, 2, |_| panic!("no growth")).unwrap();
+        assert!(Arc::ptr_eq(&small.2, &first.2));
+        assert_eq!(small.1, 9 << 20);
+        let large = output_buffer_in(&pool, 7 << 20, 1, 2, |_| panic!("no growth")).unwrap();
+        assert!(Arc::ptr_eq(&large.2, &second.2));
+        assert_eq!(large.1, 9 << 20);
+    }
+
+    #[test]
+    fn scratch_best_fit_reservations_from_many_threads_do_not_overlap() {
+        let pool = Mutex::new(ScratchPool::new());
+        let nine = output_buffer_in(&pool, 9 << 20, 1, 2, Some).unwrap();
+        let twelve = output_buffer_in(&pool, 12 << 20, 1, 2, Some).unwrap();
+        let start = std::sync::Barrier::new(4);
+        let mut offsets = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        output_buffer_in(&pool, 1 << 20, 1, 2, |_| panic!("no growth")).unwrap()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| {
+                    let (_, at, held) = worker.join().unwrap();
+                    assert!(Arc::ptr_eq(&held, &twelve.2));
+                    at
+                })
+                .collect::<Vec<_>>()
+        });
+        offsets.sort_unstable();
+        assert_eq!(offsets, [12 << 20, 13 << 20, 14 << 20, 15 << 20]);
+        let large = output_buffer_in(&pool, 7 << 20, 1, 2, |_| panic!("no growth")).unwrap();
+        assert!(Arc::ptr_eq(&large.2, &nine.2));
+        assert_eq!(large.1, 9 << 20);
     }
 
     #[test]

@@ -170,6 +170,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Level 0 of a CPU-readable streamed texture detiled once per slice, for the title's CPU
     image and the upload alike (3377e4e); VODKA adapted it from EmanuelErnesto's
     larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
+  - GPU-detile scratch arenas: a mip goes into the fullest arena it fits in, not the first
+    (25f7ef9).
 
 ## Fixes from larp-more-better
 
