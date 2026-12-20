@@ -194,3 +194,49 @@ pub const SWITCHES: &[&str] = &[
     "VICTORYX_WAVE_FAST_SKIP",
     "VICTORYX_WAVE_UNIFORM_OPT",
 ];
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    thread_local! {
+        static SETTING: Cell<u32> = const { Cell::new(7) };
+    }
+
+    fn setting() -> u32 {
+        SETTING.with(Cell::get)
+    }
+
+    #[test]
+    fn translation_setting_applies_and_restores_outer_value() {
+        let result = crate::with_translation_setting(&SETTING, 42, || {
+            assert_eq!(setting(), 42);
+            "inner"
+        });
+        assert_eq!(result, "inner");
+        assert_eq!(setting(), 7);
+    }
+
+    #[test]
+    fn translation_setting_restores_nested_scopes_in_order() {
+        crate::with_translation_setting(&SETTING, 1, || {
+            assert_eq!(setting(), 1);
+            crate::with_translation_setting(&SETTING, 2, || assert_eq!(setting(), 2));
+            assert_eq!(setting(), 1);
+        });
+        assert_eq!(setting(), 7);
+    }
+
+    #[test]
+    fn translation_setting_is_restored_when_closure_panics() {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            crate::with_translation_setting(&SETTING, 9, || {
+                assert_eq!(setting(), 9);
+                panic!("translation panic");
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(setting(), 7);
+    }
+}
