@@ -452,8 +452,9 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    // For [`RESET_GRACE`] after a frame reset other than the first (the
-    // upscaler or its quality changed mid-game) the line is the target, by
+    // With VICTORYX_PLACE_AT_RESET=1, for [`RESET_GRACE`] after a frame
+    // reset other than the first (the upscaler or its quality changed
+    // mid-game; [`frame_reset`]) the line is the target, by
     // the use at the reset: the title makes its render-size set again while
     // the old one is still being released, so the use is past the budget
     // for seconds. Without this every copy made then went to PC memory and
@@ -544,32 +545,65 @@ static GRACE_USED: AtomicU64 = AtomicU64::new(0);
 /// The bytes [`may_place`] allowed since the last frame reset, in its grace.
 static PLACED_SINCE_RESET: AtomicU64 = AtomicU64::new(0);
 
-/// The title's frame reset (`crate::dlss::resetting`). The first is the
-/// start's and changes nothing. After a later one, copies are placed up to
-/// the target by the use before it for [`RESET_GRACE`] ([`may_place`]), and
-/// then by the usual limit again. On unless `VICTORYX_PLACE_AT_RESET=0` (or
-/// `off`). Ported from MrEikka/jaxe 22318a8 (GPL-3.0-or-later).
+/// The title's frame reset (`crate::dlss::resetting`). The first is taken
+/// for the start's and changes nothing. With `VICTORYX_PLACE_AT_RESET=1`
+/// ([`place_at_reset`]), after a later one copies are placed up to the
+/// target by the use before it for [`RESET_GRACE`] ([`may_place`]), and
+/// then by the usual limit again. Every reset is logged with its frame,
+/// switch on or off: whether the title resets more than once before the
+/// world is up decides whether this may become the default. Ported from
+/// MrEikka/jaxe 22318a8 (GPL-3.0-or-later).
 pub(crate) fn frame_reset() {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let n = RESETS.fetch_add(1, Relaxed) + 1;
-    if n < 2 {
+    let on = place_at_reset();
+    let figures = figures();
+    if n < 2 || !on {
+        tracing::info!(
+            "card memory: frame reset {n} at frame {}, use {} MB{}",
+            crate::frame::current(),
+            figures.map_or(0, |f| f.used >> 20),
+            if n < 2 { " (taken for the start's)" } else { "" }
+        );
         return;
     }
-    if !crate::perf_flags::env_bool(&ON, "VICTORYX_PLACE_AT_RESET", "copies placed by the use before a frame reset") {
-        return;
-    }
-    let Some(f) = figures() else { return };
+    let Some(f) = figures else { return };
     PLACED_SINCE_RESET.store(0, Relaxed);
     GRACE_USED.store(f.used, Relaxed);
     // Never 0 (that is "none"): now_ms() counts from its first call.
     GRACE_UNTIL_MS.store(crate::host::now_ms() + RESET_GRACE.as_millis() as u64, Release);
     tracing::info!(
-        "card memory: frame reset {n} at a use of {} MB of a target of {} MB: for {} s copies of title memory are \
-         placed on the card up to the target",
+        "card memory: frame reset {n} at frame {}, use {} MB of a target of {} MB: for {} s copies of title memory \
+         are placed on the card up to the target (VICTORYX_PLACE_AT_RESET)",
+        crate::frame::current(),
         f.used >> 20,
         f.target() >> 20,
         RESET_GRACE.as_secs()
     );
+}
+
+/// `VICTORYX_PLACE_AT_RESET`: `1` (also `on`/`true`/`yes`) turns the
+/// placement after a frame reset on; unset or anything else, off. Off by
+/// default because the first reset is only taken for the start's: if the
+/// title also resets on its way from the menu into the world, the grace
+/// would place copies up to the target by the menu's low use during the
+/// world load, and the textures and targets made after could push the card
+/// past its budget (a stall of many frames). Not yet checked on this title.
+/// Read once, logged once.
+fn place_at_reset() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_place_at_reset(std::env::var_os("VICTORYX_PLACE_AT_RESET").as_deref());
+        tracing::info!(on, "card memory: copies placed by the use before a frame reset (VICTORYX_PLACE_AT_RESET)");
+        on
+    })
+}
+
+/// Whether a `VICTORYX_PLACE_AT_RESET` value turns the switch on: `1`,
+/// `on`, `true` or `yes`, case and surrounding whitespace ignored.
+fn parse_place_at_reset(value: Option<&std::ffi::OsStr>) -> bool {
+    value.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| {
+        ["1", "on", "true", "yes"].iter().any(|word| v.eq_ignore_ascii_case(word))
+    })
 }
 
 /// The use at the last frame reset, while within [`RESET_GRACE`] of it.
@@ -991,7 +1025,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 mod tests {
     use super::{
         BudgetWindow, CARD_OVER_MOST, COPY_PACK_UNDER, Figures, LOWER_FRAMES, MOST_PRESSURE, Pressure, RAISE_FRAMES,
-        RESET_GRACE, Sample, format_host_memory, host_memory_mb, in_grace, packs_on, parse_place_percent, place_limit,
+        RESET_GRACE, Sample, format_host_memory, host_memory_mb, in_grace, packs_on, parse_place_at_reset,
+        parse_place_percent, place_limit,
         reserve_for, reserve_placement, share_decision, shares_by_need, uma_budget_cap, uma_figures,
     };
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -1216,6 +1251,18 @@ mod tests {
         assert!(!in_grace(until, until));
         // a clock read before the reset is still in it
         assert!(in_grace(until, at - 1_000));
+    }
+
+    #[test]
+    fn the_placement_after_a_reset_is_off_unless_asked() {
+        use std::ffi::OsStr;
+        assert!(!parse_place_at_reset(None));
+        for off in ["", " ", "0", "off", "false", "no", "2", "maybe"] {
+            assert!(!parse_place_at_reset(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "Yes"] {
+            assert!(parse_place_at_reset(Some(OsStr::new(on))), "{on:?}");
+        }
     }
 
     #[test]
