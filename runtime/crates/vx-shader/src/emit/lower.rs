@@ -3628,9 +3628,11 @@ thread_local! {
 /// `VICTORYX_QUAD_DERIVS=1`: a pixel program's difference of two quad reads that is the fine
 /// derivative of the value read in every lane is lowered as that derivative
 /// ([`Lower::fine_derivative`]), one DXIL operation where the quad reads take a select chain each.
-/// Off by default until a GPU bit comparison (`quad_derivs_tests`) and a count of the programs
-/// it changes say it is worth it. Part of the translation: the shader cache keys on it
-/// ([`crate::SWITCHES`]).
+/// Off by default: the GPU bit comparison (`quad_derivs_tests`) does not pass. Every finite
+/// result is the same, but where the value is a NaN the RX 9070 XT's derivative gives another
+/// NaN (sign and payload) than its quad-read subtraction, and WARP's derivative also gives
+/// the other sign of zero in some lanes. Not exact, so not on by default. Part of the
+/// translation: the shader cache keys on it ([`crate::SWITCHES`]).
 pub(super) fn quad_derivs() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_QUAD_DERIVS.get() {
@@ -8775,11 +8777,13 @@ impl<'a> Lower<'a> {
     /// as one DXIL fine derivative, where both are quad reads of one value whose patterns make
     /// the difference that derivative in every lane ([`fine_derivative_op`]); else none.
     ///
-    /// Exact: the host's derivative is the same subtraction of the same two lanes of the quad,
-    /// helper lanes included as the quad reads include them. Only where every lane of the wave
-    /// runs, the reads too ([`Self::quad_read`]), as a derivative is defined there alone; with
-    /// no guard (the result written in every lane) and no operand modifiers. Clamp and output
-    /// modifiers apply to the result as before. `VICTORYX_QUAD_DERIVS`, off by default
+    /// Meant to be exact: the host's derivative is the same subtraction of the same two lanes
+    /// of the quad, helper lanes included as the quad reads include them. The GPU comparison
+    /// says otherwise for NaNs (and for the sign of zero on WARP), see [`quad_derivs`]. Only
+    /// where every lane of the wave runs, the reads too ([`Self::quad_read`]), as a derivative
+    /// is defined there alone; with no guard (the result written in every lane) and no operand
+    /// modifiers. Clamp and output modifiers apply to the result as before.
+    /// `VICTORYX_QUAD_DERIVS`, off by default
     /// ([`quad_derivs`]).
     ///
     /// Ported from skuza-oss/vodka 250f2de (`fold_quad_derivatives`, GPL-3.0-or-later), there
