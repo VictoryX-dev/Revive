@@ -754,6 +754,40 @@ mod tests {
     }
 
     #[test]
+    fn a_wave_without_hoist_room_is_reordered_only_with_a2_first() {
+        let dynamic = LptMode::Dynamic;
+        // Room: the wave is weighed and reordered, rule or not.
+        for (a2_first, has_order) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(wave_needs_reorder(dynamic, 1, a2_first, has_order));
+        }
+        // No room: a C-only rule (VICTORYX_SPLIT_FIXES) leaves the lock alone,
+        // as before the fixes; only A2_FIRST keeps the old reorder.
+        assert!(!wave_needs_reorder(dynamic, 0, false, true));
+        assert!(!wave_needs_reorder(dynamic, 0, false, false));
+        assert!(!wave_needs_reorder(dynamic, 0, true, false));
+        assert!(wave_needs_reorder(dynamic, 0, true, true));
+        assert!(!wave_needs_reorder(LptMode::Off, 3, true, true));
+
+        // Why room 0 needs no reorder: the limit is 0, so the wave comes out
+        // FIFO, and injection queues A, A2, B, C in that order, so the rule
+        // has nothing to swap.
+        let source = 0x5000;
+        let (a2, b, c) = (PART_A2_PHASE.addr(), PART_B_PHASE.addr(), PART_C_PHASE.addr());
+        let tasks = [(7, 900, 0), (11, 3000, 1), (22, 2500, 2), (33, 2400, 3), (44, 2600, 4)];
+        let limit = initial_hoist_limit(dynamic, 8, 0);
+        assert_eq!(limit, 0);
+        let mut out = [0; 5];
+        assert_eq!(lpt_schedule_wave(&tasks, dynamic, limit, &mut out), 0);
+        assert_eq!(out, [7, 11, 22, 33, 44]);
+        for four_way in [false, true] {
+            let order = LightingOrder::new(true, four_way, source, false, true).unwrap();
+            let mut ordered = out;
+            order.order_wave(&mut ordered, [(11, source), (22, a2), (33, b), (44, c)].into_iter());
+            assert_eq!(ordered, out, "{four_way}");
+        }
+    }
+
+    #[test]
     fn lighting_order_needs_a_producer_and_a_consumer_to_keep_behind_it() {
         let source = 0x5000;
         // VICTORYX_SPLIT_FIXES=0 (C does not count) and no A2_FIRST: no rule,
@@ -2542,6 +2576,19 @@ fn begin_wave_credits(
     (hoist_room(workers, active.load(Ordering::Acquire)), carried as usize)
 }
 
+/// Whether `lpt_lock_and_wake` scans and rewrites the wave under the
+/// title's queue mutex. With no hoist room the hoist limit is 0, so the
+/// wave stays FIFO, and injection already queues each split producer
+/// (Part A, then A2) ahead of its consumers (B, then C): ordering for
+/// Part C alone would read every queued semaphore and weight under the
+/// lock only to write the same ring back. Only the opt-in
+/// `VICTORYX_SUBRENDER_A2_FIRST=1` keeps the reorder at room 0, as it did
+/// before `VICTORYX_SPLIT_FIXES` (VODKA returns early at room 0 for the
+/// same cost, skuza-oss/vodka f202b48, GPL-3.0-or-later).
+fn wave_needs_reorder(mode: LptMode, room: usize, a2_first: bool, has_order: bool) -> bool {
+    mode != LptMode::Off && (room > 0 || (a2_first && has_order))
+}
+
 fn initial_hoist_limit(mode: LptMode, cap_hoist: usize, room: usize) -> usize {
     match mode {
         LptMode::Off => 0,
@@ -2950,7 +2997,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
         SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
     );
     let mode = lpt_mode();
-    if mode != LptMode::Off && (room > 0 || order.is_some()) {
+    if wave_needs_reorder(mode, room, a2_first_enabled(), order.is_some()) {
         // SAFETY: we exclusively hold `queue_mutex` and workers have not yet been woken.
         unsafe {
             let ring = (base + 0x9C3_BA30) as *mut usize;
