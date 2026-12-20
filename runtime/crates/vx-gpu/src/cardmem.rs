@@ -41,7 +41,7 @@
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -533,8 +533,14 @@ fn parse_place_percent(value: Option<&std::ffi::OsStr>) -> Option<u64> {
 const RESET_GRACE: Duration = Duration::from_secs(20);
 /// The title's frame resets so far; the first is the start's.
 static RESETS: AtomicU64 = AtomicU64::new(0);
-/// When the last frame reset past the first was, and the use then.
-static GRACE: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+/// When the grace of the last frame reset past the first ends, in
+/// `crate::host::now_ms`; 0 when there is none, or once it has ended. Plain
+/// atomics, not a lock: [`may_place`] asks for every copy placed, for the
+/// rest of the run, so outside a grace it must cost one load.
+static GRACE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// The use at that reset. Stored before [`GRACE_UNTIL_MS`] (release) and
+/// read after it (acquire), so a reader that sees the end sees this use.
+static GRACE_USED: AtomicU64 = AtomicU64::new(0);
 /// The bytes [`may_place`] allowed since the last frame reset, in its grace.
 static PLACED_SINCE_RESET: AtomicU64 = AtomicU64::new(0);
 
@@ -554,7 +560,9 @@ pub(crate) fn frame_reset() {
     }
     let Some(f) = figures() else { return };
     PLACED_SINCE_RESET.store(0, Relaxed);
-    *GRACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), f.used));
+    GRACE_USED.store(f.used, Relaxed);
+    // Never 0 (that is "none"): now_ms() counts from its first call.
+    GRACE_UNTIL_MS.store(crate::host::now_ms() + RESET_GRACE.as_millis() as u64, Release);
     tracing::info!(
         "card memory: frame reset {n} at a use of {} MB of a target of {} MB: for {} s copies of title memory are \
          placed on the card up to the target",
@@ -565,18 +573,25 @@ pub(crate) fn frame_reset() {
 }
 
 /// The use at the last frame reset, while within [`RESET_GRACE`] of it.
-/// Before a second reset (every run that changes no setting) no lock is
-/// taken.
+/// Outside a grace (before a second reset, and again once it has ended) one
+/// atomic load and no clock read: the first call past the end clears
+/// [`GRACE_UNTIL_MS`], so later ones stop at the load.
 fn after_reset() -> Option<u64> {
-    if RESETS.load(Relaxed) < 2 {
+    let until = GRACE_UNTIL_MS.load(Acquire);
+    if until == 0 {
         return None;
     }
-    in_grace(*GRACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner), Instant::now())
+    if in_grace(until, crate::host::now_ms()) {
+        return Some(GRACE_USED.load(Relaxed));
+    }
+    // Only this grace's end: a reset in between has stored a later one.
+    let _ = GRACE_UNTIL_MS.compare_exchange(until, 0, Relaxed, Relaxed);
+    None
 }
 
-/// The use at the reset of `grace` if `now` is within [`RESET_GRACE`] of it.
-fn in_grace(grace: Option<(Instant, u64)>, now: Instant) -> Option<u64> {
-    grace.and_then(|(at, used)| (now.saturating_duration_since(at) < RESET_GRACE).then_some(used))
+/// Whether `now_ms` is before the grace's end `until_ms` (0: no grace).
+fn in_grace(until_ms: u64, now_ms: u64) -> bool {
+    now_ms < until_ms
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -980,7 +995,6 @@ mod tests {
         reserve_for, reserve_placement, share_decision, shares_by_need, uma_budget_cap, uma_figures,
     };
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    use std::time::{Duration, Instant};
 
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;
@@ -1192,13 +1206,16 @@ mod tests {
 
     #[test]
     fn the_grace_after_a_frame_reset_ends_after_twenty_seconds() {
-        let at = Instant::now();
-        assert_eq!(in_grace(None, at), None);
-        assert_eq!(in_grace(Some((at, 7 * GB)), at), Some(7 * GB));
-        assert_eq!(in_grace(Some((at, 7 * GB)), at + RESET_GRACE - Duration::from_millis(1)), Some(7 * GB));
-        assert_eq!(in_grace(Some((at, 7 * GB)), at + RESET_GRACE), None);
+        let at = 5_000;
+        let until = at + RESET_GRACE.as_millis() as u64;
+        // 0 is no grace, whatever the clock
+        assert!(!in_grace(0, 0));
+        assert!(!in_grace(0, at));
+        assert!(in_grace(until, at));
+        assert!(in_grace(until, until - 1));
+        assert!(!in_grace(until, until));
         // a clock read before the reset is still in it
-        assert_eq!(in_grace(Some((at + Duration::from_secs(1), GB)), at), Some(GB));
+        assert!(in_grace(until, at - 1_000));
     }
 
     #[test]
