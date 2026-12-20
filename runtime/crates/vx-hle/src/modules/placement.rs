@@ -1320,22 +1320,25 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
-/// `VICTORYX_PRIORITY_BOOST=keep`: the title's `SetProcessPriorityBoost`
-/// is ours ([`SetProcessPriorityBoost`]) and does not pass on a disable.
-/// Unset or anything else: the call is not hooked at all, as before. Read
-/// once.
+/// `VICTORYX_PRIORITY_BOOST`: unset or `keep` (the default, as in VODKA),
+/// the title's `SetProcessPriorityBoost` is ours
+/// ([`SetProcessPriorityBoost`]) and does not pass on a disable. `0`, `off`,
+/// `false`, `no`, `pass` or `title`: the call is not hooked at all and the
+/// title's disable reaches Windows, as before. Read once.
 fn keep_priority_boost() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
     *KEEP.get_or_init(|| parse_keep_priority_boost(std::env::var("VICTORYX_PRIORITY_BOOST").ok().as_deref()))
 }
 
-/// Whether the setting's value is `keep` (any case, trimmed).
+/// Whether the setting keeps the boost: anything but a pass word (any case, trimmed).
 fn parse_keep_priority_boost(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("keep"))
+    !value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | "pass" | "title")
+    })
 }
 
-/// The title's `SetProcessPriorityBoost`, with `VICTORYX_PRIORITY_BOOST=keep`
-/// only ([`keep_priority_boost`]): the title turns Windows' dynamic
+/// The title's `SetProcessPriorityBoost`, unless `VICTORYX_PRIORITY_BOOST=0`
+/// ([`keep_priority_boost`]): the title turns Windows' dynamic
 /// priority boost off for the whole process once at start, which takes it
 /// from our host threads too (a thread woken from a wait is not lifted for
 /// its next quantum). A disable is answered as done without being passed
@@ -1346,7 +1349,9 @@ extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -
     if disable != 0 {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
-            tracing::info!("priority boost: the title's disable is not passed on (VICTORYX_PRIORITY_BOOST=keep)")
+            tracing::info!(
+                "priority boost: the title's disable is not passed on (VICTORYX_PRIORITY_BOOST=0 passes it on)"
+            )
         });
         return 1;
     }
@@ -1356,7 +1361,7 @@ extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -
 
 pub(crate) fn module() -> HleModule {
     let mut exports = vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)];
-    // Hooked only when asked: unset, the title's call reaches the host as before.
+    // Hooked unless `VICTORYX_PRIORITY_BOOST=0`: then the title's call reaches the host as before.
     if keep_priority_boost() {
         exports.push(hle_export!(SetProcessPriorityBoost));
     }
@@ -1382,13 +1387,17 @@ mod tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn priority_boost_is_kept_only_when_asked() {
-        assert!(!parse_keep_priority_boost(None));
-        assert!(!parse_keep_priority_boost(Some("")));
-        assert!(!parse_keep_priority_boost(Some("1")));
-        assert!(!parse_keep_priority_boost(Some("off")));
+    fn priority_boost_is_kept_unless_passed_on() {
+        // Kept by default and when asked.
+        assert!(parse_keep_priority_boost(None));
+        assert!(parse_keep_priority_boost(Some("")));
+        assert!(parse_keep_priority_boost(Some("1")));
         assert!(parse_keep_priority_boost(Some("keep")));
         assert!(parse_keep_priority_boost(Some(" Keep ")));
+        // The title's disable passes on.
+        for v in ["0", "off", " OFF ", "false", "no", "pass", "Title"] {
+            assert!(!parse_keep_priority_boost(Some(v)), "{v:?}");
+        }
     }
 
     #[test]
