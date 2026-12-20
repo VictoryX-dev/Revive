@@ -1047,8 +1047,24 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 ///
 /// A draw then waits as before ([`ready`]); nothing is skipped or drawn
 /// with another pipeline.
-#[cfg_attr(not(test), allow(dead_code, reason = "called from the lists' set_pipeline (pipeline::ask_ahead)"))]
+///
+/// Only where the title's watchdog is fed ([`HEARTBEAT`], so every draw
+/// waits for its pipeline however long, [`waits_for_all`]). Without it a
+/// draw whose pipeline a worker is making waits only for what is left of its
+/// frame's budget, and one not lasting is then left out, where a pipeline
+/// nobody had taken yet was made whole on the draw's thread: asking ahead
+/// would turn that full wait into a dropped draw. Read from the atomic, not
+/// [`waits_for_all`], so its answer is not fixed before the heartbeat is
+/// known.
 pub(crate) fn ask_ahead(p: &Arc<Pending>) {
+    if HEARTBEAT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    ask_ahead_fed(p);
+}
+
+/// [`ask_ahead`] where the title's watchdog is fed.
+fn ask_ahead_fed(p: &Arc<Pending>) {
     if !ask_ahead_on() || p.made.get().is_some() || p.base.is_some() {
         return;
     }
@@ -3971,11 +3987,17 @@ fn set_own_priority(
 
 /// Raises a worker that just took `p` ([`Queue::pop`]) itself (`raise`), if
 /// a draw asked for `p` before ([`ready`] marks the ask before it queues it,
-/// under the queue's lock): whether it did ([`raise_marked`]). A thread that
-/// waits for `p` and looks at its maker later ([`boost_maker`]) finds it
-/// marked and leaves it.
+/// under the queue's lock), or a list bound it ahead of its draw
+/// ([`ask_ahead`] marks it under that lock too): whether it did
+/// ([`raise_marked`]). A thread that waits for `p` and looks at its maker
+/// later ([`boost_maker`]) finds it marked and leaves it.
+///
+/// One bound ahead is the draw's own pipeline a few calls early: left at
+/// the workers' below-normal priority until the draw comes and raises it,
+/// it would lose most of its head start at a busy area change, where the
+/// title's thread made it at normal priority before.
 fn boost_on_pop(lock: &Mutex<()>, mark: &AtomicU8, p: &Pending, raise: impl FnOnce() -> bool) -> bool {
-    p.asked.load(Ordering::Relaxed) != u64::MAX && raise_marked(lock, mark, || true, raise)
+    p.wanted() && raise_marked(lock, mark, || true, raise)
 }
 
 /// Raises the worker making `p` (`raise`, given its index), through its
@@ -5061,28 +5083,45 @@ mod tests {
     fn asking_ahead_leaves_made_quad_and_asked_pipelines_alone() {
         let made = pending("pixel", "made");
         let _ = made.made.set(None);
-        ask_ahead(&made);
+        ask_ahead_fed(&made);
         assert!(!made.ahead.load(Ordering::Relaxed));
         assert_eq!(made.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
 
         let base = pending("pixel", "base");
         let quad = Arc::new(Pending::quad_of(&base));
-        ask_ahead(&quad);
+        ask_ahead_fed(&quad);
         assert!(!quad.ahead.load(Ordering::Relaxed));
         assert_eq!(quad.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
 
         let asked = pending("pixel", "asked");
         asked.queue_state.store(REQUESTED, Ordering::Relaxed);
-        ask_ahead(&asked);
+        ask_ahead_fed(&asked);
         assert!(!asked.ahead.load(Ordering::Relaxed));
         assert_eq!(asked.queue_state.load(Ordering::Relaxed), REQUESTED);
 
         let making = pending("pixel", "making");
         making.queue_state.store(MAKING, Ordering::Relaxed);
-        ask_ahead(&making);
+        ask_ahead_fed(&making);
         assert_eq!(making.ahead.load(Ordering::Relaxed), ask_ahead_on());
         assert_eq!(making.queue_state.load(Ordering::Relaxed), MAKING);
         assert_eq!(making.asked.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    /// Where the title's watchdog heartbeat is not known (tests never feed
+    /// it), a bind asks for nothing: a draw then waits only within its
+    /// frame's budget for one a worker took, and would lose a draw it made
+    /// whole on its own thread before.
+    #[test]
+    fn asking_ahead_does_nothing_without_the_watchdog_heartbeat() {
+        assert_eq!(HEARTBEAT.load(Ordering::Relaxed), 0);
+        let making = pending("pixel", "making, no heartbeat");
+        making.queue_state.store(MAKING, Ordering::Relaxed);
+        ask_ahead(&making);
+        assert!(!making.ahead.load(Ordering::Relaxed));
+        let unqueued = pending("pixel", "not queued, no heartbeat");
+        ask_ahead(&unqueued);
+        assert!(!unqueued.ahead.load(Ordering::Relaxed));
+        assert_eq!(unqueued.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
     }
 
     #[test]
@@ -6210,6 +6249,16 @@ mod tests {
         assert!(Arc::ptr_eq(&second, &unasked));
         assert!(!boost_on_pop(&locks[1], &boosted[1], &second, || panic!("not asked for")));
         assert_eq!(boosted[1].load(Ordering::SeqCst), BOOST_NONE);
+
+        // One a list bound ahead of its draw is raised as one a draw asked for.
+        let bound = pending("pixel", "bound ahead");
+        bound.ahead.store(true, Ordering::Relaxed);
+        assert_eq!(queue.push(&bound, REQUESTED), Some(true));
+        let third = queue.pop(3).unwrap();
+        assert!(Arc::ptr_eq(&third, &bound));
+        assert!(boost_on_pop(&locks[3], &boosted[3], &third, || true), "raised at the pop");
+        assert_eq!(boosted[3].load(Ordering::SeqCst), BOOST_RAISED);
+        assert_eq!(third.asked.load(Ordering::Relaxed), u64::MAX, "the bind is no draw");
     }
 
     /// The warm manifest passes a pipeline over for its blob (`warming`

@@ -728,6 +728,7 @@ pub(crate) fn bound(this: This) {
 /// Once per title pipeline: after the first ask it is made, or asked for at
 /// the draw's priority and kept once made. The structure builder's and the
 /// skipped ones (`VICTORYX_SKIP_PIPELINES`) are never made, so never asked.
+/// Only where the title's watchdog is fed (`make::ask_ahead`).
 pub(crate) fn ask_ahead(this: This) {
     use std::sync::atomic::Ordering::Relaxed;
     if this.is_null() {

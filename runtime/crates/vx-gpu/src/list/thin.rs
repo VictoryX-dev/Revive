@@ -3201,7 +3201,10 @@ mod upload_tests {
         // Begin a recording and bind `dummy` as pipeline.
         list.thin.get_mut().begin(0, dummy);
         // Repeated consecutive bind is deduplicated (still 1 retained ref).
-        super::set_pipeline(this, dummy);
+        // The plain write-down, not slot 25's `set_pipeline`: that asks for
+        // the pipeline ahead (`crate::pipeline::ask_ahead`), which reads the
+        // pointer as a whole `Pipeline`, and `Dummy` is far smaller.
+        super::set_pipeline_put(this, dummy);
         assert_eq!(list.thin.get_mut().refs.len(), 1);
 
         // Simulate title releasing its own reference while the deferred recording is still live.
