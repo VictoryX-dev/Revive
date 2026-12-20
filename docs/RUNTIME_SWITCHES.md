@@ -47,6 +47,10 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `VICTORYX_GAME_DIR` | The user's dump of the title (outside the repository) |
 | `VICTORYX_PIPELINE_CACHE_DIR` | Puts the compiled pipeline cache in its own folder, e.g. on another drive |
 | `VICTORYX_SHADER_REPLACE` | Folder of compiled replacement shaders; `0` runs every shader as translated (for bisecting) |
+| `VICTORYX_RETIRED_REPLACEMENTS` | On by default: the replacements VODKA retired are left out even when their files are in the folder (their programs run translated); `0` reads them, and with it `VICTORYX_ZERO_GS_RECT` is on again |
+| `VICTORYX_RT_TLAS_FAST_BUILD` | `trace` (default) builds the per-frame ray-tracing top level for fast tracing; `1` the fast build as before, `0` the title's flags |
+| `VICTORYX_PRIORITY_BOOST` | `keep` (default) keeps Windows' dynamic priority boost though the title turns it off; `0` passes the title's call on |
+| `VICTORYX_BG_TAIL_CORES` | `1` steers background workers onto the last 1-2 cores of a uniform 6-9 core CPU, as before; off by default (they run on every core) |
 | `VICTORYX_PRELOAD_THREADS` | Worker threads for pipeline compilation (`low`, `medium`, `high`, `max` or a number) |
 | `VICTORYX_FRAME_RATE` | Frame-rate cap, `<1..1000>`; `1000` for uncapped measurements |
 | `VICTORYX_PERF_OVERLAY` | `1` shows the F9 performance HUD from the start (`benchmark` with the benchmark preset) |
