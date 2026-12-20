@@ -337,3 +337,180 @@ pub(crate) fn line(frames: f64) {
         PAST_SAID[1].lock().unwrap_or_else(|e| e.into_inner()).len(),
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::MutexGuard;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    fn locked() -> MutexGuard<'static, ()> {
+        let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for c in &COUNTS {
+            c.store(0, Relaxed);
+        }
+        for p in &PAST {
+            p.store(0, Relaxed);
+        }
+        for said in &PAST_SAID {
+            said.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        SIZES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        LAST_FRAME.store(u64::MAX, Relaxed);
+        g
+    }
+
+    fn count(i: usize) -> u64 {
+        COUNTS[i].load(Relaxed)
+    }
+
+    #[test]
+    fn held_note_dedupes_ignores_zero_and_spans_the_ranges() {
+        let _g = locked();
+        let mut held = Held::default();
+        assert_eq!(held.span(), (u64::MAX, 0));
+        assert!(held.taken.is_none());
+
+        held.note(0x100, 0, 3);
+        held.note(0x100, 64, 1);
+        held.note(0x100, 64, 2);
+        held.note(0x140, 32, 2);
+        held.note(0x80, 16, 9);
+        assert_eq!(
+            held.ranges,
+            vec![(0x100, 64, 1), (0x140, 32, 2), (0x80, 16, 9)]
+        );
+        assert_eq!(held.span(), (0x80, 0x160));
+
+        held.taken = Some((1, std::time::Instant::now()));
+        held.note(0x200, 64, 4);
+        assert_eq!(held.ranges.len(), 3, "no note after the submission");
+        held.taken = None;
+
+        held.bytes = vec![1, 2, 3, 4];
+        held.reuse();
+        assert!(held.ranges.is_empty());
+        assert!(held.bytes.is_empty());
+        assert!(held.taken.is_none());
+        held.note(0x300, 8, 5);
+        assert_eq!(held.ranges, vec![(0x300, 8, 5)]);
+        assert_eq!(held.span(), (0x300, 0x308));
+    }
+
+    #[test]
+    fn take_without_readable_memory_then_compare_counts_unread_ranges() {
+        let _g = locked();
+        let mut held = Held::default();
+        held.note(0x100, 64, 1);
+        held.note(0x100, 64, 2);
+        held.note(0x140, 32, 3);
+
+        held.take();
+        assert!(held.taken.is_some());
+        assert!(held.bytes.is_empty());
+        held.take();
+        assert_eq!(held.ranges.len(), 2, "the duplicate note was ignored");
+
+        held.compare();
+        assert!(held.taken.is_none());
+        assert!(held.ranges.is_empty());
+        assert!(held.seen.is_empty());
+        assert!(held.bytes.is_empty());
+        assert_eq!(count(at::NOT_READ), 2);
+        assert_eq!(count(at::COMPARED), 0);
+        assert_eq!(count(at::LISTS), 0);
+
+        held.compare();
+        assert_eq!(count(at::NOT_READ), 2, "a second compare does nothing");
+
+        let mut empty = Held::default();
+        empty.take();
+        assert!(empty.taken.is_none());
+        empty.compare();
+        assert_eq!(count(at::NOT_READ), 2);
+    }
+
+    #[test]
+    fn read_past_counts_fixed_past_room_and_computed_reads_by_place() {
+        let _g = locked();
+        let program = || String::from("stage");
+
+        let inside = (9, 3, 7);
+        read_past(inside, 0x100, 64, 64, 0, program);
+        assert_eq!(PAST.each_ref().map(|c| c.load(Relaxed)), [1, 0, 0, 0]);
+        assert!(
+            PAST_SAID[0]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+
+        let past = (9, 3, 8);
+        read_past(past, 0x100, 64, 65, 0, program);
+        assert_eq!(PAST.each_ref().map(|c| c.load(Relaxed)), [2, 1, 0, 0]);
+        assert_eq!(
+            *PAST_SAID[0].lock().unwrap_or_else(|e| e.into_inner()),
+            vec![past]
+        );
+
+        read_past(past, 0x100, 64, 65, 0, program);
+        assert_eq!(PAST.each_ref().map(|c| c.load(Relaxed)), [3, 2, 0, 0]);
+        assert_eq!(
+            *PAST_SAID[0].lock().unwrap_or_else(|e| e.into_inner()),
+            vec![past],
+            "a place is said once"
+        );
+
+        let room = (9, 4, 1);
+        read_past(room, 0x180, 64, 257, 0, program);
+        assert_eq!(PAST.each_ref().map(|c| c.load(Relaxed)), [4, 3, 1, 0]);
+        assert_eq!(
+            *PAST_SAID[0].lock().unwrap_or_else(|e| e.into_inner()),
+            vec![past, room]
+        );
+
+        let computed = (9, 4, 2);
+        read_past(computed, 0x200, 64, 32, 3, program);
+        read_past(computed, 0x200, 64, 32, 1, program);
+        assert_eq!(PAST.each_ref().map(|c| c.load(Relaxed)), [6, 3, 1, 2]);
+        assert_eq!(
+            *PAST_SAID[1].lock().unwrap_or_else(|e| e.into_inner()),
+            vec![computed],
+            "computed-only places are said in their own list"
+        );
+        assert_eq!(
+            *PAST_SAID[0].lock().unwrap_or_else(|e| e.into_inner()),
+            vec![past, room]
+        );
+    }
+
+    #[test]
+    fn said_caps_each_size_and_the_total() {
+        let _g = locked();
+        for i in 0..SAID_PER_SIZE {
+            assert!(said(64, true), "line {i} of one size is said");
+        }
+        assert!(!said(64, true), "past the per-size cap");
+        assert!(said(64, false), "the transient flag splits the cap");
+        assert!(said(32, true));
+
+        SIZES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut said_lines = 0;
+        for size in 0..17u32 {
+            for _ in 0..SAID_PER_SIZE {
+                if said(1000 + size, false) {
+                    said_lines += 1;
+                }
+            }
+        }
+        assert_eq!(said_lines, SAID_IN_ALL);
+        let sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let total: u32 = sizes.iter().map(|s| s.3).sum();
+        assert_eq!(total, SAID_IN_ALL);
+        assert_eq!(
+            sizes.iter().map(|s| s.2).sum::<u64>(),
+            17 * u64::from(SAID_PER_SIZE)
+        );
+    }
+}
