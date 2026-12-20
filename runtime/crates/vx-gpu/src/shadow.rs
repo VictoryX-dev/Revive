@@ -356,6 +356,13 @@ const CARD_MOST: u64 = 1024 << 20;
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// batch B5: since the last [`makers_line`], bytes of copies [`card_for`]
+/// left in the PC's memory for want of room: by [`CARD_MOST`], by the
+/// layer's budget of the card (`crate::cardmem::may_place`), and below the
+/// host RAM floor (`crate::host::host_ram_ok`). Measured before either
+/// bound is moved.
+static CARD_REFUSED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 
@@ -401,15 +408,18 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     // copy is not made either: the copy stays on the host. Uploads that
     // return host memory are never gated on this.
     if !crate::host::host_ram_ok() {
+        CARD_REFUSED[2].fetch_add(size, Ordering::Relaxed);
         return None;
     }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
     if !crate::cardmem::may_place(size) {
+        CARD_REFUSED[1].fetch_add(size, Ordering::Relaxed);
         return None;
     }
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        CARD_REFUSED[0].fetch_add(size, Ordering::Relaxed);
         return None;
     }
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
@@ -4455,19 +4465,18 @@ static KEPT_ASKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 #[cfg(feature = "diagnostics")]
 static OPENED_SEEN: AtomicU64 = AtomicU64::new(0);
 
-/// The diagnostics report's line of [`KEPT_ASKS`] and [`LOST`].
+/// The diagnostics report's line of [`KEPT_ASKS`] (the copies lost are in
+/// [`makers_line`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn kept_report(frames: f64) {
     let n = |k: usize| KEPT_ASKS[k].swap(0, Ordering::Relaxed) as f64 / frames;
     let opened = OPENED.load(Ordering::Relaxed);
     tracing::debug!(
         "the fed heap's copy found by address per frame: {:.0} by an answer the thread kept, {:.0} by the table \
-         of title buffers; the table opened for a change {:.1} times a frame; copies made and let go, another \
-         thread's stored first or the buffer changed, {:.2} a frame",
+         of title buffers; the table opened for a change {:.1} times a frame",
         n(0),
         n(1),
         opened.abs_diff(OPENED_SEEN.swap(opened, Ordering::Relaxed)) as f64 / frames,
-        LOST.swap(0, Ordering::Relaxed) as f64 / frames
     );
 }
 
@@ -5907,9 +5916,8 @@ impl Seen {
 }
 
 /// Copies [`lookup`] made and let go because another thread stored one
-/// first, or the entry changed meanwhile (diagnostics builds, for
-/// [`kept_report`]).
-#[cfg(feature = "diagnostics")]
+/// first, or the entry changed meanwhile, since the last [`makers_line`]
+/// (batch B5: a release count, for the A/B of `VICTORYX_ONE_MAKER`).
 static LOST: AtomicU64 = AtomicU64::new(0);
 
 /// [`found`] by the table of title buffers.
@@ -6113,14 +6121,32 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
 }
 
 /// A copy [`lookup`] made and did not store, let go with no lock of the
-/// table held (counted, diagnostics builds). The fed heap's copy is not
-/// lost: the feed holds it.
+/// table held (counted). The fed heap's copy is not lost: the feed holds
+/// it.
 fn lost(copy: Arc<Shadow>) {
-    #[cfg(feature = "diagnostics")]
     if !copy.fed {
         LOST.fetch_add(1, Ordering::Relaxed);
     }
     drop(copy);
+}
+
+/// batch B5: the release line of title buffers' copies made per frame: copies
+/// made twice and let go ([`LOST`]); copies committed because their slabs'
+/// bound refused another heap (`crate::ownedslab`); and the bytes
+/// [`card_for`] left in the PC's memory, by reason.
+pub(crate) fn makers_line(frames: f64) {
+    let per = |c: &AtomicU64| c.swap(0, Ordering::Relaxed) as f64 / frames;
+    let lost = per(&LOST);
+    let owned_refused = crate::ownedslab::refusals() as f64 / frames;
+    let [most, budget, ram] = CARD_REFUSED.each_ref().map(|c| per(c) / (1 << 20) as f64);
+    if [lost, owned_refused, most, budget, ram].iter().all(|&v| v == 0.0) {
+        return;
+    }
+    tracing::debug!(
+        "title buffers' copies per frame: {lost:.2} made twice and let go; committed past the slabs' bound \
+         {owned_refused:.2}; left in the PC's memory {most:.2} MB by the card copies' cap, {budget:.2} MB by the card \
+         budget, {ram:.2} MB below the RAM floor"
+    );
 }
 
 /// The fed heap's copy for the title buffer `[start, start + len)` of the

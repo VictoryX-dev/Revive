@@ -83,13 +83,24 @@ struct Counts {
     live: AtomicU64,
     kept: AtomicU64,
     reserved: AtomicU64,
+    /// Copies left to be committed on their own because one more heap
+    /// would pass the bound ([`may_grow`]), since the last [`refusals`]
+    /// (batch B5: measured before the bound is touched).
+    refused: AtomicU64,
 }
 
-static COUNTS: Counts = Counts {
-    live: AtomicU64::new(0),
-    kept: AtomicU64::new(0),
-    reserved: AtomicU64::new(0),
-};
+impl Counts {
+    const fn new() -> Counts {
+        Counts {
+            live: AtomicU64::new(0),
+            kept: AtomicU64::new(0),
+            reserved: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+        }
+    }
+}
+
+static COUNTS: Counts = Counts::new();
 
 /// Accounts for a heap being made outside the slab mutex, including unwinding.
 struct Reservation {
@@ -231,6 +242,7 @@ fn place_in<H: Clone>(
             .load(Relaxed)
             .saturating_add(s.counts.reserved.load(Relaxed));
         if !may_grow(s.counts.live.load(Relaxed), pressure, bytes, heap_size, slack) {
+            s.counts.refused.fetch_add(1, Relaxed);
             drop(s);
             drop(retired);
             return None;
@@ -258,6 +270,7 @@ fn place_in<H: Clone>(
         retired.push(old);
     }
     if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, heap_size, slack) {
+        counts.refused.fetch_add(1, Relaxed);
         drop(s);
         drop(heap);
         drop(retired);
@@ -358,6 +371,13 @@ fn make(heap_size: u64) -> Option<ID3D12Heap> {
         "host copies: a heap made for copies of memory the GPU owns"
     );
     Some(heap)
+}
+
+/// Since the last call: copies of memory the GPU owns committed on their
+/// own because one more heap would pass the bound ([`may_grow`]) (batch
+/// B5, for the release line of copies made, `crate::shadow::makers_line`).
+pub(crate) fn refusals() -> u64 {
+    COUNTS.refused.swap(0, Relaxed)
 }
 
 #[cfg(test)]
@@ -785,5 +805,36 @@ mod uma_size_tests {
         // The largest copy still fits the small heap four times.
         assert!(LARGEST <= heap_bytes(true) / 4);
         assert!(LARGEST <= heap_bytes(false) / 16);
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    /// Copies kept for good past the bound: each one left to be committed
+    /// is counted once as refused, and a refusal is not counted twice.
+    #[test]
+    fn copies_past_the_bound_are_counted_as_refused() {
+        let c: &'static Counts = Box::leak(Box::default());
+        let slabs = Mutex::new(Slabs::<u32> { counts: c, now: None });
+        let (mut held, mut committed, mut heaps) = (Vec::new(), 0u64, 0u32);
+        for _ in 0..4_096 {
+            match place_in(&slabs, LARGEST, ALIGN, HEAP, SLACK, || {
+                heaps += 1;
+                Some(heaps)
+            }) {
+                Some((_, _, placed, _)) => held.push(placed),
+                None => committed += 1,
+            }
+        }
+        assert_eq!(committed, 0, "a bound of twice the alive copies never refuses copies kept alive");
+        // A copy past a full heap with nothing alive and no slack is refused.
+        let lone: &'static Counts = Box::leak(Box::default());
+        let tight = Mutex::new(Slabs::<u32> { counts: lone, now: None });
+        assert!(place_in(&tight, ALIGN, ALIGN, HEAP, 0, || Some(1)).is_none());
+        assert!(place_in(&tight, ALIGN, ALIGN, HEAP, 0, || unreachable!()).is_none());
+        assert_eq!(lone.refused.swap(0, Relaxed), 2);
+        assert_eq!(c.refused.load(Relaxed), 0);
     }
 }
