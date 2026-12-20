@@ -49,7 +49,8 @@
 //!
 //! The pool has no count of its own and `desc_view_pool_alloc` returns 0
 //! from an empty list, untested by its callers. More than [`LIMIT`] slots
-//! waiting is taken as a fault of this module's: the oldest are pushed
+//! waiting ([`LIMIT_TWO_PHASE`] with [`two_phase`]) is taken as a fault of
+//! this module's: the oldest are pushed
 //! early, their holds ended first all the same, counted and said once.
 //!
 //! What the push calls is the title's function as it was, which is a
@@ -70,11 +71,27 @@ const FRAMES: u64 = 3;
 /// 2,800 slots more wait, of a pool of 327,680.
 const FRAMES_TWO_PHASE: u64 = 4;
 
-/// Slots waiting at most. The pool holds 327,680; a driven run frees up to
-/// some 2,800 a frame. Past it the oldest go back early, so that the pool,
-/// whose empty list hands out slot 0 to callers that do not test for it,
-/// never runs dry: a valve for a fault of this module's, said once.
-const LIMIT: usize = 200_000;
+/// Slots waiting at most, with [`two_phase`] off (as before). The pool
+/// holds 327,680; a driven run frees up to some 2,800 a frame, so some
+/// 11,000 wait normally. Past it the oldest go back early, so that the
+/// pool, whose empty list hands out slot 0 to callers that do not test for
+/// it, never runs dry: a valve for a fault of this module's, said once.
+const LIMIT: usize = 65_536;
+
+/// The same with [`two_phase`] on: higher, so the frame more of waiting
+/// (some 2,800 slots) and a burst of frees at an area change stay well
+/// clear of the valve, which gives slots back before their lists are done.
+/// Not higher: the valve must still fire while the pool has slots to hand
+/// out, and what the title holds live at once is not measured; this leaves
+/// 196,608 for it, where 65,536 left 262,144 (200,000 would leave only
+/// 127,680, which nothing shows is enough).
+const LIMIT_TWO_PHASE: usize = 131_072;
+
+/// The valve in force: [`LIMIT_TWO_PHASE`] with [`two_phase`], else
+/// [`LIMIT`].
+fn limit() -> usize {
+    if two_phase() { LIMIT_TWO_PHASE } else { LIMIT }
+}
 
 /// `VICTORYX_SLOT_TWO_PHASE` (default on; `0` the stamp as before): a
 /// freed slot's stamp is the submission about to start, taken only by the
@@ -144,9 +161,9 @@ impl Queue {
     }
 
     /// Drains the entries whose wait is over: stamped with a submission
-    /// `finished` covers (or, past `LIMIT`, the oldest). The slots, those
-    /// given back early, and the frames they waited in all.
-    fn take_ready(&mut self, frame: u64, finished: u64) -> (Vec<u64>, u64, u64) {
+    /// `finished` covers (or, past `limit` waiting, the oldest). The slots,
+    /// those given back early, and the frames they waited in all.
+    fn take_ready(&mut self, frame: u64, finished: u64, limit: usize) -> (Vec<u64>, u64, u64) {
         if self.entries.is_empty() {
             return (Vec::new(), 0, 0);
         }
@@ -154,7 +171,7 @@ impl Queue {
         let mut early = 0u64;
         let mut waited_frames = 0u64;
         while let Some(w) = self.entries.front() {
-            let over = self.entries.len() > LIMIT;
+            let over = self.entries.len() > limit;
             if !over && (w.stamp == 0 || finished < w.stamp) {
                 break;
             }
@@ -260,7 +277,7 @@ pub fn defer(slot: u64) {
             if !two_phase() {
                 q.stamp(frame, FRAMES, crate::host::started());
             }
-            q.take_ready(frame, crate::host::finished())
+            q.take_ready(frame, crate::host::finished(), limit())
         } else {
             (Vec::new(), 0, 0)
         };
@@ -299,7 +316,7 @@ pub(crate) fn send() {
         } else {
             q.stamp(frame, FRAMES, started);
         }
-        let out = q.take_ready(frame, crate::host::finished());
+        let out = q.take_ready(frame, crate::host::finished(), limit());
         if q.entries.is_empty() {
             HAS_WAITING.store(false, Release);
         }
@@ -316,8 +333,9 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         FRAME[EARLY].fetch_add(early, Relaxed);
         if EARLY_SAID.swap(1, Relaxed) == 0 {
             tracing::warn!(
-                "freed view slots: more than {LIMIT} wait to go back to the title's pool; the oldest go back before \
-                 their lists have finished (said once; counted in the periodic line)"
+                "freed view slots: more than {} wait to go back to the title's pool; the oldest go back before \
+                 their lists have finished (said once; counted in the periodic line)",
+                limit()
             );
         }
     }
@@ -408,13 +426,14 @@ pub(crate) fn line(frames: f64) {
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
-                 on average), {:.2} given back early for the limit of {LIMIT} waiting (expected 0); host slots made \
+                 on average), {:.2} given back early for the limit of {} waiting (expected 0); host slots made \
                  null while their slot was held back: of texture and other views {:.2} (expected 0), of buffer views \
                  {:.2} (expected 0 but after a replaced alias pool); now {waiting} wait, the most since the start {}",
                 c[DEFERRED] / frames,
                 c[PUSHED] / frames,
                 if c[PUSHED] > 0.0 { c[WAITED_FRAMES] / c[PUSHED] } else { 0.0 },
                 c[EARLY] / frames,
+                limit(),
                 c[NULLED_WAITING] / frames,
                 c[NULLED_WAITING + 1] / frames,
                 MOST.load(Relaxed),
@@ -445,7 +464,31 @@ mod tests {
     /// `VICTORYX_SLOT_TWO_PHASE=0`.
     fn both(q: &mut Queue, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
         q.stamp(frame, FRAMES, started);
-        q.take_ready(frame, finished)
+        q.take_ready(frame, finished, LIMIT)
+    }
+
+    /// The valve: with `VICTORYX_SLOT_TWO_PHASE=0` the limit is the one of
+    /// before, and on, it leaves well over half the pool for the slots the
+    /// title holds live.
+    #[test]
+    fn the_valve_is_as_before_off_and_leaves_most_of_the_pool_on() {
+        const POOL: usize = 327_680;
+        assert_eq!(LIMIT, 65_536);
+        const { assert!(LIMIT_TWO_PHASE > LIMIT) };
+        const { assert!(POOL - LIMIT_TWO_PHASE > POOL / 2) };
+        // Past the limit, unstamped slots go back early, oldest first.
+        let mut q = Queue::new();
+        for i in 0..(LIMIT_TWO_PHASE as u64 + 3) {
+            q.push(0x1000 + i * 0x20, 1);
+        }
+        let (ready, early, _) = q.take_ready(1, 0, LIMIT_TWO_PHASE);
+        assert_eq!((ready.len(), early), (3, 3));
+        assert_eq!(ready[0], 0x1000);
+        assert_eq!(q.entries.len(), LIMIT_TWO_PHASE);
+        // The same queue under the lower limit sheds down to it.
+        let (ready, early, _) = q.take_ready(1, 0, LIMIT);
+        assert_eq!((ready.len() as u64, early), ((LIMIT_TWO_PHASE - LIMIT) as u64, (LIMIT_TWO_PHASE - LIMIT) as u64));
+        assert_eq!(q.entries.len(), LIMIT);
     }
 
     /// Two-phase: a free's drain stamps nothing, however many frames pass;
@@ -456,7 +499,7 @@ mod tests {
         let mut q = Queue::new();
         q.push(0x100, 10);
         // A free 20 frames later: drains only, and nothing is stamped.
-        assert_eq!(q.take_ready(30, u64::MAX).0, Vec::<u64>::new());
+        assert_eq!(q.take_ready(30, u64::MAX, LIMIT_TWO_PHASE).0, Vec::<u64>::new());
         assert_eq!(q.stamped, 0);
         // A submission three frames after the free: too early.
         q.stamp(13, FRAMES_TWO_PHASE, 6);
@@ -465,8 +508,8 @@ mod tests {
         q.stamp(14, FRAMES_TWO_PHASE, 6);
         assert_eq!(q.entries[0].stamp, 6);
         // Submission 5 finished is not enough.
-        assert_eq!(q.take_ready(14, 5).0, Vec::<u64>::new());
-        assert_eq!(q.take_ready(15, 6), (vec![0x100], 0, 5));
+        assert_eq!(q.take_ready(14, 5, LIMIT_TWO_PHASE).0, Vec::<u64>::new());
+        assert_eq!(q.take_ready(15, 6, LIMIT_TWO_PHASE), (vec![0x100], 0, 5));
         assert_eq!(q.stamped, 0);
         assert!(q.entries.is_empty());
     }
@@ -481,8 +524,8 @@ mod tests {
         assert_eq!((q.entries[0].stamp, q.entries[1].stamp, q.stamped), (7, 0, 1));
         q.stamp(6, FRAMES_TWO_PHASE, 9);
         assert_eq!((q.entries[0].stamp, q.entries[1].stamp, q.stamped), (7, 9, 2));
-        assert_eq!(q.take_ready(6, 8).0, vec![0x100]);
-        assert_eq!(q.take_ready(6, 9).0, vec![0x200]);
+        assert_eq!(q.take_ready(6, 8, LIMIT_TWO_PHASE).0, vec![0x100]);
+        assert_eq!(q.take_ready(6, 9, LIMIT_TWO_PHASE).0, vec![0x200]);
     }
 
     fn ref_take_ready(
