@@ -358,15 +358,35 @@ fn note_shape_mismatch(uav: bool, expected: u8, actual: u8) {
 }
 
 /// Promoted table views made as a null in place of a view that could not
-/// be made now, and so kept out of the list's caches: counted, and said in
-/// the log at the first few and at each power of two.
+/// be made now, and so kept out of the list's slot cache (only in its
+/// placeholder slots, until [`placeholder_epoch`] moves): counted, and said
+/// in the log at the first few and at each power of two.
 #[cold]
 fn placeholder_not_cached() {
     static SEEN: AtomicU64 = AtomicU64::new(0);
     let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
     if seen <= 4 || seen.is_power_of_two() {
-        tracing::info!(seen, "draw: promoted placeholder not cached (a table view not made now, tried again at its next bind)");
+        tracing::info!(
+            seen,
+            "draw: promoted placeholder not cached (a table view not made now, made again once a host copy is made or a frame passes)"
+        );
     }
+}
+
+/// When a promoted table view made as a placeholder is worth making again:
+/// the host texture copies made so far and the frames presented.
+///
+/// Most placeholders never become views (a format the host cannot show, a
+/// refused range, a constant view off 256 bytes); made again at every
+/// bind, each would take a dynamic slot of its own, thousands in a list
+/// with thousands of draws, and the list's draws are dropped once the
+/// dynamic slots run out. The ones that do become views mostly wait for a
+/// texture's host copy, which moves the first count; any other change the
+/// staged views stand under moves the list's table key, which empties the
+/// placeholders too; the frame count bounds what is left. After
+/// skuza-oss/vodka 3f1f5ef (`placeholder_slots`, GPL-3.0-or-later).
+fn placeholder_epoch() -> (u64, u64) {
+    (crate::resource::COPIES_MADE.load(Ordering::Relaxed), crate::queue::presented())
 }
 
 #[inline]
@@ -744,6 +764,13 @@ pub(crate) struct State {
     /// Per-list cache of dynamic `HostHeap` `(slot, bias)` descriptors for non-staged
     /// Tier-3 table SRVs keyed by `(heap_key, record_i, record_gen, encoded_shape)`.
     table_srv_slot_cache: crate::host::FastMap<(usize, u32, u32, u8), PromotedTableSlot>,
+    /// The `(slot, bias)` bound for a non-staged table view made as a
+    /// placeholder, by the keys of `table_srv_slot_cache`: bound again
+    /// (never steady) until [`placeholder_epoch`] or the table key moves,
+    /// so a view that cannot be made takes one slot a list, not one a bind.
+    placeholder_slots: crate::host::FastMap<(usize, u32, u32, u8), (u32, u32)>,
+    /// [`placeholder_epoch`] when `placeholder_slots` was last emptied.
+    placeholder_epoch: (u64, u64),
     /// Lazy per-list shape-matched null SRV/UAV slots keyed by `(heap_key, encoded_shape)`.
     null_shape_slots: crate::host::FastMap<(usize, u8), u32>,
     /// Per-list cache of the bundles of promoted table views made: the
@@ -1648,6 +1675,8 @@ impl State {
         self.fed_table_srv_cache.clear();
         self.table_srv_cache_key = Default::default();
         self.table_srv_slot_cache.clear();
+        self.placeholder_slots.clear();
+        self.placeholder_epoch = Default::default();
         self.null_shape_slots.clear();
         self.bundle_cache.clear();
         self.bundle_slots = SingleSlots::default();
@@ -3642,6 +3671,8 @@ impl State {
             fed_table_srv_cache,
             table_srv_cache_key,
             table_srv_slot_cache,
+            placeholder_slots,
+            placeholder_epoch,
             null_shape_slots,
             bundle_cache,
             bundle_slots,
@@ -3748,6 +3779,8 @@ impl State {
         fed_table_srv_cache.clear();
         *table_srv_cache_key = Default::default();
         table_srv_slot_cache.clear();
+        placeholder_slots.clear();
+        *placeholder_epoch = Default::default();
         null_shape_slots.clear();
         bundle_cache.clear();
         *bundle_slots = SingleSlots::default();
@@ -7171,7 +7204,37 @@ impl State {
         if self.table_srv_cache_key != key {
             self.table_srv_cache_key = key;
             self.table_srv_slot_cache.clear();
+            // Earlier draws still name the slots; only the lookups go.
+            self.placeholder_slots.clear();
         }
+        self.retry_placeholders(placeholder_epoch());
+    }
+
+    /// Empties the placeholder slots once `epoch` ([`placeholder_epoch`])
+    /// moved: their views are made again at their next bind.
+    fn retry_placeholders(&mut self, epoch: (u64, u64)) {
+        if self.placeholder_epoch != epoch {
+            self.placeholder_epoch = epoch;
+            self.placeholder_slots.clear();
+        }
+    }
+
+    /// The slot bound last for the table view `key` made as a placeholder,
+    /// while it stands ([`State::placeholder_slots`]). Never steady: the
+    /// stage cache must not keep a stage showing it.
+    fn cached_placeholder(&self, key: (usize, u32, u32, u8), steady_out: &mut bool) -> Option<(u32, u32)> {
+        let &binding = self.placeholder_slots.get(&key)?;
+        *steady_out = false;
+        Some(binding)
+    }
+
+    /// Keeps `binding`, bound for the table view `key` made as a
+    /// placeholder, for its later binds in this list
+    /// ([`State::cached_placeholder`]).
+    fn keep_placeholder(&mut self, key: (usize, u32, u32, u8), binding: (u32, u32), steady_out: &mut bool) -> (u32, u32) {
+        *steady_out = false;
+        self.placeholder_slots.insert(key, binding);
+        binding
     }
 
     /// Both table CBVs and SRVs backed by constant records can reuse the
@@ -8067,6 +8130,13 @@ impl State {
             inc_promoted_table_srv(if is_raw_srv { 9 } else { 6 });
             return Some(binding);
         }
+        // A placeholder made earlier in this list, while nothing it waits
+        // for moved: its null again, no new slot (it reads nothing, so no
+        // readiness is declared).
+        if let Some(binding) = self.cached_placeholder(slot_key, steady_out) {
+            inc_promoted_table_srv(if is_raw_srv { 9 } else { 6 });
+            return Some(binding);
+        }
         if is_raw_srv {
             if !self.upload_blocks.is_empty()
                 && let Some((address, len)) = crate::descriptor::host::buffer_range(&view)
@@ -8133,8 +8203,9 @@ impl State {
         }
         // A null in place of a view that could not be made now: not what
         // the record says, so neither this list's slot cache nor the stage
-        // cache keeps it; the next bind tries again (after skuza-oss/vodka
-        // b3fd722, GPL-3.0-or-later).
+        // cache keeps it; only the placeholder slots do, until what it waits
+        // for may have moved (after skuza-oss/vodka b3fd722 and 3f1f5ef,
+        // GPL-3.0-or-later).
         let placeholder = held == crate::descriptor::host::HeldKind::Placeholder;
         if placeholder {
             *steady_out = false;
@@ -8152,18 +8223,23 @@ impl State {
                 *steady_out = false;
             }
             let bias = if is_raw_view { u32::from(host.slot_shift(slot)) } else { 0 };
-            if !placeholder {
-                self.table_srv_slot_cache.insert(
-                    slot_key,
-                    PromotedTableSlot { slot, bias, steady, texture_writes: list.texture_writes() },
-                );
-            }
             inc_promoted_table_srv(if is_raw_srv { 3 } else { 6 });
+            if placeholder {
+                return Some(self.keep_placeholder(slot_key, (slot, bias), steady_out));
+            }
+            self.table_srv_slot_cache.insert(
+                slot_key,
+                PromotedTableSlot { slot, bias, steady, texture_writes: list.texture_writes() },
+            );
             return Some((slot, bias));
         }
         inc_promoted_table_srv(8);
         note_shape_mismatch(uav, base_shape, actual);
         let null_slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
+        if placeholder {
+            // The null of the bound shape stands for it as well.
+            return Some(self.keep_placeholder(slot_key, (null_slot, 0), steady_out));
+        }
         Some((null_slot, 0))
     }
 
@@ -12002,6 +12078,60 @@ mod root_view_and_clamp_tests {
         }
         state.prepare_table_srv_cache((12, 5), 2, 1);
         assert!(state.table_srv_slot_cache.is_empty());
+    }
+
+    /// A promoted table view that cannot be made, bound again and again in
+    /// one list, takes one dynamic slot until its retry epoch moves, never
+    /// a slot a bind, and never lets a stage be kept as steady (as
+    /// skuza-oss/vodka 3f1f5ef's `placeholder_reuses_one_slot_per_list`).
+    #[test]
+    fn a_refused_table_view_bound_often_takes_one_slot_until_its_epoch_moves() {
+        const KEY: (usize, u32, u32, u8) = (7, 21, 33, 2);
+        // `promoted_table_view_slot`'s placeholder path, the making a
+        // single slot taken from the list's run (no device here).
+        fn bind(state: &mut State) -> (u32, u32) {
+            let mut steady = true;
+            let binding = match state.cached_placeholder(KEY, &mut steady) {
+                Some(hit) => hit,
+                None => {
+                    let slot = state.singles.1.pop().expect("a dynamic slot");
+                    state.keep_placeholder(KEY, (slot, 0), &mut steady)
+                }
+            };
+            assert!(!steady, "a placeholder never makes its stage steady");
+            binding
+        }
+        let mut state = State::default();
+        state.singles = (7, (0..16).rev().collect());
+        state.retry_placeholders((5, 100));
+        for _ in 0..1000 {
+            assert_eq!(bind(&mut state), (0, 0));
+        }
+        assert_eq!(state.singles.1.len(), 15);
+        assert!(state.table_srv_slot_cache.is_empty());
+
+        // The same epoch keeps it; a host copy made or a frame passed
+        // makes it again, once.
+        state.retry_placeholders((5, 100));
+        assert_eq!(bind(&mut state), (0, 0));
+        state.retry_placeholders((6, 100));
+        for _ in 0..10 {
+            assert_eq!(bind(&mut state), (1, 0));
+        }
+        state.retry_placeholders((6, 101));
+        assert_eq!(bind(&mut state), (2, 0));
+        assert_eq!(state.singles.1.len(), 13);
+
+        // A move of the list's table key empties them as well.
+        state.prepare_table_srv_cache((12, 4), 2, 1);
+        bind(&mut state);
+        state.prepare_table_srv_cache((12, 5), 2, 1);
+        assert!(state.placeholder_slots.is_empty());
+
+        // And so does the giving back of the list's slots.
+        bind(&mut state);
+        state.tables_done();
+        assert!(state.placeholder_slots.is_empty());
     }
 
     #[test]
