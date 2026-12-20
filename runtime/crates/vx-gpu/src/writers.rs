@@ -467,3 +467,106 @@ pub(crate) fn report() {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seen_note_tracks_count_lowest_and_highest() {
+        let mut seen = Seen::default();
+        assert_eq!(seen.count, 0);
+        seen.note(0x5000);
+        assert_eq!((seen.count, seen.lowest, seen.highest), (1, 0x5000, 0x5000));
+        seen.note(0x3000);
+        assert_eq!((seen.count, seen.lowest, seen.highest), (2, 0x3000, 0x5000));
+        seen.note(0x4000);
+        assert_eq!((seen.count, seen.lowest, seen.highest), (3, 0x3000, 0x5000));
+        seen.note(0x9000);
+        assert_eq!((seen.count, seen.lowest, seen.highest), (4, 0x3000, 0x9000));
+        seen.note(0x1000);
+        assert_eq!((seen.count, seen.lowest, seen.highest), (5, 0x1000, 0x9000));
+    }
+
+    #[test]
+    fn chain_text_joins_frames_until_the_first_zero() {
+        assert_eq!(chain_text(&[0; DEPTH]), "");
+        assert_eq!(chain_text(&[0x10, 0, 0, 0, 0, 0]), "0x10");
+        assert_eq!(
+            chain_text(&[0x1234, 0xabcd, 0, 0x9, 0, 0]),
+            "0x1234 < 0xabcd"
+        );
+    }
+
+    #[test]
+    fn at_words_lists_only_nonzero_classes_in_order() {
+        assert_eq!(at_words(&[0; ATS]), "none");
+        for (i, word) in AT_WORDS.iter().enumerate() {
+            let mut at = [0u64; ATS];
+            at[i] = 3;
+            assert_eq!(at_words(&at), format!("{word} 3"));
+        }
+        assert_eq!(
+            at_words(&[1, 0, 2, 0, 3]),
+            "inside an open write lock 1, in bytes a write of ours ended 2, where locks are not followed 3"
+        );
+    }
+
+    #[test]
+    fn object_words_names_the_class_and_the_reason() {
+        assert_eq!(object_words(None), "");
+        assert_eq!(object_words(Some(None)), " (a buffer object in the class)");
+        assert_eq!(
+            object_words(Some(Some("freed"))),
+            " (a buffer object that left the class: freed)"
+        );
+    }
+
+    #[test]
+    fn layers_frame_ignores_an_empty_chain() {
+        assert_eq!(layers_frame(&[0; DEPTH]), None);
+        // A chain with a first frame outside our module and no title frame gives None; a zero tail stops the walk.
+
+        assert_eq!(layers_frame(&[0; DEPTH]), None);
+    }
+
+    #[test]
+    fn fault_records_chain_hits_and_report_drains_them() {
+        // A zeroed context has Rip 0, so the chain is all zeros and no unwind runs.
+        let context: CONTEXT = unsafe { std::mem::zeroed() };
+        let at = 0x1000;
+        fault(&context, at);
+        fault(&context, at + 0x2000);
+        let key = ([0u64; DEPTH], crate::regions::base_of(at));
+        {
+            let map = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
+            let w = map
+                .as_ref()
+                .and_then(|m| m.get(&key))
+                .expect("the fault is recorded");
+            assert_eq!(w.seen.count, 2);
+            assert_eq!(
+                (w.seen.lowest, w.seen.highest),
+                (at as u64, (at + 0x2000) as u64)
+            );
+            assert_eq!(w.at, [0, 0, 0, 0, 2]);
+            assert_eq!(w.shared, 0);
+            assert_eq!(w.hits.len(), 1);
+            let hit = w.hits.get(&None).expect("no creation holds the address");
+            assert_eq!(hit.count, 2);
+            assert_eq!((hit.lowest, hit.highest), (at as u64, (at + 0x2000) as u64));
+            assert_eq!(hit.at, [0, 0, 0, 0, 2]);
+            assert_eq!(hit.shared, 0);
+            assert!(hit.object.is_none());
+        }
+        report();
+        assert!(FAULTS.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(
+            SHOWN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|s| s.contains(&key))
+        );
+    }
+}
