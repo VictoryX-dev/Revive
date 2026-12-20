@@ -26,7 +26,7 @@ use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
-mod workers;
+pub(super) mod workers;
 use workers::{Pool, Workers};
 
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;

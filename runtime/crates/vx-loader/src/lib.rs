@@ -32,6 +32,7 @@ pub mod ps5_rumble;
 pub mod queue_hook;
 mod after;
 pub mod callhook;
+pub mod fence_poll;
 mod relocate;
 mod replay;
 pub mod resolve;

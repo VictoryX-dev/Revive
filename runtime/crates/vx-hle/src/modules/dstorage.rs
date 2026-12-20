@@ -142,7 +142,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // Open with `FILE_FLAG_OVERLAPPED` (omitting `FILE_FLAG_RANDOM_ACCESS` by
     // default so Windows OS read-ahead works during area loads; concurrent
     // worker reads still never serialize on NT's `FileObject->Lock`).
-    let handle = super::files::CreateFileW(
+    let handle = super::files::create_file_w_as_given(
         path,
         GENERIC_READ,
         FILE_SHARE_READ,

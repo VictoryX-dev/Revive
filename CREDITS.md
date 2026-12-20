@@ -268,6 +268,14 @@ which licence. Nothing listed here is presented as ReVIve's own.
     the list's slot cache and stage cache, so the next bind tries again (b3fd722); such a
     placeholder bound again from a per-list map of its own until it is worth making again,
     one slot a list rather than one a bind (3f1f5ef).
+  - An XAsync completion routine read, and its queue held, before the call's status is
+    published, so a waiter freeing the block cannot pull them away (79a6612).
+  - A bound on a wait for the card that never ends, said in the stall report before the
+    runtime gives up, as a switch (`VICTORYX_CARD_WAIT_BOUND_S`) (`host/cardwait.rs`).
+  - The audio DSP's convolutions on their own workers, two commands of a stream in flight,
+    as a switch (`VICTORYX_DSP_ASYNC`) (6afd6b4, with f57e5a4's priority).
+  - Game-save updates applied off the title's thread in submission order, as a switch
+    (`VICTORYX_SAVE_BACKGROUND`) (ad61e45 `xgamesave/order.rs`).
 
 ## Fixes from larp-more-better
 
@@ -309,6 +317,13 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Host copies of buffers made ahead of the draws that bind them, on a worker, from the
     title's writes of buffer views, with its limits and counts (`bufahead.rs`), as a switch
     (`VICTORYX_BUFFER_AHEAD`).
+  - A count of the title's unbuffered file opens, and its read-only ones opened buffered,
+    as a switch (`VICTORYX_FILES_BUFFERED`) (`files/opens.rs`).
+  - The join wake's spill to the linked pool and its descriptor-wait wake, and the main
+    thread's priority, as switches (`VICTORYX_JOINWAKE_SPILL`, `VICTORYX_JOINWAKE_5DF640`,
+    `VICTORYX_MAIN_PRIO`) (`joinwake.rs`).
+  - The title's own thread priorities retuned by thread entry, as a switch
+    (`VICTORYX_TITLE_PRIO`) (`placement.rs`).
 
 ## Pipeline workers from VIctory Bogdy
 
@@ -343,6 +358,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
     `VICTORYX_CONSTANT_HEAP_WATCH`.
   - The vehicle pool's per-object update under its nodes lock for its whole length
     (`vehicle_pool.rs`, its lock alone), as `VICTORYX_VEHICLE_POOL_LOCK`.
+  - The render thread's fence poll asleep on the fence instead of spinning `Sleep(0)`: its
+    places, registers and hash, as a switch (`VICTORYX_FENCE_POLL_SLEEP`) (`fence_polls.rs`,
+    `d3d12x/fence.rs`).
 
 ## Projects larp builds on (as larp credits them)
 

@@ -95,7 +95,7 @@ fn after_code(after: usize) -> Vec<u8> {
 }
 
 /// Our code on a fresh page near `near_to`, made executable.
-fn place(near_to: usize, code: &[u8]) -> Result<usize> {
+pub(crate) fn place(near_to: usize, code: &[u8]) -> Result<usize> {
     if code.len() > 4096 {
         bail!("hook thunk too large");
     }

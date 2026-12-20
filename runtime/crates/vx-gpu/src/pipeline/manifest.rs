@@ -360,6 +360,16 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_MIP_VERSIONS",
     // Host copies of buffers made ahead on a worker; record time only.
     "VICTORYX_BUFFER_AHEAD",
+    // batch B9: HLE and CPU scheduling; none reaches a pipeline description.
+    "VICTORYX_CARD_WAIT_BOUND_S",
+    "VICTORYX_FILES_BUFFERED",
+    "VICTORYX_JOINWAKE_SPILL",
+    "VICTORYX_JOINWAKE_5DF640",
+    "VICTORYX_MAIN_PRIO",
+    "VICTORYX_TITLE_PRIO",
+    "VICTORYX_DSP_ASYNC",
+    "VICTORYX_FENCE_POLL_SLEEP",
+    "VICTORYX_SAVE_BACKGROUND",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
