@@ -13,6 +13,7 @@
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use crate::host::{HostList, host};
 use crate::object::This;
@@ -45,8 +46,202 @@ unsafe impl Send for Through {}
 // SAFETY: as above.
 unsafe impl Sync for Through {}
 
-/// The copy buffers of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<crate::host::FastMap<usize, Arc<Through>>>> = Mutex::new(None);
+/// How [`alias`] copies into one placed view's texture, decided at its
+/// first copy.
+struct Plan {
+    /// The formats written and read (the host's), for the diagnostics count
+    /// ([`alias_counted`]).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    formats: [i32; 2],
+    /// Whether the two textures are alike but for the format.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    alike: bool,
+    /// The buffer it goes through; `None`: one `CopyResource`, the two
+    /// formats of one copy family ([`alias_direct`]).
+    through: Option<Through>,
+}
+
+/// The copy plans of [`alias`], by the placed view's texture.
+static THROUGH: Mutex<Option<crate::host::FastMap<usize, Arc<Plan>>>> = Mutex::new(None);
+
+/// `VICTORYX_ALIAS_DIRECT=1` (default off): a placed view's texture alike
+/// to the written one but for a format of the same copy family
+/// ([`copy_family`]) is brought up to date by one `CopyResource`, not two
+/// copies through a buffer. The same bits either way; it saves the buffer
+/// and half the bytes moved. Off until the diagnostics count of alias
+/// copies by format pair (`format views` line) shows such pairs and a
+/// capture compare is done. After skuza-oss/vodka fb9c548
+/// (GPL-3.0-or-later).
+fn alias_direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on("VICTORYX_ALIAS_DIRECT");
+        if on {
+            tracing::info!("alias copies: textures of one copy family copied directly (VICTORYX_ALIAS_DIRECT=1)");
+        }
+        on
+    })
+}
+
+/// The family of formats `CopyResource` copies between as the same bits
+/// (one typeless format and its typed ones); `None` for a format left to the
+/// copy through a buffer. Depth formats are left out: a copy between a
+/// depth and a colour texture is not one the debug layer was seen to take
+/// on this driver.
+fn copy_family(format: DXGI_FORMAT) -> Option<u8> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    const FAMILIES: &[&[DXGI_FORMAT]] = &[
+        &[DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32G32B32A32_SINT],
+        &[DXGI_FORMAT_R32G32B32_TYPELESS, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32_UINT, DXGI_FORMAT_R32G32B32_SINT],
+        &[
+            DXGI_FORMAT_R16G16B16A16_TYPELESS,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_UNORM,
+            DXGI_FORMAT_R16G16B16A16_UINT,
+            DXGI_FORMAT_R16G16B16A16_SNORM,
+            DXGI_FORMAT_R16G16B16A16_SINT,
+        ],
+        &[DXGI_FORMAT_R32G32_TYPELESS, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32_SINT],
+        &[DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_UINT],
+        &[
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            DXGI_FORMAT_R8G8B8A8_UINT,
+            DXGI_FORMAT_R8G8B8A8_SNORM,
+            DXGI_FORMAT_R8G8B8A8_SINT,
+        ],
+        &[
+            DXGI_FORMAT_R16G16_TYPELESS,
+            DXGI_FORMAT_R16G16_FLOAT,
+            DXGI_FORMAT_R16G16_UNORM,
+            DXGI_FORMAT_R16G16_UINT,
+            DXGI_FORMAT_R16G16_SNORM,
+            DXGI_FORMAT_R16G16_SINT,
+        ],
+        &[DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_SINT],
+        &[DXGI_FORMAT_R8G8_TYPELESS, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8_UINT, DXGI_FORMAT_R8G8_SNORM, DXGI_FORMAT_R8G8_SINT],
+        &[
+            DXGI_FORMAT_R16_TYPELESS,
+            DXGI_FORMAT_R16_FLOAT,
+            DXGI_FORMAT_R16_UNORM,
+            DXGI_FORMAT_R16_UINT,
+            DXGI_FORMAT_R16_SNORM,
+            DXGI_FORMAT_R16_SINT,
+        ],
+        &[DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_SNORM, DXGI_FORMAT_R8_SINT],
+        &[DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB],
+        &[DXGI_FORMAT_BC1_TYPELESS, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB],
+        &[DXGI_FORMAT_BC2_TYPELESS, DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC2_UNORM_SRGB],
+        &[DXGI_FORMAT_BC3_TYPELESS, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM_SRGB],
+        &[DXGI_FORMAT_BC4_TYPELESS, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_SNORM],
+        &[DXGI_FORMAT_BC5_TYPELESS, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC5_SNORM],
+        &[DXGI_FORMAT_BC6H_TYPELESS, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC6H_SF16],
+        &[DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB],
+    ];
+    FAMILIES.iter().position(|f| f.contains(&format)).map(|i| i as u8)
+}
+
+/// Whether two textures are alike but for their format: dimension, size,
+/// levels, layers, samples and layout.
+fn alike_but_format(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Layout)
+        == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Layout)
+        && (a.SampleDesc.Count, a.SampleDesc.Quality) == (b.SampleDesc.Count, b.SampleDesc.Quality)
+}
+
+/// Whether `CopyResource` copies `a` into `b` as the same bits ([`copy_family`]).
+fn copied_directly(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    alike_but_format(a, b) && copy_family(a.Format).is_some_and(|f| copy_family(b.Format) == Some(f))
+}
+
+/// Diagnostics: alias copies since the last report, by (format written,
+/// format read, alike but for the format, of one copy family), the first 16
+/// pairs.
+#[cfg(feature = "diagnostics")]
+static ALIAS_PAIRS: Mutex<Vec<((i32, i32, bool, bool), u64)>> = Mutex::new(Vec::new());
+
+/// Diagnostics: an alias copy by `plan` ([`ALIAS_PAIRS`]).
+#[cfg(feature = "diagnostics")]
+fn alias_counted(plan: &Plan) {
+    let [a, b] = plan.formats;
+    let family = copy_family(DXGI_FORMAT(a)).is_some_and(|f| copy_family(DXGI_FORMAT(b)) == Some(f));
+    let key = (a, b, plan.alike, family);
+    let mut pairs = ALIAS_PAIRS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(e) = pairs.iter_mut().find(|e| e.0 == key) {
+        e.1 += 1;
+    } else if pairs.len() < 16 {
+        pairs.push((key, 1));
+    }
+}
+
+/// Diagnostics, for the `format views` line: the alias copies per frame by
+/// format pair since the last call, `written->read`, with `alike` when the
+/// textures are alike but for the format and `family` when the formats are
+/// of one copy family (what `VICTORYX_ALIAS_DIRECT` copies directly).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn alias_pairs(frames: f64) -> String {
+    let pairs = std::mem::take(&mut *ALIAS_PAIRS.lock().unwrap_or_else(|e| e.into_inner()));
+    if pairs.is_empty() {
+        return "none".into();
+    }
+    let said: Vec<String> = pairs
+        .iter()
+        .map(|((a, b, alike, family), n)| {
+            format!(
+                "{a}->{b}{}{} {:.2}",
+                if *alike { " alike" } else { "" },
+                if *family { " family" } else { "" },
+                *n as f64 / frames.max(1.0)
+            )
+        })
+        .collect();
+    said.join(", ")
+}
+
+/// Brackets `write`, the copies into a placed view's texture ([`alias`]),
+/// with two texture barriers on it, recorded by `record`: shader reads
+/// before the copy's write (even the list's first copy can follow a read of
+/// the view in an earlier list of the same submission), and the write
+/// before later shader reads in this list. The texture stays in the common
+/// layout, all subresources. Ported from skuza-oss/vodka 613d1d9
+/// (GPL-3.0-or-later), after recompdev/tequila 49973e7.
+fn alias_writes(mut record: impl FnMut(D3D12_TEXTURE_BARRIER), write: impl FnOnce()) {
+    let barrier = |sync: [D3D12_BARRIER_SYNC; 2], access: [D3D12_BARRIER_ACCESS; 2]| D3D12_TEXTURE_BARRIER {
+        SyncBefore: sync[0],
+        SyncAfter: sync[1],
+        AccessBefore: access[0],
+        AccessAfter: access[1],
+        LayoutBefore: D3D12_BARRIER_LAYOUT_COMMON,
+        LayoutAfter: D3D12_BARRIER_LAYOUT_COMMON,
+        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        ..Default::default()
+    };
+    let (shading, copy) = (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COPY);
+    let (read, dest) = (D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_DEST);
+    record(barrier([shading, copy], [read, dest]));
+    write();
+    record(barrier([copy, shading], [dest, read]));
+}
+
+/// `VICTORYX_ALIAS_COPY_BARRIERS` (default on; `0` leaves them out, as
+/// before): [`alias_writes`] around the copies into a placed view's texture.
+/// A switch only in case a driver's debug layer finds the texture in
+/// another layout than common.
+fn alias_copy_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = matches!(
+            vx_core::switch::word("VICTORYX_ALIAS_COPY_BARRIERS", &["0", "1", "off", "on"]),
+            Some("0" | "off")
+        );
+        if off {
+            tracing::info!("alias copies: no barriers on the view's texture (VICTORYX_ALIAS_COPY_BARRIERS=0)");
+        }
+        !off
+    })
+}
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -68,14 +263,28 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return false;
     };
     let Some(host) = host() else { return false };
-    let through = {
+    let plan = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(Default::default);
         match map.get(&(placed as usize)) {
-            Some(through) => through.clone(),
-            None => {
+            Some(plan) => plan.clone(),
+            None => 'made: {
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+                let (formats, alike) = ([of_from.Format.0, of_to.Format.0], alike_but_format(&of_from, &of_to));
+                if alias_direct() && copied_directly(&of_from, &of_to) {
+                    tracing::debug!(
+                        view = ?placed,
+                        texture = ?source,
+                        written_as = of_from.Format.0,
+                        read_as = of_to.Format.0,
+                        "alias copies: a view placed in the memory of a texture the host writes, in another format of \
+                         its copy family, is read from that texture by one direct copy (VICTORYX_ALIAS_DIRECT)"
+                    );
+                    let plan = Arc::new(Plan { formats, alike, through: None });
+                    map.insert(placed as usize, plan.clone());
+                    break 'made plan;
+                }
                 // Levels times layers (a volume's slices are one part).
                 let count = |d: &D3D12_RESOURCE_DESC| {
                     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -145,12 +354,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     "alias copies: a view placed in the memory of a texture the host writes, in another format, is read from that texture by a copy on the host"
                 );
                 let [of_written, of_read] = rows;
-                let through = Arc::new(Through {
-                    buffer,
-                    parts: of_written.into_iter().zip(of_read).collect(),
-                });
-                map.insert(placed as usize, through.clone());
-                through
+                let through = Through { buffer, parts: of_written.into_iter().zip(of_read).collect() };
+                let plan = Arc::new(Plan { formats, alike, through: Some(through) });
+                map.insert(placed as usize, plan.clone());
+                plan
             }
         }
     };
@@ -194,6 +401,42 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
+    crate::formatviews::add(crate::formatviews::N::Copies, 1);
+    #[cfg(feature = "diagnostics")]
+    alias_counted(&plan);
+    // The view's texture: the title does not track it, so nothing else
+    // orders its reads around the copy (`VICTORYX_ALIAS_COPY_BARRIERS=0`:
+    // as before, the copy's write implicitly promoted).
+    let record = |mut barrier: D3D12_TEXTURE_BARRIER| {
+        // SAFETY: a borrowed pointer to the live destination, for the call;
+        // the field never releases it.
+        barrier.pResource = unsafe { std::mem::transmute_copy(to) };
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &barrier },
+        };
+        // SAFETY: an open list; the group and its barrier live for the call.
+        unsafe { list.list7.Barrier(&[group]) };
+    };
+    let Some(through) = plan.through.as_ref() else {
+        // One copy family (`VICTORYX_ALIAS_DIRECT`): the same bits by one
+        // copy, between the source's bracket as the staged copy has it.
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
+        list.mark_work();
+        crate::barriers::record_textures7(&list.list7, &to_copy);
+        // SAFETY: an open list; live textures alike but for formats of one
+        // copy family, the source in a layout a copy reads.
+        let copy = || unsafe { list.list.CopyResource(to, from) };
+        if alias_copy_barriers() {
+            alias_writes(record, copy);
+        } else {
+            copy();
+        }
+        crate::barriers::record_textures7(&list.list7, &back_from_copy);
+        return true;
+    };
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -215,7 +458,6 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
-    crate::formatviews::add(crate::formatviews::N::Copies, 1);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
     // The timing run's slowest programs: what this copy moves.
@@ -265,10 +507,24 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         crate::barriers::record_textures7(&list.list7, &back_from_copy);
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
-        for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+    }
+    let copies = || {
+        // SAFETY: an open list and live resources; the buffer is readable
+        // and each footprint is that of the texture's subresource.
+        unsafe {
+            for (index, (_, of_read)) in through.parts.iter().enumerate() {
+                list.list
+                    .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+            }
         }
+    };
+    if alias_copy_barriers() {
+        alias_writes(record, copies);
+    } else {
+        copies();
+    }
+    // SAFETY: an open list; the buffer back to its resting state.
+    unsafe {
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
@@ -576,4 +832,64 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         block += n;
     }
     there
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::alias_writes;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    /// One barrier before the copies (shader reads, then the copy's write)
+    /// and one after (the write, then shader reads), on every subresource,
+    /// in the common layout, however many parts are copied. After
+    /// skuza-oss/vodka 613d1d9 (GPL-3.0-or-later).
+    #[test]
+    fn alias_copies_are_bracketed_by_war_and_raw_barriers_in_common() {
+        for parts in [1, 6] {
+            let writes = std::cell::Cell::new(0);
+            let mut seen = Vec::new();
+            alias_writes(
+                |b| {
+                    assert_eq!([b.LayoutBefore, b.LayoutAfter], [D3D12_BARRIER_LAYOUT_COMMON; 2]);
+                    assert_eq!(b.Subresources.IndexOrFirstMipLevel, u32::MAX);
+                    assert_eq!(b.Flags, D3D12_TEXTURE_BARRIER_FLAG_NONE);
+                    seen.push((writes.get(), b.SyncBefore, b.SyncAfter, b.AccessBefore, b.AccessAfter));
+                },
+                || writes.set(writes.get() + parts),
+            );
+            let (shading, copy) = (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COPY);
+            let (read, dest) = (D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_DEST);
+            assert_eq!(seen, [(0, shading, copy, read, dest), (parts, copy, shading, dest, read)]);
+        }
+    }
+
+    /// `VICTORYX_ALIAS_DIRECT`: only textures alike but for formats of one
+    /// copy family are copied directly; depth formats and other families
+    /// (the title's R32_UINT written and R9G9B9E5 read) stay staged.
+    #[test]
+    fn direct_alias_copies_need_one_family_and_the_same_shape() {
+        use super::{copied_directly, copy_family};
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let desc = |format| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 2560,
+            Height: 1440,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let (unorm, srgb) = (desc(DXGI_FORMAT_R8G8B8A8_UNORM), desc(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB));
+        assert!(copied_directly(&unorm, &srgb));
+        assert!(copied_directly(&desc(DXGI_FORMAT_R32_UINT), &desc(DXGI_FORMAT_R32_FLOAT)));
+        assert!(!copied_directly(&desc(DXGI_FORMAT_R32_UINT), &desc(DXGI_FORMAT_R9G9B9E5_SHAREDEXP)));
+        assert!(!copied_directly(&unorm, &desc(DXGI_FORMAT_B8G8R8A8_UNORM)));
+        assert!(!copied_directly(&desc(DXGI_FORMAT_D32_FLOAT), &desc(DXGI_FORMAT_R32_FLOAT)));
+        assert!(!copied_directly(&desc(DXGI_FORMAT_D16_UNORM), &desc(DXGI_FORMAT_R16_UNORM)));
+        assert_eq!(copy_family(DXGI_FORMAT_D32_FLOAT), None);
+        // Another shape: not one copy.
+        assert!(!copied_directly(&unorm, &D3D12_RESOURCE_DESC { MipLevels: 2, ..srgb }));
+        assert!(!copied_directly(&unorm, &D3D12_RESOURCE_DESC { Height: 720, ..srgb }));
+    }
 }

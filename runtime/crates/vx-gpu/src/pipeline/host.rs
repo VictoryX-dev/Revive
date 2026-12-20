@@ -837,11 +837,28 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 /// The sun-tile depth pass and classifier can misclassify whole 16x16 tiles
-/// with promoted bindings on NVIDIA Ada. Select the unpromoted translation
-/// before building both the binding plan and the PSO.
-fn nvidia_lean_compute_guard(shaders: &[Arc<Shader>], host_nvidia: bool) -> bool {
+/// with promoted bindings: first seen on NVIDIA Ada, then reported on AMD
+/// and Intel too (black sunlit blocks). Select the unpromoted translation
+/// before building both the binding plan and the PSO. Unpromoted bindings
+/// change only how the two programs bind what they read, never what they
+/// compute. On every vendor unless `VICTORYX_SUN_TILE_GUARD` is `0`/`off`
+/// (NVIDIA only, as before); [`sun_tile_guard_everywhere`]. Ported from
+/// skuza-oss/vodka 1280548 (#2571, GPL-3.0-or-later).
+fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>], host_nvidia: bool, everywhere: bool) -> bool {
     const SUN_TILE_HASHES: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
-    host_nvidia && matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
+    (everywhere || host_nvidia)
+        && matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
+}
+
+/// [`sun_tile_lean_compute_guard`] on every vendor: on unless
+/// `VICTORYX_SUN_TILE_GUARD` is `0` or `off`. It changes two pipelines'
+/// root signatures, so it is part of the warm manifest's identity (not
+/// runtime-only).
+fn sun_tile_guard_everywhere() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(vx_core::switch::word("VICTORYX_SUN_TILE_GUARD", &["0", "1", "off", "on"]), Some("0" | "off"))
+    })
 }
 
 /// Retry only an invalid layout that still has promotions to remove.
@@ -855,11 +872,11 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        let lean = nvidia_lean_compute_guard(shaders, vx_shader::emit::host_nvidia());
+        let lean = sun_tile_lean_compute_guard(shaders, vx_shader::emit::host_nvidia(), sun_tile_guard_everywhere());
         if lean {
             static LOGGED: std::sync::Once = std::sync::Once::new();
             LOGGED.call_once(|| {
-                tracing::info!(?shaders, "NVIDIA sun-tile guard active: using unpromoted bindings");
+                tracing::info!(?shaders, "sun-tile guard active: using unpromoted bindings");
             });
         }
         Self::build(shaders, g, quad, lean)
@@ -2217,13 +2234,14 @@ mod cache_tests {
         };
         for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
             let shaders = [guard_shader("compute", hash)];
-            assert!(nvidia_lean_compute_guard(&shaders, true));
-            assert!(!nvidia_lean_compute_guard(&shaders, false));
+            assert!(sun_tile_lean_compute_guard(&shaders, true, false));
+            assert!(sun_tile_lean_compute_guard(&shaders, false, true), "every vendor by default");
+            assert!(!sun_tile_lean_compute_guard(&shaders, false, false), "NVIDIA only with the switch off");
             for stage in ["vertex", "pixel", "mesh"] {
-                assert!(!nvidia_lean_compute_guard(&[guard_shader(stage, hash)], true));
+                assert!(!sun_tile_lean_compute_guard(&[guard_shader(stage, hash)], true, true));
             }
         }
-        assert!(!nvidia_lean_compute_guard(&[guard_shader("compute", "2f03a2df10503cee")], true));
+        assert!(!sun_tile_lean_compute_guard(&[guard_shader("compute", "2f03a2df10503cee")], true, true));
         assert!(retry_lean(true, &E_INVALIDARG.into()));
         assert!(!retry_lean(false, &E_INVALIDARG.into()));
         assert!(!retry_lean(true, &E_OUTOFMEMORY.into()));

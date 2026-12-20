@@ -2299,16 +2299,46 @@ fn keep_generation(list: &HostList, g: Arc<Generation>) {
 /// The recorded binding may run before, between, or after queued rebuilds.
 /// Snapshot both the submitted owner and all still-recordable generations.
 /// A later writer retires the previous submitted owner behind the GPU fence.
-fn readers(title: u64) -> smallvec::SmallVec<[Arc<Generation>; 4]> {
+///
+/// The first is the generation the binding names. With
+/// [`visible_readers`] it is the one visible to `list` (its own newest
+/// pending build, else the submitted one): a newer pending build recorded on
+/// another list may run later or never, and with a replacement allocation
+/// it names a buffer not built yet, which a trace there can hang the card
+/// on (0x887A0006). None visible: nothing, so the dispatch takes the
+/// unbuilt path. Otherwise the newest, as before.
+fn readers(title: u64, list: u64) -> smallvec::SmallVec<[Arc<Generation>; 4]> {
     let guard = map_read();
-    let Some(s) = guard.as_ref().and_then(|m| m.get(&title)).filter(|s| s.top) else {
+    let visible = visible_readers();
+    let Some(s) = guard.as_ref().and_then(|m| m.get(&title)).filter(|s| visible || s.top) else {
+        return smallvec::SmallVec::new();
+    };
+    let first = if visible { s.for_list(list) } else { s.latest() };
+    let Some(first) = first.cloned() else {
         return smallvec::SmallVec::new();
     };
     let slots = heap_slots();
     let built = slots.as_ref().and_then(|h| h.built.get(&title)).and_then(|shown| shown.generation.as_ref());
     let mut held = smallvec::SmallVec::new();
-    readers_into(s, built, &mut held);
+    readers_into_from(s, &first, built, &mut held);
     held
+}
+
+/// `VICTORYX_RT_VISIBLE_READERS=1` (default off until a look at ray-traced
+/// shadows on a fast drive): a ray-query binding names only a top-level
+/// build its list can see ([`readers`]). Not strictly exact when the other
+/// list happens to run first (then a frame drops a dispatch the newest
+/// build would have served). Ported from skuza-oss/vodka 07bf934 (#3295,
+/// GPL-3.0-or-later).
+fn visible_readers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on("VICTORYX_RT_VISIBLE_READERS");
+        if on {
+            tracing::info!("host ray tracing: bindings name only builds their list can see (VICTORYX_RT_VISIBLE_READERS=1)");
+        }
+        on
+    })
 }
 
 /// [`readers`] of the top level `s` with `built` (its last published generation in
@@ -2319,9 +2349,20 @@ fn readers_into<T, A: smallvec::Array<Item = Arc<Generation<T>>>>(
     built: Option<&Arc<Generation<T>>>,
     held: &mut smallvec::SmallVec<A>,
 ) {
+    readers_into_from(s, s.latest().unwrap(), built, held);
+}
+
+/// [`readers_into`] with `first` (one of `s`'s generations) first, then every
+/// other outstanding one and `built`, each once.
+fn readers_into_from<T, A: smallvec::Array<Item = Arc<Generation<T>>>>(
+    s: &Versions<T>,
+    first: &Arc<Generation<T>>,
+    built: Option<&Arc<Generation<T>>>,
+    held: &mut smallvec::SmallVec<A>,
+) {
     let start = held.len();
-    held.push(s.latest().unwrap().clone());
-    held.extend(s.readers().filter(|g| g.build != s.build).cloned());
+    held.push(first.clone());
+    held.extend(s.readers().filter(|g| g.build != first.build).cloned());
     if let Some(g) = built
         && !held[start..].iter().any(|owner| Arc::ptr_eq(owner, g))
     {
@@ -2453,8 +2494,9 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     };
     let pool = ready.copies.gpu;
     if let Some(title) = title {
-        let held = readers(title);
-        if let Some(s) = held.first() {
+        let held = readers(title, list.id());
+        // (A level that is no top level binds nothing: the unbuilt path.)
+        if let Some(s) = held.first().filter(|s| s.top) {
             let binding = (s.gpu, pool + s.range.as_ref().map_or(0, |r| r.at));
             for g in held {
                 keep_generation(list, g);
@@ -6633,13 +6675,21 @@ fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
-/// One scoped UAV barrier per distinct resource in `resources`, in first-seen order.
+/// One scoped UAV barrier per distinct resource in `resources`, in first-seen order; one
+/// global UAV barrier instead once a 33rd distinct resource comes. The global one orders
+/// everything the scoped ones would (a superset, no hazard), and it bounds both the barrier
+/// list of a large rehydrate burst and the search of what was seen. Ported from
+/// skuza-oss/vodka da49dd6 (GPL-3.0-or-later).
 fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
+    const MOST_SCOPED: usize = 32;
     let mut seen: smallvec::SmallVec<[*mut core::ffi::c_void; 8]> = smallvec::SmallVec::new();
     let mut barriers = Vec::new();
     for resource in resources {
         let ptr = resource.as_raw();
         if !seen.contains(&ptr) {
+            if barriers.len() == MOST_SCOPED {
+                return vec![uav_barrier()];
+            }
             seen.push(ptr);
             barriers.push(uav_barrier_for(resource));
         }
@@ -9507,6 +9557,35 @@ mod cpu_overhaul_tests {
         assert_eq!(all, (0..40u64).map(|i| i * 0x100).collect::<Vec<_>>());
     }
 
+    /// `VICTORYX_RT_VISIBLE_READERS`: the binding's first generation is the
+    /// one its list can see (its own pending build, else the submitted one),
+    /// never another list's pending build; with none visible, nothing. The
+    /// others are still held, each once. After skuza-oss/vodka 07bf934
+    /// (GPL-3.0-or-later).
+    #[test]
+    fn visible_readers_bind_the_lists_own_or_the_submitted_build() {
+        let mut v: Versions<u32> = Versions::new();
+        // Only another list's pending build: nothing visible to list 3.
+        let a = v.record_on(1u32, true, 1);
+        assert!(v.for_list(3).is_none());
+        assert!(Arc::ptr_eq(v.for_list(1).unwrap(), &a));
+        assert!(v.submit(&a, false).is_some());
+        // A replacement pending on list 2: list 3 still binds the submitted one.
+        let b = v.record_on(2u32, true, 2);
+        assert!(Arc::ptr_eq(v.latest().unwrap(), &b));
+        let mut held: smallvec::SmallVec<[Arc<super::Generation<u32>>; 4]> = smallvec::SmallVec::new();
+        super::readers_into_from(&v, v.for_list(3).unwrap(), None, &mut held);
+        assert_eq!(held.len(), 2);
+        assert!(Arc::ptr_eq(&held[0], &a));
+        assert!(Arc::ptr_eq(&held[1], &b));
+        // List 2 binds its own.
+        held.clear();
+        super::readers_into_from(&v, v.for_list(2).unwrap(), Some(&a), &mut held);
+        assert_eq!(held.len(), 2);
+        assert!(Arc::ptr_eq(&held[0], &b));
+        assert!(Arc::ptr_eq(&held[1], &a));
+    }
+
     /// The batched readers keep the newest, every other outstanding
     /// generation and the published one, each once.
     #[test]
@@ -9812,6 +9891,28 @@ mod cpu_overhaul_tests {
         assert!(many.buffers.spilled(), "more than the inline eight");
         assert_eq!(many.buffers.len(), buffers.len());
         assert_scoped(&many.barriers(), &buffers.iter().collect::<Vec<_>>());
+    }
+
+    /// Up to 32 distinct resources: one scoped barrier each, however often
+    /// each repeats; a 33rd: one global barrier. After skuza-oss/vodka
+    /// da49dd6 (GPL-3.0-or-later). On WARP, not the card.
+    #[test]
+    fn scoped_uav_barriers_turn_global_past_32_resources() {
+        let Some(device) = warp_device() else {
+            eprintln!("no WARP device: scoped barrier cap check skipped");
+            return;
+        };
+        let buffers: Vec<ID3D12Resource> = (0..33).filter_map(|_| warp_buffer(&device)).collect();
+        assert_eq!(buffers.len(), 33);
+        for n in [1, 16, 32] {
+            let scoped = super::scoped_uav_barriers(buffers[..n].iter().cycle().take(4096));
+            assert_scoped(&scoped, &buffers[..n].iter().collect::<Vec<_>>());
+        }
+        let global = super::scoped_uav_barriers(buffers.iter().cycle().take(4096));
+        assert_eq!(global.len(), 1);
+        assert_eq!(global[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+        // SAFETY: a UAV barrier just built.
+        assert!(unsafe { global[0].Anonymous.UAV.pResource.as_ref() }.is_none(), "one global barrier");
     }
 
     /// A standalone WARP device (none: no WARP here).

@@ -430,6 +430,10 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     // (For the performance HUD: one store, read a few times a second.)
     let sides = [w, h, width, height].map(|v| u64::from(v.clamp(0, 0xFFFF) as u16));
     RENDER_SIZE.store(sides[0] | sides[1] << 16 | sides[2] << 32 | sides[3] << 48, Relaxed);
+    // The split of large indirect dispatches is bounded by every size the
+    // title renders at (`VICTORYX_SMART_SPLIT`).
+    crate::indirect::note_render_size(w.max(0) as u32, h.max(0) as u32);
+    crate::indirect::note_render_size(width.max(0) as u32, height.max(0) as u32);
     (w, h)
 }
 

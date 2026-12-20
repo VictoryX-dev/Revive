@@ -5354,9 +5354,15 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// has reached `completed` on each queue's fence: everything ahead of the
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
-/// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+/// bottom-of-pipe writes, signals) never before the flight. `None` when a
+/// fence reads `u64::MAX`, as a removed device's do: that proves no flight
+/// ran, and landing one would recycle lists and memory the card may still
+/// name. Ported from skuza-oss/vodka d0ac26f (GPL-3.0-or-later).
+fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> Option<usize> {
+    if completed.contains(&u64::MAX) {
+        return None;
+    }
+    Some(line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len()))
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -5415,6 +5421,27 @@ fn merge_release_ranges(
         } else {
             into.to_mut().push(range);
         }
+    }
+}
+
+// batch B4
+#[cfg(test)]
+mod landable_tests {
+    use super::landable;
+
+    /// Flights land in order up to the first the card has not run; a
+    /// removed device's fences (`u64::MAX`) land nothing. After
+    /// skuza-oss/vodka d0ac26f (GPL-3.0-or-later).
+    #[test]
+    fn flights_land_in_order_and_none_on_a_removed_device() {
+        let line = [Some((0, 5)), None, Some((1, 3)), Some((0, 9)), None];
+        assert_eq!(landable(&line, [4, 10]), Some(0));
+        assert_eq!(landable(&line, [5, 2]), Some(2));
+        assert_eq!(landable(&line, [8, 3]), Some(3));
+        assert_eq!(landable(&line, [9, 3]), Some(5));
+        assert_eq!(landable(&[], [0, 0]), Some(0));
+        assert_eq!(landable(&line, [u64::MAX, 3]), None);
+        assert_eq!(landable(&line, [9, u64::MAX]), None);
     }
 }
 
@@ -6230,6 +6257,36 @@ pub(crate) static CONSTANTS_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::
 /// memory.
 pub(crate) static CARD_CONSTANTS: [std::sync::atomic::AtomicU64; 12] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+
+// batch B4
+/// Whether [`CONSTANTS_IN_PLACE`] and [`CARD_CONSTANTS`] are counted: only
+/// their frame lines read them, at debug level here, so with debug off (a
+/// release run) every count is a dead read-modify-write on a line the
+/// translator and recording threads share. Asked once, at the first count
+/// (logging is set up before the first draw, and its filter does not
+/// change). After skuza-oss/vodka 45c0aaf (GPL-3.0-or-later).
+#[inline]
+pub(crate) fn constants_counted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG))
+}
+
+/// Counts a table's constant view read in place ([`CONSTANTS_IN_PLACE`]),
+/// if [`constants_counted`].
+#[inline]
+pub(crate) fn count_constants_in_place() {
+    if constants_counted() {
+        CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Counts the `i`th of [`CARD_CONSTANTS`], if [`constants_counted`].
+#[inline]
+pub(crate) fn count_card_constants(i: usize) {
+    if constants_counted() {
+        CARD_CONSTANTS[i].fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// Whether a title buffer copy (`Step::Copy`) whose source bytes a
 /// flight's shaders write is done on the card in queue order instead of
@@ -7290,7 +7347,21 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                let Some(n) = landable(&fences, completed) else {
+                    // batch B4: the device is removed. Nothing in the line
+                    // is landed: its lists and memory stay held until the
+                    // process ends, and the line's lock is let go before
+                    // the report, which may wait on other threads.
+                    line.settling = true;
+                    let kept = std::mem::take(&mut line.line);
+                    drop(line);
+                    fail(format_args!(
+                        "host GPU device removed: the relay found its fences at {completed:?}; {} flights and {} \
+                         things in all left in the line, not landed",
+                        fences.iter().flatten().count(),
+                        kept.len()
+                    ));
+                };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
@@ -10852,12 +10923,25 @@ impl Host {
     /// the queue it is given. With `unmaps` (mappings taken out) the queue
     /// goes behind every compute flight in the air first
     /// ([`Host::graphics_send`]): a list that holds nothing of the tiles
-    /// may still run there. New mappings need no wait: nothing sent before
+    /// may still run there; with `VICTORYX_UNMAP_AFTER_COPIES=1` (default
+    /// off), also behind every upload sent to the copy queue so far
+    /// ([`Host::behind_copies`]): an upload still in flight into a chunk must
+    /// not see its tiles taken out and handed to another chunk. That race is
+    /// not seen here (no D3D12 message 1047 read yet), and the wait is a
+    /// cost: from the submission's own tile send it holds the whole graphics
+    /// queue behind this submission's uploads too, which its lists otherwise
+    /// wait for only where they use them, and unmaps gather at area changes.
+    /// After skuza-oss/vodka ad61e45 (tiles_send)
+    /// (GPL-3.0-or-later). New mappings need no wait: nothing sent before
     /// them reaches their tiles. Either way the send is marked, so that every
     /// compute submission from here on goes behind it ([`Host::sends_signal`]).
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         if unmaps {
             self.graphics_send(crate::queues::SEND_TILES, |_| false);
+            // batch B4
+            if unmap_after_copies() {
+                self.behind_copies(crate::queues::GRAPHICS);
+            }
         } else {
             self.sends_made.store(true, Ordering::Relaxed);
         }
@@ -16447,6 +16531,10 @@ impl Meter {
             if let Some(line) = crate::descriptor::host::clamped_views_line() {
                 tracing::info!("{line}");
             }
+            // batch B4
+            if let Some(line) = crate::query::chunks_line() {
+                tracing::info!("{line}");
+            }
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
@@ -17235,6 +17323,9 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
+        // batch B4: the presented size bounds the split of large indirect
+        // dispatches (`VICTORYX_SMART_SPLIT`); one load once it is known.
+        crate::indirect::note_render_size(own.0, own.1);
         let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
         if vx_core::NATIVE_OUTPUT.get() == Some(&own) {
             static FIRST: std::sync::Once = std::sync::Once::new();
@@ -21286,5 +21377,47 @@ mod sent_with_tests {
         assert!(first.is_empty());
         ahead_of(&mut first, &mut lists, &mut ends);
         assert_eq!((lists.len(), ends), (5, vec![3, 4]), "nothing to put ahead changes nothing");
+    }
+}
+
+// batch B4
+/// Whether tile unmaps go behind the copy queue's uploads ([`Host::tiles_send`]): only when
+/// `VICTORYX_UNMAP_AFTER_COPIES` is `1` or `on`. Off by default: it is a queue wait whose race
+/// is not seen here, so it waits for a debug-layer run (message 1047) and a hitch compare at
+/// area changes before it can be the default.
+fn unmap_after_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = unmap_after_copies_said(std::env::var_os("VICTORYX_UNMAP_AFTER_COPIES").as_deref());
+        if on {
+            tracing::info!("tiles: unmaps wait for the copy queue's uploads (VICTORYX_UNMAP_AFTER_COPIES=1)");
+        }
+        on
+    })
+}
+
+/// [`unmap_after_copies`] for a value read.
+fn unmap_after_copies_said(value: Option<&std::ffi::OsStr>) -> bool {
+    matches!(
+        vx_core::switch::word_in("VICTORYX_UNMAP_AFTER_COPIES", value, &["0", "1", "off", "on"]),
+        Some("1" | "on")
+    )
+}
+
+#[cfg(test)]
+mod unmap_after_copies_tests {
+    use super::unmap_after_copies_said as said;
+    use std::ffi::OsStr;
+
+    /// Off unless asked: today's order is the default.
+    #[test]
+    fn off_unless_asked() {
+        assert!(!said(None));
+        assert!(!said(Some(OsStr::new(""))));
+        assert!(!said(Some(OsStr::new("0"))));
+        assert!(!said(Some(OsStr::new("off"))));
+        assert!(!said(Some(OsStr::new("maybe"))));
+        assert!(said(Some(OsStr::new("1"))));
+        assert!(said(Some(OsStr::new("ON"))));
     }
 }

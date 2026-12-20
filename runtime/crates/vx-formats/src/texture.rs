@@ -499,9 +499,12 @@ impl Layout {
         };
         let slices = d.depth.next_multiple_of(block[2]);
         let three_d = d.dimension == Dimension::Tex3d;
-        // Mip depths placed by a thick layout (thin ones store depth as
-        // slices).
-        let mip_depth = |i: u32| if thick { padded_dim(d.depth, i, 1) } else { 1 };
+        // The padded depth of each mip of a 3D texture. A thin one stores
+        // each depth slice as a slice, but its mips still span them, and the
+        // texture computer reports that depth to the title (xg), which sizes
+        // the mip by it: reported as 1, a thin chain looked one slice deep.
+        // Ported from skuza-oss/vodka 25f7ef9 (GPL-3.0-or-later).
+        let mip_depth = |i: u32| if three_d { padded_dim(d.depth, i, 1) } else { 1 };
         let depth_of = |i: u32| if three_d { dim(d.depth, i, 1) } else { 1 };
         let (width, height) = (|i| dim(d.width, i, d.block), |i| dim(d.height, i, d.block));
         let padded = |i| (padded_dim(d.width, i, d.block), padded_dim(d.height, i, d.block));
@@ -655,7 +658,7 @@ impl Layout {
                     depth_pitch: if thick {
                         mip_depth(i).next_multiple_of(BLOCK_256_3D[element_log2 as usize][2])
                     } else {
-                        1
+                        mip_depth(i)
                     },
                     offset: 0,
                     tail: Some(Tail {
@@ -1959,6 +1962,30 @@ mod tests {
         assert!(l.mips[0].tail.is_none());
         assert!(l.mips[1].tail.is_none());
         assert!(l.mips[2].tail.is_some());
+    }
+
+    /// A 3D texture in an XOR render or depth mode stays thin (one depth
+    /// slice per slice). With mips, each still reports its padded depth,
+    /// as with one mip; the placement is that of an array of the same
+    /// slices, and the sizes do not change. After skuza-oss/vodka 25f7ef9
+    /// (GPL-3.0-or-later).
+    #[test]
+    fn thin_3d_mips_report_their_padded_depth() {
+        for swizzle in [Swizzle::SW_64KB_R_X, Swizzle::SW_64KB_Z_X] {
+            let d = desc(Dimension::Tex3d, [256, 256, 17], 1, 4, 1, swizzle);
+            let single = Layout::new(&d).unwrap();
+            assert!(!single.thick);
+            assert_eq!(single.mips[0].depth_pitch, 17);
+            let chain = Layout::new(&Desc { mips: 7, ..d }).unwrap();
+            assert!((1..4).contains(&chain.first_tail_mip), "{swizzle:?}");
+            let array = Layout::new(&Desc { dimension: Dimension::Tex2d, mips: 7, ..d }).unwrap();
+            assert_eq!((chain.slice_size, chain.size), (array.slice_size, array.size));
+            assert!(array.mips.iter().all(|m| m.depth_pitch == 1));
+            for (i, m) in chain.mips.iter().enumerate() {
+                assert_eq!(m.depth_pitch, [17, 9, 5, 3, 2, 1, 1][i], "{swizzle:?} mip {i}");
+                assert_eq!((m.offset, m.tail), (array.mips[i].offset, array.mips[i].tail), "{swizzle:?} mip {i}");
+            }
+        }
     }
 
     #[test]

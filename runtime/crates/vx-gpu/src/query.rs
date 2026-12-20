@@ -404,6 +404,7 @@ fn chunk() -> Option<Chunk> {
         return None;
     }
     count(C_CHUNKS, 1);
+    CHUNKS_MADE.fetch_add(1, Ordering::Relaxed);
     crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &readback, back.as_ref()?);
     crate::host::name(back.as_ref()?, || "host occlusion query results".into());
     Some(Chunk { heap: heap?, back: back?, data: data.cast() })
@@ -747,5 +748,33 @@ mod close_tests {
         assert!(open.is_empty());
         assert_eq!(open.as_ptr(), allocation);
         assert_eq!(open.capacity(), capacity);
+    }
+}
+
+// batch B4
+/// Host query chunks (a query heap and its readback buffer) made since the
+/// last frame line, in every build: a list keeps its chunks over resets, so
+/// after warm-up none should be made; a chunk made in play (an area change)
+/// is a creation on a recording thread, and the count says whether a shared,
+/// pre-made pool (as skuza-oss/vodka's `ChunkPool`) would be worth it.
+static CHUNKS_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// The frame line's words on [`CHUNKS_MADE`] (taken), `None` when none was
+/// made: the line is only there when there is something to say.
+pub(crate) fn chunks_line() -> Option<String> {
+    chunks_text(CHUNKS_MADE.swap(0, Ordering::Relaxed))
+}
+
+fn chunks_text(made: u64) -> Option<String> {
+    (made > 0).then(|| format!("  occlusion query chunks made since the last line: {made} (a query heap and a readback buffer each)"))
+}
+
+#[cfg(test)]
+mod chunks_tests {
+    /// Nothing made: no line; else the count.
+    #[test]
+    fn the_chunks_line_shows_only_when_chunks_were_made() {
+        assert_eq!(super::chunks_text(0), None);
+        assert!(super::chunks_text(3).is_some_and(|line| line.contains("made since the last line: 3 ")));
     }
 }
