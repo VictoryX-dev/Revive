@@ -6258,6 +6258,36 @@ pub(crate) static CONSTANTS_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::
 pub(crate) static CARD_CONSTANTS: [std::sync::atomic::AtomicU64; 12] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 
+// batch B4
+/// Whether [`CONSTANTS_IN_PLACE`] and [`CARD_CONSTANTS`] are counted: only
+/// their frame lines read them, at debug level here, so with debug off (a
+/// release run) every count is a dead read-modify-write on a line the
+/// translator and recording threads share. Asked once, at the first count
+/// (logging is set up before the first draw, and its filter does not
+/// change). After skuza-oss/vodka 45c0aaf (GPL-3.0-or-later).
+#[inline]
+pub(crate) fn constants_counted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG))
+}
+
+/// Counts a table's constant view read in place ([`CONSTANTS_IN_PLACE`]),
+/// if [`constants_counted`].
+#[inline]
+pub(crate) fn count_constants_in_place() {
+    if constants_counted() {
+        CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Counts the `i`th of [`CARD_CONSTANTS`], if [`constants_counted`].
+#[inline]
+pub(crate) fn count_card_constants(i: usize) {
+    if constants_counted() {
+        CARD_CONSTANTS[i].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Whether a title buffer copy (`Step::Copy`) whose source bytes a
 /// flight's shaders write is done on the card in queue order instead of
 /// settling the submission (with the relay's exact mode).
