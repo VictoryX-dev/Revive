@@ -664,6 +664,10 @@ fn log_memory_map() {
     );
 }
 
+/// How often the estimate of host copies of textures whose title memory
+/// is gone is said at info ([`log_memory`]).
+const ESTIMATE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
 fn log_memory() {
@@ -830,6 +834,24 @@ fn log_memory() {
         mb(census[9]),
         big_blocks(),
     );
+    // batch B5: the estimate of host copies of placed textures whose title
+    // memory is gone also at info, every five minutes: it says how much a
+    // sweep of such copies could give back, which is measured before one
+    // is written (the debug line above is every 5 s and drowned in a run).
+    {
+        static SAID_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let now = std::time::Instant::now();
+        let mut said = SAID_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if said.is_none_or(|at| now.saturating_duration_since(at) >= ESTIMATE_EVERY) {
+            *said = Some(now);
+            tracing::info!(
+                "host copies of placed textures whose title memory is not mapped any more (estimate): {:.0} MB, \
+                 of them still shown by a descriptor slot {:.0} MB",
+                mb(census[8]),
+                mb(census[9]),
+            );
+        }
+    }
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.

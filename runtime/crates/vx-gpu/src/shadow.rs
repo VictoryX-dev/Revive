@@ -4030,6 +4030,9 @@ impl Shadow {
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
+        // batch B5: the refresh's own copying in a profile, apart from its
+        // askings (thousands a frame, so only with `VICTORYX_TRACY_FINE=1`).
+        let _zone = vx_tracy::zone_fine!("host copy: refresh memcpy");
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         #[cfg(feature = "diagnostics")]

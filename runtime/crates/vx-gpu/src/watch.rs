@@ -976,6 +976,8 @@ fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
         Err(std::sync::TryLockError::WouldBlock) => {
             let started = std::time::Instant::now();
             let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
+            // batch B5: the wait in a profile, beside `LOCK_WAITS`' sum.
+            let _zone = vx_tracy::zone!("write watch: waiting for the journal's lock");
             let g = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
             LOCK_WAITS[1].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
@@ -997,6 +999,8 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
         Err(std::sync::TryLockError::WouldBlock) => {
             let started = std::time::Instant::now();
             let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
+            // batch B5: the wait in a profile, beside `LOCK_WAITS`' sum.
+            let _zone = vx_tracy::zone!("write watch: waiting for the journal's lock");
             let g = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
             LOCK_WAITS[1].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
