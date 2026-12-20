@@ -385,6 +385,8 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&[u8::from(switched_off())]);
+    // Whether `read` leaves the retired replacements out ([`RETIRED`]).
+    hash.update(&[u8::from(retired_left_out())]);
     // The hashes `read` leaves to the translated game shaders.
     let native = std::env::var("VICTORYX_NATIVE_SHADERS").unwrap_or_default();
     let mut native: Vec<&str> = native.split_ascii_whitespace().collect();
@@ -623,6 +625,61 @@ fn bundled_dir(dir: &Path) -> bool {
     dir.canonicalize().is_ok_and(|path| path == default)
 }
 
+/// Replacements that VODKA retired, `<hash>.<stage>`: with
+/// `VICTORYX_RETIRED_REPLACEMENTS` on (the default) [`read`] leaves out every
+/// file of the folder named after one (the container, its declarations and its
+/// variants with it), so the program runs as the console's code translated, even
+/// when an older build's file is still in `shader-replace`. Each was written for
+/// speed, not as a fix on this tree. (The translation of `43fc2af1f70920f1` is on the
+/// AMD device-removal list, `vx_shader::emit::amd_unsafe_kills_go_on`, which keeps it
+/// safe there, as in VODKA.) VODKA took them out for wrong pictures, and LMB measured
+/// the rectangle vertex and mesh ones slower. Take a name out when a fixed replacement
+/// comes back.
+/// Ported from skuza-oss/vodka (GPL-3.0-or-later), `crates/larp-gpu/src/retired_shaders.rs`.
+const RETIRED: &[&str] = &[
+    // VODKA issue #16: vertex explosions on palms, plants and ground cover. Not shipped here.
+    "adc5c689b0552cc2.mesh",
+    "89a622617919c92a.mesh",
+    "a6a6702e5c2a8ba9.mesh",
+    "b7a81f5b96f4ca93.mesh",
+    // VODKA issues #109, #123, #31, #63, #80: the foliage pixel replacements paired with the
+    // mesh ones above, and hand-written graphics replacements whose user-data constant reads
+    // went wrong on another vendor (black objects, red foliage flicker, swapping tree models).
+    "64ea0f3428db6a24.pixel",
+    "6539386abadf88c7.pixel",
+    "43e24028d4a1faef.pixel",
+    "43fc2af1f70920f1.pixel",
+    "456f02b52910aabc.pixel",
+    "2d0cace65bc05bb2.pixel",
+    // The five rectangle vertex programs of the zero-GS path (`pipeline::host` `RectMode`).
+    "e732a8b4bea4c0dd.vertex",
+    "1d7b30217b395cd8.vertex",
+    "23f70fe3863757dc.vertex",
+    "25ebc92075b62822.vertex",
+    "72c739b61097456d.vertex",
+    "f841ad74ec6e7367.mesh",
+    "5bd95fdec765c0d6.mesh",
+    // VODKA #663, #675: the local light march leaves bright blocks in nightclub fog.
+    "6697dff15287e544.compute",
+];
+
+/// Whether `name` (`<hash>.<stage>.<extension>`, or a deeper extension) belongs to a
+/// [`RETIRED`] replacement: the whole `<hash>.<stage>` and then a dot.
+fn retired(name: &str) -> bool {
+    RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
+}
+
+/// Whether `VICTORYX_RETIRED_REPLACEMENTS` leaves the [`RETIRED`] replacements out:
+/// on when unset, `0`/`off`/`false`/`no` reads them as before. Read once.
+pub(crate) fn retired_left_out() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_retired_left_out(std::env::var("VICTORYX_RETIRED_REPLACEMENTS").ok().as_deref()))
+}
+
+fn parse_retired_left_out(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 fn read(dir: &Path, bundled: bool) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
@@ -637,6 +694,19 @@ fn read(dir: &Path, bundled: bool) -> Result<HashMap<(String, &'static str), Fil
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
         !name.split_once('.').is_some_and(|(hash, _)| native.contains(hash))
     });
+    // The retired replacements and their declarations, unless `VICTORYX_RETIRED_REPLACEMENTS=0`.
+    if retired_left_out() {
+        let before = paths.len();
+        paths.retain(|path| !path.file_name().and_then(|n| n.to_str()).is_some_and(retired));
+        let left_out = before - paths.len();
+        if left_out > 0 {
+            tracing::info!(
+                files = left_out,
+                "shader replacements: the retired ones are left out, their programs run as translated \
+                 (VICTORYX_RETIRED_REPLACEMENTS=0 reads them)"
+            );
+        }
+    }
     // The build kind's marker is not a replacement: read it, and keep it out of the files.
     let marker = paths.iter().position(|p| p.file_name().is_some_and(|n| n == COUNTS_MARKER));
     if let Some(at) = marker {
@@ -2320,9 +2390,59 @@ mod tests {
 
 #[cfg(test)]
 mod env_tests {
-    use super::{named_folder, off_value};
+    use super::{RETIRED, STAGES, named_folder, off_value, parse_retired_left_out, retired};
     use std::ffi::OsStr;
     use std::path::PathBuf;
+
+    #[test]
+    fn retired_replacements_are_left_out_unless_switched_off() {
+        for v in [None, Some(""), Some("1"), Some("on"), Some(" yes ")] {
+            assert!(parse_retired_left_out(v), "{v:?}");
+        }
+        for v in ["0", " off ", "FALSE", "no"] {
+            assert!(!parse_retired_left_out(Some(v)), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn retired_replacements_match_whole_names_and_every_file_of_one() {
+        assert!(retired("adc5c689b0552cc2.mesh.dxil"));
+        assert!(retired("25ebc92075b62822.vertex.dxil"));
+        assert!(retired("6697dff15287e544.compute.dxil"));
+        // Its declarations and sidecars go with it.
+        assert!(retired("43e24028d4a1faef.pixel.cbvs"));
+        assert!(retired("b7a81f5b96f4ca93.mesh.views"));
+        // Another stage of the hash, a longer stage name, or another program are kept.
+        assert!(!retired("6697dff15287e544.pixel.dxil"));
+        assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
+        assert!(!retired("e71c92f2a86c8760.compute.dxil"));
+        assert!(!retired("191ecaed66eea3b1.compute.dxil"));
+        assert!(!retired("6697dff15287e544.compute"));
+    }
+
+    /// Each name is `<16 lower-case hex digits>.<stage>` and, except VODKA's four mesh
+    /// programs never shipped here, has its source in `shaders/replace` (no typo).
+    #[test]
+    fn retired_names_are_well_formed_and_name_shipped_sources() {
+        const NOT_SHIPPED: [&str; 4] = [
+            "adc5c689b0552cc2.mesh",
+            "89a622617919c92a.mesh",
+            "a6a6702e5c2a8ba9.mesh",
+            "b7a81f5b96f4ca93.mesh",
+        ];
+        let sources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        for name in RETIRED {
+            let (hash, stage) = name.split_once('.').expect(name);
+            assert!(hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "{name}");
+            assert!(STAGES.iter().any(|s| s.0 == stage), "{name}");
+            let source = sources.join(format!("{name}.hlsl"));
+            assert_eq!(source.is_file(), !NOT_SHIPPED.contains(name), "{}", source.display());
+        }
+        let mut sorted = RETIRED.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), RETIRED.len(), "a name is listed twice");
+    }
 
     #[test]
     fn the_off_values_are_read_whatever_their_case_and_spaces() {

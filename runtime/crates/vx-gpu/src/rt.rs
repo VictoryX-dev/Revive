@@ -4625,18 +4625,20 @@ enum TopLevel {
     Title,
     /// `PREFER_FAST_BUILD`: it is built anew every frame.
     FastBuild,
-    /// `PREFER_FAST_TRACE`: every ray of the frame goes through it. After
-    /// ByBogdy/victory-bogdy V2.4 (GPL-3.0-or-later), where it is the default.
+    /// `PREFER_FAST_TRACE`, the default: every ray of the frame goes through it. After
+    /// ByBogdy/victory-bogdy V2.4 and skuza-oss/vodka (GPL-3.0-or-later), where it is the default.
     FastTrace,
 }
 
-/// `VICTORYX_RT_TLAS_FAST_BUILD`: unset or `1` the fast build, `0` the title's flags, `trace`
-/// the fast trace.
+/// `VICTORYX_RT_TLAS_FAST_BUILD`: unset or `trace` the fast trace (as VODKA and
+/// ByBogdy/victory-bogdy V2.4 build it), `1` or `build` the fast build, `0` the title's
+/// flags; another word is the default. Build preferences change how the structure is laid
+/// out, not what a ray finds.
 fn parse_top_level(value: Option<&str>) -> TopLevel {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false") => TopLevel::Title,
-        Some("trace") => TopLevel::FastTrace,
-        _ => TopLevel::FastBuild,
+        Some("1" | "build" | "on" | "true") => TopLevel::FastBuild,
+        _ => TopLevel::FastTrace,
     }
 }
 
@@ -4644,7 +4646,7 @@ fn top_level() -> TopLevel {
     static PREFERS: OnceLock<TopLevel> = OnceLock::new();
     *PREFERS.get_or_init(|| {
         let prefers = parse_top_level(std::env::var("VICTORYX_RT_TLAS_FAST_BUILD").ok().as_deref());
-        tracing::info!(?prefers, "ray tracing: the top level's builds (VICTORYX_RT_TLAS_FAST_BUILD=0|1|trace)");
+        tracing::info!(?prefers, "ray tracing: the top level's builds (VICTORYX_RT_TLAS_FAST_BUILD=trace (default)|1|0)");
         prefers
     })
 }
@@ -4702,8 +4704,9 @@ fn parse_header_words(w: [u32; 6], fast_trace: bool, top_level: TopLevel) -> Res
     let top = kind == 0;
     let mut flags = effective_blas_flags(top, raw_flags, fast_trace);
     if top && top_level != TopLevel::Title {
-        // Per-frame TLAS is rebuilt from scratch every frame; `PREFER_FAST_BUILD` (0x08)
-        // avoids expensive SAH/PLOC builds while keeping prebuild and build sizes matched.
+        // Per-frame TLAS is rebuilt from scratch every frame: `PREFER_FAST_TRACE` (the
+        // default) spends build time for cheaper rays, `PREFER_FAST_BUILD` (0x08) the other
+        // way; one choice for prebuild and build keeps their sizes matched.
         let prefer = if top_level == TopLevel::FastTrace { PREFER_FAST_TRACE } else { PREFER_FAST_BUILD };
         flags = (flags & !(PREFER_FAST_TRACE | PREFER_FAST_BUILD | ALLOW_COMPACTION | 0x10)) | prefer;
     }
@@ -9287,10 +9290,14 @@ mod rt_optimization_tests {
         assert_eq!(parse_header_words(words, false, TopLevel::FastTrace).unwrap().flags, PREFER_FAST_TRACE);
         assert_eq!(parse_header_words(words, false, TopLevel::Title).unwrap().flags, PREFER_FAST_BUILD | ALLOW_COMPACTION);
         for (value, prefers) in [
-            (None, TopLevel::FastBuild),
-            (Some("1"), TopLevel::FastBuild),
-            (Some(" off "), TopLevel::Title),
+            // The default is the fast trace (VODKA's), the fast build when asked.
+            (None, TopLevel::FastTrace),
+            (Some(""), TopLevel::FastTrace),
             (Some("Trace"), TopLevel::FastTrace),
+            (Some("1"), TopLevel::FastBuild),
+            (Some(" BUILD "), TopLevel::FastBuild),
+            (Some(" off "), TopLevel::Title),
+            (Some("0"), TopLevel::Title),
         ] {
             assert_eq!(parse_top_level(value), prefers, "{value:?}");
         }

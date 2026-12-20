@@ -153,7 +153,7 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - The priority of a pipeline worker a draw waits on, as a switch (`VICTORYX_WAIT_BOOST`);
     jaxe's take on victory-bogdy V2.4's boost of the threads the title waits for.
   - Windows' dynamic priority boost kept though the title turns it off (c3a9cd2), as a switch
-    (`VICTORYX_PRIORITY_BOOST=keep`).
+    (`VICTORYX_PRIORITY_BOOST=keep`, now the default).
 
 ## Fixes from VODKA
 
@@ -300,6 +300,15 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - A pixel program's difference of two quad reads that is a fine derivative lowered as that
     derivative, the fine patterns only, as a switch (`VICTORYX_QUAD_DERIVS`) (250f2de,
     `fold_quad_derivatives`).
+  - Its list of retired replacement shaders (`crates/larp-gpu/src/retired_shaders.rs`): those
+    programs run as translated even when a file of one is in `shader-replace`, as a switch
+    (`VICTORYX_RETIRED_REPLACEMENTS`, on), with the zero-GS rectangle path that needs five of
+    them following it (`VICTORYX_ZERO_GS_RECT`).
+  - Its defaults of the per-frame ray-tracing top level built for fast tracing
+    (`VICTORYX_RT_TLAS_FAST_BUILD=trace`, its `rt.rs`), of Windows' priority boost kept
+    (`VICTORYX_PRIORITY_BOOST`, also jaxe's), and of background workers not confined to a few
+    cores of a CPU whose cores are all alike (`VICTORYX_BG_TAIL_CORES=1` confines them as
+    before) (its `placement.rs`).
 
 ## Fixes from larp-more-better
 

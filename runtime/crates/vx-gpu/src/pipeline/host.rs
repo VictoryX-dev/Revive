@@ -704,15 +704,30 @@ impl Stage {
 
 /// Whether replaced rectangle-list vertex shaders bypass `rect_list_gs` and
 /// expand console rectangles into triangle lists directly via `SV_VertexID`
-/// (2 triangles = 6 vertices per 3-vertex rectangle). Defaults ON unless
-/// `VICTORYX_ZERO_GS_RECT=0` (or `off`/`false`/`no`).
+/// (2 triangles = 6 vertices per 3-vertex rectangle). `VICTORYX_ZERO_GS_RECT=1`
+/// (or `on`/`true`/`yes`) or `0` (or `off`/`false`/`no`) says; unset, it is on only
+/// when the retired replacements are read (`VICTORYX_RETIRED_REPLACEMENTS=0`): the
+/// five rectangle vertex replacements it needs are all retired
+/// (`shader_replace::RETIRED`), so by default it is off and the rectangle
+/// pipelines are as on a build without those files.
 pub(crate) fn zero_gs_rect_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_zero_gs_rect(std::env::var("VICTORYX_ZERO_GS_RECT").ok().as_deref()))
+    *ON.get_or_init(|| {
+        parse_zero_gs_rect(
+            std::env::var("VICTORYX_ZERO_GS_RECT").ok().as_deref(),
+            crate::shader_replace::retired_left_out(),
+        )
+    })
 }
 
-fn parse_zero_gs_rect(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+/// `raw` as [`zero_gs_rect_enabled`] reads it; unset or another word follows
+/// `!retired_left_out`.
+fn parse_zero_gs_rect(raw: Option<&str>, retired_left_out: bool) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => !retired_left_out,
+    }
 }
 
 /// How a graphics pipeline handles console rectangle-list (`RECTANGLES`) draws.
@@ -2636,14 +2651,21 @@ mod direct_tests {
 
     #[test]
     fn zero_gs_rect_switch_and_fallback_policy() {
-        assert!(super::parse_zero_gs_rect(None));
-        assert!(super::parse_zero_gs_rect(Some("")));
-        assert!(super::parse_zero_gs_rect(Some("1")));
-        assert!(super::parse_zero_gs_rect(Some("on")));
-        assert!(!super::parse_zero_gs_rect(Some("0")));
-        assert!(!super::parse_zero_gs_rect(Some(" off ")));
-        assert!(!super::parse_zero_gs_rect(Some("FALSE")));
-        assert!(!super::parse_zero_gs_rect(Some("no")));
+        // Unset (or no switch word): off while the retired replacements (its five
+        // rectangle vertex programs among them) are left out, on when they are read.
+        for retired_left_out in [true, false] {
+            assert_eq!(super::parse_zero_gs_rect(None, retired_left_out), !retired_left_out);
+            assert_eq!(super::parse_zero_gs_rect(Some(""), retired_left_out), !retired_left_out);
+            assert_eq!(super::parse_zero_gs_rect(Some("2"), retired_left_out), !retired_left_out);
+            // Said: as said, whatever the retired list.
+            assert!(super::parse_zero_gs_rect(Some("1"), retired_left_out));
+            assert!(super::parse_zero_gs_rect(Some(" ON "), retired_left_out));
+            assert!(super::parse_zero_gs_rect(Some("yes"), retired_left_out));
+            assert!(!super::parse_zero_gs_rect(Some("0"), retired_left_out));
+            assert!(!super::parse_zero_gs_rect(Some(" off "), retired_left_out));
+            assert!(!super::parse_zero_gs_rect(Some("FALSE"), retired_left_out));
+            assert!(!super::parse_zero_gs_rect(Some("no"), retired_left_out));
+        }
 
         // Zero-GS only activates when topology is RECTANGLES, VS was replaced by
         // `shader_replace`, AND `VICTORYX_ZERO_GS_RECT` is enabled.
