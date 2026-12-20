@@ -1766,6 +1766,19 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
+/// Records one enhanced global barrier on `list`, flushing any pending title
+/// barrier batch first and sanitizing bits on compute command lists.
+pub(crate) fn global(list: &HostList, mut barrier: Global) {
+    list.flush_pending_barriers();
+    if list.is_compute() {
+        barrier.sync[0] = sanitize_compute_sync(barrier.sync[0]);
+        barrier.sync[1] = sanitize_compute_sync(barrier.sync[1]);
+        barrier.access[0] = sanitize_compute_access(barrier.access[0]);
+        barrier.access[1] = sanitize_compute_access(barrier.access[1]);
+    }
+    record(&list.list7, &[barrier], &[]);
+}
+
 /// One `Barrier` call of enhanced buffer barriers `barriers` on `list`.
 fn record_buffers(list: &HostList, barriers: &[Buffer]) {
     if barriers.is_empty() {

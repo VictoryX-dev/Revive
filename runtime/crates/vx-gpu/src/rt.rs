@@ -6024,7 +6024,7 @@ fn record_jobs(
     // read title geometry buffers (e.g. compute-skinned vertices) and may use title scratch.
     let mut before: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 16]> = smallvec::SmallVec::new();
     if !pre_pass_barriered {
-        before.push(uav_barrier());
+        crate::barriers::global(l, RT_BEFORE_BUILDS);
     } else if !instances_prepared.arrays.is_empty() && !writes.is_empty() {
         before.push(uav_barrier_for(&ready.copies._pool));
     }
@@ -6069,9 +6069,13 @@ fn record_jobs(
             };
             desc.ScratchAccelerationStructureData = scratch_va;
             if batch.push(jobs[*k].top, desc.DestAccelerationStructureData, *res_bytes, scratch_va, *scr_bytes) {
-                let barriers = build_barriers(&batch_res, scratch.as_ref(), title_scratch);
-                l4.ResourceBarrier(&barriers);
-                batch_res.clear();
+                if title_scratch {
+                    crate::barriers::global(l, RT_TOPS_AFTER_BOTTOMS);
+                } else {
+                    let barriers = build_barriers(&batch_res, scratch.as_ref(), false);
+                    l4.ResourceBarrier(&barriers);
+                    batch_res.clear();
+                }
                 C[C_INTER_BUILD_BARRIER].fetch_add(1, Ordering::Relaxed);
             }
             if !title_scratch && batch_res.iter().all(|r| r.as_raw() != dest_res.as_raw()) {
@@ -6087,8 +6091,10 @@ fn record_jobs(
         // used layer scratch, or global when any build used the title's scratch (so later title
         // passes cannot overwrite title scratch while a build is still using it).
         // (`post.resource` is transitioned lazily in `give_sizes` only if a GPU copy reads it.)
-        let mut after = build_barriers(&dest_resources, scratch.as_ref(), title_scratch);
-        if !title_scratch {
+        if title_scratch {
+            crate::barriers::global(l, RT_AFTER_BUILDS);
+        } else {
+            let mut after = build_barriers(&dest_resources, scratch.as_ref(), false);
             let mut seen: smallvec::SmallVec<[*mut core::ffi::c_void; 16]> = smallvec::SmallVec::new();
             for r in dest_resources.iter().chain(scratch.iter()) {
                 seen.push(r.as_raw());
@@ -6110,8 +6116,8 @@ fn record_jobs(
             if !instances_prepared.arrays.is_empty() {
                 push_extra(&ready.counts);
             }
+            l4.ResourceBarrier(&after);
         }
-        l4.ResourceBarrier(&after);
     }
     recording.attach(l);
     give_sizes(l, post.as_ref(), &jobs, &descs);
@@ -6129,6 +6135,49 @@ fn record_jobs(
     drop(jobs);
     passes
 }
+
+// Enhanced-barrier bits for the global barriers of [`record_jobs`].
+const RT_SYNC_ALL_SHADING: u32 = D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32;
+const RT_SYNC_COMPUTE: u32 = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+const RT_SYNC_RAYTRACING: u32 = D3D12_BARRIER_SYNC_RAYTRACING.0 as u32;
+const RT_SYNC_COPY: u32 = D3D12_BARRIER_SYNC_COPY.0 as u32;
+const RT_SYNC_BUILD: u32 = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+const RT_SYNC_COPY_AS: u32 = D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+const RT_ACCESS_UAV: u32 = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+const RT_ACCESS_SRV: u32 = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+const RT_ACCESS_COPY_SOURCE: u32 = D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32;
+const RT_ACCESS_COPY_DEST: u32 = D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32;
+const RT_ACCESS_AS_READ: u32 = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32;
+const RT_ACCESS_AS_WRITE: u32 = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32;
+
+/// Ahead of a batch's builds and its position copies: finishes prior shader
+/// writes, copies and structure builds and makes them visible to builds and
+/// position copies in place of a legacy global UAV barrier.
+const RT_BEFORE_BUILDS: crate::barriers::Global = crate::barriers::Global {
+    sync: [RT_SYNC_ALL_SHADING | RT_SYNC_BUILD | RT_SYNC_COPY_AS | RT_SYNC_COPY, RT_SYNC_COMPUTE | RT_SYNC_BUILD],
+    access: [
+        RT_ACCESS_UAV | RT_ACCESS_AS_WRITE | RT_ACCESS_COPY_DEST,
+        RT_ACCESS_SRV | RT_ACCESS_UAV | RT_ACCESS_AS_READ | RT_ACCESS_AS_WRITE,
+    ],
+};
+
+/// A top-level build after bottom-level builds of the same call when using
+/// title scratch: build-to-build ordering only.
+const RT_TOPS_AFTER_BOTTOMS: crate::barriers::Global = crate::barriers::Global {
+    sync: [RT_SYNC_BUILD, RT_SYNC_BUILD],
+    access: [RT_ACCESS_AS_WRITE | RT_ACCESS_UAV, RT_ACCESS_AS_READ | RT_ACCESS_AS_WRITE | RT_ACCESS_UAV],
+};
+
+/// Behind a batch's builds when using title scratch: makes structures, scratch
+/// and compacted sizes visible to later traces, builds and copies, and orders
+/// subsequent writes after the builds' reads.
+const RT_AFTER_BUILDS: crate::barriers::Global = crate::barriers::Global {
+    sync: [RT_SYNC_BUILD, RT_SYNC_ALL_SHADING | RT_SYNC_RAYTRACING | RT_SYNC_BUILD | RT_SYNC_COPY_AS | RT_SYNC_COPY],
+    access: [
+        RT_ACCESS_AS_WRITE | RT_ACCESS_UAV | RT_ACCESS_SRV,
+        RT_ACCESS_AS_READ | RT_ACCESS_AS_WRITE | RT_ACCESS_UAV | RT_ACCESS_SRV | RT_ACCESS_COPY_SOURCE | RT_ACCESS_COPY_DEST,
+    ],
+};
 
 /// Whether a title-allocated build or refit allocates a post-build compacted-size slot:
 /// - An update of a non-compactable structure never allocates a query.
