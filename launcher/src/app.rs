@@ -544,19 +544,31 @@ impl LauncherApp {
     }
 
     fn poll(&mut self) {
+        let mut finished = false;
         if let Some(g) = &self.game {
             while let Ok(ev) = g.rx.try_recv() {
                 match ev {
                     Event::Line(l) => self.game_log.push(l),
-                    Event::Exit(code) => self.game_exit = Some(code),
+                    Event::Exit(code) => {
+                        self.game_exit = Some(code);
+                        self.message = Some((
+                            format!(
+                                "Game exited with code {}; still collecting its output...",
+                                exit_text(code)
+                            ),
+                            if code == Some(0) { GREEN } else { ORANGE },
+                        ));
+                    }
+                    Event::OutputDone => finished = true,
                 }
             }
             if self.game_log.len() > 20_000 {
                 self.game_log.drain(..self.game_log.len() - 20_000);
             }
         }
-        if let Some(code) = self.game_exit
+        if finished
             && self.game.is_some()
+            && let Some(code) = self.game_exit
         {
             self.game = None;
             self.closing = None;
