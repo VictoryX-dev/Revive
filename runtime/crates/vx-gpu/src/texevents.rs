@@ -94,7 +94,7 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
@@ -121,12 +121,81 @@ const UPLOAD_IDLE_TRIM_MS: u64 = 10_000;
 /// Maximum parked arenas kept in [`Queue::ring`] (excluding the active arena)
 /// for the given host memory configuration and VRAM budget pressure.
 fn upload_ring_cap(uma: bool, tight: bool, over_budget: bool) -> usize {
+    ring_cap_for(uma, tight, over_budget, HELD_ARENAS.load(Relaxed))
+}
+
+/// [`upload_ring_cap`] with `held`, the most arenas in use at once lately
+/// ([`Peak`]; 0 with `VICTORYX_UPLOAD_HOLD_S=0`): room for that many when
+/// card memory is neither short nor over budget, so the next burst finds
+/// them parked instead of making them again.
+fn ring_cap_for(uma: bool, tight: bool, over_budget: bool, held: usize) -> usize {
     if over_budget {
         0
     } else if uma || tight {
         1
     } else {
-        3
+        3.max(held.min(MOST_HELD))
+    }
+}
+
+/// The most arenas [`Peak`] may keep for bursts: as many as the upload
+/// bound lets wait at once (256 MiB of 32 MiB arenas).
+const MOST_HELD: usize = (BOUND / ARENA) as usize;
+
+/// [`Peak::held`] of the queue, for [`upload_ring_cap`], which is decided
+/// before `QUEUE` is taken.
+static HELD_ARENAS: AtomicUsize = AtomicUsize::new(0);
+
+/// `VICTORYX_UPLOAD_HOLD_S`: for how long (s) the most upload arenas in use
+/// at once is remembered, so an idle trim keeps that many instead of one.
+/// An area change or an aim burst then cuts from parked arenas instead of
+/// making up to three fresh 32 MiB buffers (a driver call and the OS zeroing
+/// the pages) on the thread that reads the textures. Default 300 (after
+/// PengVIn's staging pool); `0` is the old rule (one idle arena kept after
+/// [`UPLOAD_IDLE_TRIM_MS`]). Only which memory is cut changes, never what is
+/// uploaded. Card memory short or over budget keeps the old rule. Read once.
+fn upload_hold_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let raw = std::env::var("VICTORYX_UPLOAD_HOLD_S").ok();
+        let s = hold_seconds(raw.as_deref());
+        tracing::info!("texture events: upload arenas of a burst held {s} s (VICTORYX_UPLOAD_HOLD_S)");
+        s * 1000
+    })
+}
+
+/// The seconds of `VICTORYX_UPLOAD_HOLD_S`: 300 unset or unreadable.
+fn hold_seconds(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(300).min(3600)
+}
+
+/// The most upload arenas in use at once over the current window of
+/// [`upload_hold_ms`] and the one before it, so a burst is remembered for
+/// at least one whole window.
+///
+/// Ported from PengVIn `7ae3cb1` (`staging.rs` `Most`, GPL-3.0-or-later).
+#[derive(Default)]
+struct Peak {
+    now: usize,
+    before: usize,
+    since_ms: u64,
+}
+
+impl Peak {
+    /// Notes `busy` arenas at `at_ms`, starting a new window once `hold_ms`
+    /// has passed (and forgetting the old one too after two).
+    fn note(&mut self, busy: usize, at_ms: u64, hold_ms: u64) {
+        let passed = at_ms.saturating_sub(self.since_ms);
+        if passed >= hold_ms {
+            self.before = if passed >= 2 * hold_ms { 0 } else { self.now };
+            self.now = 0;
+            self.since_ms = at_ms;
+        }
+        self.now = self.now.max(busy);
+    }
+
+    fn held(&self) -> usize {
+        self.now.max(self.before)
     }
 }
 
@@ -497,6 +566,15 @@ pub(crate) struct Hosted {
     /// Whether this texture has been published to a registry entry or loaded
     /// resource object (and thus could already be referenced by a GPU view).
     published: AtomicBool,
+    /// A loaded handle's texture whose bytes a detile worker has not
+    /// published yet (`crate::mips` `LoadedDetile`): a slot or object made
+    /// of it meanwhile may read the heap piece's previous texels until the
+    /// drain copies its levels. Only counted (`crate::mips` `UNLANDED_VIEWS`).
+    unlanded: AtomicBool,
+    /// Where its newest upload is in [`Queue::uploads`] (set by
+    /// [`Queue::enqueue`] under the queue's lock; stale once a drain takes
+    /// the queue, which [`Queue::latest`] tells by the entry found there).
+    last_upload: AtomicUsize,
     /// The state each drain leaves it in, where every slot showing it reads
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for mip-handle and loaded-handle textures ([`Hosted::for_handle`],
@@ -567,6 +645,13 @@ impl Hosted {
     /// description is no texture's.
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {
         crate::host::host()?;
+        Hosted::described(shape, kind)
+    }
+
+    /// [`Hosted::make`] with no host asked for: what it describes needs no
+    /// device until it is made, so a test's registry can hold one on a
+    /// machine with no card.
+    fn described(shape: &Shape, kind: usize) -> Option<Hosted> {
         let desc = crate::resource::placed_host_desc(&shape.desc)?;
         Some(Hosted {
             desc,
@@ -580,6 +665,8 @@ impl Hosted {
             left: AtomicBool::new(false),
             entries: Default::default(),
             published: AtomicBool::new(false),
+            unlanded: AtomicBool::new(false),
+            last_upload: AtomicUsize::new(usize::MAX),
             rest: SHADER_READ,
             viewed: Mutex::new(Vec::new()),
             first_view: OnceLock::new(),
@@ -722,6 +809,16 @@ impl Hosted {
     /// object (so future GPU lists may read it).
     pub(crate) fn mark_published(&self) {
         self.published.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// A detile worker holds this loaded texture's bytes (`on`), or has
+    /// published them ([`Hosted::unlanded`]).
+    pub(crate) fn set_unlanded(&self, on: bool) {
+        self.unlanded.store(on, Relaxed);
+    }
+
+    pub(crate) fn unlanded(&self) -> bool {
+        self.unlanded.load(Relaxed)
     }
 
     /// Whether this texture has ever been published to a registry entry or
@@ -981,6 +1078,13 @@ struct Registry {
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
+    /// With `VICTORYX_TEXEVENTS_SHOWN_BIT=1`: the counts per bucket of the
+    /// slots it knows ([`shown_slots`]), kept in every step that changes
+    /// [`Registry::has_slot`]. A field rather than the global read in each
+    /// step, so a test's registry keeps counts of its own and the property
+    /// the switch rests on (a known slot's bucket never counts 0) is checked
+    /// on the real steps. None: nothing counted (the switch off).
+    shown: Option<&'static [std::sync::atomic::AtomicU32]>,
 }
 
 impl Registry {
@@ -989,16 +1093,75 @@ impl Registry {
     fn show(&mut self, handle: u64, view: &View, found: &Found) {
         self.forget_slot(handle);
         let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
+        if hosted.unlanded() {
+            crate::mips::note_unlanded(crate::mips::UNLANDED_SLOT);
+        }
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
+        let was = self.knows(handle);
         self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
+        self.slot_moved(handle, was);
+    }
+
+    /// Whether the registry knows the title slot at `handle`: it shows a
+    /// texture of the registry, or lingers on a released one. A slot it does
+    /// not know is left alone by [`Registry::forget_slot`].
+    fn has_slot(&self, handle: u64) -> bool {
+        self.by_handle.contains_key(&handle) || self.lingering.contains_key(&handle)
+    }
+
+    /// Tells [`shown_slots`] whether `handle` came into or left
+    /// [`Registry::has_slot`] (`was`: before the change). Every change of
+    /// `by_handle` or `lingering` goes through here, under the write lock.
+    fn slot_moved(&self, handle: u64, was: bool) {
+        if let Some(counts) = self.shown {
+            shown_slots::add(counts, handle, was, self.has_slot(handle));
+        }
+    }
+
+    /// [`Registry::has_slot`] when slots are counted ([`Registry::shown`]);
+    /// else false, as nothing is counted then.
+    fn knows(&self, handle: u64) -> bool {
+        self.shown.is_some() && self.has_slot(handle)
+    }
+
+    /// The slots showing textures at view address `at` leave it, their
+    /// texture released ([`release`]): each one shown moves to `lingering`
+    /// (still known, [`Registry::has_slot`]), and each is added to `unbind`
+    /// with its texture.
+    fn release_address(&mut self, at: u64, unbind: &mut Vec<(u64, Arc<Hosted>)>) {
+        for (handle, hosted) in self.by_address.remove(&at).unwrap_or_default() {
+            let was = self.knows(handle);
+            if let Some(shown) = self.by_handle.remove(&handle) {
+                self.lingering.insert(handle, (shown, hosted.clone()));
+            }
+            self.slot_moved(handle, was);
+            unbind.push((handle, hosted));
+        }
+    }
+
+    /// The linger of the slot at `handle` on `hosted` is over ([`lingered`]):
+    /// it leaves `lingering` if it still lingers on that texture. Whether
+    /// the slot's linger is still over: a slot made again since shows what
+    /// the registry records for it (another texture, or this one again: a
+    /// slot freed and given to another view of a texture still loaded,
+    /// [`slot_freed`]).
+    fn linger_ended(&mut self, handle: u64, hosted: &Arc<Hosted>) -> bool {
+        if self.lingering.get(&handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
+            self.lingering.remove(&handle);
+            self.slot_moved(handle, true);
+        }
+        !self.by_handle.contains_key(&handle)
     }
 
     fn forget_slot(&mut self, handle: u64) {
+        let was = self.knows(handle);
         self.lingering.remove(&handle);
-        let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
+        let shown = self.by_handle.remove(&handle);
+        self.slot_moved(handle, was);
+        let Some(Shown { address: at, .. }) = shown else { return };
         if let Some(slots) = self.by_address.get_mut(&at) {
             slots.retain(|(h, _)| *h != handle);
             if slots.is_empty() {
@@ -1039,7 +1202,7 @@ impl Registry {
 
 fn registry() -> &'static RwLock<Registry> {
     static REGISTRY: OnceLock<RwLock<Registry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| RwLock::new(Registry::default()))
+    REGISTRY.get_or_init(|| RwLock::new(Registry { shown: shown_slots::counts(), ..Registry::default() }))
 }
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
@@ -1357,8 +1520,25 @@ fn texevent_threads_for(logical: usize, raw: Option<&str>) -> usize {
         .unwrap_or_else(|| pool_workers(logical))
 }
 
+/// Which reader owns the page holding `address`.
+///
+/// The page number goes through the SplitMix64 finaliser before the modulo.
+/// The old `(page ^ page >> 12) % count` sent every 64 KiB-aligned texture of
+/// one 16 MiB window to the same reader when there are two readers (the low
+/// page bits are all zero there), so an area change's burst of neighbouring
+/// textures queued on one reader while the other idled. All events of one page
+/// still land on one reader, so per-address order and the drain are unchanged.
+///
+/// Ported from `skuza-oss/vodka` `f95c0ab` (GPL-3.0-or-later).
 fn shard_index(address: u64, count: usize) -> usize {
-    ((address >> 12) ^ (address >> 24)) as usize % count
+    if count <= 1 {
+        return 0;
+    }
+    let mut page = address >> 12;
+    page = (page ^ (page >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    page = (page ^ (page >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    page ^= page >> 31;
+    (page % count as u64) as usize
 }
 
 // Each address has one reader. Producers enqueue under the registry + queue
@@ -1476,6 +1656,9 @@ struct Queue {
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
+    /// The most arenas in use at once lately, noted at each change of the
+    /// active arena and at each trim ([`upload_hold_ms`]).
+    peak: Peak,
 }
 // SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
 // only by the thread that cut the piece.
@@ -1523,10 +1706,45 @@ impl Queue {
     // uploads the worker must wait for without reading (`ReadBy::DrainOnly`).
     fn enqueue(&mut self, late: Arc<Late>, frame: u64, shards: &[Arc<Shard>]) {
         late.hosted.queued.fetch_add(1, Relaxed);
+        late.hosted.last_upload.store(self.uploads.len(), Relaxed);
         self.uploads.push(Pending { late: late.clone(), frame });
         if !shards.is_empty() {
             shards[shard_index(late.address, shards.len())].push(late);
         }
+    }
+
+    /// The newest upload queued for `hosted` since the last drain took the
+    /// queue, if any. (Uploads are only appended, and taken whole.)
+    fn latest(&self, hosted: &Arc<Hosted>) -> Option<&Pending> {
+        self.uploads
+            .get(hosted.last_upload.load(Relaxed))
+            .filter(|p| Arc::ptr_eq(&p.late.hosted, hosted))
+    }
+
+    /// Who may read the upload for a DirectStorage fill of the entry at
+    /// `address` showing `hosted`, the bytes in already
+    /// (`VICTORYX_STORAGE_WRITES_AHEAD`); `None`: none is needed.
+    ///
+    /// The texture thread may read it, unless the newest upload queued for
+    /// the texture is the drain's only: that one is a write of ours told
+    /// before its bytes (a shader copy-back), and a snapshot of the worker's
+    /// must not be the last one of a texture a copy-back may still be
+    /// writing. None is queued when the newest for the texture is at the
+    /// same address and its read has not begun: it reads these bytes too.
+    /// (An upload a worker leaves to the drain over the upload bound holds
+    /// its reader's place in the address's queue, so nothing behind it is
+    /// read first.)
+    ///
+    /// Ported from `larp-more-better/larp-more-better` `2f3d9c9`
+    /// (`texevents.rs` `own_write`, GPL-3.0-or-later).
+    fn storage_read_by(&self, address: u64, hosted: &Arc<Hosted>) -> Option<ReadBy> {
+        let Some(last) = self.latest(hosted) else { return Some(ReadBy::Either) };
+        let drain_only = matches!(last.late.read_by, ReadBy::DrainOnly);
+        // The state's lock orders the completed write before the read begins.
+        if last.late.address == address && matches!(*last.late.state(), Bytes::Waiting) {
+            return None;
+        }
+        Some(if drain_only { ReadBy::DrainOnly } else { ReadBy::Either })
     }
 
     /// Whether a read of `total` bytes may cut upload memory now: only while
@@ -1618,6 +1836,7 @@ impl Queue {
                     _ => return Err(Want::Arena),
                 }
             }
+            self.note_busy(now_ms, upload_hold_ms());
         } else {
             // Active arena already has room; if a racing thread created a spare
             // arena outside the lock, park it if under cap else hand back to drop.
@@ -1634,14 +1853,41 @@ impl Queue {
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spares))
     }
 
+    /// Arenas in use now: the active one and the parked ones the card still
+    /// reads.
+    fn busy_arenas(&self) -> usize {
+        usize::from(self.arena.is_some()) + self.ring.iter().filter(|a| !a.is_idle()).count()
+    }
+
+    /// Notes [`Queue::busy_arenas`] in [`Queue::peak`] with a hold of
+    /// `hold_ms` (0: nothing noted, the old rule). Returns the most held.
+    fn note_busy(&mut self, now_ms: u64, hold_ms: u64) -> usize {
+        if hold_ms == 0 {
+            return 0;
+        }
+        let busy = self.busy_arenas();
+        self.peak.note(busy, now_ms, hold_ms);
+        let held = self.peak.held().min(MOST_HELD);
+        HELD_ARENAS.store(held, Relaxed);
+        held
+    }
+
     /// Trims idle upload arenas from `self.ring` (and `self.arena` under
     /// over-budget pressure) returning evicted arenas to drop outside `QUEUE`.
-    fn trim_idle_arenas(&mut self, now_ms: u64, ring_cap: usize, over_budget: bool) -> Vec<Arena> {
+    /// `hold_ms`: [`upload_hold_ms`] when card memory is neither short nor
+    /// over budget, else 0.
+    fn trim_idle_arenas(&mut self, now_ms: u64, ring_cap: usize, over_budget: bool, hold_ms: u64) -> Vec<Arena> {
         let mut drop_list = Vec::new();
         let mut i = 0;
         // Keep at most 1 warm idle arena in normal mode after idle timeout, 0
-        // when over budget.
-        let idle_keep = usize::from(!over_budget && ring_cap > 0);
+        // when over budget. With a hold, keep idle as many as the most in use
+        // at once lately exceeds those in use now, at least 1.
+        let idle_keep = if hold_ms > 0 && !over_budget && ring_cap > 0 {
+            let held = self.note_busy(now_ms, hold_ms);
+            held.saturating_sub(self.busy_arenas()).max(1)
+        } else {
+            usize::from(!over_budget && ring_cap > 0)
+        };
         let mut idle_kept = 0usize;
         while i < self.ring.len() {
             if self.ring[i].is_idle() {
@@ -1673,14 +1919,43 @@ pub(crate) fn trim_uploads(now_ms: u64) {
     let tight = crate::cardmem::tight();
     let over_budget = crate::cardmem::figures().is_some_and(|f| f.over_budget());
     let ring_cap = upload_ring_cap(uma, tight, over_budget);
+    let hold_ms = if uma || tight || over_budget { 0 } else { upload_hold_ms() };
     let evicted = {
         let mut g = QUEUE.lock();
-        g.as_mut().map_or_else(Vec::new, |q| q.trim_idle_arenas(now_ms, ring_cap, over_budget))
+        g.as_mut().map_or_else(Vec::new, |q| q.trim_idle_arenas(now_ms, ring_cap, over_budget, hold_ms))
     };
     if !evicted.is_empty() {
         UPLOAD_RING_TRIMS.fetch_add(evicted.len() as u64, Relaxed);
         drop(evicted);
     }
+    upload_ring_line(now_ms);
+}
+
+/// At most once a second, and only when upload arenas were made or trimmed
+/// since the last one, a line with the ring's counts, so an A/B of
+/// `VICTORYX_UPLOAD_HOLD_S` sees the fresh arenas an area change makes.
+fn upload_ring_line(now_ms: u64) {
+    static LAST: Mutex<(u64, [u64; 3])> = Mutex::new((0, [0; 3]));
+    let Some(mut last) = LAST.try_lock() else { return };
+    if now_ms.saturating_sub(last.0) < 1000 {
+        return;
+    }
+    let now = [&UPLOAD_RING_ALLOCS, &UPLOAD_RING_HITS, &UPLOAD_RING_TRIMS].map(|c| c.load(Relaxed));
+    if now[0] == last.1[0] && now[2] == last.1[2] {
+        return;
+    }
+    tracing::info!(
+        "texture upload arenas: {} made, {} reused, {} trimmed since the last line (UPLOAD_RING_ALLOCS {} HITS {} \
+         TRIMS {}); held for bursts {}",
+        now[0] - last.1[0],
+        now[1] - last.1[1],
+        now[2] - last.1[2],
+        now[0],
+        now[1],
+        now[2],
+        HELD_ARENAS.load(Relaxed),
+    );
+    *last = (now_ms, now);
 }
 
 /// `len` bytes of upload memory cut under `QUEUE`, and `then` run on the
@@ -2430,13 +2705,96 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
 /// judged, was not made of it (the host had no memory for it, or the view
 /// does not fit it): it reads null and shows no texture of the registry.
 pub(crate) fn unshown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    if !shown_slots::unknown(handle) {
+        with_registry(|r| r.forget_slot(handle));
+    }
 }
 
 /// The title slot at `handle` shows no texture of the registry any more.
 pub(crate) fn not_shown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    if !shown_slots::unknown(handle) {
+        with_registry(|r| r.forget_slot(handle));
+    }
     not_held(handle);
+}
+
+/// `VICTORYX_TEXEVENTS_SHOWN_BIT=1`: which title slots the registry may know
+/// ([`Registry::has_slot`]), kept beside it so a slot's overwrite or teardown
+/// that names a slot it cannot know (most of them: buffer views, samplers,
+/// textures of no event) skips the registry's write lock, which every
+/// recording thread otherwise takes there and which the texture events hold
+/// across their work.
+///
+/// A count per bucket of slot addresses, of the known slots that fall in it:
+/// raised and lowered under the registry's write lock wherever `by_handle`
+/// or `lingering` gains or loses a slot ([`Registry::slot_moved`]). A count
+/// of 0 means no slot of the bucket is known, so [`Registry::forget_slot`]
+/// would do nothing; a collision only takes the lock as before. Off (the
+/// default) nothing is counted and every call takes the lock. Read once.
+///
+/// A count changes in the same locked step as the maps, and a slot's note
+/// is decided in that step too ([`hold`]), so a count read as 0 without the
+/// lock while a step runs gives the same end as that call taking the lock
+/// before the step: [`Registry::show`] forgets the slot's old note first
+/// either way.
+///
+/// After `skuza-oss/vodka` `be442fa` (GPL-3.0-or-later), whose counted
+/// filter of 32,768 buckets this follows.
+mod shown_slots {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const BUCKETS: usize = 1 << 15;
+
+    static COUNTS: [AtomicU32; BUCKETS] = [const { AtomicU32::new(0) }; BUCKETS];
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("VICTORYX_TEXEVENTS_SHOWN_BIT")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+            if on {
+                tracing::info!("texture events: slots the registry cannot know skip its lock (VICTORYX_TEXEVENTS_SHOWN_BIT)");
+            }
+            on
+        })
+    }
+
+    pub(super) fn bucket(handle: u64) -> usize {
+        // Descriptor slots are at least 16 bytes apart: neighbours spread.
+        ((handle >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 49) as usize
+    }
+
+    /// The counts the process's registry keeps ([`super::Registry::shown`]):
+    /// the ones [`unknown`] reads, with the switch on; none off.
+    pub(super) fn counts() -> Option<&'static [AtomicU32]> {
+        on().then_some(&COUNTS[..])
+    }
+
+    /// `handle` came into (`now`) or left (`was`) the slots a registry knows
+    /// whose counts are `counts`.
+    pub(super) fn add(counts: &[AtomicU32], handle: u64, was: bool, now: bool) {
+        let count = &counts[bucket(handle) % counts.len()];
+        match (was, now) {
+            (false, true) => {
+                count.fetch_add(1, Ordering::Release);
+            }
+            (true, false) => {
+                let _ = count.fetch_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_sub(1));
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the registry cannot know the slot at `handle`, so forgetting
+    /// it needs no lock. Never with the switch off.
+    pub(super) fn unknown(handle: u64) -> bool {
+        on() && is_zero(&COUNTS, handle)
+    }
+
+    pub(super) fn is_zero(counts: &[AtomicU32], handle: u64) -> bool {
+        counts[bucket(handle) % counts.len()].load(Ordering::Acquire) == 0
+    }
 }
 
 /// The record at `handle` names a view that is not the registry's, or none:
@@ -3053,17 +3411,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         return over;
     }
     LINGERING.fetch_sub(over.len() as u64, Relaxed);
-    with_registry(|r| {
-        over.retain(|(handle, hosted)| {
-            if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
-                r.lingering.remove(handle);
-            }
-            // One made again since shows what the registry records for it:
-            // another texture, or this one again (a slot freed and given to
-            // another view of a texture still loaded, [`slot_freed`]).
-            !r.by_handle.contains_key(handle)
-        });
-    });
+    with_registry(|r| over.retain(|(handle, hosted)| r.linger_ended(*handle, hosted)));
     over
 }
 
@@ -3430,12 +3778,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         let addresses: Vec<u64> = r.by_address.range(start..end).map(|(a, _)| *a).collect();
         let mut unbind = Vec::new();
         for a in addresses {
-            for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
-                if let Some(shown) = r.by_handle.remove(&handle) {
-                    r.lingering.insert(handle, (shown, hosted.clone()));
-                }
-                unbind.push((handle, hosted));
-            }
+            r.release_address(a, &mut unbind);
         }
         let mut displaced = Vec::new();
         with_queue(|q| {
@@ -3466,6 +3809,61 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
 /// (`crate::watch::writing`): an entry whose range it meets is counted and
 /// uploaded again at the next drain. `at` may be the pager's CPU window.
 pub(crate) fn ours(at: usize, len: usize) {
+    ours_with(at, len, false);
+}
+
+/// [`ours`] for a DirectStorage request's fill of title memory, told once
+/// its bytes are in (`crate::watch::storage_wrote`). With
+/// `VICTORYX_STORAGE_WRITES_AHEAD=1` ([`storage_writes_ahead`]) the texture
+/// thread may read, detile and upload what it filled as it lands
+/// ([`Queue::storage_read_by`]), instead of the next drain, on the frame's
+/// path, doing it all: an area change's burst of fills then costs the
+/// drains less. Only who reads the bytes changes and when, not what is
+/// uploaded, nor in which order. Off (the default), as [`ours`].
+pub(crate) fn storage_ours(at: usize, len: usize) {
+    ours_with(at, len, storage_writes_ahead());
+    if storage_writes_ahead() {
+        storage_line();
+    }
+}
+
+/// DirectStorage fills given to the texture thread, and those whose
+/// texture's newest upload, not begun, reads them already (none queued),
+/// with `VICTORYX_STORAGE_WRITES_AHEAD`.
+static STORAGE_READS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// At most once a second, while fills come: [`STORAGE_READS`] since the last.
+fn storage_line() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let Some(mut last) = LAST.try_lock() else { return };
+    if last.is_some_and(|at| at.elapsed().as_secs() < 1) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    let [ahead, covered] = STORAGE_READS.each_ref().map(|n| n.swap(0, Relaxed));
+    if ahead + covered > 0 {
+        tracing::info!(
+            "texture events: DirectStorage fills since the last line: {ahead} read by the texture thread, \
+             {covered} read by an upload queued already"
+        );
+    }
+}
+
+/// `VICTORYX_STORAGE_WRITES_AHEAD`: read once.
+fn storage_writes_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORYX_STORAGE_WRITES_AHEAD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("texture events: DirectStorage fills read by the texture thread (VICTORYX_STORAGE_WRITES_AHEAD)");
+        }
+        on
+    })
+}
+
+/// [`ours`], or with `storage` a fill whose bytes are in already.
+fn ours_with(at: usize, len: usize, storage: bool) {
     if len == 0 {
         return;
     }
@@ -3490,7 +3888,15 @@ pub(crate) fn ours(at: usize, len: usize) {
                         crate::frame::current(),
                         format!("write {start:#x}+{:#x}", end - start),
                     );
-                    let late = Late::new(e.hosted.clone(), e.shape.clone(), a, ReadBy::DrainOnly);
+                    let read_by = if storage { q.storage_read_by(a, &e.hosted) } else { Some(ReadBy::DrainOnly) };
+                    let Some(read_by) = read_by else {
+                        STORAGE_READS[1].fetch_add(1, Relaxed);
+                        continue;
+                    };
+                    if storage && matches!(read_by, ReadBy::Either) {
+                        STORAGE_READS[0].fetch_add(1, Relaxed);
+                    }
+                    let late = Late::new(e.hosted.clone(), e.shape.clone(), a, read_by);
                     q.enqueue(late, crate::frame::current(), shards);
                 }
             });
@@ -5719,7 +6125,7 @@ pub mod mips {
 mod release_accounting_tests {
     use parking_lot::{Condvar, Mutex};
 
-    use super::{BOUND, Bytes, Queue, allocator_failure_is_permanent, drop_for_release, settle_reading, upload_ring_cap};
+    use super::{BOUND, Bytes, Queue, allocator_failure_is_permanent, drop_for_release, settle_reading};
 
     /// A read released after it reserved, across a drain and a new
     /// reservation (`release -> drain -> reserve -> settle_reading`): its
@@ -5830,11 +6236,50 @@ mod release_accounting_tests {
 
     #[test]
     fn upload_ring_cap_scales_with_uma_and_vram_pressure() {
-        assert_eq!(upload_ring_cap(false, false, false), 3);
-        assert_eq!(upload_ring_cap(false, true, false), 1);
-        assert_eq!(upload_ring_cap(true, false, false), 1);
-        assert_eq!(upload_ring_cap(false, false, true), 0);
-        assert_eq!(upload_ring_cap(true, true, true), 0);
+        use super::ring_cap_for;
+        assert_eq!(ring_cap_for(false, false, false, 0), 3);
+        assert_eq!(ring_cap_for(false, true, false, 0), 1);
+        assert_eq!(ring_cap_for(true, false, false, 0), 1);
+        assert_eq!(ring_cap_for(false, false, true, 0), 0);
+        assert_eq!(ring_cap_for(true, true, true, 0), 0);
+        // A held burst widens the ring only with card memory to spare, and
+        // never past the upload bound's arenas.
+        assert_eq!(ring_cap_for(false, false, false, 2), 3);
+        assert_eq!(ring_cap_for(false, false, false, 5), 5);
+        assert_eq!(ring_cap_for(false, false, false, 100), super::MOST_HELD);
+        assert_eq!(ring_cap_for(false, true, false, 5), 1);
+        assert_eq!(ring_cap_for(true, false, false, 5), 1);
+        assert_eq!(ring_cap_for(false, false, true, 5), 0);
+    }
+
+    #[test]
+    fn upload_hold_reads_seconds_and_defaults_to_five_minutes() {
+        use super::hold_seconds;
+        assert_eq!(hold_seconds(None), 300);
+        assert_eq!(hold_seconds(Some(" 0 ")), 0);
+        assert_eq!(hold_seconds(Some("60")), 60);
+        assert_eq!(hold_seconds(Some("bogus")), 300);
+        assert_eq!(hold_seconds(Some("99999")), 3600);
+    }
+
+    #[test]
+    fn peak_remembers_a_burst_for_one_whole_window() {
+        use super::Peak;
+        const HOLD: u64 = 300_000;
+        let mut p = Peak::default();
+        p.note(5, 1_000_000, HOLD);
+        assert_eq!(p.held(), 5);
+        p.note(1, 1_000_000 + HOLD - 1, HOLD);
+        assert_eq!(p.held(), 5);
+        // A new window keeps the last one's most.
+        p.note(1, 1_000_000 + HOLD, HOLD);
+        assert_eq!(p.held(), 5);
+        // The window after forgets it.
+        p.note(2, 1_000_000 + 2 * HOLD, HOLD);
+        assert_eq!(p.held(), 2);
+        // Two windows without a note forget both.
+        p.note(1, 1_000_000 + 5 * HOLD, HOLD);
+        assert_eq!(p.held(), 1);
     }
 
     #[test]
@@ -5873,9 +6318,198 @@ mod release_accounting_tests {
         for invalid in ["0", "9", "bogus"] {
             assert_eq!(texevent_threads_for(12, Some(invalid)), 2);
         }
-        assert_eq!(shard_index(0x1000, 2), 1);
-        assert_eq!(shard_index(0x100_0000, 2), 1);
-        assert_eq!(shard_index(0x100_1000, 2), 0);
+        assert_eq!(shard_index(u64::MAX, 0), 0);
+        assert_eq!(shard_index(u64::MAX, 1), 0);
+        for count in 1..=8 {
+            for page in [0, 0x1000, 0x100_0000, 1 << 48, u64::MAX & !0xfff] {
+                assert!(shard_index(page, count) < count);
+            }
+        }
+    }
+
+    #[test]
+    fn texture_shards_keep_one_reader_per_page() {
+        use super::shard_index;
+        for count in 1..=8 {
+            for page in [0u64, 0x1000, 0x1000_0000, 1 << 48, u64::MAX & !0xfff] {
+                let reader = shard_index(page, count);
+                for offset in [1, 0x7ff, 0xfff] {
+                    assert_eq!(shard_index(page + offset, count), reader);
+                }
+            }
+        }
+    }
+
+    /// The old hash put all sixteen 64 KiB-aligned textures of one 16 MiB
+    /// window on one of two readers ([16, 0]).
+    #[test]
+    fn texture_shards_spread_aligned_textures_of_one_window() {
+        use super::shard_index;
+        let mut two = [0; 2];
+        for i in 0..16u64 {
+            two[shard_index(0x1000_0000 + i * 0x1_0000, 2)] += 1;
+        }
+        assert_eq!(two, [10, 6]);
+        for count in 2..=4 {
+            let mut hits = vec![0; count];
+            for i in 0..64u64 {
+                hits[shard_index(0x2000_0000 + i * 0x1_0000, count)] += 1;
+            }
+            assert!(hits.iter().all(|&n| n > 0), "{count} readers: {hits:?}");
+        }
+    }
+
+    /// `VICTORYX_TEXEVENTS_SHOWN_BIT`: a slot the registry knows keeps its
+    /// bucket above 0 from its note until it is forgotten, through a release
+    /// that moves it to `lingering`; a neighbour in another bucket skips the
+    /// lock; a slot in the same bucket takes it.
+    #[test]
+    fn shown_slots_count_known_slots_per_bucket() {
+        use super::shown_slots::{add, bucket, is_zero};
+        use std::sync::atomic::AtomicU32;
+        let counts: Vec<AtomicU32> = (0..1 << 15).map(|_| AtomicU32::new(0)).collect();
+        let slot = 0x2_0000_1240u64;
+        let neighbour = slot + 0x20;
+        assert_ne!(bucket(slot), bucket(neighbour));
+        assert!(is_zero(&counts, slot));
+        // Noted ([`Registry::show`] from nothing).
+        add(&counts, slot, false, true);
+        assert!(!is_zero(&counts, slot));
+        assert!(is_zero(&counts, neighbour));
+        // Noted again (the old note forgotten first, then the new one).
+        add(&counts, slot, true, false);
+        add(&counts, slot, false, true);
+        // Its texture released: by handle to lingering, still known.
+        add(&counts, slot, true, true);
+        assert!(!is_zero(&counts, slot));
+        // A slot of the same bucket known as well, then forgotten.
+        let twin = (1u64..)
+            .map(|i| slot + i * 0x10)
+            .find(|&h| bucket(h) % counts.len() == bucket(slot) % counts.len())
+            .unwrap();
+        add(&counts, twin, false, true);
+        add(&counts, slot, true, false);
+        assert!(!is_zero(&counts, slot), "the twin keeps the bucket");
+        add(&counts, twin, true, false);
+        assert!(is_zero(&counts, slot));
+        // A forget of an unknown slot never goes below 0.
+        add(&counts, slot, true, false);
+        assert!(is_zero(&counts, slot));
+        add(&counts, slot, false, true);
+        assert!(!is_zero(&counts, slot));
+    }
+
+    /// `VICTORYX_TEXEVENTS_SHOWN_BIT` on the registry's own steps: after
+    /// every step that changes the slots it knows (a show, a show again of
+    /// the same slot, a show of a view not the registry's, a release moving
+    /// slots to `lingering`, a linger ending on its texture or on another,
+    /// a forget), each bucket counts exactly the known slots in it. So a
+    /// known slot's bucket never reads 0 (its teardown never skips the lock
+    /// it needs, which would leave a stale entry showing a wrong texture),
+    /// and a bucket with none known reads 0.
+    #[test]
+    fn shown_slots_follow_every_registry_step() {
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use super::shown_slots::{bucket, is_zero};
+        use super::{Found, Hosted, Registry, View, make_shape};
+
+        let counts: &'static [AtomicU32] =
+            Box::leak((0..1 << 15).map(|_| AtomicU32::new(0)).collect::<Vec<_>>().into_boxed_slice());
+        let mut r = Registry { shown: Some(counts), ..Registry::default() };
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = make_shape(&key, 0, true).unwrap();
+        let hosted = Arc::new(Hosted::described(&shape, 0).unwrap());
+        let other = Arc::new(Hosted::described(&shape, 0).unwrap());
+        let view = |at: u64| {
+            let mut desc = [0u32; 16];
+            desc[10] = at as u32;
+            desc[11] = (at >> 32) as u32;
+            View::Placed(false, key, desc)
+        };
+        let found = |h: &Arc<Hosted>| Found { texture: Ok((h.clone(), [0; 10])), miss: None, clamped: false };
+        let (a1, a2) = (0x1_0000_0000u64, 0x1_0001_0000u64);
+
+        let of = |h: u64| bucket(h) % counts.len();
+        // Two slots of one bucket, one of another, one never shown.
+        let s1 = 0x2_0000_1240u64;
+        let twin = (1u64..).map(|i| s1 + i * 0x10).find(|&h| of(h) == of(s1)).unwrap();
+        let s3 = s1 + 0x20;
+        let never = (1u64..).map(|i| s1 + i * 0x10).find(|&h| ![of(s1), of(s3)].contains(&of(h))).unwrap();
+        assert_ne!(of(s1), of(s3));
+        let slots = [s1, twin, s3, never];
+
+        let check = |r: &Registry, step: &str| {
+            let known: BTreeSet<u64> = r.by_handle.keys().chain(r.lingering.keys()).copied().collect();
+            let mut expected = vec![0u32; counts.len()];
+            for &h in &known {
+                assert!(r.has_slot(h));
+                expected[of(h)] += 1;
+            }
+            for (b, count) in counts.iter().enumerate() {
+                assert_eq!(count.load(Ordering::Relaxed), expected[b], "{step}: bucket {b}");
+            }
+            for &h in &slots {
+                if r.has_slot(h) {
+                    assert!(!is_zero(counts, h), "{step}: known slot {h:#x} reads 0");
+                }
+            }
+        };
+
+        check(&r, "empty");
+        r.show(s1, &view(a1), &found(&hosted));
+        check(&r, "show");
+        r.show(s1, &view(a1), &found(&hosted));
+        check(&r, "show again");
+        r.show(twin, &view(a1), &found(&hosted));
+        r.show(s3, &view(a2), &found(&other));
+        check(&r, "show twin and apart");
+        assert!(is_zero(counts, never));
+
+        // Released at a1: s1 and the twin linger, still known.
+        let mut unbind = Vec::new();
+        r.release_address(a1, &mut unbind);
+        assert_eq!(unbind.len(), 2);
+        assert!(r.lingering.contains_key(&s1) && r.lingering.contains_key(&twin));
+        check(&r, "release");
+
+        // s1 made again while it lingers: shown, no longer lingering.
+        r.show(s1, &view(a2), &found(&other));
+        assert!(!r.lingering.contains_key(&s1));
+        check(&r, "show of a lingering slot");
+        // Its old linger ends: nothing to remove, and it shows again.
+        assert!(!r.linger_ended(s1, &hosted));
+        check(&r, "linger ended of a slot shown again");
+        // The twin's linger ends: forgotten; s1 keeps the bucket.
+        assert!(r.linger_ended(twin, &hosted));
+        assert!(!r.has_slot(twin));
+        assert!(!is_zero(counts, twin), "s1 keeps the twin's bucket");
+        check(&r, "linger ended");
+        assert!(r.linger_ended(twin, &hosted));
+        check(&r, "linger ended twice");
+
+        // Released at a2: s1 and s3 linger on `other`; a linger end naming
+        // another texture leaves them.
+        r.release_address(a2, &mut unbind);
+        check(&r, "release a2");
+        assert!(r.linger_ended(s3, &hosted));
+        assert!(r.has_slot(s3), "it lingers on another texture");
+        check(&r, "linger ended on another texture");
+        assert!(r.linger_ended(s3, &other));
+        assert!(!r.has_slot(s3));
+        check(&r, "linger ended on its texture");
+
+        // A show of a view not the registry's forgets; so does forget_slot.
+        r.show(s3, &view(a1), &found(&hosted));
+        check(&r, "show s3 again");
+        r.show(s3, &View::Constant(0, 0), &found(&hosted));
+        assert!(!r.has_slot(s3));
+        check(&r, "show of another view");
+        r.forget_slot(s1);
+        r.forget_slot(never);
+        check(&r, "forget");
+        assert!(counts.iter().all(|c| c.load(Ordering::Relaxed) == 0));
     }
 
     #[test]
@@ -5897,9 +6531,12 @@ mod release_accounting_tests {
         for late in &events {
             shards[shard_index(late.address, shards.len())].push(late.clone());
         }
-        for (index, expected) in [(1, &[0, 2, 3, 5][..]), (0, &[1, 4][..])] {
+        for index in 0..shards.len() {
+            let expected: Vec<usize> = (0..events.len())
+                .filter(|&i| shard_index(events[i].address, shards.len()) == index)
+                .collect();
             assert_eq!(shards[index].waiting.lock().len(), expected.len());
-            for &i in expected {
+            for i in expected {
                 assert!(Arc::ptr_eq(&shards[index].pop(), &events[i]));
             }
         }
@@ -5967,6 +6604,50 @@ mod release_accounting_tests {
         worker2.join().unwrap();
     }
 
+    /// `VICTORYX_STORAGE_WRITES_AHEAD`: a fill goes to the texture thread
+    /// unless the texture's newest upload is the drain's only; none is
+    /// queued while the newest at the same address has not begun its read.
+    #[test]
+    fn storage_fills_go_ahead_only_behind_a_worker_readable_upload() {
+        use std::sync::Arc;
+        use super::{Hosted, Late, ReadBy, make_shape};
+
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+        let hosted = Arc::new(Hosted::make(&shape, 0).unwrap());
+        let other = Arc::new(Hosted::make(&shape, 0).unwrap());
+        let (a, b) = (0x1000_0000u64, 0x2000_0000u64);
+        let either = |r: Option<ReadBy>| matches!(r, Some(ReadBy::Either));
+        let drain_only = |r: Option<ReadBy>| matches!(r, Some(ReadBy::DrainOnly));
+
+        let mut q = Queue::default();
+        assert!(either(q.storage_read_by(a, &hosted)));
+        // A placed event's upload, not read yet: it reads the fill too.
+        let placed = Late::new(hosted.clone(), shape.clone(), a, ReadBy::Either);
+        q.enqueue(placed.clone(), 0, &[]);
+        assert!(q.storage_read_by(a, &hosted).is_none());
+        assert!(either(q.storage_read_by(b, &hosted)));
+        assert!(either(q.storage_read_by(a, &other)));
+        // Its read begun: the fill needs its own.
+        *placed.state() = Bytes::Read(None, 0);
+        assert!(either(q.storage_read_by(a, &hosted)));
+        // A copy-back of ours newest: the drain reads the fill after it.
+        let copy_back = Late::new(hosted.clone(), shape.clone(), b, ReadBy::DrainOnly);
+        q.enqueue(copy_back.clone(), 0, &[]);
+        assert!(drain_only(q.storage_read_by(a, &hosted)));
+        assert!(q.storage_read_by(b, &hosted).is_none());
+        *copy_back.state() = Bytes::Read(None, 0);
+        assert!(drain_only(q.storage_read_by(b, &hosted)));
+        // Another texture's upload in between changes nothing for this one.
+        q.enqueue(Late::new(other.clone(), shape.clone(), b, ReadBy::Either), 0, &[]);
+        assert!(drain_only(q.storage_read_by(a, &hosted)));
+        // A drain took the queue: nothing queued for it any more.
+        q.taken();
+        let taken = std::mem::take(&mut q.uploads);
+        assert!(either(q.storage_read_by(a, &hosted)));
+        drop(taken);
+    }
+
     #[test]
     fn trim_idle_arenas_respects_idle_timeout_and_over_budget() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -6021,18 +6702,18 @@ mod release_accounting_tests {
             ..Queue::default()
         };
         // Before UPLOAD_IDLE_TRIM_MS elapses, all arenas within ring_cap=3 stay warm.
-        assert!(q.trim_idle_arenas(t0 + super::UPLOAD_IDLE_TRIM_MS - 1, 3, false).is_empty());
+        assert!(q.trim_idle_arenas(t0 + super::UPLOAD_IDLE_TRIM_MS - 1, 3, false, 0).is_empty());
         assert_eq!(q.ring.len(), 2);
         assert!(q.arena.is_some());
 
         // After UPLOAD_IDLE_TRIM_MS, trim drops excess idle ring arenas down to 1 warm reserve.
-        let trimmed = q.trim_idle_arenas(t0 + super::UPLOAD_IDLE_TRIM_MS, 3, false);
+        let trimmed = q.trim_idle_arenas(t0 + super::UPLOAD_IDLE_TRIM_MS, 3, false, 0);
         assert_eq!(trimmed.len(), 1);
         assert_eq!(q.ring.len(), 1);
         assert!(q.arena.is_some());
 
         // Over budget drops both remaining ring arena and idle active arena.
-        let trimmed_ob = q.trim_idle_arenas(t0 + super::UPLOAD_IDLE_TRIM_MS, 0, true);
+        let trimmed_ob = q.trim_idle_arenas(t0 + super::UPLOAD_IDLE_TRIM_MS, 0, true, 0);
         assert_eq!(trimmed_ob.len(), 2);
         assert!(q.ring.is_empty());
         assert!(q.arena.is_none());
@@ -6049,6 +6730,27 @@ mod release_accounting_tests {
         let extra = super::Made::Arena(make_arena(t0));
         let (_cut, spares) = q2.cut(512, Some(extra), t0 + 1, 0).expect("cut recycles ring");
         assert!(spares[0].is_some() && spares[1].is_some(), "both displaced arenas must return for off-lock drop");
+
+        // With a hold (`VICTORYX_UPLOAD_HOLD_S`), a burst that had four arenas
+        // in use keeps three idle after the idle timeout, not one.
+        const HOLD: u64 = 300_000;
+        let mut q3 = Queue {
+            arena: Some(make_arena(t0)),
+            ring: vec![make_arena(t0), make_arena(t0), make_arena(t0), make_arena(t0)],
+            ..Queue::default()
+        };
+        let pins: Vec<_> = q3.ring[..3].iter().map(|a| a.buffer.clone()).collect();
+        assert_eq!(q3.note_busy(t0, HOLD), 4);
+        drop(pins);
+        let later = t0 + super::UPLOAD_IDLE_TRIM_MS;
+        assert_eq!(q3.trim_idle_arenas(later, 5, false, HOLD).len(), 1);
+        assert_eq!(q3.ring.len(), 3);
+        // Without it (0), the old rule: one idle kept.
+        assert_eq!(q3.trim_idle_arenas(later, 5, false, 0).len(), 2);
+        assert_eq!(q3.ring.len(), 1);
+        // Over budget still drops everything idle, held or not.
+        assert_eq!(q3.trim_idle_arenas(later, 0, true, HOLD).len(), 2);
+        assert!(q3.ring.is_empty() && q3.arena.is_none());
     }
 
     #[test]

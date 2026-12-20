@@ -1721,7 +1721,10 @@ fn inflate_into_vec(source: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<
 }
 
 /// Inflates a zlib stream into a newly allocated buffer of up to `max_out`
-/// bytes without zero-initializing it first (used by `inflate_cache` misses).
+/// bytes without zero-initializing it first. (`inflate_cache` misses reserve
+/// their room first and use [`inflate_into_vec`], so that a refused
+/// allocation is an error there, not an abort.)
+#[cfg(test)]
 fn inflate_vec(source: &[u8], max_out: usize) -> Result<Vec<u8>, HRESULT> {
     let _zone = vx_tracy::zone!("dstorage: inflate");
     stats::timed(Phase::Inflate, || {
@@ -1864,7 +1867,7 @@ fn into_destination(
     // the file and decodes, and told before it a submission or a texture
     // drain that began meanwhile took the destination half written, with
     // nothing to tell it again. (After a failure too: part may be written.)
-    vx_gpu::kernel_wrote(request.destination as usize, len);
+    vx_gpu::storage_wrote(request.destination as usize, len);
     done.map(drop)
 }
 

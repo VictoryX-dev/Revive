@@ -216,6 +216,18 @@ which licence. Nothing listed here is presented as ReVIve's own.
     (`VICTORYX_HEAP_GROW_ONE`), from its `heaps.rs` (`needs_room`, growth lock, `Growth::RetryAfter`).
   - Windows of title memory outside buffers made with no lock on their table, asks that find
     theirs sharing it, as a switch (`VICTORYX_LOOSE_UNLOCKED_MAKE`) (0585b40).
+  - The texture readers chosen by a SplitMix64 hash of the page, so the 64 KiB-aligned textures
+    of one 16 MiB window spread over them (f95c0ab).
+  - The DirectStorage zlib cache freeing what it evicts after the shard's lock, a refused
+    output allocation failing the request after the cache gives its blocks back instead of
+    aborting, and clears of title memory no view meets returning at once (d494eb0).
+  - The mip handles a drain sends marked under one lock, batched where VODKA defers them
+    (c4a948a), with a switch to turn it off (`VICTORYX_MIPS_SENT_BATCH=0`).
+  - Mip read buffers kept by power-of-two size class for reuse, as a switch
+    (`VICTORYX_MIPS_READ_POOL`).
+  - A count per bucket of the descriptor slots the texture registry knows, so that a slot it
+    cannot know is torn down without the registry's lock (be442fa), as a switch
+    (`VICTORYX_TEXEVENTS_SHOWN_BIT`).
 
 ## Fixes from larp-more-better
 
@@ -236,6 +248,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Small host copies of title buffers placed in shared CPU write-back heaps instead of a
     committed buffer each, as a switch (`VICTORYX_MIRROR_SLABS`), from its `copyslab.rs`, with
     ReVIve's rule that a range is never placed twice in place of its reuse of zeroed ranges.
+  - DirectStorage fills of texture memory read by the texture thread as they land, with its
+    `own_write` rule for which reader may read them, as a switch
+    (`VICTORYX_STORAGE_WRITES_AHEAD`).
 
 ## Pipeline workers from VIctory Bogdy
 
@@ -257,6 +272,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     as the `hitches` and `worst_hitch_ms` fields of `BENCH_FRAMES` (`vx-gpu` `bench_frames`).
   - Where the vehicle pool's per-object update and the title lock's acquire lie in the title
     (`vehicle_pool.rs`), named in title-thread samples and crash reports.
+  - Its staging pool's memory of the most blocks in use over 300 s (7ae3cb1), for the texture
+    upload arenas (`VICTORYX_UPLOAD_HOLD_S`).
 
 ## Projects larp builds on (as larp credits them)
 

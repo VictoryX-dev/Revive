@@ -236,6 +236,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_LOOSE_UNLOCKED_MAKE",
     "VICTORYX_ONE_MAKER",
     "VICTORYX_MIRROR_SLABS",
+    // batch B6: texture streaming. Which upload memory is cut, who reads a
+    // fill and when, which lock a slot's teardown takes, where a read
+    // buffer's memory comes from: none reaches a pipeline description.
+    "VICTORYX_UPLOAD_HOLD_S",
+    "VICTORYX_TEXEVENTS_SHOWN_BIT",
+    "VICTORYX_STORAGE_WRITES_AHEAD",
+    "VICTORYX_MIPS_READ_POOL",
+    "VICTORYX_MIPS_SENT_BATCH",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

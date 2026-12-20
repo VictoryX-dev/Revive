@@ -1804,6 +1804,19 @@ pub fn kernel_wrote(at: usize, len: usize) {
     write_told(at, len);
 }
 
+/// [`kernel_wrote`] for a DirectStorage request's fill of title memory, done
+/// (whole, or in part after a failure), its bytes in: the textures there may
+/// be read by the texture thread as they land
+/// (`crate::texevents::storage_ours`, `VICTORYX_STORAGE_WRITES_AHEAD`).
+/// Only the DirectStorage completion calls it; every other write of the
+/// runtime's stays [`kernel_wrote`].
+///
+/// Ported from `larp-more-better/larp-more-better` `2f3d9c9`
+/// (`watch.rs` `storage_wrote`, GPL-3.0-or-later).
+pub fn storage_wrote(at: usize, len: usize) {
+    crate::texevents::storage_ours(at, len);
+}
+
 // Reads of title memory in place and changes of its mapping keep apart
 // where their bytes meet.
 //

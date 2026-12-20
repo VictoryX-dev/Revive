@@ -9095,6 +9095,9 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
+        // batch B6: the handles sent now are marked under one MIPS lock.
+        let one_take = crate::mips::sent_batched();
+        let mut sent_now = Vec::new();
         for (handle, hosted) in &shows {
             hosted.set_sent(number);
             // One exchanged with no drain's copies behind it waited behind
@@ -9106,9 +9109,11 @@ impl Host {
             // submission's lists, once they are there ([`Host::sent_with`]).
             match batch.as_deref_mut() {
                 Some(batch) => batch.loaded.push(*handle),
+                None if one_take => sent_now.push(*handle),
                 None => crate::mips::sent(*handle),
             }
         }
+        crate::mips::sent_all(&sent_now);
         self.helper_sent(&list, batch.is_some());
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
