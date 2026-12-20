@@ -48,6 +48,8 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `VICTORYX_PIPELINE_CACHE_DIR` | Puts the compiled pipeline cache in its own folder, e.g. on another drive |
 | `VICTORYX_SHADER_REPLACE` | Folder of compiled replacement shaders; `0` runs every shader as translated (for bisecting) |
 | `VICTORYX_PRELOAD_THREADS` | Worker threads for pipeline compilation (`low`, `medium`, `high`, `max` or a number) |
+| `VICTORYX_HOLD_ALL_PIPELINES` | On by default: every listed and created pipeline is made at the start, none left to its first draw (one long first start after an update that changes translation). `0` (or `VICTORYX_LAZY_PIPELINES=1`) leaves those no earlier run drew to their first draw: a quick start, compile hitches in play |
+| `VICTORYX_PIPELINE_ASK_AHEAD` | On by default: a pipeline not made yet is asked for when the title binds it, ahead of its draw; `0` asks at the draw only |
 | `VICTORYX_FRAME_RATE` | Frame-rate cap, `<1..1000>`; `1000` for uncapped measurements |
 | `VICTORYX_PERF_OVERLAY` | `1` shows the F9 performance HUD from the start (`benchmark` with the benchmark preset) |
 | `VICTORYX_RT` | `0` turns host ray tracing off |
