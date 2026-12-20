@@ -6233,22 +6233,33 @@ impl Drop for MakerTurn {
 
 /// batch B5: the release line of title buffers' copies made per frame: copies
 /// made twice and let go ([`LOST`]); with `VICTORYX_ONE_MAKER`, asks that
-/// waited for another thread's copy (and in vain); copies committed because
-/// their slabs' bound refused another heap (`crate::ownedslab`); and the
-/// bytes [`card_for`] left in the PC's memory, by reason.
+/// waited for another thread's copy (and in vain); small mirrored copies
+/// placed in shared heaps and committed on their own, with what those
+/// heaps hold (`VICTORYX_MIRROR_SLABS`); copies committed because their
+/// slabs' bound refused another heap (`crate::ownedslab`); and the bytes
+/// [`card_for`] left in the PC's memory, by reason.
 pub(crate) fn makers_line(frames: f64) {
     let per = |c: &AtomicU64| c.swap(0, Ordering::Relaxed) as f64 / frames;
     let lost = per(&LOST);
     let [waited, waited_out] = MAKER_WAITS.each_ref().map(per);
-    let owned_refused = crate::ownedslab::refusals() as f64 / frames;
+    let [placed, committed] = MIRRORED_SMALL.each_ref().map(per);
+    let [owned_refused, mirrored_refused] = crate::ownedslab::refusals().map(|n| n as f64 / frames);
     let [most, budget, ram] = CARD_REFUSED.each_ref().map(|c| per(c) / (1 << 20) as f64);
-    if [lost, waited, waited_out, owned_refused, most, budget, ram].iter().all(|&v| v == 0.0) {
+    if [lost, waited, waited_out, placed, committed, owned_refused, mirrored_refused, most, budget, ram]
+        .iter()
+        .all(|&v| v == 0.0)
+    {
         return;
     }
+    let [heaps, ahead, taken, live, kept] = crate::ownedslab::wb_counts();
     tracing::debug!(
         "title buffers' copies per frame: {lost:.2} made twice and let go, {waited:.2} asks waited for another thread's \
-         ({waited_out:.2} in vain); committed past the slabs' bound {owned_refused:.2}; left in the PC's memory \
-         {most:.2} MB by the card copies' cap, {budget:.2} MB by the card budget, {ram:.2} MB below the RAM floor"
+         ({waited_out:.2} in vain); small mirrored copies {placed:.1} placed, {committed:.1} committed (their heaps since \
+         the start {heaps}, {ahead} made ahead, {taken} of those used; {:.1} MB of copies alive in {:.1} MB of heaps); \
+         committed past the slabs' bound {owned_refused:.2} owned, {mirrored_refused:.2} mirrored; left in the PC's \
+         memory {most:.2} MB by the card copies' cap, {budget:.2} MB by the card budget, {ram:.2} MB below the RAM floor",
+        live as f64 / (1 << 20) as f64,
+        kept as f64 / (1 << 20) as f64,
     );
 }
 
@@ -6300,7 +6311,26 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
-    let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+    // A small one (it stays in the PC's memory: `card_for` makes none below
+    // CARD_LEAST): placed with others in a heap of the same memory, with
+    // `VICTORYX_MIRROR_SLABS` (`crate::ownedslab::place_wb_l0`); else, or
+    // where that refuses, committed on its own as before.
+    let mut slab = None;
+    let placed = if size < CARD_LEAST && mirror_slabs() {
+        crate::ownedslab::place_wb_l0(size).map(|(buffer, data, placed)| {
+            slab = Some(placed);
+            (buffer, data)
+        })
+    } else {
+        None
+    };
+    if size < CARD_LEAST {
+        MIRRORED_SMALL[usize::from(placed.is_none())].fetch_add(1, Ordering::Relaxed);
+    }
+    let (buffer, data) = match placed {
+        Some(placed) => placed,
+        None => host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?,
+    };
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
         Some(on_card) => {
@@ -6330,8 +6360,29 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
     }
     shadow.card = card;
+    shadow.slab = slab;
     Some(shadow)
 }
+
+/// batch B5: whether small mirrored copies are placed in heaps shared by
+/// many (`VICTORYX_MIRROR_SLABS=1`; off: each is committed on its own, as
+/// before). A copy holds its whole heap while it lives, so the memory held
+/// changes; measured at area changes before it is on. Ported from
+/// `larp-more-better/larp-more-better` `2f3d9c9` (GPL-3.0-or-later).
+fn mirror_slabs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on("VICTORYX_MIRROR_SLABS");
+        if on {
+            tracing::info!("host copies: small mirrored copies placed in shared write-back heaps (VICTORYX_MIRROR_SLABS)");
+        }
+        on
+    })
+}
+
+/// batch B5: since the last [`makers_line`], small mirrored copies (under
+/// [`CARD_LEAST`]) placed in a shared heap and committed on their own.
+static MIRRORED_SMALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// An ask that no registered title buffer holds (`map`, the table as the
 /// lookup read it, is let go first): no copy in the first 64 KiB, else the

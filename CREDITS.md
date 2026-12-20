@@ -199,6 +199,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
     stall observer's title-thread samples and in crash reports (`vx-loader` `title_sample`).
   - One thread at a time makes the host copy of a title buffer, the others waiting for it, as a
     switch (`VICTORYX_ONE_MAKER`), from its `LARP_ONE_MAKER`.
+  - Small host copies of title buffers placed in shared CPU write-back heaps instead of a
+    committed buffer each, as a switch (`VICTORYX_MIRROR_SLABS`), from its `copyslab.rs`, with
+    ReVIve's rule that a range is never placed twice in place of its reuse of zeroed ranges.
 
 ## Pipeline workers from VIctory Bogdy
 

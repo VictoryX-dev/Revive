@@ -35,14 +35,28 @@
 //! while copies still hold it, so its tail can serve smaller concurrent copies.
 //! A drained heap that cannot fit this request is retired before the budget
 //! check, and retired heaps are always dropped outside the mutex.
+//!
+//! **Mirrored copies** (`VICTORYX_MIRROR_SLABS=1`, [`place_wb_l0`]). A small
+//! copy of any other title buffer (under 1 MiB, in the PC's memory) is a
+//! committed CPU-mapped buffer of its own, made on the recording thread
+//! that first binds the buffer; an area change makes hundreds. With the
+//! switch they are placed the same way in heaps of their own, of the very
+//! memory such a buffer was made in (custom, CPU write-back, `L0`), by the
+//! same rule: a range is never placed twice, so a copy starts zeroed, and
+//! each copy holds its heap. A thread of its own (`vx-mirror-slabs`) makes
+//! the next heap once the one placed in now is half full. Ported from
+//! `larp-more-better/larp-more-better` `2f3d9c9` `copyslab.rs` (standing
+//! write-back heaps for small mirrored copies, GPL-3.0-or-later), with our
+//! placement rule in place of its reuse of zeroed ranges.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Heap,
+    D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_L0,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12Heap, ID3D12Resource,
 };
 
 /// The bytes of a heap.
@@ -373,11 +387,200 @@ fn make(heap_size: u64) -> Option<ID3D12Heap> {
     Some(heap)
 }
 
-/// Since the last call: copies of memory the GPU owns committed on their
-/// own because one more heap would pass the bound ([`may_grow`]) (batch
-/// B5, for the release line of copies made, `crate::shadow::makers_line`).
-pub(crate) fn refusals() -> u64 {
-    COUNTS.refused.swap(0, Relaxed)
+/// Since the last call: copies committed on their own because one more
+/// heap would pass the bound ([`may_grow`]), of memory the GPU owns and,
+/// with `VICTORYX_MIRROR_SLABS`, mirrored copies (batch B5, for the release
+/// line of copies made, `crate::shadow::makers_line`).
+pub(crate) fn refusals() -> [u64; 2] {
+    [&COUNTS, &WB_COUNTS].map(|c| c.refused.swap(0, Relaxed))
+}
+
+// batch B5: heaps of small mirrored copies (module comment, "Mirrored
+// copies").
+
+/// The bytes of a heap of mirrored copies: four of the largest. A copy kept
+/// for long keeps its whole heap (a range is never placed twice), so these
+/// are smaller than [`HEAP`]; `larp-more-better` uses 4 MiB too.
+const WB_HEAP: u64 = 4 << 20;
+/// What the heaps of mirrored copies kept may hold past twice the copies
+/// alive.
+const WB_SLACK: u64 = 16 << 20;
+
+static WB_COUNTS: Counts = Counts::new();
+static WB_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &WB_COUNTS,
+    now: None,
+});
+/// The next heap of mirrored copies, made ahead by `vx-mirror-slabs`
+/// ([`ask_ahead`]); taken by the next placement that needs a heap. It was
+/// zeroed when it was made and nothing was placed in it.
+static WB_READY: Mutex<Option<ID3D12Heap>> = Mutex::new(None);
+/// Since the start: heaps of mirrored copies made, of them made ahead, and
+/// heaps made ahead that a placement took.
+static WB_HEAPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The heaps of mirrored copies: [`Host::shared_buffer`]'s memory exactly
+/// (custom, CPU write-back, the PC's memory, `L0`), so a placed copy is
+/// read and written as the committed one it replaces.
+///
+/// [`Host::shared_buffer`]: crate::host::Host::shared_buffer
+fn wb_properties() -> D3D12_HEAP_PROPERTIES {
+    D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_CUSTOM,
+        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+        ..Default::default()
+    }
+}
+
+/// A buffer of `size` bytes (under [`LARGEST`]) for a small mirrored copy,
+/// placed in a heap of such copies and mapped for good: the buffer, its
+/// mapping, and its place, kept with the copy. Laid out as
+/// [`Host::shared_buffer`] makes one (a row-major buffer that shaders may
+/// write, starting in the common state) in a range never placed before,
+/// so still zeroed; it holds its heap. `None`: commit it as before.
+///
+/// [`Host::shared_buffer`]: crate::host::Host::shared_buffer
+pub(crate) fn place_wb_l0(size: u64) -> Option<(ID3D12Resource, *mut u8, Placed)> {
+    let host = crate::host::host()?;
+    let device = &host.device;
+    let (heap, at, placed, width) = place_in(&WB_SLABS, size, ALIGN, WB_HEAP, WB_SLACK, || {
+        take_ready().or_else(|| make_wb(device))
+    })?;
+    // Past half of the heap placed in now: the next one is made ahead, so
+    // the miss that fills this one finds it made.
+    if at + width > WB_HEAP / 2 {
+        ask_ahead();
+    }
+    let (buffer, data) = placed_wb_buffer(device, &heap, at, width)?;
+    crate::poolheap::hold(&buffer, &heap).then_some((buffer, data, placed))
+}
+
+/// The heap made ahead, if there is one.
+fn take_ready() -> Option<ID3D12Heap> {
+    let heap = WB_READY.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    WB_HEAPS[2].fetch_add(1, Relaxed);
+    Some(heap)
+}
+
+/// A zeroed heap of mirrored copies, counted and named; `None` (said once)
+/// where the device refuses it.
+fn make_wb(device: &ID3D12Device) -> Option<ID3D12Heap> {
+    crate::made::at("heap of mirrored copies", WB_HEAP);
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: WB_HEAP,
+        Properties: wb_properties(),
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let Some(heap) = made.as_ref().ok().and(heap) else {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(error = ?made.err(), "host copies: no heap for small mirrored copies: each is made on its own (said once)")
+        });
+        return None;
+    };
+    crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    crate::residency::set_heap(device, &heap, crate::residency::Priority::Low);
+    crate::host::name(&heap, || "host copies of small title buffers".to_owned());
+    WB_HEAPS[0].fetch_add(1, Relaxed);
+    Some(heap)
+}
+
+/// The placed buffer of `size` bytes at `at` of `heap`, and its mapping.
+fn placed_wb_buffer(device: &ID3D12Device, heap: &ID3D12Heap, at: u64, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: a buffer placed in a live heap, in a range no other resource
+    // was placed in, then mapped.
+    let made = unsafe {
+        device
+            .CreatePlacedResource(heap, at, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+            .and_then(|()| {
+                let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                b.Map(0, None, Some(&mut data))
+            })
+    };
+    match made {
+        Ok(()) => Some((buffer?, data.cast())),
+        Err(error) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(%error, size, "host copies: a small mirrored copy not placed: made on its own (said once)"));
+            None
+        }
+    }
+}
+
+/// Wakes `vx-mirror-slabs` to make the next heap ([`make_ahead`]), unless
+/// it is still at the last one.
+fn ask_ahead() {
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    static WORKER: std::sync::OnceLock<Option<Mutex<SyncSender<()>>>> = std::sync::OnceLock::new();
+    if WB_READY.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return;
+    }
+    let worker = WORKER.get_or_init(|| {
+        let (ask, asked) = sync_channel::<()>(1);
+        std::thread::Builder::new()
+            .name("vx-mirror-slabs".into())
+            .spawn(move || {
+                while asked.recv().is_ok() {
+                    make_ahead();
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(ask))
+    });
+    if let Some(ask) = worker {
+        // Full: the worker has an ask it has not taken yet.
+        let _ = ask.lock().unwrap_or_else(|e| e.into_inner()).try_send(());
+    }
+}
+
+/// On `vx-mirror-slabs`: the next heap of mirrored copies, made if none is
+/// ready, the bound would let a placement make it ([`may_grow`]), and the
+/// PC is not short of memory (`crate::host::host_ram_ok`).
+fn make_ahead() {
+    if WB_READY.lock().unwrap_or_else(|e| e.into_inner()).is_some() || !crate::host::host_ram_ok() {
+        return;
+    }
+    let c = &WB_COUNTS;
+    let pressure = c.kept.load(Relaxed).saturating_add(c.reserved.load(Relaxed));
+    if !may_grow(c.live.load(Relaxed), pressure, 0, WB_HEAP, WB_SLACK) {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let Some(heap) = make_wb(&host.device) else { return };
+    WB_HEAPS[1].fetch_add(1, Relaxed);
+    let mut ready = WB_READY.lock().unwrap_or_else(|e| e.into_inner());
+    if ready.is_none() {
+        *ready = Some(heap);
+    } else {
+        drop(ready);
+        drop(heap);
+    }
+}
+
+/// Of mirrored copies' heaps, since the start: heaps made, of them made
+/// ahead, those made ahead that a placement took; and now, the bytes of
+/// copies placed and alive and of the heaps that hold them.
+pub(crate) fn wb_counts() -> [u64; 5] {
+    let [made, ahead, taken] = WB_HEAPS.each_ref().map(|c| c.load(Relaxed));
+    [made, ahead, taken, WB_COUNTS.live.load(Relaxed), WB_COUNTS.kept.load(Relaxed)]
 }
 
 #[cfg(test)]
@@ -809,7 +1012,7 @@ mod uma_size_tests {
 }
 
 #[cfg(test)]
-mod refusal_tests {
+mod wb_tests {
     use super::*;
 
     /// Copies kept for good past the bound: each one left to be committed
@@ -820,7 +1023,7 @@ mod refusal_tests {
         let slabs = Mutex::new(Slabs::<u32> { counts: c, now: None });
         let (mut held, mut committed, mut heaps) = (Vec::new(), 0u64, 0u32);
         for _ in 0..4_096 {
-            match place_in(&slabs, LARGEST, ALIGN, HEAP, SLACK, || {
+            match place_in(&slabs, LARGEST, ALIGN, WB_HEAP, WB_SLACK, || {
                 heaps += 1;
                 Some(heaps)
             }) {
@@ -832,9 +1035,38 @@ mod refusal_tests {
         // A copy past a full heap with nothing alive and no slack is refused.
         let lone: &'static Counts = Box::leak(Box::default());
         let tight = Mutex::new(Slabs::<u32> { counts: lone, now: None });
-        assert!(place_in(&tight, ALIGN, ALIGN, HEAP, 0, || Some(1)).is_none());
-        assert!(place_in(&tight, ALIGN, ALIGN, HEAP, 0, || unreachable!()).is_none());
+        assert!(place_in(&tight, ALIGN, ALIGN, WB_HEAP, 0, || Some(1)).is_none());
+        assert!(place_in(&tight, ALIGN, ALIGN, WB_HEAP, 0, || unreachable!()).is_none());
         assert_eq!(lone.refused.swap(0, Relaxed), 2);
         assert_eq!(c.refused.load(Relaxed), 0);
+    }
+
+    /// The largest copy fits a heap of mirrored copies four times, and a
+    /// copy is placed in its own range: never twice, so it starts zeroed.
+    #[test]
+    fn mirrored_heaps_hold_four_of_the_largest_in_ranges_never_placed_twice() {
+        const { assert!(4 * LARGEST <= WB_HEAP) };
+        let c: &'static Counts = Box::leak(Box::default());
+        let slabs = Mutex::new(Slabs::<u32> { counts: c, now: None });
+        let mut ranges = Vec::new();
+        for n in 0..64u32 {
+            let (heap, at, placed, width) = place_in(&slabs, ALIGN + 1, ALIGN, WB_HEAP, WB_SLACK, || Some(n)).unwrap();
+            ranges.push((heap, at, at + width));
+            // Let go at once: its range is still not placed again.
+            drop(placed);
+        }
+        ranges.sort();
+        assert!(ranges.windows(2).all(|w| w[0].0 != w[1].0 || w[0].2 <= w[1].1), "{ranges:?}");
+    }
+
+    /// The heaps of mirrored copies are those of the committed buffer they
+    /// replace (`Host::shared_buffer`): custom, CPU write-back, `L0`.
+    #[test]
+    fn mirrored_heaps_are_write_back_l0() {
+        let p = wb_properties();
+        assert_eq!(p.Type, D3D12_HEAP_TYPE_CUSTOM);
+        assert_eq!(p.CPUPageProperty, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK);
+        assert_eq!(p.MemoryPoolPreference, D3D12_MEMORY_POOL_L0);
+        assert_eq!((p.CreationNodeMask, p.VisibleNodeMask), (0, 0));
     }
 }
