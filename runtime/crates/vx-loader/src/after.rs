@@ -138,3 +138,80 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
         call_site(target, old, stub)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+    static SEEN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+    fn record(first: usize, cookie: usize) {
+        SEEN.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((first, cookie));
+    }
+
+    fn reset() {
+        SITES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        UNDER_WAY.with(|calls| calls.borrow_mut().clear());
+        SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    fn push(callee: usize, cookie: usize) -> usize {
+        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+        sites.push(Site {
+            callee,
+            after: record,
+            cookie,
+        });
+        sites.len() - 1
+    }
+
+    #[test]
+    fn enter_records_the_call_and_leave_runs_the_callback_with_rcx_and_cookie() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let site = push(0x1234_5678, 0xCAFE);
+        assert_eq!(enter(site, 0xAAA0, 0x1111), 0x1234_5678);
+        assert_eq!(leave(), 0xAAA0);
+        assert_eq!(
+            *SEEN.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![(0x1111, 0xCAFE)]
+        );
+        assert!(UNDER_WAY.with(|calls| calls.borrow().is_empty()));
+    }
+
+    #[test]
+    fn nested_calls_leave_in_reverse_order() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let outer = push(0xA, 1);
+        let inner = push(0xB, 2);
+        assert_eq!(enter(outer, 10, 100), 0xA);
+        assert_eq!(enter(inner, 20, 200), 0xB);
+        assert_eq!(leave(), 20);
+        assert_eq!(leave(), 10);
+        assert_eq!(
+            *SEEN.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![(200, 2), (100, 1)]
+        );
+        assert!(UNDER_WAY.with(|calls| calls.borrow().is_empty()));
+    }
+
+    #[test]
+    fn call_after_refuses_a_site_whose_old_bytes_do_not_match() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let bytes = [0x90u8, 0x90, 0x90, 0x90, 0x90];
+        let old = [0xE8u8, 0, 0, 0, 0];
+        let target = bytes.as_ptr() as usize;
+        // SAFETY: the target's bytes do not match `old`, so `call_site`
+        // refuses before writing anything to the buffer.
+        let result = unsafe { call_after(target, &old, record, 0) };
+        assert!(matches!(result, Err(DetourError::OtherCode(at)) if at == target));
+        assert!(SEEN.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        // The site was registered before the patch attempt.
+        assert_eq!(SITES.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+    }
+}
