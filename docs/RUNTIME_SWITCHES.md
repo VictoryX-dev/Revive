@@ -48,6 +48,7 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `VICTORYX_PIPELINE_CACHE_DIR` | Puts the compiled pipeline cache in its own folder, e.g. on another drive |
 | `VICTORYX_SHADER_REPLACE` | Folder of compiled replacement shaders; `0` runs every shader as translated (for bisecting) |
 | `VICTORYX_RETIRED_REPLACEMENTS` | On by default: the replacements VODKA retired are left out even when their files are in the folder (their programs run translated); `0` reads them, and with it `VICTORYX_ZERO_GS_RECT` is on again |
+| `VICTORYX_EXACT_OPT` | On by default: the shader translator's exact rewrites (the same bits as without them for every input; fewer non-uniform descriptor indices, shorter clamps and raw view guards); `0` gives the earlier translation byte for byte, for bisecting |
 | `VICTORYX_RT_TLAS_FAST_BUILD` | `trace` (default) builds the per-frame ray-tracing top level for fast tracing; `1` the fast build as before, `0` the title's flags |
 | `VICTORYX_PRIORITY_BOOST` | `keep` (default) keeps Windows' dynamic priority boost though the title turns it off; `0` passes the title's call on |
 | `VICTORYX_BG_TAIL_CORES` | `1` steers background workers onto the last 1-2 cores of a uniform 6-9 core CPU, as before; off by default (they run on every core) |

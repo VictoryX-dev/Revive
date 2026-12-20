@@ -69,7 +69,14 @@ fn err(e: windows::core::Error) -> String {
 impl Host {
     /// The default adapter, or WARP with `VICTORYX_WARP=1`.
     pub fn new() -> Result<Self, String> {
-        let warp = std::env::var("VICTORYX_WARP").is_ok_and(|v| v == "1");
+        Self::on(std::env::var("VICTORYX_WARP").is_ok_and(|v| v == "1"))
+    }
+
+    /// The software adapter (WARP) where `warp`, else the default hardware adapter (refused
+    /// where that is the software one). Why a caller picks WARP itself: a test that runs the
+    /// title's programs on inputs it makes up may read where it should not, which WARP
+    /// reports as an error and a card may answer with a hang and a driver reset.
+    pub fn on(warp: bool) -> Result<Self, String> {
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             // `VICTORYX_D3D12_DEBUG`: the debug layer, whose messages a
@@ -647,6 +654,12 @@ impl Host {
 
 /// A vertex shader that feeds `ps`'s inputs (zeros) and a position.
 pub fn stub_vs(ps: &HostShader) -> Result<HostShader, String> {
+    Ok(stub(false, vertex_outputs_for(ps)?))
+}
+
+/// The outputs a vertex shader gives `ps`: its inputs that a vertex shader writes, and a
+/// position where `ps` reads none.
+fn vertex_outputs_for(ps: &HostShader) -> Result<Vec<SigElement>, String> {
     let inputs = sig(&ps.dxil, FourCC::ISG1)?;
     let mut outputs: Vec<SigElement> = inputs
         .into_iter()
@@ -672,7 +685,92 @@ pub fn stub_vs(ps: &HostShader) -> Result<HostShader, String> {
             half: false,
         });
     }
-    Ok(stub(false, outputs))
+    Ok(outputs)
+}
+
+/// One element of a vertex shader's input as the input layout of [`Host::pipeline_with`]
+/// takes it: elements packed in this order in one vertex buffer, `cols` 32-bit components
+/// each of DXIL component type `comp` (9 float, 4 signed, else unsigned).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VertexElement {
+    pub cols: u8,
+    pub comp: u8,
+    /// The element is the position (`SV_Position`) the vertex shader passes on.
+    pub position: bool,
+}
+
+/// A vertex shader that passes each element of its vertex buffer on as one output: the
+/// inputs of `ps` that a vertex shader writes, and a position where `ps` reads none
+/// (the outputs of [`stub_vs`]), with the layout of the vertex buffer it reads. Unlike
+/// [`stub_vs`]'s zeros, the host draws with whatever positions and attributes it puts in
+/// the buffer: a test that runs a pixel shader over a screen with varied inputs.
+pub fn passthrough_vs(ps: &HostShader) -> Result<(HostShader, Vec<VertexElement>), String> {
+    use super::bitcode::{Attr, Term};
+    let outputs = vertex_outputs_for(ps)?;
+    let mut s = super::shader::Shader::new(false);
+    let b = s.entry;
+    for (id, e) in outputs.iter().enumerate() {
+        for col in 0..e.cols {
+            let (load, store, ty) = if e.comp == 9 {
+                ("loadInput.f32", "storeOutput.f32", s.t.f32)
+            } else {
+                ("loadInput.i32", "storeOutput.i32", s.t.i32)
+            };
+            let at = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col)];
+            let undef = s.m.undef(s.t.i32);
+            let v = s.op(b, load, Attr::ReadNone, ty, 4, &[at[0], at[1], at[2], undef]);
+            s.op(b, store, Attr::NoUnwind, s.t.void, 5, &[at[0], at[1], at[2], v]);
+        }
+    }
+    s.inputs = outputs
+        .iter()
+        .enumerate()
+        .map(|(k, e)| SigElement {
+            name: "ATTR".into(),
+            index: k as u32,
+            kind: 0,
+            comp: e.comp,
+            interp: 0,
+            row: Some(k as u32),
+            col: 0,
+            cols: e.cols,
+            usage: (1 << e.cols) - 1,
+            half: false,
+        })
+        .collect();
+    let layout = outputs
+        .iter()
+        .map(|e| VertexElement { cols: e.cols, comp: e.comp, position: e.kind == 3 })
+        .collect();
+    s.outputs = outputs
+        .into_iter()
+        .map(|mut e| {
+            e.usage = (1 << e.cols) - 1;
+            e
+        })
+        .collect();
+    s.m.terminate(b, Term::Ret);
+    Ok((bare(crate::native::HwStage::Vs, s.finish()), layout))
+}
+
+/// The targets a graphics pipeline of [`Host::pipeline_with`] or
+/// [`Host::mesh_pipeline_with`] has for the pixel shader `ps` (its DXIL): each render
+/// target's index and format, and the depth-stencil format (`UNKNOWN`: none).
+pub fn pixel_targets(ps: &[u8]) -> Result<(Vec<(usize, DXGI_FORMAT)>, DXGI_FORMAT), String> {
+    let outputs = sig(ps, FourCC::OSG1)?;
+    let targets = outputs
+        .iter()
+        .filter(|o| o.kind == 16)
+        .map(|o| (o.row.unwrap_or(0) as usize, target_format(o)))
+        .collect();
+    let depth = if outputs.iter().any(|o| o.kind == 20) {
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+    } else if outputs.iter().any(|o| matches!(o.kind, 17..=19)) {
+        DXGI_FORMAT_D32_FLOAT
+    } else {
+        DXGI_FORMAT_UNKNOWN
+    };
+    Ok((targets, depth))
 }
 
 /// A pixel shader that reads nothing and writes target 0.
@@ -722,13 +820,15 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         })
         .collect();
     s.m.terminate(b, Term::Ret);
+    let stage = if pixel { crate::native::HwStage::Ps } else { crate::native::HwStage::Vs };
+    bare(stage, s.finish())
+}
+
+/// A shader of ours that binds nothing.
+fn bare(stage: crate::native::HwStage, dxil: Vec<u8>) -> HostShader {
     HostShader {
-        stage: if pixel {
-            crate::native::HwStage::Ps
-        } else {
-            crate::native::HwStage::Vs
-        },
-        dxil: s.finish(),
+        stage,
+        dxil,
         user_data: Vec::new(),
         samplers: Vec::new(),
         static_samplers: Vec::new(),

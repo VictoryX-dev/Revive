@@ -70,6 +70,7 @@ use crate::emit::shader::{
 mod amd_branches;
 mod guarded;
 mod pressure;
+mod ranges;
 mod simplify;
 mod wide;
 use amd_branches::{AmdBranches, plain_branches_everywhere};
@@ -902,6 +903,9 @@ impl Module {
             }
         }
         if passes & LOADS != 0 {
+            // Here, after every pass that folds a guard and before the last merge of raw reads:
+            // the reads it frees were merged by neither translation (`ranges.rs`).
+            self.drop_proven_view_bounds();
             if abi_wide_loads() {
                 self.local_heap_values();
             }
@@ -2933,8 +2937,17 @@ impl Module {
                         u64::MAX.checked_shr(bound(x).leading_zeros()).unwrap_or(0)
                     })
                 };
-                let a = possible(a);
-                if a == full { full } else { a | possible(b) }
+                let smeared = {
+                    let a = possible(a);
+                    if a == full { full } else { a | possible(b) }
+                };
+                if self.exact_ranges_now() {
+                    // Unsigned, `a | b = a + b - (a & b)` and `a ^ b <= a | b`: both at most
+                    // `a + b` (`ranges.rs`).
+                    smeared.min(bound(a).saturating_add(bound(b)).min(full))
+                } else {
+                    smeared
+                }
             }
             Op::Bin(Bin::Add, a, b, 0) => bound(a).saturating_add(bound(b)).min(full),
             Op::Bin(Bin::Mul, a, b, 0) => bound(a).saturating_mul(bound(b)).min(full),
@@ -2970,6 +2983,13 @@ impl Module {
                 }
             }
             Op::Phi(ref incoming) if !incoming.is_empty() => {
+                // First: the plain bound below of a counter is its own bound (one deeper) plus
+                // one, which the counter's bound found there makes finite but too large.
+                if self.exact_ranges_now()
+                    && let Some(counted) = self.induction_bound(i, incoming, bits, depth)
+                {
+                    return counted;
+                }
                 let mut max = 0;
                 for &(x, _) in incoming {
                     max = max.max(bound(x));
@@ -2989,6 +3009,11 @@ impl Module {
             }
             Op::Call(f, ref args) => {
                 let name = self.funcs[f as usize].name.as_str();
+                if self.exact_ranges_now()
+                    && let Some(max) = self.call_range(name, args, bits, depth)
+                {
+                    return max.min(full);
+                }
                 if name == "dx.op.legacyF32ToF16"
                     && args.first().and_then(|&o| self.int_k(o)) == Some((32, 130))
                 {
@@ -3251,7 +3276,9 @@ impl Module {
         };
         let mut terms = Vec::new();
         let mut offset = 0u32;
-        self.split_byte_address(at, 6, &mut terms, &mut offset);
+        // A 2 GiB bound is taken off only where the facts prove it idle, which merges reads
+        // exactly: the exact range facts may help (`opt/ranges.rs`).
+        self.with_exact_ranges(|| self.split_byte_address(at, 6, &mut terms, &mut offset));
         terms.sort_unstable();
         if terms.is_empty() && !offset.is_multiple_of(4) {
             return None;
@@ -7868,6 +7895,149 @@ mod finite_tests {
         k.keep(r);
         k.finish();
         assert_eq!(k.shape(k.b), (0, 0, 1), "non-negative finite factors");
+    }
+
+    /// `bitcast(select(c, i32 K1, i32 K2))` with `c` unknown: the float a console program's
+    /// choice of two literals (`s_cselect_b32`, `v_cndmask_b32`) becomes.
+    fn literal_choice(k: &mut F, x: u32, y: u32) -> V {
+        let u = k.unk_i32();
+        let zero = k.m.i32(0);
+        let c = k.m.cmp(k.b, pred::EQ, u, zero);
+        let (kx, ky) = (k.m.i32(x), k.m.i32(y));
+        let s = k.m.select(k.b, c, kx, ky);
+        k.m.cast(k.b, Cast::Bitcast, s, k.f32t)
+    }
+
+    /// With `exact_facts` the f32 facts see each constant of a choice of `i32` literals, by
+    /// the rule for a lone constant; without it, nothing (as before). Negative cases: a
+    /// choice with a zero, a denormal, a NaN, -0 or an infinity among its constants, or a
+    /// value that is not a constant.
+    #[test]
+    fn facts_see_each_constant_of_a_choice_of_literals_with_exact_facts() {
+        let b = |x: f32| x.to_bits();
+        for on in [false, true] {
+            let mut k = fkit();
+            k.m.set_exact_facts(on);
+            let unit = literal_choice(&mut k, b(1.0), b(0.0));
+            let signs = literal_choice(&mut k, b(-1.0), b(1.0));
+            let halves = literal_choice(&mut k, b(0.5), b(2.0));
+            let with_denormal = literal_choice(&mut k, b(1.0), 1);
+            let with_nan = literal_choice(&mut k, b(1.0), 0x7FC0_0000);
+            let with_minus_zero = literal_choice(&mut k, 0x8000_0000, b(1.0));
+            let with_inf = literal_choice(&mut k, b(1.0), b(f32::INFINITY));
+            let u = k.unk_i32();
+            let zero = k.m.i32(0);
+            let c = k.m.cmp(k.b, pred::EQ, u, zero);
+            let one = k.m.i32(b(1.0));
+            let s = k.m.select(k.b, c, one, u);
+            let with_unknown = k.m.cast(k.b, Cast::Bitcast, s, k.f32t);
+
+            let m = &k.m;
+            assert_eq!(m.is_provably_nonneg_f32(unit), on, "{{1, 0}} non-negative");
+            assert_eq!(m.is_provably_finite_f32(unit), on, "{{1, 0}} finite");
+            assert_eq!(m.max_abs_f32(unit), on.then_some(1.0), "{{1, 0}} at most 1");
+            assert!(!m.is_provably_nonzero_finite_f32(unit), "{{1, 0}} has a zero");
+
+            assert_eq!(m.is_provably_nonzero_finite_f32(signs), on, "{{-1, 1}} never ±0");
+            assert!(!m.is_provably_nonneg_f32(signs), "{{-1, 1}} has a negative");
+            assert_eq!(m.max_abs_f32(signs), on.then_some(1.0));
+
+            assert_eq!(m.is_provably_nonzero_finite_f32(halves), on);
+            assert_eq!(m.is_provably_nonneg_f32(halves), on);
+            assert_eq!(m.max_abs_f32(halves), on.then_some(2.0));
+
+            assert!(!m.is_provably_nonzero_finite_f32(with_denormal), "a denormal can flush");
+            assert!(!m.is_provably_nonneg_f32(with_denormal), "a denormal can flush");
+            assert_eq!(m.is_provably_finite_f32(with_denormal), on, "a denormal is finite");
+
+            assert!(!m.is_provably_finite_f32(with_nan) && !m.is_provably_nonneg_f32(with_nan));
+            assert!(!m.is_provably_nonzero_finite_f32(with_nan));
+
+            assert!(!m.is_provably_nonneg_f32(with_minus_zero), "-0 has the sign bit");
+            assert!(!m.is_provably_nonzero_finite_f32(with_minus_zero));
+            assert_eq!(m.is_provably_finite_f32(with_minus_zero), on);
+
+            assert!(!m.is_provably_finite_f32(with_inf) && !m.is_provably_nonzero_finite_f32(with_inf));
+            assert_eq!(m.is_provably_nonneg_f32(with_inf), on, "+Inf is non-negative, as alone");
+
+            assert!(!m.is_provably_finite_f32(with_unknown));
+            assert!(!m.is_provably_nonneg_f32(with_unknown));
+            assert!(!m.is_provably_nonzero_finite_f32(with_unknown));
+        }
+    }
+
+    /// A phi of `i32` literals (a loop's constant start, two paths' constants): each constant,
+    /// with `exact_facts`; a phi with `undef`, or of more than `MAX_K_CHOICES`, is unknown.
+    #[test]
+    fn facts_see_each_constant_of_a_phi_of_literals_with_exact_facts() {
+        for on in [false, true] {
+            let mut k = fkit();
+            k.m.set_exact_facts(on);
+            let entry = k.b;
+            let (l, r, join) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+            let u = k.unk_i32();
+            let zero = k.m.i32(0);
+            let c = k.m.cmp(entry, pred::EQ, u, zero);
+            k.m.terminate(entry, Term::CondBr(c, l, r));
+            k.m.terminate(l, Term::Br(join));
+            k.m.terminate(r, Term::Br(join));
+            let i32t = k.i32t;
+            let phi_of = |k: &mut F, xs: &[u32]| {
+                let p = k.m.phi(join, i32t);
+                let inc = xs.iter().enumerate().map(|(n, &x)| (k.m.i32(x), if n % 2 == 0 { l } else { r })).collect();
+                k.m.set_phi(p, inc);
+                k.m.cast(join, Cast::Bitcast, p, k.f32t)
+            };
+            let two = phi_of(&mut k, &[2.0f32.to_bits(), 0.25f32.to_bits()]);
+            let many = phi_of(&mut k, &[2.0f32.to_bits(); 9]);
+            let p = k.m.phi(join, i32t);
+            let one = k.m.i32(1.0f32.to_bits());
+            let undef = k.m.undef(i32t);
+            k.m.set_phi(p, vec![(one, l), (undef, r)]);
+            let with_undef = k.m.cast(join, Cast::Bitcast, p, k.f32t);
+
+            let m = &k.m;
+            assert_eq!(m.is_provably_nonzero_finite_f32(two), on);
+            assert_eq!(m.is_provably_nonneg_f32(two), on);
+            assert_eq!(m.max_abs_f32(two), on.then_some(2.0));
+            assert!(!m.is_provably_finite_f32(many), "more than MAX_K_CHOICES");
+            assert!(!m.is_provably_finite_f32(with_undef), "undef is any bits");
+            assert!(!m.is_provably_nonneg_f32(with_undef));
+        }
+    }
+
+    /// What the facts are for: `legacy_mul`'s zero tests of a factor that is a choice of
+    /// literals fold as they do for a lone literal, with `exact_facts` only. `{0.5, 2}` is
+    /// never ±0 (its test goes); `{1, 0}` times a non-negative finite value can drop both.
+    #[test]
+    fn legacy_mul_guards_of_a_choice_of_literals_fold_with_exact_facts() {
+        for on in [false, true] {
+            let mut k = fkit();
+            k.m.set_exact_facts(on);
+            let halves = literal_choice(&mut k, 0.5f32.to_bits(), 2.0f32.to_bits());
+            let y = k.unk_f32();
+            let r = k.legacy_mul(halves, y);
+            k.keep(r);
+            k.finish();
+            let want = if on { (1, 1, 1) } else { (1, 2, 1) };
+            assert_eq!(k.shape(k.b), want, "{{0.5, 2}} × y, exact_facts {on}");
+            if on {
+                assert_eq!(k.tested(k.b), Some(y), "only y's test is left");
+            }
+
+            let mut k = fkit();
+            k.m.set_exact_facts(on);
+            let unit = literal_choice(&mut k, 1.0f32.to_bits(), 0);
+            let x = k.unk_i32();
+            let mask = k.m.i32(255);
+            let xm = k.m.bin(k.b, Bin::And, x, mask);
+            let a = k.m.cast(k.b, Cast::UiToFp, xm, k.f32t);
+            let r = k.legacy_mul(unit, a);
+            k.keep(r);
+            k.finish();
+            let want = if on { (0, 0, 1) } else { (1, 2, 1) };
+            assert_eq!(k.shape(k.b), want, "{{1, 0}} × uitofp, exact_facts {on}");
+        }
     }
 
     #[test]

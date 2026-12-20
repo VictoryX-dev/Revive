@@ -16,6 +16,15 @@ thread_local! {
     /// [`Module::listing`] of the last module finished on this thread, after
     /// its clean-up, for tests.
     pub(crate) static LISTING: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Tests: the clean-up without the exact integer range rewrites even with
+    /// `VICTORYX_EXACT_OPT` ([`Module::set_exact_ranges`]), for a test of another rewrite behind
+    /// the switch that compares whole translations with and without it.
+    pub(crate) static TEST_NO_EXACT_RANGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// See [`super::with_undeclared_wave_size`].
+    pub(crate) static UNDECLARED_WAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -1043,6 +1052,13 @@ impl Shader {
         let mut passes = opt_flags & super::bitcode::opt::MODULE;
         let fast_fp = opt_flags & super::bitcode::opt::FAST_FP != 0;
         self.m.set_fast_fp(fast_fp);
+        self.m.set_exact_facts(super::exact_opt() && !fast_fp);
+        // Integer bounds only; no float operation depends on them, so fast-FP or not.
+        #[cfg(test)]
+        let ranges = !TEST_NO_EXACT_RANGES.get();
+        #[cfg(not(test))]
+        let ranges = true;
+        self.m.set_exact_ranges(super::exact_opt() && ranges);
         let strict_outputs: Vec<u32> = self
             .outputs
             .iter()
@@ -1575,7 +1591,7 @@ impl Shader {
                 }
             }
         }
-        if let Some(n) = self.wave_size {
+        if let Some(n) = self.wave_size.filter(|_| !UNDECLARED_WAVE.get()) {
             props.push(i32c(&mut self, 11));
             let n = Some(i32c(&mut self, n));
             props.push(self.m.md_node(vec![n]));
@@ -1696,7 +1712,7 @@ impl Shader {
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
-            wave_size: self.wave_size,
+            wave_size: self.wave_size.filter(|_| !UNDECLARED_WAVE.get()),
             deps: view_id_deps.as_deref(),
         });
         let hash = [0u8; 20];

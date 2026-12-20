@@ -372,6 +372,87 @@ pub fn defer_pixel_discards() -> bool {
     })
 }
 
+thread_local! {
+    /// See [`with_exact_opt`]: this thread's choice over `VICTORYX_EXACT_OPT`, if any.
+    static EXACT_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORYX_EXACT_OPT`: the translator's exact rewrites of the `perf/translator-exact` work
+/// (each one gives the same bits as the translation without it for every input). On unless
+/// the switch is `0` (or `off` / `false`), which leaves every one of them out and gives the
+/// DXIL of the translator before them, byte for byte: the way to tell whether one of them is
+/// at fault, and the baseline the differential GPU test (`tests/gpu_diff.rs`) runs each
+/// rewrite against. Part of the translation: the shader cache keys on it
+/// ([`crate::SWITCHES`], and its value as this host takes it). A thread inside
+/// [`with_exact_opt`] takes that choice instead.
+pub fn exact_opt() -> bool {
+    if let Some(on) = EXACT_OPT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_exact_opt(std::env::var("VICTORYX_EXACT_OPT").ok().as_deref()))
+}
+
+/// Runs `f` with [`exact_opt`] as `on` on this thread, whatever `VICTORYX_EXACT_OPT` says:
+/// so one process translates a program both ways (the differential GPU test), without the
+/// environment, which a process reads once.
+pub fn with_exact_opt<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&EXACT_OPT, Some(on), f)
+}
+
+/// The handles the last translation finished on this thread made of the tables' list words
+/// ([`SLOT_TABLES`]), taken (the next call gives those of the next one): the table's root
+/// parameter, the entry ([`EVERY_ENTRY`]: one the code computes) and the handle's DXIL
+/// resource properties (`(11, 0)`: a raw view, which may also take the word as bytes in the
+/// heap view, [`BYTES_IN_HEAP`]). [`HostShader`] says which entries are taken as a slot alone
+/// ([`HostShader::slot_views`]) but not as what: a host that binds a translation without the
+/// title's descriptors (the differential GPU test) must put a view of that kind at each such
+/// slot, since a view of another kind there is undefined (an RDNA card may fault on it). Not
+/// part of the translation.
+pub fn take_last_heap_kinds() -> Vec<(u8, u32, (u32, u32))> {
+    lower::HEAP_KINDS.take()
+}
+
+/// Runs `f` (translations) with every handle whose view heap slot the program computes from
+/// its data ([`HEAP_PICKED`]) reading slot [`pinned_heap_pick_slot`]`(base, props)` instead:
+/// one slot per kind of view. For a test that runs a translation on made-up inputs only
+/// (the differential GPU test): a slot computed from made-up data may be any of the title's,
+/// and a host can put only one view in each, while the program may take views of several
+/// kinds that way. What the program computes of the slot is then left out; everything else
+/// is translated as without it. Never set by the runtime, so no part of the shader cache's key.
+pub fn with_pinned_heap_picks<R>(base: u32, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&lower::PINNED_PICKS, Some(base), f)
+}
+
+/// Runs `f` (translations) with no `WaveSize` declared in what it makes, the code itself
+/// unchanged. For a test on a device whose waves are of another size only (WARP: 4 lanes),
+/// which refuses a pipeline that declares one: the program then runs, its cross-lane
+/// results those of the device's waves, not the console's. Two translations compared there
+/// differ only where their own code does. Never set by the runtime, so no part of the
+/// shader cache's key.
+pub fn with_undeclared_wave_size<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&shader::UNDECLARED_WAVE, true, f)
+}
+
+/// Slots [`with_pinned_heap_picks`] may pin past its base.
+pub const PINNED_PICK_SPAN: u32 = 64 << 12;
+
+/// The slot a handle with DXIL resource properties `props` reads inside
+/// [`with_pinned_heap_picks`]`(base, ..)`: one for each resource kind (`props.0`'s low byte),
+/// shader view or UAV (bit 12) and channel type and count or structure stride (`props.1`'s
+/// low 12 bits), below `base +` [`PINNED_PICK_SPAN`]. Other bits of `props.0` (coherence)
+/// share the slot: one view serves both.
+pub fn pinned_heap_pick_slot(base: u32, props: (u32, u32)) -> u32 {
+    let kind = (props.0 & 0xff).min(31) | ((props.0 >> 12) & 1) << 5;
+    base + (kind << 12) + (props.1 & 0xfff)
+}
+
+/// `VICTORYX_EXACT_OPT`'s value: on unless it says `0`, `off` or `false`. An unreadable value
+/// keeps the default rather than turning rewrites off by accident.
+fn parse_exact_opt(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+}
+
 /// `VICTORYX_SHADER_OPT`'s explicit bitmask, if set and parseable.
 fn parse_explicit_shader_opt(value: Option<&str>) -> Option<u32> {
     value
@@ -520,6 +601,12 @@ pub struct DirectConstant {
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
 /// its table.
 pub const EVERY_ENTRY: u32 = u32::MAX;
+
+/// The root parameter [`take_last_heap_kinds`] names for a handle whose view heap slot the
+/// program computes from its data (root type `ResourceHeap`), with [`EVERY_ENTRY`]: it may be
+/// any slot of the title's, up to the null slot at their end. No root parameter has this
+/// index (a root signature holds at most 64 parameters).
+pub const HEAP_PICKED: u8 = u8::MAX;
 
 /// The most DWORDs a D3D12 root signature holds.
 pub const ROOT_SIGNATURE_DWORDS: u32 = 64;
@@ -2247,5 +2334,47 @@ mod no_live_quads_tests {
 
         super::lower::TEST_HOST_AMD.set(prev_amd);
         super::lower::TEST_AMD_FAST_FP.set(prev_fp);
+    }
+}
+
+#[cfg(test)]
+mod exact_opt_tests {
+    use super::{exact_opt, parse_exact_opt, with_exact_opt};
+
+    #[test]
+    fn exact_opt_is_on_unless_the_switch_says_off() {
+        for on in [None, Some(""), Some("1"), Some(" 1 "), Some("on"), Some("yes"), Some("2")] {
+            assert!(parse_exact_opt(on), "{on:?}");
+        }
+        for off in [Some("0"), Some(" 0\n"), Some("off"), Some("OFF"), Some("false")] {
+            assert!(!parse_exact_opt(off), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn with_exact_opt_overrides_this_thread_and_restores_it() {
+        let before = exact_opt();
+        assert!(!with_exact_opt(false, exact_opt));
+        assert!(with_exact_opt(true, exact_opt));
+        // Nested: the inner choice wins, the outer one comes back after it.
+        with_exact_opt(false, || {
+            assert!(with_exact_opt(true, exact_opt));
+            assert!(!exact_opt());
+        });
+        assert_eq!(exact_opt(), before);
+        // Restored on unwind too (a pipeline worker catches translation panics).
+        let caught = std::panic::catch_unwind(|| with_exact_opt(!before, || panic!("translation fault")));
+        assert!(caught.is_err());
+        assert_eq!(exact_opt(), before);
+        // Another thread does not see this thread's choice.
+        with_exact_opt(!before, || {
+            let other = std::thread::spawn(exact_opt).join().expect("thread");
+            assert_eq!(other, before);
+        });
+    }
+
+    #[test]
+    fn exact_opt_is_a_keyed_switch() {
+        assert!(crate::SWITCHES.contains(&"VICTORYX_EXACT_OPT"));
     }
 }
