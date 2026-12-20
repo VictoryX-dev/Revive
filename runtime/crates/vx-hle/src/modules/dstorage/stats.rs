@@ -67,6 +67,35 @@ mod off {
     pub(crate) fn refused() {}
 }
 
+#[cfg(all(test, not(feature = "diagnostics")))]
+mod off_tests {
+    use super::off::*;
+    use super::{Phase, Served};
+
+    #[test]
+    fn stubs_pass_through_and_keep_nothing() {
+        let stamp = Stamp::now();
+        assert_eq!(timed(Phase::Read, || 42), 42);
+        started(stamp);
+        status_written(stamp);
+        depth(3);
+        refused();
+        let request = super::super::Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: 16,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 0,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        finished(&request, Served::Plain);
+        finished(&request, Served::Failed);
+    }
+}
 #[cfg(feature = "diagnostics")]
 mod on {
     use std::cell::Cell;
@@ -308,5 +337,222 @@ mod on {
             take(&REFUSED)
         );
         store::report();
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        use super::*;
+
+        /// The two tests that read the global counters must not overlap.
+        static COUNTERS: Mutex<()> = Mutex::new(());
+
+        fn request(options: u64, destination_size: u32) -> Request {
+            Request {
+                options,
+                destination: std::ptr::null_mut(),
+                _page_offset: 0,
+                destination_size,
+                source: std::ptr::null(),
+                offset: 0,
+                source_size: 0,
+                intermediate_size: 0,
+                tag: 0,
+                name: std::ptr::null(),
+            }
+        }
+
+        fn changes(before: &[u64], after: &[u64]) -> Vec<(usize, u64)> {
+            before
+                .iter()
+                .zip(after)
+                .enumerate()
+                .filter(|(_, (b, a))| a != b)
+                .map(|(i, (b, a))| (i, a - b))
+                .collect()
+        }
+
+        type Snapshot = (
+            [u64; KINDS],
+            [u64; KINDS],
+            [u64; SIZES],
+            [u64; 2],
+            [u64; SERVED],
+            [u64; SERVED],
+            u64,
+        );
+
+        fn snapshot() -> Snapshot {
+            (
+                std::array::from_fn(|k| REQUESTS[k].load(Relaxed)),
+                std::array::from_fn(|k| BYTES[k].load(Relaxed)),
+                std::array::from_fn(|k| BY_SIZE[k].load(Relaxed)),
+                SOURCES.each_ref().map(|a| a.load(Relaxed)),
+                std::array::from_fn(|k| SERVED_N[k].load(Relaxed)),
+                std::array::from_fn(|k| SERVED_BYTES[k].load(Relaxed)),
+                FAILED.load(Relaxed),
+            )
+        }
+
+        #[test]
+        fn push_clamps_to_u32_max() {
+            let list = Mutex::new(Vec::new());
+            push(&list, 0);
+            push(&list, 7);
+            push(&list, u128::from(u32::MAX));
+            push(&list, u128::from(u32::MAX) + 1);
+            push(&list, u128::MAX);
+            assert_eq!(*list.lock().unwrap(), [0, 7, u32::MAX, u32::MAX, u32::MAX]);
+        }
+
+        #[test]
+        fn spread_reports_median_percentile_worst_and_drains() {
+            let list = Mutex::new(Vec::new());
+            assert_eq!(spread(&list), "none");
+            push(&list, 500);
+            assert_eq!(spread(&list), "median 0.50 ms, 99% 0.5, worst 0.5 (1)");
+            assert!(list.lock().unwrap().is_empty());
+            push(&list, 30);
+            push(&list, 10);
+            push(&list, 20);
+            assert_eq!(spread(&list), "median 0.02 ms, 99% 0.0, worst 0.0 (3)");
+            assert!(list.lock().unwrap().is_empty());
+            for us in 1..=100 {
+                push(&list, us);
+            }
+            assert_eq!(spread(&list), "median 0.05 ms, 99% 0.1, worst 0.1 (100)");
+            assert!(list.lock().unwrap().is_empty());
+            push(&list, 0);
+            push(&list, 0);
+            assert_eq!(spread(&list), "median 0.00 ms, 99% 0.0, worst 0.0 (2)");
+        }
+
+        #[test]
+        fn mb_is_megabytes() {
+            assert_eq!(mb(0), 0.0);
+            assert_eq!(mb(1_500_000), 1.5);
+            assert_eq!(mb(250_000), 0.25);
+        }
+
+        #[test]
+        fn boundary_charges_the_phase_it_was_in_and_returns_it() {
+            let _ = boundary(None);
+            SPENT.set([0; PHASES]);
+            assert!(boundary(Some(Phase::Read)).is_none());
+            assert_eq!(
+                boundary(Some(Phase::Inflate)).map(|p| p as usize),
+                Some(Phase::Read as usize)
+            );
+            assert_eq!(
+                boundary(None).map(|p| p as usize),
+                Some(Phase::Inflate as usize)
+            );
+            assert!(boundary(None).is_none());
+            assert_eq!(SPENT.get()[2..], [0, 0, 0]);
+            assert!(NOW.get().0.is_none());
+
+            SPENT.set([0; PHASES]);
+            let result = timed(Phase::Write, || {
+                assert_eq!(
+                    boundary(Some(Phase::Store)).map(|p| p as usize),
+                    Some(Phase::Write as usize)
+                );
+                7
+            });
+            assert_eq!(result, 7);
+            assert!(NOW.get().0.is_none());
+            assert!(boundary(None).is_none());
+            assert_eq!(SPENT.get()[..3], [0, 0, 0]);
+            SPENT.set([0; PHASES]);
+        }
+
+        #[test]
+        fn finished_counts_kind_size_source_and_served() {
+            let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+            // Plain, file source: kind 0, size bucket 0, served plain.
+            let b = snapshot();
+            finished(&request(0, 4096), Served::Plain);
+            let a = snapshot();
+            assert_eq!(changes(&b.0, &a.0), [(0, 1)]);
+            assert_eq!(changes(&b.1, &a.1), [(0, 4096)]);
+            assert_eq!(changes(&b.2, &a.2), [(0, 1)]);
+            assert_eq!(changes(&b.3, &a.3), [(0, 1)]);
+            assert_eq!(changes(&b.4, &a.4), [(0, 1)]);
+            assert_eq!(changes(&b.5, &a.5), [(0, 4096)]);
+            assert_eq!(a.6, b.6);
+
+            // Zlib only, memory source: kind 1, size bucket 1, served from the store.
+            let b = snapshot();
+            finished(&request(ZLIB | MEMORY_SOURCE, 16384), Served::Stored);
+            let a = snapshot();
+            assert_eq!(changes(&b.0, &a.0), [(1, 1)]);
+            assert_eq!(changes(&b.1, &a.1), [(1, 16384)]);
+            assert_eq!(changes(&b.2, &a.2), [(1, 1)]);
+            assert_eq!(changes(&b.3, &a.3), [(1, 1)]);
+            assert_eq!(changes(&b.4, &a.4), [(2, 1)]);
+            assert_eq!(changes(&b.5, &a.5), [(2, 16384)]);
+
+            // BCPack of BC5: kind 2 + 5, over 16 MiB bucket, decoded.
+            let b = snapshot();
+            finished(&request(5 << 1, 16_777_217), Served::Decoded);
+            let a = snapshot();
+            assert_eq!(changes(&b.0, &a.0), [(7, 1)]);
+            assert_eq!(changes(&b.1, &a.1), [(7, 16_777_217)]);
+            assert_eq!(changes(&b.2, &a.2), [(7, 1)]);
+            assert_eq!(changes(&b.4, &a.4), [(1, 1)]);
+            assert_eq!(changes(&b.5, &a.5), [(1, 16_777_217)]);
+
+            // Zlib then BCPack of BC15: the last kind, size 0 in bucket 0.
+            let b = snapshot();
+            finished(&request(ZLIB | (15 << 1), 0), Served::Plain);
+            let a = snapshot();
+            assert_eq!(changes(&b.0, &a.0), [(33, 1)]);
+            assert_eq!(changes(&b.1, &a.1), []);
+            assert_eq!(changes(&b.2, &a.2), [(0, 1)]);
+            assert_eq!(changes(&b.4, &a.4), [(0, 1)]);
+
+            // Failed: counted in its kind and FAILED, not in the served tables.
+            let b = snapshot();
+            finished(&request(ZLIB | (3 << 1), 100), Served::Failed);
+            let a = snapshot();
+            assert_eq!(changes(&b.0, &a.0), [(21, 1)]);
+            assert_eq!(changes(&b.1, &a.1), [(21, 100)]);
+            assert_eq!(changes(&b.2, &a.2), [(0, 1)]);
+            assert_eq!(changes(&b.3, &a.3), [(0, 1)]);
+            assert_eq!(changes(&b.4, &a.4), []);
+            assert_eq!(changes(&b.5, &a.5), []);
+            assert_eq!(a.6 - b.6, 1);
+        }
+
+        #[test]
+        fn finished_buckets_destination_sizes_by_doubling_from_4_kib() {
+            let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+            let cases = [
+                (0u32, 0usize),
+                (1, 0),
+                (4096, 0),
+                (4097, 1),
+                (16384, 1),
+                (16385, 2),
+                (65536, 2),
+                (65537, 3),
+                (262_144, 3),
+                (262_145, 4),
+                (1_048_576, 4),
+                (1_048_577, 5),
+                (4_194_304, 5),
+                (4_194_305, 6),
+                (16_777_216, 6),
+                (16_777_217, 7),
+                (u32::MAX, 7),
+            ];
+            for (size, bucket) in cases {
+                let b = snapshot();
+                finished(&request(0, size), Served::Plain);
+                let a = snapshot();
+                assert_eq!(changes(&b.2, &a.2), [(bucket, 1)], "size {size}");
+            }
+        }
     }
 }
