@@ -140,3 +140,92 @@ impl ThunkBlock {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn site(policy: UnimplementedPolicy) -> &'static ImportSite {
+        Box::leak(Box::new(ImportSite {
+            dll: "test.dll".into(),
+            symbol: "TestSymbol".into(),
+            policy,
+            calls: AtomicU64::new(0),
+        }))
+    }
+
+    #[test]
+    fn default_policy_is_trap_and_return_zero_counts_calls() {
+        assert_eq!(UnimplementedPolicy::default(), UnimplementedPolicy::Trap);
+        assert_ne!(UnimplementedPolicy::ReturnZero, UnimplementedPolicy::Trap);
+        let site = site(UnimplementedPolicy::ReturnZero);
+        assert_eq!(unimplemented_import(site), 0);
+        assert_eq!(site.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(unimplemented_import(site), 0);
+        assert_eq!(site.calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn emit_writes_the_stub_bytes_and_advances_by_thunk_size() {
+        let mut block = ThunkBlock::new(2).expect("block");
+        assert_eq!(block.len, 4096);
+        assert_eq!(block.used, 0);
+        let first_site = site(UnimplementedPolicy::ReturnZero);
+        let second_site = site(UnimplementedPolicy::ReturnZero);
+        let first = block.emit(first_site).expect("first stub");
+        let second = block.emit(second_site).expect("second stub");
+        assert_eq!(second, first + THUNK_SIZE);
+        assert_eq!(block.used, 2 * THUNK_SIZE);
+
+        let handler = unimplemented_import as extern "system" fn(&'static ImportSite) -> u64;
+        let handler = handler as *const () as u64;
+        let mut expected = [0xCC_u8; THUNK_SIZE];
+        expected[0..2].copy_from_slice(&[0x48, 0xB9]);
+        expected[2..10].copy_from_slice(&(first_site as *const ImportSite as u64).to_le_bytes());
+        expected[10..12].copy_from_slice(&[0x48, 0xB8]);
+        expected[12..20].copy_from_slice(&handler.to_le_bytes());
+        expected[20..22].copy_from_slice(&[0xFF, 0xE0]);
+        // SAFETY: `first..first+32` was just written by `emit`.
+        let code = unsafe { std::slice::from_raw_parts(first as *const u8, THUNK_SIZE) };
+        assert_eq!(code, &expected);
+
+        let mut expected_second = expected;
+        expected_second[2..10]
+            .copy_from_slice(&(second_site as *const ImportSite as u64).to_le_bytes());
+        // SAFETY: `second..second+32` was just written by `emit`.
+        let code = unsafe { std::slice::from_raw_parts(second as *const u8, THUNK_SIZE) };
+        assert_eq!(code, &expected_second);
+    }
+
+    #[test]
+    fn emit_fills_a_block_and_then_refuses_more() {
+        let mut block = ThunkBlock::new(0).expect("block");
+        assert_eq!(block.len, 4096, "zero still reserves one page");
+        let site = site(UnimplementedPolicy::ReturnZero);
+        let first = block.emit(site).expect("first stub");
+        for i in 1..128usize {
+            let at = block.emit(site).expect("stub fits");
+            assert_eq!(at, first + i * THUNK_SIZE);
+        }
+        assert_eq!(block.used, 4096);
+        let err = block.emit(site).expect_err("full block");
+        assert!(
+            err.to_string().contains("import stub block is full"),
+            "{err}"
+        );
+        assert_eq!(block.used, 4096);
+        let bigger = ThunkBlock::new(200).expect("block");
+        assert_eq!(bigger.len, 8192);
+    }
+
+    #[test]
+    fn seal_keeps_the_stub_bytes_readable() {
+        let mut block = ThunkBlock::new(1).expect("block");
+        let site = site(UnimplementedPolicy::ReturnZero);
+        let at = block.emit(site).expect("stub");
+        block.seal().expect("seal");
+        // SAFETY: the block is leaked and stays mapped read+execute for the process.
+        let first_two = unsafe { std::slice::from_raw_parts(at as *const u8, 2) };
+        assert_eq!(first_two, &[0x48, 0xB9]);
+    }
+}
