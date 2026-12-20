@@ -280,3 +280,121 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
         .retain(|&(reg, v)| !matches!(reg, Reg::S(0 | 1)) || read.contains(&v));
     gone.len()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::{ComputeIo, RootParam, RootType};
+
+    fn param(user_data: u8, sgprs: u32) -> RootParam {
+        RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs,
+            base_register: 0,
+            user_data,
+            slot: user_data,
+        }
+    }
+
+    fn native(stage: HwStage, io: StageIo, layout: Vec<RootParam>) -> NativeProgram {
+        NativeProgram {
+            stage,
+            wave64: false,
+            vgprs: 0,
+            layout,
+            used: Vec::new(),
+            io,
+            code: Vec::new(),
+        }
+    }
+
+    fn cs(user_sgprs: u32) -> StageIo {
+        StageIo::Cs(ComputeIo {
+            rsrc2: user_sgprs << 1,
+            threads: [1, 1, 1],
+        })
+    }
+
+    fn program(inputs: Vec<(Reg, Value)>) -> Program {
+        Program {
+            wave64: false,
+            vgprs: 0,
+            blocks: Vec::new(),
+            inputs,
+        }
+    }
+
+    #[test]
+    fn spilled_needs_a_compute_stage_with_cs_io() {
+        assert!(!is_spilled(&native(
+            HwStage::Ps,
+            StageIo::None,
+            vec![param(16, 1)]
+        )));
+        assert!(!is_spilled(&native(
+            HwStage::Cs,
+            StageIo::None,
+            vec![param(16, 1)]
+        )));
+        assert!(!is_spilled(&native(HwStage::Vs, cs(2), vec![param(16, 1)])));
+        assert!(!is_spilled(&native(HwStage::Cs, cs(2), Vec::new())));
+    }
+
+    #[test]
+    fn spilled_starts_at_index_16_and_needs_two_user_sgprs() {
+        assert_eq!(
+            spilled(&native(HwStage::Cs, cs(2), vec![param(17, 1)])),
+            None
+        );
+        assert_eq!(
+            spilled(&native(
+                HwStage::Cs,
+                cs(2),
+                vec![param(16, 0), param(18, 1)]
+            )),
+            None
+        );
+        assert_eq!(
+            spilled(&native(HwStage::Cs, cs(2), vec![param(0, 1), param(8, 2)])),
+            None
+        );
+        assert_eq!(
+            spilled(&native(HwStage::Cs, cs(1), vec![param(16, 1)])),
+            None
+        );
+        assert_eq!(
+            spilled(&native(HwStage::Cs, cs(2), vec![param(16, 2)])),
+            Some(vec![(16, 2)])
+        );
+        assert_eq!(
+            spilled(&native(
+                HwStage::Cs,
+                cs(2),
+                vec![param(0, 1), param(16, 1), param(19, 2)]
+            )),
+            Some(vec![(16, 1), (19, 2)])
+        );
+    }
+
+    #[test]
+    fn user_data_stays_put_without_eligibility_or_the_pointer() {
+        let mut p = program(Vec::new());
+        assert_eq!(
+            user_data(&mut p, &native(HwStage::Cs, cs(1), vec![param(16, 1)])),
+            0
+        );
+        assert_eq!(
+            user_data(&mut p, &native(HwStage::Cs, cs(2), vec![param(16, 1)])),
+            0
+        );
+
+        let pointer = vec![(Reg::S(0), Value(0)), (Reg::S(1), Value(1))];
+        let mut p = program(pointer.clone());
+        assert_eq!(
+            user_data(&mut p, &native(HwStage::Cs, cs(2), vec![param(16, 1)])),
+            0
+        );
+        assert_eq!(p.inputs, pointer);
+    }
+}
