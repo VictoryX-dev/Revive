@@ -220,6 +220,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - The once-a-minute count of the draw-record pool's fill (`at_pool.rs`), warned from 90 %.
   - The watch on the title's constant heap's free units (`constant_heap.rs`, its watch alone), as
     `VICTORYX_CONSTANT_HEAP_WATCH`.
+  - The vehicle pool's per-object update under its nodes lock for its whole length
+    (`vehicle_pool.rs`, its lock alone), as `VICTORYX_VEHICLE_POOL_LOCK`.
 
 ## Projects larp builds on (as larp credits them)
 

@@ -25,6 +25,7 @@ mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod vehpool;
 mod zeroing;
 mod ziplogs;
 
