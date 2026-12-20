@@ -439,3 +439,231 @@ pub(crate) fn line(frames: f64) {
         top.join("; "),
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BINDS, BUF_FIRST, BUFFER_STAGE, BUFFER_TOTALS, CREATION, MADE_NULL, MISMATCH,
+        MISMATCH_STAGE, MISMATCH_TOTALS, NAMES, NO_ENTRY, OTHER_DESC, PATHS, REASONS, REFUSED,
+        ROOT_TOTALS, STAGE, TOTALS, begin, buffer_why, clear, end, last, line, made, made_null,
+        name, note, path, root_made,
+    };
+    use crate::descriptor::View;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    fn placed_texture() -> View {
+        View::Placed(false, [0; 14], [0; 16])
+    }
+
+    fn placed_buffer() -> View {
+        let mut resource = [0; 14];
+        resource[0] = 1;
+        View::Placed(false, resource, [0; 16])
+    }
+
+    #[test]
+    fn names_and_buffer_why_cover_every_reason() {
+        for why in 0..REASONS {
+            assert_eq!(name(why as u8), NAMES[why], "why {why}");
+        }
+        assert_eq!(name(REASONS as u8), "an unknown reason");
+        assert_eq!(name(u8::MAX), "an unknown reason");
+        for why in 0..BUF_FIRST {
+            assert_eq!(buffer_why(why), 0, "texture reason {why}");
+        }
+        for why in BUF_FIRST..=REASONS as u8 {
+            assert_eq!(buffer_why(why), why, "buffer reason {why}");
+        }
+    }
+
+    #[test]
+    fn made_clear_and_last_track_the_threads_outcome() {
+        clear();
+        assert_eq!(last(), 0);
+        made(NO_ENTRY);
+        assert_eq!(last(), NO_ENTRY);
+        made(CREATION);
+        assert_eq!(last(), CREATION);
+        made(0);
+        assert_eq!(last(), 0);
+    }
+
+    #[test]
+    fn note_ignores_zero_and_non_placed_texture_views() {
+        begin();
+        note(0, 1, 8, &placed_texture());
+        note(NO_ENTRY, 1, 8, &View::Shader(1, None));
+        note(NO_ENTRY, 1, 8, &View::Constant(0x1000, 64));
+        note(NO_ENTRY, 1, 8, &placed_buffer());
+        assert!(STAGE.with_borrow(|s| s.is_empty()));
+        note(REFUSED, 3, 16, &placed_texture());
+        STAGE.with_borrow(|s| {
+            assert_eq!(s.len(), 1);
+            assert_eq!(s[0].why, REFUSED);
+            assert_eq!(s[0].slot, 3);
+            assert_eq!(s[0].offset, 16);
+            assert_eq!(s[0].view, placed_texture());
+        });
+    }
+
+    #[test]
+    fn note_keeps_at_most_64_texture_entries() {
+        begin();
+        let view = placed_texture();
+        for offset in 0..70u32 {
+            note(NO_ENTRY, 1, offset, &view);
+        }
+        STAGE.with_borrow(|s| {
+            assert_eq!(s.len(), 64);
+            assert_eq!(s[63].offset, 63);
+        });
+    }
+
+    #[test]
+    fn note_sends_mismatch_and_buffer_reasons_to_their_own_stage_lists() {
+        begin();
+        let view = placed_texture();
+        note(MISMATCH, 0, 0, &view);
+        note(MISMATCH, 0, 4, &view);
+        note(BUF_FIRST, 0, 0, &view);
+        note(REFUSED, 1, 8, &view);
+        assert_eq!(MISMATCH_STAGE.get(), 2);
+        BUFFER_STAGE.with_borrow(|s| assert_eq!(s.as_slice(), &[BUF_FIRST]));
+        STAGE.with_borrow(|s| {
+            assert_eq!(s.len(), 1);
+            assert_eq!(s[0].why, REFUSED);
+        });
+    }
+
+    #[test]
+    fn report_counts_by_stage_and_line_drains_them() {
+        // No other test in this module touches the shared totals, so start clean.
+        *TOTALS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *BUFFER_TOTALS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *MISMATCH_TOTALS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *ROOT_TOTALS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        BINDS.store(0, Relaxed);
+
+        // Buffer views made null are counted under the current path, clamped.
+        path(u8::MAX);
+        made_null(u8::MAX);
+        made_null(BUF_FIRST);
+        for (why, n) in [(REASONS - 1, 1), (usize::from(BUF_FIRST), 1)] {
+            assert_eq!(MADE_NULL[PATHS - 1][why].load(Relaxed), n, "why {why}");
+        }
+
+        // A root view made null is counted only for a buffer reason.
+        clear();
+        made(NO_ENTRY);
+        root_made("stage", "hash");
+        assert!(
+            ROOT_TOTALS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        );
+        clear();
+        made(BUF_FIRST);
+        root_made("stage", "hash");
+        {
+            let t = ROOT_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+            let m = t.as_ref().expect("root totals");
+            assert_eq!(m["stage hash"][usize::from(BUF_FIRST)], 1);
+            assert_eq!(m["stage hash"].iter().sum::<u64>(), 1);
+        }
+
+        // Stage bind 1: three texture reasons, one buffer reason, two mismatches.
+        let view = placed_texture();
+        begin();
+        note(NO_ENTRY, 1, 8, &view);
+        note(REFUSED, 2, 16, &view);
+        note(OTHER_DESC, 0, 0, &view);
+        note(BUF_FIRST, 0, 0, &view);
+        note(MISMATCH, 0, 0, &view);
+        note(MISMATCH, 0, 0, &view);
+        end("stage", "hash");
+        assert_eq!(BINDS.load(Relaxed), 1);
+        {
+            let mut t = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+            let t = t.as_mut().expect("texture totals");
+            assert_eq!(t.entries[usize::from(NO_ENTRY)], 1);
+            assert_eq!(t.entries[usize::from(REFUSED)], 1);
+            assert_eq!(t.entries[usize::from(OTHER_DESC)], 1);
+            assert_eq!(t.binds[usize::from(NO_ENTRY)], 1);
+            assert_eq!(t.binds[usize::from(REFUSED)], 1);
+            assert_eq!(t.binds[usize::from(OTHER_DESC)], 1);
+            assert_eq!(t.binds[usize::from(BUF_FIRST)], 0);
+            let p = &t.programs["stage hash"];
+            assert_eq!(p[usize::from(NO_ENTRY)], 1);
+            assert_eq!(p[usize::from(REFUSED)], 1);
+            assert_eq!(p[usize::from(OTHER_DESC)], 1);
+            assert_eq!(t.logged, 3);
+            assert_eq!(t.logged_by["stage hash"], 3);
+        }
+        {
+            let mut t = BUFFER_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+            let t = t.as_mut().expect("buffer totals");
+            assert_eq!(t.entries[usize::from(BUF_FIRST)], 1);
+            assert_eq!(t.binds[usize::from(BUF_FIRST)], 1);
+            assert_eq!(t.programs["stage hash"][usize::from(BUF_FIRST)], 1);
+        }
+        {
+            let t = MISMATCH_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(t.as_ref().expect("mismatch totals")["stage hash"], 2);
+        }
+
+        // Stage bind 2: five entries of one reason, only three logged per program.
+        begin();
+        for offset in 0..5u32 {
+            note(NO_ENTRY, 1, offset, &view);
+        }
+        end("stage2", "hash2");
+        {
+            let mut t = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+            let t = t.as_mut().expect("texture totals");
+            assert_eq!(t.entries[usize::from(NO_ENTRY)], 6);
+            assert_eq!(t.binds[usize::from(NO_ENTRY)], 2);
+            assert_eq!(t.programs["stage2 hash2"][usize::from(NO_ENTRY)], 5);
+            assert_eq!(t.logged, 6);
+            assert_eq!(t.logged_by["stage2 hash2"], 3);
+        }
+
+        // The line drains the per-interval counters; the logged counts stay.
+        line(1.0);
+        assert_eq!(BINDS.load(Relaxed), 0);
+        {
+            let mut t = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+            let t = t.as_mut().expect("texture totals");
+            assert!(t.entries.iter().all(|&n| n == 0));
+            assert!(t.binds.iter().all(|&n| n == 0));
+            assert!(t.programs.is_empty());
+            assert_eq!(t.logged, 6);
+        }
+        {
+            let mut t = BUFFER_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+            let t = t.as_mut().expect("buffer totals");
+            assert!(t.entries.iter().all(|&n| n == 0));
+            assert!(t.binds.iter().all(|&n| n == 0));
+            assert!(t.programs.is_empty());
+        }
+        assert!(
+            MISMATCH_TOTALS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|m| m.is_empty())
+        );
+        assert!(
+            ROOT_TOTALS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|m| m.is_empty())
+        );
+        assert!(
+            MADE_NULL
+                .iter()
+                .all(|row| row.iter().all(|n| n.load(Relaxed) == 0))
+        );
+    }
+}
