@@ -772,6 +772,12 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Whether a draw's translation may wait for a pipeline compile now
+/// (`make::asked_unmade`): the prefix send stays back then.
+pub(crate) fn asked_unmade() -> bool {
+    make::asked_unmade()
+}
+
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.

@@ -569,20 +569,126 @@ fn steal_smallest() -> bool {
     *ENABLED.get_or_init(|| default_on_flag(std::env::var("VICTORYX_THIN_STEAL_SMALLEST").ok().as_deref()))
 }
 
-/// `VICTORYX_THIN_PREFIX_SEND` (off by default): the lists of a submission
-/// ahead of its first cut at a memory wait go to the card as soon as they are
-/// translated, while the lists at and behind the cut still are (with
-/// `VICTORYX_READBACKS_WHOLE`, only once the cut list is translated and has
-/// host lists). The order of sends and signals is that of the whole
+/// `VICTORYX_THIN_PREFIX_SEND` (off by default, `1` on): the lists of a
+/// submission ahead of its first cut at a memory wait go to the card as soon
+/// as they are translated, while the lists at and behind the cut still are
+/// (with `VICTORYX_READBACKS_WHOLE`, only once the cut list is translated and
+/// has host lists). The order of sends and signals is that of the whole
 /// submission: the title queue's guest order is held from that send until the
-/// rest is queued. Off by default: that guest order is held while the
-/// submission waits for translation, and a hang through a title thread that
-/// both holds a table rewrite and signals the same queue is not ruled out.
-/// Ported from `skuza-oss/vodka` (`list/thin.rs`, `queue.rs`,
-/// GPL-3.0-or-later).
+/// rest is on the queue's line.
+///
+/// That guest order is held while the submission waits for translation,
+/// which waits for no table write lock: a prefix goes only through the
+/// [`Gate`] ([`try_open`]), which it passes only while no global table
+/// rewrite is under way, and a rewrite takes its first table lock only once
+/// every submission whose prefix went has its rest translated
+/// ([`Rewriting::begin`]). The prefix is never waited for: the gate and the
+/// queue's guest order are only tried, and on a refusal the submission goes
+/// as it does with the switch off. So no title thread inside a rewrite can
+/// keep a submission holding the guest order from finishing, and no wait of
+/// a title thread on that guest order or the gate waits for a title thread.
+/// Nor does a prefix go while a pipeline asked for is being made
+/// (`crate::pipeline::asked_unmade`): the rest's translation could wait for
+/// that compile with the gate open.
+///
+/// Off by default: while on, the title queue's signals, waits and presents
+/// take its guest order, and a rewrite may wait at the gate; on until an A/B
+/// shows the gain outweighs those waits (the frame line's gate waits, the
+/// frame waits' signal, wait and present times). Ported from
+/// `skuza-oss/vodka` (`list/thin.rs`, `queue.rs`, GPL-3.0-or-later); the gate
+/// is ours.
 pub(crate) fn prefix_send() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| default_off_flag(std::env::var("VICTORYX_THIN_PREFIX_SEND").ok().as_deref()))
+}
+
+/// Between submissions whose prefix went to the card ahead of their rest
+/// ([`prefix_send`]) and global table rewrites ([`Rewriting`]): either a
+/// prefix's submission is open, or a rewrite holds table locks, never both.
+/// A rewrite registers first (from then on no prefix opens), then waits for
+/// the open submissions to have their rests translated; a prefix never
+/// waits here.
+pub(crate) struct Gate {
+    state: std::sync::Mutex<GateState>,
+    /// The last open submission closed.
+    closed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    /// Submissions whose prefix went and whose rest is not queued yet.
+    open: usize,
+    /// Rewrites registered (waiting for `open` to reach 0, or under way).
+    rewriting: usize,
+}
+
+/// A submission whose prefix went, until its rest is translated (dropped).
+pub(crate) struct Open(&'static Gate);
+
+impl Gate {
+    pub(crate) const fn new() -> Self {
+        Gate { state: std::sync::Mutex::new(GateState { open: 0, rewriting: 0 }), closed: std::sync::Condvar::new() }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// An open submission, unless a rewrite is registered. Never waits
+    /// (beyond the gate's own lock, held for a moment only).
+    pub(crate) fn try_open(&'static self) -> Option<Open> {
+        let mut state = self.state();
+        if state.rewriting > 0 {
+            return None;
+        }
+        state.open += 1;
+        Some(Open(self))
+    }
+
+    /// A rewrite registers, then waits until no submission is open: the
+    /// time it waited, if it did.
+    fn rewrite_enter(&self) -> Option<std::time::Duration> {
+        let mut state = self.state();
+        state.rewriting += 1;
+        if state.open == 0 {
+            return None;
+        }
+        let began = std::time::Instant::now();
+        let state = self.closed.wait_while(state, |s| s.open > 0).unwrap_or_else(|e| e.into_inner());
+        drop(state);
+        Some(began.elapsed())
+    }
+
+    /// A rewrite has let its table locks go.
+    fn rewrite_leave(&self) {
+        let mut state = self.state();
+        state.rewriting = state.rewriting.saturating_sub(1);
+    }
+
+    #[cfg(test)]
+    fn counts(&self) -> (usize, usize) {
+        let state = self.state();
+        (state.open, state.rewriting)
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.open = state.open.saturating_sub(1);
+        if state.open == 0 {
+            self.0.closed.notify_all();
+        }
+    }
+}
+
+/// The gate of the prefix send and the rewrites ([`Gate`]).
+static GATE: Gate = Gate::new();
+
+/// A submission whose prefix may go now ([`Gate::try_open`]); held until its
+/// rest is translated.
+pub(crate) fn try_open() -> Option<Open> {
+    GATE.try_open()
 }
 
 struct Submission;
@@ -2032,6 +2138,9 @@ pub(crate) struct Rewriting {
     _thread: std::marker::PhantomData<*const ()>,
     /// Dropped once the locks are ([`Drop::drop`] runs before the fields').
     _raised: Option<Raised>,
+    /// The gate it passed ([`Gate::rewrite_enter`]) with the prefix send on,
+    /// left once the locks are.
+    gated: Option<&'static Gate>,
 }
 
 /// This thread of the title's at the highest normal priority
@@ -2073,8 +2182,23 @@ impl Drop for Raised {
 
 impl Rewriting {
     fn begin() -> Self {
+        Self::begin_at(prefix_send().then_some(&GATE))
+    }
+
+    /// With `gate` (the prefix send on): through it first, holding no table
+    /// lock yet ([`table_writing`] takes them only once `REWRITING` is set),
+    /// so that no submission waiting for translation with the guest order
+    /// held ever waits for this rewrite.
+    fn begin_at(gate: Option<&'static Gate>) -> Self {
+        if let Some(gate) = gate
+            && let Some(waited) = gate.rewrite_enter()
+        {
+            crate::submitcpu::prefix(crate::submitcpu::Prefix::GateWaits, 1);
+            crate::submitcpu::prefix(crate::submitcpu::Prefix::GateWaitUs, waited.as_micros() as u64);
+            crate::submitcpu::prefix(crate::submitcpu::Prefix::GateWaitMaxUs, waited.as_micros() as u64);
+        }
         REWRITING.set(true);
-        Rewriting { _thread: std::marker::PhantomData, _raised: Raised::begin() }
+        Rewriting { _thread: std::marker::PhantomData, _raised: Raised::begin(), gated: gate }
     }
 }
 
@@ -2083,6 +2207,10 @@ impl Drop for Rewriting {
         REWRITING.set(false);
         LOCKED.set(0);
         HELD.with_borrow_mut(Vec::clear);
+        // Every table lock is let go: prefixes may open again.
+        if let Some(gate) = self.gated {
+            gate.rewrite_leave();
+        }
     }
 }
 
@@ -3314,6 +3442,131 @@ mod table_lock_tests {
         assert!(!free(6) && !free(9));
         drop(rewrite);
         assert!(free(6) && free(9) && !rewriting());
+    }
+
+    /// A gate of the test's own, so no other test's rewrite meets it.
+    fn own_gate() -> &'static Gate {
+        Box::leak(Box::new(Gate::new()))
+    }
+
+    /// Waits up to 5 s for `f`.
+    fn until(f: impl Fn() -> bool) -> bool {
+        let began = std::time::Instant::now();
+        while began.elapsed() < std::time::Duration::from_secs(5) {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        f()
+    }
+
+    #[test]
+    fn gate_refuses_open_while_a_rewrite_is_registered() {
+        let gate = own_gate();
+        assert_eq!(gate.rewrite_enter(), None, "nothing open: no wait");
+        assert!(gate.try_open().is_none());
+        gate.rewrite_leave();
+        let open = gate.try_open().expect("no rewrite: open");
+        assert_eq!(gate.counts(), (1, 0));
+        drop(open);
+        assert_eq!(gate.counts(), (0, 0));
+    }
+
+    #[test]
+    fn rewrite_waits_for_open_batches_and_new_opens_fail_meanwhile() {
+        let gate = own_gate();
+        let open = gate.try_open().expect("open");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rewrite = std::thread::spawn(move || {
+            let waited = gate.rewrite_enter();
+            tx.send(waited.is_some()).unwrap();
+            gate.rewrite_leave();
+        });
+        assert!(until(|| gate.counts() == (1, 1)), "the rewrite registers");
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "it waits for the open one");
+        assert!(gate.try_open().is_none(), "no new one opens while it waits");
+        drop(open);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true), "the close lets it in");
+        rewrite.join().unwrap();
+        assert_eq!(gate.counts(), (0, 0));
+        assert!(gate.try_open().is_some());
+    }
+
+    #[test]
+    fn no_table_write_lock_while_a_batch_is_open() {
+        const TABLE: usize = 41;
+        let gate = own_gate();
+        let open = gate.try_open().expect("open");
+        let (locked_tx, locked) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let rewrite = std::thread::spawn(move || {
+            let rewriting = Rewriting::begin_at(Some(gate));
+            table_writing(TABLE as u32);
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            drop(rewriting);
+        });
+        assert!(until(|| gate.counts() == (1, 1)), "the rewrite registers");
+        assert!(locked.recv_timeout(std::time::Duration::from_millis(100)).is_err());
+        assert!(free(TABLE), "no write lock while a submission is open");
+        drop(open);
+        assert!(locked.recv_timeout(std::time::Duration::from_secs(5)).is_ok());
+        assert!(!free(TABLE), "taken once it closed");
+        release.send(()).unwrap();
+        rewrite.join().unwrap();
+        assert!(free(TABLE));
+        assert_eq!(gate.counts(), (0, 0));
+    }
+
+    /// The hang the gate rules out, in a model: A (a submission whose prefix
+    /// went) holds the queue's guest order and translates a draw reading
+    /// table 42; B (a title thread in a rewrite) writes table 42, then calls
+    /// the same queue. Without the gate B would hold the table while waiting
+    /// for the guest order, and A the guest order while waiting for the table.
+    #[test]
+    fn prefix_send_then_rewrite_then_signal_completes() {
+        const TABLE: usize = 42;
+        let gate = own_gate();
+        let order: &'static std::sync::Mutex<()> = Box::leak(Box::new(std::sync::Mutex::new(())));
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let (ready_tx, ready) = std::sync::mpsc::channel();
+        let b_done = done_tx.clone();
+        // (Neither is joined: a hang must fail the test, not stop it.)
+        std::thread::spawn(move || {
+            // A first: its prefix went.
+            let open = gate.try_open().expect("open");
+            let held = order.try_lock().expect("the guest order is free");
+            ready_tx.send(()).unwrap();
+            // The rest is translated once B is in the rewrite (registered).
+            assert!(until(|| gate.counts().1 == 1));
+            let read = LOCKS[TABLE][0].0.read().unwrap_or_else(|e| e.into_inner());
+            drop(read);
+            // The rest is translated: the gate goes, the guest order stays
+            // until the rest is queued. B takes its table meanwhile: it no
+            // longer waits for the queueing.
+            drop(open);
+            assert!(until(|| !free(TABLE)), "the rewrite goes once the rest is translated");
+            done_tx.send("submission").unwrap();
+            // The rest is queued.
+            drop(held);
+        });
+        ready.recv_timeout(std::time::Duration::from_secs(5)).expect("A is open");
+        std::thread::spawn(move || {
+            let rewriting = Rewriting::begin_at(Some(gate));
+            table_writing(TABLE as u32);
+            // Signals the queue: the guest order.
+            let signal = order.lock().unwrap_or_else(|e| e.into_inner());
+            drop(signal);
+            drop(rewriting);
+            b_done.send("rewrite").unwrap();
+        });
+        let mut finished = Vec::new();
+        for _ in 0..2 {
+            finished.push(done.recv_timeout(std::time::Duration::from_secs(5)).expect("both finish"));
+        }
+        assert_eq!(finished, ["submission", "rewrite"]);
+        assert!(free(TABLE));
     }
 
     /// Fat-LTO release micro-benchmark measuring sharded persistent-table read

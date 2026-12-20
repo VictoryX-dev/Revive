@@ -13,7 +13,8 @@
 //! zeroing done by a clear and by a copy.
 //!
 //! Every switch is read once. `VICTORYX_THIN_EMPTY_ELIDE`,
-//! `VICTORYX_MERGE_PRELUDES`, `VICTORYX_QUERY_CHUNK_POOL` and the card's
+//! `VICTORYX_MERGE_PRELUDES`, `VICTORYX_FOLD_PRELUDES`,
+//! `VICTORYX_GROUP_MARK_REUSE`, `VICTORYX_QUERY_CHUNK_POOL` and the card's
 //! clock without its own signal per title submission
 //! (`VICTORYX_CARD_CLOCK_OWN_FENCES=0`, `VICTORYX_CARD_CLOCK=auto`) are on
 //! by default after a review of what each changes (fewer lists and calls,
@@ -185,6 +186,34 @@ pub(crate) fn merge_preludes() -> bool {
     read_once(&ON, "VICTORYX_MERGE_PRELUDES", true)
 }
 
+/// `VICTORYX_FOLD_PRELUDES`: the work of the lists of ours ahead of title
+/// lists (waits recorded again, fills done on the card) is collected while
+/// title lists are not sent and recorded into one list of ours ahead of the
+/// next title list sent or of a fence group's end, and a title list holding
+/// only title barrier calls folds its barriers into that list where it
+/// shares one (`crate::host::fold`). The same barriers, copies and waits in
+/// the same order, in fewer lists. On by default; `0` as before. Ported from
+/// skuza-oss/vodka (GPL-3.0-or-later), its default path (nothing appended to
+/// a title list).
+pub(crate) fn fold_preludes() -> bool {
+    #[cfg(test)]
+    if let Some(on) = tests::FOLD.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    read_once(&ON, "VICTORYX_FOLD_PRELUDES", true)
+}
+
+/// `VICTORYX_GROUP_MARK_REUSE`: a fence group end of a submission with no
+/// list sent since the last one takes that one's fence value instead of a
+/// signal of its own (the card reaches both at the same point). On by
+/// default; `0` signals each as before. Ported from skuza-oss/vodka
+/// `plan_group_actions` (GPL-3.0-or-later).
+pub(crate) fn group_mark_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    read_once(&ON, "VICTORYX_GROUP_MARK_REUSE", true)
+}
+
 /// `VICTORYX_QUERY_CHUNK_POOL`: the host occlusion query heaps and their
 /// read-back buffers (`crate::query` chunks) go to a shared pool at a host
 /// list's reset and are taken from it, instead of each list keeping its
@@ -249,6 +278,62 @@ pub(crate) fn cut_in_flight() {
     THIN[CUT_IN_FLIGHT].fetch_add(1, Relaxed);
 }
 
+/// `VICTORYX_FOLD_PRELUDES` and `VICTORYX_GROUP_MARK_REUSE`: title lists
+/// folded, lists of ours that took the work of more than one run, fence
+/// group ends that took the last one's value.
+static FOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const FOLDED: usize = 0;
+const SHARED: usize = 1;
+const MARKS_REUSED: usize = 2;
+
+/// A title submission sent with the fold: `folded` title lists not sent
+/// (their barriers in a list of ours), `shared` lists of ours with the work
+/// of more than one run.
+pub(crate) fn folded(folded: usize, shared: usize) {
+    if folded != 0 {
+        FOLD[FOLDED].fetch_add(folded as u64, Relaxed);
+    }
+    if shared != 0 {
+        FOLD[SHARED].fetch_add(shared as u64, Relaxed);
+    }
+}
+
+/// A fence group end took the value of the one before it.
+pub(crate) fn mark_reused() {
+    FOLD[MARKS_REUSED].fetch_add(1, Relaxed);
+}
+
+/// The prefix send (`VICTORYX_THIN_PREFIX_SEND`, `crate::queue` `ThinBatch`):
+/// prefixes sent; refused because a global table rewrite was under way
+/// (or on the thread itself), because another call held the title queue,
+/// because the queue held work; rewrites that waited at the gate for a
+/// submission whose prefix went, and their microseconds; refused because a
+/// pipeline asked for was still being made; the longest gate wait
+/// (microseconds, the most over the line's frames, not a sum).
+static PREFIX: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// What [`prefix`] counts.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum Prefix {
+    Sent = 0,
+    Rewriting = 1,
+    QueueBusy = 2,
+    QueueHeld = 3,
+    GateWaits = 4,
+    GateWaitUs = 5,
+    PipelinePending = 6,
+    GateWaitMaxUs = 7,
+}
+
+/// Counts `n` of `what` for the frame line ([`Prefix::GateWaitMaxUs`]: keeps
+/// the most `n` seen).
+pub(crate) fn prefix(what: Prefix, n: u64) {
+    match what {
+        Prefix::GateWaitMaxUs => PREFIX[what as usize].fetch_max(n, Relaxed),
+        _ => PREFIX[what as usize].fetch_add(n, Relaxed),
+    };
+}
+
 /// The alias pool's zeroing of textures taken into use after a discard
 /// (`crate::barriers` `zero_textures`): bytes by a render target clear, then
 /// bytes by a copy from a buffer of zeros.
@@ -264,15 +349,20 @@ pub(crate) fn line(frames: f64) {
     let lists = LISTS.each_ref().map(|c| c.swap(0, Relaxed));
     let thin = THIN.each_ref().map(|c| c.swap(0, Relaxed));
     let zeroed = ZEROED.each_ref().map(|c| c.swap(0, Relaxed));
+    let fold = FOLD.each_ref().map(|c| c.swap(0, Relaxed));
+    let prefix = PREFIX.each_ref().map(|c| c.swap(0, Relaxed));
     if lists[SUBMISSIONS] == 0 && thin.iter().all(|&n| n == 0) && zeroed.iter().all(|&n| n == 0) {
         return;
     }
     let per = |n: u64| n as f64 / frames.max(1.0);
-    tracing::debug!(
+    let text = format!(
         "submission CPU per frame: {:.1} submissions of title lists sending {:.1} host lists ({:.1} a submission), of them \
          {:.1} prelude lists and {:.2} copy-back lists; deferred recordings with only state commands {:.1} (of them {:.1} \
          elided), submissions waiting on translations at or behind a cut at a memory wait with lists ahead of it \
-         {:.2}; alias pool zeroed by clears {:.2} MB, by copies {:.2} MB",
+         {:.2}; alias pool zeroed by clears {:.2} MB, by copies {:.2} MB; barrier-only title lists folded {:.1}, \
+         prelude lists shared by runs {:.1}, fence values reused {:.2}; prefixes sent {:.2}, refused for a table \
+         rewrite {:.2}, a busy queue {:.2}, held work {:.2}, a pipeline being made {:.2}; rewrites waiting for a \
+         prefix's submission {:.2} ({:.3} ms, the longest {:.3} ms)",
         per(lists[SUBMISSIONS]),
         per(lists[SENT]),
         lists[SENT] as f64 / (lists[SUBMISSIONS].max(1)) as f64,
@@ -283,7 +373,24 @@ pub(crate) fn line(frames: f64) {
         per(thin[CUT_IN_FLIGHT]),
         per(zeroed[0]) / 1e6,
         per(zeroed[1]) / 1e6,
+        per(fold[FOLDED]),
+        per(fold[SHARED]),
+        per(fold[MARKS_REUSED]),
+        per(prefix[Prefix::Sent as usize]),
+        per(prefix[Prefix::Rewriting as usize]),
+        per(prefix[Prefix::QueueBusy as usize]),
+        per(prefix[Prefix::QueueHeld as usize]),
+        per(prefix[Prefix::PipelinePending as usize]),
+        per(prefix[Prefix::GateWaits as usize]),
+        per(prefix[Prefix::GateWaitUs as usize]) / 1e3,
+        prefix[Prefix::GateWaitMaxUs as usize] as f64 / 1e3,
     );
+    // At info while a switch whose A/B reads it is on.
+    if fold_preludes() || group_mark_reuse() || crate::list::thin_prefix_send() {
+        tracing::info!("{text}");
+    } else {
+        tracing::debug!("{text}");
+    }
 }
 
 #[cfg(test)]
@@ -295,6 +402,20 @@ pub(crate) mod tests {
         pub(crate) static BUDGET_AT_CLOSE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         /// A test's own value of [`thin_empty_elide`] on its thread.
         pub(crate) static EMPTY_ELIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        /// A test's own value of [`fold_preludes`] on its thread.
+        pub(crate) static FOLD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Runs `f` with [`fold_preludes`] as `on` on this thread.
+    pub(crate) fn with_fold_preludes<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FOLD.with(|c| c.set(self.0));
+            }
+        }
+        let _restore = Restore(FOLD.with(|c| c.replace(Some(on))));
+        f()
     }
 
     /// Runs `f` with [`thin_empty_elide`] as `on` on this thread.

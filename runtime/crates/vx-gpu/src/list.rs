@@ -3498,7 +3498,7 @@ pub(crate) fn thin_submitted_prefix(lists: &[This], send: impl FnOnce(&[This])) 
     thin::submitted_prefix(lists, send)
 }
 
-/// `VICTORYX_THIN_PREFIX_SEND` (off by default).
+/// `VICTORYX_THIN_PREFIX_SEND` (off by default; `1` on).
 pub(crate) fn thin_prefix_send() -> bool {
     thin::prefix_send()
 }
@@ -3524,6 +3524,17 @@ pub(crate) fn table_reading(i: u32) -> Option<impl Sized> {
 pub(crate) fn tables_rewriting() -> bool {
     thin::rewriting()
 }
+
+/// A submission whose prefix may go to the card now
+/// (`VICTORYX_THIN_PREFIX_SEND`): none while a global table rewrite is under
+/// way. Held until its rest is translated.
+pub(crate) fn thin_prefix_open() -> Option<ThinOpen> {
+    thin::try_open()
+}
+
+/// A submission whose prefix went, until its rest is translated
+/// ([`thin_prefix_open`]).
+pub(crate) use thin::Open as ThinOpen;
 
 /// Persistent table `i` is about to be written (`crate::tablefill`).
 pub(crate) fn table_writing(i: u32) {
