@@ -173,7 +173,8 @@ pub(crate) fn report(frames: f64) {
          not castable: no host answer {}, creation failed {}; cast views made {}; left to the copy: shape {}, not \
          castable {}; per frame: alias copies {:.1}, commands writing a texture and reading its cast view \
          {:.1} (since the start, by program: {}); views of another family refused {}; same-family views given the \
-         texture's format, by pair (texture->view): {}, other pairs {}; title castable lists {}",
+         texture's format, by pair (texture->view): {}, other pairs {}; title castable lists {}; alias copies per frame by \
+         pair (written->read; alike: but for the format; family: one copy family, VICTORYX_ALIAS_DIRECT): {}",
         at(N::Made),
         at(N::Alive),
         at(N::AliveBytes) as f64 / 1e6,
@@ -190,5 +191,6 @@ pub(crate) fn report(frames: f64) {
         if same.is_empty() { "none".into() } else { same.join(", ") },
         at(N::SameFamilyOther),
         at(N::TitleLists),
+        crate::texture::alias_pairs(frames),
     );
 }
