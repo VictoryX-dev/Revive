@@ -2680,10 +2680,48 @@ pub(crate) fn lower_background_thread_priority() -> bool {
 /// Sets the calling worker's own priority: normal, or low background priority
 /// ([`low_background_priority`]). Whether it was set.
 fn set_own_thread_priority(normal: bool) -> bool {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
-    let priority = if normal { THREAD_PRIORITY_NORMAL } else { low_background_priority() };
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL;
+    set_own_thread_priority_to(if normal { THREAD_PRIORITY_NORMAL } else { low_background_priority() })
+}
+
+/// Sets the calling worker's own priority to `priority`. Whether it was set.
+fn set_own_thread_priority_to(priority: i32) -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
     // SAFETY: a plain call on our own thread's pseudo handle.
     unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
+}
+
+/// The priority a worker is raised to while a draw waits for the pipeline
+/// it makes ([`boost_on_pop`], [`boost_maker`]): `VICTORYX_WAIT_BOOST=above`
+/// (or `1`) or `highest` (or `2`) lifts it over the title's own raised
+/// threads, which at normal can still keep it off a processor while the
+/// render thread waits on it; unset, `normal` or anything else: normal, as
+/// before. Only for a waiter: hold-phase work stays at normal
+/// ([`raise_in_hold`]). Read once. Ported from MrEikka/jaxe 22318a8
+/// (GPL-3.0-or-later), its `JAXE_WAIT_BOOST`, jaxe's take on victory-bogdy
+/// V2.4's boost of the threads the title waits for (GPL-3.0-or-later).
+fn wait_boost_priority() -> i32 {
+    static PRIORITY: OnceLock<i32> = OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        let raw = std::env::var("VICTORYX_WAIT_BOOST").ok();
+        let priority = parse_wait_boost(raw.as_deref());
+        if raw.is_some() {
+            tracing::info!(priority, "pipeline worker priority while a draw waits (VICTORYX_WAIT_BOOST)");
+        }
+        priority
+    })
+}
+
+/// [`wait_boost_priority`] from the setting's value.
+fn parse_wait_boost(value: Option<&str>) -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+    };
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("above" | "above_normal" | "1") => THREAD_PRIORITY_ABOVE_NORMAL,
+        Some("highest" | "2") => THREAD_PRIORITY_HIGHEST,
+        _ => THREAD_PRIORITY_NORMAL,
+    }
 }
 
 /// Keeps worker `i`'s thread handle for [`boost_maker`] (on the worker's own thread).
@@ -2834,8 +2872,8 @@ fn boost_maker(p: &Pending) {
             return false;
         }
         let ok = unsafe {
-            use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
-            SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) != 0
+            use windows_sys::Win32::System::Threading::SetThreadPriority;
+            SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, wait_boost_priority()) != 0
         };
         if ok {
             crate::host::clear_background_thread_handle(handle as *mut std::ffi::c_void);
@@ -2932,7 +2970,7 @@ fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
             // start (and unpinned to use all cores), set back after it ([`after_made`]).
             if boost_on_pop(lock, mark, &p, || {
                 crate::host::clear_background_thread();
-                set_own_thread_priority(true)
+                set_own_thread_priority_to(wait_boost_priority())
             }) {
                 BOOSTS.fetch_add(1, Ordering::Relaxed);
             }
@@ -3949,6 +3987,21 @@ mod tests {
         assert!(!parse_raise_in_hold(Some("other")));
         assert!(!parse_raise_in_hold(Some("Below")));
         assert!(!parse_raise_in_hold(None));
+    }
+
+    #[test]
+    fn wait_boost_switch_parses_and_defaults_to_normal() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+        };
+        assert_eq!(parse_wait_boost(None), THREAD_PRIORITY_NORMAL);
+        assert_eq!(parse_wait_boost(Some("")), THREAD_PRIORITY_NORMAL);
+        assert_eq!(parse_wait_boost(Some("normal")), THREAD_PRIORITY_NORMAL);
+        assert_eq!(parse_wait_boost(Some("time_critical")), THREAD_PRIORITY_NORMAL);
+        assert_eq!(parse_wait_boost(Some(" Above ")), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(parse_wait_boost(Some("1")), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(parse_wait_boost(Some("HIGHEST")), THREAD_PRIORITY_HIGHEST);
+        assert_eq!(parse_wait_boost(Some("2")), THREAD_PRIORITY_HIGHEST);
     }
 
     #[test]

@@ -150,6 +150,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Texture upload arenas made by one thread while the others wait, and the next made ahead in
     the background, as a switch (`VICTORYX_UPLOAD_ARENA_AHEAD`); jaxe took this from iPixzl's
     VODKA 0.6.1 streaming work (iPixzl/larp, GPL-3.0-or-later).
+  - The priority of a pipeline worker a draw waits on, as a switch (`VICTORYX_WAIT_BOOST`);
+    jaxe's take on victory-bogdy V2.4's boost of the threads the title waits for.
 
 ## Projects larp builds on (as larp credits them)
 
