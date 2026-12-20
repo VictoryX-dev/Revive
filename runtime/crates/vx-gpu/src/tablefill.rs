@@ -508,3 +508,134 @@ pub(crate) fn report(frames: f64) {
         text(&since(&SEEN, frames))
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout(count: u16, srv: u8, uav: u8, cbv: u8, words: &[u16]) -> Vec<u8> {
+        let mut l = vec![0u8; 24 + words.len() * 4];
+        l[8..10].copy_from_slice(&count.to_le_bytes());
+        l[11] = srv;
+        l[13] = uav;
+        l[15] = cbv;
+        for (i, &k) in words.iter().enumerate() {
+            let at = 24 + i * 4;
+            let word = u32::from(k) << 16 | 0xABCD;
+            l[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        l
+    }
+
+    #[test]
+    fn entries_returns_none_for_no_description_or_no_layout() {
+        let mut out = vec![7u32];
+        assert_eq!(entries(Described::None, &mut out), None);
+        assert_eq!(out, [7]);
+        out.clear();
+        assert_eq!(entries(Described::Transient(0), &mut out), None);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn entries_reads_transient_runs_in_order_with_class_shift() {
+        let l = layout(4, 2, 1, 2, &[3, 0, 2, 1, 3]);
+        let mut out = vec![9u32];
+        assert_eq!(
+            entries(Described::Transient(l.as_ptr() as u64), &mut out),
+            Some(4)
+        );
+        assert_eq!(out, [9, 3, 0, 2 | UAV << 16, 1 | CBV << 16, 3 | CBV << 16]);
+    }
+
+    #[test]
+    fn entries_skips_entries_past_the_table_size() {
+        let l = layout(2, 3, 0, 0, &[2, 1, 0]);
+        let mut out = Vec::new();
+        assert_eq!(
+            entries(Described::Transient(l.as_ptr() as u64), &mut out),
+            Some(2)
+        );
+        assert_eq!(out, [1, 0]);
+        let empty = layout(0, 1, 0, 0, &[0]);
+        let mut out = vec![7u32];
+        assert_eq!(
+            entries(Described::Transient(empty.as_ptr() as u64), &mut out),
+            Some(0)
+        );
+        assert_eq!(out, [7]);
+    }
+
+    #[test]
+    fn filled_and_noted_keep_and_take_one_note_per_thread() {
+        let scratch = [0u8; 32];
+        let l = scratch.as_ptr() as u64;
+        filled(0x1000, 0);
+        assert_eq!(noted(0x1000), None);
+        filled(0x1000, l);
+        assert_eq!(noted(0x1001), None);
+        assert_eq!(noted(0x1000), Some(l));
+        assert_eq!(noted(0x1000), None);
+        filled(0x2000, l);
+        filled(0x3000, l);
+        assert_eq!(noted(0x2000), None);
+        assert_eq!(noted(0x3000), Some(l));
+        assert_eq!(noted(0x3000), None);
+    }
+
+    #[test]
+    fn text_reports_each_count_under_its_label() {
+        let mut v = [0.0f64; COUNTS];
+        v[N::Fills as usize] = 1.0;
+        v[N::BuiltTransient as usize] = 2.0;
+        v[N::BuiltPersistent as usize] = 3.0;
+        v[N::Entries as usize] = 4.0;
+        v[N::Bytes as usize] = 5.0;
+        v[N::ByteViews as usize] = 6.5;
+        v[N::ByteViewsEvery as usize] = 7.5;
+        v[N::Found as usize] = 8.0;
+        v[N::Skipped as usize] = 9.0;
+        v[N::Worked as usize] = 10.0;
+        v[N::WorkedEntries as usize] = 11.0;
+        v[N::Retaken as usize] = 12.0;
+        v[N::Emptied as usize] = 13.0;
+        v[N::Opened as usize] = 14.0;
+        v[N::Copied as usize] = 15.5;
+        v[N::Dropped as usize] = 16.5;
+        v[N::OddLayouts as usize] = 17.5;
+        v[N::Carries as usize] = 18.0;
+        v[N::Carried as usize] = 19.0;
+        v[N::CarriesInPlace as usize] = 20.0;
+        v[N::RootTables as usize] = 21.0;
+        v[N::RootTablesSame as usize] = 22.0;
+        v[N::RootViews as usize] = 23.0;
+        v[N::RootViewsSame as usize] = 24.0;
+        v[N::RootConstants as usize] = 25.0;
+        v[N::RootConstantsSame as usize] = 26.0;
+        #[cfg(feature = "diagnostics")]
+        {
+            v[N::CarryCompared as usize] = 27.0;
+            v[N::CarryDifferent as usize] = 28.0;
+            v[N::CarrySetEnded as usize] = 29.5;
+        }
+        let t = text(&v);
+        for expected in [
+            "1 fills noted; lists built 2 of transient tables, 3 of persistent ones (4 entries, 5 of them views named by their bytes' place in the heap view; 6.5 views made of such bytes for a stage whose program takes the entry as a slot alone, 7.5 of them for a program that takes every entry of the table so);",
+            "binds of a standing list: 8 with nothing owed by the entries their stage reads (9 of them with no entry of the list owed: none read), 10 that made 11 entries readable; 12 standing lists taken again (a staged slot may have moved), 13 with their entries' work owed again (bits emptied), 14 with their buffer objects' entries' work owed again (a write lock on an object opened);",
+            "15.5 lists copied forward into a bind's scratch chunk; 16.5 draws or dispatches dropped for a table nothing described; 17.5 fills whose layout has +10 or +12 set; 18 transient lists built from the list of the fill before at their root slot, 19 entries carried from it, 20 of those lists in its place (no word changed);",
+            "root arguments at a bind, sent and not sent as the host list had them: tables 21 and 22, views 23 and 24, blocks of constants 25 and 26",
+        ] {
+            assert!(t.contains(expected), "missing {expected:?} in {t}");
+        }
+        if cfg!(feature = "diagnostics") {
+            assert!(
+                t.ends_with(
+                    "; check: 27 carried words compared with the word a build finds, 28.000 different, 29.500 more a slot of an ended set of views of per-frame memory"
+                ),
+                "{t}"
+            );
+        } else {
+            assert!(!t.contains("; check:"), "{t}");
+        }
+    }
+}
