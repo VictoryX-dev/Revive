@@ -48,6 +48,11 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 /// The camera counts as live while the title asked for it this recently.
 const LIVE_US: u64 = 100_000;
+/// With `VICTORYX_MOUSE_HITCH_KEEP`: a gap in the title's asking up to this
+/// long (a long frame, a streaming or pipeline hitch) still keeps the camera
+/// live while the mouse moved within [`LIVE_US`]; longer, the title has let
+/// the camera go (a minigame, a cut scene). From skuza-oss/vodka.
+const HITCH_KEEP_US: u64 = 250_000;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
@@ -65,6 +70,8 @@ static CAM_DX: AtomicI32 = AtomicI32::new(0);
 static CAM_DY: AtomicI32 = AtomicI32::new(0);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
+/// When the mouse last moved (µs since [`START`]; 0: never).
+static LAST_MOTION_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
 static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -147,9 +154,41 @@ fn cached_radial_wheel_active() -> bool {
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        if dx != 0 || dy != 0 {
+            // Before the counts: a hand-out that takes them sees a time at
+            // least as recent as theirs.
+            LAST_MOTION_US.store(now_us(), Ordering::Relaxed);
+        }
+        CAM_DX.fetch_add(dx, Ordering::Release);
+        CAM_DY.fetch_add(dy, Ordering::Release);
     }
+}
+
+/// `VICTORYX_MOUSE_HITCH_KEEP` (on unless `0`/`off`/`false`/`no`): the mouse
+/// keeps turning the camera 1:1 through a hitch of up to [`HITCH_KEEP_US`]
+/// while it moves, instead of the turn made during it being dropped (or
+/// given to the emulated right stick) once the title has not asked for the
+/// camera for [`LIVE_US`]. Ported from skuza-oss/vodka (GPL-3.0-or-later,
+/// `LookMotion` in `crates/larp-hle/src/mouselook.rs`).
+static HITCH_KEEP: LazyLock<bool> = LazyLock::new(|| {
+    !matches!(
+        std::env::var("VICTORYX_MOUSE_HITCH_KEEP").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+});
+
+/// Whether the camera is still the mouse's after the title last asked for it
+/// `gap` µs ago, the mouse having last moved `idle` µs ago: within
+/// [`LIVE_US`]; with `hitch_keep`, also within [`HITCH_KEEP_US`] while the
+/// mouse moved within [`LIVE_US`] (a slow frame with the mouse moving).
+fn keeps_motion(gap: u64, idle: u64, hitch_keep: bool) -> bool {
+    gap < LIVE_US || (hitch_keep && gap < HITCH_KEEP_US && idle <= LIVE_US)
+}
+
+/// [`keeps_motion`] now, for the title's last ask at `last` (0: never).
+fn live_since(last: u64, now: u64) -> bool {
+    let idle = now.saturating_sub(LAST_MOTION_US.load(Ordering::Relaxed));
+    last != 0 && keeps_motion(now.saturating_sub(last), idle, *HITCH_KEEP)
 }
 
 /// Drops motion not yet given to the camera (the mouse was let go).
@@ -166,7 +205,7 @@ pub fn camera_live() -> bool {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+    live_since(last, now_us()) && !cached_radial_wheel_active()
 }
 
 /// The motion since the last hand-out; repeated for the second camera that
@@ -182,7 +221,7 @@ fn take_motion(block: usize) -> (i32, i32) {
     }
     let dx = CAM_DX.swap(0, Ordering::AcqRel);
     let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
+    let (dx, dy) = if live_since(last, now) { (dx, dy) } else { (0, 0) };
     *latch = (block, now, dx, dy);
     (dx, dy)
 }
@@ -360,11 +399,15 @@ pub unsafe fn install(base: usize) {
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
-        Ok(()) => tracing::info!(
-            at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
-            radians_per_count = *CAMERA_SENS,
-            "mouse camera: direct 1:1 camera hook installed (VICTORYX_MOUSE_CAMERA=direct)"
-        ),
+        Ok(()) => {
+            tracing::info!(
+                at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+                radians_per_count = *CAMERA_SENS,
+                "mouse camera: direct 1:1 camera hook installed (VICTORYX_MOUSE_CAMERA=direct)"
+            );
+            // The counts reach the look as they come, not at the title's message pump.
+            crate::rawmouse::start();
+        }
         Err(e) => {
             BASE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "mouse camera: hook not placed; the mouse stays on the right stick");
@@ -374,7 +417,25 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{keeps_motion, parse_direct_camera};
+
+    #[test]
+    fn a_hitch_keeps_the_mouse_on_the_camera_while_it_moves() {
+        let ms = |v: u64| v * 1000;
+        // Asked within 100 ms: live either way, moving or not.
+        for keep in [false, true] {
+            assert!(keeps_motion(ms(20), ms(5000), keep));
+            assert!(keeps_motion(ms(99), ms(0), keep));
+        }
+        // A 150 ms frame with the mouse moving: kept only with the switch.
+        assert!(keeps_motion(ms(150), ms(4), true));
+        assert!(!keeps_motion(ms(150), ms(4), false));
+        // The mouse still for longer than 100 ms: the burst is stale.
+        assert!(!keeps_motion(ms(150), ms(101), true));
+        // 250 ms and longer: the title let the camera go (minigame, cut scene).
+        assert!(!keeps_motion(ms(250), ms(0), true));
+        assert!(!keeps_motion(ms(400), ms(0), true));
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {

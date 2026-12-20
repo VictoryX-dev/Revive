@@ -2874,10 +2874,17 @@ pub(crate) fn present(
         if gap {
             // Not averaged in: the step after it is taken as it is.
             p.seed = true;
-        } else {
+        } else if after_step(p.interval, p.step, hitch_reset()).is_some() {
             // Half the last step and half the one before: one long frame does
             // not double the next frame's steps.
             p.interval = next_interval(p.interval, p.step, std::mem::take(&mut p.seed));
+        } else {
+            // A hitch with the gap cut off (`VICTORYX_FG_GAP_CUT=0`): the steps keep
+            // the frame time from before it, and the frame after it is not blended
+            // with the one before it. With the gap cut on, the gap above covers it.
+            tracing::debug!(step_ms = p.step.as_secs_f64() * 1e3, "frame generation: a hitch kept out of the frame time");
+            p.anew = true;
+            p.earlier = None;
         }
     }
     let inputs = take_submitted();
@@ -3440,6 +3447,38 @@ pub(crate) fn before_resize() {
 fn pace_from_made() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORYX_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// A step between the title's presents longer than this is a hitch (a
+/// streaming or pipeline stall, the window let go), not its frame time.
+const HITCH_STEP: Duration = Duration::from_millis(100);
+
+/// `VICTORYX_FG_HITCH_RESET` (on unless `0`/`off`/`false`/`no`): a step over
+/// [`HITCH_STEP`] is kept out of the frame time the generated pictures are
+/// spaced by, and the frame after it starts the generation anew. Before, half
+/// of such a step went into it: after a 150 ms stall at 50 fps the title's
+/// own picture was held back about 43 ms, then 21, then 11 behind its
+/// present, one frame after another. From skuza-oss/vodka (GPL-3.0-or-later,
+/// `Cadence::arrive` in `crates/larp-gpu/src/dlssfg.rs`).
+fn hitch_reset() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORYX_FG_HITCH_RESET").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// The frame time after a present `step` from the last (`interval` before):
+/// half the last step and half the one before, so one long frame does not
+/// double the next frame's steps; `None` with `hitch_reset` for a hitch
+/// (over [`HITCH_STEP`]), whose step is not the title's frame time.
+fn after_step(interval: Duration, step: Duration, hitch_reset: bool) -> Option<Duration> {
+    if hitch_reset && step > HITCH_STEP {
+        return None;
+    }
+    Some((interval + clamp_step(step)) / 2)
 }
 
 /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
@@ -4277,7 +4316,7 @@ mod cadence_tests {
 
 #[cfg(test)]
 mod pacing_tests {
-    use super::{Duration, anchor_wait_cap, clamp_step};
+    use super::{Duration, after_step, anchor_wait_cap, clamp_step};
 
     #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {
@@ -4286,6 +4325,20 @@ mod pacing_tests {
         assert_eq!(clamp_step(Duration::from_micros(66_667)), Duration::from_micros(66_667));
         assert_eq!(clamp_step(Duration::from_millis(120)), Duration::from_millis(120));
         assert_eq!(clamp_step(Duration::from_millis(250)), Duration::from_millis(160));
+    }
+
+    #[test]
+    fn a_hitch_stays_out_of_the_frame_time() {
+        let ms = Duration::from_millis;
+        // Steady 50 fps: averaged as before.
+        assert_eq!(after_step(ms(20), ms(20), true), Some(ms(20)));
+        assert_eq!(after_step(ms(20), ms(24), true), Some(ms(22)));
+        assert_eq!(after_step(ms(20), ms(100), true), Some(ms(60)));
+        // A 150 ms stall: kept out with the switch, half of it in without.
+        assert_eq!(after_step(ms(20), ms(150), true), None);
+        assert_eq!(after_step(ms(20), ms(150), false), Some(ms(85)));
+        // Longer than the clamp: as before without the switch.
+        assert_eq!(after_step(ms(20), ms(400), false), Some(ms(90)));
     }
 
     #[test]
