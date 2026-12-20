@@ -1315,10 +1315,10 @@ fn evented_from_creation(this: This, kind: Creation) {
     let address = r.data() as u64;
     let size = footprint(&r.desc).map_or(0, |f| f.size);
     let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &p)| p)
-        .collect();
+        .read(address)
+        .get(&address)
+        .map(|items| items.as_slice().iter().map(|&(_, p)| p).collect())
+        .unwrap_or_default();
     for p in placed {
         let p = p as This;
         if !within(p, size) {
@@ -1350,8 +1350,8 @@ static TEXTURES: std::sync::LazyLock<parking_lot::RwLock<rustc_hash::FxHashSet<u
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
-static TARGETS_AT: std::sync::LazyLock<parking_lot::RwLock<rustc_hash::FxHashMap<u64, usize>>> =
-    std::sync::LazyLock::new(|| parking_lot::RwLock::new(rustc_hash::FxHashMap::default()));
+static TARGETS_AT: crate::sharded_map::ShardedTable<rustc_hash::FxHashMap<u64, usize>> =
+    crate::sharded_map::ShardedTable::new();
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1384,8 +1384,9 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
         return None;
     }
     // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.read();
-    let other = *targets.get(&(r.data() as u64))? as This;
+    let at_addr = r.data() as u64;
+    let targets = TARGETS_AT.read(at_addr);
+    let other = *targets.get(&at_addr)? as This;
     same_shape(&resource(other).desc, &r.desc).then_some(other)
 }
 
@@ -1442,7 +1443,7 @@ pub(crate) fn cast_at(
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let written = {
         // Under the table's lock: a texture leaves it before it is freed.
-        let targets = TARGETS_AT.read();
+        let targets = TARGETS_AT.read(address);
         let written = *targets.get(&address)? as This;
         let w = &resource(written).desc;
         if !crate::formatviews::pair(w.format, format) {
@@ -2118,7 +2119,7 @@ fn shape_of(
 /// How many textures placed in title memory have a resource of ours
 /// (never released), for the memory lines.
 pub(crate) fn placed_textures() -> u64 {
-    PLACED_TEXTURES.lock().len() as u64
+    PLACED_TEXTURES_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The host GPU's copy of a title resource, if it has one: made now if
@@ -2486,8 +2487,9 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         TEXTURES.write().insert(at);
         if !fills(&desc) {
-            TARGETS_AT.write().insert(resource.data() as u64, at);
-            object_changed(resource.data() as u64);
+            let addr = resource.data() as u64;
+            TARGETS_AT.write(addr).insert(addr, at);
+            object_changed(addr);
         }
     }
     // A buffer at a piece's address (`crate::pieces`) is no title buffer:
@@ -2540,8 +2542,8 @@ impl Drop for Resource {
             TEXTURES.write().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
             if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.write();
                 let at = self.data() as u64;
+                let mut targets = TARGETS_AT.write(at);
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
                     object_changed(at);
@@ -2553,14 +2555,13 @@ impl Drop for Resource {
                 && self.desc.dimension != BUFFER
                 && !self.host.placed.load(std::sync::atomic::Ordering::Relaxed)
             {
-                let mut addressed = ADDRESSED.write();
-                if let Some(objects) = addressed.get_mut(&(at as u64)) {
-                    let this = std::ptr::from_ref::<Resource>(self) as usize;
-                    objects.retain(|&o| o != this);
-                    if objects.is_empty() {
-                        addressed.remove(&(at as u64));
-                        object_changed(at as u64);
-                    }
+                let mut addressed = ADDRESSED.write(at as u64);
+                let empty = addressed.get_mut(&(at as u64)).is_some_and(|objects| {
+                    objects.retain_is_empty(|&o| o != std::ptr::from_ref::<Resource>(self) as usize)
+                });
+                if empty {
+                    addressed.remove(&(at as u64));
+                    object_changed(at as u64);
                 }
             }
         }
@@ -2813,7 +2814,14 @@ pub(crate) extern "system" fn create_at_address(
     if made == S_OK && !this.is_null() && desc.dimension != BUFFER {
         // SAFETY: on success the title's out pointer holds the resource.
         let object = unsafe { out.read() } as usize;
-        ADDRESSED.write().entry(address).or_default().push(object);
+        let mut addressed = ADDRESSED.write(address);
+        match addressed.get_mut(&address) {
+            Some(existing) => existing.push(object),
+            None => {
+                addressed.insert(address, crate::sharded_map::OneOrMany::One(object));
+            }
+        }
+        drop(addressed);
         object_changed(address);
         evented_from_creation(object as This, Creation::Address);
     }
@@ -2870,8 +2878,9 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
 /// Texture objects the title created at an address of its own
 /// ([`create_at_address`]), by address while they live. A texture leaves
 /// the table before it is freed.
-static ADDRESSED: std::sync::LazyLock<parking_lot::RwLock<rustc_hash::FxHashMap<u64, Vec<usize>>>> =
-    std::sync::LazyLock::new(|| parking_lot::RwLock::new(rustc_hash::FxHashMap::default()));
+static ADDRESSED: crate::sharded_map::ShardedTable<
+    rustc_hash::FxHashMap<u64, crate::sharded_map::OneOrMany<usize>>,
+> = crate::sharded_map::ShardedTable::new();
 
 /// A title texture whose memory starts at an address ([`textures_at`]).
 pub(crate) struct AtAddress {
@@ -2899,14 +2908,21 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
     };
     // Kept for the run ([`PLACED_TEXTURES`]).
     let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &r)| r)
-        .collect();
+        .read(address)
+        .get(&address)
+        .map(|items| items.as_slice().iter().map(|&(_, r)| r).collect())
+        .unwrap_or_default();
     let mut found: Vec<AtAddress> = placed.into_iter().map(|r| at(r as This, true)).collect();
     // Under the table's lock: a texture leaves it before it is freed.
-    let addressed = ADDRESSED.read();
-    found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
+    let addressed = ADDRESSED.read(address);
+    found.extend(
+        addressed
+            .get(&address)
+            .map(crate::sharded_map::OneOrMany::as_slice)
+            .into_iter()
+            .flatten()
+            .map(|&r| at(r as This, false)),
+    );
     drop(addressed);
     found.retain(|t| fills(&t.desc));
     found
@@ -2918,11 +2934,11 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
 /// of such memory shows that object's contents, whose events are the
 /// object's (`crate::texevents`).
 pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
-    if TARGETS_AT.read().contains_key(&address) {
+    if TARGETS_AT.read(address).contains_key(&address) {
         return Some(ObjectAt::HostWritten);
     }
     ADDRESSED
-        .read()
+        .read(address)
         .contains_key(&address)
         .then_some(ObjectAt::Created)
 }
@@ -2931,7 +2947,7 @@ pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
 /// at `address`. Makes none, and waits for none being made, which is then
 /// taken for `texture`. Ported from `larpcity/larp#6271` (GPL-3.0-or-later).
 pub(crate) fn written_is(address: u64, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
-    let targets = TARGETS_AT.read();
+    let targets = TARGETS_AT.read(address);
     let Some(&at) = targets.get(&address) else { return false };
     let host = &resource(at as This).host;
     if let Some((copy, _)) = host.made.get() {
@@ -2996,16 +3012,22 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
         }
     }
     {
-        let addressed = ADDRESSED.read();
-        for &o in addressed.get(&address).into_iter().flatten().filter(|&&o| Some(o as This) != viewed) {
+        let addressed = ADDRESSED.read(address);
+        for &o in addressed
+            .get(&address)
+            .map(crate::sharded_map::OneOrMany::as_slice)
+            .into_iter()
+            .flatten()
+            .filter(|&&o| Some(o as This) != viewed)
+        {
             let _ = write!(out, "; object {}", one(o as This));
         }
     }
     let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &p)| p)
-        .collect();
+        .read(address)
+        .get(&address)
+        .map(|items| items.as_slice().iter().map(|&(_, p)| p).collect())
+        .unwrap_or_default();
     for p in placed.into_iter().filter(|&p| Some(p as This) != viewed) {
         let _ = write!(out, "; for placed views {}", one(p as This));
     }
@@ -3110,8 +3132,10 @@ pub(crate) fn placed_host_texture(
 /// address, made the first time a draw reads one.
 /// The resource is kept for the run (views and lists name its address),
 /// and so is its host texture once made.
-static PLACED_TEXTURES: parking_lot::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    parking_lot::Mutex::new(std::collections::BTreeMap::new());
+static PLACED_TEXTURES: crate::sharded_map::ShardedTable<
+    rustc_hash::FxHashMap<u64, crate::sharded_map::OneOrMany<([u32; 14], usize)>>,
+> = crate::sharded_map::ShardedTable::new();
+static PLACED_TEXTURES_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
@@ -3300,14 +3324,24 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// [`texture_at`] from the shared `PLACED_TEXTURES` table (expects
 /// canonicalized `desc` from [`placed_desc_key`]).
 fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let mut map = PLACED_TEXTURES.lock();
-    if let Some(&r) = map.get(&(address, *desc)) {
+    if let Some(r) = PLACED_TEXTURES
+        .read(address)
+        .get(&address)
+        .and_then(|items| items.as_slice().iter().find(|&&(ref k, _)| k == desc).map(|&(_, r)| r))
+    {
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if d.dimension == BUFFER {
         return None;
+    }
+    let mut map = PLACED_TEXTURES.write(address);
+    if let Some(r) = map
+        .get(&address)
+        .and_then(|items| items.as_slice().iter().find(|&&(ref k, _)| k == desc).map(|&(_, r)| r))
+    {
+        return Some(r as This);
     }
     let mut out = std::ptr::null();
     let made = create_at_address(
@@ -3322,7 +3356,14 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
-    map.insert((address, *desc), out as usize);
+    match map.get_mut(&address) {
+        Some(existing) => existing.push((*desc, out as usize)),
+        None => {
+            map.insert(address, crate::sharded_map::OneOrMany::One((*desc, out as usize)));
+        }
+    }
+    PLACED_TEXTURES_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    drop(map);
     crate::texture::placed_in_host_written(address, desc);
     resource(out)
         .host
@@ -3332,8 +3373,9 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
     // that object's events put there: so does this texture's host copy.
     if fills(&d) {
         let covered = ADDRESSED
-            .read()
+            .read(address)
             .get(&address)
+            .map(crate::sharded_map::OneOrMany::as_slice)
             .into_iter()
             .flatten()
             .any(|&o| evented(o as This) && footprint(&resource(o as This).desc).is_some_and(|f| within(out, f.size)));

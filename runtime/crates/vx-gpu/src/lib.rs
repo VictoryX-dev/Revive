@@ -132,6 +132,7 @@ pub mod sharpen;
 mod memory;
 mod shadow;
 mod safecopy;
+mod sharded_map;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
