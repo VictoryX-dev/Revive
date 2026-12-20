@@ -11503,10 +11503,6 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
         }
-        // Textures of the title's events (`crate::texevents`): their copies
-        // ahead of this submission's lists, then the slots the events wrote.
-        crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -11558,8 +11554,14 @@ impl Host {
         }
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
-        // concurrently with sparse/card_before/Touch::of prep work.
+        // concurrently with texture_send/sparse/card_before/Touch::of prep work.
         self.signal_copies();
+        // Textures of the title's events (`crate::texevents`): submitted after
+        // copy-queue uploads + signal_copies() so SDMA transfers overlap with
+        // `texture_send` CPU prep and GPU texture uploads on GRAPHICS
+        // (adapted from `Glypto/Sauce` `5fd1990`, GPL-3.0-or-later).
+        crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        self.texture_send(this_submission);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
