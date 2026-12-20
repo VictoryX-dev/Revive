@@ -2400,6 +2400,41 @@ fn one_program(gpu: &mut Gpu, set: &Settings, path: &Path, failures: &mut Vec<St
     o
 }
 
+/// Translates each program of `VX_DIFF_PROGRAMS` both ways as for an RX 9070 XT and writes
+/// both containers to `VX_DIFF_DUMP`, without making any device (not even WARP's): what a
+/// rewrite changed can be counted (`dxc -dumpbin`) while the card is busy with something else.
+#[test]
+#[ignore]
+fn translate_dump_rdna4() {
+    let Ok(Some(set)) = settings_of_programs() else {
+        eprintln!("translate_dump_rdna4: set VX_DIFF_PROGRAMS");
+        return;
+    };
+    let dir = PathBuf::from(std::env::var_os("VX_DIFF_DUMP").expect("VX_DIFF_DUMP: where to write"));
+    std::fs::create_dir_all(&dir).expect("VX_DIFF_DUMP");
+    set_host_rdna4();
+    for path in &set.programs {
+        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let bytes = std::fs::read(path).expect("program");
+        let mut same = true;
+        let mut dxil = Vec::new();
+        for (side, on) in [("a", set.sides[0]), ("b", set.sides[1])] {
+            match translate(&bytes, on, false).0 {
+                Ok(s) => {
+                    std::fs::write(dir.join(format!("{name}.{side}.dxil")), &s.dxil).expect("write");
+                    dxil.push(s.dxil);
+                }
+                Err(e) => {
+                    eprintln!("{name}: side {side} does not translate: {e}");
+                    same = false;
+                }
+            }
+        }
+        same &= dxil.len() == 2 && dxil[0] == dxil[1];
+        eprintln!("{name}: {}", if same { "same DXIL" } else { "DXIL differs" });
+    }
+}
+
 #[test]
 #[ignore]
 fn gpu_diff_exact_opt() {

@@ -70,6 +70,7 @@ use crate::emit::shader::{
 mod amd_branches;
 mod guarded;
 mod pressure;
+mod ranges;
 mod simplify;
 mod wide;
 use amd_branches::AmdBranches;
@@ -891,6 +892,9 @@ impl Module {
             }
         }
         if passes & LOADS != 0 {
+            // Here, after every pass that folds a guard and before the last merge of raw reads:
+            // the reads it frees were merged by neither translation (`ranges.rs`).
+            self.drop_proven_view_bounds();
             if abi_wide_loads() {
                 self.local_heap_values();
             }
@@ -2786,8 +2790,17 @@ impl Module {
                         u64::MAX.checked_shr(bound(x).leading_zeros()).unwrap_or(0)
                     })
                 };
-                let a = possible(a);
-                if a == full { full } else { a | possible(b) }
+                let smeared = {
+                    let a = possible(a);
+                    if a == full { full } else { a | possible(b) }
+                };
+                if self.exact_ranges_now() {
+                    // Unsigned, `a | b = a + b - (a & b)` and `a ^ b <= a | b`: both at most
+                    // `a + b` (`ranges.rs`).
+                    smeared.min(bound(a).saturating_add(bound(b)).min(full))
+                } else {
+                    smeared
+                }
             }
             Op::Bin(Bin::Add, a, b, 0) => bound(a).saturating_add(bound(b)).min(full),
             Op::Bin(Bin::Mul, a, b, 0) => bound(a).saturating_mul(bound(b)).min(full),
@@ -2823,6 +2836,13 @@ impl Module {
                 }
             }
             Op::Phi(ref incoming) if !incoming.is_empty() => {
+                // First: the plain bound below of a counter is its own bound (one deeper) plus
+                // one, which the counter's bound found there makes finite but too large.
+                if self.exact_ranges_now()
+                    && let Some(counted) = self.induction_bound(i, incoming, bits, depth)
+                {
+                    return counted;
+                }
                 let mut max = 0;
                 for &(x, _) in incoming {
                     max = max.max(bound(x));
@@ -2842,6 +2862,11 @@ impl Module {
             }
             Op::Call(f, ref args) => {
                 let name = self.funcs[f as usize].name.as_str();
+                if self.exact_ranges_now()
+                    && let Some(max) = self.call_range(name, args, bits, depth)
+                {
+                    return max.min(full);
+                }
                 if name == "dx.op.legacyF32ToF16"
                     && args.first().and_then(|&o| self.int_k(o)) == Some((32, 130))
                 {
@@ -3104,7 +3129,9 @@ impl Module {
         };
         let mut terms = Vec::new();
         let mut offset = 0u32;
-        self.split_byte_address(at, 6, &mut terms, &mut offset);
+        // A 2 GiB bound is taken off only where the facts prove it idle, which merges reads
+        // exactly: the exact range facts may help (`opt/ranges.rs`).
+        self.with_exact_ranges(|| self.split_byte_address(at, 6, &mut terms, &mut offset));
         terms.sort_unstable();
         if terms.is_empty() && !offset.is_multiple_of(4) {
             return None;

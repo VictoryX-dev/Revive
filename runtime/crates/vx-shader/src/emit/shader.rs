@@ -15,6 +15,10 @@ thread_local! {
     /// [`Module::listing`] of the last module finished on this thread, after
     /// its clean-up, for tests.
     pub(crate) static LISTING: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Tests: the clean-up without the exact integer range rewrites even with
+    /// `VICTORYX_EXACT_OPT` ([`Module::set_exact_ranges`]), for a test of another rewrite behind
+    /// the switch that compares whole translations with and without it.
+    pub(crate) static TEST_NO_EXACT_RANGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -1048,6 +1052,12 @@ impl Shader {
         let fast_fp = opt_flags & super::bitcode::opt::FAST_FP != 0;
         self.m.set_fast_fp(fast_fp);
         self.m.set_exact_facts(super::exact_opt() && !fast_fp);
+        // Integer bounds only; no float operation depends on them, so fast-FP or not.
+        #[cfg(test)]
+        let ranges = !TEST_NO_EXACT_RANGES.get();
+        #[cfg(not(test))]
+        let ranges = true;
+        self.m.set_exact_ranges(super::exact_opt() && ranges);
         let strict_outputs: Vec<u32> = self
             .outputs
             .iter()

@@ -392,6 +392,42 @@ pub(super) mod gpu {
         assert_eq!(take_last_heap_kinds(), [(HEAP_PICKED, EVERY_ENTRY, (0x100a, 0x409))]);
     }
 
+    /// `Lower::shifted`'s guard: a raw read through a view picked from a table, at an offset
+    /// from the program's data (`v1`), is guarded by a compare and a select, and bound by
+    /// 2 GiB; with `VICTORYX_EXACT_OPT` `share_view_shift_bounds` turns the two into
+    /// `UMin(off, bound - shift) + shift`: no compare, no select, a `sub` of the bound. The
+    /// rest of the program is the same (the same `dx.op` calls but the integer ones), and
+    /// without the exact range rewrites (`TEST_NO_EXACT_RANGES`) the translations are the same.
+    #[test]
+    fn a_shifted_raw_read_shares_its_bound_with_exact_opt() {
+        use super::super::shader::TEST_NO_EXACT_RANGES;
+        // s[12:15] = the descriptor at byte s3 of table 1; buffer_load_dword v0, v1, s[12:15] offen.
+        let mut body = s_load_dwordx4_at(12, 4, 3).to_vec();
+        let mut load = mubuf(0x0C, 0, 1, 12, false, 0);
+        load[0] |= 1 << 12;
+        body.extend(load);
+        let build = |on: bool, no_ranges: bool| {
+            let was = TEST_NO_EXACT_RANGES.replace(no_ranges);
+            let (shader, ops) =
+                super::super::with_exact_opt(on, || super::super::shader::recording(|| build_cs(&body, false)));
+            TEST_NO_EXACT_RANGES.set(was);
+            let _ = super::super::take_last_heap_kinds();
+            let text = crate::emit::shader::LISTING.with(|l| l.take());
+            (shader, ops, text)
+        };
+        let guards = |text: &str| text.matches("Cmp(36,").count();
+        let (off, off_ops, off_text) = build(false, false);
+        let (on, on_ops, on_text) = build(true, false);
+        assert!(guards(&off_text) >= 1, "without the switch, the select form:\n{off_text}");
+        assert_eq!(guards(&on_text), 0, "with it, no compare:\n{on_text}");
+        assert!(on_text.contains("Bin(Sub"), "the shared bound:\n{on_text}");
+        let floats = |ops: &[String]| ops.iter().filter(|o| *o != "binary.i32").cloned().collect::<Vec<_>>();
+        assert_eq!(floats(&on_ops), floats(&off_ops));
+        assert_ne!(on.dxil, off.dxil);
+        let (plain, _, _) = build(true, true);
+        assert_eq!(plain.dxil, off.dxil, "without the range rewrites: as without the switch");
+    }
+
     /// [`super::super::with_pinned_heap_picks`]: a handle whose heap slot the program computes
     /// from its data reads the pinned slot of its kind instead, a constant; outside it, the
     /// computed slot (negative case); and a handle of a table's list word is left as it is.
@@ -1852,9 +1888,14 @@ pub(super) mod gpu {
 
     /// `body` translated with `VICTORYX_EXACT_OPT` `on`, for an AMD host or not, and the
     /// `dx.op` calls the lowering made.
+    /// Without the exact integer range rewrites on both sides (`TEST_NO_EXACT_RANGES`): the
+    /// whole DXIL then differs by the float rewrites alone.
     fn clamp_translated(body: &[u32], on: bool, amd: bool) -> (HostShader, Vec<String>) {
+        use super::super::shader::TEST_NO_EXACT_RANGES;
         let was = lower::TEST_HOST_AMD.replace(Some(amd));
+        let ranges = TEST_NO_EXACT_RANGES.replace(true);
         let r = super::super::with_exact_opt(on, || super::super::shader::recording(|| build_valu_cs(body)));
+        TEST_NO_EXACT_RANGES.set(ranges);
         lower::TEST_HOST_AMD.set(was);
         r
     }

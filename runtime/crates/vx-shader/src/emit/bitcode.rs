@@ -247,6 +247,17 @@ pub(crate) struct Module {
     /// `waveReadLaneFirst` instruction ids emitted for AMD `heap_first_lane` that
     /// `fold_uniform_wave_reads` must preserve for the driver (guard from `Androtim/MiniXS` #660).
     pub(crate) pinned_wave_reads: std::collections::HashSet<u32>,
+    /// `VICTORYX_EXACT_OPT`: the integer upper bounds may use the exact range facts
+    /// ([`Module::with_exact_ranges`]: `or`/`xor` as a sum, lane reads, loop counters bounded by
+    /// their exit tests, `firstbitlo` of a value never 0), where a caller asks for them; and
+    /// the rewrites of a raw view's shift guard (`share_view_shift_bounds` of its select form,
+    /// [`Module::drop_proven_view_bounds`]).
+    pub(crate) exact_ranges: bool,
+    /// Inside [`Module::with_exact_ranges`].
+    range_scope: std::cell::Cell<bool>,
+    /// The predecessors of each block, made on the first need inside
+    /// [`Module::with_exact_ranges`] (no pass changes the blocks' edges inside it).
+    range_preds: std::cell::RefCell<Option<Vec<Vec<usize>>>>,
     /// Keep `dx.op.waveReadLaneFirst` calls intact on AMD pixel shaders even when
     /// `wave_uniform` proves every lane holds the same value (ported from
     /// `iceboerg00/larp-amd` `9fc9808c`, GPL-3.0-or-later).
@@ -345,6 +356,11 @@ impl Module {
     /// See [`Self::exact_facts`].
     pub(crate) fn set_exact_facts(&mut self, on: bool) {
         self.exact_facts = on;
+    }
+
+    /// See [`Self::exact_ranges`].
+    pub(crate) fn set_exact_ranges(&mut self, on: bool) {
+        self.exact_ranges = on;
     }
 
     /// Marks output signature IDs whose backward dataflow cone must stay strictly
