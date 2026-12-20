@@ -152,3 +152,215 @@ fn f32_to_half(v: f32) -> u16 {
     let half = (exp as u32) << 10;
     sign | (half + ((man + 0x1000) >> 13)) as u16
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect_f32x2(v0: (f32, f32), v1: (f32, f32), v2: (f32, f32)) -> Vec<u8> {
+        let mut b = Vec::new();
+        for (x, y) in [v0, v1, v2] {
+            b.extend_from_slice(&x.to_le_bytes());
+            b.extend_from_slice(&y.to_le_bytes());
+        }
+        b
+    }
+
+    fn floats(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    fn halves(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .chunks_exact(2)
+            .map(|c| half_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect()
+    }
+
+    #[test]
+    fn components_name_each_known_format_and_reject_unknown() {
+        let known = [
+            (2, 4, 4),
+            (6, 3, 4),
+            (16, 2, 4),
+            (41, 1, 4),
+            (10, 4, 2),
+            (34, 2, 2),
+            (54, 1, 2),
+            (11, 4, 2),
+            (35, 2, 2),
+            (28, 4, 1),
+            (29, 4, 1),
+            (87, 4, 1),
+            (91, 4, 1),
+        ];
+        for (format, count, bytes) in known {
+            let (n, kind) = components(format).expect("known format");
+            assert_eq!((n, kind.bytes()), (count, bytes), "format {format}");
+        }
+        for format in [0, 1, 3, 5, 9, 42, 99, u32::MAX] {
+            assert!(
+                components(format).is_none(),
+                "format {format} must be unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn half_bits_convert_to_and_from_f32() {
+        assert_eq!(f32_to_half(0.0), 0x0000);
+        assert_eq!(f32_to_half(-0.0), 0x8000);
+        assert_eq!(f32_to_half(1.0), 0x3c00);
+        assert_eq!(f32_to_half(-1.0), 0xbc00);
+        assert_eq!(f32_to_half(0.5), 0x3800);
+        assert_eq!(f32_to_half(65504.0), 0x7bff);
+        assert_eq!(f32_to_half(65536.0), 0x7c00);
+        assert_eq!(f32_to_half(-65536.0), 0xfc00);
+        assert_eq!(f32_to_half(f32::INFINITY), 0x7c00);
+        assert_eq!(f32_to_half(1e-8), 0x0000);
+        // A carry out of the mantissa moves into the exponent: 2 - 2^-12 is 2.0.
+        assert_eq!(f32_to_half(f32::from_bits(0x3fff_f800)), 0x4000);
+
+        assert_eq!(half_to_f32(0x0000).to_bits(), 0x0000_0000);
+        assert_eq!(half_to_f32(0x8000).to_bits(), 0x8000_0000);
+        assert_eq!(half_to_f32(0x3c00), 1.0);
+        assert_eq!(half_to_f32(0xbc00), -1.0);
+        assert_eq!(half_to_f32(0x0400), 2f32.powi(-14));
+        assert_eq!(half_to_f32(0x0001), 2f32.powi(-24));
+        assert_eq!(half_to_f32(0x8001), -2f32.powi(-24));
+        assert_eq!(half_to_f32(0x7bff), 65504.0);
+        assert_eq!(half_to_f32(0x7c00), f32::INFINITY);
+        assert_eq!(half_to_f32(0xfc00), f32::NEG_INFINITY);
+        assert!(half_to_f32(0x7e00).is_nan());
+        assert!(half_to_f32(0xfe01).is_nan());
+        for bits in [0x0001, 0x03ff, 0x0400, 0x3c00, 0x4100, 0x7bff] {
+            assert_eq!(
+                f32_to_half(half_to_f32(bits)),
+                bits,
+                "round trip of {bits:#06x}"
+            );
+        }
+    }
+
+    #[test]
+    fn half_rounds_subnormals_to_even() {
+        // 2^-25 is halfway between 0 and 2^-24: ties to even, so zero.
+        assert_eq!(f32_to_half(f32::from_bits(0x3300_0000)), 0x0000);
+        // 1.25 * 2^-24 is nearer 2^-24 than 0.
+        assert_eq!(f32_to_half(f32::from_bits(0x33a0_0000)), 0x0001);
+        // 1.75 * 2^-24 is nearer 2 * 2^-24.
+        assert_eq!(f32_to_half(f32::from_bits(0x33e0_0000)), 0x0002);
+        // 1.5 * 2^-24 is halfway between odd 2^-24 and even 2^-23.
+        assert_eq!(f32_to_half(f32::from_bits(0x33c0_0000)), 0x0002);
+        // 1023.5 * 2^-24 is halfway between the largest subnormal and 2^-14.
+        assert_eq!(f32_to_half(f32::from_bits(0x387f_e000)), 0x0400);
+        // 65520 is halfway between 65504 and 65536: ties to even, infinity.
+        assert_eq!(f32_to_half(65520.0), 0x7c00);
+    }
+
+    #[test]
+    fn expand_rects_makes_two_triangles_and_computes_the_fourth_vertex() {
+        let stride = 8;
+        let elements = [(0, 16)]; // R32G32_FLOAT
+        let mut src = rect_f32x2((1.0, 2.0), (0.0, 5.0), (4.0, 3.0));
+        src.extend(rect_f32x2((-1.0, 0.5), (2.0, 0.5), (2.0, -3.5)));
+        let mut dst = vec![0xaa; 2 * 6 * stride];
+        expand_rects(&src, &mut dst, stride, &elements);
+        let f = |i: usize| floats(&dst[i * stride..(i + 1) * stride]);
+        // First rect: (v0, v1, v2) and (v0, v2, v3), with v3 = v0 + v2 - v1.
+        assert_eq!(f(0), vec![1.0, 2.0]);
+        assert_eq!(f(1), vec![0.0, 5.0]);
+        assert_eq!(f(2), vec![4.0, 3.0]);
+        assert_eq!(f(3), vec![1.0, 2.0]);
+        assert_eq!(f(4), vec![4.0, 3.0]);
+        assert_eq!(f(5), vec![5.0, 0.0]);
+        // Second rect.
+        assert_eq!(f(6), vec![-1.0, 0.5]);
+        assert_eq!(f(7), vec![2.0, 0.5]);
+        assert_eq!(f(8), vec![2.0, -3.5]);
+        assert_eq!(f(9), vec![-1.0, 0.5]);
+        assert_eq!(f(10), vec![2.0, -3.5]);
+        assert_eq!(f(11), vec![-1.0, -3.5]);
+    }
+
+    #[test]
+    fn expand_rects_handles_half_and_unorm_vertices() {
+        // R16G16_FLOAT: stride 4, v3 = v0 + v2 - v1 = (2.5, 2.5).
+        let half = |v: (f32, f32)| -> [u8; 4] {
+            let mut b = [0u8; 4];
+            b[..2].copy_from_slice(&f32_to_half(v.0).to_le_bytes());
+            b[2..].copy_from_slice(&f32_to_half(v.1).to_le_bytes());
+            b
+        };
+        let mut src = Vec::new();
+        for v in [(1.0, 2.0), (0.5, 0.5), (2.0, 1.0)] {
+            src.extend_from_slice(&half(v));
+        }
+        let mut dst = vec![0u8; 6 * 4];
+        expand_rects(&src, &mut dst, 4, &[(0, 34)]);
+        assert_eq!(halves(&dst[5 * 4..]), vec![2.5, 2.5]);
+
+        // R8G8B8A8_UNORM: stride 4, the fourth component clamps to 1.0.
+        let src = [204u8, 51, 0, 0, 51, 51, 0, 0, 204, 204, 0, 0];
+        let mut dst = vec![0u8; 6 * 4];
+        expand_rects(&src, &mut dst, 4, &[(0, 28)]);
+        assert_eq!(&dst[5 * 4..], &[255, 204, 0, 0]);
+
+        // R16G16_UNORM: stride 4, the fourth vertex clamps to 1.0.
+        let mut src = Vec::new();
+        for v in [[0xffffu16, 0u16], [0, 0], [0xffff, 0x8000]] {
+            for c in v {
+                src.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let mut dst = vec![0u8; 6 * 4];
+        expand_rects(&src, &mut dst, 4, &[(0, 35)]);
+        let fourth: Vec<u16> = dst[5 * 4..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(fourth, vec![0xffff, 0x8000]);
+    }
+
+    #[test]
+    fn expand_rects_skips_unknown_and_out_of_vertex_components() {
+        let stride = 8;
+        let src = rect_f32x2((1.0, 2.0), (0.0, 5.0), (4.0, 3.0));
+
+        // Unknown format: the fourth vertex keeps v0.
+        let mut dst = vec![0u8; 6 * stride];
+        expand_rects(&src, &mut dst, stride, &[(0, 99)]);
+        assert_eq!(floats(&dst[5 * stride..]), vec![1.0, 2.0]);
+
+        // An element that starts past the vertex writes nothing.
+        let mut dst = vec![0u8; 6 * stride];
+        expand_rects(&src, &mut dst, stride, &[(stride as u32, 41)]);
+        assert_eq!(floats(&dst[5 * stride..]), vec![1.0, 2.0]);
+
+        // R32G32B32A32_FLOAT at offset 4 reaches past the 8-byte vertex: only
+        // its first component (2 + 3 - 5 = 0) is written; the rest keeps v0.
+        let mut dst = vec![0u8; 6 * stride];
+        expand_rects(&src, &mut dst, stride, &[(4, 2)]);
+        assert_eq!(floats(&dst[5 * stride..]), vec![1.0, 0.0]);
+    }
+
+    #[test]
+    fn expand_rects_ignores_partial_rects_and_leaves_the_tail_alone() {
+        let stride = 8;
+        let elements = [(0, 16)];
+        let mut src = rect_f32x2((1.0, 2.0), (0.0, 5.0), (4.0, 3.0));
+        src.extend_from_slice(&[0x11; 8]); // a fourth vertex that starts no rect
+        let mut dst = vec![0xaa; 7 * stride]; // room for one rect and then some
+        expand_rects(&src, &mut dst, stride, &elements);
+        assert_eq!(floats(&dst[5 * stride..6 * stride]), vec![5.0, 0.0]);
+        assert!(dst[6 * stride..].iter().all(|&b| b == 0xaa));
+
+        // A source shorter than one rectangle writes nothing.
+        let mut dst = vec![0xaa; 6 * stride];
+        expand_rects(&src[..2 * stride], &mut dst, stride, &elements);
+        assert!(dst.iter().all(|&b| b == 0xaa));
+    }
+}
