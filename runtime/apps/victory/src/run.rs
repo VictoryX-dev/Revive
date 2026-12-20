@@ -290,6 +290,9 @@ pub fn run(
     // compared first.
     if vx_gpu::fence::poll_sleep() {
         let size = image.info().size_of_image as usize;
+        // Its sleeps on the fence are counted where its `Sleep(0)` is
+        // (`VICTORYX_CARD_TIMES`), so the time at the fence compares.
+        vx_gpu::fence::set_poll_place(vx_loader::fence_poll::SLEEP_PLACE);
         // SAFETY: the mapped title image; no title thread runs yet.
         unsafe { vx_loader::fence_poll::install(image.base(), size, vx_gpu::fence::wait_polled) };
     }

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -268,20 +268,54 @@ pub extern "C" fn wait_polled(address: u64, target: u64) -> bool {
         }
         this as This
     };
-    let reached = fence(this).sleep_until(target, POLL_SLEEP_MOST);
+    let began = Instant::now();
+    let polled = fence(this).sleep_until(target, POLL_SLEEP_MOST);
     release(this);
-    reached
+    match polled {
+        Polled::Reached => true,
+        Polled::NotSubmitted => false,
+        Polled::Slept { reached } => {
+            // Counted where the title's `Sleep(0)` there would have been,
+            // so the time at the fence is the same figure in both arms.
+            crate::framewaits::poll_slept(POLL_PLACE.load(Ordering::Relaxed), began, Instant::now());
+            reached
+        }
+    }
+}
+
+/// The offset in the title's image that its fence poll's `Sleep(0)` is
+/// called from (the return address `Sleep` sees), for
+/// [`crate::framewaits::poll_slept`]; 0 until [`set_poll_place`].
+static POLL_PLACE: AtomicUsize = AtomicUsize::new(0);
+
+/// Where in the title the poll [`wait_polled`] serves calls `Sleep(0)`
+/// from (`vx_loader::fence_poll::SLEEP_PLACE`): its sleeps on the fence
+/// are counted there with `VICTORYX_CARD_TIMES`.
+pub fn set_poll_place(at: usize) {
+    POLL_PLACE.store(at, Ordering::Relaxed);
+}
+
+/// What [`Fence::sleep_until`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Polled {
+    /// The value had reached the target already: no sleep.
+    Reached,
+    /// No queue was told to signal that far: no sleep, the title's
+    /// `Sleep(0)` follows.
+    NotSubmitted,
+    /// Slept; whether the value reached the target by the end.
+    Slept { reached: bool },
 }
 
 impl Fence {
     /// Sleeps until the value reaches `target`, for at most `most`, in
-    /// slices; only if a queue was told to signal that far. Whether it has.
-    fn sleep_until(&self, target: u64, most: Duration) -> bool {
+    /// slices; only if a queue was told to signal that far.
+    fn sleep_until(&self, target: u64, most: Duration) -> Polled {
         if self.value.load(Ordering::Acquire) >= target {
-            return true;
+            return Polled::Reached;
         }
         if self.submitted.load(Ordering::Acquire) < target {
-            return false;
+            return Polled::NotSubmitted;
         }
         struct Waiting<'a>(&'a AtomicU32);
         impl Drop for Waiting<'_> {
@@ -297,10 +331,10 @@ impl Fence {
         loop {
             let mut now = self.value.load(Ordering::SeqCst);
             if now >= target {
-                return true;
+                return Polled::Slept { reached: true };
             }
             if Instant::now() >= end {
-                return false;
+                return Polled::Slept { reached: false };
             }
             // SAFETY: `self.value` is a live 8-byte `AtomicU64`; the wait
             // ends at once if it no longer holds `now`.
@@ -528,12 +562,20 @@ mod tests {
     fn a_poll_sleeps_only_for_a_value_a_queue_was_told_to_signal() {
         let f = TestFence::new(3);
         let started = Instant::now();
-        assert!(fence(f.ptr()).sleep_until(3, Duration::from_secs(5)), "reached: at once");
-        assert!(!fence(f.ptr()).sleep_until(4, Duration::from_secs(5)), "not submitted: the title's Sleep(0)");
+        assert_eq!(fence(f.ptr()).sleep_until(3, Duration::from_secs(5)), Polled::Reached, "reached: at once");
+        assert_eq!(
+            fence(f.ptr()).sleep_until(4, Duration::from_secs(5)),
+            Polled::NotSubmitted,
+            "not submitted: the title's Sleep(0)"
+        );
         assert!(started.elapsed() < Duration::from_secs(1), "neither slept");
         submitted(f.ptr(), 4);
         let started = Instant::now();
-        assert!(!fence(f.ptr()).sleep_until(4, Duration::from_millis(2)), "submitted, never set: gives up");
+        assert_eq!(
+            fence(f.ptr()).sleep_until(4, Duration::from_millis(2)),
+            Polled::Slept { reached: false },
+            "submitted, never set: gives up"
+        );
         assert!(started.elapsed() >= Duration::from_millis(2));
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(fence(f.ptr()).null_waiters.load(Ordering::SeqCst), 0, "no waiter left counted");
@@ -553,7 +595,7 @@ mod tests {
             })
         };
         // Long enough that only the set ends it.
-        assert!(fence(f.ptr()).sleep_until(9, Duration::from_secs(10)));
+        assert_eq!(fence(f.ptr()).sleep_until(9, Duration::from_secs(10)), Polled::Slept { reached: true });
         setter.join().unwrap();
     }
 

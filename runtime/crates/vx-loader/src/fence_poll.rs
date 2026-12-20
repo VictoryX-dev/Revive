@@ -47,6 +47,11 @@ const SLEEP_0_BYTES: [u8; 9] = [0x31, 0xc9, 0x48, 0xff, 0x25, 0xff, 0x2c, 0x7e, 
 /// The poll's call of it.
 const YIELD: usize = 0x04fb_0c22;
 const YIELD_BYTES: [u8; 5] = [0xe8, 0x69, 0x02, 0x00, 0x00];
+/// The place in the title its `Sleep(0)` is called from (the return
+/// address after the call, which the thunk's `jmp` keeps): where our sleeps
+/// on the fence are counted too, so the time the render thread stands at
+/// the fence reads the same with and without the switch.
+pub const SLEEP_PLACE: usize = YIELD + YIELD_BYTES.len();
 
 /// Our routine: sleeps until the fence whose value is at the first
 /// argument reaches the second; true if it has.
@@ -163,6 +168,7 @@ mod tests {
         assert_eq!((YIELD as i64 + 5 + i64::from(rel)) as usize, SLEEP_0);
         assert!(crate::callhook::is_call_to(&YIELD_BYTES, YIELD, SLEEP_0));
         assert!(YIELD > POLL && YIELD + 5 <= POLL + POLL_LEN, "the call is inside the compared function");
+        assert_eq!(SLEEP_PLACE, 0x04fb_0c27, "Sleep sees the return address after the call");
     }
 
     #[test]
