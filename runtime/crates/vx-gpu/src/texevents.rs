@@ -6320,17 +6320,34 @@ mod view_age_tests {
 
     #[test]
     fn the_shown_filter_counts_each_way_a_slot_comes_and_goes() {
+        use super::{Arc, AtomicBool, AtomicU64, Found, Hosted, Miss, Mutex, OnceLock, Registry, SHADER_READ, View, shown};
+        let fake_hosted = || {
+            Arc::new(Hosted {
+                desc: Default::default(),
+                title: [0; 14],
+                made: OnceLock::new(),
+                making: Mutex::new(()),
+                kind: 0,
+                ready: AtomicBool::new(false),
+                sent: AtomicU64::new(0),
+                queued: Default::default(),
+                left: AtomicBool::new(false),
+                entries: Default::default(),
+                published: AtomicBool::new(false),
+                rest: SHADER_READ,
+                viewed: Mutex::new(Vec::new()),
+                first_view: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+            })
+        };
         let filter = Box::leak(Box::new(shown::Filter::new()));
         let mut r = Registry::counted(filter);
-        let (slot, a, b) = (
-            0x1_0000_0040u64,
-            Arc::new(Hosted::described(Default::default(), [0; 14], 0)),
-            Arc::new(Hosted::described(Default::default(), [0; 14], 0)),
-        );
+        let (slot, a, b) = (0x1_0000_0040u64, fake_hosted(), fake_hosted());
         let show = |r: &mut Registry, slot: u64, addr: u32, hosted: &Arc<Hosted>| {
             let mut desc = [0; 16];
             desc[10] = addr;
-            let found = Found { texture: Ok((hosted.clone(), [0; 10])), miss: None };
+            let found = Found { texture: Ok((hosted.clone(), [0; 10])), miss: None, clamped: false };
             r.show(&filter.claim(slot), &View::Placed(false, [0; 14], desc), &found);
         };
         let none = Found::none(Miss::Other, None);
