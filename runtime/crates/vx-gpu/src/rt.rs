@@ -2299,16 +2299,46 @@ fn keep_generation(list: &HostList, g: Arc<Generation>) {
 /// The recorded binding may run before, between, or after queued rebuilds.
 /// Snapshot both the submitted owner and all still-recordable generations.
 /// A later writer retires the previous submitted owner behind the GPU fence.
-fn readers(title: u64) -> smallvec::SmallVec<[Arc<Generation>; 4]> {
+///
+/// The first is the generation the binding names. With
+/// [`visible_readers`] it is the one visible to `list` (its own newest
+/// pending build, else the submitted one): a newer pending build recorded on
+/// another list may run later or never, and with a replacement allocation
+/// it names a buffer not built yet, which a trace there can hang the card
+/// on (0x887A0006). None visible: nothing, so the dispatch takes the
+/// unbuilt path. Otherwise the newest, as before.
+fn readers(title: u64, list: u64) -> smallvec::SmallVec<[Arc<Generation>; 4]> {
     let guard = map_read();
-    let Some(s) = guard.as_ref().and_then(|m| m.get(&title)).filter(|s| s.top) else {
+    let visible = visible_readers();
+    let Some(s) = guard.as_ref().and_then(|m| m.get(&title)).filter(|s| visible || s.top) else {
+        return smallvec::SmallVec::new();
+    };
+    let first = if visible { s.for_list(list) } else { s.latest() };
+    let Some(first) = first.cloned() else {
         return smallvec::SmallVec::new();
     };
     let slots = heap_slots();
     let built = slots.as_ref().and_then(|h| h.built.get(&title)).and_then(|shown| shown.generation.as_ref());
     let mut held = smallvec::SmallVec::new();
-    readers_into(s, built, &mut held);
+    readers_into_from(s, &first, built, &mut held);
     held
+}
+
+/// `VICTORYX_RT_VISIBLE_READERS=1` (default off until a look at ray-traced
+/// shadows on a fast drive): a ray-query binding names only a top-level
+/// build its list can see ([`readers`]). Not strictly exact when the other
+/// list happens to run first (then a frame drops a dispatch the newest
+/// build would have served). Ported from skuza-oss/vodka 07bf934 (#3295,
+/// GPL-3.0-or-later).
+fn visible_readers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on("VICTORYX_RT_VISIBLE_READERS");
+        if on {
+            tracing::info!("host ray tracing: bindings name only builds their list can see (VICTORYX_RT_VISIBLE_READERS=1)");
+        }
+        on
+    })
 }
 
 /// [`readers`] of the top level `s` with `built` (its last published generation in
@@ -2319,9 +2349,20 @@ fn readers_into<T, A: smallvec::Array<Item = Arc<Generation<T>>>>(
     built: Option<&Arc<Generation<T>>>,
     held: &mut smallvec::SmallVec<A>,
 ) {
+    readers_into_from(s, s.latest().unwrap(), built, held);
+}
+
+/// [`readers_into`] with `first` (one of `s`'s generations) first, then every
+/// other outstanding one and `built`, each once.
+fn readers_into_from<T, A: smallvec::Array<Item = Arc<Generation<T>>>>(
+    s: &Versions<T>,
+    first: &Arc<Generation<T>>,
+    built: Option<&Arc<Generation<T>>>,
+    held: &mut smallvec::SmallVec<A>,
+) {
     let start = held.len();
-    held.push(s.latest().unwrap().clone());
-    held.extend(s.readers().filter(|g| g.build != s.build).cloned());
+    held.push(first.clone());
+    held.extend(s.readers().filter(|g| g.build != first.build).cloned());
     if let Some(g) = built
         && !held[start..].iter().any(|owner| Arc::ptr_eq(owner, g))
     {
@@ -2453,8 +2494,9 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     };
     let pool = ready.copies.gpu;
     if let Some(title) = title {
-        let held = readers(title);
-        if let Some(s) = held.first() {
+        let held = readers(title, list.id());
+        // (A level that is no top level binds nothing: the unbuilt path.)
+        if let Some(s) = held.first().filter(|s| s.top) {
             let binding = (s.gpu, pool + s.range.as_ref().map_or(0, |r| r.at));
             for g in held {
                 keep_generation(list, g);
@@ -9494,6 +9536,35 @@ mod cpu_overhaul_tests {
         let mut all: Vec<_> = t.iter().collect();
         all.sort_unstable();
         assert_eq!(all, (0..40u64).map(|i| i * 0x100).collect::<Vec<_>>());
+    }
+
+    /// `VICTORYX_RT_VISIBLE_READERS`: the binding's first generation is the
+    /// one its list can see (its own pending build, else the submitted one),
+    /// never another list's pending build; with none visible, nothing. The
+    /// others are still held, each once. After skuza-oss/vodka 07bf934
+    /// (GPL-3.0-or-later).
+    #[test]
+    fn visible_readers_bind_the_lists_own_or_the_submitted_build() {
+        let mut v: Versions<u32> = Versions::new();
+        // Only another list's pending build: nothing visible to list 3.
+        let a = v.record_on(1u32, true, 1);
+        assert!(v.for_list(3).is_none());
+        assert!(Arc::ptr_eq(v.for_list(1).unwrap(), &a));
+        assert!(v.submit(&a, false).is_some());
+        // A replacement pending on list 2: list 3 still binds the submitted one.
+        let b = v.record_on(2u32, true, 2);
+        assert!(Arc::ptr_eq(v.latest().unwrap(), &b));
+        let mut held: smallvec::SmallVec<[Arc<super::Generation<u32>>; 4]> = smallvec::SmallVec::new();
+        super::readers_into_from(&v, v.for_list(3).unwrap(), None, &mut held);
+        assert_eq!(held.len(), 2);
+        assert!(Arc::ptr_eq(&held[0], &a));
+        assert!(Arc::ptr_eq(&held[1], &b));
+        // List 2 binds its own.
+        held.clear();
+        super::readers_into_from(&v, v.for_list(2).unwrap(), Some(&a), &mut held);
+        assert_eq!(held.len(), 2);
+        assert!(Arc::ptr_eq(&held[0], &b));
+        assert!(Arc::ptr_eq(&held[1], &a));
     }
 
     /// The batched readers keep the newest, every other outstanding
