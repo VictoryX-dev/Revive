@@ -823,3 +823,392 @@ fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
     }
     Some(Shape::Prefix(op, src, mask, ident, inclusive))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gfx10::{self, Encoding};
+    use crate::ir::Inst;
+
+    fn red(op: Option<Op>, src: u32, mask: u32, ident: u32, lanes: u64) -> Sym {
+        Sym::Red {
+            op,
+            src: Value(src),
+            mask: Value(mask),
+            ident,
+            lanes,
+        }
+    }
+
+    fn sop(word: u32) -> Inst {
+        let mut bytes = word.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&0xBF81_0000u32.to_le_bytes()); // s_endpgm
+        let ins = gfx10::decode(&bytes)
+            .expect("decode")
+            .into_iter()
+            .next()
+            .expect("inst");
+        let fields = ins.fields(false);
+        Inst {
+            machine: ins,
+            fields,
+            reads: Vec::new(),
+            writes: Vec::new(),
+        }
+    }
+
+    // SOP1 `s_mov_b32` (opcode 3) / `s_mov_b64` (opcode 4): dst at 22:16, src at 7:0.
+    const fn mov(opcode: u32, dst: u8, src: u8) -> u32 {
+        0xBE80_0000 | (dst as u32) << 16 | opcode << 8 | src as u32
+    }
+
+    #[test]
+    fn op_of_maps_the_arithmetic_names_and_rejects_others() {
+        for (name, op) in [
+            ("v_add_nc_u32", Op::AddU),
+            ("v_add_co_u32", Op::AddU),
+            ("v_add_f32", Op::AddF),
+            ("v_add_f16", Op::AddH),
+            ("v_min_u32", Op::MinU),
+            ("v_max_u32", Op::MaxU),
+            ("v_min_i32", Op::MinI),
+            ("v_max_i32", Op::MaxI),
+            ("v_min_f32", Op::MinF),
+            ("v_max_f32", Op::MaxF),
+            ("v_or_b32", Op::Or),
+            ("v_and_b32", Op::And),
+            ("v_xor_b32", Op::Xor),
+        ] {
+            assert_eq!(Op::of(name), Some(op), "{name}");
+        }
+        assert_eq!(Op::of("v_mul_f32"), None);
+        assert_eq!(Op::of("v_add_u16"), None);
+        assert_eq!(Op::of(""), None);
+    }
+
+    #[test]
+    fn op_identity_and_counts_follow_the_operation() {
+        for (op, ident) in [
+            (Op::AddU, 0),
+            (Op::AddH, 0),
+            (Op::Or, 0),
+            (Op::Xor, 0),
+            (Op::MaxU, 0),
+            (Op::AddF, 0),
+            (Op::AddF, 0x8000_0000),
+            (Op::MinU, u32::MAX),
+            (Op::And, u32::MAX),
+            (Op::MinI, 0x7FFF_FFFF),
+            (Op::MaxI, 0x8000_0000),
+            (Op::MinF, 0x7F80_0000),
+            (Op::MaxF, 0xFF80_0000),
+        ] {
+            assert!(op.identity(ident), "{op:?} {ident:#x}");
+        }
+        assert!(!Op::AddU.identity(1));
+        assert!(!Op::AddF.identity(1));
+        assert!(!Op::MinU.identity(0));
+        assert!(!Op::Or.identity(1));
+        assert!(!Op::And.identity(0));
+        assert!(!Op::MaxI.identity(0));
+        assert!(!Op::MaxF.identity(0x7F80_0000));
+
+        for op in [Op::AddU, Op::AddF, Op::AddH, Op::Xor] {
+            assert!(op.counts(), "{op:?}");
+        }
+        for op in [
+            Op::MinU,
+            Op::MaxU,
+            Op::MinI,
+            Op::MaxI,
+            Op::MinF,
+            Op::MaxF,
+            Op::Or,
+            Op::And,
+        ] {
+            assert!(!op.counts(), "{op:?}");
+        }
+    }
+
+    #[test]
+    fn buddies_accepts_only_aligned_pairs_of_one_size() {
+        assert!(buddies(0b0001, 0b0010));
+        assert!(buddies(0b0010, 0b0001));
+        assert!(buddies(0b0100, 0b1000));
+        assert!(buddies(0b0011, 0b1100));
+        assert!(buddies(0b1100, 0b0011));
+        assert!(buddies(0b0011_0000, 0b1100_0000));
+        assert!(buddies(0b0000_1111, 0b1111_0000));
+        // Unaligned, identical, non-power-of-two and far-apart sets are not buddies.
+        assert!(!buddies(0b0110, 0b1001));
+        assert!(!buddies(0b0011, 0b0011));
+        assert!(!buddies(0b0111, 0b111000));
+        assert!(!buddies(0b0001, 0b0100));
+        assert!(!buddies(0b1111, 0b1111_0000_0000));
+        assert!(!buddies(0, 0));
+        assert!(!buddies(u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn dpp_lanes_selects_within_each_group_of_eight() {
+        let identity = (0..8u32).fold(0u32, |sel, g| sel | g << (3 * g));
+        for l in 0..16u32 {
+            let d = Dpp::Lanes {
+                sel: identity,
+                fi: false,
+            };
+            assert_eq!(dpp_lane(d, l), Some((l, false, true)), "lane {l}");
+        }
+        let to_seven = 0x3F_FFFFu32;
+        let d = Dpp::Lanes {
+            sel: to_seven,
+            fi: true,
+        };
+        assert_eq!(dpp_lane(d, 0), Some((7, false, true)));
+        assert_eq!(dpp_lane(d, 3), Some((7, false, true)));
+        assert_eq!(dpp_lane(d, 8), Some((15, false, true)));
+        assert_eq!(dpp_lane(d, 9), Some((15, false, true)));
+    }
+
+    #[test]
+    fn dpp_row_follows_control_masks_and_bounds() {
+        let row = |ctrl: u16, row_mask: u8, bank_mask: u8, bound_ctrl: bool| Dpp::Row {
+            ctrl,
+            row_mask,
+            bank_mask,
+            bound_ctrl,
+            fi: false,
+        };
+        let full = |ctrl: u16, bound_ctrl: bool| row(ctrl, 0xF, 0xF, bound_ctrl);
+        // Quad permutation 01_00_11_00: lanes 0..3 read 0, 3, 0, 1.
+        let quad = full(0x4C, false);
+        assert_eq!(dpp_lane(quad, 0), Some((0, false, true)));
+        assert_eq!(dpp_lane(quad, 1), Some((3, false, true)));
+        assert_eq!(dpp_lane(quad, 2), Some((0, false, true)));
+        assert_eq!(dpp_lane(quad, 3), Some((1, false, true)));
+        // Row shift right by one: lane 15 leaves the row.
+        assert_eq!(dpp_lane(full(0x101, false), 0), Some((1, false, true)));
+        assert_eq!(dpp_lane(full(0x101, false), 15), Some((15, false, false)));
+        assert_eq!(dpp_lane(full(0x101, true), 15), Some((15, true, true)));
+        // Row shift left by one: lane 0 leaves the row.
+        assert_eq!(dpp_lane(full(0x111, false), 0), Some((0, false, false)));
+        assert_eq!(dpp_lane(full(0x111, true), 0), Some((0, true, true)));
+        assert_eq!(dpp_lane(full(0x111, false), 5), Some((4, false, true)));
+        // Rotate, mirrors, broadcasts and xor stay inside the row.
+        assert_eq!(dpp_lane(full(0x121, false), 0), Some((15, false, true)));
+        assert_eq!(dpp_lane(full(0x121, false), 5), Some((4, false, true)));
+        assert_eq!(dpp_lane(full(0x140, false), 2), Some((13, false, true)));
+        assert_eq!(dpp_lane(full(0x141, false), 2), Some((5, false, true)));
+        assert_eq!(dpp_lane(full(0x150, false), 9), Some((0, false, true)));
+        assert_eq!(dpp_lane(full(0x155, false), 9), Some((5, false, true)));
+        assert_eq!(dpp_lane(full(0x161, false), 2), Some((3, false, true)));
+        // A cleared row or bank mask disables the write.
+        assert_eq!(
+            dpp_lane(row(0x4C, 0, 0xF, false), 0),
+            Some((0, false, false))
+        );
+        assert_eq!(
+            dpp_lane(row(0x4C, 0xF, 0, false), 0),
+            Some((0, false, false))
+        );
+        // Patterns the simulation does not model.
+        assert_eq!(dpp_lane(full(0x100, false), 0), None);
+        assert_eq!(dpp_lane(full(0x130, false), 0), None);
+        assert_eq!(dpp_lane(full(0x170, false), 0), None);
+    }
+
+    #[test]
+    fn combine_drops_identity_and_merges_matching_reductions() {
+        let own = Sym::Own(Value(3));
+        assert_eq!(combine(Op::Or, Sym::K(0), own), own);
+        assert_eq!(combine(Op::Or, own, Sym::K(0)), own);
+        assert_eq!(combine(Op::AddF, Sym::K(0x8000_0000), own), own);
+        assert_eq!(combine(Op::And, Sym::K(u32::MAX), own), own);
+        assert_eq!(combine(Op::AddU, Sym::K(1), own), Sym::Unknown);
+
+        let a = red(None, 1, 2, 0, 0b0001);
+        let b = red(None, 1, 2, 0, 0b0010);
+        assert_eq!(
+            combine(Op::AddU, a, b),
+            red(Some(Op::AddU), 1, 2, 0, 0b0011)
+        );
+        // A counting operation does not merge overlapping lanes; Or tolerates them.
+        assert_eq!(
+            combine(Op::AddU, a, red(None, 1, 2, 0, 0b0011)),
+            Sym::Unknown
+        );
+        assert_eq!(
+            combine(Op::Or, a, red(None, 1, 2, 0, 0b0011)),
+            red(Some(Op::Or), 1, 2, 0, 0b0011)
+        );
+        // Different source, mask or identity.
+        assert_eq!(
+            combine(Op::AddU, a, red(None, 9, 2, 0, 0b0010)),
+            Sym::Unknown
+        );
+        assert_eq!(
+            combine(Op::AddU, a, red(None, 1, 9, 0, 0b0010)),
+            Sym::Unknown
+        );
+        assert_eq!(
+            combine(Op::AddU, a, red(None, 1, 2, 1, 0b0010)),
+            Sym::Unknown
+        );
+        // An existing operation that differs.
+        assert_eq!(
+            combine(Op::AddU, red(Some(Op::Or), 1, 2, 0, 0b0001), b),
+            Sym::Unknown
+        );
+        // AddH only joins the aligned halves of one balanced tree.
+        assert_eq!(
+            combine(Op::AddH, a, b),
+            red(Some(Op::AddH), 1, 2, 0, 0b0011)
+        );
+        assert_eq!(
+            combine(Op::AddH, a, red(None, 1, 2, 0, 0b0100)),
+            Sym::Unknown
+        );
+    }
+
+    #[test]
+    fn constant_reads_sop1_inline_values_and_literals() {
+        assert_eq!(constant(&sop(mov(3, 0, 128))), Some(0)); // 0
+        assert_eq!(constant(&sop(mov(3, 0, 129))), Some(1));
+        assert_eq!(constant(&sop(mov(3, 0, 192))), Some(64));
+        assert_eq!(constant(&sop(mov(3, 0, 193))), Some(0xFFFF_FFFF)); // -1
+        assert_eq!(constant(&sop(mov(3, 0, 208))), Some(0xFFFF_FFF0)); // -16
+        assert_eq!(constant(&sop(mov(3, 0, 240))), Some(0x3F00_0000)); // 0.5
+        assert_eq!(
+            constant(&sop(mov(3, 0, 245))),
+            Some(u64::from((-2.0f32).to_bits()))
+        );
+        assert_eq!(constant(&sop(mov(3, 0, 248))), Some(0x3E22_F983));
+        assert_eq!(constant(&sop(mov(3, 0, 125))), Some(0)); // null
+        assert_eq!(constant(&sop(mov(3, 0, 1))), None); // s1
+        assert_eq!(constant(&sop(mov(3, 0, 106))), None); // vcc_lo
+        assert_eq!(constant(&sop(mov(3, 0, 209))), None); // no inline value
+        // 64-bit moves sign-extend the negative inline range and drop the floats.
+        assert_eq!(constant(&sop(mov(4, 0, 193))), Some(u64::MAX));
+        assert_eq!(constant(&sop(mov(4, 0, 194))), Some((-2i64) as u64));
+        assert_eq!(constant(&sop(mov(4, 0, 130))), Some(2));
+        assert_eq!(constant(&sop(mov(4, 0, 240))), None);
+        assert_eq!(constant(&sop(mov(4, 0, 1))), None);
+        // A literal, and a non-SOP instruction.
+        let literal = |opcode: u16, value: u32| Inst {
+            machine: gfx10::Instruction {
+                offset: 0,
+                encoding: Encoding::Sop1,
+                opcode,
+                words: vec![0],
+            },
+            fields: Fields::Sop {
+                dst: None,
+                src: vec![Operand::Literal(value)],
+                imm: None,
+            },
+            reads: Vec::new(),
+            writes: Vec::new(),
+        };
+        assert_eq!(constant(&literal(3, 0x1234_5678)), Some(0x1234_5678));
+        assert_eq!(constant(&literal(4, 0x1234_5678)), Some(0x1234_5678));
+        let v_mov = 0x7E00_0000u32 | 1 << 17 | 1 << 9 | 256; // v_mov_b32 v1, v0
+        assert_eq!(sop(v_mov).name(), "v_mov_b32");
+        assert_eq!(constant(&sop(v_mov)), None);
+    }
+
+    #[test]
+    fn per_lane_recovers_masked_uniform_and_whole_wave_shapes() {
+        let all32 = u64::from(u32::MAX);
+        let masked: Vec<Sym> = (0..32).map(|l| red(None, 1, 2, 0, 1 << l)).collect();
+        assert_eq!(
+            per_lane(&masked, all32),
+            Some(Shape::Masked(Value(1), Value(2), 0))
+        );
+        let mut bad = masked.clone();
+        bad[5] = red(None, 1, 2, 0, 1 << 6);
+        assert_eq!(per_lane(&bad, all32), None);
+
+        assert_eq!(per_lane(&vec![Sym::K(7); 4], all32), Some(Shape::K(7)));
+        assert_eq!(
+            per_lane(&vec![Sym::Own(Value(3)); 4], all32),
+            Some(Shape::Value(Value(3)))
+        );
+        assert_eq!(
+            per_lane(&vec![Sym::Uni(Value(3)); 4], all32),
+            Some(Shape::Value(Value(3)))
+        );
+        assert_eq!(per_lane(&vec![Sym::Unknown; 4], all32), None);
+
+        assert_eq!(
+            per_lane(&vec![red(Some(Op::AddU), 1, 2, 0, all32); 4], all32),
+            Some(Shape::Active(Op::AddU, Value(1), Value(2), 0))
+        );
+        assert_eq!(
+            per_lane(&vec![red(Some(Op::AddU), 1, 2, 0, 0b11); 4], all32),
+            None
+        );
+
+        let f64 = |high| Sym::Red64F {
+            lo: Value(1),
+            hi: Value(2),
+            mask: Value(3),
+            lanes: all32,
+            high,
+        };
+        assert_eq!(
+            per_lane(&vec![f64(false); 2], all32),
+            Some(Shape::ActiveF64(Value(1), Value(2), Value(3), false))
+        );
+        assert_eq!(
+            per_lane(&vec![f64(true); 2], all32),
+            Some(Shape::ActiveF64(Value(1), Value(2), Value(3), true))
+        );
+        // A 32-lane mask is not every lane of a 64-lane wave.
+        assert_eq!(per_lane(&vec![f64(false); 2], u64::MAX), None);
+    }
+
+    #[test]
+    fn per_lane_recovers_inclusive_and_exclusive_prefixes() {
+        let all32 = u64::from(u32::MAX);
+        let inclusive: Vec<Sym> = (0..32)
+            .map(|l| red(Some(Op::AddU), 1, 2, 0, (1u64 << (l + 1)) - 1))
+            .collect();
+        assert_eq!(
+            per_lane(&inclusive, all32),
+            Some(Shape::Prefix(Op::AddU, Value(1), Value(2), 0, true))
+        );
+        let mut mixed = inclusive.clone();
+        mixed[2] = red(Some(Op::AddU), 1, 2, 0, (1u64 << 2) - 1); // exclusive where others are inclusive
+        assert_eq!(per_lane(&mixed, all32), None);
+        let mut wrong_set = inclusive.clone();
+        wrong_set[2] = red(Some(Op::AddU), 1, 2, 0, 0b101);
+        assert_eq!(per_lane(&wrong_set, all32), None);
+        let mut wrong_op = inclusive.clone();
+        wrong_op[3] = red(Some(Op::Or), 1, 2, 0, (1u64 << 4) - 1);
+        assert_eq!(per_lane(&wrong_op, all32), None);
+        let mut wrong_ident = inclusive.clone();
+        wrong_ident[0] = red(Some(Op::AddU), 1, 2, 5, 1);
+        assert_eq!(per_lane(&wrong_ident, all32), None);
+
+        let mut exclusive: Vec<Sym> = (0..32)
+            .map(|l| {
+                if l == 0 {
+                    Sym::K(0)
+                } else {
+                    red(Some(Op::AddU), 1, 2, 0, (1u64 << l) - 1)
+                }
+            })
+            .collect();
+        assert_eq!(
+            per_lane(&exclusive, all32),
+            Some(Shape::Prefix(Op::AddU, Value(1), Value(2), 0, false))
+        );
+        exclusive[0] = Sym::K(1);
+        assert_eq!(per_lane(&exclusive, all32), None);
+        exclusive[0] = red(Some(Op::AddU), 1, 2, 0, 0);
+        assert_eq!(per_lane(&exclusive, all32), None);
+        // A single constant is uniform; an unknown lane is nothing.
+        assert_eq!(per_lane(&[Sym::K(0)], all32), Some(Shape::K(0)));
+        assert_eq!(per_lane(&[Sym::Unknown], all32), None);
+    }
+}
