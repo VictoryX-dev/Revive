@@ -11439,12 +11439,14 @@ impl<'a> Lower<'a> {
                 let _ = site;
                 let per_lane = self.split_join(src)?;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
+                let (phi, per_lane) = self.one_entry_index(src, sampler, phi, per_lane)?;
                 let phi = self.listed(src, phi, sampler, props);
                 Ok(self.s.heap_handle(self.cur, phi, sampler, per_lane, props))
             }
             Source::Select { scc, args } => {
                 let per_lane = self.split_join(src)?;
                 let index = self.select_index(*scc, args, sampler)?;
+                let (index, per_lane) = self.one_entry_index(src, sampler, index, per_lane)?;
                 let index = self.listed(src, index, sampler, props);
                 Ok(self.s.heap_handle(self.cur, index, sampler, per_lane, props))
             }
@@ -11555,6 +11557,85 @@ impl<'a> Lower<'a> {
         };
         self.joined_alike_memo.borrow_mut().insert(key, ans);
         ans
+    }
+
+    /// [`super::exact_opt`]: the heap index of a view descriptor that a join or SCC picks
+    /// (`src`, a phi or a select, whose `joined` index and `per_lane` mark the caller has
+    /// made) when every descriptor it may pick is the same entry of the same table, as
+    /// [`Self::one_table_entry`] finds: that entry's index made in the current block, and
+    /// uniform. Otherwise `joined` and `per_lane` as they are.
+    ///
+    /// Why: a console program may load one table entry again on several paths (the scalar
+    /// registers hold it once for the wave; a path that clobbered them loads it back). Where
+    /// those paths are branches lanes take on their own here, [`Self::split_join`] has to
+    /// mark the handle `NonUniformResourceIndex`, and on an AMD host the mark is kept to the
+    /// end (`keep_non_uniform`): the driver sees a per-lane descriptor on every such access
+    /// (27 heap handles in `39f0e9aeb156a61c`, all of one entry). The index such an entry
+    /// gives does not depend on the path at all: [`Self::heap_index`] reads it from the
+    /// host's list (`t<SLOT_TABLES>`) at a byte made of the table's user-data dword and the
+    /// entry's fixed place, both one value for the whole dispatch, and the list is written by
+    /// the CPU before the dispatch and only read by it. So every incoming value of the join is
+    /// the same 32 bits in every lane, helper lanes and partial waves included, and one load
+    /// of them here is that value: dropping the mark (and, on an AMD pixel program, the
+    /// pinned first-lane read [`super::shader::Shader::heap_handle`] adds to a uniform index)
+    /// changes no lane's view. The caller's join is still made first, so a descriptor its
+    /// rules refuse fails as before; left unused, it is dropped as dead code.
+    fn one_entry_index(&mut self, src: &Source, sampler: bool, joined: V, per_lane: bool) -> Result<(V, bool), Why> {
+        if sampler || !super::exact_opt() {
+            return Ok((joined, per_lane));
+        }
+        match self.one_table_entry(src) {
+            Some((load, first)) => Ok((self.heap_index(load, first, false)?, false)),
+            None => Ok((joined, per_lane)),
+        }
+    }
+
+    /// For [`Self::one_entry_index`]: a descriptor of the leaves of `src` (a phi or a select
+    /// of phis, selects and scalar loads only) when every leaf is the same view table entry,
+    /// one [`Self::fixed_table_entry`] names. None if any leaf is something else (a lane's
+    /// own descriptor, one built in the code, a constant), or names another entry or none.
+    fn one_table_entry(&self, src: &Source) -> Option<(Site, u8)> {
+        fn leaves<'s>(src: &'s Source, out: &mut Vec<(Site, u8)>) -> bool {
+            match src {
+                Source::Phi { args, .. } | Source::Select { args, .. } => args.iter().all(|a| leaves(a, out)),
+                Source::Loaded { load, first } => {
+                    out.push((*load, *first));
+                    true
+                }
+                _ => false,
+            }
+        }
+        if !matches!(src, Source::Phi { .. } | Source::Select { .. }) {
+            return None;
+        }
+        let mut found = Vec::new();
+        if !leaves(src, &mut found) {
+            return None;
+        }
+        let (&first, rest) = found.split_first()?;
+        let entry = self.fixed_table_entry(first.0, first.1)?;
+        rest.iter()
+            .all(|&(load, at)| self.fixed_table_entry(load, at) == Some(entry))
+            .then_some(first)
+    }
+
+    /// The (root parameter, list dword) of the view descriptor at dword `first` of the scalar
+    /// load `load` when [`Self::heap_index`] makes its index from those alone: a load from a
+    /// `Table` parameter at a fixed offset, on a descriptor boundary inside the lists. None
+    /// otherwise: an offset the code computes, a waterfall loop's load (each lane's own
+    /// entry), a constant view read through a root view ([`Self::direct_at`]), another root
+    /// type. Two loads with the same answer get the same index from [`Self::heap_index`], in
+    /// any block and any lane.
+    fn fixed_table_entry(&self, load: Site, first: u8) -> Option<(usize, u32)> {
+        if self.x.res.waterfall.loads.contains(&load) || self.direct_at(load, first).is_some() {
+            return None;
+        }
+        let a = self.scalar.get(&load)?;
+        if self.x.native.layout.get(a.param)?.root != RootType::Table || a.dynamic.is_some() {
+            return None;
+        }
+        let total = a.offset.checked_add(4 * u32::from(first))?;
+        ((total & 31) == 0 && total <= 0x0100_0000).then_some((a.param, total >> 5))
     }
 
     /// The heap slot of the view handle with `props` that `index`, the
@@ -11804,11 +11885,13 @@ impl<'a> Lower<'a> {
             }
             Source::Phi { block, args } => {
                 let per_lane = self.split_join(src)?;
-                (self.descriptor_phi(*block, args, false, 8)?, per_lane)
+                let entry = self.descriptor_phi(*block, args, false, 8)?;
+                self.one_entry_index(src, false, entry, per_lane)?
             }
             Source::Select { scc, args } => {
                 let per_lane = self.split_join(src)?;
-                (self.select_index(*scc, args, false)?, per_lane)
+                let entry = self.select_index(*scc, args, false)?;
+                self.one_entry_index(src, false, entry, per_lane)?
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 (self.lane_heap_index(src, false)?, true)

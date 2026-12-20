@@ -1070,7 +1070,7 @@ pub(super) mod gpu {
             (per_lane_skip(), 128, false, false),
             (per_lane_skip64(), 128, true, false),
         ] {
-            let (handles, widened) = translated(&body, threads, wave64, host_wave32);
+            let (handles, widened) = baseline(|| translated(&body, threads, wave64, host_wave32));
             let case = format!("{threads} threads, wave64 {wave64}, wave32 host {host_wave32}");
             assert_eq!(widened, 0, "{case}: {handles:?}");
             assert!(all_non_uniform(&handles), "{case}: {handles:?}");
@@ -1087,7 +1087,7 @@ pub(super) mod gpu {
         body.extend_from_slice(&s_load_dwordx4(8, 4));
         body.extend([S_BARRIER, s_or_exec(20)]);
         for host_wave32 in [true, false] {
-            let (handles, widened) = translated(&body, 128, false, host_wave32);
+            let (handles, widened) = baseline(|| translated(&body, 128, false, host_wave32));
             assert_eq!(widened, 0, "wave32 host {host_wave32}: {handles:?}");
             assert!(all_non_uniform(&handles), "wave32 host {host_wave32}: {handles:?}");
         }
@@ -1106,7 +1106,7 @@ pub(super) mod gpu {
         lower::with_split_joins(|| {
             let caught = std::panic::catch_unwind(|| lower::with_split_joins(|| panic!("a lowering that panics")));
             assert!(caught.is_err());
-            let (handles, widened) = handles_of(&per_lane_skip());
+            let (handles, widened) = baseline(|| handles_of(&per_lane_skip()));
             assert_eq!(widened, 0, "{handles:?}");
             assert!(all_non_uniform(&handles), "{handles:?}");
         });
@@ -1191,7 +1191,7 @@ pub(super) mod gpu {
         let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(2)];
         body.extend_from_slice(&s_load_dwordx4(12, 8));
         body.push(s_or_exec(20));
-        let handles = mesh_handles_of(&body);
+        let handles = baseline(|| mesh_handles_of(&body));
         assert!(all_non_uniform(&handles), "{handles:?}");
     }
 
@@ -1210,7 +1210,7 @@ pub(super) mod gpu {
     #[test]
     fn a_wave64_join_split_across_wave32_halves_falls_back_to_non_uniform() {
         for threads in [64, 128] {
-            let (handles, widened) = translated(&per_lane_skip64(), threads, true, true);
+            let (handles, widened) = baseline(|| translated(&per_lane_skip64(), threads, true, true));
             assert_eq!(widened, 0, "{threads} threads: {handles:?}");
             assert!(all_non_uniform(&handles), "{threads} threads: {handles:?}");
         }
@@ -1220,7 +1220,7 @@ pub(super) mod gpu {
     /// failed): each lane's own descriptor, a non-uniform handle, and still a translation.
     #[test]
     fn a_descriptor_joined_after_a_skip_left_per_lane_falls_back_to_non_uniform() {
-        let (handles, widened) = lower::with_split_joins(|| handles_of(&per_lane_skip()));
+        let (handles, widened) = baseline(|| lower::with_split_joins(|| handles_of(&per_lane_skip())));
         assert_eq!(widened, 0, "{handles:?}");
         assert!(all_non_uniform(&handles), "{handles:?}");
     }
@@ -1263,6 +1263,112 @@ pub(super) mod gpu {
         let (handles, widened) = handles_of(&body);
         assert_eq!(widened, 1, "{handles:?}");
         assert!(all_uniform(&handles), "{handles:?}");
+    }
+
+    /// `f` (translations) with `VICTORYX_EXACT_OPT` off: the fallback tests above load the same
+    /// table entry again in the skipped region, which the exact rewrite of such joins
+    /// (`Lower::one_entry_index`) makes uniform. Off, they show the fallback itself, as before it.
+    fn baseline<T>(f: impl FnOnce() -> T) -> T {
+        super::super::with_exact_opt(false, f)
+    }
+
+    /// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], byte_off` (soffset = null).
+    const fn s_load_dwordx4_off(dst: u8, base: u8, byte_off: u32) -> [u32; 2] {
+        let [w0, w1] = s_load_dwordx4(dst, base);
+        [w0, w1 | (byte_off & 0x1F_FFFF)]
+    }
+
+    /// [`translated`] of a wave32 program with a second raw buffer view in its table, at table
+    /// byte 32, for a region that loads that entry.
+    fn translated_two_entries(body: &[u32], threads: u32) -> (Vec<(bool, bool)>, usize) {
+        super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+        super::super::WIDENED.set(0);
+        let was = lower::TEST_HOST_WAVE32.replace(Some(false));
+        build_cs_full(body, false, test_cs_io([threads, 1, 1]), false, true, Some((8, ResourceType::Uav)), 0, |_| {});
+        lower::TEST_HOST_WAVE32.set(was);
+        let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
+        assert!(!handles.is_empty(), "no heap handle made");
+        (handles, super::super::WIDENED.get())
+    }
+
+    /// With `VICTORYX_EXACT_OPT` on, each join the fallback tests above leave per lane (a
+    /// region that loads the same table entry again: in a group of several waves, around a
+    /// group barrier, a wave64 program split into wave32 halves, a mesh program, a retry that
+    /// failed) gives a uniform handle and asks nothing of the retry: every lane's index is
+    /// the host list's word for that one entry, whatever path it came by.
+    #[test]
+    fn a_join_of_one_table_entry_left_per_lane_is_uniform_with_exact_opt() {
+        super::super::with_exact_opt(true, || {
+            for (body, threads, wave64, host_wave32) in [
+                (per_lane_skip(), 128, false, true),
+                (per_lane_skip(), 128, false, false),
+                (per_lane_skip64(), 128, true, false),
+                (per_lane_skip64(), 64, true, true),
+                (per_lane_skip64(), 128, true, true),
+            ] {
+                let (handles, widened) = translated(&body, threads, wave64, host_wave32);
+                let case = format!("{threads} threads, wave64 {wave64}, wave32 host {host_wave32}");
+                assert_eq!(widened, 0, "{case}: {handles:?}");
+                assert!(all_uniform(&handles), "{case}: {handles:?}");
+            }
+            let mut barrier = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(3)];
+            barrier.extend_from_slice(&s_load_dwordx4(8, 4));
+            barrier.extend([S_BARRIER, s_or_exec(20)]);
+            let (handles, widened) = translated(&barrier, 128, false, true);
+            assert_eq!(widened, 0, "barrier: {handles:?}");
+            assert!(all_uniform(&handles), "barrier: {handles:?}");
+            let (handles, widened) = lower::with_split_joins(|| handles_of(&per_lane_skip()));
+            assert_eq!(widened, 0, "split joins: {handles:?}");
+            assert!(all_uniform(&handles), "split joins: {handles:?}");
+            let mut mesh = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(2)];
+            mesh.extend_from_slice(&s_load_dwordx4(12, 8));
+            mesh.push(s_or_exec(20));
+            assert!(all_uniform(&mesh_handles_of(&mesh)), "mesh");
+        });
+    }
+
+    /// Where the rewrite applies and the retry can take the skip wave-wide (one wave, not an
+    /// AMD host), the retry is still asked for and taken as without it: the rewrite only
+    /// replaces the index of the join it is left with.
+    #[test]
+    fn a_join_of_one_table_entry_still_takes_the_skip_wave_wide() {
+        for on in [false, true] {
+            let (handles, widened) = super::super::with_exact_opt(on, || handles_of(&per_lane_skip()));
+            assert_eq!(widened, 1, "exact opt {on}: {handles:?}");
+            assert!(all_uniform(&handles), "exact opt {on}: {handles:?}");
+        }
+    }
+
+    /// Negative: the region loads the table's other entry (byte 32), so the join picks between
+    /// two views and each lane keeps its own: non-uniform with the switch on too.
+    #[test]
+    fn a_join_of_two_table_entries_stays_non_uniform_with_exact_opt() {
+        let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(2)];
+        body.extend_from_slice(&s_load_dwordx4_off(8, 4, 32));
+        body.push(s_or_exec(20));
+        for threads in [32, 128] {
+            let (handles, widened) = super::super::with_exact_opt(true, || {
+                lower::with_split_joins(|| translated_two_entries(&body, threads))
+            });
+            assert_eq!(widened, 0, "{threads} threads: {handles:?}");
+            assert!(all_non_uniform(&handles), "{threads} threads: {handles:?}");
+        }
+    }
+
+    /// Negative: the region loads the entry at an offset the code computes (`s13`, the first
+    /// lane's id, `v_readfirstlane_b32`), which may be another entry, so the join stays
+    /// non-uniform with the switch on.
+    #[test]
+    fn a_join_with_a_computed_table_offset_stays_non_uniform_with_exact_opt() {
+        // v_readfirstlane_b32 s13, v0
+        let mut body = vec![vop1(0x002, 13, vgpr(0)), v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(2)];
+        body.extend_from_slice(&s_load_dwordx4_at(8, 4, 13));
+        body.push(s_or_exec(20));
+        let (handles, widened) = super::super::with_exact_opt(true, || {
+            lower::with_split_joins(|| translated_two_entries(&body, 128))
+        });
+        assert_eq!(widened, 0, "{handles:?}");
+        assert!(all_non_uniform(&handles), "{handles:?}");
     }
 
     /// A one-group console compute program of 32 threads (wave32) with two raw buffer views in
@@ -1624,6 +1730,60 @@ pub(super) mod gpu {
             assert!(ran.contains(&"hardware"), "VICTORYX_TEST_GBV: the hardware backend did not run ({})", skipped.join("; "));
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// On WARP only (a made-up program on the card is what the differential test avoids):
+    /// lanes 0..7 load the table's first entry again in a region the others skip, the skip
+    /// left per lane as on an AMD host ([`lower::with_split_joins`]), then every lane stores 1
+    /// at byte `4 * (lane + 1)` through `s[8:11]`. The translation with `VICTORYX_EXACT_OPT`
+    /// (a uniform handle, `Lower::one_entry_index`) writes the same 128 dwords as the one
+    /// without it (each lane's own index, non-uniform): every lane through the first view.
+    #[test]
+    fn a_join_of_one_table_entry_stores_the_same_with_exact_opt_on_warp() {
+        const VCC_LO: u32 = 106;
+        const EXEC_LO: u32 = 126;
+        let mut body = vec![
+            // v_cmp_gt_u32 vcc_lo, 8, v0
+            0x7C00_0000 | 0xC4 << 17 | (128 + 8),
+            // s_and_saveexec_b32 s20, vcc_lo
+            0xBE80_0000 | 20 << 16 | 0x3C << 8 | VCC_LO,
+            // s_cbranch_execz over the load
+            0xBF80_0000 | 8 << 16 | 2,
+        ];
+        // s_load_dwordx4 s[8:11], s[4:5], 0 (the table's first descriptor, again)
+        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body.extend([
+            // s_or_b32 exec_lo, exec_lo, s20
+            0x8000_0000 | 0x10 << 23 | EXEC_LO << 16 | 20 << 8 | EXEC_LO,
+            // v_lshlrev_b32 v1, 2, v0; v_add_nc_u32 v1, 4, v1; v_mov_b32 v2, 1
+            0x1A << 25 | 1 << 17 | (128 + 2),
+            0x25 << 25 | 1 << 17 | 1 << 9 | (128 + 4),
+            vop1(0x001, 2, 128 + 1),
+            // buffer_store_dword v2, v1, s[8:11], 0 offen
+            0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x80 << 24 | (8 >> 2) << 16 | 2 << 8 | 1,
+        ]);
+        let build = |on: bool| {
+            super::super::with_exact_opt(on, || {
+                super::super::with_undeclared_wave_size(|| lower::with_split_joins(|| build_two_view_cs(&body)))
+            })
+        };
+        let (off, on) = (build(false), build(true));
+        assert_ne!(off.dxil, on.dxil, "the rewrite did not apply");
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = match device(true) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("WARP: no device: {e}");
+                return;
+            }
+        };
+        let a = run_two_views(&host, &off).expect("WARP run without the switch");
+        let b = run_two_views(&host, &on).expect("WARP run with the switch");
+        assert_eq!(a, b);
+        let mut want = vec![0u32; 128];
+        want[1..33].fill(1);
+        assert_eq!(a, want, "every lane stores through the first view");
     }
 
     /// MUBUF `buffer_atomic_add` (0x32) or `buffer_atomic_cmpswap` (0x31)
