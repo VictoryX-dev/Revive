@@ -902,6 +902,7 @@ fn translation_settings() -> [u8; 32] {
         u8::from(vx_shader::emit::coherent_views_enabled()),
         u8::from(vx_shader::emit::loop_exit()),
         u8::from(vx_shader::emit::join_edges()),
+        u8::from(vx_shader::emit::exact_opt()),
         u8::from(vx_shader::emit::defer_pixel_discards()),
         u8::from(super::host::zero_gs_rect_enabled()),
         u8::from(super::host::rs11_static_enabled()),

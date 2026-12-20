@@ -247,6 +247,20 @@ pub(crate) struct Module {
     /// `waveReadLaneFirst` instruction ids emitted for AMD `heap_first_lane` that
     /// `fold_uniform_wave_reads` must preserve for the driver (guard from `Androtim/MiniXS` #660).
     pub(crate) pinned_wave_reads: std::collections::HashSet<u32>,
+    /// `VICTORYX_EXACT_OPT`: the integer upper bounds may use the exact range facts
+    /// ([`Module::with_exact_ranges`]: `or`/`xor` as a sum, lane reads, loop counters bounded by
+    /// their exit tests, `firstbitlo` of a value never 0), where a caller asks for them; and
+    /// the rewrites of a raw view's shift guard (`share_view_shift_bounds` of its select form,
+    /// [`Module::drop_proven_view_bounds`]).
+    pub(crate) exact_ranges: bool,
+    /// Inside [`Module::with_exact_ranges`].
+    range_scope: std::cell::Cell<bool>,
+    /// The predecessors of each block, made on the first need inside
+    /// [`Module::with_exact_ranges`] (no pass changes the blocks' edges inside it).
+    range_preds: std::cell::RefCell<Option<Vec<Vec<usize>>>>,
+    /// [`Module::unsigned_max`] by `(value, bits, depth)` inside [`Module::with_exact_ranges`]
+    /// (cleared when the scope ends).
+    range_memo: std::cell::RefCell<FxHashMap<(V, u32, u32), u64>>,
     /// Keep `dx.op.waveReadLaneFirst` calls intact on AMD pixel shaders even when
     /// `wave_uniform` proves every lane holds the same value (ported from
     /// `iceboerg00/larp-amd` `9fc9808c`, GPL-3.0-or-later).
@@ -259,6 +273,12 @@ pub(crate) struct Module {
     /// non-strict `fmul + fadd -> FMad` contraction (`VGLALALA/vodka-rdna` `c9d5ed1f`,
     /// GPL-3.0-or-later).
     pub(crate) fast_fp: bool,
+    /// The f32 facts also see a bitcast of an `i32` select or phi of constants
+    /// ([`Module::bitcast_k_choices`]). Set for `VICTORYX_EXACT_OPT`, and never with
+    /// fast-FP: there a guard the facts newly fold away could let the `FMad` contraction (or
+    /// the driver, on `fast` operations) fuse a multiply it could not fuse before, which
+    /// changes bits.
+    pub(crate) exact_facts: bool,
     /// Output signature IDs whose backward dataflow cone must stay strictly
     /// IEEE-exact (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`).
     strict_outputs: Vec<u32>,
@@ -282,6 +302,9 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
 }
 
+/// The most constants a phi may join for [`Module::bitcast_k_choices`]; a phi of more is left
+/// unknown (a short list keeps each fact over it cheap).
+const MAX_K_CHOICES: usize = 8;
 /// How many instructions deep the f32 value-range analyses look
 /// ([`Module::is_provably_finite_f32`] and its kin).
 const RANGE_DEPTH: u32 = 6;
@@ -331,6 +354,16 @@ impl Module {
     /// instructions (ported from `VGLALALA/vodka-rdna` `c9d5ed1f`, GPL-3.0-or-later).
     pub(crate) fn set_fast_fp(&mut self, on: bool) {
         self.fast_fp = on;
+    }
+
+    /// See [`Self::exact_facts`].
+    pub(crate) fn set_exact_facts(&mut self, on: bool) {
+        self.exact_facts = on;
+    }
+
+    /// See [`Self::exact_ranges`].
+    pub(crate) fn set_exact_ranges(&mut self, on: bool) {
+        self.exact_ranges = on;
     }
 
     /// Marks output signature IDs whose backward dataflow cone must stay strictly
@@ -713,6 +746,64 @@ impl Module {
         }
     }
 
+    /// The f32 values `v` can hold where it is a constant ([`Module::float_k`]) or a bitcast
+    /// of an `i32` select or phi whose every choice is a constant
+    /// ([`Module::bitcast_k_choices`]); `None` for anything else.
+    ///
+    /// Why: a console program keeps its float literals in integer registers, so a choice of
+    /// two literals (`s_cselect_b32 s0, 1.0, 0`, a `v_cndmask_b32` of two, a loop's constant
+    /// start) reaches a float operation as `bitcast(select(c, i32 K1, i32 K2))`, which no
+    /// constant test sees.
+    pub fn f32_choices(&self, v: V) -> Option<Vec<f32>> {
+        if let Some(k) = self.float_k(v) {
+            return Some(vec![k]);
+        }
+        let V::Inst(i) = v else { return None };
+        if self.types[self.insts[i as usize].ty.0 as usize] != TypeDef::Float {
+            return None;
+        }
+        match self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, inner) => self.bitcast_k_choices(inner),
+            _ => None,
+        }
+    }
+
+    /// The f32 values `inner`, the `i32` operand of a bitcast to `f32`, can hold where it is
+    /// a select or a phi of `i32` constants (a phi of at most [`MAX_K_CHOICES`]; `undef` is
+    /// none). Every value: a select or phi moves one of its constants' 32 bits unchanged, in
+    /// every lane, and the bitcast reads them as the float they are.
+    pub fn bitcast_k_choices(&self, inner: V) -> Option<Vec<f32>> {
+        let V::Inst(j) = inner else { return None };
+        if self.types[self.insts[j as usize].ty.0 as usize] != TypeDef::Int(32) {
+            return None;
+        }
+        let int_k = |x: V| match x {
+            V::Const(c) => match self.consts[c as usize] {
+                (ty, Const::Int(bits)) if self.types[ty.0 as usize] == TypeDef::Int(32) => {
+                    Some(f32::from_bits(bits as u32))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match &self.insts[j as usize].op {
+            Op::Select(_, x, y) => Some(vec![int_k(*x)?, int_k(*y)?]),
+            Op::Phi(inc) if !inc.is_empty() && inc.len() <= MAX_K_CHOICES => {
+                inc.iter().map(|&(x, _)| int_k(x)).collect()
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::bitcast_k_choices`] where the f32 facts may use it ([`Self::exact_facts`]).
+    fn fact_choices(&self, inner: V) -> Option<Vec<f32>> {
+        if self.exact_facts {
+            self.bitcast_k_choices(inner)
+        } else {
+            None
+        }
+    }
+
     // ---- f32 value ranges ----
     //
     // Sound facts about an `f32` value for every input, used by the bit-exact folds in
@@ -807,6 +898,10 @@ impl Module {
                     if let Some(f) = self.float_source(inner) {
                         return self.nonzero_f32(f, next);
                     }
+                    // Each constant by the constant rule above.
+                    if let Some(ks) = self.fact_choices(inner) {
+                        return ks.iter().all(|k| k.is_normal());
+                    }
                 }
                 Op::Select(_, x, y) => {
                     return self.nonzero_f32(x, next) && self.nonzero_f32(y, next);
@@ -841,9 +936,14 @@ impl Module {
         match self.insts[i as usize].op {
             // An integer: +0 or at least 1.
             Op::Cast(Cast::UiToFp, _) => true,
-            Op::Cast(Cast::Bitcast, inner) => self
-                .float_source(inner)
-                .is_some_and(|f| self.nonneg_f32(f, next)),
+            Op::Cast(Cast::Bitcast, inner) => match self.float_source(inner) {
+                Some(f) => self.nonneg_f32(f, next),
+                // Each constant by the constant rule above.
+                None => self.fact_choices(inner).is_some_and(|ks| {
+                    ks.iter()
+                        .all(|k| !k.is_nan() && k.is_sign_positive() && !k.is_subnormal())
+                }),
+            },
             Op::Select(_, x, y) => self.nonneg_f32(x, next) && self.nonneg_f32(y, next),
             // `fabs` clears the sign; of a value that is never a denormal.
             Op::Call(..) => matches!(
@@ -881,10 +981,13 @@ impl Module {
                 TypeDef::Int(b) if b <= 64 => Some(2f64.powi(63)),
                 _ => None,
             },
-            Op::Cast(Cast::Bitcast, inner) => {
-                let f = self.float_source(*inner)?;
-                self.f32_abs(f, next, visiting)
-            }
+            Op::Cast(Cast::Bitcast, inner) => match self.float_source(*inner) {
+                Some(f) => self.f32_abs(f, next, visiting),
+                // Each constant by the constant rule above: finite, and the largest size.
+                None => self.fact_choices(*inner)?.iter().try_fold(0.0f64, |m, k| {
+                    k.is_finite().then(|| m.max(f64::from(*k).abs()))
+                }),
+            },
             Op::Select(_, x, y) => {
                 let mx = self.f32_abs(*x, next, visiting)?;
                 Some(mx.max(self.f32_abs(*y, next, visiting)?))
@@ -1078,10 +1181,14 @@ impl Module {
         let finite = |v: V| self.f32_abs(v, next, &mut Vec::new()).is_some();
         match &self.insts[idx as usize].op {
             Op::Cast(Cast::UiToFp, _) => Some(0.0),
-            Op::Cast(Cast::Bitcast, inner) => {
-                let f = self.float_source(*inner)?;
-                self.f32_lo(f, next, visiting)
-            }
+            Op::Cast(Cast::Bitcast, inner) => match self.float_source(*inner) {
+                Some(f) => self.f32_lo(f, next, visiting),
+                // Each constant by the constant rule above (finite), the least of them;
+                // `f32_lo` applies the flush rule to it as to a lone constant.
+                None => self.fact_choices(*inner)?.iter().try_fold(f64::INFINITY, |m, k| {
+                    k.is_finite().then(|| m.min(f64::from(*k)))
+                }),
+            },
             Op::Select(_, x, y) => {
                 let lx = self.f32_lo(*x, next, visiting)?;
                 Some(lx.min(self.f32_lo(*y, next, visiting)?))
@@ -1238,10 +1345,13 @@ impl Module {
         let (idx, next) = self.f32_inst(v, depth)?;
         let abs = |v: V| self.f32_abs(v, depth, &mut Vec::new());
         match &self.insts[idx as usize].op {
-            Op::Cast(Cast::Bitcast, inner) => {
-                let f = self.float_source(*inner)?;
-                self.f32_hi(f, next, visiting)
-            }
+            Op::Cast(Cast::Bitcast, inner) => match self.float_source(*inner) {
+                Some(f) => self.f32_hi(f, next, visiting),
+                // As in `f32_lo_form`: the greatest of the constants, all finite.
+                None => self.fact_choices(*inner)?.iter().try_fold(f64::NEG_INFINITY, |m, k| {
+                    k.is_finite().then(|| m.max(f64::from(*k)))
+                }),
+            },
             Op::Select(_, x, y) => {
                 let hx = self.f32_hi(*x, next, visiting)?;
                 Some(hx.max(self.f32_hi(*y, next, visiting)?))

@@ -268,7 +268,10 @@ impl Module {
                 }
                 terms.clear();
                 off = 0;
-                self.split_byte_address(base, 6, &mut terms, &mut off);
+                // The exact range facts only on an offset without the 2 GiB bound (`ranges.rs`):
+                // a merge that strips the bound keeps to what it merged without them.
+                let mut split = || self.split_byte_address(base, 6, &mut terms, &mut off);
+                if clamp.is_none() { self.with_exact_ranges(split) } else { split() }
             }
         } else if tagged_shift {
             alignment = Some(16);
@@ -352,7 +355,8 @@ impl Module {
         }
         let mut terms = Vec::new();
         let mut offset = 0u32;
-        self.split_byte_address(v, 6, &mut terms, &mut offset);
+        // No 2 GiB bound to strip: the exact range facts may split it (`ranges.rs`).
+        self.with_exact_ranges(|| self.split_byte_address(v, 6, &mut terms, &mut offset));
         if terms.len() == 1 && terms[0] == v && offset == 0 {
             return Some((terms, 0, false, None, None));
         }
@@ -868,6 +872,13 @@ impl Module {
     /// Rewrites `min(max(off, off + shift), L)` into `min(off, L - shift) + shift`
     /// for `shift <= L <= 0x7fff_ffc0` so `L - shift` is shared across reads of the
     /// same shifted view while preserving overflow and 2GB-clamp semantics.
+    ///
+    /// With `VICTORYX_EXACT_OPT` ([`Module::exact_ranges`]) also the form `Lower::shifted`
+    /// makes, `min(select(off + shift <u shift, off, off + shift), L)`: the select is that
+    /// maximum for every `off` and `shift` (where the sum does not pass 2^32 it is at least
+    /// `off` and the test fails; where it passes, the wrapped sum is below both `off` and
+    /// `shift`, and the select takes `off`), so the same rewrite gives the same bits. The
+    /// compare becomes `L - shift`, the select the minimum; the sum is left without a use.
     pub(super) fn share_view_shift_bounds(&mut self) {
         let mut uses = None;
         for blk in &self.blocks {
@@ -876,6 +887,28 @@ impl Module {
                 let Some((V::Inst(max), limit @ 0x7fff_ffc0)) = self.umin_limit(op) else {
                     continue;
                 };
+                if self.exact_ranges
+                    && let Some((off, shift, V::Inst(add), cmp)) = self.select_shift_guard(V::Inst(max))
+                {
+                    if !matches!(shift, V::Inst(_)) || self.unsigned_max(shift, 32, 6) > limit {
+                        continue;
+                    }
+                    // The sum's uses: the compare and the select; nothing else sees them.
+                    let counts = uses.get_or_insert_with(|| self.instruction_uses());
+                    if counts[add as usize] != 2 || counts[cmp as usize] != 1 || counts[max as usize] != 1 {
+                        continue;
+                    }
+                    let Op::Call(f, args) = &self.insts[id as usize].op else {
+                        unreachable!()
+                    };
+                    let bound = if args[1] == V::Inst(max) { args[2] } else { args[1] };
+                    let clamp = Op::Call(*f, vec![args[0], off, V::Inst(cmp)]);
+                    let ty = self.insts[add as usize].ty;
+                    self.insts[cmp as usize] = Inst { ty, op: Op::Bin(Bin::Sub, bound, shift, 0) };
+                    self.insts[max as usize].op = clamp;
+                    self.insts[id as usize].op = Op::Bin(Bin::Add, V::Inst(max), shift, 0);
+                    continue;
+                }
                 let Some((a, b)) = self.binary_i32_operands(&self.insts[max as usize].op, 39)
                 else {
                     continue;
@@ -1033,7 +1066,7 @@ impl Module {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::{Attr, Bin, Module, Op, Term, V};
+    use super::super::super::{Attr, Bin, Module, Op, Term, V, pred};
 
     #[test]
     fn reassociate_aligned_add_or_exposes_shared_base_and_coalesces_raw_srv_loads() {
@@ -1194,5 +1227,210 @@ mod tests {
         };
         assert_eq!(m.int_k(lane_v), Some((32, 2)), "((aligned + 8) >> 2) & 3 folded to 2");
     }
-}
 
+    /// A module with raw reads of one 16-byte record of a shifted raw view: dword `k` at
+    /// `UMin(guard, 0x7fff_ffc0)`, `o = (x & index) << 4`, `shift = y & 12` (`Shader::op`), the
+    /// guard `Lower::shifted`'s `select(o + k + shift <u shift, o + k, o + k + shift)` if
+    /// `select`, else a `UMax(o + k, o + k + shift)` of the title's own.
+    /// Returns the module, its block, the loads and the bounds' calls.
+    fn shifted_record(index: u32, select: bool, dwords: u32) -> (Module, usize, Vec<V>, Vec<V>) {
+        let mut m = Module::default();
+        let void = m.void();
+        let sig = m.func_ty(void, vec![]);
+        m.function("main", sig, None, true);
+        let b = m.new_block();
+        let (i1t, i8t, i32t) = (m.int(1), m.int(8), m.int(32));
+        let i8p = m.ptr(i8t);
+        let handle_t = m.named_struct("dx.types.Handle", vec![i8p]);
+        let res_bind_t = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let res_props_t = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let res_ret_t = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let tid_sig = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_sig);
+        let tid_fn = m.function("dx.op.threadId.i32", tid_sig, Some(Attr::ReadNone), false);
+        let bin_sig = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(bin_sig);
+        let bin_fn = m.function("dx.op.binary.i32", bin_sig, Some(Attr::ReadNone), false);
+        let (op93, k0, k1, k4, k12) = (m.i32(93), m.i32(0), m.i32(1), m.i32(4), m.i32(12));
+        let (k39, k40, bound, kidx) = (m.i32(39), m.i32(40), m.i32(0x7fff_ffc0), m.i32(index));
+        let x = m.call(b, tid_fn, vec![op93, k0]);
+        let y = m.call(b, tid_fn, vec![op93, k1]);
+        let idx = m.bin(b, Bin::And, x, kidx);
+        let o = m.bin(b, Bin::Shl, idx, k4);
+        let shift = m.bin(b, Bin::And, y, k12);
+        let bind_sig = m.func_ty(handle_t, vec![i32t, res_bind_t, i32t, i1t]);
+        m.ptr(bind_sig);
+        let bind_fn = m.function("dx.op.createHandleFromBinding", bind_sig, Some(Attr::ReadNone), false);
+        let ann_sig = m.func_ty(handle_t, vec![i32t, handle_t, res_props_t]);
+        m.ptr(ann_sig);
+        let ann_fn = m.function("dx.op.annotateHandle", ann_sig, Some(Attr::ReadNone), false);
+        let raw_sig = m.func_ty(res_ret_t, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+        m.ptr(raw_sig);
+        let raw_fn = m.function("dx.op.rawBufferLoad.i32", raw_sig, Some(Attr::ReadOnly), false);
+        let (k128, k11) = (m.i32(128), m.i32(11));
+        let (space1, srv) = (m.i32(1), m.i8(0));
+        let res_bind = m.aggregate(res_bind_t, &[k128, k128, space1, srv]);
+        let (op217, op216, op139) = (m.i32(217), m.i32(216), m.i32(139));
+        let no = m.bool(false);
+        let h_raw = m.call(b, bind_fn, vec![op217, res_bind, k128, no]);
+        let props = m.aggregate(res_props_t, &[k11, k0]);
+        let h = m.call(b, ann_fn, vec![op216, h_raw, props]);
+        let (undef, mask1) = (m.undef(i32t), m.i8(1));
+        let (mut loads, mut bounds, mut sum) = (Vec::new(), Vec::new(), None);
+        for k in 0..dwords {
+            let kk = m.i32(4 * k);
+            let at = if k == 0 { o } else { m.bin(b, Bin::Or, o, kk) };
+            let biased = m.bin(b, Bin::Add, at, shift);
+            let max = if select {
+                let wrapped = m.cmp(b, pred::IULT, biased, shift);
+                m.select(b, wrapped, at, biased)
+            } else {
+                m.call(b, bin_fn, vec![k39, at, biased])
+            };
+            let clamp = m.call(b, bin_fn, vec![k40, max, bound]);
+            let ld = m.call(b, raw_fn, vec![op139, h, clamp, undef, mask1, k4]);
+            let e = m.extract(b, ld, 0);
+            sum = Some(match sum {
+                None => e,
+                Some(s) => m.bin(b, Bin::Add, s, e),
+            });
+            loads.push(ld);
+            bounds.push(clamp);
+        }
+        let wsig = m.func_ty(void, vec![i32t]);
+        m.ptr(wsig);
+        let sink = m.function("dx.op.storeOutput.i32", wsig, Some(Attr::NoUnwind), false);
+        m.call(b, sink, vec![sum.unwrap()]);
+        m.terminate(b, Term::Ret);
+        (m, b, loads, bounds)
+    }
+
+    fn raw_loads(m: &Module, b: usize) -> Vec<u32> {
+        m.blocks[b].body.iter().copied().filter(|&id| m.raw_srv_load(id).is_some()).collect()
+    }
+
+    /// The three forms of a shifted offset are one value for every offset and every shift up
+    /// to `0x7fff_ffc0`: `select(off + s <u s, off, off + s)` (the translation without
+    /// `VICTORYX_EXACT_OPT`), `UMax(off, off + s)` (with it), and, under the 2 GiB bound `L`,
+    /// `UMin(off, L - s) + s` (`share_view_shift_bounds`) for `UMin(UMax(off, off + s), L)`.
+    #[test]
+    fn the_shift_guard_forms_agree_for_every_offset_and_shift() {
+        const L: u32 = 0x7fff_ffc0;
+        let mut offs = vec![0, 1, 4, 12, 0x7fff_ff00, L - 128, L - 12, L - 4, L - 1, L, L + 1, L + 64];
+        offs.extend([0x8000_0000, 0x8000_0040, 0xffff_ff00, 0xffff_ff7f, 0xffff_ff80, 0xffff_fff0]);
+        offs.extend([0xffff_fff4, 0xffff_fff8, 0xffff_fffc, 0xffff_ffff]);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..4096 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            offs.push(state as u32);
+        }
+        let mut shifts: Vec<u32> = (0..=256).collect();
+        shifts.extend([0x1000, 0x7fff_0000, L - 1, L]);
+        for &s in &shifts {
+            for &off in &offs {
+                let sum = off.wrapping_add(s);
+                let select = if sum < s { off } else { sum };
+                let max = off.max(sum);
+                assert_eq!(select, max, "off {off:#x} shift {s:#x}");
+                let shared = off.min(L - s).wrapping_add(s);
+                assert_eq!(max.min(L), shared, "off {off:#x} shift {s:#x}");
+            }
+        }
+    }
+
+    /// `share_view_shift_bounds`: `UMin(guard, 0x7fff_ffc0)` becomes `UMin(off, 0x7fff_ffc0 -
+    /// s) + s` for a shift bounded by the bound (here `& 12`), for the title's `UMax` guard
+    /// always (as before), for `Lower::shifted`'s select only with the switch; not for a shift
+    /// it cannot bound, nor where the sum or the compare has another use.
+    #[test]
+    fn share_view_shift_bounds_rewrites_only_what_it_proves() {
+        let shape = |m: &Module, v: V| match m.op_of(v) {
+            Some(Op::Bin(Bin::Add, ..)) => "add",
+            Some(Op::Call(..)) => "call",
+            _ => "other",
+        };
+        let shared = |m: &Module, v: V| {
+            let Some(&Op::Bin(Bin::Add, inner, _, _)) = m.op_of(v) else { return false };
+            m.op_of(inner)
+                .and_then(|op| m.binary_i32_operands(op, 40))
+                .is_some_and(|(_, limit)| matches!(m.op_of(limit), Some(Op::Bin(Bin::Sub, ..))))
+        };
+        for (select, on, want) in [(false, false, true), (false, true, true), (true, false, false), (true, true, true)] {
+            let (mut m, _, _, bounds) = shifted_record(0xffff_ffff, select, 1);
+            m.set_exact_ranges(on);
+            m.share_view_shift_bounds();
+            assert_eq!(shared(&m, bounds[0]), want, "select {select} switch {on}");
+            if !want {
+                assert_eq!(shape(&m, bounds[0]), "call");
+            }
+        }
+        for select in [false, true] {
+            // An unbounded shift (`& 0xffff_ffff`: a `shift` of any size).
+            let (mut m, b, _, bounds) = shifted_record(0xffff_ffff, select, 1);
+            m.set_exact_ranges(true);
+            let shift_and = m.blocks[b]
+                .body
+                .iter()
+                .copied()
+                .find(|&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::And, _, k, _) if m.int_k(k) == Some((32, 12))))
+                .unwrap();
+            let Op::Bin(_, y, _, _) = m.insts[shift_and as usize].op else { unreachable!() };
+            let all = m.i32(u32::MAX);
+            m.insts[shift_and as usize].op = Op::Bin(Bin::And, y, all, 0);
+            m.share_view_shift_bounds();
+            assert_eq!(shape(&m, bounds[0]), "call", "a shift past the bound: left as it is ({select})");
+        }
+        // The sum, or the select's compare, used once more.
+        for (select, extra) in [(false, "sum"), (true, "sum"), (true, "compare")] {
+            let (mut m, b, _, bounds) = shifted_record(0xffff_ffff, select, 1);
+            m.set_exact_ranges(true);
+            let Some((guard, _)) = m.umin_limit(m.op_of(bounds[0]).unwrap()) else { unreachable!() };
+            let used = match (m.op_of(guard), extra) {
+                (Some(&Op::Select(c, _, _)), "compare") => {
+                    let (one, zero) = (m.i32(1), m.i32(0));
+                    m.select(b, c, one, zero)
+                }
+                (Some(&Op::Select(_, _, sum)), _) => sum,
+                (Some(op), _) => m.binary_i32_operands(op, 39).unwrap().1,
+                _ => unreachable!(),
+            };
+            let (i32t, void) = (m.int(32), m.void());
+            let wsig = m.func_ty(void, vec![i32t]);
+            m.ptr(wsig);
+            let sink = m.function("dx.op.storeOutput.i32", wsig, Some(Attr::NoUnwind), false);
+            m.call(b, sink, vec![used]);
+            m.share_view_shift_bounds();
+            assert_eq!(shape(&m, bounds[0]), "call", "the {extra} with another use: left as it is ({select})");
+        }
+    }
+
+    /// The reads of one record of a shifted view with an unbounded index: the title's own
+    /// `UMax` guard is taken apart and the reads merge (as before); `Lower::shifted`'s select
+    /// is not, so nothing merges. With the index bounded and the exact range facts on,
+    /// `drop_proven_view_bounds` frees the offsets and the reads merge into one 16-byte read at
+    /// the record, guard and bound gone.
+    #[test]
+    fn shifted_record_reads_merge_only_where_their_bounds_are_proven() {
+        let (mut m, b, _, _) = shifted_record(0xffff_ffff, false, 4);
+        assert!(m.coalesce_raw_loads(false), "the title's UMax: taken apart");
+        assert_eq!(raw_loads(&m, b).len(), 1);
+        let (mut m, b, _, _) = shifted_record(0xffff_ffff, true, 4);
+        assert!(!m.coalesce_raw_loads(false), "Lower::shifted's select: left alone");
+        assert_eq!(raw_loads(&m, b).len(), 4);
+        m.set_exact_ranges(true);
+        assert!(!m.drop_proven_view_bounds(), "an index of 2^32 values: nothing proven");
+        let (mut m, b, _, _) = shifted_record(0xffff, true, 4);
+        assert!(!m.drop_proven_view_bounds(), "without the switch: nothing");
+        m.set_exact_ranges(true);
+        assert!(m.drop_proven_view_bounds());
+        m.drop_dead();
+        assert!(m.coalesce_raw_loads(false));
+        let loads = raw_loads(&m, b);
+        assert_eq!(loads.len(), 1, "one read of the record");
+        let (_, args, _) = m.raw_srv_load(loads[0]).unwrap();
+        assert_eq!(m.int_k(args[4]), Some((8, 15)), "4 dwords");
+        assert!(matches!(m.op_of(args[2]), Some(Op::Bin(Bin::Add, ..))), "at o + shift, no bound");
+    }
+}

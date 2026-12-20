@@ -442,7 +442,9 @@ mod gpu {
 
     /// Every bit of both derivatives the same with `VICTORYX_QUAD_DERIVS` as without, on the
     /// card and on WARP: `cargo test --release -p vx-shader --lib quad_derivs -- --ignored
-    /// --nocapture`. A run that passes on the host's card is what the switch waits for.
+    /// --nocapture`. A run that passes on the host's card is what the switch waits for. On an
+    /// RX 9070 XT (and WARP) it fails: NaN results differ in sign and payload (WARP: also the
+    /// sign of some zeros); every finite result is the same.
     #[test]
     #[ignore = "runs on the host GPU and WARP"]
     fn derivatives_match_the_quad_read_differences_bit_for_bit() {
