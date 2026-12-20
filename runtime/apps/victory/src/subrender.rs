@@ -698,6 +698,42 @@ mod tests {
     }
 
     #[test]
+    fn a_segment_bound_needs_settled_weights_and_the_same_queue_tail() {
+        let settled = 3 * EMA_WRITE_DONE;
+        let stamp = segment_stamp(settled, 127).unwrap();
+        assert_eq!(stamp, 3 << 7 | 127);
+        // A write under way (one or more writers counted in the low bits).
+        for writing in [settled + 1, settled + 2, settled + EMA_WRITE_DONE - 1] {
+            assert_eq!(segment_stamp(writing, 127), None);
+        }
+        // Only the queue index's low 7 bits count.
+        assert_eq!(segment_stamp(settled, 127 + 128), Some(stamp));
+        let kept = stamp << 30 | 120 << 23 | 127 << 16 | 2500;
+        assert_eq!(segment_prefix_bound(kept, stamp, 123), Some(2500));
+        // Another finished write, or another tail: the bound is not used.
+        for other in [segment_stamp(settled + EMA_WRITE_DONE, 127), segment_stamp(settled, 0)] {
+            assert_eq!(segment_prefix_bound(kept, other.unwrap(), 123), None);
+        }
+    }
+
+    #[test]
+    fn segment_stamps_wrap_after_27_bits_of_finished_writes() {
+        let wrap = (1u64 << 27) * EMA_WRITE_DONE;
+        assert_eq!(segment_stamp(wrap - EMA_WRITE_DONE, 127), Some((1 << 34) - 1));
+        // The stamp before this fix went past 34 bits here and the bound
+        // was never kept again.
+        assert_eq!(segment_stamp(wrap, 127), Some(127));
+        assert_eq!(segment_stamp(wrap + 1, 127), None);
+        assert_eq!(segment_stamp(wrap + EMA_WRITE_DONE, 5), Some(1 << 7 | 5));
+        // Packed as `stamp << 30`, every stamp fits a u64 and reads back.
+        for revision in [0, wrap - EMA_WRITE_DONE, wrap, 5 * wrap + 9 * EMA_WRITE_DONE] {
+            let stamp = segment_stamp(revision, 127).unwrap();
+            assert!(stamp < 1 << 34);
+            assert_eq!((stamp << 30 | 1 << 23 | 9 << 16 | 77) >> 30, stamp);
+        }
+    }
+
+    #[test]
     fn lighting_wave_puts_the_producer_ahead_of_c() {
         let source = 0x5000;
         let (a2, b, c) = (PART_A2_PHASE.addr(), PART_B_PHASE.addr(), PART_C_PHASE.addr());
@@ -2371,10 +2407,16 @@ static WEIGHT_REVISION: AtomicU64 = AtomicU64::new(0);
 static SEGMENT_BOUND: AtomicU64 = AtomicU64::new(0);
 const EMA_WRITE_DONE: u64 = 1 << 16;
 
+/// `VICTORYX_SUBRENDER_FAST_POP=1` (off by default): the worker pop keeps
+/// the weight bound of the queue behind the head and skips its scan while
+/// the bound says nothing there would be hoisted; a wave with no hoist
+/// room skips its reorder. Only with the dynamic pop it serves.
 fn fast_pop_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     CREDIT_HOOKS_READY.load(Ordering::Relaxed)
-        && *ENABLED.get_or_init(|| std::env::var("VICTORYX_SUBRENDER_FAST_POP").as_deref() == Ok("1"))
+        && *ENABLED.get_or_init(|| {
+            std::env::var("VICTORYX_SUBRENDER_FAST_POP").as_deref() == Ok("1") && lpt_dynamic_pop_enabled()
+        })
 }
 
 fn a2_first_enabled() -> bool {
@@ -2538,6 +2580,20 @@ fn pop_credit(pop_idx: u32, initial: u32, workers: u32, active: u32, count: usiz
     } else {
         PopCredit::MayHoist
     }
+}
+
+/// The stamp a segment bound is kept under (`VICTORYX_SUBRENDER_FAST_POP`):
+/// the count of finished weight writes, then the queue's 7-bit write index;
+/// `None` while a write is under way (the low 16 bits of `revision` count
+/// writers in progress). The packed bound has 34 bits for it, so the count
+/// keeps its low 27 bits and wraps. Before, a stamp past 34 bits turned
+/// the bound off for the rest of the run. A wrapped stamp cannot match an
+/// old bound by chance: each wave clears the bound.
+///
+/// Ported from skuza-oss/vodka f202b48 and e3ff0e0 (GPL-3.0-or-later).
+fn segment_stamp(revision: u64, write_idx: u32) -> Option<u64> {
+    let finished = (revision / EMA_WRITE_DONE) & ((1 << 27) - 1);
+    revision.is_multiple_of(EMA_WRITE_DONE).then_some(finished << 7 | u64::from(write_idx & 127))
 }
 
 fn segment_prefix_bound(cached: u64, wave: u64, head: usize) -> Option<u32> {
@@ -2865,7 +2921,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
     }
     let previous_pops = LPT_WAVE_POPS.swap(0, Ordering::AcqRel);
     let credit_tracking = CREDIT_HOOKS_READY.load(Ordering::Relaxed);
-    let fast = fast_pop_enabled() && lpt_dynamic_pop_enabled();
+    let fast = fast_pop_enabled();
     let workers = wave_workers(pending, LPT_THREADS.load(Ordering::Relaxed));
     let (room, carried) = begin_wave_credits(
         &ACTIVE_DYN_HOISTED,
@@ -2877,6 +2933,14 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
     );
     if fast {
         SEGMENT_BOUND.store(0, Ordering::Relaxed);
+        // No hoist room: the wave stays in queue order, where injection
+        // already put each split producer ahead of its consumers, so there
+        // is nothing to scan or rewrite under the queue lock (after
+        // skuza-oss/vodka f202b48, GPL-3.0-or-later).
+        if room == 0 {
+            lpt_flush_pending_wakes();
+            return res;
+        }
     }
 
     let order = LightingOrder::current(
@@ -3099,22 +3163,27 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         let use_ema = matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
         let (allow_dep, _, _) = hoist_dep_cfg();
         let head_phase = (head_ptr as *const usize).read();
-        let revision = WEIGHT_REVISION.load(Ordering::Acquire);
-        // The head runs next either way: its real readiness decides whether
-        // it is skipped, not whether it could itself have been hoisted.
-        let (head_ready, _, head_w) = lpt_eval_phase(head_phase, base, use_ema, fast, allow_dep);
         let order = LightingOrder::current(
             SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
             SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
         );
-        let write_idx = ((base + 0x9C3_BE48) as *const u32).read_volatile() as u64 & 127;
-        let stamp = (revision / EMA_WRITE_DONE) << 7 | write_idx;
-        let stable_bound = fast && revision.is_multiple_of(EMA_WRITE_DONE) && stamp < (1 << 34);
-        // A bound says only that nothing behind the head outweighs it; a
-        // producer may still have to go ahead of a consumer, so scan then.
-        if stable_bound
+        // `VICTORYX_SUBRENDER_FAST_POP`: the bound of the segment behind the
+        // head, if the weights are not being written now. A bound says only
+        // that nothing behind the head outweighs it, and a producer may have
+        // to go ahead of a consumer even so: no bound then.
+        let cache = if fast && order.is_none() {
+            let revision = WEIGHT_REVISION.load(Ordering::Acquire);
+            let write_idx = ((base + 0x9C3_BE48) as *const u32).read_volatile();
+            segment_stamp(revision, write_idx).map(|stamp| (revision, stamp))
+        } else {
+            None
+        };
+        // The head runs next either way: its real readiness decides whether
+        // it is skipped, not whether it could itself have been hoisted. Its
+        // weight matters only when it is ready.
+        let (head_ready, _, head_w) = lpt_eval_phase(head_phase, base, use_ema, false, allow_dep);
+        if let Some((revision, stamp)) = cache
             && head_ready
-            && order.is_none()
             && let Some(bound) = segment_prefix_bound(SEGMENT_BOUND.load(Ordering::Relaxed), stamp, slot0)
             && (bound < DYN_HEAVY_US || bound <= head_w)
             && revision == WEIGHT_REVISION.load(Ordering::Acquire)
@@ -3135,7 +3204,9 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
                 break;
             }
             let phase = (ptr as *const usize).read();
-            let (_, hoistable, w) = lpt_eval_phase(phase, base, use_ema, fast, allow_dep);
+            // A bound to keep must cover tasks not ready yet, which may
+            // become ready before a later pop reads it.
+            let (_, hoistable, w) = lpt_eval_phase(phase, base, use_ema, cache.is_some(), allow_dep);
             bound = bound.max(w);
             if hoistable {
                 if order.is_some_and(|order| phase == order.producer) {
@@ -3148,7 +3219,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
                 }
             }
         }
-        if stable_bound
+        if let Some((revision, stamp)) = cache
             && revision == WEIGHT_REVISION.load(Ordering::Acquire)
             && let Ok(bound) = u16::try_from(bound)
         {

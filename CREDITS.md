@@ -182,6 +182,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
     uttogg's #3051), under the same switch.
   - The mirror temporal filter weights Part A/A2 uploads, carried to Part B's context where the
     mirror is resolved (7fc1ea0, VODKA's #3543), under the same switch.
+  - The recording threads' fast pop kept off by default: its segment stamp that wraps instead
+    of switching the bound off, no bound while a split producer must go first, and no wave
+    reorder without hoist room (f202b48, e3ff0e0), for `VICTORYX_SUBRENDER_FAST_POP=1`.
 
 ## Fixes from larp-more-better
 
