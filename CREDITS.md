@@ -178,6 +178,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - The phase 11 split's Part A ending its render targets and running the title's cleanup
     call, and Part B repeating the scene colour UAV request (6fe66ca, f202b48; VODKA credits
     the latter to iPixzl's #3186), under the same switch.
+  - Each split lighting part's own copy of the phase's viewport (f202b48; VODKA credits it to
+    uttogg's #3051), under the same switch.
 
 ## Fixes from larp-more-better
 

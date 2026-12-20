@@ -1140,6 +1140,78 @@ mod tests {
         }
     }
 
+    // The title's side of SITE_LIGHT_VP: the viewport saved at [rsp + 0x98]
+    // right before the call, and reloaded from there after it (the reload is
+    // written to `*saved`).
+    std::arch::global_asm!(
+        "
+        .globl vx_test_site_vp
+    vx_test_site_vp:
+        push rbx
+        sub rsp, 0xa0
+        mov rbx, rdx
+        mov [rsp + 0x98], rcx
+        call vx_light_vp
+        mov rdx, [rsp + 0x98]
+        mov [rbx], rdx
+        add rsp, 0xa0
+        pop rbx
+        ret
+        "
+    );
+
+    unsafe extern "C" {
+        fn vx_test_site_vp(viewport: usize, saved: *mut usize) -> usize;
+    }
+
+    #[test]
+    fn each_lighting_part_sets_and_reloads_its_own_viewport() {
+        extern "system" fn fake_set_viewport(viewport: usize) -> usize {
+            viewport
+        }
+        LIGHT_SET_VP_TARGET.store(fake_set_viewport as *const () as usize, Ordering::Release);
+        let shared = vec![0x5Au8; LIGHT_VIEWPORT_SIZE];
+        let original = shared.as_ptr() as usize;
+        let mut saved = 0usize;
+        // Unsplit: the title's own viewport, set and reloaded.
+        assert_eq!(TLS_LIGHT_ROLE.with(Cell::get), 0);
+        // SAFETY: the site has the checked frame; `shared` is a whole viewport.
+        assert_eq!(unsafe { vx_test_site_vp(original, &mut saved) }, original);
+        assert_eq!(saved, original);
+        let mut copies = [0usize; 4];
+        for role in 1..=4u8 {
+            TLS_LIGHT_ROLE.with(|r| r.set(role));
+            // SAFETY: as above.
+            let set = unsafe { vx_test_site_vp(original, &mut saved) };
+            TLS_LIGHT_ROLE.with(|r| r.set(0));
+            assert_eq!(set, saved, "the setter and the reload see the same copy");
+            assert_ne!(set, original);
+            assert_eq!(set % 64, 0);
+            // SAFETY: the role's static copy, whole.
+            let copy = unsafe { std::slice::from_raw_parts_mut(set as *mut u8, LIGHT_VIEWPORT_SIZE) };
+            assert!(copy.iter().all(|&b| b == 0x5A));
+            copy.fill(role);
+            copies[usize::from(role - 1)] = set;
+        }
+        for (n, copy) in copies.into_iter().enumerate() {
+            // SAFETY: as above.
+            let copy = unsafe { std::slice::from_raw_parts(copy as *const u8, LIGHT_VIEWPORT_SIZE) };
+            assert!(copy.iter().all(|&b| b == n as u8 + 1), "role {} kept its own writes", n + 1);
+        }
+        assert!(shared.iter().all(|&b| b == 0x5A), "the title's viewport is not written");
+        assert_eq!(on_light_vp(0), 0);
+    }
+
+    #[test]
+    fn the_viewport_site_and_check_are_one_block() {
+        assert_eq!(rel32_target(SITE_LIGHT_VP.rva, &SITE_LIGHT_VP.expected), LIGHT_SET_VP);
+        let saved = &LIGHT_FIX_TARGET_CHECKS[0];
+        assert_eq!(saved.rva + saved.expected.len(), SITE_LIGHT_VP.rva);
+        // lea rcx, [rbx + 0x780] / mov [rsp + 0x98], rcx
+        assert_eq!(saved.expected[3..7], 0x780u32.to_le_bytes());
+        assert_eq!(saved.expected[11..15], 0x98u32.to_le_bytes());
+    }
+
     #[test]
     fn a2_resumes_with_the_titles_dil_and_b_and_c_with_this() {
         let null_cell = 0usize;
@@ -1812,6 +1884,24 @@ const SITE_LIGHT_4E: CallSitePatch = CallSitePatch { name: "light_at_4e", rva: 0
 const LIGHT_2WAY_TARGET_CHECKS: [ByteCheck; 2] = [
     ByteCheck { name: "lighting body", rva: 0x015B_4AB0, expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54] },
     ByteCheck { name: "lighting epilog", rva: 0x015B_6D84, expected: &[0xE8, 0xF7, 0x65, 0xA7, 0x00, 0xE8, 0xD2, 0xD3, 0xA4, 0x03] },
+];
+
+/// Every lighting part's prologue sets the phase's one viewport,
+/// `this + 0x780`, with this call to 0x5003ee0 (`VICTORYX_SPLIT_FIXES`).
+const SITE_LIGHT_VP: CallSitePatch = CallSitePatch { name: "light_vp", rva: 0x015B_4B3A, expected: [0xE8, 0xA1, 0xF3, 0xA4, 0x03] };
+const LIGHT_SET_VP: usize = 0x0500_3EE0;
+
+/// What the lighting split's fixes rely on besides their call sites
+/// (`VICTORYX_SPLIT_FIXES`), checked with `LIGHT_2WAY_TARGET_CHECKS`: a
+/// mismatch leaves lighting unsplit.
+const LIGHT_FIX_TARGET_CHECKS: [ByteCheck; 1] = [
+    // lea rcx, [rbx + 0x780] / mov [rsp + 0x98], rcx, right before
+    // SITE_LIGHT_VP: the viewport and the slot it is reloaded from.
+    ByteCheck {
+        name: "lighting viewport and saved slot",
+        rva: 0x015B_4B2B,
+        expected: &[0x48, 0x8D, 0x8B, 0x80, 0x07, 0x00, 0x00, 0x48, 0x89, 0x8C, 0x24, 0x98, 0x00, 0x00, 0x00],
+    },
 ];
 /// `0x15b5c3c`: `mov eax, [rip + 0x5852eea]` (strict), then the title's TLS
 /// array load at `0x15b5c42`, which `vx_loader::tls` rewrites when the
@@ -3293,6 +3383,9 @@ static ORIG_FREE_PHASE: AtomicUsize = AtomicUsize::new(0);
 static TITLE_TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 static LIGHT_MARKER_TARGET: AtomicUsize = AtomicUsize::new(0);
+/// The viewport setter (`LIGHT_SET_VP`) `vx_light_vp` tail-jumps to.
+#[unsafe(no_mangle)]
+static LIGHT_SET_VP_TARGET: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 static LIGHT_5120_TARGET: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
@@ -3823,6 +3916,43 @@ unsafe fn bind_static_cbv(base: usize, gctx: usize, id_rva: usize, cbv_rva: usiz
     }
 }
 
+/// A lighting viewport (grcViewport): the size of the one at `this + 0x780`.
+const LIGHT_VIEWPORT_SIZE: usize = 0x730;
+
+#[repr(C, align(64))]
+struct LightViewport(UnsafeCell<[u8; LIGHT_VIEWPORT_SIZE]>);
+
+// SAFETY: one per split role (1 to 4), used only by the worker running that
+// role's part; `LIGHT_IN_FLIGHT` keeps the next frame's parts from starting
+// before every part of this one has left the title.
+unsafe impl Sync for LightViewport {}
+
+/// Each split lighting part's own copy of the phase's viewport, by role - 1.
+static LIGHT_VIEWPORTS: [LightViewport; 4] =
+    [const { LightViewport(UnsafeCell::new([0; LIGHT_VIEWPORT_SIZE])) }; 4];
+
+/// Called by `vx_light_vp` with the viewport a lighting part's prologue
+/// sets (`this + 0x780`). Run whole, the phase has one thread changing that
+/// one viewport: matrix updates (0x4e3d5c0) and jitter changes (0x4fa0510)
+/// come before the upload that reads it (0x4fa2d00). Split, two to four
+/// parts would write and upload the same object at once, so each gets a
+/// copy of it here, made when its prologue sets it, and works on that.
+/// Unsplit (role 0) it is left alone (returns 0).
+///
+/// Ported from skuza-oss/vodka f202b48 (GPL-3.0-or-later; VODKA credits
+/// the viewport isolation to uttogg's #3051).
+extern "C" fn on_light_vp(original: usize) -> usize {
+    let role = TLS_LIGHT_ROLE.with(Cell::get);
+    if original == 0 || !(1..=4).contains(&role) {
+        return 0;
+    }
+    let copy = LIGHT_VIEWPORTS[usize::from(role - 1)].0.get().cast::<u8>();
+    // SAFETY: `original` is the phase's live viewport, read only here; the
+    // copy is this role's, see `LightViewport`.
+    unsafe { std::ptr::copy_nonoverlapping(original as *const u8, copy, LIGHT_VIEWPORT_SIZE) };
+    copy as usize
+}
+
 /// Whether Part A2 resumes with the title's own `dil` (`VICTORYX_SPLIT_FIXES`,
 /// set once `LIGHT_4WAY_TARGET_CHECKS` passed and the 4-way tier went in).
 static A2_DIL_EXACT: AtomicBool = AtomicBool::new(false);
@@ -4145,6 +4275,7 @@ extern "system" fn light_at_4e(ctx: usize, marker_id: u32) -> u64 {
 }
 
 unsafe extern "C" {
+    fn vx_light_vp();
     fn vx_light_at_3f();
     fn vx_light_at_5120();
     fn vx_light_at_49();
@@ -4152,6 +4283,40 @@ unsafe extern "C" {
     fn vx_p11_at_58();
     fn vx_p11_at_6d();
 }
+
+// `vx_light_vp` stands in for the call at SITE_LIGHT_VP (`SiteHook::Call`):
+// entered by a `call`, it leaves by tail-jumping to the setter, whose `ret`
+// returns to the title, so stack and shadow stack stay balanced. When
+// `on_light_vp` gives a copy, the setter gets it and so does the slot the
+// title saved the viewport in at [rsp + 0x98] and reloads it from later
+// ([rsp + 0xa0] here, past the return address). The setter takes `rcx`
+// alone; rdx, r8 and r9 are kept anyway. Four pushes after the return
+// address and 0x28 leave rsp 16-aligned at the helper's call.
+std::arch::global_asm!(
+    "
+    .globl vx_light_vp
+vx_light_vp:
+    push rcx
+    push rdx
+    push r8
+    push r9
+    sub rsp, 0x28
+    call {on_vp}
+    add rsp, 0x28
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    test rax, rax
+    jz 1f
+    mov rcx, rax
+    mov [rsp + 0xa0], rax
+1:
+    jmp qword ptr [rip + {set_vp}]
+    ",
+    on_vp = sym on_light_vp,
+    set_vp = sym LIGHT_SET_VP_TARGET,
+);
 
 // The six split stubs are entered by a `jmp` written over a title `call`
 // (`install_sites`, `SiteHook::Jump`), so no return address is pushed on
@@ -4692,6 +4857,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
         None => false,
     };
     LIGHT_MARKER_TARGET.store(base + 0x0036_9A50, Ordering::Release);
+    LIGHT_SET_VP_TARGET.store(base + LIGHT_SET_VP, Ordering::Release);
     LIGHT_5120_TARGET.store(base + 0x050C_CB70, Ordering::Release);
     LIGHT_63B4_TARGET.store(base + 0x052D_22E0, Ordering::Release);
     LIGHT_3F_RESUME.store(base + SITE_LIGHT_3F.rva + 5, Ordering::Release);
@@ -4775,20 +4941,23 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
         //    earlier, complete tiers in use. The split stubs are entered by
         //    `jmp` (CET shadow-stack balanced, see the stubs' comment).
         if free_ok && want_light_split {
+            // The fixes' sites go in with the 2-way ones, all or none.
+            let fixes = split_fixes_enabled();
+            let mut sites = vec![
+                (SITE_LIGHT_3F, jump(vx_light_at_3f as *const () as usize)),
+                (SITE_LIGHT_47, call(light_at_47 as *const () as usize)),
+                (SITE_LIGHT_49, jump(vx_light_at_49 as *const () as usize)),
+                (SITE_LIGHT_49B, call(light_at_49b as *const () as usize)),
+                (SITE_LIGHT_4E, call(light_at_4e as *const () as usize)),
+            ];
+            let fix_checks: &[ByteCheck] = if fixes { &LIGHT_FIX_TARGET_CHECKS } else { &[] };
+            if fixes {
+                sites.push((SITE_LIGHT_VP, call(vx_light_vp as *const () as usize)));
+            }
             let two_way = verify_byte_checks(base, &LIGHT_2WAY_TARGET_CHECKS)
+                .and_then(|()| verify_byte_checks(base, fix_checks))
                 .and_then(|()| verify_tls_load_check(base, &LIGHT_49_TARGET_CHECK))
-                .and_then(|()| {
-                    install_sites(
-                        base,
-                        &[
-                            (SITE_LIGHT_3F, jump(vx_light_at_3f as *const () as usize)),
-                            (SITE_LIGHT_47, call(light_at_47 as *const () as usize)),
-                            (SITE_LIGHT_49, jump(vx_light_at_49 as *const () as usize)),
-                            (SITE_LIGHT_49B, call(light_at_49b as *const () as usize)),
-                            (SITE_LIGHT_4E, call(light_at_4e as *const () as usize)),
-                        ],
-                    )
-                });
+                .and_then(|()| install_sites(base, &sites));
             match two_way {
                 Ok(()) => {
                     SPLIT_INSTALLED.store(true, Ordering::Release);
