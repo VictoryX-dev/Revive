@@ -102,3 +102,67 @@ pub(crate) fn module() -> HleModule {
 pub use vx_gpu::hud_layout::{
     enable_live, selected_edges, selected_virtual_size, set_active_virtual_size, virtual_hud,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NAMES: [&str; 6] = [
+        "D3D12ConfigureVirtualMemoryX",
+        "D3D12XboxCreateDevice",
+        "D3D12SerializeRootSignature",
+        "D3D12SerializeVersionedRootSignature",
+        "D3D12CreateRootSignatureDeserializer",
+        "IID_ID3D12Device",
+    ];
+
+    #[test]
+    fn module_names_the_dll_and_its_exports() {
+        let m = module();
+        assert_eq!(m.name, "d3d12x");
+        assert_eq!(m.dlls, &["d3d12_xs.dll"]);
+        let names: Vec<&str> = m.exports.iter().map(|e| e.name).collect();
+        assert_eq!(names, NAMES);
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), NAMES.len());
+        assert!(m.exports.iter().all(|e| e.address != 0));
+    }
+
+    #[test]
+    fn exports_point_at_the_functions_and_device_iid() {
+        let m = module();
+        let address = |name: &str| {
+            m.exports
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap_or_else(|| panic!("no export {name}"))
+                .address
+        };
+        assert_eq!(
+            address("D3D12ConfigureVirtualMemoryX"),
+            device::configure_virtual_memory as *const () as usize
+        );
+        assert_eq!(
+            address("D3D12XboxCreateDevice"),
+            create_device as *const () as usize
+        );
+        assert_eq!(
+            address("D3D12SerializeRootSignature"),
+            vx_gpu::root::serialize as *const () as usize
+        );
+        assert_eq!(
+            address("D3D12SerializeVersionedRootSignature"),
+            vx_gpu::root::serialize_versioned as *const () as usize
+        );
+        assert_eq!(
+            address("D3D12CreateRootSignatureDeserializer"),
+            vx_gpu::root::create_deserializer as *const () as usize
+        );
+        assert_eq!(
+            address("IID_ID3D12Device"),
+            (&raw const device::IID) as usize
+        );
+    }
+}
