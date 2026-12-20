@@ -167,6 +167,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
     1 ms, as a switch (`VICTORYX_DESCRIPTOR_PARK`) (bc10254).
   - Plain DirectStorage file reads into a mip handle's transient buffer read straight there,
     not beside it and copied (7971c01).
+  - Level 0 of a CPU-readable streamed texture detiled once per slice, for the title's CPU
+    image and the upload alike (3377e4e); VODKA adapted it from EmanuelErnesto's
+    larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
 
 ## Projects larp builds on (as larp credits them)
 
