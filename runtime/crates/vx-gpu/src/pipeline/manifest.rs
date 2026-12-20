@@ -333,6 +333,18 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_MFG_UNLOCKER",
     "VICTORYX_MFG_UNLOCKER_DLL",
     "VICTORYX_XEFG_QUEUE",
+    // batch B3: the title's crash guards and its lock's spin, patched in the title's code
+    // before it runs; none reaches a pipeline description.
+    "VICTORYX_RECORD_POOL",
+    "VICTORYX_POOL_EMPTY_SOFT",
+    "VICTORYX_CHILD_GUARD",
+    "VICTORYX_SR_DESTROY_GUARD",
+    "VICTORYX_JOBPOOL_SCALE",
+    "VICTORYX_RECSET_GUARD",
+    "VICTORYX_CONSTANT_HEAP_WATCH",
+    "VICTORYX_VEHICLE_POOL_LOCK",
+    "VICTORYX_GLOBAL_TABLE_RECHECK",
+    "VICTORYX_TTAS_SPINFIX",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

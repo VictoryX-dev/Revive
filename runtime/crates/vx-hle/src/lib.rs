@@ -30,6 +30,7 @@ macro_rules! assert_layout {
 
 /// The automated benchmark harness (`VICTORYX_BENCH`, `VICTORYX_BENCH_COORDS`).
 pub mod bench;
+pub mod crashguard;
 pub mod firstperson;
 mod host;
 pub mod hostheap;
@@ -39,6 +40,7 @@ pub mod modules;
 pub mod inputnames;
 mod registry;
 pub mod rainrange;
+pub mod recguard;
 pub mod runtime;
 pub mod mapmouse;
 pub mod settings;

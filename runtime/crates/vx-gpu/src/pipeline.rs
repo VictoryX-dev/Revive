@@ -1118,7 +1118,24 @@ pub(crate) fn save_lists_soon() {
 /// The pipelines' part of the report when the host device is removed
 /// (`blobs::removal_note`).
 pub(crate) fn removal_note() -> String {
-    blobs::removal_note()
+    let mut note = blobs::removal_note();
+    // batch B3
+    for more in REMOVAL_NOTES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        note.push_str("; ");
+        note.push_str(&more());
+    }
+    note
+}
+
+// batch B3
+/// What the runtime adds to the report of the host device's removal, in the
+/// order added (`apps/victory` `constheap`: where the title's constant heap
+/// stood, since a heap run dry ends in a device loss too).
+static REMOVAL_NOTES: std::sync::Mutex<Vec<fn() -> String>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds `note` to what the report of the host device's removal says.
+pub fn notes_at_removal(note: fn() -> String) {
+    REMOVAL_NOTES.lock().unwrap_or_else(|e| e.into_inner()).push(note);
 }
 
 /// `dump` prints every thread's stack (`vx_loader::dump_stacks`); the

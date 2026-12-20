@@ -272,6 +272,19 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // batch B3: the title's crash guards; each compares the bytes it changes and refuses another build.
+    crate::record_room::install(&hash, image.base());
+    crate::poolfull::install(&hash, image.base());
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { vx_hle::crashguard::install(&hash, image.base()) };
+    // SAFETY: as above.
+    unsafe { vx_hle::crashguard::install_sr_destroy(&hash, image.base()) };
+    crate::jobpool::install(&hash, image.base());
+    // SAFETY: the mapped title image of that size; no title thread runs yet.
+    unsafe { vx_hle::recguard::install(&hash, image.base(), image.info().size_of_image as usize) };
+    crate::constheap::install(&hash, image.base());
+    crate::vehpool::install(&hash, image.base(), image.info().size_of_image as usize);
+    crate::spinfix::install(&hash, image.base());
     // Direct 1:1 mouse camera (`VICTORYX_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vx_hle::mousehook::install(image.base()) };

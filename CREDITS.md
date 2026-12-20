@@ -235,6 +235,11 @@ which licence. Nothing listed here is presented as ReVIve's own.
     compiling, within a lookahead, as a switch (`VICTORYX_COMPILE_DEDUP`) (e29d946).
   - Draws of world geometry left out while their pipeline is made, as an opt-in switch that
     lowers the picture (`VICTORYX_ASYNC_GEOMETRY`, off by default) (6ac2444).
+  - More room in the title's draw-record pool, inside the region it already commits, and
+    scratch records once it is spent instead of an access violation (15449c1), as
+    `VICTORYX_RECORD_POOL`.
+  - A first bind of a global table that waited for the writer looking at the written byte
+    again before it drains, as `VICTORYX_GLOBAL_TABLE_RECHECK`.
 
 ## Fixes from larp-more-better
 
@@ -258,6 +263,18 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - DirectStorage fills of texture memory read by the texture thread as they land, with its
     `own_write` rule for which reader may read them, as a switch
     (`VICTORYX_STORAGE_WRITES_AHEAD`).
+  - An element pool's take that finds it spent returning empty instead of trapping
+    (`poolfull.rs`), as `VICTORYX_POOL_EMPTY_SOFT`.
+  - A composite entity's child with a null vtable skipped instead of called (`crashguard.rs`),
+    as `VICTORYX_CHILD_GUARD`.
+  - The stochastic reflections' destroy freeing an object both tile lists name once, the
+    destroy guard alone of `rtultra.rs`, as `VICTORYX_SR_DESTROY_GUARD`.
+  - The task graph's batch-context pool made four times the title's count (`jobpool.rs`), as
+    `VICTORYX_JOBPOOL_SCALE`.
+  - A watch on the record sets' 16-bit capacity overflow, and the option to drop a set's
+    oldest records before it (`recguard.rs`), as `VICTORYX_RECSET_GUARD`.
+  - Its spin fixes for the title's recursive lock, job-queue pop and frame heaps' allocator
+    (`hooks.rs`), as `VICTORYX_TTAS_SPINFIX`.
 
 ## Pipeline workers from VIctory Bogdy
 
@@ -287,6 +304,11 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Its wait history: the worst first-draw wait of a pipeline, decayed by 1/8 a run, times
     the runs that drew it, as the warm order of the next start, as a switch
     (`VICTORYX_WARM_BY_WAITS`, `vx-gpu` `pipeline/waited.rs`; 9293224).
+  - The once-a-minute count of the draw-record pool's fill (`at_pool.rs`), warned from 90 %.
+  - The watch on the title's constant heap's free units (`constant_heap.rs`, its watch alone), as
+    `VICTORYX_CONSTANT_HEAP_WATCH`.
+  - The vehicle pool's per-object update under its nodes lock for its whole length
+    (`vehicle_pool.rs`, its lock alone), as `VICTORYX_VEHICLE_POOL_LOCK`.
 
 ## Projects larp builds on (as larp credits them)
 

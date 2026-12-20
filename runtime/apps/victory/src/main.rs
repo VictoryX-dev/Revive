@@ -6,21 +6,27 @@
 mod advisor;
 mod agility;
 mod census;
+mod constheap;
 mod copyback;
 mod heap_events;
 mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod jobpool;
 mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod poolfull;
+mod record_room;
 mod run;
 mod shader;
+mod spinfix;
 mod subrender;
 mod translate;
+mod vehpool;
 mod zeroing;
 mod ziplogs;
 
