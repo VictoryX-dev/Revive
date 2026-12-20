@@ -180,6 +180,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
     #3969).
   - The ray-tracing counters (u252) of 6 replacement shaders compiled in only for the
     diagnostics build (d582f18).
+  - Wave votes the branch into their block already answers, and selects nested on their own
+    condition, folded in compute programs, as a switch (`VICTORYX_EXEC_CLEANUP`, off)
+    (`fold_exec_masks`, 60e4ffd).
 
 ## Fixes from larp-more-better
 

@@ -1111,6 +1111,10 @@ impl Shader {
                 && passes & super::bitcode::opt::GUARDS != 0
             {
                 self.m.guard_material_work();
+                use super::bitcode::opt::{DEAD, FOLD};
+                if passes & (FOLD | DEAD) == (FOLD | DEAD) {
+                    self.m.exec_cleanup_after_guards();
+                }
             }
             let used = self.m.usage();
             for (flag, used) in [

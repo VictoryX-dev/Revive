@@ -827,6 +827,16 @@ impl Module {
                 }
             }
         }
+        if passes & (FOLD | DEAD) == (FOLD | DEAD)
+            && !self.blocks.is_empty()
+            && !self.pixel_stage
+            && simplify::exec_cleanup()
+            && self.fold_exec_masks().any()
+        {
+            // (a vote answered by a constant leaves a branch on it)
+            self.prune();
+            self.merge_linear_blocks();
+        }
         if passes & FOLD != 0 && !self.blocks.is_empty() && self.fuse_same_cond_diamonds() {
             self.merge_linear_blocks();
             self.merge(passes, cfg);
@@ -1128,6 +1138,29 @@ impl Module {
     /// Per function: what a call of it does.
     pub(super) fn effects(&self) -> Vec<Effect> {
         self.funcs.iter().map(effect).collect()
+    }
+
+    /// `VICTORYX_EXEC_CLEANUP` once more after [`Self::guard_material_work`]: the wave
+    /// skips it makes are nested guards whose votes their way in already answers, and no
+    /// clean-up round runs after it. Compute stages only ([`Self::fold_exec_masks`]).
+    pub(crate) fn exec_cleanup_after_guards(&mut self) {
+        if self.pixel_stage || self.blocks.is_empty() || !simplify::exec_cleanup() {
+            return;
+        }
+        if self.fold_exec_masks().any() {
+            self.prune();
+            self.merge_linear_blocks();
+            self.drop_dead();
+        }
+    }
+
+    /// What [`Self::fold_exec_masks`] would fold in this module as it stands, changing
+    /// nothing (the translate tool's census, whatever `VICTORYX_EXEC_CLEANUP` says).
+    pub(crate) fn exec_fold_candidates(&self) -> simplify::ExecFolds {
+        if self.pixel_stage {
+            return simplify::ExecFolds::default();
+        }
+        self.exec_folds().0
     }
 
     /// Tests: the reached calls of a `dx.op` whose opcode is in `ops`, each with whether it
