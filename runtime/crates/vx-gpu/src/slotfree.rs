@@ -18,7 +18,9 @@
 //! So the push waits: [`defer`] (from the detour of `desc_view_pool_free`,
 //! on the title's thread) queues the slot, and it is pushed ([`send`], and
 //! at each later free) when [`FRAMES`] frames have begun since and every
-//! submission started by then has finished. The frames counted are the
+//! submission started by then has finished (with [`two_phase`], the default:
+//! [`FRAMES_TWO_PHASE`] frames, and the submission that took the stamp).
+//! The frames counted are the
 //! title's submit thread's (`crate::frame::current`: the frame-begin items it
 //! has processed), not its render thread's, and a frame's lists are all
 //! submitted once the submit thread begins the next frame. While the render
@@ -59,19 +61,50 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 /// Frames the submit thread must have begun since a free before its stamp
-/// is taken (module comment).
+/// is taken (module comment), with [`two_phase`] off: the count rises by
+/// three before every list that can name the slot is submitted.
 const FRAMES: u64 = 3;
 
+/// The same with [`two_phase`] on: one frame more, for a list held
+/// detached, or sent ahead (`VICTORYX_SUBMIT_AHEAD`), past its frame. About
+/// 2,800 slots more wait, of a pool of 327,680.
+const FRAMES_TWO_PHASE: u64 = 4;
+
 /// Slots waiting at most. The pool holds 327,680; a driven run frees up to
-/// some 2,800 a frame.
-const LIMIT: usize = 65_536;
+/// some 2,800 a frame. Past it the oldest go back early, so that the pool,
+/// whose empty list hands out slot 0 to callers that do not test for it,
+/// never runs dry: a valve for a fault of this module's, said once.
+const LIMIT: usize = 200_000;
+
+/// `VICTORYX_SLOT_TWO_PHASE` (default on; `0` the stamp as before): a
+/// freed slot's stamp is the submission about to start, taken only by the
+/// submission ([`send`], just before it counts as started), after
+/// [`FRAMES_TWO_PHASE`] frames. Before, a free on a title thread ([`defer`])
+/// also stamped, with the last submission started by any thread: a list
+/// recorded before the free but sent after that submission could still
+/// name the slot once its stamp had finished. Reuse only comes later, never
+/// earlier. Ported from skuza-oss/vodka 8df4d24 (GPL-3.0-or-later), after
+/// recompdev/tequila 49973e7.
+fn two_phase() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = matches!(
+            vx_core::switch::word("VICTORYX_SLOT_TWO_PHASE", &["0", "1", "off", "on"]),
+            Some("0" | "off")
+        );
+        if off {
+            tracing::info!("freed view slots: stamped by any free with the last submission started (VICTORYX_SLOT_TWO_PHASE=0)");
+        }
+        !off
+    })
+}
 
 struct Waiting {
     slot: u64,
     /// The frame of the free.
     frame: u64,
-    /// The last submission started when [`FRAMES`] frames had begun since
-    /// the free; 0 until then.
+    /// The submission to wait for, taken once enough frames had begun since
+    /// the free ([`Queue::stamp`]); 0 until then.
     stamp: u64,
 }
 
@@ -96,20 +129,26 @@ impl Queue {
         self.entries.push_back(Waiting { slot, frame, stamp: 0 });
     }
 
-    /// Stamps newly eligible entries starting at `self.stamped` and drains all
-    /// entries whose wait is over (or that exceed `LIMIT`).
-    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
-        if self.entries.is_empty() {
-            return (Vec::new(), 0, 0);
-        }
+    /// Stamps the entries, from `self.stamped` on, freed `frames` or more
+    /// frames before `frame`, with submission `stamp` (at least 1).
+    fn stamp(&mut self, frame: u64, frames: u64, stamp: u64) {
         // Oldest first, so the frames and the stamps rise along the queue.
-        let stamp_value = started.max(1);
+        let stamp = stamp.max(1);
         while let Some(w) = self.entries.get_mut(self.stamped) {
-            if frame < w.frame.saturating_add(FRAMES) {
+            if frame < w.frame.saturating_add(frames) {
                 break;
             }
-            w.stamp = stamp_value;
+            w.stamp = stamp;
             self.stamped += 1;
+        }
+    }
+
+    /// Drains the entries whose wait is over: stamped with a submission
+    /// `finished` covers (or, past `LIMIT`, the oldest). The slots, those
+    /// given back early, and the frames they waited in all.
+    fn take_ready(&mut self, frame: u64, finished: u64) -> (Vec<u64>, u64, u64) {
+        if self.entries.is_empty() {
+            return (Vec::new(), 0, 0);
         }
         let mut ready = Vec::new();
         let mut early = 0u64;
@@ -216,8 +255,12 @@ pub fn defer(slot: u64) {
         q.push(slot, frame);
         MOST.fetch_max(q.entries.len() as u64, Relaxed);
         let out = if push != 0 {
-            let (started, finished) = (crate::host::started(), crate::host::finished());
-            q.take_ready(frame, started, finished)
+            // With [`two_phase`] a free only drains: the stamp is the
+            // submission's to take.
+            if !two_phase() {
+                q.stamp(frame, FRAMES, crate::host::started());
+            }
+            q.take_ready(frame, crate::host::finished())
         } else {
             (Vec::new(), 0, 0)
         };
@@ -229,7 +272,9 @@ pub fn defer(slot: u64) {
     }
 }
 
-/// Pushes the slots whose wait is over (module comment), each after the
+/// Stamps the slots that waited their frames (with [`two_phase`] only here,
+/// with the submission about to start) and pushes those whose wait is over
+/// (module comment), each after the
 /// layer's hold on its host slot is ended; from [`defer`] and once a
 /// submission (`Host::submit`). The holds are ended outside the queue's
 /// lock: ending one takes the registry's lock and makes the host slot.
@@ -245,8 +290,16 @@ pub(crate) fn send() {
             return;
         }
         let frame = crate::frame::current();
-        let (started, finished) = (crate::host::started(), crate::host::finished());
-        let out = q.take_ready(frame, started, finished);
+        let started = crate::host::started();
+        if two_phase() {
+            // Called by the submission, under the submission lock, just
+            // before it counts as started: the one after the last started
+            // is this one, the last that can hold a list naming the slot.
+            q.stamp(frame, FRAMES_TWO_PHASE, started + 1);
+        } else {
+            q.stamp(frame, FRAMES, started);
+        }
+        let out = q.take_ready(frame, crate::host::finished());
         if q.entries.is_empty() {
             HAS_WAITING.store(false, Release);
         }
@@ -388,6 +441,50 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
 
+    /// The stamp and drain of a free or a submission with
+    /// `VICTORYX_SLOT_TWO_PHASE=0`.
+    fn both(q: &mut Queue, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
+        q.stamp(frame, FRAMES, started);
+        q.take_ready(frame, finished)
+    }
+
+    /// Two-phase: a free's drain stamps nothing, however many frames pass;
+    /// the submission stamps with itself (the one after the last started),
+    /// so the slot waits for that submission, not only the one before.
+    #[test]
+    fn two_phase_waits_for_the_submission_that_stamped() {
+        let mut q = Queue::new();
+        q.push(0x100, 10);
+        // A free 20 frames later: drains only, and nothing is stamped.
+        assert_eq!(q.take_ready(30, u64::MAX).0, Vec::<u64>::new());
+        assert_eq!(q.stamped, 0);
+        // A submission three frames after the free: too early.
+        q.stamp(13, FRAMES_TWO_PHASE, 6);
+        assert_eq!(q.stamped, 0);
+        // Four frames after: submission 6 (5 started) is the stamp.
+        q.stamp(14, FRAMES_TWO_PHASE, 6);
+        assert_eq!(q.entries[0].stamp, 6);
+        // Submission 5 finished is not enough.
+        assert_eq!(q.take_ready(14, 5).0, Vec::<u64>::new());
+        assert_eq!(q.take_ready(15, 6), (vec![0x100], 0, 5));
+        assert_eq!(q.stamped, 0);
+        assert!(q.entries.is_empty());
+    }
+
+    /// A later stamp leaves an earlier one: the queue's stamps rise.
+    #[test]
+    fn stamps_are_taken_once_and_rise_along_the_queue() {
+        let mut q = Queue::new();
+        q.push(0x100, 1);
+        q.push(0x200, 2);
+        q.stamp(5, FRAMES_TWO_PHASE, 7);
+        assert_eq!((q.entries[0].stamp, q.entries[1].stamp, q.stamped), (7, 0, 1));
+        q.stamp(6, FRAMES_TWO_PHASE, 9);
+        assert_eq!((q.entries[0].stamp, q.entries[1].stamp, q.stamped), (7, 9, 2));
+        assert_eq!(q.take_ready(6, 8).0, vec![0x100]);
+        assert_eq!(q.take_ready(6, 9).0, vec![0x200]);
+    }
+
     fn ref_take_ready(
         q: &mut VecDeque<Waiting>,
         frame: u64,
@@ -459,7 +556,7 @@ mod tests {
                 slot += 0x20;
                 fast.push(slot, frame);
                 reference.push_back(Waiting { slot, frame, stamp: 0 });
-                let got = fast.take_ready(frame, started, finished);
+                let got = both(&mut fast, frame, started, finished);
                 let exp = ref_take_ready(&mut reference, frame, started, finished);
                 assert_eq!(got, exp);
                 check_invariant(&fast, &reference);
@@ -470,7 +567,7 @@ mod tests {
         frame += FRAMES + 1;
         started += 1;
         finished = started;
-        let got = fast.take_ready(frame, started, finished);
+        let got = both(&mut fast, frame, started, finished);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
         assert_eq!(got, exp);
         assert!(fast.entries.is_empty());
@@ -482,7 +579,7 @@ mod tests {
             fast.push(slot, frame);
             reference.push_back(Waiting { slot, frame, stamp: 0 });
         }
-        let got = fast.take_ready(frame, started, finished);
+        let got = both(&mut fast, frame, started, finished);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
         assert_eq!(got, exp);
         assert_eq!(got.1, 11);
@@ -492,7 +589,7 @@ mod tests {
         // Exceed LIMIT with a mix of stamped (unfinished) and unstamped entries.
         frame += FRAMES;
         started += 10;
-        let got = fast.take_ready(frame, started, finished);
+        let got = both(&mut fast, frame, started, finished);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
         assert_eq!(got, exp);
         assert_eq!(fast.stamped, LIMIT);
@@ -501,7 +598,7 @@ mod tests {
             fast.push(slot, frame);
             reference.push_back(Waiting { slot, frame, stamp: 0 });
         }
-        let got = fast.take_ready(frame, started, finished);
+        let got = both(&mut fast, frame, started, finished);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
         assert_eq!(got, exp);
         assert_eq!(got.1, 5);
@@ -525,7 +622,7 @@ mod tests {
             }
         }
         // Frame 4: frame-1 entries get stamped with stamp=10 (still in flight, finished=9).
-        let _ = fast.take_ready(4, 10, 9);
+        let _ = both(&mut fast, 4, 10, 9);
         let _ = ref_take_ready(&mut old, 4, 10, 9);
 
         let defers = 2_800u64;
@@ -542,7 +639,7 @@ mod tests {
         for i in 0..defers {
             let s = (5u64 << 20) + i * 32;
             fast.push(s, 4);
-            let (ready, _, _) = fast.take_ready(4, 10, 9);
+            let (ready, _, _) = both(&mut fast, 4, 10, 9);
             std::hint::black_box(ready);
         }
         let new_dt = t1.elapsed();

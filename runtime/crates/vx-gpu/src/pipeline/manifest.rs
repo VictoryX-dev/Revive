@@ -222,6 +222,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_VIEW_AGE",
     // batch B4
     "VICTORYX_SMART_SPLIT",
+    "VICTORYX_SLOT_TWO_PHASE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
