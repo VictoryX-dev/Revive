@@ -297,6 +297,12 @@ which licence. Nothing listed here is presented as ReVIve's own.
     (`card_clock_enabled`).
   - Host occlusion query heaps and read-back buffers pooled across host lists, given back at a
     list's reset and made ahead, as a switch (`VICTORYX_QUERY_CHUNK_POOL`) (`ChunkPool`).
+  - A submission sent whole instead of in early groups while two are still on the card, and a
+    send-as-prepared weight of 512 up to 16 frame threads, as a switch
+    (`VICTORYX_SEND_AS_PREPARED_MAX_INFLIGHT`) (`should_split`).
+  - A deferred submission's lists ahead of its first memory wait sent once translated, as a
+    switch, off (`VICTORYX_THIN_PREFIX_SEND`), and the submitting thread translating the
+    smallest of its lists while idle workers take the rest (`VICTORYX_THIN_STEAL_SMALLEST`).
   - A pixel program's difference of two quad reads that is a fine derivative lowered as that
     derivative, the fine patterns only, as a switch (`VICTORYX_QUAD_DERIVS`) (250f2de,
     `fold_quad_derivatives`).
