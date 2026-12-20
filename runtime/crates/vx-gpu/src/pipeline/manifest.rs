@@ -391,11 +391,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_BUDGET_ZERO_AT_CLOSE",
     "VICTORYX_CARD_CLOCK_OWN_FENCES",
     "VICTORYX_THIN_EMPTY_ELIDE",
-    // A meter of the list waits of calls outside the stream (`list::thin`).
-    "VICTORYX_THIN_EXTERNAL_METER",
     "VICTORYX_MERGE_PRELUDES",
     "VICTORYX_FOLD_PRELUDES",
     "VICTORYX_GROUP_MARK_REUSE",
+    // A meter of the list waits of calls outside the stream (`list::thin`).
+    "VICTORYX_THIN_EXTERNAL_METER",
     // When the card's clock runs, and the occlusion query chunks' pool: read
     // at submit and record time; no pipeline description sees them.
     "VICTORYX_CARD_CLOCK",
