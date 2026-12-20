@@ -258,3 +258,11 @@ The metrics are the layer's own counts, nothing is added to a frame's work: the 
 | `VICTORYX_BENCH_COORDS` | `1` | unset (off) | Logs the player's position every 5 s and appends a `[[spot]]` to `%LOCALAPPDATA%\VictoryX\bench_bookmarks.toml` on Ctrl+F11. |
 | `VICTORYX_RT` | `0`, `off` | unset (automatic) | Host ray tracing off, as on a device below ray-tracing tier 1.1 (structures not built, ray-query dispatches dropped). For measurements with and without it. |
 | `VICTORYX_VIEW_AGE` | `0`/`off`, `1`/`on` | on under Wine on NVIDIA, off elsewhere | A streamed texture's host view is made ahead in a scratch heap, and its title slot waits until every submission started before the view was made has finished, so no in-flight list reads a view younger than itself (NVIDIA under Wine/Proton `vkd3d-proton`: Xid 109 / Xid 31 hangs, ported from `larpcity/larp#5655`). An off word counts young writes in the log (`view age` line) without holding; an on word forces the hold on outside NVIDIA+Wine. |
+
+<!-- batch B3 -->
+### Title crash guards
+Each changes the title's code before it runs, only in the retail build whose bytes it compares first (another build: nothing is placed, and the log says so).
+
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `VICTORYX_RECORD_POOL` | `<records>`, `0` | `40000` | Room for this many 48-byte draw records (at most 40,000, the places of the list of records given back in a frame) in the rest of the memory region the title already commits for its pool of 20,000, so a long or crowded session does not end in an access violation at title+0x4F3FC13; once even that is spent, the draws affected get scratch records (a draw may lack textures for a while). `0` leaves the title's pool as it is. Its fill is counted once a minute and warned from 90 %. Ported from `skuza-oss/vodka` 15449c1. |

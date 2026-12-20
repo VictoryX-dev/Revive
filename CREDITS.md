@@ -170,6 +170,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Level 0 of a CPU-readable streamed texture detiled once per slice, for the title's CPU
     image and the upload alike (3377e4e); VODKA adapted it from EmanuelErnesto's
     larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
+  - More room in the title's draw-record pool, inside the region it already commits, and
+    scratch records once it is spent instead of an access violation (15449c1), as
+    `VICTORYX_RECORD_POOL`.
 
 ## Fixes from larp-more-better
 
@@ -204,6 +207,7 @@ which licence. Nothing listed here is presented as ReVIve's own.
     as the `hitches` and `worst_hitch_ms` fields of `BENCH_FRAMES` (`vx-gpu` `bench_frames`).
   - Where the vehicle pool's per-object update and the title lock's acquire lie in the title
     (`vehicle_pool.rs`), named in title-thread samples and crash reports.
+  - The once-a-minute count of the draw-record pool's fill (`at_pool.rs`), warned from 90 %.
 
 ## Projects larp builds on (as larp credits them)
 

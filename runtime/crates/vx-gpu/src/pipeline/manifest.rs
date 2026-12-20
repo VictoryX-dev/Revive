@@ -220,6 +220,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // counted. Read at record time and reaches no pipeline description, so an
     // A/B of it keeps the warm manifest.
     "VICTORYX_VIEW_AGE",
+    // batch B3: the title's crash guards and its lock's spin, patched in the title's code
+    // before it runs; none reaches a pipeline description.
+    "VICTORYX_RECORD_POOL",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
