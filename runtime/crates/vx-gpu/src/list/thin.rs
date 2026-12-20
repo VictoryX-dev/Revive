@@ -551,6 +551,40 @@ fn largest_first() -> bool {
     *ENABLED.get_or_init(|| default_on_flag(std::env::var("VICTORYX_THIN_LARGEST_FIRST").ok().as_deref()))
 }
 
+fn default_off_flag(asked: Option<&str>) -> bool {
+    asked.map(str::trim).is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// `VICTORYX_THIN_STEAL_SMALLEST` (on by default): a submission waiting for
+/// its lists' translation leaves the queued ones to idle translating threads
+/// and, when none is idle, takes the smallest left itself instead of the
+/// largest, so the submitting thread is not held by one long list while the
+/// others finish. Only who translates which list changes, never what is
+/// translated or the order lists are sent in. Ported from `skuza-oss/vodka`
+/// (`list/thin.rs` `claim_pending`, GPL-3.0-or-later).
+fn steal_smallest() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("VICTORYX_THIN_STEAL_SMALLEST").ok().as_deref()))
+}
+
+/// `VICTORYX_THIN_PREFIX_SEND` (off by default): the lists of a submission
+/// ahead of its first cut at a memory wait go to the card as soon as they are
+/// translated, while the lists at and behind the cut still are (with
+/// `VICTORYX_READBACKS_WHOLE`, only once the cut list is translated and has
+/// host lists). The order of sends and signals is that of the whole
+/// submission: the title queue's guest order is held from that send until the
+/// rest is queued. Off by default: that guest order is held while the
+/// submission waits for translation, and a hang through a title thread that
+/// both holds a table rewrite and signals the same queue is not ruled out.
+/// Ported from `skuza-oss/vodka` (`list/thin.rs`, `queue.rs`,
+/// GPL-3.0-or-later).
+pub(crate) fn prefix_send() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| default_off_flag(std::env::var("VICTORYX_THIN_PREFIX_SEND").ok().as_deref()))
+}
+
 struct Submission;
 
 impl Submission {
@@ -916,6 +950,9 @@ pub(crate) struct Recording {
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
+    /// A memory wait was translated (`VICTORYX_THIN_PREFIX_SEND`): the list
+    /// will be cut there, so the lists ahead of it may go without it.
+    cut: AtomicBool,
     /// Part of a blocking submission currently waiting for translation.
     required: AtomicBool,
     /// Number of threads currently waiting on [`Self::moved`]; avoids calling
@@ -985,6 +1022,7 @@ impl Recording {
             kind,
             inner: Mutex::default(),
             done: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
             required: AtomicBool::new(false),
             waiters: std::sync::atomic::AtomicU32::new(0),
             back_ptr: std::sync::atomic::AtomicUsize::new(0),
@@ -1014,6 +1052,18 @@ impl Recording {
 
     fn done(&self) -> bool {
         self.done.load(Acquire)
+    }
+
+    /// Says a memory wait was translated, under `inner` so a submitter that
+    /// checks it under the same lock before it waits is told.
+    fn publish_cut(&self) {
+        let inner = held(&self.inner);
+        self.cut.store(true, Release);
+        let wake = self.waiters.load(Acquire) != 0;
+        drop(inner);
+        if wake {
+            self.moved.notify_all();
+        }
     }
 
     /// Done with nothing handed over and no list of ours
@@ -1229,6 +1279,19 @@ impl Recording {
                 None,
             );
             timed.end(self.asked_at.load(Relaxed), !TRANSLATOR.get());
+            // A memory wait in what was translated: the list is cut there
+            // whatever comes after (a wait recorded stays until the reset,
+            // which starts a new recording).
+            if prefix_send()
+                && !closed
+                && !back.is_null()
+                && !self.cut.load(Relaxed)
+                // SAFETY: the translator's own back; `translate` returned and
+                // no borrow of its recording is live.
+                && super::waits_in(unsafe { super::recording(back) })
+            {
+                self.publish_cut();
+            }
             prev = Some((chunk, closed));
         }
     }
@@ -1483,10 +1546,14 @@ pub(crate) fn submitted_as(this: This) -> This {
     }
 }
 
+/// Moves the batch's queued recordings to the front of `queue`, largest first
+/// with `by_size`, and returns the first to translate here (none with
+/// `workers_first`: all go to the workers) and how many workers to wake.
 fn promote_pending(
     pending: &mut [Arc<Recording>],
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
+    workers_first: bool,
 ) -> (Option<Arc<Recording>>, usize) {
     if by_size && pending.len() > 1 {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(r.remaining_work()));
@@ -1505,13 +1572,117 @@ fn promote_pending(
         }
     }
     let mut ordered = promoted.into_iter();
-    let first = ordered.next();
+    let first = if workers_first { None } else { ordered.next() };
     let remaining = ordered.len();
     for r in ordered.rev() {
         ready.queue.push_front(r);
     }
     let wake = remaining.min(ready.idle);
     (first, wake)
+}
+
+/// Takes one of the batch's `pending` recordings out of the `ready` queue for
+/// the submitting thread to translate: the first queued in `pending`'s order,
+/// or with `smallest` the one with the least work left, and then only when
+/// no worker is idle (`idle`) unless `even_with_idle` (a wait for the workers
+/// has timed out). Only who translates changes. Ported from
+/// `skuza-oss/vodka` (`list/thin.rs` `claim_pending`, GPL-3.0-or-later).
+fn claim_pending(
+    ready: &mut VecDeque<Arc<Recording>>,
+    pending: &[Arc<Recording>],
+    smallest: bool,
+    idle: usize,
+    even_with_idle: bool,
+) -> Option<Arc<Recording>> {
+    if ready.is_empty() || smallest && idle > 0 && !even_with_idle {
+        return None;
+    }
+    if !smallest {
+        for rec in pending {
+            if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
+                return ready.remove(pos);
+            }
+        }
+        return None;
+    }
+    // The lightest is usually still queued: one search for it first.
+    if let Some(lightest) = pending.iter().min_by_key(|r| r.remaining_work())
+        && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, lightest))
+    {
+        return ready.remove(pos);
+    }
+    let mut best: Option<(usize, u64)> = None;
+    for rec in pending {
+        let size = rec.remaining_work();
+        if best.is_some_and(|(_, weight)| size >= weight) {
+            continue;
+        }
+        if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
+            best = Some((pos, size));
+            if size == 0 {
+                break;
+            }
+        }
+    }
+    ready.remove(best?.0)
+}
+
+/// What the prefix walk sees at one entry of a submission's lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Look {
+    /// A list to send (a plain list, or a translated recording's list):
+    /// whether it is cut at a memory wait, and whether it has host lists.
+    Ready { list: This, cut: bool, lists: bool },
+    /// A translated recording with no list of ours: nothing to send.
+    Skip,
+    /// A recording still being translated: whether a memory wait in it was
+    /// translated already.
+    Pending { cut: bool },
+}
+
+/// Where the prefix walk stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    /// At a list still being translated, with no cut known in it: walk again
+    /// later.
+    Wait,
+    /// At the first cut: the lists walked are the prefix to send.
+    Cut,
+    /// The prefix cannot be sent early (no cut, or a cut list with no host
+    /// lists while readbacks are kept for a submission's last part).
+    Never,
+}
+
+/// The lists of a submission ahead of its first cut at a memory wait, in
+/// order: exactly the lists `submit_cut` would send at once (`first`), for
+/// the prefix send (`VICTORYX_THIN_PREFIX_SEND`). Walks on from `next`,
+/// appending to `out`; never looks past a list still being translated.
+/// `tail_lists`: the cut list must be translated and have host lists
+/// (`VICTORYX_READBACKS_WHOLE` holds the prefix's readbacks for a part
+/// behind it, which must exist).
+#[derive(Default)]
+struct Prefix {
+    next: usize,
+    out: Vec<This>,
+}
+
+impl Prefix {
+    fn advance(&mut self, len: usize, tail_lists: bool, mut look: impl FnMut(usize) -> Look) -> Stop {
+        while self.next < len {
+            match look(self.next) {
+                Look::Pending { cut } => {
+                    return if cut && !tail_lists { Stop::Cut } else { Stop::Wait };
+                }
+                Look::Skip => {}
+                Look::Ready { cut: true, lists, .. } => {
+                    return if lists || !tail_lists { Stop::Cut } else { Stop::Never };
+                }
+                Look::Ready { list, cut: false, .. } => self.out.push(list),
+            }
+            self.next += 1;
+        }
+        Stop::Never
+    }
 }
 
 fn resolve_slots(out: &mut Vec<This>, slots: Vec<(usize, Arc<Recording>)>) {
@@ -1569,7 +1740,24 @@ fn prefix_could_go_first(lists: impl IntoIterator<Item = (bool, bool, bool)>) ->
 /// recordings largest-first to the front of [`READY`], wakes idle workers, and
 /// lets the submitting thread steal & translate queued work before waiting.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    submitted_with(lists, None::<fn(&[This])>)
+}
+
+/// [`submitted`], and `send` is given the lists ahead of the submission's
+/// first cut at a memory wait once they are translated while lists at or
+/// behind the cut still are (`VICTORYX_THIN_PREFIX_SEND`, [`Prefix`]); at
+/// most once, and not at all if they never are. What is returned is the
+/// same either way, the prefix given to `send` first.
+pub(crate) fn submitted_prefix(lists: &[This], send: impl FnOnce(&[This])) -> Vec<This> {
+    submitted_with(lists, Some(send))
+}
+
+fn submitted_with(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> Vec<This> {
     let began = std::time::Instant::now();
+    let mut prefix = Prefix::default();
+    let mut prefix_sent = 0usize;
+    let mut send_time = std::time::Duration::ZERO;
+    let tail_lists = send.is_some() && crate::copyback::buffers::whole_enabled();
     let prioritize = early_priority();
     let by_size = largest_first();
     let demand_boost = priority_mode() == PriorityMode::Demand;
@@ -1641,32 +1829,50 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
         // Claim the first (largest) queued recording and leave the rest at the
         // front of `READY` for workers, waking any idle workers immediately.
-        let (first, wake) = promote_pending(&mut pending, &READY, by_size);
+        // With `steal_smallest` the whole batch goes to the workers first.
+        let smallest = steal_smallest();
+        let (mut first, wake) = promote_pending(&mut pending, &READY, by_size, smallest);
         wake_workers(wake);
-        if let Some(rec) = first {
-            let at = std::time::Instant::now();
-            rec.run_guarded();
-            waits::add_time(waits::Count::Own, at.elapsed());
-        }
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
         let mut check_ready = true;
+        // A wait for the workers timed out: claim even with idle workers.
+        let mut timed_out = false;
         loop {
             pending.retain(|r| !r.done());
             if pending.is_empty() {
                 break;
             }
-            if check_ready {
-                let claimed = {
-                    let mut ready = held(&READY);
-                    let mut found = None;
-                    for rec in &pending {
-                        if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                            found = ready.queue.remove(pos);
-                            break;
+            // The lists ahead of the first cut, once translated, go now: only
+            // the group before a memory wait is independent of what follows.
+            if send.is_some() {
+                let stop = prefix.advance(out.len(), tail_lists, |i| look_at(&out, &slots, i));
+                match stop {
+                    Stop::Wait => {}
+                    Stop::Never => send = None,
+                    Stop::Cut => {
+                        let flush = send.take().expect("checked above");
+                        if !prefix.out.is_empty() {
+                            let at = std::time::Instant::now();
+                            flush(&prefix.out);
+                            send_time = at.elapsed();
+                            prefix_sent = prefix.out.len();
                         }
                     }
-                    found
+                }
+            }
+            if let Some(rec) = first.take() {
+                let at = std::time::Instant::now();
+                rec.run_guarded();
+                waits::add_time(waits::Count::Own, at.elapsed());
+                continue;
+            }
+            if check_ready {
+                let (claimed, queued) = {
+                    let mut ready = held(&READY);
+                    let idle = ready.idle;
+                    let claimed = claim_pending(&mut ready.queue, &pending, smallest, idle, timed_out);
+                    (claimed, !ready.queue.is_empty())
                 };
                 if let Some(rec) = claimed {
                     let at = std::time::Instant::now();
@@ -1675,8 +1881,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                     continue;
                 }
                 // All remaining recordings are closed and actively running on
-                // workers; skip re-locking `READY` unless a wait times out.
-                check_ready = false;
+                // workers (or, stealing the smallest, left to idle workers
+                // that are waking); skip re-locking `READY` unless a wait
+                // times out or work is still queued.
+                check_ready = smallest && queued;
             }
             if demand_boost {
                 for rec in &pending {
@@ -1684,16 +1892,21 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 }
             }
             // All remaining recordings are actively running on `vx-list-*`
-            // threads; wait on the first (largest) one.
-            let target = &pending[0];
+            // threads; wait on the first (largest) one, or while a prefix may
+            // still be sent, on the first still being translated in order.
+            let gap = if send.is_some() { slot_at(&slots, prefix.next) } else { None };
+            let target = gap.unwrap_or(&pending[0]);
             let at = waits::now();
             let inner = held(&target.inner);
-            if !target.done() {
+            // A cut published in the gap sends the prefix at the next turn.
+            let prefix_due = gap.is_some() && !tail_lists && target.cut.load(Acquire);
+            if !target.done() && !prefix_due {
                 let notified = target.wait_for_change(inner, std::time::Duration::from_millis(5));
                 let ends = pending.iter().map(|r| if r.done() { r.finished.load(Relaxed) } else { u64::MAX });
                 waits::asleep(at, waits::now(), ends);
                 if !notified {
                     check_ready = true;
+                    timed_out = true;
                 }
             }
         }
@@ -1717,10 +1930,34 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     resolve_slots(&mut out, slots);
+    debug_assert!(prefix_sent == 0 || out[..prefix_sent] == prefix.out[..]);
     waits::add(waits::Count::Calls, 1);
-    waits::waited(began.elapsed());
+    waits::waited(began.elapsed().saturating_sub(send_time));
     waits::line_due();
     out
+}
+
+/// The recording at `out` index `at` of a submission being translated, if
+/// that entry is one (`slots` are in index order).
+fn slot_at(slots: &[(usize, Arc<Recording>)], at: usize) -> Option<&Arc<Recording>> {
+    slots.binary_search_by_key(&at, |(i, _)| *i).ok().map(|k| &slots[k].1)
+}
+
+/// What the prefix walk sees at `out` index `i` ([`Prefix`]).
+fn look_at(out: &[This], slots: &[(usize, Arc<Recording>)], i: usize) -> Look {
+    let list = match slot_at(slots, i) {
+        Some(rec) if !rec.done() => return Look::Pending { cut: rec.cut.load(Acquire) },
+        Some(rec) => {
+            let back = rec.back();
+            if back.is_null() {
+                return Look::Skip;
+            }
+            back
+        }
+        None => out[i],
+    };
+    let cut = super::cut_list(list);
+    Look::Ready { list, cut, lists: cut && !super::host_lists_of(list).is_empty() }
 }
 
 /// The time the rest of a submission took, its lists translated.
@@ -3761,7 +3998,7 @@ mod upload_tests {
             queue: VecDeque::from([tiny.clone(), heavy.clone(), multi.clone()]),
             idle: 1,
         });
-        let (first, wake) = super::promote_pending(&mut pending, &queue, true);
+        let (first, wake) = super::promote_pending(&mut pending, &queue, true, false);
         assert!(Arc::ptr_eq(&first.unwrap(), &multi));
         assert_eq!(wake, 1);
         let ready = super::held(&queue);
@@ -4174,5 +4411,176 @@ mod empty_elide_tests {
             assert_eq!(list_reset(this, this, std::ptr::null()), S_OK);
             assert_eq!(Arc::strong_count(&recording), 1);
         });
+    }
+}
+
+#[cfg(test)]
+mod prefix_send_tests {
+    use super::*;
+
+    fn list(n: usize) -> This {
+        (n * 0x10) as This
+    }
+
+    fn walk(looks: &[Look], tail_lists: bool) -> (Stop, Vec<This>, usize) {
+        let mut prefix = Prefix::default();
+        let stop = prefix.advance(looks.len(), tail_lists, |i| looks[i]);
+        (stop, prefix.out, prefix.next)
+    }
+
+    #[test]
+    fn the_prefix_is_the_lists_ahead_of_the_first_cut() {
+        let plain = |n| Look::Ready { list: list(n), cut: false, lists: false };
+        let cut = |n| Look::Ready { list: list(n), cut: true, lists: true };
+        // Translated lists, a list of no list of ours, then the cut.
+        let (stop, out, next) = walk(&[plain(1), Look::Skip, plain(2), cut(3), plain(4)], false);
+        assert_eq!(stop, Stop::Cut);
+        assert_eq!(out, [list(1), list(2)]);
+        assert_eq!(next, 3);
+        // A cut first: nothing ahead of it.
+        let (stop, out, _) = walk(&[cut(1), plain(2)], false);
+        assert_eq!((stop, out.len()), (Stop::Cut, 0));
+        // No cut: nothing goes early.
+        assert_eq!(walk(&[plain(1), plain(2)], false).0, Stop::Never);
+        // Plain null lists stay in order, as the submission keeps them.
+        let null = Look::Ready { list: std::ptr::null(), cut: false, lists: false };
+        let (_, out, _) = walk(&[null, plain(1), cut(2)], false);
+        assert_eq!(out, [std::ptr::null(), list(1)]);
+    }
+
+    #[test]
+    fn the_walk_never_looks_past_a_list_being_translated() {
+        let plain = |n| Look::Ready { list: list(n), cut: false, lists: false };
+        let cut = |n| Look::Ready { list: list(n), cut: true, lists: true };
+        // Pending with no cut known: wait, even if a cut follows.
+        let (stop, out, next) = walk(&[plain(1), Look::Pending { cut: false }, cut(3)], false);
+        assert_eq!((stop, out, next), (Stop::Wait, vec![list(1)], 1));
+        // Pending with a memory wait already translated: the cut is there.
+        let (stop, out, _) = walk(&[plain(1), Look::Pending { cut: true }, plain(3)], false);
+        assert_eq!((stop, out), (Stop::Cut, vec![list(1)]));
+        // A walk goes on from where it stopped.
+        let mut looks = vec![plain(1), Look::Pending { cut: false }, cut(3)];
+        let mut prefix = Prefix::default();
+        assert_eq!(prefix.advance(3, false, |i| looks[i]), Stop::Wait);
+        looks[1] = plain(2);
+        assert_eq!(prefix.advance(3, false, |i| looks[i]), Stop::Cut);
+        assert_eq!(prefix.out, [list(1), list(2)]);
+    }
+
+    #[test]
+    fn readbacks_kept_for_the_last_part_need_a_translated_cut_with_lists() {
+        let plain = |n| Look::Ready { list: list(n), cut: false, lists: false };
+        // A cut still being translated: its host lists are not known yet.
+        assert_eq!(walk(&[plain(1), Look::Pending { cut: true }], true).0, Stop::Wait);
+        // Translated, with host lists: the hold has a part behind it.
+        let cut = Look::Ready { list: list(2), cut: true, lists: true };
+        assert_eq!(walk(&[plain(1), cut], true).0, Stop::Cut);
+        // Translated with none: no early send at all.
+        let bare = Look::Ready { list: list(2), cut: true, lists: false };
+        assert_eq!(walk(&[plain(1), bare], true).0, Stop::Never);
+        assert_eq!(walk(&[plain(1), bare], false).0, Stop::Cut);
+    }
+
+    fn recording(words: u64) -> Arc<Recording> {
+        let r = Arc::new(Recording::new(0));
+        r.handed_words.store(words, Relaxed);
+        r
+    }
+
+    #[test]
+    fn the_submitter_claims_the_smallest_only_without_idle_workers() {
+        let (big, mid, small, other) = (recording(900), recording(50), recording(10), recording(1));
+        let pending = vec![big.clone(), mid.clone(), small.clone()];
+        let fresh = || VecDeque::from(vec![other.clone(), big.clone(), mid.clone(), small.clone()]);
+        // Idle workers take the batch.
+        let mut ready = fresh();
+        assert!(claim_pending(&mut ready, &pending, true, 2, false).is_none());
+        assert_eq!(ready.len(), 4);
+        // Unless a wait for them timed out.
+        let mut ready = fresh();
+        let got = claim_pending(&mut ready, &pending, true, 2, true).unwrap();
+        assert!(Arc::ptr_eq(&got, &small));
+        // None idle: the smallest of the batch, never another submission's.
+        let mut ready = fresh();
+        let got = claim_pending(&mut ready, &pending, true, 0, false).unwrap();
+        assert!(Arc::ptr_eq(&got, &small));
+        assert_eq!(ready.len(), 3);
+        // The smallest taken by a worker already: the smallest still queued.
+        let mut ready = VecDeque::from(vec![big.clone(), mid.clone()]);
+        let got = claim_pending(&mut ready, &pending, true, 0, false).unwrap();
+        assert!(Arc::ptr_eq(&got, &mid));
+        // Without stealing the smallest: the first queued in batch order,
+        // idle workers or not (as before).
+        let mut ready = fresh();
+        let got = claim_pending(&mut ready, &pending, false, 4, false).unwrap();
+        assert!(Arc::ptr_eq(&got, &big));
+        // Nothing of the batch queued.
+        let mut ready = VecDeque::from(vec![other.clone()]);
+        assert!(claim_pending(&mut ready, &pending, true, 0, true).is_none());
+        assert!(claim_pending(&mut ready, &pending, false, 0, false).is_none());
+    }
+
+    #[test]
+    fn workers_first_leaves_the_whole_batch_queued() {
+        let queue = Mutex::new(ReadyQueue::new());
+        let (a, b) = (recording(5), recording(7));
+        {
+            let mut ready = held(&queue);
+            ready.queue.push_back(a.clone());
+            ready.queue.push_back(b.clone());
+            ready.idle = 1;
+        }
+        let mut pending = vec![a.clone(), b.clone()];
+        let (first, wake) = promote_pending(&mut pending, &queue, true, true);
+        assert!(first.is_none());
+        assert_eq!(wake, 1);
+        assert_eq!(held(&queue).queue.len(), 2);
+        // Largest first at the front.
+        assert!(Arc::ptr_eq(&held(&queue).queue[0], &b));
+        let (first, _) = promote_pending(&mut pending, &queue, true, false);
+        assert!(first.is_some_and(|f| Arc::ptr_eq(&f, &b)));
+        assert_eq!(held(&queue).queue.len(), 1);
+    }
+
+    #[test]
+    fn a_published_cut_wakes_a_waiting_submitter() {
+        let rec = recording(1);
+        assert!(!rec.cut.load(Acquire));
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                let inner = held(&rec.inner);
+                if rec.cut.load(Acquire) {
+                    return true;
+                }
+                rec.wait_for_change(inner, std::time::Duration::from_secs(10))
+            });
+            while rec.waiters.load(Acquire) == 0 && !waiter.is_finished() {
+                std::thread::yield_now();
+            }
+            rec.publish_cut();
+            assert!(waiter.join().unwrap());
+        });
+        assert!(rec.cut.load(Acquire));
+    }
+
+    #[test]
+    fn switch_defaults() {
+        assert!(!default_off_flag(None));
+        assert!(!default_off_flag(Some("")));
+        assert!(!default_off_flag(Some("0")));
+        assert!(default_off_flag(Some(" 1 ")));
+        assert!(default_off_flag(Some("ON")));
+        assert!(default_on_flag(None));
+        assert!(!default_on_flag(Some("off")));
+    }
+
+    #[test]
+    fn slots_are_found_by_index() {
+        let (a, b) = (recording(1), recording(2));
+        let slots = vec![(1, a.clone()), (4, b.clone())];
+        assert!(slot_at(&slots, 0).is_none());
+        assert!(Arc::ptr_eq(slot_at(&slots, 1).unwrap(), &a));
+        assert!(Arc::ptr_eq(slot_at(&slots, 4).unwrap(), &b));
+        assert!(slot_at(&slots, 5).is_none());
     }
 }

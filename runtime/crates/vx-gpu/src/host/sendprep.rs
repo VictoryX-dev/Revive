@@ -16,9 +16,17 @@
 //! submission. `VICTORYX_SEND_AS_PREPARED_PARTS` allows two or three groups.
 //! The default three target a quarter, a quarter and a half of the batch's
 //! preparation weight (two groups on <=12T frame CPUs).
+//!
+//! `VICTORYX_SEND_AS_PREPARED_MAX_INFLIGHT` (default 2) sends a call whole,
+//! exactly as with splitting off, while that many submissions or more are
+//! still outstanding on its host queue: the card has work queued, so an early
+//! group gains nothing and its extra `ExecuteCommandLists` boundary costs card
+//! time. `0` splits whatever the queue depth. The in-flight gate and the 512
+//! weight default up to 16 frame threads are ported from `skuza-oss/vodka`
+//! (`crates/larp-gpu/src/host/sendprep.rs`, GPL-3.0-or-later).
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -29,10 +37,39 @@ const REPORT: u8 = 1;
 const LIVE: u8 = 2;
 
 /// Default minimum preparation weight for splitting given the effective frame
-/// logical thread count (`<=12T` uses 512 to avoid over-splitting while
-/// CPU-bound; `>12T` uses 256).
+/// logical thread count (`<=16T` uses 512 to avoid over-splitting into 10-12
+/// submissions a frame; `>16T` uses 256). Ported from `skuza-oss/vodka`
+/// (GPL-3.0-or-later).
 fn default_min_weight_for(frame_threads: usize) -> u64 {
-    if frame_threads <= 12 { 512 } else { 256 }
+    if frame_threads <= 16 { 512 } else { 256 }
+}
+
+/// `VICTORYX_SEND_AS_PREPARED_MAX_INFLIGHT`: at this many outstanding
+/// submissions on the host queue, or more, a call is sent whole (default 2;
+/// `0` turns the gate off).
+fn split_max_inflight() -> u64 {
+    static MAX: OnceLock<u64> = OnceLock::new();
+    *MAX.get_or_init(|| parse_max_inflight(std::env::var("VICTORYX_SEND_AS_PREPARED_MAX_INFLIGHT").ok().as_deref()))
+}
+
+/// The gate's value from the switch's text: a whole number (`off` is 0),
+/// else 2.
+fn parse_max_inflight(value: Option<&str>) -> u64 {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("off") => 0,
+        v => v.and_then(|v| v.parse().ok()).unwrap_or(2),
+    }
+}
+
+/// Whether a call may be split, given the host queue's last signalled value
+/// `sent` and its completed value (asked only when needed). The fence goes up
+/// by one per submission, so `sent - completed` is the submissions still on
+/// the card. The depth is a scheduling hint only: completion may overtake the
+/// snapshot, which at worst splits or keeps whole one call more. Either way
+/// the call is sent by an existing path with the same order and fences.
+/// Ported from `skuza-oss/vodka` (GPL-3.0-or-later).
+fn should_split(sent: u64, max_inflight: u64, completed: impl FnOnce() -> u64) -> bool {
+    max_inflight == 0 || sent < max_inflight || sent.saturating_sub(completed()) < max_inflight
 }
 
 /// Default maximum groups given the effective frame logical thread count
@@ -42,8 +79,8 @@ fn default_parts_for(frame_threads: usize) -> usize {
 }
 
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
-/// Defaults to 512 on <=12T CPUs to avoid over-splitting into 6-8 submits/frame
-/// while CPU-bound, and 256 on larger CPUs (`VICTORYX_SEND_AS_PREPARED_MIN_WEIGHT`).
+/// Defaults to 512 on <=16T CPUs to avoid over-splitting into 10-12 submits/frame,
+/// and 256 on larger CPUs (`VICTORYX_SEND_AS_PREPARED_MIN_WEIGHT`).
 fn min_weight() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
@@ -77,6 +114,7 @@ fn mode() -> u8 {
                 mode = name(m),
                 parts = parts(),
                 min_weight = min_weight(),
+                max_inflight = split_max_inflight(),
                 "send as prepared: {}",
                 if m == REPORT {
                     "groups planned and timed, behaviour unchanged"
@@ -136,7 +174,9 @@ const LATER_BLOCKED: usize = 17;
 const UNMATCHED: usize = 18;
 const ORDER_BAD: usize = 19;
 const DEP_UNSENT: usize = 20;
-const N: usize = 21;
+/// Calls sent whole because the host queue already had enough in flight.
+const BUSY: usize = 21;
+const N: usize = 22;
 
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -472,6 +512,15 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(SMALL, 1);
         return false;
     }
+    let sent = host.signalled[queue].load(Acquire);
+    if !should_split(sent, split_max_inflight(), || {
+        // SAFETY: a plain query of the live host queue's fence.
+        unsafe { host.fences[queue].GetCompletedValue() }
+    }) {
+        // Sent whole by the caller, as with the switch off.
+        add(BUSY, 1);
+        return false;
+    }
     let threshold = min_weight();
     if quick_weight(lists, threshold) < threshold {
         add(SMALL, 1);
@@ -715,7 +764,7 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
     };
     tracing::info!(
         "send as prepared (VICTORYX_SEND_AS_PREPARED={}) {when}: frames={frames:.0} calls={} split_calls={} small_calls={} \
-         groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
+         busy_calls={} groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
          outside_steps_ms_per_submission={outside:.3} submissions={} plan_check_ms_per_frame={:.3} \
          later_groups_waited_for_flights={} unmatched={}; cut-offs: named_twice={} run={} title_write={} read_refresh={} \
          read_fill={} read_host={} read_copy={} targets_missed={}; must be zero: order_violations={} \
@@ -724,6 +773,7 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         d[CALLS],
         d[SPLIT],
         d[SMALL],
+        d[BUSY],
         per(d[GROUPS]),
         per(d[EARLY]),
         ms(d[ADVANCE_US]),
@@ -803,10 +853,38 @@ mod tests {
     fn defaults_adapt_by_frame_thread_count() {
         assert_eq!(default_min_weight_for(8), 512);
         assert_eq!(default_min_weight_for(12), 512);
-        assert_eq!(default_min_weight_for(16), 256);
+        assert_eq!(default_min_weight_for(16), 512);
+        assert_eq!(default_min_weight_for(24), 256);
         assert_eq!(default_parts_for(8), 2);
         assert_eq!(default_parts_for(12), 2);
         assert_eq!(default_parts_for(16), 3);
+    }
+
+    #[test]
+    fn in_flight_gate_sends_whole_once_the_queue_is_deep() {
+        // Gate off: always split, and the fence is never asked.
+        assert!(should_split(100, 0, || panic!("no fence query with the gate off")));
+        // Fewer signals than the gate ever sent: cannot be deep, no query.
+        assert!(should_split(0, 2, || panic!("no fence query while shallow")));
+        assert!(should_split(1, 2, || panic!("no fence query while shallow")));
+        // In flight = sent - completed.
+        assert!(should_split(10, 2, || 10));
+        assert!(should_split(10, 2, || 9));
+        assert!(!should_split(10, 2, || 8));
+        assert!(!should_split(10, 2, || 0));
+        assert!(should_split(10, 3, || 8));
+        // A completed value read after a later signal (overtaken snapshot).
+        assert!(should_split(10, 2, || 11));
+    }
+
+    #[test]
+    fn in_flight_gate_switch_parses() {
+        assert_eq!(parse_max_inflight(None), 2);
+        assert_eq!(parse_max_inflight(Some("")), 2);
+        assert_eq!(parse_max_inflight(Some("off")), 0);
+        assert_eq!(parse_max_inflight(Some("many")), 2);
+        assert_eq!(parse_max_inflight(Some(" 0 ")), 0);
+        assert_eq!(parse_max_inflight(Some("3")), 3);
     }
 
     /// Fat-LTO release micro-benchmark measuring `cut_bounds_with` planning cost
