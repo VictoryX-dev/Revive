@@ -414,6 +414,31 @@ pub fn texture_drop() -> u32 {
     TEXTURE_DROP.load(Relaxed) as u32
 }
 
+/// Select the requested mip drop for this band using measured VRAM pressure.
+/// The title handles actual streaming and resource lifetime; this is a hint,
+/// not a hard memory cap. Disable for comparison with VICTORYX_VRAM_ADAPTIVE=0.
+pub fn band_drop(band: u32) -> u32 {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var("VICTORYX_VRAM_ADAPTIVE")
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    });
+    band_drop_for(band, texture_drop(), pressure_level(), enabled)
+}
+
+fn band_drop_for(band: u32, requested: u32, pressure: u32, enabled: bool) -> u32 {
+    let adaptive = if !enabled { 0 } else {
+        match pressure {
+            0 => 0,
+            1 => u32::from(band <= 1),
+            2 => u32::from(band <= 2),
+            3 => 1 + u32::from(band <= 1),
+            _ => MOST_TEXTURE_DROP,
+        }
+    };
+    requested.min(MOST_TEXTURE_DROP).max(adaptive)
+}
+
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
 pub fn texture_drop_placed() {
     TEXTURE_DROP_PLACED.store(true, Relaxed);
@@ -865,6 +890,18 @@ mod tests {
         Sample, format_host_memory, host_memory_mb, packs_on, place_limit, reserve_for, share_decision,
         shares_by_need, uma_budget_cap, uma_figures,
     };
+
+    #[test]
+    fn adaptive_streaming_keeps_near_detail_until_high_pressure_and_respects_user_choice() {
+        use super::band_drop_for;
+        assert_eq!((0..=3).map(|band| band_drop_for(band, 0, 0, true)).collect::<Vec<_>>(), [0, 0, 0, 0]);
+        assert_eq!((0..=3).map(|band| band_drop_for(band, 0, 1, true)).collect::<Vec<_>>(), [1, 1, 0, 0]);
+        assert_eq!((0..=3).map(|band| band_drop_for(band, 0, 2, true)).collect::<Vec<_>>(), [1, 1, 1, 0]);
+        assert_eq!((0..=3).map(|band| band_drop_for(band, 0, 3, true)).collect::<Vec<_>>(), [2, 2, 1, 1]);
+        assert_eq!((0..=3).map(|band| band_drop_for(band, 0, 4, true)).collect::<Vec<_>>(), [2, 2, 2, 2]);
+        assert_eq!(band_drop_for(3, 2, 1, true), 2);
+        assert_eq!(band_drop_for(0, 1, 4, false), 1);
+    }
 
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;

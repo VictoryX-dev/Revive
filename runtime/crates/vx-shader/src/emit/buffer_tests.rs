@@ -1618,6 +1618,17 @@ pub(super) mod gpu {
         }
     }
 
+    #[test]
+    fn dynamic_heap_vector_reads_translate_with_stride_guard() {
+        for op in [0x08, 0x0a, 0x0c, 0x0d, 0x0e] {
+            let mut body = vec![s_mov_b32(7, 0x80)];
+            body.extend(s_load_dwordx4_at(12, 6, 3));
+            body.extend(mubuf(op, 0, 0, 12, false, 0));
+            let (_shader, ops) = super::super::shader::recording(|| build_cs(&body, true));
+            assert!(ops.iter().any(|o| o == "rawBufferLoad.f32"), "op {op:x}: {ops:?}");
+        }
+    }
+
     /// SMEM `s_buffer_load_dwordx4 s[dst:dst+3], s[srsrc:srsrc+3], 0` (soffset = null).
     const fn s_buffer_load_dwordx4(dst: u8, srsrc: u8) -> [u32; 2] {
         [0x3D << 26 | 0x0A << 18 | (dst as u32) << 6 | (srsrc as u32 >> 1), 125 << 25]

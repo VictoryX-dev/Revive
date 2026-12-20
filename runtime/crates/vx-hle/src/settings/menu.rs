@@ -872,6 +872,10 @@ fn act_on_controls(s: &mut State, act: u32) {
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
+    // Environment-fixed options must stay fixed even when invoked by a hotkey.
+    if opt.env.is_some() {
+        return;
+    }
     if opt.wanted == to {
         return;
     }
@@ -1392,6 +1396,27 @@ fn show_classic(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod first_person_lock_tests {
+    use super::*;
+
+    #[test]
+    fn environment_fixed_first_person_cannot_be_changed_by_hotkey() {
+        let def = vx_game::settings::SETTINGS.iter().find(|s| s.key == "first_person").unwrap();
+        let mut state = State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: vec![super::super::Opt { def, wanted: Some(0), running: Some(0), queued: None, title: None, env: Some(("off".into(), 0.0)) }],
+            menu: Menu::default(), manager: None, live: false, applied: false,
+        };
+        change(&mut state, 0, Some(1));
+        assert_eq!(state.opts[0].wanted, Some(0));
+        assert_eq!(state.opts[0].running, Some(0));
+        assert_eq!(state.opts[0].written(), Some(0.0));
+        assert!(!state.file.text().contains("first_person"));
+    }
 }
 
 #[cfg(test)]

@@ -273,7 +273,7 @@ pub(crate) fn view_slot_returning(handle: u64) {
         && let Some(Some(host)) = heap.host.get()
     {
         host.buffer_slot_returning(index);
-        if host.keeps(index) {
+        if host.keeps(index) || host.is_made(index) {
             mirror_now(handle);
         }
     }

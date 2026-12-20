@@ -17792,7 +17792,6 @@ impl<'a> Lower<'a> {
                 None => off,
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
-            let h = self.handle(site, src, false, (11 | u, 0))?;
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
@@ -17804,6 +17803,20 @@ impl<'a> Lower<'a> {
             let k8 = self.s.m.i32(8);
             let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
             if !store {
+                // A heap slot with no buffer stride may contain a texture or
+                // CBV. Do not interpret that descriptor as a raw buffer.
+                let load_guard = if !uav && !typed && used.is_none() {
+                    heap_stride.map(|stride| {
+                        let valid = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+                        match guard {
+                            Some(g) => self.s.m.bin(self.cur, Bin::And, g, valid),
+                            None => valid,
+                        }
+                    })
+                } else { None };
+                let guarded = self.begin_guarded(load_guard);
+                let h = self.handle(site, src, false, (11 | u, 0))?;
+                let c = self.cur;
                 // Single 2-dword raw load for 16-bit reads (`mask = 3`) fetches
                 // both the aligned dword and the straddle dword in one memory
                 // instruction with no branch/CFG split.
@@ -17833,12 +17846,14 @@ impl<'a> Lower<'a> {
                     x = self.s.m.bin(c, Bin::Shl, x, up);
                     x = self.s.m.bin(c, Bin::AShr, x, up);
                 }
+                let x = self.end_guarded(guarded, &[(x, zero)])[0];
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
+            let h = self.handle(site, src, false, (11 | u, 0))?;
             let d = data.as_ref().ok_or("buffer store data")?;
             let v = self.vgprs(inst, d, 1)?[0];
             let v = self.s.m.bin(c, Bin::And, v, ones);
@@ -18045,6 +18060,34 @@ impl<'a> Lower<'a> {
                 return Err("a buffer result");
             };
             for (k, x) in self.format_load(h, off, f, count)?.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
+        // Dynamic read-only ResourceHeap slots can instead hold a texture,
+        // null, or CBV descriptor. A zero stride must not execute a raw load.
+        if !typed && !uav && used.is_none() && index.is_none() && !d16 && !halves
+            && let Some(stride) = heap_stride
+        {
+            let Some(Operand::Vector { reg, .. }) = *data else { return Err("a buffer result") };
+            let zero = self.s.m.i32(0);
+            let valid = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+            let valid = match guard {
+                Some(g) => self.s.m.bin(self.cur, Bin::And, g, valid),
+                None => valid,
+            };
+            let guarded = self.begin_guarded(Some(valid));
+            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let mask = self.s.m.i8((1u8 << count) - 1);
+            let align = self.s.m.i32(4);
+            let c = self.cur;
+            let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, off, iu, mask, align]);
+            let mut values = Vec::new();
+            for k in 0..count {
+                let x = self.s.m.extract(c, r, k);
+                values.push((self.as_int(x), zero));
+            }
+            for (k, x) in self.end_guarded(guarded, &values).into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());

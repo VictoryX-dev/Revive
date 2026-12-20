@@ -2287,7 +2287,7 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`vx_game::hooks` `Hooks::stream_band` has its
 /// rule), less the levels the texture detail asks for
-/// (`vx_hle::cardmem::texture_drop`), at least 0.
+/// (`vx_hle::cardmem::band_drop`), at least 0.
 ///
 /// The title asks for a texture's levels by band, one mip level a band, 3
 /// the finest, from its distance against thresholds four times apart (two
@@ -2312,7 +2312,7 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
     let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(vx_hle::cardmem::texture_drop())
+    band.saturating_sub(vx_hle::cardmem::band_drop(band))
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
