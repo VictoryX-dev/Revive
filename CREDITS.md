@@ -176,7 +176,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Per-handle versions for mip handle exchanges, checked by a making under way, as a switch
     (`VICTORYX_MIP_VERSIONS`) (bc10254).
   - A list's promoted table view that could not be made now (a null in its place) kept out of
-    the list's slot cache and stage cache, so the next bind tries again (b3fd722).
+    the list's slot cache and stage cache, so the next bind tries again (b3fd722); such a
+    placeholder bound again from a per-list map of its own until it is worth making again,
+    one slot a list rather than one a bind (3f1f5ef).
 
 ## Fixes from larp-more-better
 
