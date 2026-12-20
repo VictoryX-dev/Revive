@@ -602,3 +602,563 @@ impl Halves<'_> {
         Ok(())
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::build;
+    use crate::native::{ComputeIo, MeshIo, PsInput, StageIo, Usage, VsInput, VsOutput};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const V_MOV_B32: u16 = 0x001;
+    const V_READFIRSTLANE_B32: u16 = 0x002;
+    const V_ADD_F32: u8 = 0x03;
+
+    /// `v<reg>` as a 9-bit source field.
+    const fn v(reg: u8) -> u16 {
+        256 + reg as u16
+    }
+
+    // VOP1: bits 31:25 = 0x3F, opcode at 16:9.
+    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    // VOP2: opcode at 31:25, vsrc1 at 16:9.
+    const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    // SOP1 `s_mov_b32` (opcode 3): dst at 22:16, src0 at 7:0.
+    const fn s_mov_b32(dst: u8, src: u8) -> u32 {
+        0xBE80_0000 | (dst as u32) << 16 | 3 << 8 | src as u32
+    }
+
+    // VINTRP `v_interp_mov_f32` (opcode 2): vsrc at 7:0, chan at 9:8, attr at 15:10, dst at 25:18.
+    const fn interp_mov(vdst: u8, vsrc: u8, attr: u8, chan: u8) -> u32 {
+        0x32u32 << 26
+            | 2 << 16
+            | (vdst as u32) << 18
+            | (attr as u32) << 10
+            | (chan as u32) << 8
+            | vsrc as u32
+    }
+
+    // EXP (encoding 0x3E): target at 9:4, done at 11, sources at 3:0, VGPR numbers in the second word.
+    const fn exp(target: u8, srcs: [Option<u8>; 4], done: bool) -> [u32; 2] {
+        let mut w0 = 0x3Eu32 << 26 | (target as u32) << 4 | (done as u32) << 11;
+        let mut w1 = 0u32;
+        let mut i = 0;
+        while i < 4 {
+            if let Some(reg) = srcs[i] {
+                w0 |= 1 << i;
+                w1 |= (reg as u32) << (8 * i);
+            }
+            i += 1;
+        }
+        [w0, w1]
+    }
+
+    fn program(mut all: Vec<u32>) -> Program {
+        all.push(S_ENDPGM);
+        let bytes: Vec<u8> = all.into_iter().flat_map(u32::to_le_bytes).collect();
+        build(&bytes, false, 16).expect("build")
+    }
+
+    fn native(stage: HwStage, io: StageIo) -> NativeProgram {
+        NativeProgram {
+            stage,
+            wave64: false,
+            vgprs: 16,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io,
+            code: Vec::new(),
+        }
+    }
+
+    fn ps(inputs: Vec<PsInput>, input_addr: u32) -> StageIo {
+        StageIo::Ps {
+            inputs,
+            input_addr,
+            db_shader_control: 0,
+            cb_shader_mask: 0,
+            patches: Vec::new(),
+        }
+    }
+
+    fn ps_input(attr: u8, row: u8) -> PsInput {
+        PsInput {
+            usage: Usage::Generic,
+            row,
+            mask: 0xF,
+            attr,
+            flat: false,
+            fp16: false,
+            pack2: false,
+            row2: 0,
+        }
+    }
+
+    fn input_at(p: &Program, io: &Io, reg: Reg) -> Option<Input> {
+        let value = p.inputs.iter().find(|(r, _)| *r == reg).map(|&(_, v)| v)?;
+        io.inputs.iter().find(|(v, _)| *v == value).map(|&(_, i)| i)
+    }
+
+    fn input_value(p: &Program, reg: Reg) -> Value {
+        p.inputs
+            .iter()
+            .find(|(r, _)| *r == reg)
+            .map(|&(_, v)| v)
+            .expect("input")
+    }
+
+    #[test]
+    fn ps_vgprs_assigns_only_the_enabled_inputs_in_order() {
+        assert!(ps_vgprs(0).is_empty());
+        assert_eq!(
+            ps_vgprs(0b1),
+            vec![
+                (
+                    0,
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectiveSample,
+                        index: 0
+                    }
+                ),
+                (
+                    1,
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectiveSample,
+                        index: 1
+                    }
+                ),
+            ]
+        );
+        assert_eq!(
+            ps_vgprs(0b10),
+            vec![
+                (
+                    0,
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectiveCenter,
+                        index: 0
+                    }
+                ),
+                (
+                    1,
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectiveCenter,
+                        index: 1
+                    }
+                ),
+            ]
+        );
+        assert_eq!(
+            ps_vgprs(0b1001),
+            vec![
+                (
+                    0,
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectiveSample,
+                        index: 0
+                    }
+                ),
+                (
+                    1,
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectiveSample,
+                        index: 1
+                    }
+                ),
+                (
+                    2,
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectivePullModel,
+                        index: 0
+                    }
+                ),
+                (
+                    3,
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectivePullModel,
+                        index: 1
+                    }
+                ),
+                (
+                    4,
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectivePullModel,
+                        index: 2
+                    }
+                ),
+            ]
+        );
+        assert_eq!(
+            ps_vgprs(0xFF80),
+            vec![
+                (0, Input::LineStipple),
+                (1, Input::Position(0)),
+                (2, Input::Position(1)),
+                (3, Input::Position(2)),
+                (4, Input::Position(3)),
+                (5, Input::FrontFace),
+                (6, Input::Ancillary),
+                (7, Input::SampleCoverage),
+                (8, Input::FixedPosition),
+            ]
+        );
+        // Bits 0, 8 and 12: two barycentric VGPRs, then position x, then front face.
+        assert_eq!(
+            ps_vgprs(0x1101),
+            vec![
+                (
+                    0,
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectiveSample,
+                        index: 0
+                    }
+                ),
+                (
+                    1,
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectiveSample,
+                        index: 1
+                    }
+                ),
+                (2, Input::Position(0)),
+                (3, Input::FrontFace),
+            ]
+        );
+        assert_eq!(ps_system(6), Input::FixedPosition);
+        assert_eq!(ps_system(16), Input::FixedPosition);
+    }
+
+    #[test]
+    fn raise_refuses_stage_data_of_another_stage() {
+        let empty = program(Vec::new());
+        for (stage, io) in [
+            (HwStage::Ps, StageIo::None),
+            (HwStage::Vs, ps(Vec::new(), 0)),
+            (
+                HwStage::Cs,
+                StageIo::Vs {
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                },
+            ),
+        ] {
+            let err = raise(&empty, &native(stage, io)).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ShaderError::Unsupported {
+                        offset: 0,
+                        what: "I/O of this stage"
+                    }
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vertex_inputs_map_the_ids_and_only_the_masked_attribute_channels() {
+        let io = StageIo::Vs {
+            inputs: vec![VsInput {
+                usage: Usage::Generic,
+                row: 2,
+                mask: 0b0101,
+                vgpr: 4,
+            }],
+            outputs: Vec::new(),
+        };
+        let p = program(vec![
+            vop2(V_ADD_F32, 7, 2, v(0)), // v_add_f32 v7, v0, v2
+            vop2(V_ADD_F32, 8, 4, v(3)), // v_add_f32 v8, v3, v4
+            vop2(V_ADD_F32, 9, 6, v(7)), // v_add_f32 v9, v7, v6
+        ]);
+        let raised = raise(&p, &native(HwStage::Vs, io)).expect("raise");
+        assert_eq!(raised.inputs.len(), 5);
+        assert_eq!(input_at(&p, &raised, Reg::V(0)), Some(Input::VertexId));
+        assert_eq!(input_at(&p, &raised, Reg::V(2)), Some(Input::PrimitiveId));
+        assert_eq!(input_at(&p, &raised, Reg::V(3)), Some(Input::InstanceId));
+        assert_eq!(
+            input_at(&p, &raised, Reg::V(4)),
+            Some(Input::Attribute { row: 2, channel: 0 })
+        );
+        assert_eq!(
+            input_at(&p, &raised, Reg::V(6)),
+            Some(Input::Attribute { row: 2, channel: 2 })
+        );
+        assert_eq!(input_at(&p, &raised, Reg::V(5)), None);
+        assert!(raised.interps.is_empty());
+        assert!(raised.exports.is_empty());
+        assert_eq!(raised.initialized_sgprs, None);
+    }
+
+    #[test]
+    fn vertex_exports_name_positions_and_listed_parameters() {
+        let outputs = vec![VsOutput {
+            usage: Usage::Generic,
+            row: 7,
+            param: 0,
+            fp16: false,
+            pack2: false,
+        }];
+        let io = StageIo::Vs {
+            inputs: Vec::new(),
+            outputs,
+        };
+        let mut w = vec![vop1(V_MOV_B32, 1, v(0))]; // v_mov_b32 v1, v0
+        w.extend(exp(12, [Some(1), None, None, None], true)); // exp pos0 v1 done
+        w.extend(exp(32, [Some(1), None, None, None], false)); // exp param0 v1
+        let p = program(w);
+        let raised = raise(&p, &native(HwStage::Vs, io)).expect("raise");
+        assert_eq!(raised.exports.len(), 2);
+        let pos = &raised.exports[0];
+        assert_eq!(pos.target, Target::Position(0));
+        assert_eq!(pos.site, (0, 1));
+        assert!(pos.done);
+        assert!(!pos.compressed);
+        let v1 = p.blocks[0].insts[0].writes[0].1;
+        assert_eq!(pos.values, [Some(v1), None, None, None]);
+        let param = &raised.exports[1];
+        assert_eq!(
+            param.target,
+            Target::Param {
+                usage: Usage::Generic,
+                row: 7
+            }
+        );
+        assert_eq!(param.site, (0, 2));
+        assert!(!param.done);
+    }
+
+    #[test]
+    fn vertex_parameter_export_without_outputs_is_unread_and_bad_targets_are_refused() {
+        let no_outputs = || StageIo::Vs {
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+        };
+        let mut w = vec![vop1(V_MOV_B32, 1, v(0))];
+        w.extend(exp(32, [Some(1), None, None, None], true));
+        let p = program(w);
+        let raised = raise(&p, &native(HwStage::Vs, no_outputs())).expect("raise");
+        assert_eq!(raised.exports[0].target, Target::Unread);
+
+        let p = program(exp(17, [None; 4], false).to_vec());
+        let err = raise(&p, &native(HwStage::Vs, no_outputs())).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    offset: 0,
+                    what: "an export target"
+                }
+            ),
+            "{err:?}"
+        );
+
+        let outputs = vec![VsOutput {
+            usage: Usage::Generic,
+            row: 7,
+            param: 0,
+            fp16: false,
+            pack2: false,
+        }];
+        let p = program(exp(33, [None; 4], false).to_vec());
+        let err = raise(
+            &p,
+            &native(
+                HwStage::Vs,
+                StageIo::Vs {
+                    inputs: Vec::new(),
+                    outputs,
+                },
+            ),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    offset: 0,
+                    what: "a parameter export the stage data does not list"
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn compute_inputs_follow_the_enabled_system_sgprs() {
+        let cs = |rsrc2| {
+            StageIo::Cs(ComputeIo {
+                rsrc2,
+                threads: [8, 8, 1],
+            })
+        };
+        // User SGPRs 4 (s0-s3); group id x (s4) and z (s5), group info (s6); one thread id (v0).
+        let p = program(vec![
+            vop1(V_MOV_B32, 1, v(0)), // v_mov_b32 v1, v0
+            s_mov_b32(7, 4),          // s_mov_b32 s7, s4
+            s_mov_b32(8, 5),          // s_mov_b32 s8, s5
+            s_mov_b32(9, 6),          // s_mov_b32 s9, s6
+        ]);
+        let raised = raise(
+            &p,
+            &native(HwStage::Cs, cs(4 << 1 | 1 << 7 | 1 << 9 | 1 << 10)),
+        )
+        .expect("raise");
+        assert_eq!(
+            input_at(&p, &raised, Reg::V(0)),
+            Some(Input::ThreadIdInGroup(0))
+        );
+        assert_eq!(input_at(&p, &raised, Reg::S(4)), Some(Input::GroupId(0)));
+        assert_eq!(input_at(&p, &raised, Reg::S(5)), Some(Input::GroupId(2)));
+        assert_eq!(input_at(&p, &raised, Reg::S(6)), Some(Input::GroupInfo));
+        assert_eq!(raised.inputs.len(), 4);
+        assert_eq!(raised.initialized_sgprs, Some(7));
+
+        // Three thread ids (v0-v2), ids x, y and z (s4-s6), info (s7), scratch (bit 0).
+        let rsrc2 = 4 << 1 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 2 << 11 | 1;
+        let p = program(vec![
+            vop1(V_MOV_B32, 3, v(0)),
+            vop1(V_MOV_B32, 4, v(1)),
+            vop1(V_MOV_B32, 5, v(2)),
+            s_mov_b32(8, 4),
+            s_mov_b32(9, 5),
+            s_mov_b32(10, 6),
+            s_mov_b32(11, 7),
+        ]);
+        let raised = raise(&p, &native(HwStage::Cs, cs(rsrc2))).expect("raise");
+        for (reg, expected) in [
+            (Reg::V(0), Input::ThreadIdInGroup(0)),
+            (Reg::V(1), Input::ThreadIdInGroup(1)),
+            (Reg::V(2), Input::ThreadIdInGroup(2)),
+            (Reg::S(4), Input::GroupId(0)),
+            (Reg::S(5), Input::GroupId(1)),
+            (Reg::S(6), Input::GroupId(2)),
+            (Reg::S(7), Input::GroupInfo),
+        ] {
+            assert_eq!(input_at(&p, &raised, reg), Some(expected), "{reg:?}");
+        }
+        assert_eq!(raised.inputs.len(), 7);
+        assert_eq!(raised.initialized_sgprs, Some(9));
+    }
+
+    #[test]
+    fn pixel_inputs_interp_mov_and_exports_follow_the_stage_data() {
+        let mut w = vec![
+            vop2(V_ADD_F32, 3, 1, v(0)), // v_add_f32 v3, v0, v1
+            interp_mov(2, 0, 5, 1),      // v_interp_mov_f32 v2, v0, attr5.y
+        ];
+        w.extend(exp(0, [Some(2), Some(1), None, None], true)); // exp mrt0 v2, v1, -, - done
+        let p = program(w);
+        let raised = raise(&p, &native(HwStage::Ps, ps(vec![ps_input(5, 3)], 0b1))).expect("raise");
+        assert_eq!(
+            input_at(&p, &raised, Reg::V(0)),
+            Some(Input::Barycentric {
+                kind: Barycentric::PerspectiveSample,
+                index: 0
+            })
+        );
+        assert_eq!(
+            input_at(&p, &raised, Reg::V(1)),
+            Some(Input::Barycentric {
+                kind: Barycentric::PerspectiveSample,
+                index: 1
+            })
+        );
+        assert_eq!(raised.inputs.len(), 2);
+        assert_eq!(
+            raised.interps,
+            vec![(
+                (0, 1),
+                Interp::Vertex {
+                    attribute: Attribute {
+                        usage: Usage::Generic,
+                        row: 3,
+                        channel: 1,
+                        high: false
+                    },
+                    vertex: 0,
+                }
+            )]
+        );
+        let export = &raised.exports[0];
+        assert_eq!(export.target, Target::Color(0));
+        assert_eq!(export.site, (0, 2));
+        assert!(export.done);
+        assert!(!export.compressed);
+        let v2 = p.blocks[0].insts[1].writes[0].1;
+        assert_eq!(
+            export.values,
+            [Some(v2), Some(input_value(&p, Reg::V(1))), None, None]
+        );
+        assert_eq!(raised.initialized_sgprs, None);
+    }
+
+    #[test]
+    fn pixel_exports_name_depth_and_null_and_unknown_attributes_are_refused() {
+        let mut w = exp(8, [None; 4], false).to_vec(); // exp mrtz
+        w.extend(exp(9, [None; 4], true)); // exp null done
+        let p = program(w);
+        let raised = raise(&p, &native(HwStage::Ps, ps(Vec::new(), 0))).expect("raise");
+        assert_eq!(
+            raised
+                .exports
+                .iter()
+                .map(|e| (e.target, e.done))
+                .collect::<Vec<_>>(),
+            vec![(Target::Depth, false), (Target::Null, true)]
+        );
+        assert!(raised.exports.iter().all(|e| e.values == [None; 4]));
+
+        let p = program(vec![interp_mov(2, 0, 5, 0)]);
+        let err = raise(&p, &native(HwStage::Ps, ps(Vec::new(), 0))).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    offset: 0,
+                    what: "an interpolated attribute the stage data does not list"
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn mesh_group_input_must_be_read_as_the_first_lane() {
+        let mesh = || {
+            StageIo::Ms(MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads: 64,
+                max_vertices: 0,
+                max_primitives: 0,
+                topology: 2,
+                lds_bytes: 0,
+            })
+        };
+        let p = program(vec![vop2(V_ADD_F32, 1, 5, v(0))]); // v_add_f32 v1, v0, v5
+        let err = raise(&p, &native(HwStage::Ms, mesh())).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    offset: 0,
+                    what: "the mesh group input read per lane"
+                }
+            ),
+            "{err:?}"
+        );
+
+        let p = program(vec![vop1(V_READFIRSTLANE_B32, 10, v(5))]); // v_readfirstlane_b32 s10, v5
+        let raised = raise(&p, &native(HwStage::Ms, mesh())).expect("raise");
+        assert_eq!(input_at(&p, &raised, Reg::V(5)), Some(Input::MeshGroup));
+        assert_eq!(raised.inputs.len(), 1);
+        assert_eq!(raised.initialized_sgprs, None);
+    }
+}
