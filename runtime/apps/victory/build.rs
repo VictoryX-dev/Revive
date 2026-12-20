@@ -136,6 +136,35 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
+/// The dxc release packages are compiled with (`scripts/fetch-third-party.ps1`).
+const RELEASE_DXC: &str = "1.8.2502";
+
+/// A build warning when the compiler about to remake replacements is not the release's
+/// dxc: another dxc once gave containers the card hung on, and what it writes into
+/// `target/shader-replace` is what a build run from the tree loads. A warning, not a
+/// failure: development builds and CI's checks use the Windows Kit's dxc on purpose
+/// (docs/BUILDING.md). For the release's containers, name its dxc in `DXC` and delete
+/// the folder, since files already there are only remade when their sources change.
+fn warn_unless_release_dxc(dxc: &Path) {
+    let version = Command::new(dxc).arg("--version").output().ok().and_then(|run| {
+        let text = String::from_utf8_lossy(&run.stdout).into_owned();
+        Some(text.lines().next()?.trim().to_owned()).filter(|line| !line.is_empty())
+    });
+    match version {
+        Some(line) if line.contains(RELEASE_DXC) => {}
+        Some(line) => println!(
+            "cargo:warning=replacement shaders compiled by {} ({line}), not the release's dxc \
+             {RELEASE_DXC}; for release containers set DXC to it and delete target/shader-replace",
+            dxc.display()
+        ),
+        None => println!(
+            "cargo:warning=replacement shaders compiled by {}, which did not tell its version \
+             (the release's is dxc {RELEASE_DXC})",
+            dxc.display()
+        ),
+    }
+}
+
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
 fn compile(
@@ -276,6 +305,7 @@ fn replacements() {
     }
     if !jobs.is_empty() {
         let compiler = dxc();
+        warn_unless_release_dxc(&compiler);
         // Every job runs in the pool (see `parallel_jobs`), largest first, so
         // the longest compiles never start last and run alone.
         jobs.sort_by_cached_key(|(from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
