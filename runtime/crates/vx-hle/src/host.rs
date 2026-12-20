@@ -92,6 +92,127 @@ pub(crate) fn function(dll: &str, name: &str) -> Option<usize> {
     imp::resolve(dll, &name)
 }
 
+#[cfg(test)]
+mod host_policy_tests {
+    use super::*;
+
+    #[test]
+    fn default_policy_allows_its_patterns_and_exact_names() {
+        let allow = HostPolicy::default();
+        for dll in [
+            "api-ms-win-core-file-l1-1-0.dll",
+            "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+            "api-ms-win-security-base-l1-1-0.dll",
+            "api-ms-win-crt-runtime-l1-1-0.dll",
+            "kernel32.dll",
+            "kernelbase.dll",
+            "ntdll.dll",
+            "ucrtbase.dll",
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+            "msvcp140.dll",
+            "msvcp140_atomic_wait.dll",
+            "ws2_32.dll",
+            "bcrypt.dll",
+            "crypt32.dll",
+            "ncrypt.dll",
+            "winhttp.dll",
+            "sspicli.dll",
+            "cabinet.dll",
+            "avrt.dll",
+            "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll",
+            "api-ms-win-shcore-scaling-l1-1-1.dll",
+            "msvcp_win.dll",
+            "ole32.dll",
+            "advapi32.dll",
+            "iphlpapi.dll",
+            "dbghelp.dll",
+            "xaudio2_9.dll",
+            "mfplat.dll",
+            "mfreadwrite.dll",
+        ] {
+            assert!(allow.allows(dll), "{dll}");
+        }
+    }
+
+    #[test]
+    fn allows_matches_case_insensitively_and_prefixes_only_with_star() {
+        let allow = HostPolicy::default();
+        assert!(allow.allows("KERNEL32.DLL"));
+        assert!(allow.allows("API-MS-WIN-CORE-SYNCH-L1-2-0.DLL"));
+        assert!(allow.allows("VCRUNTIME140D.DLL"));
+        assert!(allow.allows("api-ms-win-core-"));
+        assert!(!allow.allows("Kernel32.dll2"));
+        assert!(!allow.allows("xkernel32.dll"));
+        assert!(!allow.allows("kernel32.dl"));
+        assert!(!allow.allows("api-ms-win-coreXfile.dll"));
+        assert!(!allow.allows("api-ms-win-core"));
+        assert!(!allow.allows(""));
+    }
+
+    #[test]
+    fn default_policy_rejects_overridden_and_unknown_dlls() {
+        let allow = HostPolicy::default();
+        for dll in [
+            "d3d12.dll",
+            "d3d12_xs.dll",
+            "dxgi.dll",
+            "xg_xs.dll",
+            "xgameruntime.dll",
+            "xmem.dll",
+            "xaudio2_8.dll",
+            "user32.dll",
+            "shell32.dll",
+            "api-ms-win-appmodel-identity-l1-1-0.dll",
+            "unknown.dll",
+            "",
+        ] {
+            assert!(!allow.allows(dll), "{dll}");
+        }
+    }
+
+    #[test]
+    fn none_policy_allows_nothing_but_explicit_entries_work() {
+        let none = HostPolicy::none();
+        for dll in [
+            "kernel32.dll",
+            "api-ms-win-core-file-l1-1-0.dll",
+            "ws2_32.dll",
+            "",
+        ] {
+            assert!(!none.allows(dll), "{dll}");
+        }
+        let custom = HostPolicy {
+            allow: vec!["foo*".into(), "bar.dll".into(), "Upper.dll".into()],
+        };
+        assert!(custom.allows("FooBar"));
+        assert!(custom.allows("foo_BAR.DLL"));
+        assert!(custom.allows("foo"));
+        assert!(!custom.allows("fo"));
+        assert!(custom.allows("bar.DLL"));
+        assert!(!custom.allows("barbar.dll"));
+        assert!(!custom.allows("kernel32.dll"));
+        assert!(
+            !custom.allows("upper.dll"),
+            "patterns are documented lower-case"
+        );
+        let star = HostPolicy {
+            allow: vec!["*".into()],
+        };
+        assert!(star.allows("anything.dll"));
+        assert!(star.allows(""));
+        let literal_star = HostPolicy {
+            allow: vec!["foo*bar".into()],
+        };
+        assert!(
+            !literal_star.allows("foobar"),
+            "a star anywhere but the end is literal"
+        );
+        assert!(literal_star.allows("foo*bar"));
+        assert!(!literal_star.allows("foo*baz"));
+    }
+}
+
 mod imp {
     use std::collections::HashMap;
     use std::ffi::CString;
