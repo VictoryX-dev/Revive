@@ -2945,6 +2945,17 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            // A buffer view left to its first bind: its range is known now,
+            // so its host copy can be made ahead (`VICTORYX_BUFFER_AHEAD`,
+            // ported from larp-more-better/larp-more-better 2f3d9c9,
+            // GPL-3.0-or-later).
+            if later
+                && view.is_buffer()
+                && crate::bufahead::on()
+                && let Some((address, len)) = ahead_range(&view)
+            {
+                crate::bufahead::written(address, len);
+            }
             self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
             self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -3490,6 +3501,16 @@ pub(crate) fn buffer_copy_watched(
     }
     let found = crate::shadow::found(address, len).map(|shadow| ((shadow, address, len), (address, len)));
     Some((found, watch))
+}
+
+/// The title range (address, bytes) a buffer view's host copy is found by
+/// when its slot is made ([`make`]): a constant view's own, the whole
+/// buffer of another ([`buffer_extent`]). For `crate::bufahead`.
+fn ahead_range(view: &View) -> Option<(u64, u64)> {
+    match *view {
+        View::Constant(address, size) => Some((address, u64::from(size))),
+        _ => buffer_extent(view),
+    }
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -4303,11 +4324,14 @@ fn buffer_srv_into(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     sink: KeepSink<'_>,
 ) -> Option<(u32, u8)> {
-    let Some(shadow) = (if copy_memo() {
+    let ahead = crate::bufahead::find_begin();
+    let shadow = if copy_memo() {
         find_in_list(address, len).map(crate::shadow::Found::Shared)
     } else {
         crate::shadow::found(address, len)
-    }) else {
+    };
+    crate::bufahead::find_end(ahead, address, len, shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(&**s) as usize));
+    let Some(shadow) = shadow else {
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
@@ -4538,11 +4562,14 @@ fn buffer_uav_into_inner(
     force_raw: bool,
 ) -> Option<(u32, u8)> {
     use buffer_null as w;
-    let Some(shadow) = (if copy_memo() {
+    let ahead = crate::bufahead::find_begin();
+    let shadow = if copy_memo() {
         find_in_list(address, len).map(crate::shadow::Found::Shared)
     } else {
         crate::shadow::found(address, len)
-    }) else {
+    };
+    crate::bufahead::find_end(ahead, address, len, shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(&**s) as usize));
+    let Some(shadow) = shadow else {
         null_buffer(w::NO_COPY);
         return None;
     };
@@ -4997,7 +5024,11 @@ fn make_into(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, sink: KeepSink<'_>) -
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
-            let shadow = find_in_list(address, u64::from(size))?;
+            let ahead = crate::bufahead::find_begin();
+            let shadow = find_in_list(address, u64::from(size));
+            let copy = shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(s) as usize);
+            crate::bufahead::find_end(ahead, address, u64::from(size), copy);
+            let shadow = shadow?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
                 once!(

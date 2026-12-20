@@ -190,6 +190,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Where the vehicles' two-layer buffer pool's allocate and free lie in the title, from
     `vehfree.rs`'s account of a title job spinning 22 s in the free-list walk: named in the
     stall observer's title-thread samples and in crash reports (`vx-loader` `title_sample`).
+  - Host copies of buffers made ahead of the draws that bind them, on a worker, from the
+    title's writes of buffer views, with its limits and counts (`bufahead.rs`), as a switch
+    (`VICTORYX_BUFFER_AHEAD`).
 
 ## Pipeline workers from VIctory Bogdy
 
