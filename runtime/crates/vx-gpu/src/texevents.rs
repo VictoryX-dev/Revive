@@ -566,6 +566,11 @@ pub(crate) struct Hosted {
     /// Whether this texture has been published to a registry entry or loaded
     /// resource object (and thus could already be referenced by a GPU view).
     published: AtomicBool,
+    /// A loaded handle's texture whose bytes a detile worker has not
+    /// published yet (`crate::mips` `LoadedDetile`): a slot or object made
+    /// of it meanwhile may read the heap piece's previous texels until the
+    /// drain copies its levels. Only counted (`crate::mips` `UNLANDED_VIEWS`).
+    unlanded: AtomicBool,
     /// Where its newest upload is in [`Queue::uploads`] (set by
     /// [`Queue::enqueue`] under the queue's lock; stale once a drain takes
     /// the queue, which [`Queue::latest`] tells by the entry found there).
@@ -653,6 +658,7 @@ impl Hosted {
             left: AtomicBool::new(false),
             entries: Default::default(),
             published: AtomicBool::new(false),
+            unlanded: AtomicBool::new(false),
             last_upload: AtomicUsize::new(usize::MAX),
             rest: SHADER_READ,
             viewed: Mutex::new(Vec::new()),
@@ -796,6 +802,16 @@ impl Hosted {
     /// object (so future GPU lists may read it).
     pub(crate) fn mark_published(&self) {
         self.published.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// A detile worker holds this loaded texture's bytes (`on`), or has
+    /// published them ([`Hosted::unlanded`]).
+    pub(crate) fn set_unlanded(&self, on: bool) {
+        self.unlanded.store(on, Relaxed);
+    }
+
+    pub(crate) fn unlanded(&self) -> bool {
+        self.unlanded.load(Relaxed)
     }
 
     /// Whether this texture has ever been published to a registry entry or
@@ -1063,6 +1079,9 @@ impl Registry {
     fn show(&mut self, handle: u64, view: &View, found: &Found) {
         self.forget_slot(handle);
         let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
+        if hosted.unlanded() {
+            crate::mips::note_unlanded(crate::mips::UNLANDED_SLOT);
+        }
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);

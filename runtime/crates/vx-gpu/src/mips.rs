@@ -2621,6 +2621,8 @@ fn run_loaded_detile(handle: u64, job: LoadedDetile) {
         tracing::warn!(handle, "mips: loaded texture detiling panicked");
         publish_loaded_detile(handle, &job, None, None);
     }
+    // Published (or given up): no longer counted as unlanded.
+    job.hosted.set_unlanded(false);
     job.landing.finish();
 }
 
@@ -2754,6 +2756,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         {
             let landing = Arc::new(Landing::default());
             loading.landing = Some(landing.clone());
+            hosted.set_unlanded(true);
             job = Some(LoadedDetile { texture, shape: shape.clone(), hosted: hosted.clone(), snapshot, landing });
         } else {
             (upload, loading.unsent) = loaded_detile(texture, shape, hosted, bytes);
@@ -2918,6 +2921,9 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
                     l.row_prefix = None;
                 }
             });
+            if hosted.unlanded() {
+                note_unlanded(UNLANDED_OBJECT);
+            }
             add(OBJECTS_MADE, 1);
             hosted.mark_published();
             AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
@@ -3695,11 +3701,37 @@ pub(crate) fn remade(n: u64) {
     add(SLOTS_REMADE, n);
 }
 
+/// Slots ([`UNLANDED_SLOT`]) and resource objects ([`UNLANDED_OBJECT`]) made
+/// of a loaded texture while a detile worker still held its bytes
+/// (`texevents::Hosted::unlanded`), since the last line. Such a view may read
+/// the heap piece's previous texels until the drain copies the levels: a
+/// frame of a wrong texture at an area change, if it happens at all. Counted
+/// in every build, said by [`line`] when not 0, to decide whether waiting for
+/// those detiles before the drain is worth it (VODKA `7fc23cf`'s land-needed
+/// step). No behaviour change.
+static UNLANDED_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub(crate) const UNLANDED_SLOT: usize = 0;
+pub(crate) const UNLANDED_OBJECT: usize = 1;
+
+/// Counts one of [`UNLANDED_VIEWS`].
+pub(crate) fn note_unlanded(what: usize) {
+    UNLANDED_VIEWS[what].fetch_add(1, Relaxed);
+}
+
 /// The periodic line, beside the allocator's (`crate::host`): in a
 /// diagnostics build the handles' counts per frame; in every build the
 /// premises found wrong since the start, when one of the counts moved since
 /// the line last said them.
 pub(crate) fn line(frames: f64) {
+    let unlanded = UNLANDED_VIEWS.each_ref().map(|n| n.swap(0, Relaxed));
+    if unlanded.iter().any(|&n| n > 0) {
+        tracing::info!(
+            "loaded textures shown while a detile worker held their bytes: {} title slots and {} resource objects \
+             made of them since the last line (UNLANDED_VIEWS)",
+            unlanded[UNLANDED_SLOT],
+            unlanded[UNLANDED_OBJECT],
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
