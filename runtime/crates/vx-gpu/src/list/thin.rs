@@ -4019,16 +4019,20 @@ mod upload_tests {
         }
         assert!(q.is_empty());
 
-        // Closed front frees chunk buffer instead of hoarding it.
-        let mut front = super::Front::default();
-        front.begin(0, std::ptr::null());
-        assert!(front.words.capacity() >= super::chunk());
-        let rec = front.recording.clone().unwrap();
-        super::held(&rec.inner).scheduled = true;
-        front.close();
-        assert!(front.words.is_empty());
-        assert_eq!(front.words.capacity(), 0);
-        assert!(rec.remaining_work() > 0);
+        // Closed front frees chunk buffer instead of hoarding it (handed
+        // over at its close: not the elision of a state-only recording,
+        // `VICTORYX_THIN_EMPTY_ELIDE`, which its own tests cover).
+        crate::submitcpu::tests::with_empty_elide(false, || {
+            let mut front = super::Front::default();
+            front.begin(0, std::ptr::null());
+            assert!(front.words.capacity() >= super::chunk());
+            let rec = front.recording.clone().unwrap();
+            super::held(&rec.inner).scheduled = true;
+            front.close();
+            assert!(front.words.is_empty());
+            assert_eq!(front.words.capacity(), 0);
+            assert!(rec.remaining_work() > 0);
+        });
 
         // Dekker WorkerSlot priority inheritance never stays stuck boosted.
         let slot = super::WorkerSlot::new();
