@@ -182,6 +182,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - One maker a kind for the layer's placed-buffer heaps, a retry a second after a heap refused for
     want of memory, and an upload heap made ahead on a thread of its own as a switch
     (`VICTORYX_HEAP_GROW_ONE`), from its `heaps.rs` (`needs_room`, growth lock, `Growth::RetryAfter`).
+  - Windows of title memory outside buffers made with no lock on their table, asks that find
+    theirs sharing it, as a switch (`VICTORYX_LOOSE_UNLOCKED_MAKE`) (0585b40).
 
 ## Fixes from larp-more-better
 

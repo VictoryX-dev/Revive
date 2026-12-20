@@ -2031,7 +2031,7 @@ pub(crate) fn owned_in(from: u64, to: u64) -> Vec<(u64, u64, bool)> {
             add(s);
         }
     }
-    for s in LOOSE.lock().range((from, 0)..(to, 0)) {
+    for s in LOOSE.read().range((from, 0)..(to, 0)) {
         add(s.1);
     }
     out
@@ -2125,7 +2125,7 @@ static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[cfg(feature = "diagnostics")]
 pub(crate) fn windows() -> [u64; 3] {
     let asked: u64 = {
-        let loose = LOOSE.lock();
+        let loose = LOOSE.read();
         loose
             .values()
             .map(|s| {
@@ -2148,7 +2148,7 @@ pub(crate) fn windows() -> [u64; 3] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 7] {
     let mut out = [0u64; 7];
-    let loose = LOOSE.lock();
+    let loose = LOOSE.read();
     for s in loose.values() {
         let copied = s.copied.lock();
         let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
@@ -2185,31 +2185,38 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    // With the card's memory at its target, a window whose copy is in
+    // it goes after the shortest wait, whatever the PC's memory says.
+    let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+    let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+    let idle = |s: &Arc<Shadow>| {
+        // A window of memory the GPU owns holds its bytes alone:
+        // kept.
+        let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
+        !s.owned
+            && Arc::strong_count(s) == 1
+            && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+            && crate::host::references(&s.buffer) == 1
+    };
+    // With `VICTORYX_LOOSE_UNLOCKED_MAKE=1` the windows are looked over
+    // sharing the lock with the asks; only when some look idle is it taken
+    // alone, and they are looked at again then.
+    if loose_unlocked_make() {
+        let map = LOOSE.read();
+        if !map.values().any(idle) {
+            return;
+        }
+    }
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
-        // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.lock();
+        // under the same lock (shared, or alone), so none is handed out
+        // in between.
+        let mut map = LOOSE.write();
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        // With the card's memory at its target, a window whose copy is in
-        // it goes after the shortest wait, whatever the PC's memory says.
-        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                // A window of memory the GPU owns holds its bytes alone:
-                // kept.
-                let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
+        let idle: Vec<(u64, u64)> = map.iter().filter(|(_, s)| idle(s)).map(|(key, _)| *key).collect();
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
@@ -2268,7 +2275,7 @@ pub(crate) fn memory_line() {
         return;
     }
     let windows = {
-        let loose = LOOSE.lock();
+        let loose = LOOSE.read();
         windows_held(loose.values().map(|s| {
             (Arc::as_ptr(s) as usize, s.len, Arc::strong_count(s), crate::host::references(&s.buffer))
         }))
@@ -2319,7 +2326,7 @@ pub(crate) fn memory_line() {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 6] {
     let (windows, window_bytes) = {
-        let loose = LOOSE.lock();
+        let loose = LOOSE.read();
         // Each copy once: a window may stand under several keys.
         let mut seen = std::collections::HashSet::new();
         let bytes: u64 = loose
@@ -4593,7 +4600,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
     }
     if take.is_some() {
         let windows = {
-            let loose = LOOSE.lock();
+            let loose = LOOSE.read();
             loose.range((start.saturating_sub(WINDOW), 0)..(end, 0)).filter(|(k, _)| k.0 + k.1 > start).count()
         };
         for _ in 0..windows {
@@ -5829,7 +5836,7 @@ pub(crate) fn padded_report(frames: f64) {
 /// the two heaps, and their bytes.
 #[cfg(feature = "diagnostics")]
 fn windows_in_heaps() -> (u64, u64) {
-    let loose = LOOSE.lock();
+    let loose = LOOSE.read();
     loose
         .values()
         .filter(|s| crate::bufobj::counts_miss(s.asked[0].load(Ordering::Relaxed) as usize))
@@ -6255,7 +6262,7 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// which is copied once for each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
-    let loose = LOOSE.lock();
+    let loose = LOOSE.read();
     cover(loose.keys().copied())
 }
 
@@ -6274,8 +6281,34 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
     covered
 }
 
-/// Copies of title memory outside buffers, by (start, length).
-static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
+/// Copies of title memory outside buffers, by (start, length). Asks that
+/// find their window share the lock with `VICTORYX_LOOSE_UNLOCKED_MAKE=1`
+/// ([`loose`]); everything that changes the table takes it alone.
+static LOOSE: RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = RwLock::new(BTreeMap::new());
+/// Held by the one thread making a window ([`loose`] with
+/// `VICTORYX_LOOSE_UNLOCKED_MAKE=1`), from its second look in the table to
+/// the window's insertion. Taken before [`LOOSE`], never under it.
+static MAKING_LOOSE: Mutex<()> = Mutex::new(());
+
+/// Whether a window of title memory is made with no lock on [`LOOSE`]
+/// (`VICTORYX_LOOSE_UNLOCKED_MAKE=1`; default off, the table locked
+/// throughout). Making one is a 4 MiB buffer creation (1 to 3 ms, more at
+/// an area change), and every recording thread that asks for any window,
+/// even one that is there, waits behind it while the lock is held; with
+/// the switch, asks that find their window share the lock and only makers
+/// wait for each other.
+///
+/// Ported from `skuza-oss/vodka` `0585b40` (GPL-3.0-or-later).
+fn loose_unlocked_make() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on("VICTORYX_LOOSE_UNLOCKED_MAKE");
+        if on {
+            tracing::info!("host copies: windows of title memory made outside the table's lock (VICTORYX_LOOSE_UNLOCKED_MAKE=1)");
+        }
+        on
+    })
+}
 
 /// The title memory an ask through a window reads, as (address, bytes):
 /// its own range `[address, end)`, or, for an ask without a length (a root
@@ -6288,7 +6321,6 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
 
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
-    let mut map = LOOSE.lock();
     let (start, len) = window_of(address, end, WINDOW);
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
@@ -6301,102 +6333,163 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // without a length; on Wine 0x10000 holds a thread's stack ("a copy of
     // title memory spans a guard page ... copy=0x0+0x400000 region=0x11000").
     if start < NULL_PAGE {
-        drop(map);
         #[cfg(feature = "diagnostics")]
         say_null_ask(address, end - address, std::panic::Location::caller());
         NULL_ASKS.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    // Under the lock, with the handing out: see `let_go_idle`.
-    let note = |shadow: &Shadow| {
+    let ask = WindowAsk { address, end, unsized_ask, start, len, at: std::panic::Location::caller() };
+    if !loose_unlocked_make() {
+        // The table locked from the look to the insertion, the making with it.
+        let mut map = LOOSE.write();
+        if let Some(shadow) = map.get(&(start, len)) {
+            return Some(ask.found(shadow));
+        }
+        let owned = crate::regions::owned(start as usize, len as usize);
+        if !owned {
+            ask.over_taken();
+        }
+        let shadow = ask.make(owned)?;
+        return Some(ask.insert(&mut map, shadow));
+    }
+    if let Some(shadow) = LOOSE.read().get(&(start, len)) {
+        return Some(ask.found(shadow));
+    }
+    // One maker at a time, and no lock on the table while it makes: asks
+    // that find their window go on meanwhile. Another maker may have made
+    // this window while this one waited.
+    let _making = MAKING_LOOSE.lock();
+    if let Some(shadow) = LOOSE.read().get(&(start, len)) {
+        return Some(ask.found(shadow));
+    }
+    let owned = crate::regions::owned(start as usize, len as usize);
+    let made = ask.make(owned)?;
+    let mut map = LOOSE.write();
+    // Only makers insert, one at a time: the window cannot be there. Were
+    // it, the one in the table is handed out and this one dropped.
+    if let Some(shadow) = map.get(&(start, len)) {
+        tracing::warn!(start = format_args!("{start:#x}"), len, "host copy: a window made twice; the second dropped");
+        return Some(ask.found(shadow));
+    }
+    // What is said of a window over a taken buffer is said under the
+    // table's lock, as when the window is made under it.
+    if !owned {
+        ask.over_taken();
+    }
+    Some(ask.insert(&mut map, made))
+}
+
+/// One ask of [`loose`]: the ask's range and kind, and its window.
+struct WindowAsk {
+    address: u64,
+    end: u64,
+    unsized_ask: bool,
+    start: u64,
+    len: u64,
+    at: &'static std::panic::Location<'static>,
+}
+
+impl WindowAsk {
+    /// Notes the ask on `shadow`, under the table's lock, with the handing
+    /// out: see `let_go_idle`.
+    fn note(&self, shadow: &Shadow) {
         crate::host::note_used(&shadow.used);
-        shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        if unsized_ask {
+        shadow.asked[0].fetch_min(self.address, Ordering::Relaxed);
+        shadow.asked[1].fetch_max(self.end, Ordering::Relaxed);
+        if self.unsized_ask {
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
-    };
-    if let Some(shadow) = map.get(&(start, len)) {
-        // Every ask is checked here as when a window is made: a buffer
-        // taken since the window was made may lie in its reach (an ask
-        // without a length reads on to the window's end; a sized ask may
-        // start below the buffer and run into it).
-        let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
+    }
+
+    /// The window in the table, handed out. Every ask is checked here as
+    /// when a window is made: a buffer taken since the window was made may
+    /// lie in its reach (an ask without a length reads on to the window's
+    /// end; a sized ask may start below the buffer and run into it).
+    fn found(&self, shadow: &Arc<Shadow>) -> Arc<Shadow> {
+        let (at, bytes) = window_reach(self.address, self.end, self.start + self.len, self.unsized_ask);
         if crate::regions::touches_taken(at as usize, bytes as usize) {
             crate::regions::ask_reaches_taken(
-                address as usize,
+                self.address as usize,
                 bytes as usize,
-                start as usize,
-                len as usize,
-                std::panic::Location::caller(),
+                self.start as usize,
+                self.len as usize,
+                self.at,
             );
         }
-        note(shadow);
-        return Some(shadow.clone());
+        self.note(shadow);
+        shadow.clone()
     }
-    // Memory the GPU owns: a window of its own in the card's memory, kept
-    // for the run. Outside buffers there it shows bytes no buffer's copy
-    // shares (said once: no such ask is expected, the title's pool holds
-    // buffer and texture objects only).
-    if crate::regions::owned(start as usize, len as usize) {
-        crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
-        let shadow = Arc::new(Shadow::owned_copy(start, len, true)?);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        crate::descriptor::stage::changed(start, start + len);
-        return Some(shadow);
+
+    /// Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
+    /// its bytes there title memory's (counted). That is wrong only for an
+    /// ask that reads them: an ask inside a buffer gets the buffer's copy
+    /// (`lookup`), and a view through the window reads its own range alone,
+    /// so only an ask whose reach meets the taken buffer is said as an error.
+    fn over_taken(&self) {
+        let (start, len) = (self.start, self.len);
+        if crate::regions::touches_taken(start as usize, len as usize) {
+            crate::regions::window_over_taken(
+                self.address as usize,
+                (self.end - self.address) as usize,
+                start as usize,
+                len as usize,
+                self.at,
+            );
+            let (at, bytes) = window_reach(self.address, self.end, start + len, self.unsized_ask);
+            if crate::regions::touches_taken(at as usize, bytes as usize) {
+                crate::regions::ask_reaches_taken(self.address as usize, bytes as usize, start as usize, len as usize, self.at);
+            }
+        }
     }
-    // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's (counted). That is wrong only for an
-    // ask that reads them: an ask inside a buffer gets the buffer's copy
-    // (`lookup`), and a view through the window reads its own range alone,
-    // so only an ask whose reach meets the taken buffer is said as an error.
-    if crate::regions::touches_taken(start as usize, len as usize) {
-        crate::regions::window_over_taken(
-            address as usize,
-            (end - address) as usize,
-            start as usize,
-            len as usize,
-            std::panic::Location::caller(),
+
+    /// The window's copy, made. Memory the GPU owns (`owned`): a window of
+    /// its own in the card's memory, kept for the run. Outside buffers there
+    /// it shows bytes no buffer's copy shares (said once: no such ask is
+    /// expected, the title's pool holds buffer and texture objects only).
+    /// Else mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`),
+    /// or in the PC's.
+    fn make(&self, owned: bool) -> Option<Shadow> {
+        let (start, len) = (self.start, self.len);
+        if owned {
+            crate::regions::refused(
+                crate::regions::Refused::Window,
+                self.address as usize,
+                (self.end - self.address) as usize,
+            );
+            return Shadow::owned_copy(start, len, true);
+        }
+        let mapped = window_mapped_for(len);
+        let is_mapped = mapped.is_some();
+        let (buffer, data) = match mapped {
+            Some(made) => made,
+            None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
+        };
+        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        tracing::trace!(
+            start = format_args!("{start:#x}"),
+            len,
+            "host copy: of loose memory, made"
         );
-        let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
-        if crate::regions::touches_taken(at as usize, bytes as usize) {
-            crate::regions::ask_reaches_taken(
-                address as usize,
-                bytes as usize,
-                start as usize,
-                len as usize,
-                std::panic::Location::caller(),
-            );
+        #[cfg(feature = "diagnostics")]
+        if crate::bufobj::counts_miss(self.address as usize) {
+            padded::window_made();
         }
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+        shadow.window = true;
+        shadow.mapped = is_mapped;
+        Some(shadow)
     }
-    // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
-    let mapped = window_mapped_for(len);
-    let is_mapped = mapped.is_some();
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
-    };
-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    tracing::trace!(
-        start = format_args!("{start:#x}"),
-        len,
-        "host copy: of loose memory, made"
-    );
-    #[cfg(feature = "diagnostics")]
-    if crate::bufobj::counts_miss(address as usize) {
-        padded::window_made();
+
+    /// `shadow`, made for this ask, into the table (held alone).
+    fn insert(&self, map: &mut BTreeMap<(u64, u64), Arc<Shadow>>, shadow: Shadow) -> Arc<Shadow> {
+        let shadow = Arc::new(shadow);
+        self.note(&shadow);
+        map.insert((self.start, self.len), shadow.clone());
+        crate::descriptor::stage::changed(self.start, self.start + self.len);
+        shadow
     }
-    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
-    shadow.window = true;
-    shadow.mapped = is_mapped;
-    let shadow = Arc::new(shadow);
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
-    crate::descriptor::stage::changed(start, start + len);
-    Some(shadow)
 }
 
 /// For device-removed reports: the copy of title memory whose host range
@@ -6408,7 +6501,7 @@ pub(crate) fn near(va: u64) -> String {
         .collect();
     all.extend(
         LOOSE
-            .lock()
+            .read()
             .values()
             .map(|s| (s.gpu, s.start, s.len)),
     );
@@ -7021,6 +7114,22 @@ mod window_reach_tests {
     fn reaches_taken(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> bool {
         let (at, bytes) = window_reach(address, end, window_end, unsized_ask);
         touches_taken(at as usize, bytes as usize)
+    }
+
+    /// An ask whose window would begin in the first 64 KiB gets none, and
+    /// takes neither lock of the table on the way (`loose`, either way
+    /// `VICTORYX_LOOSE_UNLOCKED_MAKE` is set): with the table held alone
+    /// elsewhere it still answers.
+    #[test]
+    fn a_window_in_the_null_page_is_refused_before_any_lock() {
+        use std::sync::atomic::Ordering;
+        let held = super::LOOSE.write();
+        let making = super::MAKING_LOOSE.lock();
+        let before = super::NULL_ASKS.load(Ordering::Relaxed);
+        assert!(super::loose(0x1_0000, 0x1_0100, false).is_none());
+        assert!(super::loose(0x2_0000, 0x2_0004, true).is_none());
+        assert!(super::NULL_ASKS.load(Ordering::Relaxed) >= before + 2);
+        drop((making, held));
     }
 
     #[test]
