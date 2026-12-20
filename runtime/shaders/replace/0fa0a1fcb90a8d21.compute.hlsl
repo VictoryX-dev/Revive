@@ -122,15 +122,20 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
         return RT_NONE;
     return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
 }
-// Adds the active lanes where `lanes` holds to counter `i`, once a wave.
+// Adds the active lanes where `lanes` holds to counter `i`, once a wave. Only the diagnostics build reads
+// the counters, so only it defines VICTORYX_RT_COUNTS (runtime/apps/victory/build.rs); elsewhere this is empty
+// and the program binds no u252, sparing a wave vote and an atomic per call (after skuza-oss/vodka d582f18,
+// GPL-3.0-or-later).
 void rt_count(uint i, bool lanes)
 {
+#ifdef VICTORYX_RT_COUNTS
     uint n = WaveActiveCountBits(lanes);
     if (WaveIsFirstLane() && n != 0u)
     {
         uint was;
         rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
     }
+#endif
 }
 cbuffer _63_65 : register(b0, space0)
 {

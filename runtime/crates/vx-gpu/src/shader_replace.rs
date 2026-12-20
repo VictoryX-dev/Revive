@@ -2200,6 +2200,65 @@ mod tests {
             );
         }
     }
+
+    /// A host that declares nothing, for [`with_views`] to add to.
+    fn bare_host() -> HostShader {
+        HostShader {
+            stage: vx_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            direct_constants: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
+        }
+    }
+
+    /// Release builds compile the replacements' ray-tracing counters out (`rt_count` under
+    /// `VICTORYX_RT_COUNTS`, apps/victory/build.rs), so a replacement whose view reads
+    /// positions binds the structure, its instance array and the pool but no `u252`. The
+    /// host still declares the counters for it; what the container binds only has to be
+    /// among what the host declares.
+    #[test]
+    fn a_positions_view_needs_no_counters_binding() {
+        let views = [View { k: 0, slot: 1, dword: 8, positions: true }];
+        let with = with_views(&bare_host(), &views).unwrap();
+        assert!(with.root_uavs.contains(&SLOT_RT_COUNTS));
+        let at = |kind, slot: u8, resource_kind| Binding {
+            kind,
+            space: ROOT_CBV_SPACE,
+            lower: u32::from(slot),
+            upper: u32::from(slot),
+            resource_kind: Some(resource_kind),
+        };
+        let without_counters = [
+            at(4, SLOT_RTAS, KIND_STRUCTURE),
+            at(7, crate::rt::SLOT_INSTANCES, 11),
+            at(7, crate::rt::SLOT_POOL, 11),
+        ];
+        for b in &without_counters {
+            assert!(declared(&with, b, b.lower), "{b}");
+        }
+        // and the diagnostics build's, with the counters, as before
+        let counters = at(7, SLOT_RT_COUNTS, 11);
+        assert!(declared(&with, &counters, counters.lower));
+    }
 }
 
 #[cfg(test)]

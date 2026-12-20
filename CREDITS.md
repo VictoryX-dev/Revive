@@ -178,6 +178,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     classifier, with the walk over negations capped and run once more after the late merges,
     as a switch (`VICTORYX_AMD_PLAIN_BRANCHES`, `all`) (6c80430, b58628c; silverspell03's
     #3969).
+  - The ray-tracing counters (u252) of 6 replacement shaders compiled in only for the
+    diagnostics build (d582f18).
 
 ## Fixes from larp-more-better
 
