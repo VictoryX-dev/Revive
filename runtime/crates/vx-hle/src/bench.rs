@@ -162,6 +162,16 @@ fn stick_for(error: f32, sign: f32) -> f32 {
     v * sign
 }
 
+/// The part of a wait for the world that counts against its time-out: the
+/// time since the step began (`since_start`) less the menu holds that ended
+/// (`held`) and the one still going (`holding_for`, how long it has lasted).
+/// Without the hold still going, a long hold ran the step out of time before
+/// it ended (a false 240 s time-out while pipelines were still being made).
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+fn counted_wait(since_start: Duration, held: Duration, holding_for: Option<Duration>) -> Duration {
+    since_start.saturating_sub(held.saturating_add(holding_for.unwrap_or_default()))
+}
+
 /// Turns the camera to look along `heading` at [`CAMERA_PITCH`], with the right stick, so
 /// every run sees each stretch the same way whatever the camera did before (a teleport or a
 /// glide moves the player, not the camera). Which way the stick turns is found by a short
@@ -1844,7 +1854,7 @@ mod title {
                     let mut held = Duration::ZERO;
                     let mut hold_began: Option<Instant> = None;
                     let mut hold_logged = Instant::now();
-                    while start.elapsed().saturating_sub(held) < limit {
+                    while counted_wait(start.elapsed(), held, hold_began.map(|b| b.elapsed())) < limit {
                         if vx_gpu::pipeline::holding_input() {
                             let now = Instant::now();
                             if hold_began.is_none() {
@@ -2252,6 +2262,26 @@ pub(crate) fn queue_point() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hold_still_going_does_not_count_against_the_world_wait() {
+        let s = Duration::from_secs;
+        let limit = s(240);
+        // A hold of 300 s that began 10 s into the step and still goes: only
+        // the 10 s before it count.
+        assert_eq!(counted_wait(s(310), s(0), Some(s(300))), s(10));
+        assert!(counted_wait(s(310), s(0), Some(s(300))) < limit);
+        // The same hold once it ended: the same 10 s.
+        assert_eq!(counted_wait(s(310), s(300), None), s(10));
+        // Two holds, one ended (100 s) and one going (50 s).
+        assert_eq!(counted_wait(s(400), s(100), Some(s(50))), s(250));
+        assert!(counted_wait(s(400), s(100), Some(s(50))) >= limit);
+        // No hold: all of it counts.
+        assert_eq!(counted_wait(s(241), s(0), None), s(241));
+        // Clock skew between the two readings never underflows.
+        assert_eq!(counted_wait(s(5), s(3), Some(s(4))), s(0));
+        assert_eq!(counted_wait(s(5), Duration::MAX, Some(s(1))), s(0));
+    }
 
     #[test]
     fn camera_alignment_turns_the_short_way_and_stops_near_the_target() {
