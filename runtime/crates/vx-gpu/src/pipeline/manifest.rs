@@ -224,6 +224,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // before it runs; none reaches a pipeline description.
     "VICTORYX_RECORD_POOL",
     "VICTORYX_POOL_EMPTY_SOFT",
+    "VICTORYX_CHILD_GUARD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

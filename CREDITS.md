@@ -188,6 +188,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     stall observer's title-thread samples and in crash reports (`vx-loader` `title_sample`).
   - An element pool's take that finds it spent returning empty instead of trapping
     (`poolfull.rs`), as `VICTORYX_POOL_EMPTY_SOFT`.
+  - A composite entity's child with a null vtable skipped instead of called (`crashguard.rs`),
+    as `VICTORYX_CHILD_GUARD`.
 
 ## Pipeline workers from VIctory Bogdy
 

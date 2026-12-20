@@ -1,0 +1,177 @@
+//! Guards in the title's code against objects the PC's memory no longer
+//! holds as the console's would (`VICTORYX_CHILD_GUARD`).
+//!
+//! A composite entity (children in an array at +0x170, their count at
+//! +0x16C) passes its state on to each child with a virtual call
+//! (title+0xDA_B0F1, `call [rax+28h]`, `rax = [child]`) and later asks each
+//! child what it is (title+0xDA_B162 and on, `call [rax+90h]`). When a
+//! child's first eight bytes are zero (the object is gone and its memory
+//! given back and cleared, which on the console, where freed memory keeps
+//! its contents, does not show) both read a null vtable and the title faults
+//! reading 0x28. Such a child is skipped instead: nothing is called on it and
+//! nothing written to it. A child with a vtable gets the very same call.
+//!
+//! Every site's bytes are compared with the retail build's before anything
+//! is written; another build places nothing.
+//!
+//! Ported from larp-more-better/larp-more-better 2f3d9c9
+//! (`crates/larp-hle/src/crashguard.rs`, GPL-3.0-or-later).
+
+/// The one build whose bytes these are.
+const KNOWN_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+/// `mov rax, [r15]; call [rax+28h]`, in the loop that passes state on.
+const PASS_ON: usize = 0x00DA_B0EE;
+const PASS_ON_OLD: [u8; 6] = [0x49, 0x8B, 0x07, 0xFF, 0x50, 0x28];
+/// In its place (called, so the return address is the instruction after
+/// the site): a child with a null vtable returns to the loop's test at
+/// title+0xDA_B11F, past the copy of the state into it; any other jumps to
+/// its function, which so returns where the title's call would have.
+///
+/// ```text
+///     mov  rax, [r15]
+///     test rax, rax
+///     jz   skip
+///     jmp  [rax+28h]
+/// skip:
+///     add  qword [rsp], 2Ch
+///     ret
+/// ```
+const PASS_ON_STUB: [u8; 17] = [
+    0x49, 0x8B, 0x07, 0x48, 0x85, 0xC0, 0x74, 0x03, 0xFF, 0x60, 0x28, 0x48, 0x83, 0x04, 0x24, 0x2C, 0xC3,
+];
+
+/// `mov edx, 1D458290h`, before the first of the three questions put to
+/// each child (`call [rax+90h]` at title+0xDA_B162).
+const ASK: usize = 0x00DA_B157;
+const ASK_OLD: [u8; 5] = [0xBA, 0x90, 0x82, 0x45, 0x1D];
+/// In its place: a child with a null vtable returns to title+0xDA_B196,
+/// the next child; any other gets the `mov` and goes on.
+///
+/// ```text
+///     cmp  qword [rdi], 0
+///     je   skip
+///     mov  edx, 1D458290h
+///     ret
+/// skip:
+///     add  qword [rsp], 3Ah
+///     ret
+/// ```
+const ASK_STUB: [u8; 18] = [
+    0x48, 0x83, 0x3F, 0x00, 0x74, 0x06, 0xBA, 0x90, 0x82, 0x45, 0x1D, 0xC3, 0x48, 0x83, 0x04, 0x24, 0x3A, 0xC3,
+];
+
+/// Whether a switch is on: unless `0` or an off word.
+fn on(value: Option<&str>) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
+}
+
+/// Places the child guard (`VICTORYX_CHILD_GUARD`, on unless `0`).
+///
+/// # Safety
+/// `base` is the mapped title image of the build `blake3_hex` names, and no
+/// title thread runs yet.
+pub unsafe fn install(blake3_hex: &str, base: usize) {
+    if !on(std::env::var("VICTORYX_CHILD_GUARD").ok().as_deref()) {
+        tracing::info!("child guard: off (VICTORYX_CHILD_GUARD=0)");
+        return;
+    }
+    if !blake3_hex.eq_ignore_ascii_case(KNOWN_BLAKE3) {
+        tracing::debug!("child guard: none for this build");
+        return;
+    }
+    // SAFETY: the caller's; `call_stub` compares each site's bytes with the
+    // retail build's before it writes, and the stubs keep every register
+    // the loop reads after them.
+    let pass_on = unsafe { vx_loader::call_stub(base + PASS_ON, &PASS_ON_OLD, &PASS_ON_STUB) };
+    // SAFETY: as above.
+    let ask = unsafe { vx_loader::call_stub(base + ASK, &ASK_OLD, &ASK_STUB) };
+    match (pass_on, ask) {
+        (Ok(()), Ok(())) => tracing::info!("child guard: a child entity with no vtable is skipped"),
+        (a, b) => tracing::warn!(pass_on = ?a, ask = ?b, "child guard: not placed at both sites"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_guard_is_on_unless_turned_off() {
+        assert!(on(None));
+        assert!(on(Some("")));
+        assert!(on(Some("1")));
+        assert!(!on(Some("0")));
+        assert!(!on(Some(" off ")));
+    }
+
+    #[test]
+    fn the_stubs_skip_to_where_the_title_goes_on() {
+        // The pass-on site's call returns to +5 (a no-op fills the sixth
+        // byte); the skip goes on at the loop's test.
+        assert_eq!(PASS_ON + 5 + usize::from(PASS_ON_STUB[15]), 0x00DA_B11F);
+        assert_eq!(PASS_ON_STUB[..3], PASS_ON_OLD[..3]);
+        assert_eq!(PASS_ON_STUB[8..11], [0xFF, 0x60, 0x28], "a jump through the same slot");
+        // The question's site is exactly the call's five bytes; the skip goes
+        // on at the next child.
+        assert_eq!(ASK + 5 + usize::from(ASK_STUB[16]), 0x00DA_B196);
+        assert_eq!(ASK_STUB[6..11], ASK_OLD);
+        assert_eq!(PASS_ON_STUB.last(), Some(&0xC3));
+        assert_eq!(ASK_STUB.last(), Some(&0xC3));
+    }
+
+    /// The two stubs, run behind a call as the title's sites make them: a
+    /// child with a vtable is called (or asked), one without is skipped by
+    /// the right distance.
+    #[test]
+    fn a_null_vtable_child_is_skipped_and_others_are_called() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        static CALLED: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn pass_on(child: usize) {
+            CALLED.store(child, Ordering::Relaxed);
+        }
+        // run(child): push r15; mov r15, rcx; call stub; <skip lands at +0x2C
+        // past the call>: rax = 1 called / 2 skipped; pop r15; ret.
+        //   00 41 57          push r15
+        //   02 49 89 CF       mov r15, rcx
+        //   05 48 83 EC 20    sub rsp, 20h
+        //   09 E8 rel32       call STUB
+        //   0E B8 01 00 00 00 mov eax, 1
+        //   13 EB 05          jmp end (+0x1A)
+        //   ...               (the skip's landing at 0x0E + 0x2C = 0x3A)
+        //   3A B8 02 00 00 00 mov eax, 2
+        //   3F EB D9          jmp end (0x1A)
+        //   1A 48 83 C4 20    add rsp, 20h
+        //   1E 41 5F          pop r15
+        //   20 C3             ret
+        const STUB: usize = 0x80;
+        let mut code = vec![0xCCu8; STUB + PASS_ON_STUB.len()];
+        code[..9].copy_from_slice(&[0x41, 0x57, 0x49, 0x89, 0xCF, 0x48, 0x83, 0xEC, 0x20]);
+        code[9] = 0xE8;
+        code[10..14].copy_from_slice(&((STUB - 0x0E) as i32).to_le_bytes());
+        code[0x0E..0x15].copy_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xEB, 0x05]);
+        code[0x1A..0x21].copy_from_slice(&[0x48, 0x83, 0xC4, 0x20, 0x41, 0x5F, 0xC3]);
+        code[0x3A..0x41].copy_from_slice(&[0xB8, 0x02, 0x00, 0x00, 0x00, 0xEB, (0x1A_i32 - 0x41) as u8]);
+        code[STUB..].copy_from_slice(&PASS_ON_STUB);
+        // A child: its vtable's +0x28 slot names `pass_on`.
+        let mut vtable = [0usize; 8];
+        vtable[5] = pass_on as *const () as usize;
+        let child = [&raw const vtable as usize];
+        let dead = [0usize];
+        // SAFETY: a page of ours, written, run with the signature it is
+        // written for and released.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            assert!(!page.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            let run: extern "system" fn(usize) -> u32 = std::mem::transmute(page);
+            assert_eq!(run(child.as_ptr() as usize), 1);
+            assert_eq!(CALLED.load(Ordering::Relaxed), child.as_ptr() as usize, "called with the child in rcx");
+            assert_eq!(run(dead.as_ptr() as usize), 2);
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
+}
