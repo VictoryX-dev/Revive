@@ -8056,48 +8056,56 @@ impl Host {
         } else {
             None
         };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let resident_count = up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let total = pieces.len() + resident_count;
         if total > 0 {
+            // Submit committed buffer objects and fed-heap copies BEFORE
+            // `sparse::send` / `copies_behind_tiles` so SDMA starts transferring
+            // them immediately while Graphics is still finishing frame N-1.
+            // Neither `up` nor `heap` targets sparse tile-mapped pieces
+            // (adapted from `Glypto/Sauce` `b34bfb9`, GPL-3.0-or-later).
+            if resident_count > 0 {
+                let mut resident_copies: Vec<CopyRef<'_>> = Vec::with_capacity(resident_count);
+                for send in &up {
+                    resident_copies.push(CopyRef {
+                        class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                        to: &send.copy.buffer,
+                        from: &send.upload,
+                        offset: send.offset,
+                        at: send.at,
+                        len: send.len,
+                    });
+                }
+                if let Some((ref queued, ref buffer)) = heap {
+                    for q in queued {
+                        resident_copies.push(CopyRef {
+                            class: CopyClass::Heap,
+                            to: buffer,
+                            from: &q.buffer,
+                            offset: q.offset,
+                            at: q.at,
+                            len: q.len,
+                        });
+                    }
+                }
+                self.copy_send_refs(number, &resident_copies);
+            }
             if !pieces.is_empty() {
                 crate::sparse::send(self);
                 self.copies_behind_tiles();
-            }
-            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-            for c in &pieces {
-                copies.push(CopyRef {
-                    class: c.class,
-                    to: &c.to,
-                    from: &c.from,
-                    offset: c.offset,
-                    at: c.at,
-                    len: c.len,
-                });
-            }
-            for send in &up {
-                copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: send.at,
-                    len: send.len,
-                });
-            }
-            if let Some((ref queued, ref buffer)) = heap {
-                for q in queued {
-                    copies.push(CopyRef {
-                        class: CopyClass::Heap,
-                        to: buffer,
-                        from: &q.buffer,
-                        offset: q.offset,
-                        at: q.at,
-                        len: q.len,
+                let mut piece_copies: Vec<CopyRef<'_>> = Vec::with_capacity(pieces.len());
+                for c in &pieces {
+                    piece_copies.push(CopyRef {
+                        class: c.class,
+                        to: &c.to,
+                        from: &c.from,
+                        offset: c.offset,
+                        at: c.at,
+                        len: c.len,
                     });
                 }
-            }
-            self.copy_send_refs(number, &copies);
-            drop(copies);
-            if !pieces.is_empty() {
+                self.copy_send_refs(number, &piece_copies);
+                drop(piece_copies);
                 crate::pieces::sent(&pieces);
             }
             let mut retired_bytes: usize = pieces
