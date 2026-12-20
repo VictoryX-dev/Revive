@@ -19,6 +19,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod pipe_relay;
 mod poolfull;
 mod record_room;
 mod run;
@@ -270,6 +271,10 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    // Before anything prints: output survives a launcher that has gone
+    // (`VICTORYX_PIPE_RELAY`, `pipe_relay.rs`). Kept to the end of `main`.
+    #[cfg(windows)]
+    let _pipes = pipe_relay::install();
     #[cfg(windows)]
     tune_allocator();
     agility::choose();

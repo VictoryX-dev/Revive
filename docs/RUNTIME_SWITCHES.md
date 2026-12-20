@@ -54,6 +54,7 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `VICTORYX_PRESENT_QUEUE` | `0` puts swap-chain presents back on the graphics queue instead of the dedicated high-priority present queue (on by default) |
 | `VICTORYX_BENCH`, `VICTORYX_BENCH_COORDS` | The automated benchmark harness and its bookmark recorder ([BENCHMARKING.md](BENCHMARKING.md)) |
 | `VICTORYX_LOG` | Tracing filter for the log (capped at info in release builds) |
+| `VICTORYX_PIPE_RELAY` | On by default: stdout and stderr that are pipes (the launcher's) go through a pipe of the runtime's own, so the game keeps running when the launcher is closed; `0` writes to the launcher's pipes directly |
 | `VICTORYX_D3D12_DEBUG`, `VICTORYX_D3D12_DRED` | The D3D12 debug layer; device-removed data in the log |
 | `VICTORYX_AGILITY` | `0` uses Windows' own D3D12 runtime instead of `D3D12\D3D12Core.dll` |
 | `VICTORYX_UMA` | `0` turns UMA optimisations off on AMD APUs; triage switch, removed after APU soak |

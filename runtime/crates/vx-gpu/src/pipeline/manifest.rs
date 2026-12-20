@@ -376,6 +376,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_CARD_CLOCK_OWN_FENCES",
     "VICTORYX_THIN_EMPTY_ELIDE",
     "VICTORYX_MERGE_PRELUDES",
+    // Where stdout and stderr go (the app's `pipe_relay`); read before
+    // anything else, reaches no pipeline description.
+    "VICTORYX_PIPE_RELAY",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
