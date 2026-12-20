@@ -365,3 +365,161 @@ pub(crate) fn report(frames: f64) {
         if fences.is_empty() { "none signalled".to_owned() } else { fences.join("; ") },
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::MutexGuard;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    fn locked() -> MutexGuard<'static, ()> {
+        let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for p in &SLEEPS {
+            p.at.store(0, Relaxed);
+            for c in &p.sums {
+                c.store(0, Relaxed);
+            }
+        }
+        for row in &AFTER_PRESENT {
+            for c in row {
+                c.store(0, Relaxed);
+            }
+        }
+        for sum in &IN {
+            for c in sum {
+                c.store(0, Relaxed);
+            }
+        }
+        for c in &SLEPT {
+            c.store(0, Relaxed);
+        }
+        {
+            let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
+            fences.pending.clear();
+            fences.sums.clear();
+        }
+        LAST_SLEEP.with(|last| last.set(None));
+        g
+    }
+
+    #[test]
+    fn place_gives_one_slot_per_key_then_shares_the_last() {
+        let _g = locked();
+        let first = place(0x100);
+        assert!(
+            std::ptr::eq(first, place(0x100)),
+            "a repeated key keeps its slot"
+        );
+        let second = place(0x101);
+        assert!(!std::ptr::eq(first, second));
+        assert_eq!(SLEEPS[0].at.load(Relaxed), 0x100);
+        assert_eq!(SLEEPS[1].at.load(Relaxed), 0x101);
+
+        for key in 0x102..0x200 {
+            let sums = place(key);
+            assert!(
+                !std::ptr::eq(sums, &SLEEPS[PLACES].sums),
+                "key {key:#x} fits a slot"
+            );
+        }
+        assert_eq!(
+            SLEEPS[..PLACES]
+                .iter()
+                .filter(|p| p.at.load(Relaxed) != 0)
+                .count(),
+            PLACES
+        );
+        assert_eq!(SLEEPS[PLACES].at.load(Relaxed), 0);
+
+        let overflow = place(0x9999);
+        assert!(std::ptr::eq(overflow, &SLEEPS[PLACES].sums));
+        assert!(
+            std::ptr::eq(overflow, place(0x8888)),
+            "every further key shares the last slot"
+        );
+        assert_eq!(SLEEPS[PLACES].at.load(Relaxed), 0);
+        assert!(
+            std::ptr::eq(first, place(0x100)),
+            "an earlier key still finds its own slot"
+        );
+    }
+
+    #[test]
+    fn report_swaps_out_seeded_sleep_calls_and_fences() {
+        let _g = locked();
+        SLEEPS[0].at.store(0x123, Relaxed);
+        SLEEPS[0].sums[0].store(2, Relaxed);
+        SLEEPS[0].sums[1].store(100, Relaxed);
+        SLEEPS[1].at.store(0x456, Relaxed);
+        SLEEPS[1].sums[1].store(999, Relaxed);
+        SLEEPS[2].sums[2].store(55, Relaxed);
+        AFTER_PRESENT[Then::Draw as usize][0].store(2, Relaxed);
+        AFTER_PRESENT[Then::Draw as usize][SLICES - 1].store(1, Relaxed);
+        AFTER_PRESENT[Then::Execute as usize][3].store(4, Relaxed);
+        IN[Call::Present as usize][0].store(3, Relaxed);
+        IN[Call::Present as usize][1].store(2500, Relaxed);
+        IN[Call::Present as usize][2].store(900, Relaxed);
+        SLEPT[0].store(2, Relaxed);
+        SLEPT[1].store(4000, Relaxed);
+        {
+            let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
+            fences.sums.push((0xabc, [3, 600, 300]));
+            fences.sums.push((0xdef, [1, 1000, 1000]));
+            fences.pending.push((0xfed, 9, Instant::now()));
+        }
+
+        report(2.0);
+
+        for p in &SLEEPS {
+            for c in &p.sums {
+                assert_eq!(c.load(Relaxed), 0);
+            }
+        }
+        for row in &AFTER_PRESENT {
+            for c in row {
+                assert_eq!(c.load(Relaxed), 0);
+            }
+        }
+        for sum in &IN {
+            for c in sum {
+                assert_eq!(c.load(Relaxed), 0);
+            }
+        }
+        assert_eq!(SLEPT.each_ref().map(|c| c.load(Relaxed)), [0, 0]);
+        let fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            fences.sums.is_empty(),
+            "the fence sums are taken by the report"
+        );
+        assert_eq!(
+            fences.pending.len(),
+            1,
+            "pending signals are left for reached"
+        );
+        assert_eq!((fences.pending[0].0, fences.pending[0].1), (0xfed, 9));
+        assert_eq!(
+            SLEEPS[0].at.load(Relaxed),
+            0x123,
+            "the place slots stay assigned"
+        );
+    }
+
+    #[test]
+    fn title_sleep_without_card_times_only_runs_the_closure() {
+        let _g = locked();
+        assert!(
+            !crate::cardzones::times(),
+            "VICTORYX_CARD_TIMES must be unset for this test"
+        );
+        SLEEPS[0].at.store(0x55, Relaxed);
+        SLEEPS[0].sums[0].store(9, Relaxed);
+        let mut ran = 0;
+        title_sleep(0x1234, 5, || ran += 1);
+        assert_eq!(ran, 1);
+        assert_eq!(SLEEPS[0].at.load(Relaxed), 0x55);
+        assert_eq!(SLEEPS[0].sums[0].load(Relaxed), 9);
+        assert_eq!(SLEEPS[1].at.load(Relaxed), 0, "no place slot was taken");
+        LAST_SLEEP.with(|last| assert!(last.get().is_none()));
+    }
+}
