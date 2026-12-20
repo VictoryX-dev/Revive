@@ -40,6 +40,11 @@
 //!   lowered. On the console the main thread has a core to itself; here
 //!   it competes with our own workers and the title's job threads.
 //!
+//! With any of these three in effect, `report`'s line every 5 s is printed
+//! in the waking modes too, with the workers asked of the linked pool and
+//! the wake calls made at descriptor waits, so their A/B shows how often
+//! they acted.
+//!
 //! Ported from MrEikka/jaxe (`crates/jaxe-hle/src/joinwake.rs`, GPL-3.0-or-later).
 //! The spill, the descriptor-wait wake and the main thread's priority are
 //! ported from larp-more-better/larp-more-better 2f3d9c9
@@ -144,6 +149,8 @@ static MAIN_TID: AtomicU32 = AtomicU32::new(0);
 static SPILL: AtomicBool = AtomicBool::new(false);
 /// `VICTORYX_MAIN_PRIO`: the priority the main thread is raised to (0: none).
 static MAIN_PRIO: AtomicI32 = AtomicI32::new(0);
+/// `VICTORYX_JOINWAKE_5DF640` placed (its bytes matched, the call redirected).
+static DESC_WAIT: AtomicBool = AtomicBool::new(false);
 
 /// Joins, with queued work while a worker slept, wake calls, workers
 /// asked to wake, joins ended, of them over [`MARK`], microseconds in all;
@@ -427,6 +434,7 @@ unsafe fn install_extras(base: usize) {
         } else if let Err(e) = unsafe { callhook::redirect_call(base + DESC_WAIT_CALL, base + WAIT_THUNK, descriptor_wait) } {
             tracing::warn!("join wake (VICTORYX_JOINWAKE_5DF640): the descriptor wait not hooked ({e})");
         } else {
+            DESC_WAIT.store(true, Relaxed);
             tracing::info!("join wake (VICTORYX_JOINWAKE_5DF640=1): wakes before the main thread's descriptor wait");
         }
     }
@@ -453,6 +461,14 @@ unsafe extern "C" fn ended(regs: *mut Regs) {
     if us >= MARK.as_micros() as u64 {
         COUNTS[5].fetch_add(1, Relaxed);
     }
+}
+
+/// Whether the 5 s count line is printed: in `report` mode, and whenever
+/// one of the A/B extras is in effect. Why: those extras are measured in
+/// the waking modes, where nothing else would say how often they acted;
+/// the plain default (`1` with no extras) stays as quiet as before.
+fn reports(m: Mode, spill: bool, descriptor_wait: bool, main_prio: i32) -> bool {
+    m == Mode::Report || (m != Mode::Off && (spill || descriptor_wait || main_prio != 0))
 }
 
 /// Places the join's hooks for `VICTORYX_JOIN_WAKE`, if enabled (auto on 12+
@@ -511,7 +527,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         logical,
         "join wake (VICTORYX_JOIN_WAKE): placed at the title's task-graph join (0 disables)"
     );
-    if m == Mode::Report {
+    if reports(m, SPILL.load(Relaxed), DESC_WAIT.load(Relaxed), MAIN_PRIO.load(Relaxed)) {
         let _ = std::thread::Builder::new().name("vx-join-wake".into()).spawn(|| {
             let mut before = [0u64; 10];
             loop {
@@ -521,15 +537,18 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
                 before = now;
                 tracing::info!(
                     "join wake: main-thread joins with the graph not done {} (work queued while a worker slept in {}); wake calls {}, \
-                     workers asked {}; joins ended {}, over 12 ms {}, mean {:.2} ms; main-thread descriptor waits {}",
+                     workers asked {} (of a linked pool {}); joins ended {}, over 12 ms {}, mean {:.2} ms; \
+                     main-thread descriptor waits {} (wake calls there {})",
                     d[0],
                     d[1],
                     d[2],
                     d[3],
+                    d[7],
                     d[4],
                     d[5],
                     if d[4] > 0 { d[6] as f64 / d[4] as f64 / 1000.0 } else { 0.0 },
-                    d[8]
+                    d[8],
+                    d[9]
                 );
             }
         });
@@ -552,6 +571,21 @@ mod tests {
         assert_eq!(parse_mode(Some("all"), 4), Ok(Mode::All));
         assert_eq!(parse_mode(Some("report"), 4), Ok(Mode::Report));
         assert!(parse_mode(Some("bogus"), 16).is_err());
+    }
+
+    #[test]
+    fn the_count_line_is_printed_in_report_mode_and_with_any_extra() {
+        assert!(reports(Mode::Report, false, false, 0));
+        // The default waking mode with no extras stays quiet.
+        assert!(!reports(Mode::Queued, false, false, 0));
+        assert!(!reports(Mode::All, false, false, 0));
+        // Each extra alone makes it print in the waking modes.
+        assert!(reports(Mode::Queued, true, false, 0));
+        assert!(reports(Mode::Queued, false, true, 0));
+        assert!(reports(Mode::Queued, false, false, 1));
+        assert!(reports(Mode::All, false, false, 2));
+        // Off places nothing, so there is nothing to count.
+        assert!(!reports(Mode::Off, true, true, 2));
     }
 
     #[test]
