@@ -309,4 +309,391 @@ mod on {
             if kinds.is_empty() { "none".to_owned() } else { kinds.join(", ") }
         );
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::MutexGuard;
+
+        static LOCK: Mutex<()> = Mutex::new(());
+
+        fn locked() -> MutexGuard<'static, ()> {
+            let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            *record() = None;
+            STALE.store(0, Relaxed);
+            for n in &N {
+                n.store(0, Relaxed);
+            }
+            g
+        }
+
+        fn stale(shape: &str, by: &'static str, frames: [u64; 2]) -> Stale {
+            Stale {
+                shape: shape.into(),
+                by,
+                frames,
+                said: false,
+            }
+        }
+
+        #[test]
+        fn place_names_slots_by_heap_region_and_step() {
+            let _g = locked();
+            let mut guard = record();
+            let r = guard.get_or_insert_with(Default::default);
+            r.heaps.push(Heap {
+                cpu: 0x1000,
+                step: 8,
+                ends: [2, 4, 6],
+            });
+            r.heaps.push(Heap {
+                cpu: 0x2000,
+                step: 4,
+                ends: [1, 2, 3],
+            });
+            r.heaps.push(Heap {
+                cpu: 0x3000,
+                step: 0,
+                ends: [1, 2, 3],
+            });
+
+            assert_eq!(place(&r.heaps, 0x1000), "slot 0 (a title slot)");
+            assert_eq!(place(&r.heaps, 0x1008), "slot 1 (a title slot)");
+            assert_eq!(
+                place(&r.heaps, 0x1010),
+                "slot 2 (a single slot of a list's)"
+            );
+            assert_eq!(
+                place(&r.heaps, 0x1018),
+                "slot 3 (a single slot of a list's)"
+            );
+            assert_eq!(place(&r.heaps, 0x1020), "slot 4 (a staged view's slot)");
+            assert_eq!(place(&r.heaps, 0x1028), "slot 5 (a staged view's slot)");
+            assert_eq!(
+                place(&r.heaps, 0x1030),
+                "a descriptor of another heap at 0x1030"
+            );
+            assert_eq!(
+                place(&r.heaps, 0xff8),
+                "a descriptor of another heap at 0xff8"
+            );
+            assert_eq!(
+                place(&r.heaps, 0x2004),
+                "slot 1 (a single slot of a list's)"
+            );
+            assert_eq!(
+                place(&r.heaps, 0x200c),
+                "a descriptor of another heap at 0x200c"
+            );
+            assert_eq!(
+                place(&r.heaps, 0x3001),
+                "slot 1 (a single slot of a list's)"
+            );
+            assert_eq!(place(&[], 0x1000), "a descriptor of another heap at 0x1000");
+        }
+
+        #[test]
+        fn wrote_without_an_object_clears_stale_and_unshows_the_slot() {
+            let _g = locked();
+            {
+                let mut guard = record();
+                let r = guard.get_or_insert_with(Default::default);
+                r.shown.insert(
+                    0x3000,
+                    Shown {
+                        object: 0xabc,
+                        by: "old",
+                        frame: 1,
+                    },
+                );
+                r.objects.insert(0xabc, 1);
+                r.stale.insert(0x4000, stale("tex", "old", [1, 2]));
+            }
+            STALE.store(1, Relaxed);
+
+            wrote(0x4000, None, "new");
+            {
+                let guard = record();
+                let r = guard.as_ref().unwrap();
+                assert!(r.stale.is_empty(), "a rewrite clears the stale slot");
+                assert_eq!(
+                    r.shown.get(&0x3000).map(|s| (s.object, s.by)),
+                    Some((0xabc, "old"))
+                );
+                assert_eq!(r.objects.get(&0xabc), Some(&1));
+            }
+            assert_eq!(STALE.load(Relaxed), 0);
+            assert_eq!(N[N_REWRITTEN].load(Relaxed), 1);
+            assert_eq!(N[N_OBJECTS].load(Relaxed), 0);
+
+            wrote(0x3000, None, "new");
+            {
+                let guard = record();
+                let r = guard.as_ref().unwrap();
+                assert!(r.shown.is_empty(), "a null write leaves the slot unshown");
+                assert_eq!(
+                    r.objects.get(&0xabc),
+                    Some(&0),
+                    "the object's shown count fell to zero"
+                );
+                assert!(r.stale.is_empty());
+            }
+            assert_eq!(
+                N[N_REWRITTEN].load(Relaxed),
+                1,
+                "only a stale slot counts as rewritten"
+            );
+
+            wrote(0x5000, None, "new");
+            let guard = record();
+            assert!(guard.as_ref().unwrap().shown.is_empty());
+            assert_eq!(guard.as_ref().unwrap().objects.len(), 1);
+        }
+
+        #[test]
+        fn gone_moves_shown_descriptors_to_stale_and_counts_objects_and_slots() {
+            let _g = locked();
+            {
+                let mut guard = record();
+                let r = guard.get_or_insert_with(Default::default);
+                r.heaps.push(Heap {
+                    cpu: 0x1000,
+                    step: 0x10,
+                    ends: [1, 2, 3],
+                });
+                r.objects.insert(0xabc, 2);
+                r.objects.insert(0xdef, 1);
+                r.shown.insert(
+                    0x1000,
+                    Shown {
+                        object: 0xabc,
+                        by: "draw",
+                        frame: 3,
+                    },
+                );
+                r.shown.insert(
+                    0x1010,
+                    Shown {
+                        object: 0xabc,
+                        by: "copy",
+                        frame: 5,
+                    },
+                );
+                r.shown.insert(
+                    0x1020,
+                    Shown {
+                        object: 0xdef,
+                        by: "other",
+                        frame: 7,
+                    },
+                );
+            }
+
+            gone(0xabc, "texture");
+            let frame = crate::frame::current();
+            {
+                let guard = record();
+                let r = guard.as_ref().unwrap();
+                assert_eq!(r.objects.get(&0xabc), None);
+                assert_eq!(r.objects.get(&0xdef), Some(&1));
+                assert_eq!(r.shown.len(), 1);
+                assert_eq!(r.shown.get(&0x1020).map(|s| s.object), Some(0xdef));
+                assert_eq!(r.stale.len(), 2);
+                for (at, by, written) in [(0x1000, "draw", 3), (0x1010, "copy", 5)] {
+                    let s = &r.stale[&at];
+                    assert_eq!(s.shape.as_ref(), "texture");
+                    assert_eq!(s.by, by);
+                    assert_eq!(s.frames, [written, frame]);
+                    assert!(!s.said);
+                }
+            }
+            assert_eq!(STALE.load(Relaxed), 2);
+            assert!(stale_any());
+            assert_eq!(N[N_OBJECTS].load(Relaxed), 1);
+            assert_eq!(N[N_SLOTS].load(Relaxed), 2);
+
+            gone(0x999, "unknown");
+            gone(0xabc, "again");
+            assert_eq!(
+                (N[N_OBJECTS].load(Relaxed), N[N_SLOTS].load(Relaxed)),
+                (1, 2)
+            );
+            assert_eq!(STALE.load(Relaxed), 2);
+
+            gone(0xdef, "box");
+            {
+                let guard = record();
+                let r = guard.as_ref().unwrap();
+                assert!(r.objects.is_empty());
+                assert!(r.shown.is_empty());
+                let s = &r.stale[&0x1020];
+                assert_eq!(
+                    (s.shape.as_ref(), s.by, s.frames),
+                    ("box", "other", [7, frame])
+                );
+                assert_eq!(r.stale.len(), 3);
+            }
+            assert_eq!(STALE.load(Relaxed), 3);
+            assert_eq!(N[N_OBJECTS].load(Relaxed), 2);
+            assert_eq!(N[N_SLOTS].load(Relaxed), 3);
+        }
+
+        #[test]
+        fn gone_skips_zero_counts_and_objects_without_shown_slots() {
+            let _g = locked();
+            {
+                let mut guard = record();
+                let r = guard.get_or_insert_with(Default::default);
+                r.objects.insert(0xbbb, 0);
+                r.objects.insert(0xccc, 1);
+                r.shown.insert(
+                    0x1000,
+                    Shown {
+                        object: 0xbbb,
+                        by: "draw",
+                        frame: 3,
+                    },
+                );
+            }
+
+            gone(0xbbb, "texture");
+            {
+                let guard = record();
+                let r = guard.as_ref().unwrap();
+                assert_eq!(r.objects.get(&0xbbb), None);
+                assert_eq!(r.shown.len(), 1, "a zero count leaves the shown descriptor");
+                assert!(r.stale.is_empty());
+            }
+            assert_eq!(STALE.load(Relaxed), 0);
+            assert!(!stale_any());
+
+            gone(0xccc, "texture");
+            {
+                let guard = record();
+                let r = guard.as_ref().unwrap();
+                assert!(r.objects.is_empty());
+                assert_eq!(r.shown.len(), 1, "another object's shown descriptor stays");
+                assert!(r.stale.is_empty());
+            }
+            assert_eq!(STALE.load(Relaxed), 0);
+            for n in &N {
+                assert_eq!(n.load(Relaxed), 0);
+            }
+        }
+
+        #[test]
+        fn listed_marks_each_stale_descriptor_once_and_skips_non_slots() {
+            let _g = locked();
+            listed(
+                &[0],
+                |_| 0x2000,
+                || panic!("no stale descriptor, no program text"),
+            );
+            assert_eq!(N[N_LISTED].load(Relaxed), 0);
+
+            {
+                let mut guard = record();
+                let r = guard.get_or_insert_with(Default::default);
+                r.heaps.push(Heap {
+                    cpu: 0x2000,
+                    step: 0x10,
+                    ends: [1, 2, 3],
+                });
+                r.stale.insert(0x2000, stale("tex-a", "draw", [1, 2]));
+                r.stale.insert(0x2010, stale("tex-b", "copy", [3, 4]));
+            }
+            STALE.store(2, Relaxed);
+            let cpu = |i: u32| 0x2000 + i as usize * 0x10;
+            let words = [0, 1, 2, (1 << 31) | 3, 3];
+            listed(&words, cpu, || "program".to_owned());
+            assert_eq!(N[N_LISTED].load(Relaxed), 1);
+            assert_eq!(STALE.load(Relaxed), 2);
+            {
+                let guard = record();
+                let r = guard.as_ref().unwrap();
+                assert!(r.stale[&0x2000].said);
+                assert!(r.stale[&0x2010].said);
+                assert_eq!(r.stale.len(), 2);
+            }
+
+            listed(&words, cpu, || "program".to_owned());
+            assert_eq!(N[N_LISTED].load(Relaxed), 2);
+            listed(&[(1 << 31) | 3, 3], cpu, || "program".to_owned());
+            assert_eq!(N[N_LISTED].load(Relaxed), 2, "no stale slot is named");
+            listed(&[0], |_| 0x9999, || "program".to_owned());
+            assert_eq!(
+                N[N_LISTED].load(Relaxed),
+                2,
+                "a non-stale slot does not count"
+            );
+        }
+
+        #[test]
+        fn heap_drops_its_range_and_replaces_a_heap_at_the_same_start() {
+            let _g = locked();
+            {
+                let mut guard = record();
+                let r = guard.get_or_insert_with(Default::default);
+                r.heaps.push(Heap {
+                    cpu: 0x5000,
+                    step: 0x10,
+                    ends: [2, 3, 4],
+                });
+                r.objects.insert(0xa, 2);
+                r.objects.insert(0xb, 1);
+                r.shown.insert(
+                    0x5000,
+                    Shown {
+                        object: 0xa,
+                        by: "draw",
+                        frame: 1,
+                    },
+                );
+                r.shown.insert(
+                    0x5008,
+                    Shown {
+                        object: 0xa,
+                        by: "copy",
+                        frame: 2,
+                    },
+                );
+                r.shown.insert(
+                    0x6000,
+                    Shown {
+                        object: 0xb,
+                        by: "other",
+                        frame: 3,
+                    },
+                );
+                r.stale.insert(0x5000, stale("old", "draw", [1, 2]));
+                r.stale.insert(0x7000, stale("far", "copy", [3, 4]));
+            }
+            STALE.store(2, Relaxed);
+
+            heap(0x5000, 0x10, [1, 2, 3]);
+            {
+                let guard = record();
+                let r = guard.as_ref().unwrap();
+                assert_eq!(r.shown.len(), 1);
+                assert_eq!(r.shown.get(&0x6000).map(|s| s.object), Some(0xb));
+                assert_eq!(
+                    r.objects.get(&0xa),
+                    Some(&0),
+                    "dropped descriptors leave the count at zero"
+                );
+                assert_eq!(r.objects.get(&0xb), Some(&1));
+                assert_eq!(r.stale.len(), 1);
+                assert!(r.stale.contains_key(&0x7000));
+                assert_eq!(r.heaps.len(), 1, "the heap at the same start is replaced");
+                assert_eq!(r.heaps[0].cpu, 0x5000);
+                assert_eq!(r.heaps[0].step, 0x10);
+                assert_eq!(r.heaps[0].ends, [1, 2, 3]);
+                assert_eq!(
+                    place(&r.heaps, 0x5010),
+                    "slot 1 (a single slot of a list's)"
+                );
+            }
+            assert_eq!(STALE.load(Relaxed), 1);
+        }
+    }
 }
