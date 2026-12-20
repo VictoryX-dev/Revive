@@ -1314,7 +1314,46 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// `VICTORYX_PRIORITY_BOOST=keep`: the title's `SetProcessPriorityBoost`
+/// is ours ([`SetProcessPriorityBoost`]) and does not pass on a disable.
+/// Unset or anything else: the call is not hooked at all, as before. Read
+/// once.
+fn keep_priority_boost() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| parse_keep_priority_boost(std::env::var("VICTORYX_PRIORITY_BOOST").ok().as_deref()))
+}
+
+/// Whether the setting's value is `keep` (any case, trimmed).
+fn parse_keep_priority_boost(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("keep"))
+}
+
+/// The title's `SetProcessPriorityBoost`, with `VICTORYX_PRIORITY_BOOST=keep`
+/// only ([`keep_priority_boost`]): the title turns Windows' dynamic
+/// priority boost off for the whole process once at start, which takes it
+/// from our host threads too (a thread woken from a wait is not lifted for
+/// its next quantum). A disable is answered as done without being passed
+/// on, so the boost stays as on any Windows process; an enable passes
+/// through. Ported from MrEikka/jaxe 22318a8 (GPL-3.0-or-later), jaxe
+/// c3a9cd2.
+extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    if disable != 0 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("priority boost: the title's disable is not passed on (VICTORYX_PRIORITY_BOOST=keep)")
+        });
+        return 1;
+    }
+    let set = host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32);
+    set(process, disable)
+}
+
 pub(crate) fn module() -> HleModule {
+    let mut exports = vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)];
+    // Hooked only when asked: unset, the title's call reaches the host as before.
+    if keep_priority_boost() {
+        exports.push(hle_export!(SetProcessPriorityBoost));
+    }
     HleModule {
         name: "placement",
         dlls: &[
@@ -1323,14 +1362,24 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
+    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_keep_priority_boost, parse_mode};
     use std::ffi::OsStr;
+
+    #[test]
+    fn priority_boost_is_kept_only_when_asked() {
+        assert!(!parse_keep_priority_boost(None));
+        assert!(!parse_keep_priority_boost(Some("")));
+        assert!(!parse_keep_priority_boost(Some("1")));
+        assert!(!parse_keep_priority_boost(Some("off")));
+        assert!(parse_keep_priority_boost(Some("keep")));
+        assert!(parse_keep_priority_boost(Some(" Keep ")));
+    }
 
     #[test]
     fn cores_mode_reads_each_word_whatever_its_case() {

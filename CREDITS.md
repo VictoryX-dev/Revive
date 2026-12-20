@@ -152,6 +152,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     VODKA 0.6.1 streaming work (iPixzl/larp, GPL-3.0-or-later).
   - The priority of a pipeline worker a draw waits on, as a switch (`VICTORYX_WAIT_BOOST`);
     jaxe's take on victory-bogdy V2.4's boost of the threads the title waits for.
+  - Windows' dynamic priority boost kept though the title turns it off (c3a9cd2), as a switch
+    (`VICTORYX_PRIORITY_BOOST=keep`).
 
 ## Projects larp builds on (as larp credits them)
 
