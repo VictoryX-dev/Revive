@@ -176,6 +176,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
     (468eb24), with a switch to send one a chunk (`VICTORYX_SPARSE_COALESCE=0`).
   - The write-watch staleness check stops at the first stale page and builds no list, and a
     refresh fills a list its thread keeps (ec760fe).
+  - Slots of a shared small page of the streaming allocator kept out of reuse while a storage
+    read still writes them (c21b51c), with a switch to free them at once
+    (`VICTORYX_PAGER_SLOT_REST=0`).
 
 ## Fixes from larp-more-better
 
