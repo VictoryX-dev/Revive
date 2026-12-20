@@ -6207,17 +6207,39 @@ impl MakerTurn {
             let _ = HOLDS_TURN.try_with(|h| h.set(true));
             return Turn::Mine(Some(MakerTurn(making)));
         }
+        #[cfg(test)]
+        WAITING.lock().push(making);
         let until = std::time::Instant::now() + MAKER_WAIT;
+        let mut in_vain = false;
         while list.contains(&making) {
             if MADE_ONE.wait_until(&mut list, until).timed_out() && list.contains(&making) {
-                MAKER_WAITS[1].fetch_add(1, Ordering::Relaxed);
-                return Turn::Mine(None);
+                in_vain = true;
+                break;
             }
+        }
+        #[cfg(test)]
+        {
+            let mut waiting = WAITING.lock();
+            if let Some(at) = waiting.iter().position(|m| *m == making) {
+                waiting.swap_remove(at);
+            }
+        }
+        if in_vain {
+            MAKER_WAITS[1].fetch_add(1, Ordering::Relaxed);
+            return Turn::Mine(None);
         }
         MAKER_WAITS[0].fetch_add(1, Ordering::Relaxed);
         Turn::Waited
     }
 }
+
+/// Tests only: the buffers a thread is waiting for in [`MakerTurn::take`],
+/// put there under the [`MAKING`] lock just before the wait. A test that
+/// sees its buffer here knows the waiter is inside the wait (the turn's
+/// drop needs that lock), so it can end the turn without a sleep that a
+/// loaded machine may outlast.
+#[cfg(test)]
+static WAITING: Mutex<Vec<Making>> = Mutex::new(Vec::new());
 
 impl Drop for MakerTurn {
     fn drop(&mut self) {
@@ -7431,8 +7453,8 @@ mod grid_start_tests {
 
 #[cfg(test)]
 mod maker_turn_tests {
-    use super::{MAKER_WAIT, MakerTurn, Turn};
-    use std::time::{Duration, Instant};
+    use super::{MAKER_WAIT, MakerTurn, Making, Turn, WAITING};
+    use std::time::Instant;
 
     fn mine(turn: Turn) -> Option<MakerTurn> {
         match turn {
@@ -7445,12 +7467,30 @@ mod maker_turn_tests {
     /// for it and asks again, and the buffer is free once the turn ends.
     #[test]
     fn a_second_maker_waits_for_the_first_and_asks_again() {
-        let key = (0x7100_0000, 0x7101_0000, 0);
-        let turn = mine(MakerTurn::take(key)).expect("the first maker holds a turn");
-        let waiter = std::thread::spawn(move || matches!(MakerTurn::take(key), Turn::Waited));
-        std::thread::sleep(Duration::from_millis(20));
-        drop(turn);
-        assert!(waiter.join().unwrap());
+        let key: Making = (0x7100_0000, 0x7101_0000, 0);
+        // The turn ends only once the waiter is inside its wait (WAITING), so
+        // the order is certain. Only a test thread kept off the CPU for all
+        // of MAKER_WAIT between that and the drop sees the waiter give up;
+        // that is the bounded wait working, and the round is run again.
+        let mut rounds = 0;
+        loop {
+            rounds += 1;
+            let turn = mine(MakerTurn::take(key)).expect("the first maker holds a turn");
+            let waiter = std::thread::spawn(move || {
+                let started = Instant::now();
+                (matches!(MakerTurn::take(key), Turn::Waited), started.elapsed())
+            });
+            while !WAITING.lock().contains(&key) && !waiter.is_finished() {
+                std::thread::yield_now();
+            }
+            drop(turn);
+            let (waited, took) = waiter.join().unwrap();
+            if waited {
+                break;
+            }
+            assert!(took >= MAKER_WAIT, "gave up after {took:?} with the turn held");
+            assert!(rounds < 5, "the waiter gave up in every round");
+        }
         assert!(mine(MakerTurn::take(key)).is_some());
     }
 
