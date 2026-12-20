@@ -6675,13 +6675,21 @@ fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
-/// One scoped UAV barrier per distinct resource in `resources`, in first-seen order.
+/// One scoped UAV barrier per distinct resource in `resources`, in first-seen order; one
+/// global UAV barrier instead once a 33rd distinct resource comes. The global one orders
+/// everything the scoped ones would (a superset, no hazard), and it bounds both the barrier
+/// list of a large rehydrate burst and the search of what was seen. Ported from
+/// skuza-oss/vodka da49dd6 (GPL-3.0-or-later).
 fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
+    const MOST_SCOPED: usize = 32;
     let mut seen: smallvec::SmallVec<[*mut core::ffi::c_void; 8]> = smallvec::SmallVec::new();
     let mut barriers = Vec::new();
     for resource in resources {
         let ptr = resource.as_raw();
         if !seen.contains(&ptr) {
+            if barriers.len() == MOST_SCOPED {
+                return vec![uav_barrier()];
+            }
             seen.push(ptr);
             barriers.push(uav_barrier_for(resource));
         }
@@ -9872,6 +9880,28 @@ mod cpu_overhaul_tests {
         assert!(many.buffers.spilled(), "more than the inline eight");
         assert_eq!(many.buffers.len(), buffers.len());
         assert_scoped(&many.barriers(), &buffers.iter().collect::<Vec<_>>());
+    }
+
+    /// Up to 32 distinct resources: one scoped barrier each, however often
+    /// each repeats; a 33rd: one global barrier. After skuza-oss/vodka
+    /// da49dd6 (GPL-3.0-or-later). On WARP, not the card.
+    #[test]
+    fn scoped_uav_barriers_turn_global_past_32_resources() {
+        let Some(device) = warp_device() else {
+            eprintln!("no WARP device: scoped barrier cap check skipped");
+            return;
+        };
+        let buffers: Vec<ID3D12Resource> = (0..33).filter_map(|_| warp_buffer(&device)).collect();
+        assert_eq!(buffers.len(), 33);
+        for n in [1, 16, 32] {
+            let scoped = super::scoped_uav_barriers(buffers[..n].iter().cycle().take(4096));
+            assert_scoped(&scoped, &buffers[..n].iter().collect::<Vec<_>>());
+        }
+        let global = super::scoped_uav_barriers(buffers.iter().cycle().take(4096));
+        assert_eq!(global.len(), 1);
+        assert_eq!(global[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+        // SAFETY: a UAV barrier just built.
+        assert!(unsafe { global[0].Anonymous.UAV.pResource.as_ref() }.is_none(), "one global barrier");
     }
 
     /// A standalone WARP device (none: no WARP here).
