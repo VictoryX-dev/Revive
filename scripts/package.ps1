@@ -107,6 +107,19 @@ if ($ShaderReplaceDir) {
         throw "$ShaderReplaceDir has $($dxil.Count) + $($wide.Count) containers; runtime\shaders\replace has $($sources.Count) sources"
     }
     $shaderVersion = "$($dxil.Count) programs in both heap layouts, compiled by the runtime release (dxc 1.8.2502)"
+    # The build kind they were compiled for (runtime\apps\victory\build.rs writes rt-counts.txt):
+    # 'diagnostics' keeps the replacements' ray-tracing counters, 'release' compiles them out.
+    # A folder without it predates the switch and counts. A mismatch is a warning, not a stop:
+    # a diagnostics runtime with release replacements says in its report that it does not count
+    # them, and a release runtime with counting ones only pays for counters nobody reads.
+    $countsMarker = Join-Path $ShaderReplaceDir 'rt-counts.txt'
+    $countsOut = (Test-Path $countsMarker) -and ((Get-Content -Raw $countsMarker).Trim() -eq 'release')
+    if ($Diagnostic -and $countsOut) {
+        Write-Warning "$ShaderReplaceDir was compiled for a release build (rt-counts.txt): this diagnostics package's report will not count the replacements' ray-tracing position reads; give the diagnostics build's folder (build-release.ps1 -DiagnosticShaderReplaceDir)"
+    } elseif (-not $Diagnostic -and -not $countsOut) {
+        Write-Warning "$ShaderReplaceDir keeps the replacements' ray-tracing counters (rt-counts.txt is not 'release'): this release package pays for counters only the diagnostics build reads"
+    }
+    $shaderVersion += if ($countsOut) { '; ray-tracing counters compiled out' } else { '; ray-tracing counters compiled in' }
 } elseif ($WithFidelityFx -or $WithAgilitySdk -or $WithMsvcRuntime) {
     # A package with the third-party parts is one to ship: it must run.
     throw 'needs -ShaderReplaceDir (or VICTORYX_SHADER_REPLACE): a package to ship needs the compiled replacement shaders (only a check package, without the third-party parts, may leave them out)'

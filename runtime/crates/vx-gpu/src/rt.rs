@@ -7798,13 +7798,27 @@ fn positions_report(frames: f64, delta: &[u32]) {
             )
         })
         .collect();
+    // A folder whose replacements were compiled without their counters counts nothing here:
+    // say so rather than print zeros that read as no lane at all.
+    let read_by = if crate::shader_replace::counters_compiled_out() {
+        "not counted (the replacements were compiled without their counters: shader-replace\\rt-counts.txt \
+         says release)"
+            .to_owned()
+    } else {
+        format!(
+            "lanes per frame: {}; at the facing test {:.0}, passing it {:.0}",
+            blocks.join("; "),
+            f64::from(d(12)) / frames,
+            f64::from(d(13)) / frames,
+        )
+    };
     tracing::debug!(
         "  host ray tracing, vertex positions: pool {:.0} MB, {:.1} MB in use, at most {:.1} \
          MB; copies alive {copies} ({:.1} MB, {triangles} triangles), instance arrays alive {arrays} ({:.2} MB); per \
          frame: copies written {:.2} (in their own range again {:.2}) with {:.0} triangles, copies of a copy {:.2}, \
          copies refused (no room) {:.2}, instance arrays written {:.2}, arrays refused (no room: no host top level) \
          {:.2}, arrays made anew at another place for a top level that had one {:.2} (must be 0); instances whose bottom level has a copy {:.1}, whose bottom level has a host structure without one \
-         {:.1}; read by replacements, lanes per frame: {}; at the facing test {:.0}, passing it {:.0}",
+         {:.1}; read by replacements, {read_by}",
         mb(size),
         mb(used),
         mb(most),
@@ -7820,9 +7834,6 @@ fn positions_report(frames: f64, delta: &[u32]) {
         per(X_ARRAYS_MOVED),
         per(X_WITH),
         per(X_WITHOUT),
-        blocks.join("; "),
-        f64::from(d(12)) / frames,
-        f64::from(d(13)) / frames,
     );
 }
 

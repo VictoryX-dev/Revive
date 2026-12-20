@@ -20,7 +20,11 @@
 //! outputs byte-for-byte identical). With the `diagnostics` feature, a
 //! source that names `VICTORYX_RT_COUNTS` gets it defined, which keeps its
 //! ray-tracing counters (only that build reads them); the build kind those
-//! sources were last made for is kept in `target/shader-replace.rt-counts`.
+//! sources were last made for is written into the folder itself, as
+//! `rt-counts.txt` (`diagnostics` or `release`), so the folder carries it
+//! wherever it is copied: packaging checks it against the package's kind,
+//! and the diagnostics build says the counters are missing instead of
+//! reporting zeros (`vx-gpu` `shader_replace::counters_compiled_out`).
 //!
 //! The script runs again when anything under `shaders/` changes, and when
 //! the output folder does: a compiled file taken out of it (to see a fault
@@ -216,9 +220,9 @@ fn replacements() {
     // The diagnostics build's replacements keep their ray-tracing counters (`rt_count`,
     // `VICTORYX_RT_COUNTS`), which only it reads; others compile them out. Both kinds of
     // build write the same folder, so the kind the counting ones were last made for is kept
-    // beside it, and a change remakes them.
+    // in it (`rt-counts.txt`, shipped with the folder), and a change remakes them.
     let rt_counts = std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some();
-    let counts_stamp = repo.join("target").join("shader-replace.rt-counts");
+    let counts_stamp = out.join("rt-counts.txt");
     let counts_word = if rt_counts { "diagnostics" } else { "release" };
     let counts_changed = std::fs::read_to_string(&counts_stamp).ok().as_deref().map(str::trim) != Some(counts_word);
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
