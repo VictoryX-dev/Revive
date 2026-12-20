@@ -287,6 +287,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_FG_BACKEND",
     // When the pipelines made in play are taken (`make::warm_backoff`).
     "VICTORYX_WARM_BACKOFF_MS",
+    // The order queued pipelines are taken in (`make::compile_lookahead`).
+    "VICTORYX_COMPILE_DEDUP",
+    "VICTORYX_COMPILE_LOOKAHEAD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

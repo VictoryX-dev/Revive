@@ -2467,6 +2467,16 @@ struct Queue {
     /// paused), and how many are.
     play_cap: usize,
     play_making: usize,
+    /// The shaders ([`stage_keys`]) whose first pipeline a worker is making
+    /// now, with that worker, until it comes for its next one
+    /// ([`Queue::done`]); kept only with `VICTORYX_COMPILE_DEDUP`.
+    compiling: Vec<(usize, usize)>,
+    /// Every shader a worker has begun a pipeline of ([`Queue::begin`]).
+    compile_started: Option<FxHashSet<usize>>,
+    /// How far into the queued lanes [`Queue::pop`] looks for a pipeline
+    /// none of whose shaders is in [`Queue::compiling`] ([`compile_lookahead`],
+    /// 0: it takes the first); `None` until first read.
+    lookahead: Option<usize>,
 }
 
 impl Queue {
@@ -2479,6 +2489,26 @@ impl Queue {
             play: VecDeque::new(),
             play_cap: 0,
             play_making: 0,
+            compiling: Vec::new(),
+            compile_started: None,
+            lookahead: None,
+        }
+    }
+
+    /// Worker `worker` made what it took last: its shaders are free for the
+    /// others ([`Queue::compiling`]).
+    fn done(&mut self, worker: usize) {
+        self.compiling.retain(|&(w, _)| w != worker);
+    }
+
+    /// Worker `worker` begins `p`: those of its shaders no worker began a
+    /// pipeline of before are being compiled by it ([`Queue::compiling`]).
+    fn begin(&mut self, worker: usize, p: &Pending) {
+        let started = self.compile_started.get_or_insert_with(FxHashSet::default);
+        for key in stage_keys(p) {
+            if started.insert(key) {
+                self.compiling.push((worker, key));
+            }
         }
     }
 
@@ -2510,23 +2540,24 @@ impl Queue {
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.done(worker);
+        let lookahead = *self.lookahead.get_or_insert_with(compile_lookahead);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
+        // A queued entry can have been asked for since, and claimed. Only the
+        // graphics lanes look ahead: one asked for goes first whatever it
+        // shares, and a compute pipeline is the slowest to wait for.
         let p = requested
             .or_else(|| {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
-            .or_else(|| {
-                std::iter::from_fn(|| self.queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
-            .or_else(|| {
-                std::iter::from_fn(|| self.background_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })?;
+            .or_else(|| pop_queued(&mut self.queued, &self.compiling, lookahead))
+            .or_else(|| pop_queued(&mut self.background_queued, &self.compiling, lookahead))?;
+        if lookahead != 0 {
+            self.begin(worker, &p);
+        }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
         Some(p)
@@ -2552,6 +2583,72 @@ impl Queue {
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+
+/// What the workers tell `p`'s shaders apart by ([`Queue::compiling`]): each
+/// shared container, never freed (`super::shader`), and the low bit for a
+/// quad mask variant's pixel stage, which is a program of its own.
+fn stage_keys(p: &Pending) -> impl Iterator<Item = usize> + '_ {
+    let quad = p.base.is_some();
+    p.shaders
+        .iter()
+        .map(move |s| shader_id(s) | usize::from(quad && s.stage == "pixel"))
+}
+
+/// The next queued pipeline of `lane`: the first one none of whose shaders
+/// another worker is compiling ([`Queue::compiling`]) among the first
+/// `lookahead`, else the first. With `lookahead` 0 the first, as before
+/// `VICTORYX_COMPILE_DEDUP`.
+///
+/// A material's variants stand side by side in the queue and share their
+/// shaders. Two workers that take two of them at once both stand for the
+/// same translation (one makes it, the other waits on it,
+/// `super::Shader::translated`) and give the driver the same new programs
+/// at the same time; taking a pipeline of other shaders meanwhile keeps
+/// them both working. Only the order the queued are taken in changes.
+///
+/// Ported from skuza-oss/vodka e29d946 (GPL-3.0-or-later), its compile
+/// deduplication (larpcity/larp#4434, a cold-cache processor saving measured
+/// by its own users on other cards; not measured here).
+fn pop_queued(lane: &mut VecDeque<Arc<Pending>>, compiling: &[(usize, usize)], lookahead: usize) -> Option<Arc<Pending>> {
+    let queued = |p: &Arc<Pending>| p.queue_state.load(Ordering::Relaxed) == QUEUED;
+    while lane.front().is_some_and(|p| !queued(p)) {
+        lane.pop_front();
+    }
+    if lookahead == 0 || compiling.is_empty() {
+        return lane.pop_front();
+    }
+    let free = |p: &Arc<Pending>| !stage_keys(p).any(|key| compiling.iter().any(|&(_, c)| c == key));
+    let at = lane.iter().take(lookahead).position(|p| queued(p) && free(p)).unwrap_or(0);
+    lane.remove(at)
+}
+
+/// How far [`pop_queued`] looks: `VICTORYX_COMPILE_LOOKAHEAD` (default 256,
+/// 1 to 4096) with `VICTORYX_COMPILE_DEDUP` on, else 0.
+fn compile_lookahead() -> usize {
+    static LOOKAHEAD: OnceLock<usize> = OnceLock::new();
+    *LOOKAHEAD.get_or_init(|| {
+        let lookahead = parse_compile_lookahead(
+            std::env::var("VICTORYX_COMPILE_DEDUP").ok().as_deref(),
+            std::env::var("VICTORYX_COMPILE_LOOKAHEAD").ok().as_deref(),
+        );
+        if lookahead != 0 {
+            tracing::info!(
+                lookahead,
+                "pipelines: a worker takes a queued pipeline whose new shaders no other worker is compiling (VICTORYX_COMPILE_DEDUP)"
+            );
+        }
+        lookahead
+    })
+}
+
+fn parse_compile_lookahead(dedup: Option<&str>, lookahead: Option<&str>) -> usize {
+    const DEFAULT: usize = 256;
+    let on = dedup.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    if !on {
+        return 0;
+    }
+    lookahead.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0).map_or(DEFAULT, |n| n.min(4096))
+}
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -3668,6 +3765,8 @@ fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
             if let Some(role) = hold_role
                 && leaves(role.index, role.steady, holding)
             {
+                // Its shaders are no longer being compiled by it.
+                QUEUE.lock().done(slot);
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
@@ -4319,6 +4418,8 @@ fn lost(slot: usize) {
     let Some(p) = job else {
         return;
     };
+    // Asleep in the driver for good: what it compiled is free for the others.
+    QUEUE.lock().done(slot);
     GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
     tracing::error!(
         key = p.key,
@@ -4785,6 +4886,74 @@ mod tests {
 
     fn program(stage: &'static str, name: &str) -> Arc<Shader> {
         pending(stage, name).shaders[0].clone()
+    }
+
+    #[test]
+    fn with_dedup_a_worker_passes_over_the_new_shaders_another_compiles() {
+        let [vs, ps, other_vs] = [program("vertex", "vs"), program("pixel", "ps"), program("vertex", "other")];
+        let base = graphics_pending(&[&vs, &ps], 1);
+        let shared = graphics_pending(&[&vs, &ps], 1);
+        let other = graphics_pending(&[&other_vs], 1);
+        let mut queue = Queue::new();
+        queue.lookahead = Some(256);
+        for p in [&base, &shared, &other] {
+            queue.push(p, QUEUED);
+        }
+        queue.push(&base, REQUESTED);
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &base));
+        assert_eq!(queue.compiling.len(), 2, "both shaders are new");
+        assert!(Arc::ptr_eq(&queue.pop(1).unwrap(), &other), "the one sharing worker 0's shaders waits");
+        queue.done(1);
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &shared));
+        assert!(queue.compiling.is_empty(), "begun before: compiled by none now");
+
+        // A quad mask variant's pixel stage is a program of its own.
+        let quad = Arc::new(Pending::quad_of(&base));
+        queue.push(&quad, QUEUED);
+        assert!(Arc::ptr_eq(&queue.pop(1).unwrap(), &quad));
+        assert_eq!(queue.compiling, [(1, shader_id(&ps) | 1)]);
+        let again = Arc::new(Pending::quad_of(&base));
+        queue.push(&again, REQUESTED);
+        assert!(Arc::ptr_eq(&queue.pop(1).unwrap(), &again), "one asked for never waits for another");
+        assert!(queue.compiling.is_empty());
+    }
+
+    #[test]
+    fn without_dedup_or_past_the_lookahead_the_first_queued_goes() {
+        let [vs, ps, other_vs] = [program("vertex", "vs"), program("pixel", "ps"), program("vertex", "other")];
+        for (lookahead, second) in [(0, "shared"), (1, "shared"), (2, "other")] {
+            let base = graphics_pending(&[&vs, &ps], 1);
+            let shared = graphics_pending(&[&vs, &ps], 1);
+            let other = graphics_pending(&[&other_vs], 1);
+            let mut queue = Queue::new();
+            queue.lookahead = Some(lookahead);
+            for p in [&base, &shared, &other] {
+                queue.push(p, QUEUED);
+            }
+            assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &base));
+            let taken = queue.pop(1).unwrap();
+            let wanted = if second == "shared" { &shared } else { &other };
+            assert!(Arc::ptr_eq(&taken, wanted), "lookahead {lookahead}");
+            if lookahead == 0 {
+                assert!(queue.compiling.is_empty(), "nothing is kept without the switch");
+            }
+        }
+        // A worker that leaves gives its shaders back.
+        let mut queue = Queue::new();
+        queue.compiling.extend([(2, 10), (3, 11)]);
+        queue.done(3);
+        assert_eq!(queue.compiling, [(2, 10)]);
+    }
+
+    #[test]
+    fn the_dedup_switch_is_off_unless_asked_and_bounds_its_lookahead() {
+        assert_eq!(parse_compile_lookahead(None, Some("64")), 0);
+        assert_eq!(parse_compile_lookahead(Some("0"), None), 0);
+        assert_eq!(parse_compile_lookahead(Some("1"), None), 256);
+        assert_eq!(parse_compile_lookahead(Some(" on "), Some("64")), 64);
+        assert_eq!(parse_compile_lookahead(Some("yes"), Some("0")), 256);
+        assert_eq!(parse_compile_lookahead(Some("true"), Some("100000")), 4096);
+        assert_eq!(parse_compile_lookahead(Some("1"), Some("many")), 256);
     }
 
     #[test]

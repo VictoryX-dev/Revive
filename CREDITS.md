@@ -173,6 +173,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Its idea of naming every runtime-only switch, so that a launcher setting does not throw
     the warm pipeline manifest away (60e4ffd): our own names, with a test that keeps the
     switches only the HLE and core crates read on the list (`vx-gpu` `pipeline/manifest.rs`).
+  - A pipeline worker passing over queued pipelines whose new shaders another worker is
+    compiling, within a lookahead, as a switch (`VICTORYX_COMPILE_DEDUP`) (e29d946).
 
 ## Fixes from larp-more-better
 
