@@ -2186,11 +2186,13 @@ impl Module {
     /// a branch `CondBr(c, yes, no)` with `yes != no` fixes `c` to true in `yes` (false
     /// in `no`) for each running lane, and `waveAnyTrue(c)` there has that answer. A
     /// branch on `waveAnyTrue(p)` itself (our wave skips, `guarded.rs`) is the same for
-    /// the whole wave, so its taken side runs with the lanes it voted with and
-    /// `waveAnyTrue(p)` repeats its answer. Within one block a second vote on the same
-    /// predicate gives the first one's answer (the same lanes run all of a block). A
-    /// join is reached by more than one edge and learns nothing. Pixel programs are left
-    /// out: helper lanes take branches but not votes.
+    /// the whole wave, so where the vote is made in the branching block its taken side
+    /// runs with the lanes that voted and `waveAnyTrue(p)` repeats its answer (a vote
+    /// made in an earlier block may have counted lanes that left before the branch).
+    /// Within one block a second vote on the same predicate gives the first one's answer
+    /// (the same lanes run all of a block). A join is reached by more than one edge and
+    /// learns nothing. Pixel programs are left out: helper lanes take branches but not
+    /// votes.
     ///
     /// `select(c, select(c, a, b), x)` is `select(c, a, x)` (and the mirror image), done
     /// only where the inner select is made earlier in the same block and has no other use,
@@ -2248,7 +2250,14 @@ impl Module {
             {
                 let value = Answer::Known(b == yes);
                 votes.insert(cond, value);
-                if let Some(&[_, predicate]) = self.call_args(cond, "dx.op.waveAnyTrue") {
+                // Only a vote made in the branching block itself. Our lowering also votes
+                // where a lane mask is defined and branches on it later (`lane_mask`), and
+                // lanes that left in between (a divergent branch, a loop they exit at
+                // another iteration) were counted but are not here, so its answer need
+                // not hold for the lanes that reach `b`.
+                if matches!(cond, V::Inst(i) if self.blocks[parent].body.contains(&i))
+                    && let Some(&[_, predicate]) = self.call_args(cond, "dx.op.waveAnyTrue")
+                {
                     votes.insert(predicate, value);
                 }
             }
@@ -2658,6 +2667,30 @@ mod tests {
         assert_eq!(t.kept(in_entry), skip, "the second vote in a block reads the first");
         let yes_k = t.m.bool(true);
         assert_eq!(t.kept(in_arm), yes_k, "the wave that took the skip voted yes");
+    }
+
+    #[test]
+    fn a_vote_made_before_a_divergent_branch_does_not_answer_past_it() {
+        // v = waveAnyTrue(p) in entry, the lanes split on d, and those in `mid` branch on
+        // v. Every lane with p set may have gone straight to `out`, so waveAnyTrue(p) in
+        // `yes` can be false although v was true: it has to stay a vote.
+        let mut t = Votes::new();
+        let (entry, x) = (t.entry, t.x);
+        let (k0, k1) = (t.m.i32(0), t.m.i32(1));
+        let p = t.m.cmp(entry, pred::NE, x, k0);
+        let v = t.vote(entry, p);
+        let d = t.m.cmp(entry, pred::NE, x, k1);
+        let (mid, yes, out) = (t.m.new_block(), t.m.new_block(), t.m.new_block());
+        t.m.terminate(entry, Term::CondBr(d, mid, out));
+        t.m.terminate(mid, Term::CondBr(v, yes, out));
+        let again = t.vote(yes, p);
+        let in_yes = t.keep(yes, again);
+        t.m.terminate(yes, Term::Br(out));
+        t.m.terminate(out, Term::Ret);
+
+        let found = t.m.fold_exec_masks();
+        assert_eq!(found.votes, 0);
+        assert_eq!(t.kept(in_yes), again, "a vote from before the split is not repeated");
     }
 
     #[test]
