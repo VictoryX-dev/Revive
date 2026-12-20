@@ -197,4 +197,5 @@ pub const SWITCHES: &[&str] = &[
     "VICTORYX_WAVE_UNIFORM_OPT",
     // batch B2
     "VICTORYX_RQ_GUARD",
+    "VICTORYX_AMD_PLAIN_BRANCHES",
 ];

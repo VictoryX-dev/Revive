@@ -72,7 +72,7 @@ mod guarded;
 mod pressure;
 mod simplify;
 mod wide;
-use amd_branches::AmdBranches;
+use amd_branches::{AmdBranches, plain_branches_everywhere};
 use pressure::{CseScope, DescMode, Key, LicmMode, OptConfig, SinkRematMode};
 
 /// Dead-code elimination.
@@ -755,6 +755,7 @@ impl Module {
         let branches = AmdBranches::for_shader(
             crate::emit::host_is_amd(),
             crate::emit::by_hash::current_hash(),
+            plain_branches_everywhere(),
         );
         self.optimise_with_profile_and_branches(passes, profile, branches);
     }
@@ -807,7 +808,7 @@ impl Module {
                     changed |= self.narrow_guarded_selects();
                     changed |= self.retype_float_phis();
                     changed |= self.prune();
-                    if branches == AmdBranches::Classifier {
+                    if branches == AmdBranches::Plain {
                         changed |= self.branch_on_plain_conditions();
                     }
                     changed |= self.fold_uniform_wave_reads();
@@ -913,6 +914,9 @@ impl Module {
                 self.drop_dead();
                 self.narrow_raw_loads();
             }
+        }
+        if passes & FOLD != 0 {
+            self.plain_branches_late(branches, plain_branches_everywhere());
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -7297,7 +7301,7 @@ mod wave_and_f16_tests {
         m.call(bf, f_side, vec![c2]);
         m.terminate(bf, Term::Ret);
 
-        m.optimise_with_branches(ALL, AmdBranches::Classifier);
+        m.optimise_with_branches(ALL, AmdBranches::Plain);
         assert!(
             matches!(m.blocks[entry].term, Some(Term::CondBr(c, t, f)) if c == cond && t == bf && f == bt),
             "expected flipped CondBr(cond, bf, bt), got {:?}",

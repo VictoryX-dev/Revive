@@ -174,6 +174,10 @@ which licence. Nothing listed here is presented as ReVIve's own.
     the committed-triangle test, as a switch (`VICTORYX_RQ_GUARD`, on) (6a18028).
   - The same guard in 13 replacement shaders that read those getters in every traced lane
     (d6710c4).
+  - Branches on plain conditions in every program on AMD cards, not only the shadow
+    classifier, with the walk over negations capped and run once more after the late merges,
+    as a switch (`VICTORYX_AMD_PLAIN_BRANCHES`, `all`) (6c80430, b58628c; silverspell03's
+    #3969).
 
 ## Fixes from larp-more-better
 
