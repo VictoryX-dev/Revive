@@ -212,6 +212,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Its warm-up pacing: background pipeline work stands back 750 ms after an urgent compile
     or a frame over 1.5 times the usual plus 2 ms, as a switch for the pipelines made in play
     (`VICTORYX_WARM_BACKOFF_MS`, `vx-gpu` `pipeline/make.rs`; 9293224).
+  - Its wait history: the worst first-draw wait of a pipeline, decayed by 1/8 a run, times
+    the runs that drew it, as the warm order of the next start, as a switch
+    (`VICTORYX_WARM_BY_WAITS`, `vx-gpu` `pipeline/waited.rs`; 9293224).
 
 ## Projects larp builds on (as larp credits them)
 

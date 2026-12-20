@@ -290,6 +290,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // The order queued pipelines are taken in (`make::compile_lookahead`).
     "VICTORYX_COMPILE_DEDUP",
     "VICTORYX_COMPILE_LOOKAHEAD",
+    // The warm order by the waits of earlier runs (`super::waited`).
+    "VICTORYX_WARM_BY_WAITS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
@@ -630,6 +632,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/manifest.rs", include_str!("manifest.rs")),
     ("pipeline/samplers.rs", include_str!("samplers.rs")),
     ("pipeline/split.rs", include_str!("split.rs")),
+    ("pipeline/waited.rs", include_str!("waited.rs")),
     ("primitive.rs", include_str!("../primitive.rs")),
     ("resource.rs", include_str!("../resource.rs")),
     ("root.rs", include_str!("../root.rs")),

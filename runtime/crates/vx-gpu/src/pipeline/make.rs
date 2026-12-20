@@ -892,9 +892,15 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
+    // This run's first ask of a graphics pipeline: how long it stands is
+    // kept for the next start's order (`super::waited`).
+    let mut first_wait = None;
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
+        if !p.computes() && super::waited::on() {
+            first_wait = Some(Instant::now());
+        }
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
@@ -942,6 +948,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 }
             }
         }
+    }
+    if let Some(began) = first_wait {
+        super::waited::note(&p.key, began.elapsed());
     }
     p.made.get()?.as_ref()
 }
@@ -2003,6 +2012,9 @@ fn listed() {
         // ~1-2 s while shader translation overlaps on remaining chunks.
         const PRETRANSLATE_CHUNK: usize = 256;
         let hold_tier = hold_compute.len() + hold_graphics.len();
+        if super::waited::on() {
+            order_by_waits(&mut hold_graphics);
+        }
         hold_compute.extend(hold_graphics);
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
         let pretranslate_threads = pretranslate_threads_for(logical);
@@ -2898,11 +2910,28 @@ fn play_rank(shared: usize, of: usize, effect: bool) -> u8 {
 /// that a worker keeps its translation from one to the next ([`Passing`]).
 /// Each key is made once, on the lane's own thread.
 fn play_order(jobs: &mut [Arc<Pending>], drawn_shaders: &FxHashSet<usize>) {
+    let by_waits = super::waited::on();
     jobs.sort_by_cached_key(|p| {
         let shared = p.shaders.iter().filter(|s| drawn_shaders.contains(&shader_id(s))).count();
         let effect = p.graphics.as_deref().is_some_and(GraphicsState::draws_without_depth);
-        (play_rank(shared, p.shaders.len(), effect), p.shaders.last().map(shader_id))
+        // Ahead of the rank, with `VICTORYX_WARM_BY_WAITS`: what first draws
+        // of earlier runs waited for longest and most often ([`order_by_waits`]).
+        let waited = if by_waits { super::waited::priority_of(&p.key) } else { 0 };
+        (
+            std::cmp::Reverse(waited),
+            play_rank(shared, p.shaders.len(), effect),
+            p.shaders.last().map(shader_id),
+        )
     });
+}
+
+/// Puts `jobs` in the order of what first draws of earlier runs waited for
+/// longest and most often (`super::waited`, `VICTORYX_WARM_BY_WAITS`), the
+/// list's own order among equals. The menu's hold makes all of them before
+/// the world in any order; this one counts where it ends with some still
+/// unmade ([`HOLD_STUCK`]).
+fn order_by_waits(jobs: &mut [Arc<Pending>]) {
+    jobs.sort_by_cached_key(|p| std::cmp::Reverse(super::waited::priority_of(&p.key)));
 }
 
 /// What was handed to the lane made in play since the last time and is still
