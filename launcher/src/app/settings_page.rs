@@ -444,7 +444,10 @@ impl LauncherApp {
         };
         let dq = differ(self, Profile::Quality);
         let dp = differ(self, Profile::Performance);
-        let matching = if dq == 0 {
+        let dpro = differ(self, Profile::Ps5Pro);
+        let matching = if dpro == 0 && self.user.console == ConsoleChoice::SeriesX {
+            Some(Profile::Ps5Pro)
+        } else if dq == 0 {
             Some(Profile::Quality)
         } else if dp == 0 {
             Some(Profile::Performance)
@@ -466,10 +469,11 @@ impl LauncherApp {
             });
             ui.add_space(26.0);
             ui.vertical(|ui| {
-                ui.columns(2, |c| {
+                ui.columns(3, |c| {
                     for (col, p, desc) in [
                         (0, Profile::Quality, "The best picture with a good frame rate: Ultra Quality upscaling, light sharpening, no frame generation."),
                         (1, Profile::Performance, "More frames per second: upscaling quality by your card and screen, console and memory on auto, 60 fps."),
+                        (2, Profile::Ps5Pro, "High visual preset on the Series X 6,236 MiB texture pool: ultra RT structures, distant RT shadows, long shadows; keeps HDR/display."),
                     ] {
                         if profile_card(&mut c[col], p.name(), desc, matching == Some(p), rec == p, self.game.is_none()).clicked() {
                             pick = Some(p);
@@ -485,7 +489,11 @@ impl LauncherApp {
                             ui.label(RichText::new("· every setting as the profile sets it").font(theme::body(13.0)).color(MUTED));
                         }
                         None => {
-                            let n = if base == Profile::Quality { dq } else { dp };
+                            let n = match base {
+                                Profile::Quality => dq,
+                                Profile::Performance => dp,
+                                Profile::Ps5Pro => dpro,
+                            };
                             let (sq, _) = ui.allocate_exact_size(egui::vec2(9.0, 14.0), Sense::hover());
                             ui.painter()
                                 .rect_filled(egui::Rect::from_center_size(sq.center(), egui::vec2(8.0, 8.0)), 0.0, BRAND);

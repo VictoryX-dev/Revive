@@ -2235,6 +2235,28 @@ impl LauncherApp {
         }
     }
 
+    /// The "PS5 Pro" preset (`recommend::ps5_pro`) on the Series X texture pool (6,236 MiB).
+    fn apply_ps5_pro(&mut self) -> usize {
+        self.user.console = ConsoleChoice::SeriesX;
+        self.rederive();
+        let data = self.d.facts.paths.data_dir.clone();
+        let mut n = 0;
+        for (k, v) in crate::recommend::ps5_pro(&self.hw) {
+            if self.game_page.propose(&data, k, v) {
+                n += 1;
+            }
+        }
+        self.message = Some((
+            if n == 0 {
+                "Already on the PS5 Pro preset (Series X texture pool).".to_owned()
+            } else {
+                format!("PS5 Pro preset (Series X): {n} game settings changed (see Game settings); saved at the next Play.")
+            },
+            GREEN,
+        ));
+        n
+    }
+
     /// The "Best" preset (`recommend::best`) as unsaved game settings, saved at the next Play.
     fn apply_best(&mut self) -> usize {
         let data = self.d.facts.paths.data_dir.clone();
