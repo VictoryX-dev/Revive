@@ -191,6 +191,15 @@ which licence. Nothing listed here is presented as ReVIve's own.
   `VICTORYX_WARM_BACKGROUND=auto` in `vx-gpu` (`pipeline/make.rs`, `play_workers_for`). The
   number only; the code is ReVIve's.
 
+## Measurement and diagnostics from PengVIn
+
+- **Project:** PengVIn, a Linux runtime for the same game, rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b
+  (Radicle); commit bd66bed.
+- **Licence:** GPL-3.0-or-later.
+- **What was taken** (each port says so in a comment):
+  - Its benchmark summary's hitch rule, a frame time over `max(2 × median, median + 8 ms)`,
+    as the `hitches` and `worst_hitch_ms` fields of `BENCH_FRAMES` (`vx-gpu` `bench_frames`).
+
 ## Projects larp builds on (as larp credits them)
 
 | Project | Licence | What |
