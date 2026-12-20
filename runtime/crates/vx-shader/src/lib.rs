@@ -198,4 +198,5 @@ pub const SWITCHES: &[&str] = &[
     // batch B2
     "VICTORYX_RQ_GUARD",
     "VICTORYX_AMD_PLAIN_BRANCHES",
+    "VICTORYX_CS_WAVE32",
 ];

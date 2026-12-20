@@ -193,6 +193,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Where the vehicles' two-layer buffer pool's allocate and free lie in the title, from
     `vehfree.rs`'s account of a title job spinning 22 s in the free-list walk: named in the
     stall observer's title-thread samples and in crash reports (`vx-loader` `title_sample`).
+  - `WaveSize(32)` for AMD compute programs that need no particular wave size, as a switch
+    (`VICTORYX_CS_WAVE32`, off) (309fb14, its R10 `fd58300`).
 
 ## Pipeline workers from VIctory Bogdy
 
