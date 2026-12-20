@@ -173,6 +173,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - A count of buffer copy changes apart from texture events, which the bind path's buffer
     memos stand under, as a switch (`VICTORYX_BUFFER_SEQ_ISOLATE`) (8df4d24; VODKA adapted
     it from recompdev/tequila 49973e7 and larp-more-better v0.6.1).
+  - Per-handle versions for mip handle exchanges, checked by a making under way, as a switch
+    (`VICTORYX_MIP_VERSIONS`) (bc10254).
 
 ## Fixes from larp-more-better
 

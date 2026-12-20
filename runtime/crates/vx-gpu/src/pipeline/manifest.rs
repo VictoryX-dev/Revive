@@ -224,6 +224,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Which count the buffer memos of the bind path stand under; read at
     // record time, reaches no pipeline description.
     "VICTORYX_BUFFER_SEQ_ISOLATE",
+    // How a mip handle's exchange is told to staged views; record time only.
+    "VICTORYX_MIP_VERSIONS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

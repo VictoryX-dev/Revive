@@ -4793,10 +4793,11 @@ impl State {
             let refresh_key = list.refresh_key();
             let indirect_epoch = list.indirect_epoch();
             // The stage cache and the table views' slots below may hold
-            // texture views: the shared count. The constant and buffer-view
-            // caches hold buffer copies alone: the buffer count (ported from
-            // skuza-oss/vodka 8df4d24, GPL-3.0-or-later).
-            let stage_seq = crate::descriptor::stage::seq();
+            // texture views: the shared count, with the mip exchanges told
+            // by version alone (`VICTORYX_MIP_VERSIONS`). The constant and
+            // buffer-view caches hold buffer copies alone: the buffer count
+            // (ported from skuza-oss/vodka 8df4d24, GPL-3.0-or-later).
+            let stage_seq = crate::descriptor::stage::view_seq();
             let buffer_seq = crate::descriptor::stage::buffer_seq();
             self.seen.refreshes_now(list);
             self.seen.textures_now(list);
