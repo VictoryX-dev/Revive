@@ -633,3 +633,64 @@ mod host {
         names.join(" < ")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_and_wide_read_nul_terminated_title_strings() {
+        let text = b"xbox.dll\0tail";
+        assert_eq!(narrow(text.as_ptr()), "xbox.dll");
+        assert_eq!(narrow(b"\0".as_ptr()), "");
+        let invalid = [b'f', b'o', 0xFF, 0];
+        assert_eq!(narrow(invalid.as_ptr()), "fo\u{FFFD}");
+
+        let utf16 = [0x0041u16, 0x00E9, 0, 0x0042];
+        assert_eq!(wide(utf16.as_ptr()), "A\u{E9}");
+        assert_eq!(wide([0u16].as_ptr()), "");
+        let odd = [0xD800u16, 0xD83D, 0xDE00, 0];
+        assert_eq!(wide(odd.as_ptr()), "\u{FFFD}\u{1F600}");
+    }
+
+    #[test]
+    fn runs_code_rejects_data_and_resource_load_flags() {
+        assert!(runs_code(0));
+        assert!(runs_code(0x4));
+        assert!(runs_code(0x10));
+        assert!(runs_code(0x80));
+        assert!(runs_code(0x100));
+        for flag in [0x1, 0x2, 0x20, 0x40] {
+            assert!(!runs_code(flag), "flag {flag:#x}");
+            assert!(!runs_code(0x8 | flag), "flag {flag:#x} with 0x8");
+        }
+        assert!(!runs_code(0x1 | 0x2 | 0x20 | 0x40));
+        assert!(!runs_code(u32::MAX));
+    }
+
+    #[test]
+    fn copy_truncated_fits_terminates_and_reports_full_buffer() {
+        let mut out = [9u16; 3];
+        assert_eq!(copy_truncated(&[1, 2, 3, 4, 5], &mut out), 3);
+        assert_eq!(out, [1, 2, 0]);
+
+        let mut out = [7u16; 4];
+        assert_eq!(copy_truncated(&[1, 2], &mut out), 2);
+        assert_eq!(out, [1, 2, 0, 7]);
+
+        let mut out = [7u16; 2];
+        assert_eq!(copy_truncated(&[], &mut out), 0);
+        assert_eq!(out, [0, 7]);
+
+        let mut out = [7u16; 1];
+        assert_eq!(copy_truncated(&[5], &mut out), 1);
+        assert_eq!(out, [0]);
+
+        let mut out: [u8; 1] = [7];
+        assert_eq!(copy_truncated(b"ab", &mut out), 1);
+        assert_eq!(out, [0]);
+
+        let mut empty: [u8; 0] = [];
+        assert_eq!(copy_truncated(b"a", &mut empty), 0);
+    }
+}
