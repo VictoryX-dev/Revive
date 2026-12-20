@@ -607,3 +607,243 @@ pub(crate) fn module() -> HleModule {
         ],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::MaybeUninit;
+
+    fn desc(
+        dimension: u32,
+        width: u64,
+        height: u32,
+        depth_or_array: u16,
+        mips: u16,
+        format: u32,
+        samples: u32,
+        layout: u32,
+        flags: u32,
+    ) -> ResourceDesc {
+        ResourceDesc {
+            dimension,
+            alignment: 0,
+            width,
+            height,
+            depth_or_array,
+            mips,
+            format,
+            samples,
+            quality: 0,
+            layout,
+            flags,
+        }
+    }
+
+    #[test]
+    fn suggested_modes_follow_dimension_depth_and_render_flags() {
+        let all = ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL;
+        assert_eq!(
+            suggested(&desc(TEXTURE_1D, 64, 1, 1, 1, 28, 1, 0, all)),
+            Swizzle::LINEAR
+        );
+        assert_eq!(
+            suggested(&desc(3, 64, 64, 1, 1, 28, 1, 0, all)),
+            Swizzle::SW_64KB_Z_X
+        );
+        assert_eq!(
+            suggested(&desc(3, 64, 64, 1, 1, 28, 1, 0, ALLOW_RENDER_TARGET)),
+            Swizzle::SW_64KB_R_X
+        );
+        assert_eq!(
+            suggested(&desc(3, 64, 64, 1, 1, 28, 1, 0, 0)),
+            Swizzle::SW_4KB_S
+        );
+        assert_eq!(
+            suggested(&desc(TEXTURE_3D, 64, 64, 4, 1, 28, 1, 0, 0)),
+            Swizzle::SW_4KB_S
+        );
+    }
+
+    #[test]
+    fn suggest_swizzle_mode_validates_pointers_and_writes_layout() {
+        let d = desc(3, 64, 64, 1, 1, 28, 1, 0, ALLOW_RENDER_TARGET);
+        let mut out = 42u32;
+        assert_eq!(
+            XGSuggestSwizzleMode(std::ptr::null(), 0, &mut out),
+            E_INVALIDARG
+        );
+        assert_eq!(out, 42);
+        assert_eq!(
+            XGSuggestSwizzleMode(&d, 0, std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            XGSuggestSwizzleMode(std::ptr::null(), 0, std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+        assert_eq!(XGSuggestSwizzleMode(&d, 0xDEAD, &mut out), S_OK);
+        assert_eq!(out, SWIZZLED | Swizzle::SW_64KB_R_X.0);
+
+        let linear = desc(TEXTURE_1D, 8, 1, 1, 1, 28, 1, 0, 0);
+        assert_eq!(XGSuggestSwizzleMode(&linear, 0, &mut out), S_OK);
+        assert_eq!(out, SWIZZLED);
+    }
+
+    #[test]
+    fn texture_maps_description_fields_and_rejects_bad_ones() {
+        let base = desc(3, 64, 32, 3, 3, 28, 0, 0, 0);
+        let tex = texture(&base).unwrap();
+        let l = &tex.planes[0].layout;
+        assert_eq!(l.desc.swizzle, Swizzle::SW_4KB_S);
+        assert_eq!(l.desc.samples, 1);
+        assert_eq!(l.mips.len(), 3);
+        assert_eq!(l.desc.width, 64);
+        assert_eq!(l.desc.height, 32);
+        assert_eq!(l.desc.depth, 3);
+        assert_eq!(l.desc.element_bytes, 4);
+
+        let msaa = desc(3, 64, 32, 1, 1, 28, 2, 0, 0);
+        let msaa = texture(&msaa).unwrap();
+        assert_eq!(msaa.planes[0].layout.desc.samples, 2);
+        assert_eq!(msaa.planes[0].layout.mips.len(), 1);
+
+        let row_major = desc(3, 64, 32, 1, 1, 28, 1, ROW_MAJOR, 0);
+        assert_eq!(
+            texture(&row_major).unwrap().planes[0].layout.desc.swizzle,
+            Swizzle::LINEAR
+        );
+        let explicit = desc(3, 64, 32, 1, 1, 28, 1, SWIZZLED | 9, 0);
+        assert_eq!(
+            texture(&explicit).unwrap().planes[0].layout.desc.swizzle,
+            Swizzle::SW_64KB_S
+        );
+        let target = desc(3, 64, 32, 1, 1, 28, 1, 0, ALLOW_RENDER_TARGET);
+        assert_eq!(
+            texture(&target).unwrap().planes[0].layout.desc.swizzle,
+            Swizzle::SW_64KB_R_X
+        );
+
+        for bad in [
+            desc(0, 64, 32, 1, 1, 28, 1, 0, 0),
+            desc(1, 64, 32, 1, 1, 28, 1, 0, 0),
+            desc(5, 64, 32, 1, 1, 28, 1, 0, 0),
+            desc(3, u64::from(u32::MAX) + 1, 32, 1, 1, 28, 1, 0, 0),
+            desc(3, 64, 32, 1, 1, 28, 1, 2, 0),
+            desc(3, 64, 32, 1, 1, 28, 1, 0x200, 0),
+            desc(3, 64, 32, 1, 1, 9999, 1, 0, 0),
+        ] {
+            assert!(texture(&bad).is_none(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn tail_swizzle_maps_each_family_to_its_256_byte_mode() {
+        for s in [2, 6, 10, 18, 22, 26, Swizzle::SW_256B_D.0] {
+            assert_eq!(tail_swizzle(Swizzle(s)), Swizzle::SW_256B_D.0, "{s}");
+            assert_eq!(tail_swizzle(Swizzle(s)), 2);
+        }
+        for s in [23, 27] {
+            assert_eq!(tail_swizzle(Swizzle(s)), 3, "{s}");
+        }
+        assert_eq!(tail_swizzle(Swizzle::SW_64KB_Z_X), 24);
+        for s in [0, 1, 5, 9, 25, 255] {
+            assert_eq!(tail_swizzle(Swizzle(s)), Swizzle::SW_256B_S.0, "{s}");
+            assert_eq!(tail_swizzle(Swizzle(s)), 1);
+        }
+    }
+
+    #[test]
+    fn mip_out_reports_standard_and_tail_mips() {
+        let d = desc(3, 64, 32, 3, 3, 28, 1, 0, 0);
+        let tex = texture(&d).unwrap();
+        let l = &tex.planes[0].layout;
+        let m = &l.mips[0];
+        let out = mip_out(&d, l, 0);
+        assert_eq!(out.pitch_texels, m.pitch * l.desc.block);
+        assert_eq!(out.pitch_bytes, m.pitch * l.desc.element_bytes);
+        assert_eq!(out.padded, [m.pitch, m.rows, 3]);
+        assert_eq!(out.elements, [m.width, m.height]);
+        assert_eq!(out.texels, [64, 32]);
+        assert_eq!(out.depth_or_array, 3);
+        assert_eq!(out.samples, 1);
+        assert_eq!(out.slice_depth, l.block[2]);
+        let slice = u64::from(m.pitch) * u64::from(m.rows) * 4;
+        assert_eq!(out.slice_size, slice);
+        assert_eq!(out.size, out.slice_size);
+        assert_eq!(out.offset, m.offset);
+        assert_eq!(out.alignment, l.alignment as u32);
+        assert_eq!(out.swizzle, l.desc.swizzle.0);
+        assert_eq!(out.in_tail, 0);
+        let second = mip_out(&d, l, 1);
+        assert_eq!(second.texels, [32, 16]);
+        let third = mip_out(&d, l, 2);
+        assert_eq!(third.texels, [16, 8]);
+
+        let small = desc(3, 64, 64, 1, 0, 28, 1, SWIZZLED | 5, 0);
+        let tex = texture(&small).unwrap();
+        let l = &tex.planes[0].layout;
+        assert!(!l.thick);
+        let i = l.mips.iter().position(|m| m.tail.is_some()).unwrap();
+        let m = &l.mips[i];
+        let t = m.tail.unwrap();
+        let out = mip_out(&small, l, i);
+        assert_eq!(out.in_tail, 1);
+        assert_eq!(out.alignment, 256);
+        assert_eq!(out.swizzle, tail_swizzle(l.desc.swizzle));
+        assert_eq!(out.offset, u64::from(t.offset));
+        let slice = u64::from(m.pitch) * u64::from(m.rows) * 4;
+        assert_eq!(out.slice_size, slice);
+        assert_eq!(out.size, slice);
+        assert_eq!(out.tail_position, 0, "only 3D tails are placed by position");
+        assert_eq!(out.texels, [64 >> i, 64 >> i]);
+    }
+
+    #[test]
+    fn texture_computer_creates_reports_layout_and_releases() {
+        let d = desc(3, 64, 32, 1, 3, 28, 1, 0, 0);
+        let mut ptr: This = std::ptr::null_mut();
+        assert_eq!(
+            XGCreateTextureComputer(std::ptr::null(), &mut ptr),
+            E_INVALIDARG
+        );
+        assert!(ptr.is_null());
+        assert_eq!(
+            XGCreateTextureComputer(&d, std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+        let bad = desc(3, 64, 32, 1, 3, 9999, 1, 0, 0);
+        assert_eq!(XGCreateTextureComputer(&bad, &mut ptr), E_INVALIDARG);
+        assert!(ptr.is_null());
+
+        assert_eq!(XGCreateTextureComputer(&d, &mut ptr), S_OK);
+        assert!(!ptr.is_null());
+        assert_eq!(add_ref(ptr), 2);
+        assert_eq!(release(ptr), 1);
+        assert_eq!(layout(ptr, std::ptr::null_mut()), E_INVALIDARG);
+
+        let mut out = MaybeUninit::<LayoutOut>::uninit();
+        assert_eq!(layout(ptr, out.as_mut_ptr()), S_OK);
+        let out = unsafe { out.assume_init() };
+        let tex = texture(&d).unwrap();
+        let l = &tex.planes[0].layout;
+        assert_eq!(out.size, tex.size);
+        assert_eq!(out.alignment, tex.alignment);
+        assert_eq!(out.mips, l.mips.len() as u32);
+        assert_eq!(out.planes, tex.planes.len() as u32);
+        assert_eq!(out.dimension, 3);
+        assert_eq!(out.plane[0].usage, 1);
+        assert_eq!(out.plane[0].size, l.size);
+        assert_eq!(out.plane[0].slice_size, l.slice_size);
+        assert_eq!(out.plane[0].offset, tex.planes[0].offset);
+        assert_eq!(out.plane[0].element_bytes, 4);
+        assert_eq!(out.plane[0].standard_mips, l.first_tail_mip);
+        assert_eq!(out.plane[0].tail_mips, out.mips - l.first_tail_mip);
+        let expected = mip_out(&d, l, 0);
+        let got = out.plane[0].mips[0];
+        assert_eq!(got.offset, expected.offset);
+        assert_eq!(got.size, expected.size);
+        assert_eq!(got.texels, expected.texels);
+        assert_eq!(got.swizzle, expected.swizzle);
+        assert_eq!(release(ptr), 0);
+    }
+}
