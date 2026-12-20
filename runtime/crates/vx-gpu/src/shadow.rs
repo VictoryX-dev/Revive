@@ -1032,6 +1032,30 @@ fn finish_wide_job(left: &AtomicU32) {
     }
 }
 
+thread_local! {
+    /// The written pages' list a refresh of this thread fills
+    /// (`Shadow::update_free`, `crate::watch::writes_marked_into`), kept from
+    /// call to call so that a refresh allocates none once it has grown;
+    /// emptied above `crate::host::KEEP_BYTES` ([`PutBack`]). Taken out while
+    /// in use, so a refresh nested in another finds it empty and makes its own.
+    ///
+    /// Ported from `skuza-oss/vodka` `ec760fe` (GPL-3.0-or-later).
+    static WRITTEN: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// Puts a list taken from [`WRITTEN`] back when dropped, on every way out.
+struct PutBack(Vec<(usize, u64)>);
+
+impl Drop for PutBack {
+    fn drop(&mut self) {
+        use crate::host::Reuse;
+        let mut kept = std::mem::take(&mut self.0);
+        kept.reuse();
+        // At thread exit the slot may be gone: the list is dropped instead.
+        let _ = WRITTEN.try_with(|slot| slot.set(kept));
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 thread_local! {
     /// This thread's calls of [`wide`] are counted apart ([`wide_behind`]).
@@ -3439,7 +3463,7 @@ impl Shadow {
     /// title bytes behind, and why: a range shaders may be writing holds a
     /// page the title wrote since the copy last took it. The answer comes
     /// from the write-watch journal alone, as the submission's one asking
-    /// left it (`crate::watch::asked`); where the journal cannot say it is
+    /// left it (`crate::watch::asked_any`); where the journal cannot say it is
     /// yes. A page the copy never took whole counts as written if the title
     /// ever wrote it. Why: 0 the memory
     /// is not write-watched, 1 the submission's asking did not cover the
@@ -3468,12 +3492,15 @@ impl Shadow {
         }
         let base = start / PAGE;
         let copied = self.copied.lock();
-        busy.into_iter().find_map(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => written
-                .into_iter()
-                .any(|(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                .then_some(2),
-            None => Some(1),
+        // Whether one such page exists is all that is asked: the journal is
+        // walked in place and stops at the first (no list of the pages).
+        busy.into_iter().find_map(|(a, e)| {
+            match crate::watch::asked_any(a, e, |page, write| {
+                page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at)
+            }) {
+                Some(stale) => stale.then_some(2),
+                None => Some(1),
+            }
         })
     }
 
@@ -3849,12 +3876,13 @@ impl Shadow {
                 return 0;
             }
             marks.clear();
-            let watched = if skip {
-                crate::watch::writes_marked(from, to, Some(&mut marks))
-            } else {
-                crate::watch::writes(from, to)
-            };
-            if let Some((now, written)) = watched {
+            // The pages' list goes into this thread's kept one (`WRITTEN`), not a
+            // new one a call: a refresh runs per range, on recording threads.
+            let mut written = WRITTEN.try_with(std::cell::Cell::take).unwrap_or_default();
+            let watched = crate::watch::writes_marked_into(from, to, skip.then_some(&mut marks), &mut written);
+            let kept = PutBack(written);
+            let written = kept.0.as_slice();
+            if let Some(now) = watched {
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -3863,7 +3891,7 @@ impl Shadow {
                     crate::regions::asked(from, us);
                     crate::askwhy::asked(from, to, us);
                 }
-                let copied = self.copy_stale(from, to, now, &written, skip.then_some(marks.as_slice()));
+                let copied = self.copy_stale(from, to, now, written, skip.then_some(marks.as_slice()));
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};

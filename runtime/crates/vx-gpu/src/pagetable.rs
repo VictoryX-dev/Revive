@@ -19,6 +19,7 @@
 //! `BTreeSet`/`BTreeMap` overflow so all `usize` indices remain valid.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 const L0_BITS: usize = 10;
@@ -707,16 +708,39 @@ impl PageU64 {
     }
 
     /// Collects all `(page, value)` pairs in `[first, last)` in ascending page order.
+    #[cfg(test)]
     pub(crate) fn collect_range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
         let mut out = Vec::new();
         self.for_each_in_range(first, last, |p, v| out.push((p, v)));
         out
     }
 
+    /// [`PageU64::collect_range`] appended to `out`, so that a caller that
+    /// asks often reuses one buffer instead of allocating one a call.
+    pub(crate) fn collect_range_into(&self, first: usize, last: usize, out: &mut Vec<(usize, u64)>) {
+        self.for_each_in_range(first, last, |p, v| out.push((p, v)));
+    }
+
+    /// Whether `pred(page, value)` holds for any stored entry in
+    /// `[first, last)`, asked in ascending order and stopping at the first
+    /// one that does. Allocates nothing.
+    pub(crate) fn any_in_range(&self, first: usize, last: usize, mut pred: impl FnMut(usize, u64) -> bool) -> bool {
+        self.walk_range(first, last, |p, v| if pred(p, v) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) })
+            .is_break()
+    }
+
     /// Calls `f(page, value)` for every stored entry in `[first, last)` in ascending order.
     pub(crate) fn for_each_in_range(&self, first: usize, last: usize, mut f: impl FnMut(usize, u64)) {
+        let _ = self.walk_range(first, last, |p, v| {
+            f(p, v);
+            ControlFlow::<()>::Continue(())
+        });
+    }
+
+    /// The walk of [`PageU64::for_each_in_range`], ended when `f` breaks.
+    fn walk_range<B>(&self, first: usize, last: usize, mut f: impl FnMut(usize, u64) -> ControlFlow<B>) -> ControlFlow<B> {
         if first >= last {
-            return;
+            return ControlFlow::Continue(());
         }
         let mut p = first;
         let fast_end = last.min(MAX_PAGE);
@@ -743,7 +767,7 @@ impl PageU64 {
                     while bits != 0 {
                         let bit = bits.trailing_zeros() as usize;
                         let idx = word_off + bit;
-                        f(leaf_base + idx, leaf.values[idx]);
+                        f(leaf_base + idx, leaf.values[idx])?;
                         bits &= bits - 1;
                     }
                     p += hi - lo;
@@ -754,9 +778,10 @@ impl PageU64 {
         }
         if p < last && !self.overflow.is_empty() {
             for (&page, &val) in self.overflow.range(p..last) {
-                f(page, val);
+                f(page, val)?;
             }
         }
+        ControlFlow::Continue(())
     }
 }
 
@@ -875,6 +900,30 @@ mod tests {
             pt.collect_range(MAX_PAGE, MAX_PAGE + 10),
             bm.range(MAX_PAGE..MAX_PAGE + 10).map(|(&k, &v)| (k, v)).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn page_u64_any_stops_at_the_first_match_and_into_appends() {
+        let mut pt = PageU64::new();
+        let base = 0x7400_0000_0000usize >> 16;
+        for i in [0usize, 1, 63, 64, 2047, 2048, 4099] {
+            pt.insert(base + i, i as u64);
+        }
+        pt.insert(MAX_PAGE + 5, 999);
+        let mut asked = Vec::new();
+        assert!(pt.any_in_range(base, base + 5000, |p, v| {
+            asked.push(p);
+            v >= 64
+        }));
+        // Pages 0, 1, 63 do not match; 64 does, and nothing after it is asked.
+        assert_eq!(asked, [base, base + 1, base + 63, base + 64]);
+        assert!(!pt.any_in_range(base, base + 5000, |_, v| v > 5000));
+        assert!(pt.any_in_range(MAX_PAGE, MAX_PAGE + 10, |_, v| v == 999));
+        assert!(!pt.any_in_range(base + 5, base + 5, |_, _| true));
+
+        let mut out = vec![(1, 1)];
+        pt.collect_range_into(base + 63, base + 65, &mut out);
+        assert_eq!(out, [(1, 1), (base + 63, 63), (base + 64, 64)]);
     }
 
     #[test]
