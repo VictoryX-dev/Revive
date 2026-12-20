@@ -492,7 +492,7 @@ impl Twin {
     }
 }
 
-/// `VICTORYX_TWIN_TRIM` (on by default; `0` or `off` as before): the twin
+/// `VICTORYX_TWIN_TRIM` (on by default; `0`, `off`, `false` or `no` as before): the twin
 /// of a depth plane is made when an unordered access view of the plane
 /// first asks for it rather than with its depth texture ([`Twin::plane`]),
 /// and a list does not copy a twin back into its depth texture, nor draw
@@ -504,7 +504,7 @@ pub(crate) fn twin_trim() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::perf_flags::env_bool(&ON, "VICTORYX_TWIN_TRIM", "depth twins: lazy plane twins, no copy back of a twin copy")
+    crate::perf_flags::env_bool_words(&ON, "VICTORYX_TWIN_TRIM", "depth twins: lazy plane twins, no copy back of a twin copy")
 }
 
 #[cfg(test)]
