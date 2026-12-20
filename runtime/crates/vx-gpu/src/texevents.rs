@@ -645,6 +645,13 @@ impl Hosted {
     /// description is no texture's.
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {
         crate::host::host()?;
+        Hosted::described(shape, kind)
+    }
+
+    /// [`Hosted::make`] with no host asked for: what it describes needs no
+    /// device until it is made, so a test's registry can hold one on a
+    /// machine with no card.
+    fn described(shape: &Shape, kind: usize) -> Option<Hosted> {
         let desc = crate::resource::placed_host_desc(&shape.desc)?;
         Some(Hosted {
             desc,
@@ -1071,6 +1078,13 @@ struct Registry {
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
+    /// With `VICTORYX_TEXEVENTS_SHOWN_BIT=1`: the counts per bucket of the
+    /// slots it knows ([`shown_slots`]), kept in every step that changes
+    /// [`Registry::has_slot`]. A field rather than the global read in each
+    /// step, so a test's registry keeps counts of its own and the property
+    /// the switch rests on (a known slot's bucket never counts 0) is checked
+    /// on the real steps. None: nothing counted (the switch off).
+    shown: Option<&'static [std::sync::atomic::AtomicU32]>,
 }
 
 impl Registry {
@@ -1085,7 +1099,7 @@ impl Registry {
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        let was = shown_slots::on() && self.has_slot(handle);
+        let was = self.knows(handle);
         self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
         self.slot_moved(handle, was);
@@ -1102,13 +1116,48 @@ impl Registry {
     /// [`Registry::has_slot`] (`was`: before the change). Every change of
     /// `by_handle` or `lingering` goes through here, under the write lock.
     fn slot_moved(&self, handle: u64, was: bool) {
-        if shown_slots::on() {
-            shown_slots::moved(handle, was, self.has_slot(handle));
+        if let Some(counts) = self.shown {
+            shown_slots::add(counts, handle, was, self.has_slot(handle));
         }
     }
 
+    /// [`Registry::has_slot`] when slots are counted ([`Registry::shown`]);
+    /// else false, as nothing is counted then.
+    fn knows(&self, handle: u64) -> bool {
+        self.shown.is_some() && self.has_slot(handle)
+    }
+
+    /// The slots showing textures at view address `at` leave it, their
+    /// texture released ([`release`]): each one shown moves to `lingering`
+    /// (still known, [`Registry::has_slot`]), and each is added to `unbind`
+    /// with its texture.
+    fn release_address(&mut self, at: u64, unbind: &mut Vec<(u64, Arc<Hosted>)>) {
+        for (handle, hosted) in self.by_address.remove(&at).unwrap_or_default() {
+            let was = self.knows(handle);
+            if let Some(shown) = self.by_handle.remove(&handle) {
+                self.lingering.insert(handle, (shown, hosted.clone()));
+            }
+            self.slot_moved(handle, was);
+            unbind.push((handle, hosted));
+        }
+    }
+
+    /// The linger of the slot at `handle` on `hosted` is over ([`lingered`]):
+    /// it leaves `lingering` if it still lingers on that texture. Whether
+    /// the slot's linger is still over: a slot made again since shows what
+    /// the registry records for it (another texture, or this one again: a
+    /// slot freed and given to another view of a texture still loaded,
+    /// [`slot_freed`]).
+    fn linger_ended(&mut self, handle: u64, hosted: &Arc<Hosted>) -> bool {
+        if self.lingering.get(&handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
+            self.lingering.remove(&handle);
+            self.slot_moved(handle, true);
+        }
+        !self.by_handle.contains_key(&handle)
+    }
+
     fn forget_slot(&mut self, handle: u64) {
-        let was = shown_slots::on() && self.has_slot(handle);
+        let was = self.knows(handle);
         self.lingering.remove(&handle);
         let shown = self.by_handle.remove(&handle);
         self.slot_moved(handle, was);
@@ -1153,7 +1202,7 @@ impl Registry {
 
 fn registry() -> &'static RwLock<Registry> {
     static REGISTRY: OnceLock<RwLock<Registry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| RwLock::new(Registry::default()))
+    REGISTRY.get_or_init(|| RwLock::new(Registry { shown: shown_slots::counts(), ..Registry::default() }))
 }
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
@@ -2716,11 +2765,14 @@ mod shown_slots {
         ((handle >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 49) as usize
     }
 
-    /// `handle` came into (`now`) or left (`was`) the registry's slots.
-    pub(super) fn moved(handle: u64, was: bool, now: bool) {
-        add(&COUNTS, handle, was, now);
+    /// The counts the process's registry keeps ([`super::Registry::shown`]):
+    /// the ones [`unknown`] reads, with the switch on; none off.
+    pub(super) fn counts() -> Option<&'static [AtomicU32]> {
+        on().then_some(&COUNTS[..])
     }
 
+    /// `handle` came into (`now`) or left (`was`) the slots a registry knows
+    /// whose counts are `counts`.
     pub(super) fn add(counts: &[AtomicU32], handle: u64, was: bool, now: bool) {
         let count = &counts[bucket(handle) % counts.len()];
         match (was, now) {
@@ -3359,18 +3411,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         return over;
     }
     LINGERING.fetch_sub(over.len() as u64, Relaxed);
-    with_registry(|r| {
-        over.retain(|(handle, hosted)| {
-            if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
-                r.lingering.remove(handle);
-                r.slot_moved(*handle, true);
-            }
-            // One made again since shows what the registry records for it:
-            // another texture, or this one again (a slot freed and given to
-            // another view of a texture still loaded, [`slot_freed`]).
-            !r.by_handle.contains_key(handle)
-        });
-    });
+    with_registry(|r| over.retain(|(handle, hosted)| r.linger_ended(*handle, hosted)));
     over
 }
 
@@ -3737,14 +3778,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         let addresses: Vec<u64> = r.by_address.range(start..end).map(|(a, _)| *a).collect();
         let mut unbind = Vec::new();
         for a in addresses {
-            for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
-                let was = shown_slots::on() && r.has_slot(handle);
-                if let Some(shown) = r.by_handle.remove(&handle) {
-                    r.lingering.insert(handle, (shown, hosted.clone()));
-                }
-                r.slot_moved(handle, was);
-                unbind.push((handle, hosted));
-            }
+            r.release_address(a, &mut unbind);
         }
         let mut displaced = Vec::new();
         with_queue(|q| {
@@ -6363,6 +6397,119 @@ mod release_accounting_tests {
         assert!(is_zero(&counts, slot));
         add(&counts, slot, false, true);
         assert!(!is_zero(&counts, slot));
+    }
+
+    /// `VICTORYX_TEXEVENTS_SHOWN_BIT` on the registry's own steps: after
+    /// every step that changes the slots it knows (a show, a show again of
+    /// the same slot, a show of a view not the registry's, a release moving
+    /// slots to `lingering`, a linger ending on its texture or on another,
+    /// a forget), each bucket counts exactly the known slots in it. So a
+    /// known slot's bucket never reads 0 (its teardown never skips the lock
+    /// it needs, which would leave a stale entry showing a wrong texture),
+    /// and a bucket with none known reads 0.
+    #[test]
+    fn shown_slots_follow_every_registry_step() {
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use super::shown_slots::{bucket, is_zero};
+        use super::{Found, Hosted, Registry, View, make_shape};
+
+        let counts: &'static [AtomicU32] =
+            Box::leak((0..1 << 15).map(|_| AtomicU32::new(0)).collect::<Vec<_>>().into_boxed_slice());
+        let mut r = Registry { shown: Some(counts), ..Registry::default() };
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = make_shape(&key, 0, true).unwrap();
+        let hosted = Arc::new(Hosted::described(&shape, 0).unwrap());
+        let other = Arc::new(Hosted::described(&shape, 0).unwrap());
+        let view = |at: u64| {
+            let mut desc = [0u32; 16];
+            desc[10] = at as u32;
+            desc[11] = (at >> 32) as u32;
+            View::Placed(false, key, desc)
+        };
+        let found = |h: &Arc<Hosted>| Found { texture: Ok((h.clone(), [0; 10])), miss: None, clamped: false };
+        let (a1, a2) = (0x1_0000_0000u64, 0x1_0001_0000u64);
+
+        let of = |h: u64| bucket(h) % counts.len();
+        // Two slots of one bucket, one of another, one never shown.
+        let s1 = 0x2_0000_1240u64;
+        let twin = (1u64..).map(|i| s1 + i * 0x10).find(|&h| of(h) == of(s1)).unwrap();
+        let s3 = s1 + 0x20;
+        let never = (1u64..).map(|i| s1 + i * 0x10).find(|&h| ![of(s1), of(s3)].contains(&of(h))).unwrap();
+        assert_ne!(of(s1), of(s3));
+        let slots = [s1, twin, s3, never];
+
+        let check = |r: &Registry, step: &str| {
+            let known: BTreeSet<u64> = r.by_handle.keys().chain(r.lingering.keys()).copied().collect();
+            let mut expected = vec![0u32; counts.len()];
+            for &h in &known {
+                assert!(r.has_slot(h));
+                expected[of(h)] += 1;
+            }
+            for (b, count) in counts.iter().enumerate() {
+                assert_eq!(count.load(Ordering::Relaxed), expected[b], "{step}: bucket {b}");
+            }
+            for &h in &slots {
+                if r.has_slot(h) {
+                    assert!(!is_zero(counts, h), "{step}: known slot {h:#x} reads 0");
+                }
+            }
+        };
+
+        check(&r, "empty");
+        r.show(s1, &view(a1), &found(&hosted));
+        check(&r, "show");
+        r.show(s1, &view(a1), &found(&hosted));
+        check(&r, "show again");
+        r.show(twin, &view(a1), &found(&hosted));
+        r.show(s3, &view(a2), &found(&other));
+        check(&r, "show twin and apart");
+        assert!(is_zero(counts, never));
+
+        // Released at a1: s1 and the twin linger, still known.
+        let mut unbind = Vec::new();
+        r.release_address(a1, &mut unbind);
+        assert_eq!(unbind.len(), 2);
+        assert!(r.lingering.contains_key(&s1) && r.lingering.contains_key(&twin));
+        check(&r, "release");
+
+        // s1 made again while it lingers: shown, no longer lingering.
+        r.show(s1, &view(a2), &found(&other));
+        assert!(!r.lingering.contains_key(&s1));
+        check(&r, "show of a lingering slot");
+        // Its old linger ends: nothing to remove, and it shows again.
+        assert!(!r.linger_ended(s1, &hosted));
+        check(&r, "linger ended of a slot shown again");
+        // The twin's linger ends: forgotten; s1 keeps the bucket.
+        assert!(r.linger_ended(twin, &hosted));
+        assert!(!r.has_slot(twin));
+        assert!(!is_zero(counts, twin), "s1 keeps the twin's bucket");
+        check(&r, "linger ended");
+        assert!(r.linger_ended(twin, &hosted));
+        check(&r, "linger ended twice");
+
+        // Released at a2: s1 and s3 linger on `other`; a linger end naming
+        // another texture leaves them.
+        r.release_address(a2, &mut unbind);
+        check(&r, "release a2");
+        assert!(r.linger_ended(s3, &hosted));
+        assert!(r.has_slot(s3), "it lingers on another texture");
+        check(&r, "linger ended on another texture");
+        assert!(r.linger_ended(s3, &other));
+        assert!(!r.has_slot(s3));
+        check(&r, "linger ended on its texture");
+
+        // A show of a view not the registry's forgets; so does forget_slot.
+        r.show(s3, &view(a1), &found(&hosted));
+        check(&r, "show s3 again");
+        r.show(s3, &View::Constant(0, 0), &found(&hosted));
+        assert!(!r.has_slot(s3));
+        check(&r, "show of another view");
+        r.forget_slot(s1);
+        r.forget_slot(never);
+        check(&r, "forget");
+        assert!(counts.iter().all(|c| c.load(Ordering::Relaxed) == 0));
     }
 
     #[test]
