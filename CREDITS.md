@@ -189,6 +189,19 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - The recording threads' fast pop kept off by default: its segment stamp that wraps instead
     of switching the bound off, no bound while a split producer must go first, and no wave
     reorder without hoist room (f202b48, e3ff0e0), for `VICTORYX_SUBRENDER_FAST_POP=1`.
+  - Translated ray queries read a committed hit's triangle and instance getters only behind
+    the committed-triangle test, as a switch (`VICTORYX_RQ_GUARD`, on) (6a18028).
+  - The same guard in 13 replacement shaders that read those getters in every traced lane
+    (d6710c4).
+  - Branches on plain conditions in every program on AMD cards, not only the shadow
+    classifier, with the walk over negations capped and run once more after the late merges,
+    as a switch (`VICTORYX_AMD_PLAIN_BRANCHES`, `all`) (6c80430, b58628c; silverspell03's
+    #3969).
+  - The ray-tracing counters (u252) of 6 replacement shaders compiled in only for the
+    diagnostics build (d582f18).
+  - Wave votes the branch into their block already answers, and selects nested on their own
+    condition, folded in compute programs, as a switch (`VICTORYX_EXEC_CLEANUP`, off)
+    (`fold_exec_masks`, 60e4ffd).
 
 ## Fixes from larp-more-better
 
@@ -202,6 +215,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Where the vehicles' two-layer buffer pool's allocate and free lie in the title, from
     `vehfree.rs`'s account of a title job spinning 22 s in the free-list walk: named in the
     stall observer's title-thread samples and in crash reports (`vx-loader` `title_sample`).
+  - `WaveSize(32)` for AMD compute programs that need no particular wave size, as a switch
+    (`VICTORYX_CS_WAVE32`, off) (309fb14, its R10 `fd58300`).
 
 ## Pipeline workers from VIctory Bogdy
 

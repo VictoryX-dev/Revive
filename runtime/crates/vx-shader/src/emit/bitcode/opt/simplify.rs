@@ -2177,6 +2177,160 @@ impl Module {
             self.rewrite_values(&repl);
         }
     }
+
+    /// Wave votes whose answer the way into their block already fixes, and selects
+    /// nested on their own condition (`VICTORYX_EXEC_CLEANUP`, compute stages only):
+    /// gives what it changed ([`ExecFolds`]).
+    ///
+    /// Why it holds: every lane running a block reached by one edge took that edge, so
+    /// a branch `CondBr(c, yes, no)` with `yes != no` fixes `c` to true in `yes` (false
+    /// in `no`) for each running lane, and `waveAnyTrue(c)` there has that answer. A
+    /// branch on `waveAnyTrue(p)` itself (our wave skips, `guarded.rs`) is the same for
+    /// the whole wave, so where the vote is made in the branching block its taken side
+    /// runs with the lanes that voted and `waveAnyTrue(p)` repeats its answer (a vote
+    /// made in an earlier block may have counted lanes that left before the branch).
+    /// Within one block a second vote on the same predicate gives the first one's answer
+    /// (the same lanes run all of a block). A join is reached by more than one edge and
+    /// learns nothing. Pixel programs are left out: helper lanes take branches but not
+    /// votes.
+    ///
+    /// `select(c, select(c, a, b), x)` is `select(c, a, x)` (and the mirror image), done
+    /// only where the inner select is made earlier in the same block and has no other use,
+    /// so no select is left behind and no value lives past its block.
+    ///
+    /// Ported from skuza-oss/vodka 60e4ffd (`fold_exec_masks`, GPL-3.0-or-later), written
+    /// for our optimiser, without its implication walk (`LARP_EXEC_EDGES`).
+    pub(super) fn fold_exec_masks(&mut self) -> ExecFolds {
+        let (found, answers, arms) = self.exec_folds();
+        for &(id, c, t, f) in &arms {
+            self.insts[id as usize].op = Op::Select(c, t, f);
+        }
+        if !answers.is_empty() {
+            let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+            for (id, answer) in answers {
+                repl[id as usize] = Some(match answer {
+                    Answer::Known(k) => self.bool(k),
+                    Answer::Vote(v) => v,
+                });
+            }
+            self.rewrite_values(&repl);
+        }
+        found
+    }
+
+    /// What [`Self::fold_exec_masks`] would change, without changing it: what it found,
+    /// the votes with their answers, and the selects with their new arms.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn exec_folds(&self) -> (ExecFolds, Vec<(u32, Answer)>, Vec<(u32, V, V, V)>) {
+        let mut found = ExecFolds::default();
+        let (mut answers, mut arms) = (Vec::new(), Vec::new());
+        if self.blocks.is_empty() {
+            return (found, answers, arms);
+        }
+        let tree = self.dominator_tree();
+        let mut uses = vec![0usize; self.insts.len()];
+        for block in &self.blocks {
+            for &id in block.phis.iter().chain(&block.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(i) = v {
+                        uses[i as usize] += 1;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(i), ..)) = block.term {
+                uses[i as usize] += 1;
+            }
+        }
+        for &b in &tree.order {
+            // predicate -> the answer of a vote on it in this block
+            let mut votes: FxHashMap<V, Answer> = FxHashMap::default();
+            if let [parent] = tree.preds[b][..]
+                && let Some(Term::CondBr(cond, yes, no)) = self.blocks[parent].term
+                && yes != no
+            {
+                let value = Answer::Known(b == yes);
+                votes.insert(cond, value);
+                // Only a vote made in the branching block itself. Our lowering also votes
+                // where a lane mask is defined and branches on it later (`lane_mask`), and
+                // lanes that left in between (a divergent branch, a loop they exit at
+                // another iteration) were counted but are not here, so its answer need
+                // not hold for the lanes that reach `b`.
+                if matches!(cond, V::Inst(i) if self.blocks[parent].body.contains(&i))
+                    && let Some(&[_, predicate]) = self.call_args(cond, "dx.op.waveAnyTrue")
+                {
+                    votes.insert(predicate, value);
+                }
+            }
+            let mut made_here: FxHashSet<u32> = FxHashSet::default();
+            for &id in &self.blocks[b].body {
+                made_here.insert(id);
+                let v = V::Inst(id);
+                if let Some(&[_, predicate]) = self.call_args(v, "dx.op.waveAnyTrue") {
+                    let first = *votes.entry(predicate).or_insert(Answer::Vote(v));
+                    if first != Answer::Vote(v) {
+                        answers.push((id, first));
+                        found.votes += 1;
+                    }
+                }
+                if let Op::Select(c, t, f) = self.insts[id as usize].op {
+                    let inner = |arm: V, side: usize| match arm {
+                        V::Inst(i) if uses[i as usize] == 1 && made_here.contains(&i) => {
+                            match self.insts[i as usize].op {
+                                Op::Select(ic, a, b) if ic == c => Some([a, b][side]),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let (nt, nf) = (inner(t, 0), inner(f, 1));
+                    if nt.is_some() || nf.is_some() {
+                        arms.push((id, c, nt.unwrap_or(t), nf.unwrap_or(f)));
+                        found.selects += usize::from(nt.is_some()) + usize::from(nf.is_some());
+                    }
+                }
+            }
+        }
+        (found, answers, arms)
+    }
+}
+
+/// The answer of a wave vote [`Module::exec_folds`] knows: a constant, or an earlier
+/// vote's in the same block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Answer {
+    Known(bool),
+    Vote(V),
+}
+
+/// What [`Module::fold_exec_masks`] finds: wave votes whose answer is known, and
+/// select arms nested on their own condition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExecFolds {
+    pub(crate) votes: usize,
+    pub(crate) selects: usize,
+}
+
+impl ExecFolds {
+    pub(crate) fn any(self) -> bool {
+        self.votes + self.selects > 0
+    }
+}
+
+/// Whether `VICTORYX_EXEC_CLEANUP` is `1` (also `on`, `true` or `yes`): compute programs
+/// fold wave votes and nested selects [`Module::fold_exec_masks`] proves. Off when unset
+/// until the census (`revive-runtime translate --counts`) shows programs it changes and
+/// they are measured. Part of the shader cache's key (`crate::SWITCHES`).
+pub(crate) fn exec_cleanup() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| exec_cleanup_value(std::env::var("VICTORYX_EXEC_CLEANUP").ok().as_deref()))
+}
+
+/// [`exec_cleanup`] of the variable's value (`None`: not set).
+fn exec_cleanup_value(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        ["1", "on", "true", "yes"].iter().any(|on| v.eq_ignore_ascii_case(on))
+    })
 }
 
 #[cfg(test)]
@@ -2412,5 +2566,277 @@ mod tests {
         assert_eq!(sat_calls, 1, "nested saturate collapsed to single saturate");
         assert!(has_select, "legacy mul zero guard preserved on AMD strict-FP");
     }
-}
 
+    /// A compute module with one thread id `x`, `dx.op.waveAnyTrue` and a store that
+    /// keeps the values a test looks at alive.
+    struct Votes {
+        m: Module,
+        entry: usize,
+        x: V,
+        any: u32,
+        keep: u32,
+    }
+
+    impl Votes {
+        fn new() -> Self {
+            let (mut m, entry, x, _) = make_base();
+            let (void, i1, i32t) = (m.void(), m.int(1), m.int(32));
+            let any_sig = m.func_ty(i1, vec![i32t, i1]);
+            m.ptr(any_sig);
+            let V::Func(any) = m.function("dx.op.waveAnyTrue", any_sig, Some(Attr::NoUnwind), false)
+            else {
+                unreachable!()
+            };
+            let keep_sig = m.func_ty(void, vec![i32t, i1]);
+            m.ptr(keep_sig);
+            let V::Func(keep) =
+                m.function("dx.op.rawBufferStore.i1", keep_sig, Some(Attr::NoUnwind), false)
+            else {
+                unreachable!()
+            };
+            Votes { m, entry, x, any, keep }
+        }
+
+        fn vote(&mut self, b: usize, p: V) -> V {
+            let op = self.m.i32(113);
+            self.m.call(b, V::Func(self.any), vec![op, p])
+        }
+
+        /// Stores `v`; returns the store, whose second operand is what it reads now.
+        fn keep(&mut self, b: usize, v: V) -> u32 {
+            let op = self.m.i32(140);
+            let V::Inst(id) = self.m.call(b, V::Func(self.keep), vec![op, v]) else {
+                unreachable!()
+            };
+            id
+        }
+
+        fn kept(&self, store: u32) -> V {
+            let Op::Call(_, ref args) = self.m.insts[store as usize].op else {
+                unreachable!()
+            };
+            args[1]
+        }
+    }
+
+    #[test]
+    fn a_vote_behind_a_branch_on_its_own_predicate_has_the_branch_answer() {
+        let mut t = Votes::new();
+        let (entry, x) = (t.entry, t.x);
+        let k0 = t.m.i32(0);
+        let c = t.m.cmp(entry, pred::NE, x, k0);
+        let (yes, no, join) = (t.m.new_block(), t.m.new_block(), t.m.new_block());
+        t.m.terminate(entry, Term::CondBr(c, yes, no));
+        let a = t.vote(yes, c);
+        let on_yes = t.keep(yes, a);
+        t.m.terminate(yes, Term::Br(join));
+        let b = t.vote(no, c);
+        let on_no = t.keep(no, b);
+        t.m.terminate(no, Term::Br(join));
+        // a join learns nothing: both sides reach it
+        let j = t.vote(join, c);
+        let on_join = t.keep(join, j);
+        t.m.terminate(join, Term::Ret);
+
+        let found = t.m.fold_exec_masks();
+        assert_eq!(found.votes, 2);
+        let (yes_k, no_k) = (t.m.bool(true), t.m.bool(false));
+        assert_eq!(t.kept(on_yes), yes_k);
+        assert_eq!(t.kept(on_no), no_k);
+        assert_eq!(t.kept(on_join), j, "a vote at a join keeps its own answer");
+    }
+
+    #[test]
+    fn a_wave_skip_answers_the_same_vote_inside_it_and_a_block_votes_once() {
+        let mut t = Votes::new();
+        let (entry, x) = (t.entry, t.x);
+        let k0 = t.m.i32(0);
+        let p = t.m.cmp(entry, pred::NE, x, k0);
+        let skip = t.vote(entry, p);
+        let again = t.vote(entry, p);
+        let in_entry = t.keep(entry, again);
+        let (arm, join) = (t.m.new_block(), t.m.new_block());
+        t.m.terminate(entry, Term::CondBr(skip, arm, join));
+        let inner = t.vote(arm, p);
+        let in_arm = t.keep(arm, inner);
+        t.m.terminate(arm, Term::Br(join));
+        t.m.terminate(join, Term::Ret);
+
+        let found = t.m.fold_exec_masks();
+        assert_eq!(found.votes, 2);
+        assert_eq!(t.kept(in_entry), skip, "the second vote in a block reads the first");
+        let yes_k = t.m.bool(true);
+        assert_eq!(t.kept(in_arm), yes_k, "the wave that took the skip voted yes");
+    }
+
+    #[test]
+    fn a_vote_made_before_a_divergent_branch_does_not_answer_past_it() {
+        // v = waveAnyTrue(p) in entry, the lanes split on d, and those in `mid` branch on
+        // v. Every lane with p set may have gone straight to `out`, so waveAnyTrue(p) in
+        // `yes` can be false although v was true: it has to stay a vote.
+        let mut t = Votes::new();
+        let (entry, x) = (t.entry, t.x);
+        let (k0, k1) = (t.m.i32(0), t.m.i32(1));
+        let p = t.m.cmp(entry, pred::NE, x, k0);
+        let v = t.vote(entry, p);
+        let d = t.m.cmp(entry, pred::NE, x, k1);
+        let (mid, yes, out) = (t.m.new_block(), t.m.new_block(), t.m.new_block());
+        t.m.terminate(entry, Term::CondBr(d, mid, out));
+        t.m.terminate(mid, Term::CondBr(v, yes, out));
+        let again = t.vote(yes, p);
+        let in_yes = t.keep(yes, again);
+        t.m.terminate(yes, Term::Br(out));
+        t.m.terminate(out, Term::Ret);
+
+        let found = t.m.fold_exec_masks();
+        assert_eq!(found.votes, 0);
+        assert_eq!(t.kept(in_yes), again, "a vote from before the split is not repeated");
+    }
+
+    #[test]
+    fn a_select_nested_on_its_own_condition_takes_the_inner_arm_only_when_alone() {
+        let mut t = Votes::new();
+        let (entry, x) = (t.entry, t.x);
+        let (k0, k1, k2) = (t.m.i32(0), t.m.i32(1), t.m.i32(2));
+        let c = t.m.cmp(entry, pred::NE, x, k0);
+        // select(c, select(c, x, k1), k2) -> select(c, x, k2)
+        let inner = t.m.select(entry, c, x, k1);
+        let outer = t.m.select(entry, c, inner, k2);
+        // the mirror image, with an inner select read twice: left as it is
+        let shared = t.m.select(entry, c, k1, x);
+        let mirror = t.m.select(entry, c, k2, shared);
+        let twice = t.m.bin(entry, Bin::Add, mirror, shared);
+        let sum = t.m.bin(entry, Bin::Add, outer, twice);
+        let is_zero = t.m.cmp(entry, pred::EQ, sum, k0);
+        t.keep(entry, is_zero);
+        t.m.terminate(entry, Term::Ret);
+
+        let found = t.m.fold_exec_masks();
+        assert_eq!(found, super::ExecFolds { votes: 0, selects: 1 });
+        let op = |v: V| {
+            let V::Inst(i) = v else { unreachable!() };
+            t.m.insts[i as usize].op.clone()
+        };
+        assert!(matches!(op(outer), Op::Select(cc, a, b) if cc == c && a == x && b == k2));
+        assert!(matches!(op(mirror), Op::Select(cc, a, b) if cc == c && a == k2 && b == shared));
+    }
+
+    #[test]
+    fn the_census_counts_what_the_fold_would_change_and_changes_nothing() {
+        let mut t = Votes::new();
+        let (entry, x) = (t.entry, t.x);
+        let k0 = t.m.i32(0);
+        let c = t.m.cmp(entry, pred::NE, x, k0);
+        let (yes, join) = (t.m.new_block(), t.m.new_block());
+        t.m.terminate(entry, Term::CondBr(c, yes, join));
+        let a = t.vote(yes, c);
+        let on_yes = t.keep(yes, a);
+        t.m.terminate(yes, Term::Br(join));
+        t.m.terminate(join, Term::Ret);
+
+        assert_eq!(t.m.exec_fold_candidates(), super::ExecFolds { votes: 1, selects: 0 });
+        assert_eq!(t.kept(on_yes), a, "counting changes nothing");
+        t.m.set_pixel_stage();
+        assert_eq!(t.m.exec_fold_candidates(), super::ExecFolds::default(), "compute only");
+    }
+
+    #[test]
+    fn the_exec_cleanup_switch_is_off_unless_asked_and_keys_the_shader_cache() {
+        assert!(!super::exec_cleanup_value(None));
+        assert!(!super::exec_cleanup_value(Some("0")));
+        assert!(!super::exec_cleanup_value(Some("")));
+        assert!(super::exec_cleanup_value(Some("1")));
+        assert!(super::exec_cleanup_value(Some(" On ")));
+        assert!(crate::SWITCHES.contains(&"VICTORYX_EXEC_CLEANUP"));
+    }
+
+    #[test]
+    fn the_cleanup_leaves_the_module_alone_while_the_switch_is_off() {
+        if super::exec_cleanup() {
+            return; // set in this test run's environment
+        }
+        let mut t = Votes::new();
+        let (entry, x) = (t.entry, t.x);
+        let k0 = t.m.i32(0);
+        let c = t.m.cmp(entry, pred::NE, x, k0);
+        let (yes, join) = (t.m.new_block(), t.m.new_block());
+        t.m.terminate(entry, Term::CondBr(c, yes, join));
+        let a = t.vote(yes, c);
+        let on_yes = t.keep(yes, a);
+        t.m.terminate(yes, Term::Br(join));
+        t.m.terminate(join, Term::Ret);
+
+        t.m.exec_cleanup_after_guards();
+        assert_eq!(t.kept(on_yes), a);
+    }
+
+    #[test]
+    fn a_nested_wave_skip_on_the_same_vote_goes_straight_into_its_arm() {
+        // if (waveAnyTrue(p)) { if (waveAnyTrue(p)) { keep } }: the inner branch is known
+        let mut t = Votes::new();
+        let (entry, x) = (t.entry, t.x);
+        let k0 = t.m.i32(0);
+        let p = t.m.cmp(entry, pred::NE, x, k0);
+        let outer = t.vote(entry, p);
+        let (arm, inner_arm, inner_join, join) =
+            (t.m.new_block(), t.m.new_block(), t.m.new_block(), t.m.new_block());
+        t.m.terminate(entry, Term::CondBr(outer, arm, join));
+        let inner = t.vote(arm, p);
+        t.m.terminate(arm, Term::CondBr(inner, inner_arm, inner_join));
+        t.keep(inner_arm, p);
+        t.m.terminate(inner_arm, Term::Br(inner_join));
+        t.m.terminate(inner_join, Term::Br(join));
+        t.m.terminate(join, Term::Ret);
+
+        assert!(t.m.fold_exec_masks().any());
+        t.m.prune();
+        assert!(matches!(t.m.blocks[arm].term, Some(Term::Br(b)) if b == inner_arm));
+    }
+
+    #[test]
+    fn the_census_finds_reads_of_the_readers_own_quad_and_discards_outside_a_block() {
+        let mut t = Votes::new();
+        let (entry, x) = (t.entry, t.x);
+        let (void, i1, i32t) = (t.m.void(), t.m.int(1), t.m.int(32));
+        let lane_sig = t.m.func_ty(i32t, vec![i32t]);
+        t.m.ptr(lane_sig);
+        let lane_fn = t.m.function("dx.op.waveGetLaneIndex", lane_sig, Some(Attr::ReadOnly), false);
+        let read_sig = t.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        t.m.ptr(read_sig);
+        let read_fn = t.m.function("dx.op.waveReadLaneAt.i32", read_sig, Some(Attr::NoUnwind), false);
+        let (op111, op117) = (t.m.i32(111), t.m.i32(117));
+        let lane = t.m.call(entry, lane_fn, vec![op111]);
+        let not3 = t.m.i32(!3);
+        let first = t.m.bin(entry, Bin::And, lane, not3);
+        let k1 = t.m.i32(1);
+        let second = t.m.bin(entry, Bin::Or, first, k1);
+        let m60 = t.m.i32(60);
+        let wave64_quad = t.m.bin(entry, Bin::And, lane, m60);
+        let k2 = t.m.i32(2);
+        let third = t.m.bin(entry, Bin::Add, wave64_quad, k2);
+        let k4 = t.m.i32(4);
+        let next_quad = t.m.bin(entry, Bin::Add, first, k4);
+        for at in [first, second, third, next_quad, x] {
+            let v = t.m.call(entry, read_fn, vec![op117, x, at]);
+            let z = t.m.i32(0);
+            let c = t.m.cmp(entry, pred::NE, v, z);
+            t.keep(entry, c);
+        }
+        assert_eq!(t.m.quad_lane_reads(), 3, "neither the next quad nor a thread id is the quad");
+
+        let discard_sig = t.m.func_ty(void, vec![i32t, i1]);
+        t.m.ptr(discard_sig);
+        let discard = t.m.function("dx.op.discard", discard_sig, Some(Attr::NoUnwind), false);
+        let (op82, yes) = (t.m.i32(82), t.m.bool(true));
+        let (abort, rest) = (t.m.new_block(), t.m.new_block());
+        t.m.call(abort, discard, vec![op82, yes]);
+        t.m.terminate(abort, Term::Ret);
+        let z = t.m.i32(0);
+        let c = t.m.cmp(entry, pred::EQ, x, z);
+        t.m.terminate(entry, Term::CondBr(c, abort, rest));
+        t.m.terminate(rest, Term::Ret);
+        assert_eq!(t.m.discards_outside(abort), 0, "the watchdog's is the only discard");
+        t.m.call(rest, discard, vec![op82, c]);
+        assert_eq!(t.m.discards_outside(abort), 1);
+    }
+}

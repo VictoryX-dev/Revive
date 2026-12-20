@@ -1,5 +1,10 @@
 // 36f04a4ed0ad1d9b, compute: GatherAlphaVBuffer_WithFar.
 //
+// The committed hit's front face, barycentrics and instance, geometry and primitive getters are read only
+// behind a `[branch] if` on CommittedStatus() == COMMITTED_TRIANGLE_HIT, 0 or false on a miss: DXR leaves them
+// undefined there, and on RDNA 4 such a read can run past the structure's records and hang the card. After
+// skuza-oss/vodka d6710c4 (GPL-3.0-or-later).
+//
 // The layer's translation of the console program with its query sites as host ray queries (the translator's
 // substitution of the walks, emit/sites.rs, by the program's entry in emit/sites/table.rs), turned into
 // HLSL (dxil-spirv, then SPIRV-Cross) with its bindings restored as
@@ -772,13 +777,24 @@ void comp_main()
                                     {
                                         uint _821 = _770.CommittedStatus();
                                         float _823 = _770.CommittedRayT();
-                                        bool _824 = _770.CommittedTriangleFrontFace();
-                                        float2 _826 = _770.CommittedTriangleBarycentrics();
-                                        float2 _828 = _770.CommittedTriangleBarycentrics();
-                                        uint _830 = _770.CommittedInstanceContributionToHitGroupIndex();
-                                        uint _831 = _770.CommittedInstanceIndex();
-                                        uint _832 = _770.CommittedGeometryIndex();
-                                        uint _834 = _770.CommittedPrimitiveIndex();
+                                        bool _824 = false;
+                                        float2 _826 = float2(0.0f, 0.0f);
+                                        float2 _828 = float2(0.0f, 0.0f);
+                                        uint _830 = 0u;
+                                        uint _831 = 0u;
+                                        uint _832 = 0u;
+                                        uint _834 = 0u;
+                                        [branch]
+                                        if (_821 == 1u)
+                                        {
+                                            _824 = _770.CommittedTriangleFrontFace();
+                                            _826 = _770.CommittedTriangleBarycentrics();
+                                            _828 = _770.CommittedTriangleBarycentrics();
+                                            _830 = _770.CommittedInstanceContributionToHitGroupIndex();
+                                            _831 = _770.CommittedInstanceIndex();
+                                            _832 = _770.CommittedGeometryIndex();
+                                            _834 = _770.CommittedPrimitiveIndex();
+                                        }
                                         _835 = _821 == 1u;
                                         _836 = _823;
                                         _837 = _824;
@@ -1687,13 +1703,24 @@ void comp_main()
                                         {
                                             uint _1295 = _1237.CommittedStatus();
                                             float _1297 = _1237.CommittedRayT();
-                                            bool _1298 = _1237.CommittedTriangleFrontFace();
-                                            float2 _1299 = _1237.CommittedTriangleBarycentrics();
-                                            float2 _1301 = _1237.CommittedTriangleBarycentrics();
-                                            uint _1303 = _1237.CommittedInstanceContributionToHitGroupIndex();
-                                            uint _1304 = _1237.CommittedInstanceIndex();
-                                            uint _1305 = _1237.CommittedGeometryIndex();
-                                            uint _1307 = _1237.CommittedPrimitiveIndex();
+                                            bool _1298 = false;
+                                            float2 _1299 = float2(0.0f, 0.0f);
+                                            float2 _1301 = float2(0.0f, 0.0f);
+                                            uint _1303 = 0u;
+                                            uint _1304 = 0u;
+                                            uint _1305 = 0u;
+                                            uint _1307 = 0u;
+                                            [branch]
+                                            if (_1295 == 1u)
+                                            {
+                                                _1298 = _1237.CommittedTriangleFrontFace();
+                                                _1299 = _1237.CommittedTriangleBarycentrics();
+                                                _1301 = _1237.CommittedTriangleBarycentrics();
+                                                _1303 = _1237.CommittedInstanceContributionToHitGroupIndex();
+                                                _1304 = _1237.CommittedInstanceIndex();
+                                                _1305 = _1237.CommittedGeometryIndex();
+                                                _1307 = _1237.CommittedPrimitiveIndex();
+                                            }
                                             _1308 = _1295 == 1u;
                                             _1309 = _1297;
                                             _1310 = _1298;
@@ -1975,13 +2002,24 @@ void comp_main()
                                                     {
                                                         uint _1408 = _1372.CommittedStatus();
                                                         float _1410 = _1372.CommittedRayT();
-                                                        bool _1411 = _1372.CommittedTriangleFrontFace();
-                                                        float2 _1412 = _1372.CommittedTriangleBarycentrics();
-                                                        float2 _1414 = _1372.CommittedTriangleBarycentrics();
-                                                        uint _1416 = _1372.CommittedInstanceContributionToHitGroupIndex();
-                                                        uint _1417 = _1372.CommittedInstanceIndex();
-                                                        uint _1418 = _1372.CommittedGeometryIndex();
-                                                        uint _1420 = _1372.CommittedPrimitiveIndex();
+                                                        bool _1411 = false;
+                                                        float2 _1412 = float2(0.0f, 0.0f);
+                                                        float2 _1414 = float2(0.0f, 0.0f);
+                                                        uint _1416 = 0u;
+                                                        uint _1417 = 0u;
+                                                        uint _1418 = 0u;
+                                                        uint _1420 = 0u;
+                                                        [branch]
+                                                        if (_1408 == 1u)
+                                                        {
+                                                            _1411 = _1372.CommittedTriangleFrontFace();
+                                                            _1412 = _1372.CommittedTriangleBarycentrics();
+                                                            _1414 = _1372.CommittedTriangleBarycentrics();
+                                                            _1416 = _1372.CommittedInstanceContributionToHitGroupIndex();
+                                                            _1417 = _1372.CommittedInstanceIndex();
+                                                            _1418 = _1372.CommittedGeometryIndex();
+                                                            _1420 = _1372.CommittedPrimitiveIndex();
+                                                        }
                                                         _1421 = _1408 == 1u;
                                                         _1422 = _1410;
                                                         _1423 = _1411;

@@ -42,7 +42,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use vx_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use vx_shader::emit::{
@@ -351,6 +351,29 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
+/// The file `apps/victory/build.rs` writes into the folder with the kind of build its
+/// counting replacements were made for: `diagnostics` (their ray-tracing counters,
+/// `VICTORYX_RT_COUNTS`, compiled in) or `release` (compiled out). A folder made before
+/// the counters could be compiled out has none, and counts.
+const COUNTS_MARKER: &str = "rt-counts.txt";
+
+/// Whether the folder read says its replacements' ray-tracing counters are compiled out
+/// ([`COUNTS_MARKER`]): the diagnostics report then says they are not counted, rather than
+/// printing zeros as if no lane read a position.
+static COUNTERS_OUT: AtomicBool = AtomicBool::new(false);
+
+/// See [`COUNTERS_OUT`] (read by the diagnostics report only).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn counters_compiled_out() -> bool {
+    COUNTERS_OUT.load(Relaxed)
+}
+
+/// Whether a [`COUNTS_MARKER`]'s text (`None`: unreadable) says the counters are compiled
+/// out. Only `release` does; anything else keeps the report as it was.
+fn compiled_out(marker: Option<&str>) -> bool {
+    marker.is_some_and(|text| text.trim() == "release")
+}
+
 /// What the folder [`open`] read holds, taken just before [`read`]: its path
 /// and every file of it and of its variant folders, by name and bytes
 /// ([`folder_identity`]).
@@ -614,6 +637,22 @@ fn read(dir: &Path, bundled: bool) -> Result<HashMap<(String, &'static str), Fil
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
         !name.split_once('.').is_some_and(|(hash, _)| native.contains(hash))
     });
+    // The build kind's marker is not a replacement: read it, and keep it out of the files.
+    let marker = paths.iter().position(|p| p.file_name().is_some_and(|n| n == COUNTS_MARKER));
+    if let Some(at) = marker {
+        let text = std::fs::read_to_string(paths.remove(at)).ok();
+        let out = compiled_out(text.as_deref());
+        COUNTERS_OUT.store(out, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        if out {
+            tracing::warn!(
+                folder = %dir.display(),
+                "shader replacements: compiled without their ray-tracing counters ({COUNTS_MARKER} says \
+                 release), so the report does not count the replacements' position reads; use the \
+                 diagnostics build's folder for them"
+            );
+        }
+    }
     paths.sort();
     // The names as this pass saw them, for the warning below (no second listing).
     let names = file_names(&paths);
@@ -955,6 +994,24 @@ fn a_folder_of_hlsl_sources_reads_as_nothing_usable_and_its_names_give_the_hint(
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(files.is_empty());
     assert!(warning.is_some_and(|w| w.contains("2 HLSL sources") && w.contains("target\\shader-replace")));
+}
+
+#[cfg(test)]
+#[test]
+fn the_build_kind_marker_is_read_and_is_not_taken_for_a_replacement() {
+    assert!(compiled_out(Some("release")));
+    assert!(compiled_out(Some("release\r\n")), "as a Windows editor may leave it");
+    assert!(!compiled_out(Some("diagnostics")));
+    assert!(!compiled_out(Some("")));
+    assert!(!compiled_out(None), "no marker: a folder from before, whose replacements count");
+
+    let dir = std::env::temp_dir().join(format!("vx-shader-replace-marker-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(COUNTS_MARKER), b"release").unwrap();
+    let files = read(&dir, false).expect("a readable folder");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(files.is_empty());
+    assert!(counters_compiled_out(), "the diagnostics report says the counters are missing");
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -2199,6 +2256,65 @@ mod tests {
                 NvidiaShadowPolicy::SkipByOverride
             );
         }
+    }
+
+    /// A host that declares nothing, for [`with_views`] to add to.
+    fn bare_host() -> HostShader {
+        HostShader {
+            stage: vx_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            direct_constants: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
+        }
+    }
+
+    /// Release builds compile the replacements' ray-tracing counters out (`rt_count` under
+    /// `VICTORYX_RT_COUNTS`, apps/victory/build.rs), so a replacement whose view reads
+    /// positions binds the structure, its instance array and the pool but no `u252`. The
+    /// host still declares the counters for it; what the container binds only has to be
+    /// among what the host declares.
+    #[test]
+    fn a_positions_view_needs_no_counters_binding() {
+        let views = [View { k: 0, slot: 1, dword: 8, positions: true }];
+        let with = with_views(&bare_host(), &views).unwrap();
+        assert!(with.root_uavs.contains(&SLOT_RT_COUNTS));
+        let at = |kind, slot: u8, resource_kind| Binding {
+            kind,
+            space: ROOT_CBV_SPACE,
+            lower: u32::from(slot),
+            upper: u32::from(slot),
+            resource_kind: Some(resource_kind),
+        };
+        let without_counters = [
+            at(4, SLOT_RTAS, KIND_STRUCTURE),
+            at(7, crate::rt::SLOT_INSTANCES, 11),
+            at(7, crate::rt::SLOT_POOL, 11),
+        ];
+        for b in &without_counters {
+            assert!(declared(&with, b, b.lower), "{b}");
+        }
+        // and the diagnostics build's, with the counters, as before
+        let counters = at(7, SLOT_RT_COUNTS, 11);
+        assert!(declared(&with, &counters, counters.lower));
     }
 }
 

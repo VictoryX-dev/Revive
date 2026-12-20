@@ -1,4 +1,9 @@
 // a1b20bc47e3c9597, compute: CS_RTDistantShadowTrace32_Tiled_d6296256_Wrapped, the distant shadow of
+//
+// The committed hit's front face, barycentrics and instance, geometry and primitive getters are read only
+// behind a `[branch] if` on CommittedStatus() == COMMITTED_TRIANGLE_HIT, 0 or false on a miss: DXR leaves them
+// undefined there, and on RDNA 4 such a read can run past the structure's records and hang the card. After
+// skuza-oss/vodka d6710c4 (GPL-3.0-or-later).
 // the directional light (pass_rt_dirshadow_dispatch), one wave of 32 lanes per group of 8 x 4 pixels.
 //
 // The layer's translation of the console program (its DXIL decompiled), with its
@@ -664,8 +669,12 @@ void comp_main()
                         }
                         rq_hit = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                         rq_t = rq.CommittedRayT();
-                        rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                        rq_geometry = rq.CommittedGeometryIndex();
+                        [branch]
+                        if (rq_hit)
+                        {
+                            rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
+                            rq_geometry = rq.CommittedGeometryIndex();
+                        }
                     }
                     _4297 = rq_hit ? 1u : 0u;
                     _4298 = rq_hit ? 1u : 0u;
@@ -824,8 +833,12 @@ void comp_main()
                                 }
                                 rq_hit = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                 rq_t = rq.CommittedRayT();
-                                rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                rq_geometry = rq.CommittedGeometryIndex();
+                                [branch]
+                                if (rq_hit)
+                                {
+                                    rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
+                                    rq_geometry = rq.CommittedGeometryIndex();
+                                }
                             }
                             _7720 = rq_hit ? asuint(rq_t) : _4549;
                             _7721 = rq_hit ? 1u : 0u;
@@ -1251,8 +1264,12 @@ void comp_main()
                                         }
                                         rq_hit = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                         rq_t = rq.CommittedRayT();
-                                        rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                        rq_geometry = rq.CommittedGeometryIndex();
+                                        [branch]
+                                        if (rq_hit)
+                                        {
+                                            rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
+                                            rq_geometry = rq.CommittedGeometryIndex();
+                                        }
                                     }
                                     _11444 = rq_hit ? 1u : 0u;
                                     _11445 = rq_hit ? 1u : 0u;
@@ -1408,8 +1425,12 @@ void comp_main()
                                                 }
                                                 rq_hit = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                                 rq_t = rq.CommittedRayT();
-                                                rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                rq_geometry = rq.CommittedGeometryIndex();
+                                                [branch]
+                                                if (rq_hit)
+                                                {
+                                                    rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
+                                                    rq_geometry = rq.CommittedGeometryIndex();
+                                                }
                                             }
                                             _14863 = rq_hit ? asuint(rq_t) : _11690;
                                             _14864 = rq_hit ? 1u : 0u;

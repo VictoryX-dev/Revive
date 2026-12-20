@@ -48,6 +48,10 @@ param(
     [string]$AgilitySdkDir = $env:VICTORYX_AGILITY_SDK,
     # ReVIve's compiled replacement shaders (package.ps1 -ShaderReplaceDir).
     [string]$ShaderReplaceDir = $env:VICTORYX_SHADER_REPLACE,
+    # The Diagnostic package's own (default: -ShaderReplaceDir): a folder the diagnostics build
+    # compiled (rt-counts.txt 'diagnostics'), whose replacements keep the ray-tracing counters
+    # its report reads. A release folder works there too; the report then says it lacks them.
+    [string]$DiagnosticShaderReplaceDir = $env:VICTORYX_SHADER_REPLACE_DIAGNOSTIC,
     # Microsoft's Visual C++ runtime DLLs beside revive-runtime.exe (package.ps1 -WithMsvcRuntime).
     [switch]$WithMsvcRuntime,
     # SDL3's gamepad library beside revive-runtime.exe (package.ps1 -WithSdl).
@@ -240,7 +244,8 @@ foreach ($c in $configs) {
     if ($WithFidelityFx -and $FidelityFxRelease) { $pkg.SdkRelease = $FidelityFxRelease }
     if ($WithAgilitySdk) { $pkg.WithAgilitySdk = $true; $pkg.AgilitySdkDir = $AgilitySdkDir }
     if ($NoBuild) { $pkg.NoBuild = $true }
-    if ($ShaderReplaceDir) { $pkg.ShaderReplaceDir = $ShaderReplaceDir }
+    $shaders = if ($c -eq 'Diagnostic' -and $DiagnosticShaderReplaceDir) { $DiagnosticShaderReplaceDir } else { $ShaderReplaceDir }
+    if ($shaders) { $pkg.ShaderReplaceDir = $shaders }
     if ($WithMsvcRuntime) { $pkg.WithMsvcRuntime = $true }
     if ($WithSdl) { $pkg.WithSdl = $true; $pkg.SdlDir = $SdlDir }
     # Its own process: package.ps1 stops on the first error with 'Stop'.

@@ -72,7 +72,7 @@ mod guarded;
 mod pressure;
 mod simplify;
 mod wide;
-use amd_branches::AmdBranches;
+use amd_branches::{AmdBranches, plain_branches_everywhere};
 use pressure::{CseScope, DescMode, Key, LicmMode, OptConfig, SinkRematMode};
 
 /// Dead-code elimination.
@@ -755,6 +755,7 @@ impl Module {
         let branches = AmdBranches::for_shader(
             crate::emit::host_is_amd(),
             crate::emit::by_hash::current_hash(),
+            plain_branches_everywhere(),
         );
         self.optimise_with_profile_and_branches(passes, profile, branches);
     }
@@ -807,7 +808,7 @@ impl Module {
                     changed |= self.narrow_guarded_selects();
                     changed |= self.retype_float_phis();
                     changed |= self.prune();
-                    if branches == AmdBranches::Classifier {
+                    if branches == AmdBranches::Plain {
                         changed |= self.branch_on_plain_conditions();
                     }
                     changed |= self.fold_uniform_wave_reads();
@@ -825,6 +826,16 @@ impl Module {
                     break;
                 }
             }
+        }
+        if passes & (FOLD | DEAD) == (FOLD | DEAD)
+            && !self.blocks.is_empty()
+            && !self.pixel_stage
+            && simplify::exec_cleanup()
+            && self.fold_exec_masks().any()
+        {
+            // (a vote answered by a constant leaves a branch on it)
+            self.prune();
+            self.merge_linear_blocks();
         }
         if passes & FOLD != 0 && !self.blocks.is_empty() && self.fuse_same_cond_diamonds() {
             self.merge_linear_blocks();
@@ -913,6 +924,9 @@ impl Module {
                 self.drop_dead();
                 self.narrow_raw_loads();
             }
+        }
+        if passes & FOLD != 0 {
+            self.plain_branches_late(branches, plain_branches_everywhere());
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -1124,6 +1138,139 @@ impl Module {
     /// Per function: what a call of it does.
     pub(super) fn effects(&self) -> Vec<Effect> {
         self.funcs.iter().map(effect).collect()
+    }
+
+    /// `VICTORYX_EXEC_CLEANUP` once more after [`Self::guard_material_work`]: the wave
+    /// skips it makes are nested guards whose votes their way in already answers, and no
+    /// clean-up round runs after it. Compute stages only ([`Self::fold_exec_masks`]).
+    pub(crate) fn exec_cleanup_after_guards(&mut self) {
+        if self.pixel_stage || self.blocks.is_empty() || !simplify::exec_cleanup() {
+            return;
+        }
+        if self.fold_exec_masks().any() {
+            self.prune();
+            self.merge_linear_blocks();
+            self.drop_dead();
+        }
+    }
+
+    /// What [`Self::fold_exec_masks`] would fold in this module as it stands, changing
+    /// nothing (the translate tool's census, whatever `VICTORYX_EXEC_CLEANUP` says).
+    pub(crate) fn exec_fold_candidates(&self) -> simplify::ExecFolds {
+        if self.pixel_stage {
+            return simplify::ExecFolds::default();
+        }
+        self.exec_folds().0
+    }
+
+    /// Census: the `discard` calls outside block `b` (a pixel program's watchdog exit).
+    pub(crate) fn discards_outside(&self, b: usize) -> usize {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != b)
+            .flat_map(|(_, block)| &block.body)
+            .filter(|&&id| self.call_args(V::Inst(id), "dx.op.discard").is_some())
+            .count()
+    }
+
+    /// Census: the `waveReadLaneAt` calls whose lane is one of the reader's own quad: the
+    /// quad's first lane, `waveGetLaneIndex() & m` with `m` one of `~3`, `60` or `28` (the
+    /// quad within a wave of any width, of 64, of 32), alone or with a constant lane `k`
+    /// below 4 added or or-ed in (the forms skuza-oss/vodka's `quad_lane_pattern` folds).
+    pub(crate) fn quad_lane_reads(&self) -> usize {
+        let k_of = |v: V| self.int_k(v).map(|(_, k)| k as u32);
+        let quad_base = |v: V| {
+            matches!(self.op_of(v), Some(&Op::Bin(Bin::And, x, m, _))
+                if k_of(m).is_some_and(|m| m == !3u32 || m == 60 || m == 28)
+                    && self.call_args(x, "dx.op.waveGetLaneIndex").is_some())
+        };
+        let in_quad = |lane: V| {
+            quad_base(lane)
+                || matches!(self.op_of(lane), Some(&Op::Bin(Bin::Or | Bin::Add, a, b, _))
+                    if (quad_base(a) && k_of(b).is_some_and(|k| k < 4))
+                        || (quad_base(b) && k_of(a).is_some_and(|k| k < 4)))
+        };
+        let mut n = 0;
+        for block in &self.blocks {
+            for &id in &block.body {
+                let &Op::Call(f, ref args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                if self.funcs[f as usize].name.starts_with("dx.op.waveReadLaneAt")
+                    && args.get(2).is_some_and(|&lane| in_quad(lane))
+                {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Tests: the reached calls of a `dx.op` whose opcode is in `ops`, each with whether it
+    /// runs only behind the taken edge of a branch on `dx.op` `status_op`'s result `== k`:
+    /// some block that dominates the call has that branch's block as its only way in, and
+    /// is that branch's true side. (A call outside every such block could run where the
+    /// test failed.)
+    #[cfg(test)]
+    pub(crate) fn calls_behind_test(&self, ops: &[u32], status_op: u32, k: u64) -> Vec<(u32, bool)> {
+        let tree = self.dominator_tree();
+        let opcode = |v: V| -> Option<u32> {
+            let V::Inst(i) = v else { return None };
+            let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+            if !self.funcs[*f as usize].name.starts_with("dx.op.") {
+                return None;
+            }
+            self.int_k(*args.first()?).map(|(_, op)| op as u32)
+        };
+        let is_test = |c: V| {
+            let V::Inst(i) = c else { return false };
+            let Op::Cmp(pred::EQ, a, b) = self.insts[i as usize].op else { return false };
+            (opcode(a) == Some(status_op) && self.int_k(b).map(|x| x.1) == Some(k))
+                || (opcode(b) == Some(status_op) && self.int_k(a).map(|x| x.1) == Some(k))
+        };
+        let behind = |mut b: usize| loop {
+            if let [p] = tree.preds[b][..]
+                && let Some(Term::CondBr(c, yes, no)) = self.blocks[p].term
+                && yes == b
+                && no != b
+                && is_test(c)
+            {
+                return true;
+            }
+            if b == 0 {
+                return false;
+            }
+            b = tree.idom[b];
+        };
+        let mut out = Vec::new();
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                if let Some(op) = opcode(V::Inst(i)).filter(|op| ops.contains(op)) {
+                    out.push((op, behind(b)));
+                }
+            }
+        }
+        out
+    }
+
+    /// Tests: a phi's incoming (value, block) pairs; `None` for any other value.
+    #[cfg(test)]
+    pub(crate) fn phi_incoming(&self, v: V) -> Option<Vec<(V, usize)>> {
+        let V::Inst(i) = v else { return None };
+        let Op::Phi(incoming) = &self.insts[i as usize].op else { return None };
+        Some(incoming.clone())
+    }
+
+    /// Tests: the opcode of a call to a `dx.op`; `None` for any other value.
+    #[cfg(test)]
+    pub(crate) fn dx_opcode(&self, v: V) -> Option<u32> {
+        let V::Inst(i) = v else { return None };
+        let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+        if !self.funcs[*f as usize].name.starts_with("dx.op.") {
+            return None;
+        }
+        self.int_k(*args.first()?).map(|(_, op)| op as u32)
     }
 
     /// The blocks reached from the entry.
@@ -7231,7 +7378,7 @@ mod wave_and_f16_tests {
         m.call(bf, f_side, vec![c2]);
         m.terminate(bf, Term::Ret);
 
-        m.optimise_with_branches(ALL, AmdBranches::Classifier);
+        m.optimise_with_branches(ALL, AmdBranches::Plain);
         assert!(
             matches!(m.blocks[entry].term, Some(Term::CondBr(c, t, f)) if c == cond && t == bf && f == bt),
             "expected flipped CondBr(cond, bf, bt), got {:?}",

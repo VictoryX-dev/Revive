@@ -2973,6 +2973,45 @@ fn mesh_wave_size_for(asked: bool, rdna4: bool, console_wave64: bool) -> Option<
     (asked && rdna4 && !console_wave64).then_some(32)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: override [`cs_wave32_asked`] on this thread (`None`: as set).
+    pub(crate) static TEST_CS_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `VICTORYX_CS_WAVE32` is `1` (also `on`, `true` or `yes`): compute programs that need
+/// no particular wave size declare waves of 32 on an AMD card ([`undeclared_cs_wave`]). Off when
+/// unset. Part of the shader cache's key (`crate::SWITCHES`).
+pub fn cs_wave32_asked() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CS_WAVE32.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var_os("VICTORYX_CS_WAVE32").is_some_and(|v| {
+            matches!(
+                v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        })
+    })
+}
+
+/// The wave size a compute program declares when nothing in it asks for one (no other lane
+/// read, no LDS shared inside one console wave, no lone first-lane read): none, as before,
+/// unless [`cs_wave32_asked`] on an AMD card, where a program with no LDS, or one the console
+/// ran in waves of 32, declares 32. Such a program computes the same at any width, so this is
+/// a matter of speed only: AMD's compiler gives an undeclared compute shader waves of 64, and
+/// waves of 32 can issue two VALU operations at once (`v_dual_*`) and hold more waves per SIMD
+/// on RDNA 3 and 4. A console wave64 program with LDS stays undeclared: the console compiler
+/// may leave out barriers between LDS accesses within one of its waves, which waves of 64
+/// still keep together. Not on NVIDIA, whose waves are 32 anyway.
+/// Ported from larp-more-better/larp-more-better 309fb14 (R10 `fd58300`, GPL-3.0-or-later).
+fn undeclared_cs_wave(asked: bool, amd: bool, lds_dwords: u32, console_wave64: bool) -> Option<u32> {
+    (asked && amd && (lds_dwords == 0 || !console_wave64)).then_some(32)
+}
+
 /// Whether the AMD repeated-test fold (`bitcode::opt` `Module::thread`, an
 /// RDNA 3/3.5 driver miscompile workaround) is enabled: on by default on AMD
 /// GPUs, off on NVIDIA; `VICTORYX_REPEATED_TESTS=0|1` overrides.
@@ -4143,6 +4182,13 @@ impl<'a> Lower<'a> {
                 });
             if console_lanes || one_wave && s.lds_dwords > 0 || needs_first_lane_wave {
                 s.wave_size = Some(wave);
+            } else if let Some(size) = undeclared_cs_wave(
+                cs_wave32_asked() && !LANE_PAIRS.get(),
+                host_is_amd(),
+                s.lds_dwords,
+                x.native.wave64,
+            ) {
+                s.wave_size = Some(size);
             }
         }
         let mut no_barrier = HashSet::default();
@@ -20236,6 +20282,91 @@ pub(super) mod int_image_load_tests {
             );
             assert_eq!(range, expected, "host_wave32={host_wave32}");
         }
+    }
+
+    #[test]
+    fn undeclared_compute_waves_are_32_on_amd_only_when_asked() {
+        use super::undeclared_cs_wave as size;
+        // (asked, amd, lds dwords, console wave64)
+        assert_eq!(size(false, true, 0, true), None, "off unless asked");
+        assert_eq!(size(true, false, 0, true), None, "AMD only");
+        assert_eq!(size(true, true, 0, true), Some(32), "no LDS");
+        assert_eq!(size(true, true, 64, false), Some(32), "the console's own waves of 32");
+        assert_eq!(size(true, true, 64, true), None, "LDS a console wave of 64 may share");
+        assert!(crate::SWITCHES.contains(&"VICTORYX_CS_WAVE32"));
+    }
+
+    #[test]
+    fn a_compute_program_that_reads_no_other_lane_declares_32_on_amd_when_asked() {
+        use crate::dxbc::{Container, FourCC};
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.push(vop1(0x001, 1, 256)); // v_mov_b32 v1, v0
+        words.extend_from_slice(&buffer_store_dword(1, 8, 0));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 10,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let range = |asked: bool| {
+            let was = (
+                super::TEST_HOST_WAVE32.replace(Some(false)),
+                super::TEST_HOST_AMD.replace(Some(true)),
+                super::TEST_CS_WAVE32.replace(Some(asked)),
+            );
+            let res = (|| {
+                let p = ir::build(&native.code, native.wave64, native.vgprs)?;
+                let st = structure::structure(&p)?;
+                let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+                let stage_io = io::raise(&p, &native)?;
+                super::lower(&super::Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &stage_io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+            })();
+            super::TEST_HOST_WAVE32.set(was.0);
+            super::TEST_HOST_AMD.set(was.1);
+            super::TEST_CS_WAVE32.set(was.2);
+            let lowered = res.expect("lowers");
+            let psv = Container::parse(&lowered.dxil).expect("DXBC").part(FourCC::PSV0).expect("PSV0").data;
+            (
+                u32::from_le_bytes(psv[20..24].try_into().unwrap()),
+                u32::from_le_bytes(psv[24..28].try_into().unwrap()),
+            )
+        };
+        assert_eq!(range(true), (32, 32));
+        assert_ne!(range(false), (32, 32), "undeclared, as before");
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {

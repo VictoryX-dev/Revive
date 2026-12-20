@@ -118,6 +118,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/shader/nonuniform.rs"),
+        include_str!("emit/shader/census.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
@@ -195,4 +196,9 @@ pub const SWITCHES: &[&str] = &[
     "VICTORYX_WATER_TAPS",
     "VICTORYX_WAVE_FAST_SKIP",
     "VICTORYX_WAVE_UNIFORM_OPT",
+    // batch B2
+    "VICTORYX_RQ_GUARD",
+    "VICTORYX_AMD_PLAIN_BRANCHES",
+    "VICTORYX_EXEC_CLEANUP",
+    "VICTORYX_CS_WAVE32",
 ];

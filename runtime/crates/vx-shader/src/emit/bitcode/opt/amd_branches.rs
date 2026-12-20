@@ -1,31 +1,61 @@
-//! Driver workarounds for two specific Radeon programs.
-//! Adapted from `skuza-oss/vodka` / `VGLALALA/vodka-rdna` (GPL-3.0-or-later).
-//! Keep other programs and WARP on their usual control flow, including
-//! divergent-loop handle lifetimes.
+//! Radeon driver branch workarounds: branches on plain (not negated)
+//! conditions in every AMD program, and one fold for a skinning program.
+//! Adapted from `skuza-oss/vodka` / `VGLALALA/vodka-rdna` (GPL-3.0-or-later);
+//! the rewrite for every AMD program from `skuza-oss/vodka` 6c80430 and
+//! b58628c (silverspell03's #3969). WARP and other vendors keep their usual
+//! control flow, including divergent-loop handle lifetimes.
 
 use super::{Module, Op, Term, V, pred};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum AmdBranches {
     Off,
-    Classifier,
+    /// [`Module::branch_on_plain_conditions`].
+    Plain,
     Skinning,
 }
 
+/// The shadow classifier, the program the plain-branch rewrite was first made for.
+const CLASSIFIER: u64 = 0x9991e29feaa26e3e;
+/// The skinning program of [`Module::fold_ped_search`].
+const SKINNING: u64 = 0xdd24ff46af3ae6ee;
+
 impl AmdBranches {
-    pub(super) fn for_shader(amd: bool, hash: u64) -> Self {
+    /// The workaround for program `hash` on an AMD host (`amd`) or another; `everywhere`
+    /// is [`plain_branches_everywhere`] (false: only the classifier branches on plain
+    /// conditions, as before).
+    pub(super) fn for_shader(amd: bool, hash: u64, everywhere: bool) -> Self {
         match (amd, hash) {
-            (true, 0x9991e29feaa26e3e) => Self::Classifier,
-            (true, 0xdd24ff46af3ae6ee) => Self::Skinning,
+            (true, SKINNING) => Self::Skinning,
+            (true, CLASSIFIER) => Self::Plain,
+            (true, _) if everywhere => Self::Plain,
             _ => Self::Off,
         }
     }
 }
 
+/// Whether `VICTORYX_AMD_PLAIN_BRANCHES` is `all` (the default) rather than
+/// `classifier`: every AMD program branches on plain conditions, not only the shadow
+/// classifier. AMD's RDNA compiler (`amdxc64.dll`) was seen taking the wrong side of
+/// `br i1 (xor i1 c, true)` in the classifier (lost direct light) and in the terrain
+/// tessellation's chunk-evaluation compute programs (black terrain, stretched ground;
+/// VODKA #3969). Exchanging the branch's two destinations instead of negating its
+/// condition is the same program, so no picture changes but where the driver erred;
+/// VODKA found 9 of 25,904 AMD translations change. Part of the shader cache's key
+/// (`crate::SWITCHES`). `classifier` gives the old scope, for comparison.
+pub(crate) fn plain_branches_everywhere() -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| {
+        !std::env::var_os("VICTORYX_AMD_PLAIN_BRANCHES")
+            .is_some_and(|v| v.to_string_lossy().trim().eq_ignore_ascii_case("classifier"))
+    })
+}
+
 impl Module {
     /// The shadow classifier (`9991e29feaa26e3e`) loses direct light on AMD
-    /// drivers when a branch consumes `xor i1 c, true`. Keep the edges and phi
-    /// predecessors identical by exchanging the destinations once per negation.
+    /// drivers when a branch consumes `xor i1 c, true` (and so do other programs,
+    /// [`plain_branches_everywhere`]). Keep the edges and phi predecessors
+    /// identical by exchanging the destinations once per negation.
     pub(super) fn branch_on_plain_conditions(&mut self) -> bool {
         let mut changed = false;
         for b in 0..self.blocks.len() {
@@ -35,7 +65,11 @@ impl Module {
             if t == f {
                 continue;
             }
-            while let Some(inner) = self.bool_not(c) {
+            // At most 64 negations a branch: an unreachable block can define a value
+            // through itself (`x = xor x, true`), and an unbounded walk would never end,
+            // stalling the translation (a first-draw freeze) instead of finishing it.
+            for _ in 0..64 {
+                let Some(inner) = self.bool_not(c) else { break };
                 c = inner;
                 std::mem::swap(&mut t, &mut f);
                 changed = true;
@@ -43,6 +77,16 @@ impl Module {
             self.blocks[b].term = Some(Term::CondBr(c, t, f));
         }
         changed
+    }
+
+    /// After the main rounds: fusing diamonds and the late merges can leave a branch on a
+    /// fresh negation, so the rewrite runs once more, before dead code goes (which then
+    /// drops the `xor`). Only with [`plain_branches_everywhere`], so `classifier` keeps the
+    /// old emission.
+    pub(super) fn plain_branches_late(&mut self, branches: AmdBranches, everywhere: bool) {
+        if branches == AmdBranches::Plain && everywhere {
+            self.branch_on_plain_conditions();
+        }
     }
 
     /// RDNA 3/4 can take the wrong side of a repeated count test after a
@@ -198,7 +242,7 @@ mod tests {
         let (mut m, blocks) = searches(second_on_same_test);
         m.optimise_with_branches(
             FOLD | FACTS,
-            AmdBranches::for_shader(amd, 0xdd24ff46af3ae6ee),
+            AmdBranches::for_shader(amd, 0xdd24ff46af3ae6ee, true),
         );
         (m, blocks)
     }
@@ -254,15 +298,68 @@ mod tests {
 
     #[test]
     fn workarounds_are_scoped_to_the_vendor_and_program() {
-        use AmdBranches::{Classifier, Off, Skinning};
-        for (hash, expected) in [
-            (0x9991e29feaa26e3e, Classifier),
-            (0xdd24ff46af3ae6ee, Skinning),
-            (0x67353810417f6c19, Off),
-            (0, Off),
+        use AmdBranches::{Off, Plain, Skinning};
+        // (hash, with VICTORYX_AMD_PLAIN_BRANCHES=all, with =classifier)
+        for (hash, all, classifier) in [
+            (0x9991e29feaa26e3e, Plain, Plain),
+            (0xdd24ff46af3ae6ee, Skinning, Skinning),
+            (0x67353810417f6c19, Plain, Off),
+            (0, Plain, Off),
         ] {
-            assert_eq!(AmdBranches::for_shader(true, hash), expected);
-            assert_eq!(AmdBranches::for_shader(false, hash), Off);
+            assert_eq!(AmdBranches::for_shader(true, hash, true), all);
+            assert_eq!(AmdBranches::for_shader(true, hash, false), classifier);
+            assert_eq!(AmdBranches::for_shader(false, hash, true), Off);
+            assert_eq!(AmdBranches::for_shader(false, hash, false), Off);
+        }
+    }
+
+    #[test]
+    fn the_amd_branch_scope_keys_the_shader_cache() {
+        assert!(crate::SWITCHES.contains(&"VICTORYX_AMD_PLAIN_BRANCHES"));
+    }
+
+    /// A branch on 65 negations of a condition (as a value defined through itself in an
+    /// unreachable block would give without end): one pass strips 64, the next the last.
+    #[test]
+    fn the_plain_branch_walk_stops_after_64_negations() {
+        let (mut m, _) = searches(true);
+        let Some(Term::CondBr(c, t, f)) = m.term(0) else { unreachable!() };
+        let yes = m.bool(true);
+        let first = m.bin(0, Bin::Xor, c, yes);
+        let outer = (0..64).fold(first, |v, _| m.bin(0, Bin::Xor, v, yes));
+        m.blocks[0].term = Some(Term::CondBr(outer, t, f));
+        assert!(m.branch_on_plain_conditions());
+        // 64 exchanges leave the destinations as they were, on the innermost negation
+        assert!(matches!(m.term(0), Some(Term::CondBr(v, a, b)) if (v, a, b) == (first, t, f)));
+        assert!(m.branch_on_plain_conditions());
+        assert!(matches!(m.term(0), Some(Term::CondBr(v, a, b)) if (v, a, b) == (c, f, t)));
+        assert!(!m.branch_on_plain_conditions());
+    }
+
+    /// A negation a late merge leaves is undone by the late pass for every AMD program
+    /// with `all`, and left alone otherwise (old emission).
+    #[test]
+    fn the_late_pass_undoes_a_late_negation_only_when_asked() {
+        for (mode, everywhere, undone) in [
+            (AmdBranches::Plain, true, true),
+            (AmdBranches::Plain, false, false),
+            (AmdBranches::Off, true, false),
+            (AmdBranches::Skinning, true, false),
+        ] {
+            let (mut m, _) = searches(true);
+            let Some(Term::CondBr(c, t, f)) = m.term(0) else { unreachable!() };
+            let yes = m.bool(true);
+            let not = m.bin(0, Bin::Xor, c, yes);
+            m.blocks[0].term = Some(Term::CondBr(not, t, f));
+            m.plain_branches_late(mode, everywhere);
+            let expected = if undone { (c, f, t) } else { (not, t, f) };
+            assert!(
+                matches!(m.term(0), Some(Term::CondBr(v, a, b)) if (v, a, b) == expected),
+                "{mode:?} everywhere={everywhere}"
+            );
+            m.drop_dead();
+            let V::Inst(id) = not else { unreachable!() };
+            assert_eq!(m.blocks[0].body.contains(&id), !undone, "{mode:?} everywhere={everywhere}: the xor");
         }
     }
 

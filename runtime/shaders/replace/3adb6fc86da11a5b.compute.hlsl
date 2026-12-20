@@ -1,5 +1,10 @@
 // 3adb6fc86da11a5b, compute: ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning.
 //
+// The committed hit's front face, barycentrics and instance, geometry and primitive getters are read only
+// behind a `[branch] if` on CommittedStatus() == COMMITTED_TRIANGLE_HIT, 0 or false on a miss: DXR leaves them
+// undefined there, and on RDNA 4 such a read can run past the structure's records and hang the card. After
+// skuza-oss/vodka d6710c4 (GPL-3.0-or-later).
+//
 // The layer's translation of the console program with its walks left in, turned into HLSL
 // (dxil-spirv, then SPIRV-Cross) with its bindings restored as the
 // translation makes them (README "Bindings"): heap views through ResourceDescriptorHeap at the slots the
@@ -877,12 +882,20 @@ void comp_main()
                                         {
                                             _q1_hit = _q1.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                             _q1_t = _q1.CommittedRayT();
-                                            _q1_front = _q1.CommittedTriangleFrontFace();
-                                            _q1_bary = _q1.CommittedTriangleBarycentrics();
-                                            _q1_contribution = _q1_hit ? _q1.CommittedInstanceContributionToHitGroupIndex() : 0u;
-                                            _q1_instance_index = _q1_hit ? _q1.CommittedInstanceIndex() : 0u;
-                                            _q1_geometry = _q1_hit ? (_q1.CommittedGeometryIndex() << 8u) : 0u;
-                                            _q1_primitive = _q1_hit ? _q1.CommittedPrimitiveIndex() : 0u;
+                                            _q1_contribution = 0u;
+                                            _q1_instance_index = 0u;
+                                            _q1_geometry = 0u;
+                                            _q1_primitive = 0u;
+                                            [branch]
+                                            if (_q1_hit)
+                                            {
+                                                _q1_front = _q1.CommittedTriangleFrontFace();
+                                                _q1_bary = _q1.CommittedTriangleBarycentrics();
+                                                _q1_contribution = _q1.CommittedInstanceContributionToHitGroupIndex();
+                                                _q1_instance_index = _q1.CommittedInstanceIndex();
+                                                _q1_geometry = (_q1.CommittedGeometryIndex() << 8u);
+                                                _q1_primitive = _q1.CommittedPrimitiveIndex();
+                                            }
                                         }
                                         _4505 = _2730;
                                         _4506 = _q1_count;

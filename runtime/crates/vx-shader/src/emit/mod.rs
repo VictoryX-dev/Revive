@@ -1032,6 +1032,19 @@ pub fn live_quads_lowered() -> [u32; 2] {
     lower::take_live_quads()
 }
 
+pub use shader::census::Census;
+
+/// Turns the translate tool's census on for every translation from now on ([`Census`]);
+/// what is emitted does not change.
+pub fn set_census(on: bool) {
+    shader::census::set_wanted(on);
+}
+
+/// The census of the last emission on this thread ([`emit`]) since the last call.
+pub fn take_census() -> Census {
+    shader::census::take()
+}
+
 /// The kills of `container`'s pixel program whose killed lanes go on with their quad
 /// ([`structure::live_quad_sources`]): mask operations whose result an `s_wqm` reads and whose
 /// SCC a branch reads. Zero for any other program, and for one that does not build.
