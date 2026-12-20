@@ -2287,8 +2287,10 @@ const P11_FIX_TARGET_CHECKS: [ByteCheck; 5] = [
         rva: P11_TRACK_REQUEST,
         expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
     },
-    // The title's own request on Part A, 0x1259248..0x1259295, whose
-    // arguments `p11_track_scene_uav` repeats on Part B: rdi = gctx,
+    // The title's own request later in Part B's range (0x1259248..0x1259295,
+    // between the 0x6d marker at 0x12590ba and the cleanup at 0x1259370),
+    // used only as the template whose arguments `p11_track_scene_uav`
+    // repeats at the start of Part B: rdi = gctx,
     // view = getter(), tex = [view + 8], skip unless ([tex + 0x12] - 1) as u16
     // is below the limit, range = 6 bytes at view + 0x12, byte
     // [gctx + 0x121a4] = 1, track(gctx, 1, tex, &range, 0x105).
@@ -4353,12 +4355,15 @@ static P11_EXACT: AtomicBool = AtomicBool::new(false);
 /// The title's tracker at 0x4dbce00: (gctx, write, texture, range, code).
 type TrackRequest = extern "system" fn(usize, u8, usize, *const u8, u16);
 
-/// Repeats on Part B the scene colour UAV request the title makes at
-/// 0x1259248, which the split leaves on Part A's list: the sky dispatch at
-/// 0x1185f13 on B writes scene colour without tracking it itself, so B's
-/// list did not know the texture was written as a UAV, and the list fixup
-/// could put the later UAV-to-render-target transition ahead of the sky,
-/// which can then flicker. Same arguments, same skips as the title's.
+/// Requests the scene colour UAV at the start of Part B. The sky dispatch at
+/// 0x1185f13 on B writes scene colour without tracking it itself, and the
+/// UAV request that precedes it (0x93d998) lands on Part A's list once the
+/// phase is split, so B's list did not know the texture was written as a
+/// UAV and the list fixup could put the later UAV-to-render-target
+/// transition ahead of the sky, which can then flicker. The request
+/// repeated here is the one the title itself makes later in B's own range
+/// (0x1259248, after the 0x6d marker at 0x12590ba), with the same
+/// arguments and the same skips.
 ///
 /// Ported from skuza-oss/vodka f202b48 (GPL-3.0-or-later; after iPixzl's #3186).
 ///
