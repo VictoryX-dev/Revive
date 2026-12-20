@@ -53,6 +53,7 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `VICTORYX_RT` | `0` turns host ray tracing off |
 | `VICTORYX_PRESENT_QUEUE` | `0` puts swap-chain presents back on the graphics queue instead of the dedicated high-priority present queue (on by default) |
 | `VICTORYX_DEFER_UPSCALER_RESET` | `auto` (default) makes F10 upscaler and upscaler-mode changes take effect at the next start on AMD GPUs (hang guard against `0x887A0006` at the frame reset), `1` on every GPU; `0` takes them live, at the title's frame reset, as before |
+| `VICTORYX_SEND_AS_PREPARED_MAX_INFLIGHT` | On (`2`) by default: a large submission is sent whole instead of in early groups while two or more submissions are still on the card; `0` splits at any queue depth, as before |
 | `VICTORYX_BENCH`, `VICTORYX_BENCH_COORDS` | The automated benchmark harness and its bookmark recorder ([BENCHMARKING.md](BENCHMARKING.md)) |
 | `VICTORYX_LOG` | Tracing filter for the log (capped at info in release builds) |
 | `VICTORYX_PIPE_RELAY` | On by default: stdout and stderr that are pipes (the launcher's) go through a pipe of the runtime's own, so the game keeps running when the launcher is closed; `0` writes to the launcher's pipes directly |
