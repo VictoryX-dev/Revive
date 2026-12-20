@@ -218,6 +218,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Where the vehicle pool's per-object update and the title lock's acquire lie in the title
     (`vehicle_pool.rs`), named in title-thread samples and crash reports.
   - The once-a-minute count of the draw-record pool's fill (`at_pool.rs`), warned from 90 %.
+  - The watch on the title's constant heap's free units (`constant_heap.rs`, its watch alone), as
+    `VICTORYX_CONSTANT_HEAP_WATCH`.
 
 ## Projects larp builds on (as larp credits them)
 

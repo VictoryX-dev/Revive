@@ -228,6 +228,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_SR_DESTROY_GUARD",
     "VICTORYX_JOBPOOL_SCALE",
     "VICTORYX_RECSET_GUARD",
+    "VICTORYX_CONSTANT_HEAP_WATCH",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
