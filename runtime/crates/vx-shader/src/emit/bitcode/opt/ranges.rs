@@ -44,6 +44,7 @@ impl Module {
         self.range_scope.set(was);
         if !was {
             *self.range_preds.borrow_mut() = None;
+            self.range_memo.borrow_mut().clear();
         }
         r
     }
@@ -443,6 +444,30 @@ mod tests {
         // Without the switch the scope changes nothing.
         m.set_exact_ranges(false);
         assert_eq!(exact(&m, rec), 0xffff_ffff);
+    }
+
+    /// Inside the scope each `(value, bits, depth)` is bounded once: a tree of `or`/`xor`
+    /// whose sides share a node (each level bounds both sides twice, smeared and as a sum)
+    /// gives the same bound as level by level, and the memory goes with the scope.
+    #[test]
+    fn shared_or_trees_are_bounded_once_inside_the_scope() {
+        let (mut m, b, x) = kit();
+        let k255 = m.i32(255);
+        let mut v = m.bin(b, Bin::And, x, k255);
+        // Seven levels: the `and` is bounded one above the depth limit.
+        for level in 0..7 {
+            v = m.bin(b, if level % 2 == 0 { Bin::Or } else { Bin::Xor }, v, v);
+        }
+        assert_eq!(exact(&m, v), 0xff);
+        assert!(m.range_memo.borrow().is_empty(), "cleared with the scope");
+        assert_eq!(m.unsigned_max(v, 32, 8), 0xff, "outside the scope: smeared, as before");
+        assert!(m.range_memo.borrow().is_empty(), "not kept outside the scope");
+        // Nested scopes share the memory until the outer one ends.
+        m.with_exact_ranges(|| {
+            assert_eq!(exact(&m, v), 0xff);
+            assert!(!m.range_memo.borrow().is_empty());
+        });
+        assert!(m.range_memo.borrow().is_empty());
     }
 
     /// A lane read is bounded as its operand; `countbits` by 32; `firstbitlo` only of a value

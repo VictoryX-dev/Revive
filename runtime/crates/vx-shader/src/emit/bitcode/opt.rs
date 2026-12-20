@@ -2923,6 +2923,25 @@ impl Module {
         if depth == 0 {
             return full;
         }
+        if !self.exact_ranges_now() {
+            return self.unsigned_max_of(v, i, bits, depth);
+        }
+        // Inside the exact range scope the bound is a pure function of `(v, bits, depth)` (the
+        // module does not change there): remember it, so `or`/`xor` (bounded twice, smeared
+        // and as a sum) and a phi whose induction bound fails (its entering values bounded
+        // again) do not walk the same tree again at every level.
+        let key = (v, bits, depth);
+        if let Some(&max) = self.range_memo.borrow().get(&key) {
+            return max;
+        }
+        let max = self.unsigned_max_of(v, i, bits, depth);
+        self.range_memo.borrow_mut().insert(key, max);
+        max
+    }
+
+    /// [`Self::unsigned_max`] of instruction `v` (`Inst(i)`), `depth` above 0.
+    fn unsigned_max_of(&self, v: V, i: u32, bits: u32, depth: u32) -> u64 {
+        let full = mask(bits);
         let bound = |x| self.unsigned_max(x, bits, depth - 1);
         let constant = |x| self.int_k(x).map(|(_, k)| k);
         let op = &self.insts[i as usize].op;

@@ -258,6 +258,9 @@ pub(crate) struct Module {
     /// The predecessors of each block, made on the first need inside
     /// [`Module::with_exact_ranges`] (no pass changes the blocks' edges inside it).
     range_preds: std::cell::RefCell<Option<Vec<Vec<usize>>>>,
+    /// [`Module::unsigned_max`] by `(value, bits, depth)` inside [`Module::with_exact_ranges`]
+    /// (cleared when the scope ends).
+    range_memo: std::cell::RefCell<FxHashMap<(V, u32, u32), u64>>,
     /// Keep `dx.op.waveReadLaneFirst` calls intact on AMD pixel shaders even when
     /// `wave_uniform` proves every lane holds the same value (ported from
     /// `iceboerg00/larp-amd` `9fc9808c`, GPL-3.0-or-later).

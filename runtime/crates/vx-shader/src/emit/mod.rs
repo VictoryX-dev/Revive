@@ -447,10 +447,10 @@ pub fn pinned_heap_pick_slot(base: u32, props: (u32, u32)) -> u32 {
     base + (kind << 12) + (props.1 & 0xfff)
 }
 
-/// `VICTORYX_EXACT_OPT`'s value: on unless it says `0`, `off` or `false`. An unreadable value
-/// keeps the default rather than turning rewrites off by accident.
+/// `VICTORYX_EXACT_OPT`'s value: on unless it says `0`, `off`, `false` or `no` (any case).
+/// An unreadable value keeps the default rather than turning rewrites off by accident.
 fn parse_exact_opt(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// `VICTORYX_SHADER_OPT`'s explicit bitmask, if set and parseable.
@@ -2346,7 +2346,7 @@ mod exact_opt_tests {
         for on in [None, Some(""), Some("1"), Some(" 1 "), Some("on"), Some("yes"), Some("2")] {
             assert!(parse_exact_opt(on), "{on:?}");
         }
-        for off in [Some("0"), Some(" 0\n"), Some("off"), Some("OFF"), Some("false")] {
+        for off in [Some("0"), Some(" 0\n"), Some("off"), Some("OFF"), Some("false"), Some("No")] {
             assert!(!parse_exact_opt(off), "{off:?}");
         }
     }
