@@ -10034,8 +10034,21 @@ impl State {
             }
             _ => 0,
         };
+        // Diagnostics: the parts a record is checked against
+        // (`crate::indirect::record_check`): 1 for one executed as made by
+        // its count's bound or left whole by `VICTORYX_SMART_SPLIT`, and
+        // `split_n` for one that switch trims below every part, where the
+        // clamp still writes the parts left out and a record past
+        // `split_n` parts would lose its last groups unseen. Not for one in
+        // every part (the clamp's own limit, as before).
         #[cfg(feature = "diagnostics")]
-        let elided = based.is_some() && exempt.is_none() && !native_large_1d && split_n == 0;
+        let check_parts = if exempt.is_some() {
+            Some(1)
+        } else if based.is_some() && !native_large_1d && split_n < crate::indirect::SPLIT {
+            Some(split_n.max(1))
+        } else {
+            None
+        };
         let parts = based
             .filter(|_| split_n > 0)
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
@@ -10072,13 +10085,14 @@ impl State {
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
             // Diagnostics: whether a record executed as made by its count's
-            // bound asks more than the host runs; also one left whole by
-            // `VICTORYX_SMART_SPLIT`, whose bound is the render size.
+            // bound asks more than the host runs; also one left whole or
+            // trimmed by `VICTORYX_SMART_SPLIT`, whose bound is the render
+            // size. The title's record is read, not the clamp's parts.
             #[cfg(feature = "diagnostics")]
-            let checked = (exempt.is_some() || elided) && {
+            let checked = check_parts.is_some_and(|n| {
                 let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
-                crate::indirect::record_check(list, (&bounded, at), tag.unwrap_or(u32::MAX))
-            };
+                crate::indirect::record_check(list, (&args.buffer, offset), n, tag.unwrap_or(u32::MAX))
+            });
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
             // (A clamp or a check bound its own compute pipeline and root.)
@@ -10235,12 +10249,25 @@ fn split_report(frames: f64) {
     let asked = &crate::indirect::EXEMPT_ASKED;
     let [over, largest, tag] = [0, 1, 2].map(|i| asked[i].swap(0, Ordering::Relaxed));
     tracing::debug!(
-        "  indirect records executed as made that asked more than 65,535 groups in a dimension (must be 0; a \
-         program that does belongs in indirect.rs OVER): {:.1} per frame; the most groups in x one asked: \
-         {largest}; a program one of them was of: {}",
+        "  indirect records executed as made, or in fewer parts by VICTORYX_SMART_SPLIT, that asked more groups \
+         than the host runs of them (must be 0; a program that does belongs in indirect.rs OVER, or its OverKind \
+         is too small): {:.1} per frame; the most groups in x one asked: {largest}; a program one of them was of: \
+         {}",
         over as f64 / frames,
         if over == 0 { "none".to_owned() } else { format!("{tag:08x}") },
     );
+    // The render-size bound of `VICTORYX_SMART_SPLIT` is what the arm's
+    // capture compare relies on; one record past it loses groups, so say
+    // it at warn level once, with the size the bound was taken from.
+    let (smart, width, height) = crate::indirect::split_bound();
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if over != 0 && smart && !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            "indirect: a record asked more groups than its parts run (program {tag:08x}..., {largest} groups in x) \
+             with VICTORYX_SMART_SPLIT=1 at a largest render size of {width}x{height}; the split bound is wrong \
+             for it, run without the switch"
+        );
+    }
 }
 
 /// Where a compute pipeline's program takes the number of its first thread

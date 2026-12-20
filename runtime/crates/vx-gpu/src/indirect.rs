@@ -86,17 +86,20 @@ groupshared uint changed_count;
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
-    // Bit 3: the check of one dispatch record executed as made (one group,
-    // diagnostics): budget word 7 counts a record that asks more than
-    // 65,535 groups in a dimension, word 8 takes the largest x, word 9 the
+    // Bit 3: the check of one dispatch record (one group, diagnostics),
+    // executed as made or in `records` parts: budget word 7 counts a record
+    // that asks more groups than the host runs of it (65,535 in a
+    // dimension; in x, 65,535 a part when y and z are at most 1, as the
+    // clamp in parts takes them), word 8 takes the largest x, word 9 the
     // tag of a program whose record did. No record is active then: nothing
     // else is charged or written.
     if ((has_count & 8u) != 0) {
         if (id.x == 0) {
             uint at = args_offset / 4u;
             uint3 given = uint3(src_args[at], src_args[at + 1u], src_args[at + 2u]);
+            uint most_x = (given.y <= 1u && given.z <= 1u) ? records * 65535u : 65535u;
             uint was;
-            if (max(given.x, max(given.y, given.z)) > 65535u) {
+            if (given.x > most_x || max(given.y, given.z) > 65535u) {
                 InterlockedAdd(budget[7], 1u, was);
                 InterlockedMax(budget[9], count_offset, was);
             }
@@ -588,6 +591,15 @@ pub(crate) fn note_render_size(width: u32, height: u32) {
     }
 }
 
+/// The largest render size seen ([`LARGEST_SIZE`]) as width and height, and
+/// whether [`split_parts`] cuts by it, for the diagnostics report of a
+/// record that asked more than its parts run.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn split_bound() -> (bool, u32, u32) {
+    let v = LARGEST_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+    (smart_split(), (v >> 32) as u32, v as u32)
+}
+
 /// The parts of [`PART`] groups a record of `kind` can need at a render size
 /// of `width` x `height`, from 1 to [`SPLIT`]; [`SPLIT`] when the size is
 /// not known.
@@ -744,16 +756,22 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
-/// program [`bounded`] exempts, one group of the clamp's pipeline that reads
-/// the record and notes in the list's budget words whether a dimension
-/// passes [`PART`] (word 7) and the largest x (word 8). It writes no record
+/// program [`bounded`] exempts, or of an [`OVER`] program executed in
+/// `parts` parts ([`split_parts`]: 1 when left whole), one group of the
+/// clamp's pipeline that reads the record and notes in the list's budget
+/// words whether it asks more than the host runs of it (word 7: a dimension
+/// past [`PART`], or x past `parts` times [`PART`]) and the largest x
+/// (word 8). The parts `VICTORYX_SMART_SPLIT` leaves out are still written
+/// by the clamp but never executed, so a record past them would lose its
+/// last groups without a sign; this check is what shows an underestimated
+/// render-size bound there. It writes no record
 /// and charges no budget: no barrier after it. The title's barrier that
 /// orders the clamp's read of a record (`crate::barriers` `Read::widen`)
 /// orders it. Replaces the list's compute root signature and pipeline
 /// (callers bind theirs after). False, with nothing recorded, if the
 /// record or the clamp is not there.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
+pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), parts: u32, tag: u32) -> bool {
     let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
     // As in `clamp_into_at`: the check reads the record now, so behind the
@@ -768,8 +786,9 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     if !src_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
         return false;
     }
-    list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
-    let constants = [2u32, 12, 1, args_offset, CHECK, tag];
+    list.note_op(|| format!("check (ours, the group counts of a record executed in {parts} part(s) against its bound)"));
+    // In the check, `records` carries the parts the record is executed in.
+    let constants = [2u32, 12, parts.clamp(1, SPLIT), args_offset, CHECK, tag];
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
@@ -1271,6 +1290,104 @@ mod clamp_shader_tests {
             assert_eq!(*rect_budget_p.add(0), 6 + 600 + 6 * 64);
             assert_eq!(*rect_budget_p.add(5), 1, "only sentinel rect draw counted as changed");
             assert_eq!(*rect_budget_p.add(6), 5, "all 5 rect draw records counted");
+        }
+    }
+
+    /// The check mode (bit 3, `record_check`) against the parts a record is
+    /// executed in: a final gather's 115,200 groups at 1440p pass one part
+    /// but not two; 200,000 pass neither two nor, with y above 1, four.
+    /// The case that matters is a record `VICTORYX_SMART_SPLIT` trims to
+    /// fewer parts than it asks: it must count in word 7.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn check_mode_counts_records_past_their_parts_on_hardware() {
+        use super::record_passes;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device");
+        let clamp = make_for(&device).expect("compile clamp pipeline");
+        let make_shared = |bytes: u64| -> (ID3D12Resource, *mut u32) {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut buf: Option<ID3D12Resource> = None;
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of a CPU-accessible UAV buffer.
+            unsafe {
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buf)
+                    .expect("CreateCommittedResource failed");
+                let b = buf.unwrap();
+                b.Map(0, None, Some(&mut ptr)).expect("Map failed");
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0, bytes as usize);
+                (b, ptr.cast::<u32>())
+            }
+        };
+        // (x, y, z, parts) and whether word 7 counts it.
+        let cases: [((u32, u32, u32, u32), u32); 6] = [
+            ((115_200, 1, 1, 1), 1),
+            ((115_200, 1, 1, 2), 0),
+            ((57_600, 1, 1, 1), 0),
+            ((200_000, 1, 1, 2), 1),
+            ((200_000, 2, 1, 4), 1),
+            ((65_535, 70_000, 1, 4), 1),
+        ];
+        let (src, src_p) = make_shared(256);
+        let budgets: Vec<(ID3D12Resource, *mut u32)> = cases.iter().map(|_| make_shared(256)).collect();
+        // SAFETY: 6 records of 3 dwords in a 256-byte mapped buffer.
+        unsafe {
+            for (i, ((x, y, z, _), _)) in cases.iter().enumerate() {
+                *src_p.add(i * 3) = *x;
+                *src_p.add(i * 3 + 1) = *y;
+                *src_p.add(i * 3 + 2) = *z;
+            }
+        }
+        // SAFETY: plain D3D12 command queue/list execution and fence sync.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("CreateCommandQueue");
+            let alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("CreateCommandAllocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("CreateCommandList");
+            let src_gpu = src.GetGPUVirtualAddress();
+            for (i, ((_, _, _, parts), _)) in cases.iter().enumerate() {
+                let budget = budgets[i].0.GetGPUVirtualAddress();
+                // The check's constants as `record_check` sets them (bit 3 is 8).
+                let constants = [2u32, 12, *parts, (i * 12) as u32, 8, 0xabc0 + i as u32];
+                record_passes(&clamp, &list, budget, &[(src_gpu, src_gpu, budget, constants, 1)]);
+            }
+            list.Close().expect("Close");
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            let event = CreateEventW(None, false, false, None).expect("CreateEventW");
+            queue.Signal(&fence, 1).expect("Signal");
+            fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
+            WaitForSingleObject(event, INFINITE);
+            let _ = CloseHandle(event);
+            for (i, (((x, ..), over), (_, p))) in cases.iter().zip(&budgets).enumerate() {
+                assert_eq!(*p.add(7), *over, "case {i}: word 7");
+                assert_eq!(*p.add(8), *x, "case {i}: word 8, the largest x");
+                assert_eq!(*p.add(9), if *over == 1 { 0xabc0 + i as u32 } else { 0 }, "case {i}: word 9, the tag");
+                assert_eq!(*p.add(0), 0, "case {i}: the check charges no budget");
+            }
         }
     }
 
