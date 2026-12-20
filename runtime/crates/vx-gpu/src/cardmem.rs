@@ -862,8 +862,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 mod tests {
     use super::{
         BudgetWindow, CARD_OVER_MOST, COPY_PACK_UNDER, Figures, LOWER_FRAMES, MOST_PRESSURE, Pressure, RAISE_FRAMES,
-        Sample, format_host_memory, host_memory_mb, packs_on, place_limit, reserve_for, share_decision,
-        shares_by_need, uma_budget_cap, uma_figures,
+        Sample, format_host_memory, host_memory_mb, packs_on, parse_alias_share_override, place_limit, reserve_for,
+        share_decision, shares_by_need, uma_budget_cap, uma_figures,
     };
 
     const MB: u64 = 1 << 20;
@@ -1059,6 +1059,21 @@ mod tests {
         // Disabled by_need never shares regardless of percentage.
         assert!(shares_by_need(false, mb(11323), mb(10500)).is_none());
         assert!(shares_by_need(false, mb(15500), mb(15000)).is_none());
+    }
+
+    #[test]
+    fn alias_share_override_accepts_only_documented_words() {
+        let parse = |s: &str| parse_alias_share_override(Some(std::ffi::OsStr::new(s)));
+        for on in ["1", "true", "TRUE", " on ", "Yes", "\ttrue\n"] {
+            assert_eq!(parse(on), Some(true), "parse({on:?})");
+        }
+        for off in ["0", "false", "FALSE", " off ", "No", "\t0\n"] {
+            assert_eq!(parse(off), Some(false), "parse({off:?})");
+        }
+        for other in ["", " ", "2", "enable", "truthy", "y", "n"] {
+            assert_eq!(parse(other), None, "parse({other:?})");
+        }
+        assert_eq!(parse_alias_share_override(None), None);
     }
 
     #[test]
