@@ -18,13 +18,20 @@ CARD = {
     "unsent": r"a submission not yet sent ([\d.]+)",
     "queued": r"a submission sent and not begun ([\d.]+)",
     "copy_wait": r"behind a wait for the copy queue ([\d.]+)",
-    "bvh": r"ray-tracing structure builds ([\d.]+)",
+    # One zone before; now split by kind, "... builds (top levels) 0.1": the rows are added.
+    "bvh": r"ray-tracing structure builds(?: \([a-z -]+\))? ([\d.]+)",
 }
 
 
 def number(line, pattern):
     match = re.search(pattern, line)
     return float(match[1]) if match else None
+
+
+def total(line, pattern):
+    """The sum of every match of `pattern`; None if none."""
+    found = re.findall(pattern, line)
+    return round(sum(float(x) for x in found), 3) if found else None
 
 
 def timestamp(text):
@@ -80,7 +87,7 @@ def windows(lines, start=None, end=None, *, details=False):
         elif row and "card's time by what ran" in line:
             count = number(line, r"per frame over (\d+) frames")
             if count == row["frames"]:
-                row.update({k: number(line, p) for k, p in CARD.items()})
+                row.update({k: (total if k == "bvh" else number)(line, p) for k, p in CARD.items()})
     if row and row.get("ms"):
         yield row
 

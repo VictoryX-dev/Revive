@@ -3048,6 +3048,7 @@ fn drain_rehydrate_compactions(l4: &ID3D12GraphicsCommandList4, l: &HostList) {
         };
         if publish.is_empty() {
             l.flush_pending_barriers();
+            crate::cardzones::own(l, COMPACTION_ZONE);
         }
         // SAFETY: `entry.src_gpu` finished building on an earlier GPU fence (guaranteed by
         // `CompactReady::drop`); `new_lease.gpu` is a brand-new disjoint range in persistent `SLABS`;
@@ -5533,6 +5534,7 @@ fn record_jobs(
     // buffers whose prior compute writes (skinning/deformation) may alias or bypass
     // per-resource UAV tracking on AMD hardware.
     let mut pre_pass_barriered = if will_decode || will_positions {
+        crate::cardzones::own(l, BUILD_INPUTS_ZONE);
         l.mark_work();
         // SAFETY: an open command list; global UAV barrier orders all prior title UAV writes.
         unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
@@ -5966,6 +5968,7 @@ fn record_jobs(
         let addresses = table.addresses;
         let (first, synchronize) = instances_prepared.push(array.at, pre_pass_barriered);
         if first {
+            crate::cardzones::own(l, BUILD_INPUTS_ZONE);
             ready.copies.instances.bind(l);
             #[cfg(feature = "diagnostics")]
             l.keep(&ready.counts);
@@ -6052,7 +6055,6 @@ fn record_jobs(
         // SAFETY: an open list.
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
     }
-    crate::cardzones::own(l, "layer: ray-tracing structure builds");
     // SAFETY: an open list; the structures, scratch and inputs live while `recording` and the
     // list hold them; the geometry descriptions live through the calls.
     unsafe {
@@ -6063,6 +6065,9 @@ fn record_jobs(
         for (((desc, k, slot), &at), (res_bytes, scr_bytes, dest_res)) in
             descs.iter_mut().zip(&scratch_at).zip(&build_spans)
         {
+            // Card times: a zone of its own for each kind of build (a mark only where the kind
+            // changes); nothing without VICTORYX_CARD_TIMES or a profiler.
+            crate::cardzones::own(l, build_zone(jobs[*k].top, rehydrate, desc.Inputs.Flags.0 as u32));
             let scratch_va = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
@@ -6170,6 +6175,33 @@ fn build_writes(updating: bool, standing: Option<u64>, full: u64) -> u64 {
 fn build_room(span: Option<u64>, range: Option<u64>) -> u64 {
     span.unwrap_or(u64::MAX).min(range.unwrap_or(u64::MAX))
 }
+
+/// The card-time zone ([`crate::cardzones::own`]) of a host build: top levels, rebuilds of
+/// rehydrated bottom levels ([`rehydrated`]), bottom-level updates in place (`PERFORM_UPDATE`
+/// kept after the flags were resolved) and full bottom-level builds. One zone for all of them
+/// hid which kind the card's build time goes to, and so whether a faster top-level build or
+/// cheaper bottom-level updates would be worth having. All start with the one zone's name, so
+/// a report's rows still add up to it (`tools/frame-report`).
+fn build_zone(top: bool, rehydrate: bool, flags: u32) -> &'static str {
+    if top {
+        "layer: ray-tracing structure builds (top levels)"
+    } else if rehydrate {
+        "layer: ray-tracing structure builds (rehydrates)"
+    } else if flags & PERFORM_UPDATE != 0 {
+        "layer: ray-tracing structure builds (bottom-level updates)"
+    } else {
+        "layer: ray-tracing structure builds (bottom-level full builds)"
+    }
+}
+
+/// The card-time zone of the layer's passes that make the builds' inputs (decoded indices,
+/// positions, instance arrays), apart from the builds and from the compaction copies before
+/// them.
+const BUILD_INPUTS_ZONE: &str = "layer: inputs for the builds";
+
+/// The card-time zone of the compaction copies of rehydrated bottom levels into their slabs
+/// ([`drain_rehydrate_compactions`]).
+const COMPACTION_ZONE: &str = "layer: ray-tracing structure builds (compaction copies)";
 
 /// Whether a build call puts a UAV barrier between its copies of the positions
 /// ([`write_copies`]) and its first build: on an NVIDIA card under Wine, when the call recorded
@@ -9909,6 +9941,29 @@ mod cpu_overhaul_tests {
         assert!(weak.upgrade().is_some());
         drop(list_hold);
         assert!(weak.upgrade().is_none());
+    }
+}
+
+#[cfg(test)]
+mod build_zone_tests {
+    use super::{ALLOW_UPDATE, COMPACTION_ZONE, PERFORM_UPDATE, build_zone};
+
+    #[test]
+    fn each_kind_of_build_has_its_zone_under_the_builds_name() {
+        let zones = [
+            build_zone(true, false, PERFORM_UPDATE),
+            build_zone(true, true, 0),
+            build_zone(false, true, PERFORM_UPDATE),
+            build_zone(false, false, PERFORM_UPDATE | ALLOW_UPDATE),
+            build_zone(false, false, ALLOW_UPDATE),
+        ];
+        assert_eq!(zones[0], zones[1], "a top level is a top level, updated or rehydrated");
+        assert!(zones[2].ends_with("(rehydrates)"));
+        assert!(zones[3].ends_with("(bottom-level updates)"));
+        assert!(zones[4].ends_with("(bottom-level full builds)"));
+        for zone in zones.iter().chain([&COMPACTION_ZONE]) {
+            assert!(zone.starts_with("layer: ray-tracing structure builds ("), "{zone}");
+        }
     }
 }
 
