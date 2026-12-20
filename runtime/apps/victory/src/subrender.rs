@@ -2469,7 +2469,8 @@ fn a2_first_enabled() -> bool {
 /// whenever `VICTORYX_SPLIT_FIXES` is on; Part B only with
 /// `VICTORYX_SUBRENDER_A2_FIRST=1`, the one rule there was before.
 ///
-/// Ported from skuza-oss/vodka 6fe66ca and f202b48 (GPL-3.0-or-later).
+/// Ported from skuza-oss/vodka 6fe66ca and f202b48 (GPL-3.0-or-later;
+/// 6fe66ca is VODKA's port of #2784, co-authored by lixonik).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LightingOrder {
     producer: usize,
@@ -2741,7 +2742,8 @@ thread_local! {
 /// itself. Before `VICTORYX_SPLIT_FIXES`, only B's wait in four ways with
 /// `VICTORYX_SUBRENDER_A2_FIRST=1` was left out.
 ///
-/// After skuza-oss/vodka 6fe66ca (GPL-3.0-or-later).
+/// After skuza-oss/vodka 6fe66ca (GPL-3.0-or-later; VODKA's port of #2784,
+/// co-authored by lixonik).
 fn blocked_part_of_run(light_kind: u8, fixes: bool, four_way: bool, a2_first: bool, b_us: u64, c_us: u64) -> u64 {
     match light_kind {
         2 if fixes || (four_way && a2_first) => b_us,
@@ -3413,7 +3415,8 @@ fn lighting_split_3way_enabled() -> bool {
 /// wait races both and stripes lit surfaces, so a request for no wait turns
 /// the split that needs it off instead.
 ///
-/// Ported from skuza-oss/vodka 6fe66ca (GPL-3.0-or-later).
+/// Ported from skuza-oss/vodka 6fe66ca (GPL-3.0-or-later; VODKA's port of
+/// #2784, co-authored by lixonik).
 fn allow_three_way(sync: ThreeWaySync, toggle: Option<&str>) -> bool {
     sync != ThreeWaySync::None
         && !toggle.is_some_and(|v| ["0", "false", "off", "no"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
@@ -4233,7 +4236,8 @@ static A2_DIL_EXACT: AtomicBool = AtomicBool::new(false);
 /// predicate, so A2 ran or skipped the three blocks it guards as the title
 /// would not have.
 ///
-/// Ported from skuza-oss/vodka 6fe66ca (GPL-3.0-or-later).
+/// Ported from skuza-oss/vodka 6fe66ca (GPL-3.0-or-later; VODKA's port of
+/// #2784, co-authored by lixonik).
 ///
 /// # Safety
 /// `cell` is readable, and a non-null pointer in it covers `+0x250`.
@@ -4437,7 +4441,8 @@ unsafe fn p11_track_scene_uav(gctx: usize, view: usize, limit: u16, track: Track
 /// What 0x4addf0 (EndRenderTargets) does to a context: its open render
 /// target flag at +0x1237c goes from 1 to 0, any other value stays.
 ///
-/// Ported from skuza-oss/vodka 6fe66ca (GPL-3.0-or-later).
+/// Ported from skuza-oss/vodka 6fe66ca (GPL-3.0-or-later; VODKA's port of
+/// #2784, co-authored by lixonik).
 ///
 /// # Safety
 /// `gctx` is 0 or a live context covering +0x1237c.
@@ -4531,7 +4536,8 @@ extern "system" fn light_at_48(ctx: usize, marker_id: u32) -> u64 {
 // passed the setup by then). An upload belongs to its context and cannot be
 // shared; only the bytes are carried.
 //
-// Ported from skuza-oss/vodka 7fc1ea0 (GPL-3.0-or-later; VODKA's #3543).
+// Ported from skuza-oss/vodka 7fc1ea0 (GPL-3.0-or-later; VODKA's port of
+// skuza-oss/vodka#3543 by CHampppppppp).
 
 /// The weights' size, as the title's upload passes it (`mov r9d, 0x30`).
 const MIRROR_BYTES: usize = 48;
