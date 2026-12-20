@@ -43,6 +43,10 @@ struct Queue {
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     held: std::sync::Mutex<Vec<Held>>,
+    /// The title's calls on the queue, in order, while a submission's lists
+    /// ahead of its first cut are sent before the rest is queued
+    /// (`VICTORYX_THIN_PREFIX_SEND`, [`guest_order`]): taken before `held`.
+    order: std::sync::Mutex<()>,
     /// Unique ID of this title queue so shared host queues can unwind and
     /// re-open scopes safely across interleaved `BeginEvent` / `EndEvent`
     /// and queue drops.
@@ -290,27 +294,125 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 //
 // A present runs what queues still hold: a wait is not kept across frames.
 
+/// `VICTORYX_THIN_PREFIX_SEND` can send a submission's lists ahead of its
+/// first cut while the rest is translated ([`ThinBatch`]). Not with
+/// diagnostics (their pass and capture views look at every host list before
+/// the detach) or `VICTORYX_SUBMIT_AHEAD` (its own line), and only with
+/// submissions sent ahead ([`crate::host::late`]). Ported from
+/// `skuza-oss/vodka` (`queue.rs`, GPL-3.0-or-later).
+fn pipeline_enabled() -> bool {
+    !cfg!(feature = "diagnostics")
+        && crate::list::thin_prefix_send()
+        && crate::host::late()
+        && !crate::submitahead::on()
+}
+
+/// The title queue's guest order ([`Queue::order`]) with the prefix send on:
+/// a signal, wait, present or submission on the queue waits while a
+/// submission whose prefix went ahead has not queued the rest. Nothing (no
+/// lock) with it off.
+fn guest_order<'a>(this: This) -> Option<std::sync::MutexGuard<'a, ()>> {
+    (!this.is_null() && pipeline_enabled()).then(|| lock(&queue(this).order))
+}
+
+/// One submission (Execute call) with the prefix send on: the lists ahead
+/// of its first cut go to the card once translated, if the queue holds
+/// nothing then, exactly as [`submit_cut`] would send them at once; the
+/// queue's guest order is kept from then until the rest is queued. No lock
+/// of the ready queue, a recording, the queue's `held` or the host's
+/// submission is held while the rest is translated.
+pub(crate) struct ThinBatch<'a> {
+    host: &'a crate::host::Host,
+    queue: &'a Queue,
+    order: Option<std::sync::MutexGuard<'a, ()>>,
+    /// The lists sent ahead (the first of the submission's lists).
+    sent: usize,
+    /// Their readbacks' hold for the submission's last part
+    /// (`VICTORYX_READBACKS_WHOLE`).
+    split_held: Option<std::sync::Arc<crate::copyback::buffers::Held>>,
+}
+
+impl ThinBatch<'_> {
+    fn send_prefix(&mut self, lists: &[This]) {
+        // Only when there is work for the card: else the submission sends
+        // them as before.
+        if !lists.iter().any(|&l| crate::list::host_lists_of(l).iter().any(|h| !h.untouched())) {
+            return;
+        }
+        let order = lock(&self.queue.order);
+        let held = lock(&self.queue.held);
+        if !held.is_empty() {
+            // `submit_cut` would hold them behind what the queue holds.
+            return;
+        }
+        self.order = Some(order);
+        // The cut list behind them has host lists (`Prefix` saw to it), as
+        // `submit_cut` requires for this hold.
+        if crate::copyback::buffers::whole_enabled() {
+            let split = std::sync::Arc::new(crate::copyback::buffers::Held::default());
+            for &l in lists {
+                for h in crate::list::host_lists_of(l) {
+                    h.hold_readbacks(std::sync::Arc::clone(&split), false);
+                }
+            }
+            self.split_held = Some(split);
+        }
+        send_head(self.host, lists, self.queue.kind, held);
+        self.sent = lists.len();
+    }
+}
+
+/// Sends the lists that run at once (sent ahead, [`crate::host::late`]) to
+/// the host queue of `kind`, split as prepared ([`crate::host::sendprep`])
+/// or whole; `held` (the queue's) is let go once they are on the host queue.
+fn send_head(host: &crate::host::Host, lists: &[This], kind: u32, held: std::sync::MutexGuard<'_, Vec<Held>>) {
+    let to = crate::queues::for_kind(kind);
+    // Keep `queue(this).held` across split groups so a concurrent signal or
+    // wait on this title queue stays ordered behind every group (`q.held ->
+    // host.submitted`, matching `drain_held`).
+    let sent = crate::host::sendprep::execute(host, lists, to);
+    drop(held);
+    if !sent {
+        // Sent to the card and not waited for: their host sides are taken
+        // from the title's lists (which it may reset before they have run)
+        // and come back, with their tables' slots, when they are settled.
+        let (taken, order) = crate::list::detach(lists);
+        host.execute_late(taken, order, to, [0; 2]);
+    }
+}
+
 /// A submission to a queue whose lists are cut at their waits.
 /// The lists before the first one that waits run at once if the queue
 /// holds nothing; the rest goes behind what the queue holds, part by part
 /// (`crate::list::detach_parts`): the waits of a part, then its host
 /// lists. [`release_held`] runs the queue's line as far as the values are
-/// there, now and whenever a submission has run.
-fn submit_cut(this: This, lists: &[This]) {
+/// there, now and whenever a submission has run. `sent`: the first lists,
+/// up to the first cut, went already ([`ThinBatch`]), with `sent_held`
+/// their readbacks' hold.
+fn submit_cut(
+    this: This,
+    lists: &[This],
+    sent: usize,
+    sent_held: Option<std::sync::Arc<crate::copyback::buffers::Held>>,
+) {
     let Some(host) = crate::host::host() else {
         return;
     };
     // `VICTORYX_SUBMIT_AHEAD=1`: detach host lists on the title thread and
     // prepare/submit on the dedicated layer thread.
     if crate::submitahead::on() {
+        debug_assert_eq!(sent, 0, "no prefix send with submit-ahead");
         let began = std::time::Instant::now();
         let ahead = Ahead::take(this, lists);
         crate::dlssfg::submitted(lists);
         crate::submitahead::push_lists(ahead, began);
         return;
     }
-    let held = lock(&queue(this).held);
-    let first = if held.is_empty() {
+    // A prefix sent ahead: the rest starts at its cut; nothing is sent again.
+    let held = (sent == 0).then(|| lock(&queue(this).held));
+    let first = if sent != 0 {
+        sent
+    } else if held.as_ref().is_some_and(|q| q.is_empty()) {
         lists
             .iter()
             .position(|&l| crate::list::cut_list(l))
@@ -333,7 +435,9 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
-    let split_held = if first < lists.len() && crate::copyback::buffers::whole_enabled() {
+    let split_held = if sent != 0 {
+        sent_held
+    } else if first < lists.len() && crate::copyback::buffers::whole_enabled() {
         let head_has_lists =
             first > 0 && lists[..first].iter().any(|&l| !crate::list::host_lists_of(l).is_empty());
         let tail_has_lists = lists[first..].iter().any(|&l| !crate::list::host_lists_of(l).is_empty());
@@ -352,19 +456,10 @@ fn submit_cut(this: This, lists: &[This]) {
         None
     };
     let late = first > 0 && crate::host::late();
-    // Keep `queue(this).held` across split groups so a concurrent signal or
-    // wait on this title queue stays ordered behind every group (`q.held ->
-    // host.submitted`, matching `drain_held`).
-    let sent = late
-        && crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
-    drop(held);
-    if late && !sent {
-        // Sent to the card and not waited for: their host sides are taken
-        // from the title's lists (which it may reset before they have run)
-        // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+    if let Some(held) = held.filter(|_| late) {
+        send_head(host, &lists[..first], queue(this).kind, held);
     } else if first > 0 && !late {
+        debug_assert_eq!(sent, 0, "a prefix is sent only with submissions sent ahead");
         let now: Vec<_> = lists[..first]
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
@@ -883,6 +978,7 @@ pub(crate) extern "system" fn create(
         kind: desc.kind,
         desc,
         held: Default::default(),
+        order: Default::default(),
         pix_owner: next_pix_owner(),
         pix_active: AtomicBool::new(false),
     });
@@ -969,8 +1065,16 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // Lists whose calls are written down (`VICTORYX_DEFER_LISTS`): the lists
         // of ours translated from them.
         let made;
+        let mut batch = None;
         let lists = if crate::list::thin_on() {
-            made = crate::list::thin_submitted(lists);
+            made = if !this.is_null() && lists.len() > 1 && pipeline_enabled() {
+                let mut call = ThinBatch { host, queue: queue(this), order: None, sent: 0, split_held: None };
+                let translated = crate::list::thin_submitted_prefix(lists, |ready| call.send_prefix(ready));
+                batch = Some(call);
+                translated
+            } else {
+                crate::list::thin_submitted(lists)
+            };
             &made[..]
         } else {
             lists
@@ -985,7 +1089,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         );
         if !this.is_null() {
             let began = std::time::Instant::now();
-            submit_cut(this, lists);
+            // With the prefix send: the guest order taken when the prefix
+            // went, else taken now, until the rest is queued.
+            let (sent, order, sent_held) = batch.map_or((0, None, None), |call| (call.sent, call.order, call.split_held));
+            let _order = order.or_else(|| guest_order(this));
+            submit_cut(this, lists, sent, sent_held);
             if crate::list::thin_on() {
                 crate::list::thin_sent(began.elapsed());
             }
@@ -1179,6 +1287,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
+    let _order = guest_order(this);
     crate::framewaits::signalled(fence as usize, value);
     crate::fence::submitted(fence, value);
     if !this.is_null() && crate::submitahead::busy() {
@@ -1217,6 +1326,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
+    let _order = guest_order(this);
     if !this.is_null() && crate::submitahead::busy() {
         let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
         crate::submitahead::push_call(move || wait_now(queue as This, fence.as_this(), value));
@@ -1411,7 +1521,7 @@ fn base_plane(planes: &[Plane]) -> usize {
 /// placement its parameters give; the sources expected in the common
 /// state.
 extern "system" fn present(
-    _: This,
+    this: This,
     planes: u32,
     plane_parameters: *const Plane,
     _parameters: *const u8,
@@ -1419,6 +1529,7 @@ extern "system" fn present(
     vx_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    let _order = guest_order(this);
     crate::submitahead::drain(crate::submitahead::Drain::Present);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
@@ -1758,6 +1869,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            order: Default::default(),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1766,6 +1878,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            order: Default::default(),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1843,6 +1956,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            order: Default::default(),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1851,6 +1965,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            order: Default::default(),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1969,6 +2084,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            order: Default::default(),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(true),
         };

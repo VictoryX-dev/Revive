@@ -3489,6 +3489,17 @@ pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
     thin::submitted(lists)
 }
 
+/// [`thin_submitted`], giving `send` the lists ahead of the first cut at a
+/// memory wait as soon as they are translated (`VICTORYX_THIN_PREFIX_SEND`).
+pub(crate) fn thin_submitted_prefix(lists: &[This], send: impl FnOnce(&[This])) -> Vec<This> {
+    thin::submitted_prefix(lists, send)
+}
+
+/// `VICTORYX_THIN_PREFIX_SEND` (off by default).
+pub(crate) fn thin_prefix_send() -> bool {
+    thin::prefix_send()
+}
+
 /// The time a submission took after [`thin_submitted`].
 pub(crate) fn thin_sent(time: std::time::Duration) {
     thin::sent(time);
