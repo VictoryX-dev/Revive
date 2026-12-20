@@ -293,6 +293,10 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - A title list's waits recorded again and its fills on the card in one list of ours ahead of
     it, as a switch (`VICTORYX_MERGE_PRELUDES`) (94e8ede `record_prelude`, its standalone part;
     not its appending to title lists or its barrier folding).
+  - The card's clock run only while something reads it, as a switch (`VICTORYX_CARD_CLOCK`)
+    (`card_clock_enabled`).
+  - Host occlusion query heaps and read-back buffers pooled across host lists, given back at a
+    list's reset and made ahead, as a switch (`VICTORYX_QUERY_CHUNK_POOL`) (`ChunkPool`).
   - A pixel program's difference of two quad reads that is a fine derivative lowered as that
     derivative, the fine patterns only, as a switch (`VICTORYX_QUAD_DERIVS`) (250f2de,
     `fold_quad_derivatives`).

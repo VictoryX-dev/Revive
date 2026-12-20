@@ -12,7 +12,13 @@
 //! have gone to the card meanwhile, and the bytes of the alias pool's
 //! zeroing done by a clear and by a copy.
 //!
-//! Every switch is read once, and each is off (today's behaviour) unless set.
+//! Every switch is read once. `VICTORYX_THIN_EMPTY_ELIDE`,
+//! `VICTORYX_MERGE_PRELUDES`, `VICTORYX_QUERY_CHUNK_POOL` and the card's
+//! clock without its own signal per title submission
+//! (`VICTORYX_CARD_CLOCK_OWN_FENCES=0`, `VICTORYX_CARD_CLOCK=auto`) are on
+//! by default after a review of what each changes (fewer lists and calls,
+//! the same commands on the card in the same order); the rest are off
+//! unless set.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -57,39 +63,118 @@ pub(crate) fn budget_zero_at_close() -> bool {
     read_once(&ON, "VICTORYX_BUDGET_ZERO_AT_CLOSE", false)
 }
 
-/// `VICTORYX_CARD_CLOCK_OWN_FENCES`: the card's clock (the busy share of
-/// the frame line and the HUD) sends a signal of its own on a queue's clock
-/// fence behind every send, as it always did. `0`: a title submission,
-/// which signals the host's fence right behind its lists, is watched by
-/// that signal instead (`crate::host` `ClockMark`), one `Signal` call less
-/// on the submitting thread each; the clock then waits for both fences
-/// (`crate::host` `ClockMarks`). On by default until the busy share is
-/// checked against the old way on a play.
+/// `VICTORYX_CARD_CLOCK_OWN_FENCES`: with `1` the card's clock (the busy
+/// share of the frame line and the HUD) sends a signal of its own on a
+/// queue's clock fence behind every send, as it did before. With `0`, the
+/// default: a title submission, which signals the host's fence right behind
+/// its lists, is watched by that signal instead (`crate::host` `ClockMark`),
+/// one `Signal` call less on the submitting thread each; the clock then
+/// waits for both fences (`crate::host` `ClockMarks`). Only the clock's
+/// count reads either signal: nothing the card runs changes. As
+/// skuza-oss/vodka (GPL-3.0-or-later) runs by default.
 pub(crate) fn card_clock_own_fences() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    read_once(&ON, "VICTORYX_CARD_CLOCK_OWN_FENCES", true)
+    read_once(&ON, "VICTORYX_CARD_CLOCK_OWN_FENCES", false)
 }
 
-/// `VICTORYX_THIN_EMPTY_ELIDE=1`: a deferred recording that holds only
-/// state commands since its reset, with nothing handed over, is done at its
-/// close with no list of ours and no translation (`crate::list::thin`). Off
-/// by default.
+/// When the card's clock runs (`VICTORYX_CARD_CLOCK`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClockMode {
+    /// `auto`, the default: while something reads the busy share as it
+    /// goes (the HUD shown, a diagnostics build, `VICTORYX_CARD_TIMES`).
+    Auto,
+    /// `1`: always, as before (the frame line's busy share in every log).
+    Always,
+    /// `0`: never.
+    Never,
+}
+
+/// [`ClockMode`] by the switch's value: `1`/`on`/`always` and
+/// `0`/`off`/`never`, trimmed, any case; anything else (unset too) is
+/// `auto`.
+pub(crate) fn clock_mode(value: Option<&str>) -> ClockMode {
+    let v = value.map(str::trim).unwrap_or_default();
+    let is = |words: &[&str]| words.iter().any(|w| v.eq_ignore_ascii_case(w));
+    if is(&["1", "on", "true", "yes", "always"]) {
+        ClockMode::Always
+    } else if is(&["0", "off", "false", "no", "never"]) {
+        ClockMode::Never
+    } else {
+        ClockMode::Auto
+    }
+}
+
+/// Whether the card's clock runs now, under `mode`: in `auto`, while the
+/// HUD (`hud`) shows, in a diagnostics build (`diagnostics`) or with the
+/// card's times on (`times`).
+pub(crate) fn clock_wanted(mode: ClockMode, diagnostics: bool, hud: bool, times: bool) -> bool {
+    match mode {
+        ClockMode::Always => true,
+        ClockMode::Never => false,
+        ClockMode::Auto => diagnostics || hud || times,
+    }
+}
+
+/// `VICTORYX_CARD_CLOCK`: whether the card's clock (`crate::host`
+/// `CardClock`: a signal on a fence of its own behind each send that does
+/// not signal the host's fence, two threads per host queue that wait for
+/// them) runs now. Read once; the HUD is asked each time, as it can be
+/// shown and hidden in play (F9). Ported after skuza-oss/vodka
+/// (GPL-3.0-or-later) `card_clock_enabled`.
+pub(crate) fn card_clock_wanted() -> bool {
+    static MODE: OnceLock<ClockMode> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let mode = clock_mode(std::env::var("VICTORYX_CARD_CLOCK").ok().as_deref());
+        if mode != ClockMode::Auto {
+            tracing::info!(?mode, "submission CPU: VICTORYX_CARD_CLOCK set");
+        }
+        mode
+    });
+    match mode {
+        ClockMode::Auto => clock_wanted(
+            mode,
+            cfg!(feature = "diagnostics"),
+            crate::overlay::hud::shown(),
+            crate::cardzones::times(),
+        ),
+        _ => clock_wanted(mode, false, false, false),
+    }
+}
+
+/// `VICTORYX_THIN_EMPTY_ELIDE`: a deferred recording that holds only state
+/// commands since its reset, with nothing handed over, is done at its close
+/// with no list of ours and no translation (`crate::list::thin`). On by
+/// default (as skuza-oss/vodka runs it, always): D3D12 lists inherit no
+/// state, so such a list leaves nothing on the card. `0` sends it as
+/// before.
 pub(crate) fn thin_empty_elide() -> bool {
     #[cfg(test)]
     if let Some(on) = tests::EMPTY_ELIDE.with(std::cell::Cell::get) {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    read_once(&ON, "VICTORYX_THIN_EMPTY_ELIDE", false)
+    read_once(&ON, "VICTORYX_THIN_EMPTY_ELIDE", true)
 }
 
-/// `VICTORYX_MERGE_PRELUDES=1`: a title list submitted again whose waits
-/// are recorded again, and that has fills done on the card ahead of it,
-/// gets one list of ours ahead of it holding both, instead of two
-/// (`crate::host` `HostList::prelude`). Off by default.
+/// `VICTORYX_MERGE_PRELUDES`: a title list submitted again whose waits are
+/// recorded again, and that has fills done on the card ahead of it, gets
+/// one list of ours ahead of it holding both (the same global barrier, then
+/// the same copies), instead of two (`crate::host` `HostList::prelude`). On
+/// by default; `0` sends two lists as before.
 pub(crate) fn merge_preludes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    read_once(&ON, "VICTORYX_MERGE_PRELUDES", false)
+    read_once(&ON, "VICTORYX_MERGE_PRELUDES", true)
+}
+
+/// `VICTORYX_QUERY_CHUNK_POOL`: the host occlusion query heaps and their
+/// read-back buffers (`crate::query` chunks) go to a shared pool at a host
+/// list's reset and are taken from it, instead of each list keeping its
+/// own and new ones being made for lists that have none. On by default;
+/// `0` as before. Ported from skuza-oss/vodka (GPL-3.0-or-later)
+/// `ChunkPool`.
+pub(crate) fn query_chunk_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    read_once(&ON, "VICTORYX_QUERY_CHUNK_POOL", true)
 }
 
 /// Whether a list may start on a budget the end of its last run zeroed: only
@@ -235,6 +320,34 @@ pub(crate) mod tests {
         for v in [None, Some(""), Some("1"), Some("on"), Some("2")] {
             assert!(!off_word(v), "{v:?}");
         }
+    }
+
+    #[test]
+    fn the_card_clock_mode_is_auto_unless_said() {
+        for v in ["1", " on ", "TRUE", "yes", "Always"] {
+            assert_eq!(clock_mode(Some(v)), ClockMode::Always, "{v}");
+        }
+        for v in ["0", "off", " FALSE ", "No", "never"] {
+            assert_eq!(clock_mode(Some(v)), ClockMode::Never, "{v}");
+        }
+        for v in [None, Some(""), Some("auto"), Some("2"), Some("hud")] {
+            assert_eq!(clock_mode(v), ClockMode::Auto, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn the_card_clock_runs_in_auto_only_while_something_reads_it() {
+        use ClockMode::*;
+        // Always and never ignore what reads the clock.
+        for (d, h, t) in [(false, false, false), (true, true, true)] {
+            assert!(clock_wanted(Always, d, h, t));
+            assert!(!clock_wanted(Never, d, h, t));
+        }
+        // Auto: off with nothing reading it, on with any reader.
+        assert!(!clock_wanted(Auto, false, false, false));
+        assert!(clock_wanted(Auto, true, false, false));
+        assert!(clock_wanted(Auto, false, true, false));
+        assert!(clock_wanted(Auto, false, false, true));
     }
 
     #[test]

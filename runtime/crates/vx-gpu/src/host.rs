@@ -1629,7 +1629,7 @@ struct CardClock {
 }
 
 /// The signal behind one send to a queue, which the card reaches once it
-/// has run the send's lists. With `VICTORYX_CARD_CLOCK_OWN_FENCES=0`
+/// has run the send's lists. With `VICTORYX_CARD_CLOCK_OWN_FENCES=0` (the default)
 /// (batch B10) a title submission is marked by the signal on the host's
 /// fence it sends anyway, and the clock sends no signal of its own for it:
 /// one `Signal` call less on the submitting thread for each submission.
@@ -1682,7 +1682,7 @@ struct ClockState {
     /// Sends noted so far on each queue.
     sent: [u64; 2],
     /// Signals sent so far on each queue's own fence of the clock (all of
-    /// the sends with `VICTORYX_CARD_CLOCK_OWN_FENCES` on, the default).
+    /// the sends with `VICTORYX_CARD_CLOCK_OWN_FENCES=1`, the others otherwise).
     own: [u64; 2],
     /// Per queue, what its sends noted so far are marked by.
     marks: [ClockMarks; 2],
@@ -1702,6 +1702,35 @@ struct ClockState {
     /// While both have something sent and not run and neither stands at a
     /// wait for the other: since when.
     both: Option<std::time::Instant>,
+}
+
+/// Sends went by while the card's clock was not wanted
+/// (`VICTORYX_CARD_CLOCK=auto` with the HUD hidden): `[0]` until the clock
+/// notes its next send ([`clock_resumed`]), `[1]` until the next frame line
+/// ([`card_clock_line`]), which then says no busy share for a second the
+/// clock did not see all of.
+static CLOCK_UNSEEN: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+
+/// A send went by unseen ([`CLOCK_UNSEEN`]).
+fn clock_unseen() {
+    for flag in &CLOCK_UNSEEN {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The clock runs again after sends went by unseen: the stretches under way
+/// in `state` (idle, held, both busy, none queued) start again at `now`
+/// (`worked` being [`worked`] now), so the time it did not see counts for
+/// none of them.
+fn clock_resumed(state: &mut ClockState, now: std::time::Instant, worked: u64) {
+    for at in state.idle.iter_mut().chain(state.held.iter_mut()).chain([&mut state.both]) {
+        if at.is_some() {
+            *at = Some(now);
+        }
+    }
+    if state.none.is_some() {
+        state.none = Some((now, worked));
+    }
 }
 
 /// After a change of a queue's idle or held time: starts or ends the
@@ -1927,7 +1956,10 @@ static CARD_CLOCK_WATCHED: [std::sync::atomic::AtomicBool; 2] =
 fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
     let [idle, behind, stood, both, graphics, compute] =
         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
-    if !CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed)) {
+    // A second with sends the clock did not see (it was not wanted for a
+    // while, `VICTORYX_CARD_CLOCK`) has no busy share: its idle time is short.
+    let unseen = CLOCK_UNSEEN[1].swap(false, Ordering::Relaxed);
+    if unseen || !CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed)) {
         return None;
     }
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
@@ -8216,8 +8248,15 @@ impl Host {
         }
     }
 
-    /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
+    /// The card's clock ([`CARD_CLOCK_US`]), made at the first send while
+    /// it is wanted (`VICTORYX_CARD_CLOCK`, `crate::submitcpu`
+    /// `card_clock_wanted`). While it is not, `None`: sends go by unseen,
+    /// with no signal of the clock's behind them ([`CLOCK_UNSEEN`]).
     fn card_clock(&self) -> Option<&'static CardClock> {
+        if !crate::submitcpu::card_clock_wanted() {
+            clock_unseen();
+            return None;
+        }
         static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
         static WATCH: std::sync::Once = std::sync::Once::new();
         let clock = CLOCK
@@ -9440,6 +9479,9 @@ impl Host {
         };
         let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+        if CLOCK_UNSEEN[0].swap(false, Ordering::Relaxed) {
+            clock_resumed(&mut state, std::time::Instant::now(), worked());
+        }
         let mark = mark.unwrap_or_else(|| {
             state.own[queue] += 1;
             // SAFETY: our queue and the clock's fence.
@@ -21995,6 +22037,37 @@ mod clock_mark_tests {
             marks.noted(mark);
         }
         assert_eq!(marks, ClockMarks { own: 5, host: 10 });
+    }
+
+    /// `VICTORYX_CARD_CLOCK=auto`: the clock was not wanted for a while
+    /// (the HUD hidden). Once it runs again, the stretches under way start
+    /// anew, so the time it did not see is counted as none of them; those
+    /// not under way stay so.
+    #[test]
+    fn a_resumed_clock_counts_nothing_from_while_it_was_off() {
+        let then = std::time::Instant::now();
+        let now = then + std::time::Duration::from_secs(30);
+        let mut state = ClockState {
+            sent: [3, 1],
+            own: [2, 0],
+            marks: [ClockMarks { own: 2, host: 9 }, ClockMarks::default()],
+            idle: [Some(then), None],
+            none: Some((then, 100)),
+            waits: Default::default(),
+            held: [None, Some(then)],
+            both: Some(then),
+        };
+        clock_resumed(&mut state, now, 700);
+        assert_eq!(state.idle, [Some(now), None]);
+        assert_eq!(state.held, [None, Some(now)]);
+        assert_eq!(state.both, Some(now));
+        assert_eq!(state.none, Some((now, 700)));
+        // What was sent and marked is kept: the threads still wait for it.
+        assert_eq!((state.sent, state.own), ([3, 1], [2, 0]));
+        assert_eq!(state.marks[0], ClockMarks { own: 2, host: 9 });
+        let mut quiet = ClockState { none: None, both: None, idle: [None; 2], held: [None; 2], ..state };
+        clock_resumed(&mut quiet, now, 1);
+        assert_eq!((quiet.none, quiet.both, quiet.idle, quiet.held), (None, None, [None; 2], [None; 2]));
     }
 
     /// A clock over fresh fences of `host`'s device, its watching thread
