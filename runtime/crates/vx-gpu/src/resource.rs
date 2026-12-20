@@ -344,6 +344,64 @@ pub(crate) fn stands_in(this: This) -> bool {
 pub(crate) static DEPTH_UNORDERED: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// What making host textures costs the threads that ask, measured to decide
+/// whether asynchronous residency (VODKA `a3afc7a`, larp-more-better
+/// `residency.rs`: textures made not resident, made resident on a queue of
+/// their own, every submission waiting for that) is worth its risk here:
+/// committed read-only textures (the kernel allocates and the driver makes
+/// each one resident before the call returns), and placements in the
+/// texture heaps that took 0.5 ms or more (a heap made for them, as a rule:
+/// a placement in a heap there already asks the kernel for nothing,
+/// `crate::texheap`). A line at most once a second, when a slow placement
+/// or 1 ms of committed creations happened in it. No behaviour change.
+mod creation_cost {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    /// Committed read-only textures and their microseconds; slow placements
+    /// and theirs.
+    static COSTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    /// A placement this long or longer counts as having made a heap.
+    const SLOW_US: u64 = 500;
+
+    pub(super) fn committed(started: Instant) {
+        note(0, started.elapsed().as_micros() as u64);
+    }
+
+    pub(super) fn placed(started: Instant) {
+        let us = started.elapsed().as_micros() as u64;
+        if us >= SLOW_US {
+            note(2, us);
+        }
+    }
+
+    fn note(at: usize, us: u64) {
+        COSTS[at].fetch_add(1, Relaxed);
+        COSTS[at + 1].fetch_add(us, Relaxed);
+        line();
+    }
+
+    fn line() {
+        static LAST: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
+        let Some(mut last) = LAST.try_lock() else { return };
+        if last.is_some_and(|at| at.elapsed().as_secs() < 1) {
+            return;
+        }
+        let window = last.replace(Instant::now()).map_or(0.0, |at| at.elapsed().as_secs_f64());
+        let [n, us, slow, slow_us] = COSTS.each_ref().map(|c| c.swap(0, Relaxed));
+        // (A second of a few cheap committed creations says nothing.)
+        if slow == 0 && us < 1000 {
+            return;
+        }
+        tracing::info!(
+            "host textures made in the last {window:.1} s: {n} committed read-only in {:.2} ms; {slow} placed in a heap \
+             taking 0.5 ms or more (a heap made, as a rule) in {:.2} ms",
+            us as f64 / 1e3,
+            slow_us as f64 / 1e3,
+        );
+    }
+}
+
 /// Whether the title asked for both depth and unordered access for `this`.
 pub(crate) fn depth_and_unordered(this: This) -> bool {
     !this.is_null() && resource(this).desc.flags & 6 == 6
@@ -2328,7 +2386,10 @@ fn host_texture(
     let Some(title) = title else {
         let _zone = vx_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-        let (texture, _) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        let started = std::time::Instant::now();
+        let placed = crate::texheap::texture(host, (&raw const d).cast(), state);
+        creation_cost::placed(started);
+        let (texture, _) = placed?;
         name(&texture, false);
         crate::host::note_texture(what, &texture);
         return Some((texture, Box::default()));
@@ -2414,6 +2475,7 @@ fn host_texture(
         };
         made.map(|()| texture)
     };
+    let started = std::time::Instant::now();
     let mut made = make(&casts);
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
         crate::formatviews::add(crate::formatviews::N::Failed, 1);
@@ -2429,6 +2491,10 @@ fn host_texture(
         });
         casts.clear();
         made = make(&casts);
+    }
+    // Read-only committed textures: what asynchronous residency could hide.
+    if !pooled.get() && d.flags & (TARGET | DEPTH | UNORDERED) == 0 && matches!(made, Ok(Some(_))) {
+        creation_cost::committed(started);
     }
     match made {
         Ok(Some(t)) => {
@@ -3122,7 +3188,10 @@ pub(crate) fn placed_host_texture(
     }
     let _zone = vx_tracy::zone!("host texture: placed in a heap");
     let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(COPY_DEST)) as i32);
-    let (texture, bytes) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+    let started = std::time::Instant::now();
+    let placed = crate::texheap::texture(host, (&raw const d).cast(), state);
+    creation_cost::placed(started);
+    let (texture, bytes) = placed?;
     crate::host::name(&texture, || {
         format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
     });
