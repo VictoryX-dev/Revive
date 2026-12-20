@@ -16518,6 +16518,10 @@ impl Meter {
             if let Some(line) = crate::descriptor::host::clamped_views_line() {
                 tracing::info!("{line}");
             }
+            // batch B4
+            if let Some(line) = crate::query::chunks_line() {
+                tracing::info!("{line}");
+            }
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
