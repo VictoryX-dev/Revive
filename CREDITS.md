@@ -172,6 +172,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
   - Translated ray queries read a committed hit's triangle and instance getters only behind
     the committed-triangle test, as a switch (`VICTORYX_RQ_GUARD`, on) (6a18028).
+  - The same guard in 13 replacement shaders that read those getters in every traced lane
+    (d6710c4).
 
 ## Fixes from larp-more-better
 
