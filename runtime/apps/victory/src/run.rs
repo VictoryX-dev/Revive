@@ -282,6 +282,9 @@ pub fn run(
     // (`VICTORYX_JOIN_WAKE`, auto-on at 12+ logical threads; 0 disables).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vx_hle::joinwake::install(&hash, image.base()) };
+    // The title's thread priorities retuned (`VICTORYX_TITLE_PRIO=lmb`, off by
+    // default), on the known build only.
+    vx_hle::modules::placement::title_prio::install(&hash, image.base());
     // Opt-in user-space SysDependency WaitOnAddress futex (`VICTORYX_JOB_FUTEX=1`),
     // installed after `joinwake` so both compose cleanly.
     crate::hooks::job_futex(&hash, image.base());

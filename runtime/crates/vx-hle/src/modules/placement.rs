@@ -78,6 +78,9 @@ use std::sync::{Mutex, OnceLock};
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
 
+pub mod title_prio;
+use title_prio::SetThreadPriority;
+
 /// `GROUP_AFFINITY`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1169,12 +1172,15 @@ pub extern "system" fn CreateThread(
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
     if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
+        let thread = create(attributes, stack, start, parameter, flags, id);
+        title_prio::created(thread, start, parameter);
+        return thread;
     }
     let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
     if thread.is_null() {
         return thread;
     }
+    title_prio::created(thread, start, parameter);
     bind(thread, Side::Title);
     if flags & CREATE_SUSPENDED == 0 {
         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
@@ -1353,6 +1359,10 @@ pub(crate) fn module() -> HleModule {
     // Hooked only when asked: unset, the title's call reaches the host as before.
     if keep_priority_boost() {
         exports.push(hle_export!(SetProcessPriorityBoost));
+    }
+    // batch B9: likewise `VICTORYX_TITLE_PRIO=lmb` only.
+    if title_prio::wanted() {
+        exports.push(hle_export!(SetThreadPriority));
     }
     HleModule {
         name: "placement",
