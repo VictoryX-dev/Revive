@@ -786,3 +786,564 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
     let start = usize::try_from(offset).ok()?;
     data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put32(buf: &mut [u8], at: usize, v: u32) {
+        buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn put64(buf: &mut [u8], at: usize, v: u64) {
+        buf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// A zlib stream with one stored (uncompressed) deflate block.
+    fn zlib_stored(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01, 0x01];
+        out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(!(data.len() as u16)).to_le_bytes());
+        out.extend_from_slice(data);
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in data {
+            a = (a + u32::from(x)) % 65521;
+            b = (b + a) % 65521;
+        }
+        out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        out
+    }
+
+    fn xbch(fssm: &[u8]) -> Vec<u8> {
+        let stream = zlib_stored(fssm);
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"XBCH");
+        blob.extend_from_slice(&XBCH_VERSION.to_le_bytes());
+        blob.extend_from_slice(&(stream.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&(fssm.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&stream);
+        blob
+    }
+
+    /// A `DXIL` part whose `XDAT` index has one entry of `kind` naming `blob`.
+    fn part_with_xdat(blob: &[u8], kind: u32) -> Vec<u8> {
+        let mut part = vec![0u8; 0x30];
+        part[0x18..0x1c].copy_from_slice(b"XDAT");
+        put32(&mut part, 0x1c, 1);
+        put32(&mut part, 0x24, kind);
+        put32(&mut part, 0x28, 0x30);
+        put32(&mut part, 0x2c, blob.len() as u32);
+        part.extend_from_slice(blob);
+        part
+    }
+
+    const CS_RECORD: usize = 0x70;
+
+    /// An FSSM blob holding one compute record at [`CS_RECORD`].
+    fn fssm_with_cs(code: &[u8], flags: u32, regs: u32, rsrc2: u32, threads: [u32; 3]) -> Vec<u8> {
+        let stage = CS_RECORD + RECORD_SIZE as usize;
+        let code_at = stage + 0x40;
+        let mut payload = vec![0u8; code_at + code.len()];
+        put64(&mut payload, 0, GRAPHICS_SLOT_COUNT);
+        for (_, at) in SLOTS {
+            put64(&mut payload, at, ABSENT);
+        }
+        put64(&mut payload, 0x60, CS_RECORD as u64);
+        put64(&mut payload, CS_RECORD, code_at as u64);
+        put64(&mut payload, CS_RECORD + 8, code.len() as u64);
+        put32(&mut payload, CS_RECORD + RECORD_FLAGS, flags);
+        put32(&mut payload, CS_RECORD + RECORD_REGS, regs);
+        put32(&mut payload, stage + CS_RSRC2, rsrc2);
+        for (i, &n) in threads.iter().enumerate() {
+            put32(&mut payload, stage + CS_THREADS + 4 * i, n);
+        }
+        payload[code_at..].copy_from_slice(code);
+        let mut fssm = vec![0u8; FSSM_HEADER];
+        fssm[0..4].copy_from_slice(b"FSSM");
+        put32(&mut fssm, 4, FSSM_VERSION);
+        put64(&mut fssm, 8, payload.len() as u64);
+        fssm.extend_from_slice(&payload);
+        fssm
+    }
+
+    #[test]
+    fn hw_stage_user_sgpr_and_raw_code_mappings() {
+        for stage in [
+            HwStage::Ls,
+            HwStage::Hs,
+            HwStage::Es,
+            HwStage::Gs,
+            HwStage::Ms,
+        ] {
+            assert_eq!(stage.user_sgpr(5), 13, "{stage:?}");
+        }
+        for stage in [HwStage::Vs, HwStage::Ps, HwStage::Cs] {
+            assert_eq!(stage.user_sgpr(5), 5, "{stage:?}");
+        }
+        assert_eq!(Usage::from_raw(6), Usage::Generic);
+        assert_eq!(Usage::from_raw(7), Usage::ClipDistance);
+        assert_eq!(Usage::from_raw(3), Usage::Other(3));
+        assert_eq!(RootType::from_raw(0), RootType::Constants);
+        assert_eq!(RootType::from_raw(1), RootType::Descriptor);
+        assert_eq!(RootType::from_raw(3), RootType::Table);
+        assert_eq!(RootType::from_raw(4), RootType::ImmediateSampler);
+        assert_eq!(RootType::from_raw(5), RootType::ResourceHeap);
+        assert_eq!(RootType::from_raw(6), RootType::SamplerHeap);
+        assert_eq!(RootType::from_raw(9), RootType::Other(9));
+    }
+
+    #[test]
+    fn compute_io_decodes_sgprs_thread_ids_and_lds() {
+        let rsrc2 = (3 << 1) | 1 | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 11) | (4 << 15);
+        let io = ComputeIo {
+            rsrc2,
+            threads: [4, 2, 1],
+        };
+        assert_eq!(io.user_sgprs(), 3);
+        assert_eq!(io.system_sgprs(), ([Some(3), None, Some(4)], Some(5)));
+        assert_eq!(io.initialized_sgprs(), 7);
+        assert_eq!(io.thread_id_vgprs(), 2);
+        assert_eq!(io.lds_bytes(), 2048);
+
+        let bare = ComputeIo {
+            rsrc2: 0,
+            threads: [1, 1, 1],
+        };
+        assert_eq!(bare.user_sgprs(), 0);
+        assert_eq!(bare.system_sgprs(), ([None, None, None], None));
+        assert_eq!(bare.initialized_sgprs(), 0);
+        assert_eq!(bare.thread_id_vgprs(), 1);
+        assert_eq!(bare.lds_bytes(), 0);
+
+        let y = ComputeIo {
+            rsrc2: (5 << 1) | (1 << 8),
+            threads: [1, 1, 1],
+        };
+        assert_eq!(y.user_sgprs(), 5);
+        assert_eq!(y.system_sgprs(), ([None, Some(5), None], None));
+        assert_eq!(y.initialized_sgprs(), 6);
+    }
+
+    #[test]
+    fn bytes_and_le32_guard_bounds() {
+        let data = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(bytes(&data, 2, 3), Some(&data[2..5]));
+        assert_eq!(bytes(&data, 4, 4), Some(&data[4..8]));
+        assert_eq!(bytes(&data, 8, 0), Some(&data[8..8]));
+        assert_eq!(bytes(&data, 0, 9), None);
+        assert_eq!(bytes(&data, u64::MAX, 1), None);
+        assert_eq!(bytes(&data, 1, u64::MAX), None);
+        assert_eq!(le32(&data, 0), u32::from_le_bytes([1, 2, 3, 4]));
+        assert_eq!(le32(&data, 4), u32::from_le_bytes([5, 6, 7, 8]));
+    }
+
+    #[test]
+    fn zlib_stored_fixture_roundtrips_through_inflate() {
+        let stream = zlib_stored(b"hello native");
+        assert_eq!(
+            inflate_zlib_exact(&stream, 12).as_deref(),
+            Some(&b"hello native"[..])
+        );
+        assert_eq!(inflate_zlib_exact(&stream, 11), None);
+        assert_eq!(inflate_zlib_exact(&stream, 13), None);
+        assert_eq!(inflate_zlib_exact(&stream[..stream.len() - 1], 12), None);
+        assert_eq!(inflate_zlib_exact(&[0, 1, 2, 3], 4), None);
+        let empty = zlib_stored(b"");
+        assert_eq!(inflate_zlib_exact(&empty, 0), Some(Vec::new()));
+        // Larger than the eager path's ceiling, so the streaming inflater answers.
+        assert_eq!(inflate_zlib_exact(&stream, (1 << 20) + 1), None);
+    }
+
+    #[test]
+    fn unpack_rejects_bad_magic_version_size_and_stream() {
+        let err = unpack(b"NOPE").unwrap_err();
+        assert!(
+            matches!(err, Malformed("native blob lacks XBCH magic")),
+            "{err:?}"
+        );
+        let mut blob = xbch(b"FSSM");
+        put32(&mut blob, 4, 2);
+        let err = unpack(&blob).unwrap_err();
+        assert!(matches!(err, Malformed("unknown XBCH version")), "{err:?}");
+        let mut blob = xbch(b"FSSM");
+        put64(&mut blob, 16, MAX_UNPACKED + 1);
+        let err = unpack(&blob).unwrap_err();
+        assert!(
+            matches!(err, Malformed("implausible XBCH unpacked size")),
+            "{err:?}"
+        );
+        let mut blob = xbch(b"FSSM");
+        let len = blob.len() as u64;
+        put64(&mut blob, 8, len);
+        let err = unpack(&blob).unwrap_err();
+        assert!(
+            matches!(err, Malformed("XBCH stream out of bounds")),
+            "{err:?}"
+        );
+        let mut bad = Vec::new();
+        bad.extend_from_slice(b"XBCH");
+        bad.extend_from_slice(&XBCH_VERSION.to_le_bytes());
+        bad.extend_from_slice(&4u64.to_le_bytes());
+        bad.extend_from_slice(&4u64.to_le_bytes());
+        bad.extend_from_slice(&[0, 0, 0, 0]);
+        let err = unpack(&bad).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Malformed("XBCH stream does not inflate to its stated size")
+            ),
+            "{err:?}"
+        );
+        assert_eq!(unpack(&xbch(b"FSSM payload")).unwrap(), b"FSSM payload");
+    }
+
+    #[test]
+    fn native_programs_skips_pc_parts_and_rejects_implausible_xdat() {
+        assert_eq!(native_programs(&[]).unwrap(), Vec::new());
+        assert_eq!(native_programs(&[0u8; 0x40]).unwrap(), Vec::new());
+        let mut part = vec![0u8; 0x24];
+        part[0x18..0x1c].copy_from_slice(b"XDAT");
+        put32(&mut part, 0x1c, MAX_XDAT_ENTRIES as u32 + 1);
+        let err = native_programs(&part).unwrap_err();
+        assert!(
+            matches!(err, Malformed("implausible XDAT entry count")),
+            "{err:?}"
+        );
+        assert_eq!(
+            native_programs(&part_with_xdat(b"junk", 0x07)).unwrap(),
+            Vec::new()
+        );
+        let mut part = part_with_xdat(b"junk", KIND_NATIVE);
+        put32(&mut part, 0x2c, 0x1000);
+        let err = native_programs(&part).unwrap_err();
+        assert!(
+            matches!(err, Malformed("XDAT entry out of bounds")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn programs_parses_a_compute_record_and_rejects_bad_fssm() {
+        let code = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let rsrc2 = (2 << 1) | (1 << 7);
+        let fssm = fssm_with_cs(&code, FLAG_WAVE32, 0x40, rsrc2, [64, 2, 1]);
+        let out = programs(&fssm).unwrap();
+        assert_eq!(out.len(), 1);
+        let p = &out[0];
+        assert_eq!(p.stage, HwStage::Cs);
+        assert!(!p.wave64);
+        assert_eq!(p.vgprs, 0x40);
+        assert_eq!(p.code, code);
+        assert!(p.layout.is_empty() && p.used.is_empty());
+        match &p.io {
+            StageIo::Cs(c) => {
+                assert_eq!(c.rsrc2, rsrc2);
+                assert_eq!(c.threads, [64, 2, 1]);
+                assert_eq!(c.user_sgprs(), 2);
+                assert_eq!(c.thread_id_vgprs(), 1);
+            }
+            other => panic!("unexpected io: {other:?}"),
+        }
+
+        let wave64 = fssm_with_cs(&code, 0, 0, 0, [1, 1, 1]);
+        assert!(programs(&wave64).unwrap()[0].wave64);
+
+        let err = programs(b"NOPE").unwrap_err();
+        assert!(
+            matches!(err, Malformed("native blob lacks FSSM magic")),
+            "{err:?}"
+        );
+        let mut f = fssm_with_cs(&code, 0, 0, 0, [1, 1, 1]);
+        put32(&mut f, 4, 0x100);
+        let err = programs(&f).unwrap_err();
+        assert!(matches!(err, Malformed("unknown FSSM version")), "{err:?}");
+        let mut f = fssm_with_cs(&code, 0, 0, 0, [1, 1, 1]);
+        put64(&mut f, 8, 3);
+        let err = programs(&f).unwrap_err();
+        assert!(
+            matches!(err, Malformed("FSSM payload size disagrees")),
+            "{err:?}"
+        );
+        let mut f = fssm_with_cs(&code, 0, 0, 0, [1, 1, 1]);
+        put64(&mut f, FSSM_HEADER, 7);
+        let err = programs(&f).unwrap_err();
+        assert!(
+            matches!(err, Malformed("unexpected FSSM slot count")),
+            "{err:?}"
+        );
+        let f = fssm_with_cs(&code, 0, 300, 0, [1, 1, 1]);
+        let err = programs(&f).unwrap_err();
+        assert!(
+            matches!(err, Malformed("implausible VGPR count")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn programs_decodes_layout_and_used_tables() {
+        let code = [0x90u8; 8];
+        let mut f = fssm_with_cs(&code, 0, 0x20, 0, [8, 4, 1]);
+        let layout_at = (f.len() - FSSM_HEADER) as u64;
+        let used_at = layout_at + ENTRY_SIZE;
+        let mut extra = vec![0u8; 2 * ENTRY_SIZE as usize];
+        put32(&mut extra, 0, 0);
+        put32(&mut extra, 4, 16);
+        put32(&mut extra, 8, 2);
+        put32(&mut extra, 12, 5);
+        extra[16] = 3;
+        extra[17] = 1;
+        let u = ENTRY_SIZE as usize;
+        extra[u] = 2;
+        extra[u + 1] = 1;
+        put32(&mut extra, u + 4, 4);
+        put32(&mut extra, u + 8, 7);
+        put32(&mut extra, u + 12, 32);
+        extra[u + 16] = 8;
+        extra[u + 17] = 3;
+        extra[u + 18] = 1;
+        f.extend_from_slice(&extra);
+        let payload_len = (f.len() - FSSM_HEADER) as u64;
+        put64(&mut f, 8, payload_len);
+        let rec = FSSM_HEADER + CS_RECORD;
+        put64(&mut f, rec + RECORD_LAYOUT, layout_at);
+        put64(&mut f, rec + RECORD_USED, used_at);
+        put32(&mut f, rec + RECORD_COUNTS, 1);
+        put32(&mut f, rec + RECORD_COUNTS + 4, 1);
+
+        let out = programs(&f).unwrap();
+        let p = &out[0];
+        assert_eq!(
+            p.layout,
+            vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 16,
+                sgprs: 2,
+                base_register: 5,
+                user_data: 3,
+                slot: 1,
+            }]
+        );
+        assert_eq!(
+            p.used,
+            vec![UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Descriptor,
+                table_offset_dwords: 4,
+                lower_bound: 7,
+                stride: 32,
+                dwords: 8,
+                user_data: 3,
+                slot: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn ps_io_decodes_inputs_and_full_format_patches() {
+        let len = PS_PATCHES + MRTS * PATCH_BYTES;
+        let mut data = vec![0xFFu8; len];
+        data[..0x124].fill(0);
+        let e = PS_INPUTS;
+        data[e] = 6;
+        data[e + 1] = 3;
+        data[e + 2] = 0x2F;
+        data[e + 3] = 5;
+        data[e + 5] = 7;
+        data[e + 7] = 1 | 8 | 16;
+        let e = PS_INPUTS + 8;
+        data[e] = 7;
+        data[e + 1] = 1;
+        data[e + 2] = 1;
+        data[e + 3] = 2;
+        put32(&mut data, PS_INPUT_COUNT, 2);
+        put32(&mut data, PS_INPUT_ADDR, 0x101);
+        put32(&mut data, PS_DB_SHADER_CONTROL, 0x42);
+        put32(&mut data, PS_CB_SHADER_MASK, 0xF0F);
+        put32(&mut data, PS_PATCH_SIZE, 2);
+        put32(&mut data, PS_PATCHES, 3);
+        let full = PS_PATCHES + 4 + PATCH_FULL * PATCH_SLOT_DWORDS * 4;
+        put32(&mut data, full, 0xAAAA_0001);
+        put32(&mut data, full + 4, 0xBBBB_0002);
+
+        let io = ps_io(&data, 100).unwrap();
+        let StageIo::Ps {
+            inputs,
+            input_addr,
+            db_shader_control,
+            cb_shader_mask,
+            patches,
+        } = io
+        else {
+            panic!("unexpected io");
+        };
+        assert_eq!(input_addr, 0x101);
+        assert_eq!(db_shader_control, 0x42);
+        assert_eq!(cb_shader_mask, 0xF0F);
+        assert_eq!(
+            inputs,
+            vec![
+                PsInput {
+                    usage: Usage::Generic,
+                    row: 3,
+                    mask: 0xF,
+                    attr: 5,
+                    flat: true,
+                    fp16: true,
+                    pack2: true,
+                    row2: 7,
+                },
+                PsInput {
+                    usage: Usage::ClipDistance,
+                    row: 1,
+                    mask: 1,
+                    attr: 2,
+                    flat: false,
+                    fp16: false,
+                    pack2: false,
+                    row2: 0,
+                },
+            ]
+        );
+        assert_eq!(
+            patches,
+            vec![ExportPatch {
+                mrt: 0,
+                offset: 3,
+                code: vec![0xAAAA_0001, 0xBBBB_0002]
+            }]
+        );
+
+        let mut bad = data.clone();
+        put32(&mut bad, PS_PATCH_SIZE, 11);
+        let err = ps_io(&bad, 100).unwrap_err();
+        assert!(
+            matches!(err, Malformed("implausible export patch size")),
+            "{err:?}"
+        );
+        let err = ps_io(&data, 10).unwrap_err();
+        assert!(
+            matches!(err, Malformed("export patch outside the code")),
+            "{err:?}"
+        );
+        let mut bad = data.clone();
+        put32(&mut bad, PS_INPUT_COUNT, MAX_SEMANTICS + 1);
+        let err = ps_io(&bad, 100).unwrap_err();
+        assert!(
+            matches!(err, Malformed("implausible semantic count")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn vs_io_and_ms_io_decode_inputs_outputs_and_mesh_info() {
+        let mut data = vec![0u8; MS_INFO + 8];
+        let e = VS_INPUTS;
+        data[e] = 6;
+        data[e + 1] = 1;
+        data[e + 2] = 0x1F;
+        data[e + 3] = 4;
+        put32(&mut data, VS_INPUT_COUNT, 1);
+        let o = VS_OUTPUTS;
+        data[o] = 6;
+        data[o + 1] = 2;
+        data[o + 2] = 3;
+        data[o + 5] = 3;
+        put32(&mut data, VS_OUTPUT_COUNT, 1);
+        put32(&mut data, MS_CLIP_CNTL, 0x55);
+        let info = MS_INFO;
+        data[info..info + 2].copy_from_slice(&96u16.to_le_bytes());
+        data[info + 2..info + 4].copy_from_slice(&64u16.to_le_bytes());
+        data[info + 4..info + 6].copy_from_slice(&32u16.to_le_bytes());
+        data[info + 7] = 2;
+
+        let io = vs_io(&data).unwrap();
+        let StageIo::Vs { inputs, outputs } = io else {
+            panic!("unexpected io")
+        };
+        assert_eq!(
+            inputs,
+            vec![VsInput {
+                usage: Usage::Generic,
+                row: 1,
+                mask: 0xF,
+                vgpr: 4
+            }]
+        );
+        assert_eq!(
+            outputs,
+            vec![VsOutput {
+                usage: Usage::Generic,
+                row: 2,
+                param: 3,
+                fp16: true,
+                pack2: true,
+            }]
+        );
+
+        let io = ms_io(&data, 4096).unwrap();
+        let StageIo::Ms(mesh) = io else {
+            panic!("unexpected io")
+        };
+        assert_eq!(mesh.outputs.len(), 1);
+        assert_eq!(mesh.clip_cntl, 0x55);
+        assert_eq!(
+            (mesh.threads, mesh.max_vertices, mesh.max_primitives),
+            (96, 64, 32)
+        );
+        assert_eq!(mesh.topology, 2);
+        assert_eq!(mesh.lds_bytes, 4096);
+
+        let err = ms_io(&data[..MS_INFO], 0).unwrap_err();
+        assert!(
+            matches!(err, Malformed("stage data out of bounds")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn patched_code_writes_ps_export_patch_words() {
+        let program = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: true,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                cb_shader_mask: 0,
+                patches: vec![ExportPatch {
+                    mrt: 0,
+                    offset: 1,
+                    code: vec![0xDEAD_BEEF, 0xCAFE_F00D],
+                }],
+            },
+            code: vec![0xAA; 16],
+        };
+        let out = program.patched_code();
+        assert_eq!(&out[0..4], &[0xAA; 4]);
+        assert_eq!(
+            u32::from_le_bytes(out[4..8].try_into().unwrap()),
+            0xDEAD_BEEF
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[8..12].try_into().unwrap()),
+            0xCAFE_F00D
+        );
+        assert_eq!(&out[12..16], &[0xAA; 4]);
+    }
+
+    #[test]
+    fn native_programs_parses_xdat_xbch_and_fssm_end_to_end() {
+        let code = [0x11u8, 0x22, 0x33, 0x44];
+        let fssm = fssm_with_cs(&code, FLAG_WAVE32, 0x10, (1 << 1) | (1 << 10), [32, 1, 1]);
+        let part = part_with_xdat(&xbch(&fssm), KIND_NATIVE);
+        let out = native_programs(&part).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].stage, HwStage::Cs);
+        assert!(!out[0].wave64);
+        assert_eq!(out[0].vgprs, 0x10);
+        assert_eq!(out[0].code, code);
+    }
+}
