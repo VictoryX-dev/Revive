@@ -49,6 +49,8 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `VICTORYX_SHADER_REPLACE` | Folder of compiled replacement shaders; `0` runs every shader as translated (for bisecting) |
 | `VICTORYX_RETIRED_REPLACEMENTS` | On by default: the replacements VODKA retired are left out even when their files are in the folder (their programs run translated); `0` reads them, and with it `VICTORYX_ZERO_GS_RECT` is on again |
 | `VICTORYX_EXACT_OPT` | On by default: the shader translator's exact rewrites (the same bits as without them for every input; fewer non-uniform descriptor indices, shorter clamps and raw view guards); `0` (or `off`, `false`, `no`) gives the earlier translation byte for byte, for bisecting |
+| `VICTORYX_EXEC_CLEANUP` | On by default: compute programs only, a wave vote the branch into its block already answers becomes that answer, and a select nested on its own condition folds (the same values); `0` (or `off`, `false`, `no`) as before |
+| `VICTORYX_BOUNDED_LOOPS` | On by default: loops that walk a mask's bits (proven to end within 33 or 65 passes) get no iteration limit (the limit never stopped one); `0` (or `off`, `false`, `no`) keeps it |
 | `VICTORYX_RT_TLAS_FAST_BUILD` | `trace` (default) builds the per-frame ray-tracing top level for fast tracing; `1` the fast build as before, `0` the title's flags |
 | `VICTORYX_PRIORITY_BOOST` | `keep` (default) keeps Windows' dynamic priority boost though the title turns it off; `0` passes the title's call on |
 | `VICTORYX_BG_TAIL_CORES` | `1` steers background workers onto the last 1-2 cores of a uniform 6-9 core CPU, as before; off by default (they run on every core) |

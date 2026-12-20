@@ -200,7 +200,7 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - The ray-tracing counters (u252) of 6 replacement shaders compiled in only for the
     diagnostics build (d582f18).
   - Wave votes the branch into their block already answers, and selects nested on their own
-    condition, folded in compute programs, as a switch (`VICTORYX_EXEC_CLEANUP`, off)
+    condition, folded in compute programs, as a switch (`VICTORYX_EXEC_CLEANUP`, on)
     (`fold_exec_masks`, 60e4ffd).
   - GPU-detile scratch arenas: a mip goes into the fullest arena it fits in, not the first
     (25f7ef9).
@@ -338,7 +338,7 @@ which licence. Nothing listed here is presented as ReVIve's own.
 - **What was taken** (each port says so in a comment):
   - The families of mask bit-walk loops its `bounded_loops` proves to end on their own
     (lowest-bit clears, `m & (m - 1)`, constant shifts), recognised on the console's scalar
-    code so such loops get no iteration limit, as a switch (`VICTORYX_BOUNDED_LOOPS`).
+    code so such loops get no iteration limit, as a switch (`VICTORYX_BOUNDED_LOOPS`, on).
   - Where the vehicles' two-layer buffer pool's allocate and free lie in the title, from
     `vehfree.rs`'s account of a title job spinning 22 s in the free-list walk: named in the
     stall observer's title-thread samples and in crash reports (`vx-loader` `title_sample`).

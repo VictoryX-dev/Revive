@@ -20,9 +20,10 @@
 //! (`structure::Structured::guards`), so every thread makes the same
 //! passes.
 //!
-//! With `VICTORYX_BOUNDED_LOOPS`, loops that walk the bits of a scalar mask
-//! are left without the limit too ([`Counted::walk_passes`]): they end
-//! within one pass more than the mask has bits, whatever the mask.
+//! Loops that walk the bits of a scalar mask are left without the limit
+//! too ([`Counted::walk_passes`]; `VICTORYX_BOUNDED_LOOPS=0` keeps it on
+//! them): they end within one pass more than the mask has bits, whatever
+//! the mask.
 
 use rustc_hash::FxHashMap as HashMap;
 
@@ -377,16 +378,21 @@ impl<'a> Counted<'a> {
     }
 }
 
-/// Whether `VICTORYX_BOUNDED_LOOPS` is `1` (also `on`, `true` or `yes`):
-/// loops that walk the bits of a scalar mask get no iteration limit
-/// ([`Counted::walk_passes`]). Off when unset: such a loop keeps the limit,
-/// as before. Part of the shader cache's key (`crate::SWITCHES`).
+/// Whether loops that walk the bits of a scalar mask get no iteration limit
+/// ([`Counted::walk_passes`], `VICTORYX_BOUNDED_LOOPS`): on unless the
+/// variable says `0`, `off`, `false` or `no`, which keeps the limit on such
+/// a loop as before. Exact: such a loop ends within 65 passes, far below
+/// the limit (`super::lower::LOOP_LIMIT`), so the limit never stops it and
+/// only its counter goes. Part of the shader cache's key (`crate::SWITCHES`).
 pub(super) fn bounded_loops() -> bool {
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ASKED.get_or_init(|| {
-        std::env::var_os("VICTORYX_BOUNDED_LOOPS").is_some_and(|v| {
-            matches!(v.to_string_lossy().trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-        })
+    *ASKED.get_or_init(|| bounded_loops_value(std::env::var_os("VICTORYX_BOUNDED_LOOPS").as_deref()))
+}
+
+/// [`bounded_loops`] of the variable's value (`None`: not set, which is on).
+fn bounded_loops_value(value: Option<&std::ffi::OsStr>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(v.to_string_lossy().trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
     })
 }
 
@@ -667,5 +673,27 @@ mod walk_tests {
             "s_endpgm",
         ];
         assert_eq!(walk(&words, &listing).0, None);
+    }
+
+    /// The switch is on unless the variable turns it off, and keys the
+    /// shader cache.
+    #[test]
+    fn the_bounded_loops_switch_is_on_unless_turned_off_and_keys_the_shader_cache() {
+        use std::ffi::OsStr;
+        assert!(super::bounded_loops_value(None), "on when unset");
+        for off in ["0", "off", "false", "no", " Off ", "FALSE", "No\n"] {
+            assert!(!super::bounded_loops_value(Some(OsStr::new(off))), "{off:?} turns it off");
+        }
+        for on in ["1", " On ", "true", "yes", "", "2"] {
+            assert!(super::bounded_loops_value(Some(OsStr::new(on))), "{on:?} leaves it on");
+        }
+        assert!(crate::SWITCHES.contains(&"VICTORYX_BOUNDED_LOOPS"));
+    }
+
+    /// The bound a walk gets lies far below the iteration limit, so a loop
+    /// left without the limit makes the passes it made with it.
+    #[test]
+    fn walk_bounds_lie_below_the_iteration_limit() {
+        assert!(65 < super::super::loop_limit());
     }
 }

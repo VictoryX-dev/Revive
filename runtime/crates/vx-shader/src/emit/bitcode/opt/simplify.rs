@@ -2316,20 +2316,21 @@ impl ExecFolds {
     }
 }
 
-/// Whether `VICTORYX_EXEC_CLEANUP` is `1` (also `on`, `true` or `yes`): compute programs
-/// fold wave votes and nested selects [`Module::fold_exec_masks`] proves. Off when unset
-/// until the census (`revive-runtime translate --counts`) shows programs it changes and
-/// they are measured. Part of the shader cache's key (`crate::SWITCHES`).
+/// Whether compute programs fold the wave votes and nested selects
+/// [`Module::fold_exec_masks`] proves (`VICTORYX_EXEC_CLEANUP`): on unless the variable
+/// says `0`, `off`, `false` or `no`. Exact: the same lanes compute the same values, only
+/// votes whose answer is already fixed and selects that pick the same arm go. Part of the
+/// shader cache's key (`crate::SWITCHES`).
 pub(crate) fn exec_cleanup() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| exec_cleanup_value(std::env::var("VICTORYX_EXEC_CLEANUP").ok().as_deref()))
 }
 
-/// [`exec_cleanup`] of the variable's value (`None`: not set).
+/// [`exec_cleanup`] of the variable's value (`None`: not set, which is on).
 fn exec_cleanup_value(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
+    !value.is_some_and(|v| {
         let v = v.trim();
-        ["1", "on", "true", "yes"].iter().any(|on| v.eq_ignore_ascii_case(on))
+        ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off))
     })
 }
 
@@ -2741,20 +2742,20 @@ mod tests {
     }
 
     #[test]
-    fn the_exec_cleanup_switch_is_off_unless_asked_and_keys_the_shader_cache() {
-        assert!(!super::exec_cleanup_value(None));
-        assert!(!super::exec_cleanup_value(Some("0")));
-        assert!(!super::exec_cleanup_value(Some("")));
-        assert!(super::exec_cleanup_value(Some("1")));
-        assert!(super::exec_cleanup_value(Some(" On ")));
+    fn the_exec_cleanup_switch_is_on_unless_turned_off_and_keys_the_shader_cache() {
+        assert!(super::exec_cleanup_value(None), "on when unset");
+        for off in ["0", "off", "false", "no", " Off ", "FALSE", "No\n"] {
+            assert!(!super::exec_cleanup_value(Some(off)), "{off:?} turns it off");
+        }
+        for on in ["1", " On ", "true", "yes", "", "2"] {
+            assert!(super::exec_cleanup_value(Some(on)), "{on:?} leaves it on");
+        }
         assert!(crate::SWITCHES.contains(&"VICTORYX_EXEC_CLEANUP"));
     }
 
-    #[test]
-    fn the_cleanup_leaves_the_module_alone_while_the_switch_is_off() {
-        if super::exec_cleanup() {
-            return; // set in this test run's environment
-        }
+    /// A vote behind a branch on its own predicate, kept by a store: the store's operand
+    /// after [`Module::exec_cleanup_after_guards`], and the vote.
+    fn cleaned_vote_behind_its_branch() -> (Votes, u32, V) {
         let mut t = Votes::new();
         let (entry, x) = (t.entry, t.x);
         let k0 = t.m.i32(0);
@@ -2767,7 +2768,27 @@ mod tests {
         t.m.terminate(join, Term::Ret);
 
         t.m.exec_cleanup_after_guards();
+        (t, on_yes, a)
+    }
+
+    #[test]
+    fn the_cleanup_leaves_the_module_alone_while_the_switch_is_off() {
+        if super::exec_cleanup() {
+            return; // on (the default) in this test run's environment
+        }
+        let (t, on_yes, a) = cleaned_vote_behind_its_branch();
         assert_eq!(t.kept(on_yes), a);
+    }
+
+    #[test]
+    fn the_cleanup_folds_the_vote_while_the_switch_is_on() {
+        if !super::exec_cleanup() {
+            return; // turned off in this test run's environment
+        }
+        let (mut t, on_yes, a) = cleaned_vote_behind_its_branch();
+        let yes_k = t.m.bool(true);
+        assert_ne!(yes_k, a);
+        assert_eq!(t.kept(on_yes), yes_k, "the branch into the block already answers the vote");
     }
 
     #[test]
