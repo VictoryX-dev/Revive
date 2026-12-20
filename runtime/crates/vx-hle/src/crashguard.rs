@@ -240,15 +240,45 @@ mod tests {
         assert!(SLOTS * 8 <= 0x20);
     }
 
-    /// The two stubs, run behind a call as the title's sites make them: a
-    /// child with a vtable is called (or asked), one without is skipped by
-    /// the right distance.
+    /// A page of ours holding `code`, run as `(rcx) -> rax` and released
+    /// when dropped.
+    struct Page(*mut u8);
+
+    impl Page {
+        fn new(code: &[u8]) -> Self {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+            assert!(code.len() <= 4096);
+            // SAFETY: a fresh page of ours, `code` copied into it whole.
+            unsafe {
+                let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+                assert!(!page.is_null());
+                std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+                Self(page)
+            }
+        }
+
+        fn run(&self, rcx: usize) -> u64 {
+            // SAFETY: each test's code is written for this signature and
+            // keeps the registers the ABI asks it to.
+            let run: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(self.0) };
+            run(rcx)
+        }
+    }
+
+    impl Drop for Page {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: the page `new` allocated, no longer run.
+            unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    /// The pass-on stub, run behind a call as the title's site makes it: a
+    /// child with a vtable is called, one without is skipped by the right
+    /// distance.
     #[test]
     fn a_null_vtable_child_is_skipped_and_others_are_called() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
-        };
         static CALLED: AtomicUsize = AtomicUsize::new(0);
         extern "system" fn pass_on(child: usize) {
             CALLED.store(child, Ordering::Relaxed);
@@ -281,17 +311,60 @@ mod tests {
         vtable[5] = pass_on as *const () as usize;
         let child = [&raw const vtable as usize];
         let dead = [0usize];
-        // SAFETY: a page of ours, written, run with the signature it is
-        // written for and released.
-        unsafe {
-            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
-            assert!(!page.is_null());
-            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
-            let run: extern "system" fn(usize) -> u32 = std::mem::transmute(page);
-            assert_eq!(run(child.as_ptr() as usize), 1);
-            assert_eq!(CALLED.load(Ordering::Relaxed), child.as_ptr() as usize, "called with the child in rcx");
-            assert_eq!(run(dead.as_ptr() as usize), 2);
-            VirtualFree(page.cast(), 0, MEM_RELEASE);
-        }
+        let page = Page::new(&code);
+        assert_eq!(page.run(child.as_ptr() as usize), 1);
+        assert_eq!(CALLED.load(Ordering::Relaxed), child.as_ptr() as usize, "called with the child in rcx");
+        assert_eq!(page.run(dead.as_ptr() as usize), 2);
+    }
+
+    /// The question's stub, run behind a call as the title's site makes
+    /// it: a child with a vtable gets the `mov edx` and goes on after the
+    /// call, one without is skipped to the next child with `edx` untouched.
+    #[test]
+    fn a_null_vtable_child_is_not_asked() {
+        // run(child) -> rdx << 32 | 1 asked / 2 skipped: push rdi;
+        // mov rdi, rcx; xor edx, edx; call stub; <skip lands at +0x3A past
+        // the call>.
+        //   00 57             push rdi
+        //   01 48 89 CF       mov rdi, rcx
+        //   04 48 83 EC 20    sub rsp, 20h
+        //   08 31 D2          xor edx, edx
+        //   0A E8 rel32       call STUB
+        //   0F B8 01 00 00 00 mov eax, 1
+        //   14 48 C1 E2 20    shl rdx, 20h
+        //   18 48 09 D0       or rax, rdx
+        //   1B EB 00          jmp end (0x1D)
+        //   1D 48 83 C4 20    add rsp, 20h
+        //   21 5F             pop rdi
+        //   22 C3             ret
+        //   ...               (the skip's landing at 0x0F + 0x3A = 0x49)
+        //   49 B8 02 00 00 00 mov eax, 2
+        //   4E 48 C1 E2 20    shl rdx, 20h
+        //   52 48 09 D0       or rax, rdx
+        //   55 EB C6          jmp end (0x1D)
+        const STUB: usize = 0x80;
+        const ASKED: usize = 0x0F;
+        const END: usize = 0x1D;
+        const TAIL: [u8; 7] = [0x48, 0xC1, 0xE2, 0x20, 0x48, 0x09, 0xD0];
+        let mut code = vec![0xCCu8; STUB + ASK_STUB.len()];
+        code[..0x0A].copy_from_slice(&[0x57, 0x48, 0x89, 0xCF, 0x48, 0x83, 0xEC, 0x20, 0x31, 0xD2]);
+        code[0x0A] = 0xE8;
+        code[0x0B..ASKED].copy_from_slice(&((STUB - ASKED) as i32).to_le_bytes());
+        code[ASKED..ASKED + 5].copy_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]);
+        code[0x14..0x1B].copy_from_slice(&TAIL);
+        code[0x1B..END].copy_from_slice(&[0xEB, 0x00]);
+        code[END..0x23].copy_from_slice(&[0x48, 0x83, 0xC4, 0x20, 0x5F, 0xC3]);
+        let skip = ASKED + usize::from(ASK_STUB[16]);
+        assert_eq!(skip, 0x49);
+        code[skip..skip + 5].copy_from_slice(&[0xB8, 0x02, 0x00, 0x00, 0x00]);
+        code[skip + 5..skip + 12].copy_from_slice(&TAIL);
+        code[skip + 12..skip + 14].copy_from_slice(&[0xEB, (END as i32 - (skip + 14) as i32) as u8]);
+        code[STUB..].copy_from_slice(&ASK_STUB);
+        // A child's first word is its vtable; only whether it is zero counts.
+        let child = [0x1234_5678usize];
+        let dead = [0usize];
+        let page = Page::new(&code);
+        assert_eq!(page.run(child.as_ptr() as usize), 0x1D45_8290_0000_0001, "asked, with edx = 1D458290h");
+        assert_eq!(page.run(dead.as_ptr() as usize), 2, "skipped, edx untouched");
     }
 }
