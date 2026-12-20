@@ -478,7 +478,9 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 /// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
 /// pages written since tracking began and the asking that last found each
 /// written, with the number of the asking that stands (as [`writes`] gives
-/// it). `None` if the kernel would have to be asked.
+/// it). `None` if the kernel would have to be asked. The layer asks
+/// [`asked_any`]; the tests compare the two.
+#[cfg(test)]
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
@@ -492,17 +494,6 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// view memory, which is guarded.
 pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     writes_fresh_marked(start, end, None).map(|(now, written, _)| (now, written))
-}
-
-/// [`writes`], and when `marks` is `Some`, appends per-2 MiB chunk write marks
-/// collected under the same journal lock (`VICTORYX_COLD_SKIP`,
-/// `crate::shadow::cold_skip`).
-pub(crate) fn writes_marked(
-    start: usize,
-    end: usize,
-    marks: Option<&mut Vec<(usize, u64)>>,
-) -> Option<(u64, Vec<(usize, u64)>)> {
-    writes_fresh_marked(start, end, marks).map(|(now, written, _)| (now, written))
 }
 
 /// Fast read-only probe for `VICTORYX_COLD_SKIP`: if `[start, end)` is already
@@ -529,14 +520,56 @@ pub(crate) fn writes_fresh(start: usize, end: usize) -> Option<(u64, Vec<(usize,
     writes_fresh_marked(start, end, None)
 }
 
+/// Whether `pred(page, asking)` holds for any page of `[start, end)` that the
+/// journal has as written, answered from the journal alone as [`asked`]
+/// would: `None` if the range is not in one asked ahead. Unlike [`asked`] it
+/// builds no list and stops at the first page that matches: the refresh's
+/// staleness check (`Shadow::stale_why`) only wants to know whether one
+/// exists, and runs per range shaders may write, on recording threads.
+///
+/// Ported from `skuza-oss/vodka` `ec760fe` (GPL-3.0-or-later).
+pub(crate) fn asked_any(start: usize, end: usize, pred: impl FnMut(usize, u64) -> bool) -> Option<bool> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let j = journal_read();
+    ahead_covers(&j.ahead, first, last).then(|| j.written.any_in_range(first, last, pred))
+}
+
+/// [`writes`] into `out` (emptied first) in place of a new list, its
+/// asking's number returned; when `marks` is `Some`, the per-2 MiB chunk
+/// write marks are appended to it under the same journal lock
+/// (`VICTORYX_COLD_SKIP`, `crate::shadow::cold_skip`). A refresh asks this per range it copies, on
+/// recording threads, so a caller that keeps `out` between calls allocates
+/// nothing once it has grown.
+///
+/// Ported from `skuza-oss/vodka` `ec760fe` (GPL-3.0-or-later).
+pub(crate) fn writes_marked_into(
+    start: usize,
+    end: usize,
+    marks: Option<&mut Vec<(usize, u64)>>,
+    out: &mut Vec<(usize, u64)>,
+) -> Option<u64> {
+    writes_fresh_marked_into(start, end, marks, out).map(|(now, _)| now)
+}
+
 fn writes_fresh_marked(
     start: usize,
     end: usize,
-    mut marks: Option<&mut Vec<(usize, u64)>>,
+    marks: Option<&mut Vec<(usize, u64)>>,
 ) -> Option<(u64, Vec<(usize, u64)>, bool)> {
+    let mut written = Vec::new();
+    writes_fresh_marked_into(start, end, marks, &mut written).map(|(now, fresh)| (now, written, fresh))
+}
+
+fn writes_fresh_marked_into(
+    start: usize,
+    end: usize,
+    mut marks: Option<&mut Vec<(usize, u64)>>,
+    out: &mut Vec<(usize, u64)>,
+) -> Option<(u64, bool)> {
     let _zone = vx_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    out.clear();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Fast read-only path: when asked ahead for the submission, parallel
     // refresh threads share the journal without serializing on a mutex.
@@ -546,7 +579,8 @@ fn writes_fresh_marked(
             if let Some(m) = marks.as_deref_mut() {
                 j.written.collect_chunk_marks(first, last, m);
             }
-            return Some((j.ahead_asked, j.written.collect_range(first, last), false));
+            j.written.collect_range_into(first, last, out);
+            return Some((j.ahead_asked, false));
         }
     }
     let mut j = journal_write();
@@ -556,7 +590,8 @@ fn writes_fresh_marked(
         if let Some(m) = marks.as_deref_mut() {
             j.written.collect_chunk_marks(first, last, m);
         }
-        return Some((j.ahead_asked, j.written.collect_range(first, last), false));
+        j.written.collect_range_into(first, last, out);
+        return Some((j.ahead_asked, false));
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -623,7 +658,8 @@ fn writes_fresh_marked(
     if let Some(m) = marks.as_deref_mut() {
         written.collect_chunk_marks(first, last, m);
     }
-    Some((now, written.collect_range(first, last), fresh))
+    written.collect_range_into(first, last, out);
+    Some((now, fresh))
 }
 
 /// Guarded blocks of view memory.
@@ -940,6 +976,8 @@ fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
         Err(std::sync::TryLockError::WouldBlock) => {
             let started = std::time::Instant::now();
             let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
+            // batch B5: the wait in a profile, beside `LOCK_WAITS`' sum.
+            let _zone = vx_tracy::zone!("write watch: waiting for the journal's lock");
             let g = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
             LOCK_WAITS[1].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
@@ -961,6 +999,8 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
         Err(std::sync::TryLockError::WouldBlock) => {
             let started = std::time::Instant::now();
             let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
+            // batch B5: the wait in a profile, beside `LOCK_WAITS`' sum.
+            let _zone = vx_tracy::zone!("write watch: waiting for the journal's lock");
             let g = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
             LOCK_WAITS[1].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
@@ -2795,6 +2835,60 @@ mod tests {
         assert!(!fresh_answer(2));
     }
 
+    /// The journal's standing asking is one for the process: the tests that
+    /// make one run one at a time.
+    static ASK_ONCE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// `asked_any` and `writes_marked_into` answer as `asked` and the
+    /// listing `writes` do, from the standing asking, and `None` where it does
+    /// not reach; `writes_marked_into` empties and refills the caller's list.
+    #[test]
+    fn asked_any_and_writes_into_agree_with_the_listing_answers() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let _one = ASK_ONCE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const SIZE: usize = 8 << 20;
+        // SAFETY: a reservation of our own, written only below and freed at the end.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(base, 0);
+        let (start, end) = (base, base + 3 * PAGE);
+        let ranges = [(base, base + PAGE), (base + 2 * PAGE, base + 3 * PAGE)];
+        // SAFETY: committed read-write memory of the reservation above.
+        unsafe { ((base + 2 * PAGE + 10) as *mut u8).write_volatile(1) };
+        let written_page = (base + 2 * PAGE) / PAGE;
+        let marked = ask_once_begin(&ranges);
+        assert!(marked, "two ranges close together are asked ahead");
+        ask_once_finish(&ranges, marked);
+
+        let (a, pages) = asked(start, end).expect("held by the standing asking");
+        assert!(pages.iter().any(|&(p, _)| p == written_page));
+        assert_eq!(asked_any(start, end, |p, _| p == written_page), Some(true));
+        assert_eq!(asked_any(start, end, |_, w| w > a), Some(false));
+        assert_eq!(asked_any(start, base + PAGE, |p, _| p == written_page), Some(false));
+        // Out of the standing asking: the kernel would have to be asked.
+        assert_eq!(asked_any(base + (6 << 20), base + (7 << 20), |_, _| true), None);
+
+        let mut out = vec![(0, 0); 3];
+        let mut marks = Vec::new();
+        assert_eq!(writes_marked_into(start, end, Some(&mut marks), &mut out), Some(a));
+        assert_eq!(out, pages);
+        let mut marks_old = Vec::new();
+        let (n, listed, _) = writes_fresh_marked(start, end, Some(&mut marks_old)).expect("write-watched");
+        assert_eq!((n, &listed), (a, &pages));
+        assert_eq!(marks, marks_old);
+        let room = out.capacity();
+        assert_eq!(writes_marked_into(start, end, None, &mut out), Some(a));
+        assert_eq!(out, pages);
+        assert_eq!(out.capacity(), room);
+        ask_once_end();
+        // SAFETY: the reservation above, no longer used.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
     /// The race [`ask_once`] closes: a `writes_fresh` between its ahead
     /// asking and its askings of the ranges that asking left out asks the
     /// kernel under a number `n` past the ahead asking's `a`, and a page the
@@ -2803,6 +2897,7 @@ mod tests {
     /// update would skip the page.
     #[test]
     fn a_writes_answer_between_an_ask_onces_askings_is_not_fresh() {
+        let _one = ASK_ONCE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };

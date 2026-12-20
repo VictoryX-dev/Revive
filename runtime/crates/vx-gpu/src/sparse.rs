@@ -672,22 +672,87 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
 }
 
+/// One region of an `UpdateTileMappings` call: `tiles` tiles of the buffer from `tile`, mapped
+/// to the heap's tiles from `at`, or to NULL (`at` is `None`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Run {
+    tile: u32,
+    tiles: u32,
+    at: Option<u32>,
+}
+
+/// `runs`, sorted by `tile`, with each run that starts where the one before it ends, and whose
+/// heap tiles follow on from that one's too (or both map to NULL), joined into it. One region
+/// maps the same tiles to the same memory as the two did, and the driver walks one range in
+/// place of two: a burst of streamed pieces maps many neighbouring chunks of one buffer in one
+/// submission. Runs that overlap, or touch only in the buffer, stay apart.
+///
+/// Ported from `skuza-oss/vodka` `468eb24` (GPL-3.0-or-later).
+fn merge_runs(runs: impl IntoIterator<Item = Run>) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::new();
+    for run in runs {
+        if let Some(last) = out.last_mut()
+            && last.tile.checked_add(last.tiles) == Some(run.tile)
+            && let Some(tiles) = last.tiles.checked_add(run.tiles)
+        {
+            let follows = match (last.at, run.at) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.checked_add(last.tiles) == Some(b),
+                _ => false,
+            };
+            if follows {
+                last.tiles = tiles;
+                continue;
+            }
+        }
+        out.push(run);
+    }
+    out
+}
+
+/// Whether [`update`] joins neighbouring runs ([`merge_runs`]): on unless
+/// `VICTORYX_SPARSE_COALESCE` is an off word, which keeps one region a chunk as before.
+fn merging() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = vx_core::switch::word(
+            "VICTORYX_SPARSE_COALESCE",
+            &["0", "off", "false", "no", "1", "on", "true", "yes"],
+        )
+        .is_some_and(|w| matches!(w, "0" | "off" | "false" | "no"));
+        if off {
+            tracing::info!("sparse: one tile region a chunk (VICTORYX_SPARSE_COALESCE=0)");
+        }
+        !off
+    })
+}
+
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
 fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
-    ops.sort_by_key(key);
+    let merge = merging();
+    if merge {
+        // Within a group the order of the runs does not matter: a send maps a chunk at most
+        // once (`Chunk::mapped`) and unmaps it at most once, so no two runs of one group
+        // overlap. Sorting by tile puts neighbours next to each other.
+        ops.sort_by_key(|o| (key(o), o.tile));
+    } else {
+        ops.sort_by_key(key);
+    }
     for group in ops.chunk_by(|a, b| key(a) == key(b)) {
+        let runs = group.iter().map(|o| Run { tile: o.tile, tiles: o.tiles, at: o.heap.as_ref().map(|h| h.1) });
+        let runs: Vec<Run> = if merge { merge_runs(runs) } else { runs.collect() };
         let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
-            group.iter().map(|o| D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
+            runs.iter().map(|r| D3D12_TILED_RESOURCE_COORDINATE { X: r.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
         let sizes: Vec<D3D12_TILE_REGION_SIZE> =
-            group.iter().map(|o| D3D12_TILE_REGION_SIZE { NumTiles: o.tiles, UseBox: false.into(), ..Default::default() }).collect();
-        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = group
+            runs.iter().map(|r| D3D12_TILE_REGION_SIZE { NumTiles: r.tiles, UseBox: false.into(), ..Default::default() }).collect();
+        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = runs
             .iter()
-            .map(|o| if o.heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL })
+            .map(|r| if r.at.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL })
             .collect();
-        let offsets: Vec<u32> = group.iter().map(|o| o.heap.as_ref().map_or(0, |h| h.1)).collect();
-        let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
-        let n = group.len() as u32;
+        let offsets: Vec<u32> = runs.iter().map(|r| r.at.unwrap_or(0)).collect();
+        let counts: Vec<u32> = runs.iter().map(|r| r.tiles).collect();
+        let n = runs.len() as u32;
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
         unsafe {
@@ -816,5 +881,52 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::{Run, merge_runs};
+
+    fn run(tile: u32, tiles: u32, at: Option<u32>) -> Run {
+        Run { tile, tiles, at }
+    }
+
+    #[test]
+    fn neighbouring_null_runs_join_and_a_gap_splits_them() {
+        let runs = merge_runs([run(0, 16, None), run(16, 16, None), run(48, 16, None), run(64, 16, None)]);
+        assert_eq!(runs, [run(0, 32, None), run(48, 32, None)]);
+    }
+
+    #[test]
+    fn mapped_runs_join_only_where_the_heap_tiles_follow_on() {
+        let runs = merge_runs([
+            run(0, 16, Some(100)),
+            run(16, 16, Some(116)),
+            // Next in the buffer, but elsewhere in the heap.
+            run(32, 16, Some(200)),
+            run(48, 16, Some(216)),
+        ]);
+        assert_eq!(runs, [run(0, 32, Some(100)), run(32, 32, Some(200))]);
+    }
+
+    #[test]
+    fn overlapping_or_mixed_runs_never_join() {
+        // Overlap: the second starts inside the first.
+        let runs = merge_runs([run(0, 16, None), run(8, 16, None)]);
+        assert_eq!(runs.len(), 2);
+        // A mapped run next to a NULL one.
+        let runs = merge_runs([run(0, 16, Some(0)), run(16, 16, None)]);
+        assert_eq!(runs.len(), 2);
+        // The same run twice.
+        let runs = merge_runs([run(0, 16, Some(0)), run(0, 16, Some(0))]);
+        assert_eq!(runs.len(), 2);
+    }
+
+    #[test]
+    fn a_joined_run_that_would_overflow_stays_apart() {
+        let runs = merge_runs([run(0, u32::MAX - 1, None), run(u32::MAX - 1, 4, None)]);
+        assert_eq!(runs.len(), 2);
+        assert!(merge_runs(std::iter::empty()).is_empty());
     }
 }

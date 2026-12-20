@@ -202,6 +202,20 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Wave votes the branch into their block already answers, and selects nested on their own
     condition, folded in compute programs, as a switch (`VICTORYX_EXEC_CLEANUP`, off)
     (`fold_exec_masks`, 60e4ffd).
+  - GPU-detile scratch arenas: a mip goes into the fullest arena it fits in, not the first
+    (25f7ef9).
+  - Neighbouring tile mappings of a reserved buffer sent to `UpdateTileMappings` as one region
+    (468eb24), with a switch to send one a chunk (`VICTORYX_SPARSE_COALESCE=0`).
+  - The write-watch staleness check stops at the first stale page and builds no list, and a
+    refresh fills a list its thread keeps (ec760fe).
+  - Slots of a shared small page of the streaming allocator kept out of reuse while a storage
+    read still writes them (c21b51c), with a switch to free them at once
+    (`VICTORYX_PAGER_SLOT_REST=0`).
+  - One maker a kind for the layer's placed-buffer heaps, a retry a second after a heap refused for
+    want of memory, and an upload heap made ahead on a thread of its own as a switch
+    (`VICTORYX_HEAP_GROW_ONE`), from its `heaps.rs` (`needs_room`, growth lock, `Growth::RetryAfter`).
+  - Windows of title memory outside buffers made with no lock on their table, asks that find
+    theirs sharing it, as a switch (`VICTORYX_LOOSE_UNLOCKED_MAKE`) (0585b40).
 
 ## Fixes from larp-more-better
 
@@ -217,6 +231,11 @@ which licence. Nothing listed here is presented as ReVIve's own.
     stall observer's title-thread samples and in crash reports (`vx-loader` `title_sample`).
   - `WaveSize(32)` for AMD compute programs that need no particular wave size, as a switch
     (`VICTORYX_CS_WAVE32`, off) (309fb14, its R10 `fd58300`).
+  - One thread at a time makes the host copy of a title buffer, the others waiting for it, as a
+    switch (`VICTORYX_ONE_MAKER`), from its `LARP_ONE_MAKER`.
+  - Small host copies of title buffers placed in shared CPU write-back heaps instead of a
+    committed buffer each, as a switch (`VICTORYX_MIRROR_SLABS`), from its `copyslab.rs`, with
+    ReVIve's rule that a range is never placed twice in place of its reuse of zeroed ranges.
 
 ## Pipeline workers from VIctory Bogdy
 
