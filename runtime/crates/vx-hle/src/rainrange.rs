@@ -104,3 +104,62 @@ mod count {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vx_game::hooks::{Function, RainHeightRange};
+    use vx_game::mips::CallSite;
+
+    #[test]
+    fn prepared_range_is_read_back_through_the_table_offset() {
+        assert!(TABLE.get().is_none());
+        let base = RANGE.as_ptr() as usize;
+        assert_eq!(read(), base);
+        assert_eq!(read(), base, "no table: the range is read at offset zero");
+        unsafe { prepared(0) };
+        assert_eq!(
+            [RANGE[0].load(Relaxed), RANGE[1].load(Relaxed)],
+            [0, 0],
+            "without a table prepare writes nothing"
+        );
+
+        let table: &'static RainHeightRange = Box::leak(Box::new(RainHeightRange {
+            prepare: Function {
+                rva: 0x1110,
+                entry: &[],
+                rip_relative: &[],
+            },
+            reads: [
+                CallSite {
+                    rva: 0x2220,
+                    bytes: [0; 5],
+                },
+                CallSite {
+                    rva: 0x2230,
+                    bytes: [0; 5],
+                },
+            ],
+            range_at: 12,
+        }));
+        hooked(table);
+        assert_eq!(read(), base.wrapping_sub(table.range_at));
+
+        let mut first = [0x3F80_0000u32, 0xC000_0000];
+        let phase = (&mut first as *mut [u32; 2] as usize).wrapping_sub(table.range_at);
+        unsafe { prepared(phase) };
+        assert_eq!([RANGE[0].load(Relaxed), RANGE[1].load(Relaxed)], first);
+        let at = read().wrapping_add(table.range_at) as *const [u32; 2];
+        assert_eq!(unsafe { at.read_unaligned() }, first);
+
+        let mut second = [0x0000_0000u32, 0xFFFF_FFFF];
+        let phase = (&mut second as *mut [u32; 2] as usize).wrapping_sub(table.range_at);
+        unsafe { prepared(phase) };
+        assert_eq!(
+            [RANGE[0].load(Relaxed), RANGE[1].load(Relaxed)],
+            second,
+            "a later prepare replaces the earlier range"
+        );
+        assert_eq!(RANGE.as_ptr().wrapping_add(1) as usize, base + 4);
+    }
+}
