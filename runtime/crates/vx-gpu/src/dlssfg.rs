@@ -831,8 +831,9 @@ static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
 static PENDING: Mutex<Vec<(usize, Option<Inputs>)>> = Mutex::new(Vec::new());
 static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
-/// The inputs of the dispatch last submitted, until a present takes them.
-static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
+/// The inputs of the dispatch last submitted, until a present takes them; `Some(None)`: the
+/// last dispatch was missed (`missed_upscale`).
+static SUBMITTED: Mutex<Option<Option<Inputs>>> = Mutex::new(None);
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
@@ -847,6 +848,10 @@ static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Since the start: frames not generated because the title's step was off its rhythm
+/// ([`on_rhythm`]), and because of a gap or the window out of focus ([`discontinuity`]).
+static OFF_RHYTHM: AtomicU64 = AtomicU64::new(0);
+static GAPS: AtomicU64 = AtomicU64::new(0);
 static COPIED: AtomicU64 = AtomicU64::new(0);
 static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
@@ -1053,7 +1058,7 @@ pub(crate) fn missed_upscale(title_list: Option<This>) {
     if let Some(list) = title_list {
         record_pending_for(list, None);
     } else {
-        *held(&SUBMITTED) = None;
+        *held(&SUBMITTED) = Some(None);
     }
 }
 
@@ -1084,19 +1089,76 @@ pub(crate) fn submitted(lists: &[This]) {
     for &list in lists {
         if let Some(item) = take_pending(&mut pending, list as usize) {
             let mut submitted = held(&SUBMITTED);
-            match item {
-                Some(mut inputs) => {
-                    // A dispatch no present took: its reset still counts.
-                    inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
-                    *submitted = Some(inputs);
-                }
-                None => {
-                    *submitted = None;
-                }
-            }
+            let mut item = item;
+            // A dispatch no present took: its reset still counts; and a missed one before it
+            // (with `VICTORYX_FG_CARRY_RESET`) breaks the run as a reset does.
+            carry_reset(submitted.as_mut(), &mut item, carries_misses(), |i| &mut i.reset);
+            *submitted = Some(item);
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
+}
+
+/// The inputs of the dispatch last submitted, taken by a present (none when the last was
+/// missed, or there was none).
+fn take_submitted() -> Option<Inputs> {
+    held(&SUBMITTED).take().flatten()
+}
+
+/// Whether a missed upscaler dispatch before the present of the same frame makes the
+/// dispatch after it a reset (`VICTORYX_FG_CARRY_RESET`, on unless `0`/`off`). Off: as
+/// before, the miss is forgotten when a dispatch follows it.
+fn carries_misses() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "VICTORYX_FG_CARRY_RESET", "frame generation: a missed upscale before a present resets the next")
+}
+
+/// What was submitted before `next` and not taken by a present (`previous`: `None` when
+/// nothing was; `Some(None)` a missed dispatch) carried into it: an earlier reset always,
+/// a miss with `misses`. Ported from skuza-oss/vodka (GPL-3.0-or-later), `carry_reset`.
+fn carry_reset<T>(previous: Option<&mut Option<T>>, next: &mut Option<T>, misses: bool, reset: impl Fn(&mut T) -> &mut bool) {
+    if let (Some(prior), Some(input)) = (previous, next) {
+        let carried = match prior.as_mut() {
+            Some(earlier) => *reset(earlier),
+            None => misses,
+        };
+        *reset(input) |= carried;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_missed_dispatch_before_the_same_present_resets_the_next() {
+    struct In {
+        reset: bool,
+    }
+    fn at(i: &mut In) -> &mut bool {
+        &mut i.reset
+    }
+    // Nothing before it: as it is.
+    let mut next = Some(In { reset: false });
+    carry_reset(None, &mut next, true, at);
+    assert!(!next.unwrap().reset);
+    // An earlier dispatch's reset counts, with or without the switch.
+    for misses in [true, false] {
+        let mut next = Some(In { reset: false });
+        carry_reset(Some(&mut Some(In { reset: true })), &mut next, misses, at);
+        assert!(next.unwrap().reset);
+        let mut next = Some(In { reset: false });
+        carry_reset(Some(&mut Some(In { reset: false })), &mut next, misses, at);
+        assert!(!next.unwrap().reset);
+    }
+    // A miss: a reset with the switch, forgotten without.
+    let mut next = Some(In { reset: false });
+    carry_reset(Some(&mut None), &mut next, true, at);
+    assert!(next.unwrap().reset);
+    let mut next = Some(In { reset: false });
+    carry_reset(Some(&mut None), &mut next, false, at);
+    assert!(!next.unwrap().reset);
+    // A miss after a dispatch stays a miss.
+    let mut next: Option<In> = None;
+    carry_reset(Some(&mut Some(In { reset: true })), &mut next, true, at);
+    assert!(next.is_none());
 }
 
 #[cfg(test)]
@@ -1400,6 +1462,13 @@ struct Presenting {
     anew: bool,
     /// The time between the title's last two presents.
     step: Duration,
+    /// The next step is taken as [`Self::interval`] as it is, not averaged into it: the one
+    /// before it was a gap or out of focus ([`discontinuity`]).
+    seed: bool,
+    /// How long after the title's last present its own picture was due to be shown, when
+    /// generated pictures came before it (manual pacing); `None` when it was shown at the
+    /// present. What [`on_rhythm`] measures the next step from.
+    kept_after: Option<Duration>,
     failures: u32,
     /// The first generated picture of the title's last frame, until the card
     /// has made it: our fence's value behind it, and the title's present.
@@ -1437,6 +1506,10 @@ struct Presenting {
     due: VecDeque<Due>,
     /// When the last picture was shown (with `apart`).
     last_shown: Option<Instant>,
+    /// When the title's own picture was last shown from the present queue (with `apart`), and
+    /// whether generated pictures came before it (its frame was generated to): what
+    /// [`pace_apart`] measures the next frame's first generated picture from ([`spaced`]).
+    kept_shown: Option<(Instant, bool)>,
 }
 
 /// A picture to show (with [`Presenting::apart`]): of a frame whose list of ours signals our
@@ -1492,6 +1565,7 @@ impl Presenting {
             shown_retiring: Vec::new(),
             due: VecDeque::new(),
             last_shown: None,
+            kept_shown: None,
             swap_chain: swap_chain.clone(),
             window,
             fence,
@@ -1509,6 +1583,8 @@ impl Presenting {
             earlier: None,
             anew: true,
             step: Duration::from_micros(33_333),
+            seed: false,
+            kept_after: None,
             failures: 0,
             anchor: None,
             meter: ShownMeter::new(),
@@ -1679,10 +1755,16 @@ impl Presenting {
     /// Of what waits (with [`Self::apart`]): the entries of `set` (all, with None) are taken
     /// out; a title's picture among them is shown now, late, the generated ones let go. Before
     /// the set is written again, and before the title's own presents go the plain way.
-    fn flush_due(&mut self, host: &Host, set: Option<usize>) {
+    /// True when a title's picture was among them. With a set given that is the set of the
+    /// frame two before the one presenting now: two of the title's frames came before that
+    /// picture was shown (the present queue is a whole frame behind). A picture of the frame
+    /// right before that still waits is not counted: with `apart` it is shown at its time after
+    /// the card made it, which is commonly after the title's next present.
+    fn flush_due(&mut self, host: &Host, set: Option<usize>) -> bool {
         let (out, keep): (Vec<Due>, Vec<Due>) =
             std::mem::take(&mut self.due).into_iter().partition(|d| set.is_none_or(|s| d.set == s));
         self.due = keep.into();
+        let mut hurried = false;
         for d in out {
             match d.shown {
                 Shown::Generated(_) => {
@@ -1690,10 +1772,13 @@ impl Presenting {
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
+                    hurried = true;
                     self.show_from(host, d.set, Shown::Kept);
+                    self.kept_shown = Some((Instant::now(), d.offset != Duration::ZERO));
                 }
             }
         }
+        hurried
     }
 
     /// Shows a picture of `set` from the present queue (with [`Self::apart`]).
@@ -1968,14 +2053,15 @@ impl Presenting {
     }
 
     /// The title's next frame is here: of what still waits, the generated
-    /// pictures are let go and the title's own picture is shown now.
-    fn catch_up(&mut self, host: &Host) {
+    /// pictures are let go and the title's own picture is shown now. True when the title's
+    /// own picture was still waiting.
+    fn catch_up(&mut self, host: &Host) -> bool {
         if self.apart {
-            self.flush_due(host, None);
-            return;
+            return self.flush_due(host, None);
         }
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
+        let mut hurried = false;
         for (_, shown) in waiting {
             match shown {
                 Shown::Generated(_) => {
@@ -1983,10 +2069,12 @@ impl Presenting {
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
+                    hurried = true;
                     self.show(host, Shown::Kept);
                 }
             }
         }
+        hurried
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
@@ -2546,7 +2634,7 @@ fn present_xefg(
     hudless: Option<ID3D12Resource>,
     xefg: &mut crate::xefg::Presentation,
 ) -> bool {
-    let inputs = held(&SUBMITTED).take();
+    let inputs = take_submitted();
     if plain || crate::xefg::target_multiplier() < 2 {
         xefg.disable_and_wait();
         return false;
@@ -2735,6 +2823,8 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
+    // With planes over the picture the capture is never used: none is taken for the next.
+    crate::hudless::planes_over(!over.is_empty());
     if let Some(xefg) = proxy.as_deref_mut().and_then(|p| p.as_xefg_mut()) {
         return present_xefg(host, swap_chain, shown, over, size, window, format, plain, hudless, xefg);
     }
@@ -2767,26 +2857,38 @@ pub(crate) fn present(
     p.land();
     // What still waits is shown in the window as it was when it was made (with `apart`, at
     // its time, after this present: only a set about to be written again is hurried).
+    // `caught_up`: the title's own picture of the frame before was still waiting (with
+    // `apart`: of the frame two before, [`Presenting::flush_due`]).
+    let mut caught_up = false;
     if !p.apart {
-        p.catch_up(host);
+        caught_up = p.catch_up(host);
     }
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
+    let kept_after = p.kept_after.take();
+    let mut gap = false;
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
-        // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
-        let step = clamp_step(p.step);
-        p.interval = (p.interval + step) / 2;
+        gap = gap_cut() && discontinuity(p.step, focused_window(swap_chain));
+        if gap {
+            // Not averaged in: the step after it is taken as it is.
+            p.seed = true;
+        } else {
+            // Half the last step and half the one before: one long frame does
+            // not double the next frame's steps.
+            p.interval = next_interval(p.interval, p.step, std::mem::take(&mut p.seed));
+        }
     }
-    let inputs = held(&SUBMITTED).take();
+    let inputs = take_submitted();
     // Why this frame is presented as it is, if it is.
     // (With `apart`: what still waits is shown first, as the caller presents this one now.)
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
         if p.apart {
             p.flush_due(host, None);
+            // The caller shows the title's picture now, as it is.
+            p.kept_shown = Some((Instant::now(), false));
         }
         p.anew = true;
         p.earlier = None;
@@ -2794,6 +2896,11 @@ pub(crate) fn present(
     };
     if plain {
         return aside(p, &STEPPED_ASIDE);
+    }
+    if gap {
+        // Nothing is generated across a gap or while the window is out of focus: the next
+        // frame starts anew (ported from skuza-oss/vodka, GPL-3.0-or-later).
+        return aside(p, &GAPS);
     }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
@@ -2875,8 +2982,23 @@ pub(crate) fn present(
     // and the graphics queue writes it only once the present queue has shown from it.
     let set = if p.apart { p.set ^ 1 } else { 0 };
     if p.apart {
-        p.flush_due(host, Some(set));
+        caught_up |= p.flush_due(host, Some(set));
         host.graphics_after(&p.shown_fence, p.read[set]);
+    }
+    // A frame whose step is off the title's rhythm is not generated to: its generated picture
+    // would be shown at the wrong time (ported from skuza-oss/vodka, GPL-3.0-or-later,
+    // `Cadence::permit`). On the graphics queue decided here, before the generation, so the card
+    // does not make it for nothing; the frame's own picture is then shown as it is by the caller.
+    // With `apart` the pictures are not shown relative to the present but when the card has
+    // made them, so the spacing is tested where their times are known, in [`pace_apart`]; here
+    // only a present queue a whole frame behind (`caught_up`) refuses, and the frame's own
+    // picture is shown from ours, in turn after what still waits of the frame before
+    // (`real_only`).
+    let real_only = !use_proxy
+        && cadence_gate()
+        && if p.apart { caught_up } else { !on_rhythm(p.step, p.interval, each, kept_after, caught_up) };
+    if real_only && !p.apart {
+        return aside(p, &OFF_RHYTHM);
     }
     let generated_count = if use_proxy { 0 } else { each as usize };
     let Some(pictures) = p.pictures_for(set, size, format, generated_count, over) else {
@@ -2894,7 +3016,8 @@ pub(crate) fn present(
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
-    let frame_ms = p.step.as_secs_f32() * 1000.0;
+    // With the gap cut, generated frames follow steps of 100 ms at most; clamped as the interval is.
+    let frame_ms = if gap_cut() { clamp_step(p.step) } else { p.step }.as_secs_f32() * 1000.0;
     if let Some(proxy) = fsr_proxy.as_deref_mut().filter(|_| use_proxy)
         && proxy.needs_generator(size, inputs.render, format, wanted.flags)
     {
@@ -2945,7 +3068,7 @@ pub(crate) fn present(
     };
     let hudless = if over.is_empty() && (!use_proxy || proxy_hudless_ring.is_some()) { hudless } else { None };
     let ran = p.run(host, CARD_KEPT, |list, zones| {
-        if !use_proxy && feature.is_none() {
+        if !use_proxy && !real_only && feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
         }
@@ -2969,6 +3092,11 @@ pub(crate) fn present(
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
             }
             crate::barriers::record_textures(list, &unread);
+            if real_only {
+                // Only the frame's own picture, to be shown from ours.
+                list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
+                return;
+            }
             if let Some(proxy) = fsr_proxy.as_deref_mut().filter(|_| use_proxy) {
                 if let (Some(src), Some(dst)) = (hudless.as_ref(), proxy_hudless_ring.as_ref()) {
                     list.ResourceBarrier(&[
@@ -3158,6 +3286,20 @@ pub(crate) fn present(
         p.written[set] = p.sent;
         p.set = set;
     }
+    if real_only {
+        // The present queue a whole frame behind (with `apart`): this frame was not generated to;
+        // its own picture is shown from ours, after what still waits and most of a step after the
+        // picture before (`pace_apart`); the next frame starts anew (this one was not given to
+        // the feature).
+        OFF_RHYTHM.fetch_add(1, Relaxed);
+        p.anew = true;
+        p.earlier = None;
+        let gate = p.sent;
+        p.due.push_back(Due { at: None, gate, since: now, offset: Duration::ZERO, shown: Shown::Kept, set });
+        drop(presenting);
+        WAITING.notify_one();
+        return true;
+    }
     if (!use_proxy && feature.is_none()) || failure.is_some() {
         if let Some(proxy) = fsr_proxy.as_deref_mut() {
             proxy.disable(swap_chain);
@@ -3240,6 +3382,9 @@ pub(crate) fn present(
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
+    // The title's own picture is due `each` steps of `interval / (each + 1)` after its present
+    // ([`on_rhythm`] measures the next step from there).
+    p.kept_after = Some(p.interval / (each + 1) * each);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     if generator == Generator::Fsr {
@@ -3282,6 +3427,7 @@ pub(crate) fn before_resize() {
     p.waiting.clear();
     p.due.clear();
     p.last_shown = None;
+    p.kept_shown = None;
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
@@ -3299,6 +3445,90 @@ fn pace_from_made() -> bool {
 /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
 fn clamp_step(step: Duration) -> Duration {
     step.clamp(Duration::from_millis(4), Duration::from_millis(160))
+}
+
+/// The time between the title's presents after a step of `step`: half the step and half the
+/// interval before, or the step alone when `seed` (the step before it was a gap).
+fn next_interval(interval: Duration, step: Duration, seed: bool) -> Duration {
+    let step = clamp_step(step);
+    if seed { step } else { (interval + step) / 2 }
+}
+
+/// Whether frames are not generated to after a gap in the title's presents, or while its
+/// window is out of focus (`VICTORYX_FG_GAP_CUT`, on unless `0`/`off`).
+fn gap_cut() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "VICTORYX_FG_GAP_CUT", "frame generation: no generation across gaps over 100 ms or out of focus")
+}
+
+/// Whether frames off the title's rhythm are not generated to (`VICTORYX_FG_CADENCE_GATE`, on
+/// unless `0`/`off`).
+fn cadence_gate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "VICTORYX_FG_CADENCE_GATE", "frame generation: off-rhythm frames shown as they are")
+}
+
+/// The longest step between the title's presents that frames are still generated across.
+const LONGEST_STEP: Duration = Duration::from_millis(100);
+
+/// Whether a step of `step` breaks the title's run of frames: longer than [`LONGEST_STEP`] (a
+/// load, a pause, a hitch: a picture made between the frames on each side of it would show
+/// neither), or with the window out of focus. Ported from skuza-oss/vodka
+/// (GPL-3.0-or-later), `Cadence::arrive`.
+fn discontinuity(step: Duration, focused: bool) -> bool {
+    !focused || step > LONGEST_STEP
+}
+
+/// Whether `swap_chain`'s window is in front (or none is: then nothing is cut). A window of
+/// this process in front counts. Ported from skuza-oss/vodka (GPL-3.0-or-later),
+/// `focused_window`, with the window's root and process also compared.
+fn focused_window(swap_chain: &IDXGISwapChain3) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: queries of the live swap chain and of window handles; no focus is taken.
+    unsafe {
+        let Ok(hwnd) = swap_chain.GetHwnd() else { return true };
+        let front = GetForegroundWindow();
+        if front.is_invalid() || front == hwnd || GetAncestor(hwnd, GA_ROOT) == front {
+            return true;
+        }
+        let mut process = 0u32;
+        GetWindowThreadProcessId(front, Some(&mut process));
+        process == std::process::id()
+    }
+}
+
+/// Whether the title's frame after a step of `step` is generated to, on the graphics queue
+/// (without `apart`; with it [`pace_apart`] tests [`spaced`] at the pictures' real times):
+/// VODKA's cadence gate (ported from skuza-oss/vodka, GPL-3.0-or-later, `Cadence::permit`),
+/// for `each` generated pictures to a frame. A generated picture is shown a step
+/// (`interval / (each + 1)`) after the title's own picture of the frame before, which was due
+/// `kept_after` after its present (`None`: shown at it, as it is). The time from that picture
+/// to this frame is tested by [`spaced`]. Never when the title's own picture of the frame
+/// before was still waiting (`caught_up`). VODKA measures from the real time its picture was
+/// handed to `Present()`; here, the time it was due after its present. Where VODKA
+/// knows no such time (after a gap or at the start) it has no lower bound; here the
+/// present of a frame shown as it is stands for it, and the lower bound holds.
+fn on_rhythm(step: Duration, interval: Duration, each: u32, kept_after: Option<Duration>, caught_up: bool) -> bool {
+    if caught_up {
+        return false;
+    }
+    match kept_after {
+        None => spaced(step, false, interval, each),
+        Some(kept_after) => step.checked_sub(kept_after).is_some_and(|elapsed| spaced(elapsed, true, interval, each)),
+    }
+}
+
+/// Whether a frame's first generated picture shown `elapsed` after the title's own picture of
+/// the frame before is on the title's rhythm, for `each` generated pictures to a frame: within
+/// half a step (`interval / (each + 1)`) of one step. When no generated pictures came before
+/// that picture (`paired` false) only the lower bound holds: the next frame after a frame
+/// shown as it is may come a whole interval later. At 2x these are the bounds of VODKA's
+/// `Cadence::permit` (ported from skuza-oss/vodka, GPL-3.0-or-later): at least a quarter of
+/// the interval and, after a generated picture, at most three quarters.
+fn spaced(elapsed: Duration, paired: bool, interval: Duration, each: u32) -> bool {
+    let gap = interval / (each.max(1) + 1);
+    let tolerance = gap / 2;
+    elapsed >= tolerance && (!paired || elapsed <= gap * 2 - tolerance)
 }
 
 /// Maximum fence-wait / schedule-shift budget for `pacer()`'s anchor.
@@ -3567,8 +3797,10 @@ fn pace_apart(p: &mut Presenting, host: &Host) -> Option<Duration> {
         p.meter.made(made, took);
         let step = p.interval / (generated_each().max(1) + 1);
         let first = first_shown_at(Instant::now(), p.last_shown, step);
-        for d in p.due.iter_mut().filter(|d| d.gate == gate && d.at.is_none()) {
-            d.at = Some(first + d.offset);
+        let off = time_frame(&mut p.due, gate, first, p.kept_shown, p.interval, cadence_gate());
+        if off != 0 {
+            OFF_RHYTHM.fetch_add(1, Relaxed);
+            DROPPED.fetch_add(off, Relaxed);
         }
     }
     let now = Instant::now();
@@ -3583,8 +3815,111 @@ fn pace_apart(p: &mut Presenting, host: &Host) -> Option<Duration> {
         }
         let _zone = vx_tracy::zone!("frame generation: show a picture from the present queue");
         p.show_from(host, d.set, d.shown);
+        if d.shown == Shown::Kept {
+            // After generated pictures of its frame when it was due a step or more after them.
+            p.kept_shown = Some((Instant::now(), d.offset != Duration::ZERO));
+        }
     }
     Some(Duration::ZERO)
+}
+
+/// Gives the pictures of the frame whose list signals `gate` their times (with
+/// [`Presenting::apart`]), its first shown at `first`; returns how many generated ones were let
+/// go. With the cadence gate on (`gated`), VODKA's test (ported from skuza-oss/vodka,
+/// GPL-3.0-or-later, `Cadence::permit`, which decides when its picture is shown, from when the
+/// title's picture before it was): when the first generated picture would come off the
+/// title's rhythm after the title's own picture shown last (`kept_shown`, [`spaced`]), the
+/// generated pictures are let go and the frame's own is shown at `first` in their place, as
+/// one with none before it. (The frame was given to the feature, so the next one does not
+/// start anew.)
+fn time_frame(
+    due: &mut VecDeque<Due>,
+    gate: u64,
+    first: Instant,
+    kept_shown: Option<(Instant, bool)>,
+    interval: Duration,
+    gated: bool,
+) -> u64 {
+    let of_frame = |d: &Due| d.gate == gate && d.at.is_none();
+    let generated = |d: &Due| of_frame(d) && d.shown != Shown::Kept;
+    let each = due.iter().filter(|d| generated(d)).count();
+    let off = gated
+        && each != 0
+        && kept_shown.is_some_and(|(kept, paired)| {
+            !spaced(first.saturating_duration_since(kept), paired, interval, each as u32)
+        });
+    if off {
+        due.retain(|d| !generated(d));
+    }
+    for d in due.iter_mut().filter(|d| of_frame(d)) {
+        if off {
+            d.offset = Duration::ZERO;
+        }
+        d.at = Some(first + d.offset);
+    }
+    if off { each as u64 } else { 0 }
+}
+
+/// After skuza-oss/vodka's `Cadence` tests (GPL-3.0-or-later): with `apart`, a frame's first
+/// generated picture is tested at its own time, from when the title's picture before it was
+/// shown, not from the title's presents.
+#[cfg(test)]
+#[test]
+fn pictures_off_the_rhythm_where_they_are_shown_are_let_go() {
+    let t = Instant::now();
+    let us = Duration::from_micros;
+    let interval = us(33_334);
+    let step = interval / 2;
+    let frame = |gate| {
+        VecDeque::from([
+            Due { at: None, gate, since: t, offset: Duration::ZERO, shown: Shown::Generated(0), set: 0 },
+            Due { at: None, gate, since: t, offset: step, shown: Shown::Kept, set: 0 },
+        ])
+    };
+    // On the rhythm: a step after the title's picture, and anywhere within a quarter interval.
+    for elapsed in [us(8_334), step, us(25_000)] {
+        let mut q = frame(1);
+        let kept = (t, true);
+        assert_eq!(time_frame(&mut q, 1, t + elapsed, Some(kept), interval, true), 0);
+        assert!(q.len() == 2 && q[0].at == Some(t + elapsed) && q[1].at == Some(t + elapsed + step));
+    }
+    // Too long after it (the card made the frame late): the title's own picture alone, at once,
+    // shown as one with no generated picture before it.
+    let mut q = frame(1);
+    assert_eq!(time_frame(&mut q, 1, t + us(25_001), Some((t, true)), interval, true), 1);
+    assert!(q.len() == 1 && q[0].shown == Shown::Kept && q[0].at == Some(t + us(25_001)));
+    assert!(q[0].offset == Duration::ZERO);
+    // After a picture with none generated before it only the lower bound holds.
+    let mut q = frame(1);
+    assert_eq!(time_frame(&mut q, 1, t + us(60_000), Some((t, false)), interval, true), 0);
+    let mut q = frame(1);
+    assert_eq!(time_frame(&mut q, 1, t + us(8_333), Some((t, false)), interval, true), 1);
+    // No picture of the title's shown yet, or the gate off: always generated to.
+    let mut q = frame(1);
+    assert_eq!(time_frame(&mut q, 1, t + us(90_000), None, interval, true), 0);
+    let mut q = frame(1);
+    assert_eq!(time_frame(&mut q, 1, t + us(90_000), Some((t, true)), interval, false), 0);
+    assert!(q.len() == 2);
+    // A frame shown as it is is not tested; another frame's pictures are left as they are.
+    let mut q = frame(2);
+    q[0].at = Some(t);
+    q[1].at = Some(t + step);
+    q.push_back(Due { at: None, gate: 3, since: t, offset: Duration::ZERO, shown: Shown::Kept, set: 1 });
+    assert_eq!(time_frame(&mut q, 3, t + us(90_000), Some((t, true)), interval, true), 0);
+    assert!(q.len() == 3 && q[0].at == Some(t) && q[1].at == Some(t + step) && q[2].at == Some(t + us(90_000)));
+    // Off the rhythm at 3x: within half a step (interval / 3) of one step.
+    let gap = interval / 3;
+    let three = || {
+        VecDeque::from([
+            Due { at: None, gate: 4, since: t, offset: Duration::ZERO, shown: Shown::Generated(0), set: 0 },
+            Due { at: None, gate: 4, since: t, offset: gap, shown: Shown::Generated(1), set: 0 },
+            Due { at: None, gate: 4, since: t, offset: gap * 2, shown: Shown::Kept, set: 0 },
+        ])
+    };
+    assert_eq!(time_frame(&mut three(), 4, t + gap + gap / 2, Some((t, true)), interval, true), 0);
+    let mut q = three();
+    assert_eq!(time_frame(&mut q, 4, t + gap + gap / 2 + us(1), Some((t, true)), interval, true), 2);
+    assert!(q.len() == 1 && q[0].shown == Shown::Kept);
 }
 
 fn pacer() {
@@ -3782,7 +4117,7 @@ impl View {
 /// Streamline's frame generation; `None` without one or without a usable
 /// camera.
 pub(crate) fn for_streamline() -> Option<ForStreamline> {
-    let inputs = held(&SUBMITTED).take()?;
+    let inputs = take_submitted()?;
     let recorded = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
     let camera = recorded.is_some();
     let Some(view) = recorded.or_else(|| View::projection_only(&inputs)) else {
@@ -3852,6 +4187,91 @@ impl ForStreamline {
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
             min_relative_linear_depth_object_separation: 40.0,
         }
+    }
+}
+
+/// After skuza-oss/vodka's `Cadence` tests (GPL-3.0-or-later), for [`on_rhythm`],
+/// [`discontinuity`] and [`next_interval`].
+#[cfg(test)]
+mod cadence_tests {
+    use super::{Duration, discontinuity, next_interval, on_rhythm};
+
+    fn us(n: u64) -> Duration {
+        Duration::from_micros(n)
+    }
+
+    /// At 2x, VODKA's bounds: generated after generated, the next frame's step has to put it
+    /// between a quarter and three quarters of the interval after the title's own picture,
+    /// shown half an interval after its present.
+    #[test]
+    fn two_x_matches_vodka_quarter_bounds() {
+        for period in [33_334u64, 25_000, 16_668] {
+            let interval = us(period);
+            let half = interval / 2;
+            let quarter = half / 2;
+            let kept_after = Some(half);
+            // On rhythm, and either side of it within a quarter.
+            assert!(on_rhythm(interval, interval, 1, kept_after, false));
+            assert!(on_rhythm(half + quarter, interval, 1, kept_after, false));
+            assert!(on_rhythm(half + (interval - quarter), interval, 1, kept_after, false));
+            // Too soon after the title's picture, or too late.
+            assert!(!on_rhythm(half + quarter - us(1), interval, 1, kept_after, false));
+            assert!(!on_rhythm(half + (interval - quarter) + us(1), interval, 1, kept_after, false));
+            // Before the title's picture was even due.
+            assert!(!on_rhythm(interval / 3, interval, 1, kept_after, false));
+            // The title's picture was still waiting: never.
+            assert!(!on_rhythm(interval, interval, 1, kept_after, true));
+        }
+    }
+
+    /// After a frame shown as it is, only the lower bound holds.
+    #[test]
+    fn after_a_frame_shown_as_it_is_only_too_soon_is_refused() {
+        let interval = us(20_000);
+        assert!(on_rhythm(us(20_000), interval, 1, None, false));
+        assert!(on_rhythm(us(60_000), interval, 1, None, false));
+        assert!(on_rhythm(us(5_000), interval, 1, None, false));
+        assert!(!on_rhythm(us(4_999), interval, 1, None, false));
+        assert!(!on_rhythm(us(20_000), interval, 1, None, true));
+    }
+
+    /// With more generated pictures to a frame, a frame on rhythm still passes and the window
+    /// is half a picture's step either side.
+    #[test]
+    fn more_pictures_to_a_frame_keep_frames_on_rhythm() {
+        for each in 1..=5u32 {
+            let interval = us(30_000);
+            let gap = interval / (each + 1);
+            let kept_after = Some(gap * each);
+            assert!(on_rhythm(interval, interval, each, kept_after, false), "each={each}");
+            assert!(on_rhythm(interval - gap / 2, interval, each, kept_after, false), "each={each}");
+            assert!(on_rhythm(interval + gap / 2, interval, each, kept_after, false), "each={each}");
+            assert!(!on_rhythm(interval - gap / 2 - us(1), interval, each, kept_after, false), "each={each}");
+            assert!(!on_rhythm(interval + gap / 2 + us(1), interval, each, kept_after, false), "each={each}");
+        }
+    }
+
+    #[test]
+    fn gaps_and_focus_cut_the_run() {
+        assert!(!discontinuity(Duration::from_millis(20), true));
+        assert!(!discontinuity(Duration::from_millis(100), true));
+        assert!(discontinuity(Duration::from_millis(101), true));
+        assert!(discontinuity(Duration::from_millis(1184), true));
+        assert!(discontinuity(Duration::from_millis(16), false));
+    }
+
+    /// A step after a gap is taken as it is; steps after that are averaged in.
+    #[test]
+    fn a_gap_reseeds_the_interval() {
+        let ms = Duration::from_millis;
+        let mut interval = ms(20);
+        interval = next_interval(interval, ms(30), false);
+        assert_eq!(interval, ms(25));
+        interval = next_interval(interval, ms(16), true);
+        assert_eq!(interval, ms(16));
+        interval = next_interval(interval, ms(1), true);
+        assert_eq!(interval, ms(4));
+        assert_eq!(next_interval(ms(16), ms(400), false), ms(88));
     }
 }
 
@@ -3995,7 +4415,7 @@ fn finish_proxy_show<S>(
 
 /// Logs a 10 s FSR frame-generation heartbeat without clearing `diagnostics` counters.
 fn log_fsr_status(proxy: bool, over_planes: usize, ui_separate: bool, swap_chain: &IDXGISwapChain3) {
-    static LAST: Mutex<Option<(Instant, bool, [u64; 8], Option<u32>)>> = Mutex::new(None);
+    static LAST: Mutex<Option<(Instant, bool, [u64; 10], Option<u32>)>> = Mutex::new(None);
     let mut slot = held(&LAST);
     let now = Instant::now();
     if slot.as_ref().is_some_and(|s| s.1 == proxy && now.duration_since(s.0) < Duration::from_secs(10)) {
@@ -4012,6 +4432,8 @@ fn log_fsr_status(proxy: bool, over_planes: usize, ui_separate: bool, swap_chain
         NO_INPUTS.load(Relaxed),
         NO_CAMERA.load(Relaxed),
         FAILED[idx].load(Relaxed).saturating_add(proxy_fail),
+        OFF_RHYTHM.load(Relaxed),
+        GAPS.load(Relaxed),
     ];
     // SAFETY: live swap chain under the presenter lock.
     let dxgi = unsafe { swap_chain.GetLastPresentCount() }.ok();
@@ -4039,6 +4461,8 @@ fn log_fsr_status(proxy: bool, over_planes: usize, ui_separate: bool, swap_chain
             no_inputs = d(5),
             no_camera = d(6),
             failed = d(7),
+            off_rhythm = d(8),
+            gaps = d(9),
             "FSR frame generation: running"
         );
     }

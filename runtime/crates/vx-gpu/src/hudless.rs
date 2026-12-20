@@ -41,21 +41,62 @@ pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088f
 /// frame generation is on (`crate::dlssfg`), and the capture has not been
 /// switched off with `VICTORYX_FG_HUDLESS=0` (the escape hatch if the composite
 /// detection ever misbehaves on a machine: frame generation then works
-/// exactly as it did before this capture existed).
+/// exactly as it did before this capture existed). Not while the title's
+/// last present had interface planes over it ([`planes_over`]): frame
+/// generation then never uses the capture (the interface is no part of the
+/// colour it generates from), unless `VICTORYX_FG_HUDLESS_SKIP_PLANES=0`
+/// takes it anyway, as before.
 #[inline]
 pub(crate) fn wanted() -> bool {
     static OFF: AtomicBool = AtomicBool::new(false);
     static CHECKED: AtomicBool = AtomicBool::new(false);
+    static SKIP_PLANES: AtomicBool = AtomicBool::new(false);
     if !CHECKED.load(Ordering::Relaxed) {
         let off = std::env::var("VICTORYX_FG_HUDLESS")
             .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+        static SKIP_PLANES_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skip_planes = crate::perf_flags::env_bool(
+            &SKIP_PLANES_ON,
+            "VICTORYX_FG_HUDLESS_SKIP_PLANES",
+            "hudless: no interface capture while planes are over the picture",
+        );
         OFF.store(off, Ordering::Relaxed);
+        SKIP_PLANES.store(skip_planes, Ordering::Relaxed);
         CHECKED.store(true, Ordering::Relaxed);
         if off {
             tracing::info!("hudless: VICTORYX_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+    capture_wanted(
+        OFF.load(Ordering::Relaxed),
+        crate::dlssfg::generated_each() != 0,
+        PLANES_OVER.load(Ordering::Relaxed) && SKIP_PLANES.load(Ordering::Relaxed),
+    )
+}
+
+/// Whether the title's last present had interface planes over its picture
+/// (set by `crate::dlssfg::present`).
+static PLANES_OVER: AtomicBool = AtomicBool::new(false);
+
+/// The title presents a picture with interface planes over it (`any`) or none.
+pub(crate) fn planes_over(any: bool) {
+    PLANES_OVER.store(any, Ordering::Relaxed);
+}
+
+/// [`wanted`] of the capture switched off (`off`), frame generation on
+/// (`generating`) and the last present's planes making the capture unused
+/// (`unused`): the capture is only of use when no plane is over the picture.
+fn capture_wanted(off: bool, generating: bool, unused: bool) -> bool {
+    !off && generating && !unused
+}
+
+#[cfg(test)]
+#[test]
+fn the_capture_is_not_taken_when_planes_make_it_unused() {
+    assert!(capture_wanted(false, true, false));
+    assert!(!capture_wanted(false, true, true));
+    assert!(!capture_wanted(true, true, false));
+    assert!(!capture_wanted(false, false, false));
 }
 
 /// The host textures of the last presents (their addresses): the textures
