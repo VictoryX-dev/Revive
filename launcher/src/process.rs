@@ -20,7 +20,11 @@ pub fn no_wake() -> Wake {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Line(String),
+    /// The child ended with this code; its readers may still be collecting
+    /// output held open by descendants it left behind.
     Exit(Option<i32>),
+    /// The child ended and its readers finished: all output has been sent.
+    OutputDone,
 }
 
 pub struct Running {
@@ -214,13 +218,15 @@ pub fn spawn(spec: Spec, wake: Wake) -> anyhow::Result<Running> {
     std::thread::spawn(move || {
         let status = child.wait().ok().and_then(|s| s.code());
         exited_set.store(true, std::sync::atomic::Ordering::Release);
+        let _ = tx.send(Event::Exit(status));
+        wake();
         for r in readers {
             let _ = r.join();
         }
         if let Some(log) = &log {
             let _ = writeln!(log.lock().unwrap(), "exit code: {status:?}");
         }
-        let _ = tx.send(Event::Exit(status));
+        let _ = tx.send(Event::OutputDone);
         wake();
     });
     Ok(Running { rx, discarded, job, pid, exited })
@@ -393,6 +399,7 @@ mod tests {
     #[cfg(windows)]
     fn collect(r: &Running) -> (Vec<String>, Option<i32>) {
         let mut lines = Vec::new();
+        let mut code = None;
         loop {
             match r
                 .rx
@@ -400,7 +407,8 @@ mod tests {
                 .expect("child timed out")
             {
                 Event::Line(l) => lines.push(l),
-                Event::Exit(c) => return (lines, c),
+                Event::Exit(c) => code = Some(c),
+                Event::OutputDone => return (lines, code.flatten()),
             }
         }
     }
@@ -524,5 +532,65 @@ mod tests {
             "2026  INFO x"
         );
         assert_eq!(strip_ansi("plain"), "plain");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exit_is_reported_before_a_descendant_releases_the_pipe() {
+        // The child exits at once with 17; a descendant it started keeps the
+        // inherited stdout open for about a second and then writes a late line.
+        let p = batch(
+            "early.cmd",
+            "@echo off\r\nstart /b cmd /c \"ping -n 2 127.0.0.1 >nul & echo late\"\r\necho early\r\nexit /b 17\r\n",
+        );
+        let env = BTreeMap::new();
+        let r = spawn(
+            Spec {
+                program: &p,
+                args: &[],
+                workdir: None,
+                env: &env,
+                kill_on_close: true,
+                log_file: None,
+            },
+            no_wake(),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut lines = Vec::new();
+        let mut exit_code = None;
+        let mut exit_at = None;
+        let mut late_at = None;
+        while (exit_at.is_none() || late_at.is_none()) && std::time::Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match r.rx.recv_timeout(left) {
+                Ok(Event::Line(l)) => {
+                    if l == "late" {
+                        late_at = Some(std::time::Instant::now());
+                    }
+                    lines.push(l);
+                }
+                Ok(Event::Exit(c)) => {
+                    exit_code = Some(c);
+                    exit_at = Some(std::time::Instant::now());
+                }
+                Ok(_) => break,
+                Err(_) => break,
+            }
+        }
+        assert!(lines.contains(&"early".to_owned()), "{lines:?}");
+        assert_eq!(exit_code, Some(Some(17)), "exit code: {exit_code:?}, lines: {lines:?}");
+        let exit_at = exit_at.expect("Exit was never reported");
+        let late_at = late_at.expect("the late line never arrived");
+        assert!(
+            exit_at <= late_at,
+            "Exit was reported {:?} after the descendant's late line",
+            exit_at.saturating_duration_since(late_at)
+        );
+        let held = late_at.saturating_duration_since(exit_at);
+        assert!(
+            held >= std::time::Duration::from_millis(300),
+            "the descendant released the pipe before Exit (held {held:?})"
+        );
     }
 }
