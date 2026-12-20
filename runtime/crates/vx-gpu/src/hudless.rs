@@ -54,8 +54,12 @@ pub(crate) fn wanted() -> bool {
     if !CHECKED.load(Ordering::Relaxed) {
         let off = std::env::var("VICTORYX_FG_HUDLESS")
             .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
-        let skip_planes = !std::env::var("VICTORYX_FG_HUDLESS_SKIP_PLANES")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+        static SKIP_PLANES_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skip_planes = crate::perf_flags::env_bool(
+            &SKIP_PLANES_ON,
+            "VICTORYX_FG_HUDLESS_SKIP_PLANES",
+            "hudless: no interface capture while planes are over the picture",
+        );
         OFF.store(off, Ordering::Relaxed);
         SKIP_PLANES.store(skip_planes, Ordering::Relaxed);
         CHECKED.store(true, Ordering::Relaxed);

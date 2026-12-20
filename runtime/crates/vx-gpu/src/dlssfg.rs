@@ -1506,6 +1506,10 @@ struct Presenting {
     due: VecDeque<Due>,
     /// When the last picture was shown (with `apart`).
     last_shown: Option<Instant>,
+    /// When the title's own picture was last shown from the present queue (with `apart`), and
+    /// whether generated pictures came before it (its frame was generated to): what
+    /// [`pace_apart`] measures the next frame's first generated picture from ([`spaced`]).
+    kept_shown: Option<(Instant, bool)>,
 }
 
 /// A picture to show (with [`Presenting::apart`]): of a frame whose list of ours signals our
@@ -1561,6 +1565,7 @@ impl Presenting {
             shown_retiring: Vec::new(),
             due: VecDeque::new(),
             last_shown: None,
+            kept_shown: None,
             swap_chain: swap_chain.clone(),
             window,
             fence,
@@ -1750,7 +1755,11 @@ impl Presenting {
     /// Of what waits (with [`Self::apart`]): the entries of `set` (all, with None) are taken
     /// out; a title's picture among them is shown now, late, the generated ones let go. Before
     /// the set is written again, and before the title's own presents go the plain way.
-    /// True when a title's picture was among them (the title's next frame came before it).
+    /// True when a title's picture was among them. With a set given that is the set of the
+    /// frame two before the one presenting now: two of the title's frames came before that
+    /// picture was shown (the present queue is a whole frame behind). A picture of the frame
+    /// right before that still waits is not counted: with `apart` it is shown at its time after
+    /// the card made it, which is commonly after the title's next present.
     fn flush_due(&mut self, host: &Host, set: Option<usize>) -> bool {
         let (out, keep): (Vec<Due>, Vec<Due>) =
             std::mem::take(&mut self.due).into_iter().partition(|d| set.is_none_or(|s| d.set == s));
@@ -1765,6 +1774,7 @@ impl Presenting {
                     LATE.fetch_add(1, Relaxed);
                     hurried = true;
                     self.show_from(host, d.set, Shown::Kept);
+                    self.kept_shown = Some((Instant::now(), d.offset != Duration::ZERO));
                 }
             }
         }
@@ -2847,7 +2857,8 @@ pub(crate) fn present(
     p.land();
     // What still waits is shown in the window as it was when it was made (with `apart`, at
     // its time, after this present: only a set about to be written again is hurried).
-    // `caught_up`: the title's own picture of the frame before was still waiting.
+    // `caught_up`: the title's own picture of the frame before was still waiting (with
+    // `apart`: of the frame two before, [`Presenting::flush_due`]).
     let mut caught_up = false;
     if !p.apart {
         caught_up = p.catch_up(host);
@@ -2876,6 +2887,8 @@ pub(crate) fn present(
         counter.fetch_add(1, Relaxed);
         if p.apart {
             p.flush_due(host, None);
+            // The caller shows the title's picture now, as it is.
+            p.kept_shown = Some((Instant::now(), false));
         }
         p.anew = true;
         p.earlier = None;
@@ -2974,10 +2987,16 @@ pub(crate) fn present(
     }
     // A frame whose step is off the title's rhythm is not generated to: its generated picture
     // would be shown at the wrong time (ported from skuza-oss/vodka, GPL-3.0-or-later,
-    // `Cadence::permit`). Decided before the generation, so the card does not make it for
-    // nothing. The frame's own picture is shown as it is: by the caller now, or (with `apart`)
-    // from ours, in turn after what still waits of the frame before (`real_only`).
-    let real_only = !use_proxy && cadence_gate() && !on_rhythm(p.step, p.interval, each, kept_after, caught_up);
+    // `Cadence::permit`). On the graphics queue decided here, before the generation, so the card
+    // does not make it for nothing; the frame's own picture is then shown as it is by the caller.
+    // With `apart` the pictures are not shown relative to the present but when the card has
+    // made them, so the spacing is tested where their times are known, in [`pace_apart`]; here
+    // only a present queue a whole frame behind (`caught_up`) refuses, and the frame's own
+    // picture is shown from ours, in turn after what still waits of the frame before
+    // (`real_only`).
+    let real_only = !use_proxy
+        && cadence_gate()
+        && if p.apart { caught_up } else { !on_rhythm(p.step, p.interval, each, kept_after, caught_up) };
     if real_only && !p.apart {
         return aside(p, &OFF_RHYTHM);
     }
@@ -3268,8 +3287,10 @@ pub(crate) fn present(
         p.set = set;
     }
     if real_only {
-        // Off the title's rhythm (with `apart`): its own picture is shown from ours, after what
-        // still waits and a step's spacing at least (`pace_apart`); the next frame starts anew.
+        // The present queue a whole frame behind (with `apart`): this frame was not generated to;
+        // its own picture is shown from ours, after what still waits and most of a step after the
+        // picture before (`pace_apart`); the next frame starts anew (this one was not given to
+        // the feature).
         OFF_RHYTHM.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
@@ -3406,6 +3427,7 @@ pub(crate) fn before_resize() {
     p.waiting.clear();
     p.due.clear();
     p.last_shown = None;
+    p.kept_shown = None;
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
@@ -3475,25 +3497,38 @@ fn focused_window(swap_chain: &IDXGISwapChain3) -> bool {
     }
 }
 
-/// Whether the title's frame after a step of `step` is generated to: VODKA's cadence gate
-/// (ported from skuza-oss/vodka, GPL-3.0-or-later, `Cadence::permit`), for `each` generated
-/// pictures to a frame. A generated picture is shown a step (`interval / (each + 1)`) after
-/// the title's own picture of the frame before, which was due `kept_after` after its present
-/// (`None`: shown at it). The time from that picture to this frame has to be within half a
-/// step of one step; with `kept_after` None only the lower bound holds (the next frame after
-/// a frame shown as it is may come a whole interval later). Never when the title's own
-/// picture of the frame before was still waiting (`caught_up`). At 2x this is VODKA's test:
-/// at least a quarter of the interval after the title's picture and, after generated ones,
-/// at most three quarters.
+/// Whether the title's frame after a step of `step` is generated to, on the graphics queue
+/// (without `apart`; with it [`pace_apart`] tests [`spaced`] at the pictures' real times):
+/// VODKA's cadence gate (ported from skuza-oss/vodka, GPL-3.0-or-later, `Cadence::permit`),
+/// for `each` generated pictures to a frame. A generated picture is shown a step
+/// (`interval / (each + 1)`) after the title's own picture of the frame before, which was due
+/// `kept_after` after its present (`None`: shown at it, as it is). The time from that picture
+/// to this frame is tested by [`spaced`]. Never when the title's own picture of the frame
+/// before was still waiting (`caught_up`). VODKA measures from the real time its picture was
+/// handed to `Present()`; here, the time it was due after its present. Where VODKA
+/// knows no such time (after a gap or at the start) it has no lower bound; here the
+/// present of a frame shown as it is stands for it, and the lower bound holds.
 fn on_rhythm(step: Duration, interval: Duration, each: u32, kept_after: Option<Duration>, caught_up: bool) -> bool {
     if caught_up {
         return false;
     }
+    match kept_after {
+        None => spaced(step, false, interval, each),
+        Some(kept_after) => step.checked_sub(kept_after).is_some_and(|elapsed| spaced(elapsed, true, interval, each)),
+    }
+}
+
+/// Whether a frame's first generated picture shown `elapsed` after the title's own picture of
+/// the frame before is on the title's rhythm, for `each` generated pictures to a frame: within
+/// half a step (`interval / (each + 1)`) of one step. When no generated pictures came before
+/// that picture (`paired` false) only the lower bound holds: the next frame after a frame
+/// shown as it is may come a whole interval later. At 2x these are the bounds of VODKA's
+/// `Cadence::permit` (ported from skuza-oss/vodka, GPL-3.0-or-later): at least a quarter of
+/// the interval and, after a generated picture, at most three quarters.
+fn spaced(elapsed: Duration, paired: bool, interval: Duration, each: u32) -> bool {
     let gap = interval / (each.max(1) + 1);
     let tolerance = gap / 2;
-    let Some(kept_after) = kept_after else { return step >= tolerance };
-    let Some(elapsed) = step.checked_sub(kept_after) else { return false };
-    elapsed >= tolerance && elapsed <= gap * 2 - tolerance
+    elapsed >= tolerance && (!paired || elapsed <= gap * 2 - tolerance)
 }
 
 /// Maximum fence-wait / schedule-shift budget for `pacer()`'s anchor.
@@ -3762,8 +3797,10 @@ fn pace_apart(p: &mut Presenting, host: &Host) -> Option<Duration> {
         p.meter.made(made, took);
         let step = p.interval / (generated_each().max(1) + 1);
         let first = first_shown_at(Instant::now(), p.last_shown, step);
-        for d in p.due.iter_mut().filter(|d| d.gate == gate && d.at.is_none()) {
-            d.at = Some(first + d.offset);
+        let off = time_frame(&mut p.due, gate, first, p.kept_shown, p.interval, cadence_gate());
+        if off != 0 {
+            OFF_RHYTHM.fetch_add(1, Relaxed);
+            DROPPED.fetch_add(off, Relaxed);
         }
     }
     let now = Instant::now();
@@ -3778,8 +3815,111 @@ fn pace_apart(p: &mut Presenting, host: &Host) -> Option<Duration> {
         }
         let _zone = vx_tracy::zone!("frame generation: show a picture from the present queue");
         p.show_from(host, d.set, d.shown);
+        if d.shown == Shown::Kept {
+            // After generated pictures of its frame when it was due a step or more after them.
+            p.kept_shown = Some((Instant::now(), d.offset != Duration::ZERO));
+        }
     }
     Some(Duration::ZERO)
+}
+
+/// Gives the pictures of the frame whose list signals `gate` their times (with
+/// [`Presenting::apart`]), its first shown at `first`; returns how many generated ones were let
+/// go. With the cadence gate on (`gated`), VODKA's test (ported from skuza-oss/vodka,
+/// GPL-3.0-or-later, `Cadence::permit`, which decides when its picture is shown, from when the
+/// title's picture before it was): when the first generated picture would come off the
+/// title's rhythm after the title's own picture shown last (`kept_shown`, [`spaced`]), the
+/// generated pictures are let go and the frame's own is shown at `first` in their place, as
+/// one with none before it. (The frame was given to the feature, so the next one does not
+/// start anew.)
+fn time_frame(
+    due: &mut VecDeque<Due>,
+    gate: u64,
+    first: Instant,
+    kept_shown: Option<(Instant, bool)>,
+    interval: Duration,
+    gated: bool,
+) -> u64 {
+    let of_frame = |d: &Due| d.gate == gate && d.at.is_none();
+    let generated = |d: &Due| of_frame(d) && d.shown != Shown::Kept;
+    let each = due.iter().filter(|d| generated(d)).count();
+    let off = gated
+        && each != 0
+        && kept_shown.is_some_and(|(kept, paired)| {
+            !spaced(first.saturating_duration_since(kept), paired, interval, each as u32)
+        });
+    if off {
+        due.retain(|d| !generated(d));
+    }
+    for d in due.iter_mut().filter(|d| of_frame(d)) {
+        if off {
+            d.offset = Duration::ZERO;
+        }
+        d.at = Some(first + d.offset);
+    }
+    if off { each as u64 } else { 0 }
+}
+
+/// After skuza-oss/vodka's `Cadence` tests (GPL-3.0-or-later): with `apart`, a frame's first
+/// generated picture is tested at its own time, from when the title's picture before it was
+/// shown, not from the title's presents.
+#[cfg(test)]
+#[test]
+fn pictures_off_the_rhythm_where_they_are_shown_are_let_go() {
+    let t = Instant::now();
+    let us = Duration::from_micros;
+    let interval = us(33_334);
+    let step = interval / 2;
+    let frame = |gate| {
+        VecDeque::from([
+            Due { at: None, gate, since: t, offset: Duration::ZERO, shown: Shown::Generated(0), set: 0 },
+            Due { at: None, gate, since: t, offset: step, shown: Shown::Kept, set: 0 },
+        ])
+    };
+    // On the rhythm: a step after the title's picture, and anywhere within a quarter interval.
+    for elapsed in [us(8_334), step, us(25_000)] {
+        let mut q = frame(1);
+        let kept = (t, true);
+        assert_eq!(time_frame(&mut q, 1, t + elapsed, Some(kept), interval, true), 0);
+        assert!(q.len() == 2 && q[0].at == Some(t + elapsed) && q[1].at == Some(t + elapsed + step));
+    }
+    // Too long after it (the card made the frame late): the title's own picture alone, at once,
+    // shown as one with no generated picture before it.
+    let mut q = frame(1);
+    assert_eq!(time_frame(&mut q, 1, t + us(25_001), Some((t, true)), interval, true), 1);
+    assert!(q.len() == 1 && q[0].shown == Shown::Kept && q[0].at == Some(t + us(25_001)));
+    assert!(q[0].offset == Duration::ZERO);
+    // After a picture with none generated before it only the lower bound holds.
+    let mut q = frame(1);
+    assert_eq!(time_frame(&mut q, 1, t + us(60_000), Some((t, false)), interval, true), 0);
+    let mut q = frame(1);
+    assert_eq!(time_frame(&mut q, 1, t + us(8_333), Some((t, false)), interval, true), 1);
+    // No picture of the title's shown yet, or the gate off: always generated to.
+    let mut q = frame(1);
+    assert_eq!(time_frame(&mut q, 1, t + us(90_000), None, interval, true), 0);
+    let mut q = frame(1);
+    assert_eq!(time_frame(&mut q, 1, t + us(90_000), Some((t, true)), interval, false), 0);
+    assert!(q.len() == 2);
+    // A frame shown as it is is not tested; another frame's pictures are left as they are.
+    let mut q = frame(2);
+    q[0].at = Some(t);
+    q[1].at = Some(t + step);
+    q.push_back(Due { at: None, gate: 3, since: t, offset: Duration::ZERO, shown: Shown::Kept, set: 1 });
+    assert_eq!(time_frame(&mut q, 3, t + us(90_000), Some((t, true)), interval, true), 0);
+    assert!(q.len() == 3 && q[0].at == Some(t) && q[1].at == Some(t + step) && q[2].at == Some(t + us(90_000)));
+    // Off the rhythm at 3x: within half a step (interval / 3) of one step.
+    let gap = interval / 3;
+    let three = || {
+        VecDeque::from([
+            Due { at: None, gate: 4, since: t, offset: Duration::ZERO, shown: Shown::Generated(0), set: 0 },
+            Due { at: None, gate: 4, since: t, offset: gap, shown: Shown::Generated(1), set: 0 },
+            Due { at: None, gate: 4, since: t, offset: gap * 2, shown: Shown::Kept, set: 0 },
+        ])
+    };
+    assert_eq!(time_frame(&mut three(), 4, t + gap + gap / 2, Some((t, true)), interval, true), 0);
+    let mut q = three();
+    assert_eq!(time_frame(&mut q, 4, t + gap + gap / 2 + us(1), Some((t, true)), interval, true), 2);
+    assert!(q.len() == 1 && q[0].shown == Shown::Kept);
 }
 
 fn pacer() {
