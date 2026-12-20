@@ -223,6 +223,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // batch B9: HLE and CPU scheduling; none reaches a pipeline description.
     "VICTORYX_CARD_WAIT_BOUND_S",
     "VICTORYX_FILES_BUFFERED",
+    "VICTORYX_JOINWAKE_SPILL",
+    "VICTORYX_JOINWAKE_5DF640",
+    "VICTORYX_MAIN_PRIO",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
