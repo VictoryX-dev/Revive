@@ -259,6 +259,15 @@ which licence. Nothing listed here is presented as ReVIve's own.
     (`VICTORYX_SUN_TILE_GUARD`) (1280548, #2571); the constant-view counters counted only
     when a line reads them (45c0aaf); tile unmaps behind the copy queue's uploads, as a
     switch (`VICTORYX_UNMAP_AFTER_COPIES`) (ad61e45).
+  - A count of buffer copy changes apart from texture events, which the bind path's buffer
+    memos stand under, as a switch (`VICTORYX_BUFFER_SEQ_ISOLATE`) (8df4d24; VODKA adapted
+    it from recompdev/tequila 49973e7 and larp-more-better v0.6.1).
+  - Per-handle versions for mip handle exchanges, checked by a making under way, as a switch
+    (`VICTORYX_MIP_VERSIONS`) (bc10254).
+  - A list's promoted table view that could not be made now (a null in its place) kept out of
+    the list's slot cache and stage cache, so the next bind tries again (b3fd722); such a
+    placeholder bound again from a per-list map of its own until it is worth making again,
+    one slot a list rather than one a bind (3f1f5ef).
 
 ## Fixes from larp-more-better
 
@@ -297,6 +306,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Batch B4: a split indirect dispatch run in only as many parts as the largest render size
     seen needs, as a switch (`VICTORYX_SMART_SPLIT`), from its own split by the size of the
     screen.
+  - Host copies of buffers made ahead of the draws that bind them, on a worker, from the
+    title's writes of buffer views, with its limits and counts (`bufahead.rs`), as a switch
+    (`VICTORYX_BUFFER_AHEAD`).
 
 ## Pipeline workers from VIctory Bogdy
 

@@ -5422,8 +5422,8 @@ pub(crate) fn copies(address: u64, buffer: &ID3D12Resource) -> bool {
 }
 
 /// The title buffer holding `address`, as (start, length), without making
-/// its copy (diagnostics: which buffer a dropped program's root view names).
-#[cfg(feature = "diagnostics")]
+/// its copy (diagnostics: which buffer a dropped program's root view names;
+/// `crate::bufahead`: whether the copy [`find`] would make fits its frame).
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
     buffers()
         .range(..=(address, usize::MAX))
@@ -6016,7 +6016,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 Turn::Waited => continue 'ask,
             },
         };
-        // Made with no lock held.
+        // Made with no lock held. (Told to `crate::bufahead`, whose worker
+        // tells a copy it made from one it found.)
+        crate::bufahead::creating();
         let copy = match plan {
             Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
             Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
@@ -6663,6 +6665,7 @@ impl WindowAsk {
             );
             return Shadow::owned_copy(start, len, true);
         }
+        crate::bufahead::creating();
         let mapped = window_mapped_for(len);
         let is_mapped = mapped.is_some();
         let (buffer, data) = match mapped {

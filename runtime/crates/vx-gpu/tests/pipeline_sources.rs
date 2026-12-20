@@ -107,6 +107,8 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("wcdemand", "write-combined demand-upload buffer"),
     ("wcheap", "write-combined GPU upload heap"),
     ("writers", "diagnostics-only writer tracking"),
+    // batch B7
+    ("bufahead", "runtime worker making buffer host copies ahead of their draws"),
 ];
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {

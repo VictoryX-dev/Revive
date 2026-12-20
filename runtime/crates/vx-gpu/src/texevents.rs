@@ -2508,9 +2508,15 @@ pub(crate) fn left(view: &View) {
 }
 
 /// The entry at `address` is another's, or none, from now on: a staged view
-/// of it (`crate::descriptor::stage`) is made again at its next use.
+/// of it (`crate::descriptor::stage`) is made again at its next use. No
+/// buffer's host copy changed: told as a texture's change, so answers that
+/// hold buffer copies alone keep (`stage::buffer_seq`).
 fn told(address: u64) {
-    crate::descriptor::stage::changed(address, address + 1);
+    if crate::mips::is_handle(address) {
+        crate::descriptor::stage::placed_mip_changed(address);
+    } else {
+        crate::descriptor::stage::placed_texture_changed(address);
+    }
 }
 
 /// Why [`lookup`] found no host texture for a record.

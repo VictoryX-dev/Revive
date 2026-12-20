@@ -3108,9 +3108,11 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
 /// on (with the title's texture events, and with `crate::formatviews`: a
 /// view there in another format may be a view of another texture, or of
 /// none): a staged view of a placed texture there
-/// (`crate::descriptor::stage`) is made again at its next use.
+/// (`crate::descriptor::stage`) is made again at its next use. No buffer's
+/// host copy changed: answers that hold buffer copies alone keep
+/// (`stage::buffer_seq`).
 fn object_changed(address: u64) {
-    crate::descriptor::stage::changed(address, address + 1);
+    crate::descriptor::stage::placed_texture_changed(address);
 }
 
 /// The kind of texture object [`object_at`] found.

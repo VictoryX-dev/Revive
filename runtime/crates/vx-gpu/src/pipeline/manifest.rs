@@ -352,6 +352,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_ALIAS_DIRECT",
     "VICTORYX_RT_VISIBLE_READERS",
     "VICTORYX_UNMAP_AFTER_COPIES",
+    // batch B7
+    // Which count the buffer memos of the bind path stand under; read at
+    // record time, reaches no pipeline description.
+    "VICTORYX_BUFFER_SEQ_ISOLATE",
+    // How a mip handle's exchange is told to staged views; record time only.
+    "VICTORYX_MIP_VERSIONS",
+    // Host copies of buffers made ahead on a worker; record time only.
+    "VICTORYX_BUFFER_AHEAD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
