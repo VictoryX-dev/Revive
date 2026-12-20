@@ -1197,6 +1197,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     if waited >= SPLIT_WAIT && !holding_input() {
         say_split(p, started, waited, frame);
     }
+    if !holding_input() {
+        note_wait_read(p, waited);
+    }
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -1244,6 +1247,76 @@ const LONG_WAIT: Duration = Duration::from_millis(250);
 
 /// A wait for a pipeline long enough to say where its time went ([`say_split`]).
 const SPLIT_WAIT: Duration = Duration::from_millis(50);
+
+/// Each wait in play ([`wait_for`]): how long it was and how much of its
+/// pipeline's making read the blob from disk (`Step::Read`), in µs; `None`
+/// for a wait with no times of its making. At most [`WAIT_READS_KEPT`].
+static WAIT_READS: Mutex<Vec<Option<(u32, u32)>>> = Mutex::new(Vec::new());
+const WAIT_READS_KEPT: usize = 1 << 16;
+
+/// Notes the blob read's part of a wait in play ([`say_wait_reads`]).
+fn note_wait_read(p: &Pending, waited: Duration) {
+    let us = |d: Duration| u32::try_from(d.as_micros()).unwrap_or(u32::MAX);
+    let read = p.split.lock().as_deref().map(|split| split.of(Step::Read));
+    let mut reads = WAIT_READS.lock();
+    if reads.len() < WAIT_READS_KEPT {
+        reads.push(read.map(|read| (us(waited), us(read))));
+    }
+}
+
+/// What the blob reads were of the waits in play ([`wait_reads`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct WaitReads {
+    waits: usize,
+    /// Of them, those with no times of their making.
+    untimed: usize,
+    /// Of the timed ones: the read's ms at the median and at 95%, the read's
+    /// share of the wait at the median and at 95%, and how many read for a
+    /// millisecond or more.
+    read_ms: [f64; 2],
+    share: [f64; 2],
+    over_1_ms: usize,
+}
+
+fn wait_reads(samples: &[Option<(u32, u32)>]) -> WaitReads {
+    let timed: Vec<(u32, u32)> = samples.iter().flatten().copied().collect();
+    let at = |sorted: &[f64], q: f64| {
+        sorted.get(((sorted.len() as f64 - 1.0) * q).round() as usize).copied().unwrap_or(0.0)
+    };
+    let mut read_ms: Vec<f64> = timed.iter().map(|&(_, read)| f64::from(read) / 1e3).collect();
+    let mut share: Vec<f64> =
+        timed.iter().map(|&(waited, read)| if waited == 0 { 0.0 } else { (f64::from(read) / f64::from(waited)).min(1.0) }).collect();
+    read_ms.sort_by(f64::total_cmp);
+    share.sort_by(f64::total_cmp);
+    WaitReads {
+        waits: samples.len(),
+        untimed: samples.len() - timed.len(),
+        read_ms: [at(&read_ms, 0.5), at(&read_ms, 0.95)],
+        share: [at(&share, 0.5), at(&share, 0.95)],
+        over_1_ms: timed.iter().filter(|&&(_, read)| read >= 1_000).count(),
+    }
+}
+
+/// At the end of a run: how much of the waits for pipelines in play was the
+/// read of their blobs from disk, one file each. If it is a millisecond or
+/// more at 95%, packing the blobs into one file (as larp-more-better does,
+/// a GPL-3.0-or-later fork) is worth its format; if not, it is not.
+pub(super) fn say_wait_reads() {
+    let reads = wait_reads(&WAIT_READS.lock());
+    if reads.waits == 0 {
+        return;
+    }
+    tracing::info!(
+        waits = reads.waits,
+        untimed = reads.untimed,
+        read_ms_p50 = format_args!("{:.2}", reads.read_ms[0]),
+        read_ms_p95 = format_args!("{:.2}", reads.read_ms[1]),
+        read_share_p50 = format_args!("{:.3}", reads.share[0]),
+        read_share_p95 = format_args!("{:.3}", reads.share[1]),
+        read_over_1_ms = reads.over_1_ms,
+        "pipeline waits in play: their blobs' reads from disk"
+    );
+}
 
 /// Says where the time of a wait in play went: for the first 400.
 fn say_split(p: &Pending, started: Instant, waited: Duration, frame: u64) {
@@ -5041,6 +5114,23 @@ mod tests {
         assert_eq!(queue.play_making, 2);
         queue.play.push_back(pending("vertex", "e"));
         assert!(queue.pop_play(2, false).is_none(), "the cap");
+    }
+
+    #[test]
+    fn the_blob_reads_of_the_waits_in_play_are_told_at_the_median_and_95_percent() {
+        assert_eq!(wait_reads(&[]), WaitReads::default());
+        // Twenty timed waits of 10 ms reading 0.0 to 1.9 ms, and one untimed.
+        let mut samples: Vec<Option<(u32, u32)>> = (0..20).map(|i| Some((10_000, i * 100))).collect();
+        samples.push(None);
+        samples.push(Some((0, 0)));
+        let reads = wait_reads(&samples);
+        assert_eq!((reads.waits, reads.untimed), (22, 1));
+        assert_eq!(reads.over_1_ms, 10);
+        assert!((reads.read_ms[0] - 0.9).abs() < 1e-9, "{:?}", reads.read_ms);
+        assert!((reads.read_ms[1] - 1.8).abs() < 1e-9, "{:?}", reads.read_ms);
+        assert!((reads.share[0] - 0.09).abs() < 1e-9, "{:?}", reads.share);
+        // A read longer than its wait (made before the wait began) is all of it.
+        assert_eq!(wait_reads(&[Some((1_000, 5_000))]).share, [1.0, 1.0]);
     }
 
     #[test]

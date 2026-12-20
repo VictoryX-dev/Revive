@@ -1181,6 +1181,8 @@ pub fn save_pipeline_cache() {
     blobs::save_created();
     // What first draws waited for in this run (`VICTORYX_WARM_BY_WAITS`).
     waited::save();
+    // How much of the waits in play was reading blobs from disk.
+    make::say_wait_reads();
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).
