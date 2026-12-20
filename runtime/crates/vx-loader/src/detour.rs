@@ -511,4 +511,140 @@ mod tests {
             assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
         }
     }
+
+    #[test]
+    fn detour_in_checks_length_and_displacement_before_touching_the_target() {
+        let pages = Mutex::new(Vec::new());
+        let original = AtomicUsize::new(0);
+        // SAFETY: the checks under test return before `target` is dereferenced.
+        let err = unsafe { detour_in(&pages, 0, &[0x90; 4], &[], 0, &original) }.unwrap_err();
+        assert!(
+            matches!(err, DetourError::Length(4)),
+            "unexpected error: {err:?}"
+        );
+        // SAFETY: as above.
+        let err = unsafe { detour_in(&pages, 0, &[0x90; 20], &[], 0, &original) }.unwrap_err();
+        assert!(
+            matches!(err, DetourError::Length(20)),
+            "unexpected error: {err:?}"
+        );
+        // SAFETY: as above.
+        let err = unsafe { detour_in(&pages, 0, &[0x90; 6], &[3], 0, &original) }.unwrap_err();
+        assert!(
+            matches!(err, DetourError::Displacement(3)),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            pages
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+        assert_eq!(original.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn detour_in_refuses_other_code_before_taking_a_page() {
+        static CODE: [u8; 8] = [0x90; 8];
+        let pages = Mutex::new(Vec::new());
+        let original = AtomicUsize::new(0);
+        let target = CODE.as_ptr() as usize;
+        // SAFETY: `target` points at the readable static `CODE`; the bytes differ.
+        let err = unsafe { detour_in(&pages, target, &[0xCC; 6], &[2], 0, &original) }.unwrap_err();
+        assert!(
+            matches!(err, DetourError::OtherCode(at) if at == target),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            pages
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+        assert_eq!(original.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn patch_refuses_mismatched_lengths_before_touching_the_target() {
+        // SAFETY: the length checks under test return before `target` is dereferenced.
+        let err = unsafe { patch(0, &[], &[]) }.unwrap_err();
+        assert!(
+            matches!(err, DetourError::Length(0)),
+            "unexpected error: {err:?}"
+        );
+        // SAFETY: as above.
+        let err = unsafe { patch(0, &[0x90; 5], &[0xCC; 4]) }.unwrap_err();
+        assert!(
+            matches!(err, DetourError::Length(4)),
+            "unexpected error: {err:?}"
+        );
+        // SAFETY: as above.
+        let err = unsafe { patch(0, &[], &[0x90]) }.unwrap_err();
+        assert!(
+            matches!(err, DetourError::Length(1)),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn call_stub_refuses_short_old_or_oversized_stub_before_touching_code() {
+        // SAFETY: the length checks under test return before `target` is dereferenced.
+        let err = unsafe { call_stub(0, &[0x90; 4], &[]) }.unwrap_err();
+        assert!(
+            matches!(err, DetourError::Length(4)),
+            "unexpected error: {err:?}"
+        );
+        // SAFETY: as above.
+        let err = unsafe { call_stub(0, &[0x90; 20], &[]) }.unwrap_err();
+        assert!(
+            matches!(err, DetourError::Length(20)),
+            "unexpected error: {err:?}"
+        );
+        // SAFETY: as above.
+        let err = unsafe { call_stub(0, &[0x90; 5], &[0x90; SLOT + 1]) }.unwrap_err();
+        assert!(
+            matches!(err, DetourError::Length(n) if n == SLOT + 1),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn reach_fits_the_jump_displacement_at_the_signed_bounds() {
+        let target = 0x1_0000_0000usize;
+        assert_eq!(reach(target, target).unwrap(), -5);
+        assert_eq!(reach(target, target + 5).unwrap(), 0);
+        assert_eq!(
+            reach(target, target + 5 + i32::MAX as usize).unwrap(),
+            i32::MAX
+        );
+        assert_eq!(reach(target, target + 5 - 0x8000_0000).unwrap(), i32::MIN);
+    }
+
+    #[test]
+    fn detour_error_display_names_the_limit_and_the_address() {
+        assert_eq!(
+            DetourError::Length(4).to_string(),
+            "a detour displaces 5 to 19 bytes and a patch as many as it replaces, not 4"
+        );
+        assert_eq!(
+            DetourError::Displacement(3).to_string(),
+            "a displacement at 3 is not inside the displaced bytes"
+        );
+        assert_eq!(
+            DetourError::OtherCode(0x1234).to_string(),
+            "the code at 0x1234 is not the code the hook was written for"
+        );
+        assert_eq!(
+            DetourError::NoRoom(0x10).to_string(),
+            "no free page near 0x10"
+        );
+        assert_eq!(
+            DetourError::Reach(0x20).to_string(),
+            "0x20 is out of reach of a 32-bit displacement"
+        );
+        assert_eq!(
+            DetourError::Protect(0x30).to_string(),
+            "the code at 0x30 cannot be made writable"
+        );
+    }
 }
