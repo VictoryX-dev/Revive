@@ -1161,15 +1161,6 @@ pub(crate) struct Barrier {
 /// recorded here as the texture barrier it stands for
 /// (`crate::barriers::title_transition`).
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
-    use windows::core::Interface;
-    // A title texture's host texture is named by enhanced barriers alone
-    // (`crate::barriers`): a legacy barrier that names one names no
-    // resource on the host, which is every resource. A texture of the
-    // layer's own (an object at a loaded handle) is named as it is.
-    let host = |r: This| -> Option<This> {
-        let (copy, _) = crate::resource::host_side(r)?;
-        Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
-    };
     match b.kind {
         0 => {
             // A split barrier's first half: its second half transitions.
@@ -1183,41 +1174,80 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             }
             None
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
-            } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                // A depth texture's unordered access is its colour twin's
-                // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write, one of the layer's own.
-                // The list names the twin's texture raw, so it holds the
-                // twin until it is reset, as a view of it does; otherwise
-                // a release of the depth texture before the list runs
-                // frees what the barrier names (ported from MrEikka/jaxe
-                // c3a9cd2, GPL-3.0-or-later).
-                match crate::resource::uav_barrier_twin(b.first) {
-                    Some(twin) => {
-                        list.holds_twin(&twin);
-                        twin.colour.texture.as_raw().cast_const().cast()
-                    }
-                    None => host(b.first)?,
-                }
-            },
-            ..*b
-        }),
+        _ => legacy_barrier(b, LegacyOperand::resolve, |operand| operand.hold(list)),
+    }
+}
+
+/// What an operand of a legacy aliasing or unordered access barrier names
+/// on the host ([`LegacyOperand::resolve`]), before the list holds it.
+enum LegacyOperand {
+    /// Every resource: a null operand, or a title texture, whose host
+    /// texture enhanced barriers alone name (`crate::barriers`).
+    Every,
+    /// A texture of the layer's own (an object at a loaded handle), named
+    /// as it is.
+    Own(Arc<crate::resource::HostTexture>),
+    /// A depth texture's colour twin: its unordered access is the twin's
+    /// (the host gives the depth texture none), so the barrier is on the
+    /// texture shaders write (ported from MrEikka/jaxe c3a9cd2,
+    /// GPL-3.0-or-later).
+    Twin(Arc<crate::resource::Twin>),
+}
+
+impl LegacyOperand {
+    /// The host side of `resource`; `uav`: for an unordered access barrier,
+    /// which prefers the twin. `None` for a resource the host has no texture
+    /// of (a buffer).
+    fn resolve(resource: This, uav: bool) -> Option<Self> {
+        if resource.is_null() {
+            return Some(Self::Every);
+        }
+        if uav && let Some(twin) = crate::resource::uav_barrier_twin(resource) {
+            return Some(Self::Twin(twin));
+        }
+        let (copy, _) = crate::resource::host_side(resource)?;
+        Some(if copy.rest().is_some() { Self::Own(copy) } else { Self::Every })
+    }
+
+    /// The raw resource the host barrier names, held by `list` until its
+    /// reset, as a view of it would be: the barrier only borrows the
+    /// pointer, and a release of the title's object before the list runs
+    /// would free what it names.
+    fn hold(self, list: &crate::host::HostList) -> This {
+        use windows::core::Interface;
+        match self {
+            Self::Every => std::ptr::null(),
+            Self::Own(copy) => {
+                let raw = copy.texture.as_raw().cast_const().cast();
+                list.hold(Box::new(copy));
+                raw
+            }
+            Self::Twin(twin) => {
+                list.holds_twin(&twin);
+                twin.colour.texture.as_raw().cast_const().cast()
+            }
+        }
+    }
+}
+
+/// A legacy aliasing (kind 1) or unordered access (kind 2) barrier `b` on
+/// the host: each operand `resolve`d, then `hold`ed. An aliasing barrier
+/// resolves both before it holds either, so one the host cannot name keeps
+/// nothing alive for nothing. `None` if an operand has no host side.
+/// After skuza-oss/vodka 0baee1c (GPL-3.0-or-later), which took the holds
+/// from mynzjerko's larp f93a07e9 by way of ByBogdy.
+fn legacy_barrier<T>(
+    b: &Barrier,
+    resolve: impl Fn(This, bool) -> Option<T>,
+    mut hold: impl FnMut(T) -> This,
+) -> Option<Barrier> {
+    match b.kind {
+        1 => {
+            let before = resolve(b.first, false)?;
+            let after = resolve(b.second as This, false)?;
+            Some(Barrier { first: hold(before), second: hold(after) as u64, ..*b })
+        }
+        2 => Some(Barrier { first: hold(resolve(b.first, true)?), ..*b }),
         _ => None,
     }
 }
@@ -3467,6 +3497,76 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+/// Legacy barriers: an aliasing barrier holds both operands or neither, only
+/// an unordered access barrier asks for the twin, and null operands stay
+/// every resource. After skuza-oss/vodka 0baee1c (GPL-3.0-or-later).
+#[cfg(test)]
+mod legacy_barrier_tests {
+    use super::{Barrier, LegacyOperand, UAV_BARRIER, legacy_barrier};
+    use std::sync::Arc;
+
+    #[test]
+    fn aliasing_holds_both_operands_or_neither() {
+        let (a, b) = (Arc::new(1u8), Arc::new(2u8));
+        let weak = [Arc::downgrade(&a), Arc::downgrade(&b)];
+        let alias = Barrier { kind: 1, flags: 3, first: Arc::as_ptr(&a).cast(), second: Arc::as_ptr(&b) as u64, last: 7 };
+        let mut held: Vec<Arc<u8>> = Vec::new();
+        // The second operand has no host side: nothing is held.
+        let only_first = |r, _| (r == alias.first).then(|| a.clone());
+        assert!(legacy_barrier(&alias, only_first, |o: Arc<u8>| {
+            held.push(o);
+            std::ptr::null()
+        })
+        .is_none());
+        assert!(held.is_empty());
+        assert_eq!(Arc::strong_count(&a), 1);
+        let both = |r, uav: bool| {
+            assert!(!uav);
+            Some(if r == alias.first { a.clone() } else { b.clone() })
+        };
+        let mapped = legacy_barrier(&alias, both, |o: Arc<u8>| {
+            let raw = Arc::as_ptr(&o).cast();
+            held.push(o);
+            raw
+        })
+        .unwrap();
+        assert_eq!((mapped.first, mapped.second, mapped.flags, mapped.last), (alias.first, alias.second, 3, 7));
+        // The list's holds keep both alive after the title lets go.
+        drop((a, b));
+        assert!(weak.iter().all(|w| w.strong_count() == 1));
+        drop(held);
+        assert!(weak.iter().all(|w| w.upgrade().is_none()));
+    }
+
+    #[test]
+    fn only_unordered_access_asks_for_the_twin_and_null_stays_every_resource() {
+        let twin = Arc::new(1u8);
+        let uav = Barrier { first: Arc::as_ptr(&twin).cast(), ..UAV_BARRIER };
+        let mut held = None;
+        let mapped = legacy_barrier(&uav, |_, uav| uav.then(|| twin.clone()), |o: Arc<u8>| {
+            let raw = Arc::as_ptr(&o).cast();
+            held = Some(o);
+            raw
+        })
+        .unwrap();
+        assert_eq!(mapped.first, uav.first);
+        assert!(held.is_some());
+        for kind in [1, 2] {
+            let every = Barrier { kind, ..UAV_BARRIER };
+            let mapped = legacy_barrier(&every, LegacyOperand::resolve, |o| {
+                assert!(matches!(o, LegacyOperand::Every));
+                std::ptr::null()
+            })
+            .unwrap();
+            assert!(mapped.first.is_null() && mapped.second == 0);
+        }
+        // An operand with no host side drops the barrier.
+        assert!(legacy_barrier::<()>(&uav, |_, _| None, |_| unreachable!()).is_none());
+        // Transitions are not legacy barriers here.
+        assert!(legacy_barrier::<()>(&Barrier { kind: 0, ..UAV_BARRIER }, |_, _| Some(()), |_| std::ptr::null()).is_none());
+    }
+}
 
 /// A copy of a subresource past the texture's last must not be recorded:
 /// the layout lookup finds none, which is not the no-bracket path
