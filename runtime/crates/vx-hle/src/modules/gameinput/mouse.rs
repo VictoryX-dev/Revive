@@ -212,22 +212,33 @@ fn is_input_message(message: u32) -> bool {
 /// Whether our process has the foreground window now (and keeps that for
 /// the raw motion's check); unit tests keep what they set.
 fn refresh_foreground() -> bool {
+    let ours = foreground_process() == Some(true);
+    #[cfg(all(windows, not(test)))]
+    FOREGROUND.store(ours, Ordering::Relaxed);
+    ours
+}
+
+/// Whose the foreground window is: ours (`Some(true)`), another process's
+/// (`Some(false)`), or none (`None`: for a moment as the activation moves).
+fn foreground_process() -> Option<bool> {
     #[cfg(all(windows, not(test)))]
     {
         use windows_sys::Win32::System::Threading::GetCurrentProcessId;
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+        // SAFETY: plain queries.
+        let window = unsafe { GetForegroundWindow() };
+        if window.is_null() {
+            return None;
+        }
         let mut process = 0;
-        // SAFETY: plain queries; a null window gives process 0.
-        let ours = unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
-        };
-        FOREGROUND.store(ours, Ordering::Relaxed);
-        ours
+        // SAFETY: plain query of a window handle (one gone meanwhile gives 0).
+        unsafe { GetWindowThreadProcessId(window, &mut process) };
+        // SAFETY: plain query.
+        Some(process == unsafe { GetCurrentProcessId() })
     }
     #[cfg(not(all(windows, not(test))))]
     {
-        FOREGROUND.load(Ordering::Relaxed)
+        Some(FOREGROUND.load(Ordering::Relaxed))
     }
 }
 
@@ -2423,8 +2434,10 @@ pub fn handle_window_message(
     if message == recheck_message() {
         RECHECK_POSTED.store(false, Ordering::Release);
         // Another process has the focus and this window has not heard yet
-        // (a stall): let the mouse go as `WM_KILLFOCUS` would.
-        if CAPTURED.load(Ordering::Relaxed) && !refresh_foreground() {
+        // (a stall): let the mouse go as `WM_KILLFOCUS` would. Not while no
+        // window is in front (a moment as the activation moves, a mode
+        // switch): the mouse stays, and the poll keeps the buttons meanwhile.
+        if CAPTURED.load(Ordering::Relaxed) && foreground_process() == Some(false) {
             MAP_RELEASED.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
@@ -3095,16 +3108,19 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
+    let foreground = foreground_process();
+    #[cfg(all(windows, not(test)))]
+    FOREGROUND.store(foreground == Some(true), Ordering::Relaxed);
     let mb = if !captured {
         0
-    } else if refresh_foreground() {
-        // The poll's own reading (`VICTORYX_MOUSE_BUTTON_POLL`), or the window's messages.
-        captured_buttons()
-    } else {
+    } else if foreground == Some(false) {
         // Another process has the focus and the title has not handled its
         // losing it yet (a stall): the buttons are the other app's clicks.
         hold_back_buttons(true);
         0
+    } else {
+        // The poll's own reading (`VICTORYX_MOUSE_BUTTON_POLL`), or the window's messages.
+        captured_buttons()
     };
     let on_any = |vks: &[u8]| -> f32 {
         if any_bound_vk_held(keys, mb, vks) {
