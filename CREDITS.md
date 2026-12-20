@@ -170,6 +170,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Level 0 of a CPU-readable streamed texture detiled once per slice, for the title's CPU
     image and the upload alike (3377e4e); VODKA adapted it from EmanuelErnesto's
     larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
+  - Translated ray queries read a committed hit's triangle and instance getters only behind
+    the committed-triangle test, as a switch (`VICTORYX_RQ_GUARD`, on) (6a18028).
 
 ## Fixes from larp-more-better
 

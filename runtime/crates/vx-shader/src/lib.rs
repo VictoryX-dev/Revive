@@ -195,4 +195,6 @@ pub const SWITCHES: &[&str] = &[
     "VICTORYX_WATER_TAPS",
     "VICTORYX_WAVE_FAST_SKIP",
     "VICTORYX_WAVE_UNIFORM_OPT",
+    // batch B2
+    "VICTORYX_RQ_GUARD",
 ];

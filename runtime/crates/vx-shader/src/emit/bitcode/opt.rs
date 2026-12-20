@@ -1126,6 +1126,72 @@ impl Module {
         self.funcs.iter().map(effect).collect()
     }
 
+    /// Tests: the reached calls of a `dx.op` whose opcode is in `ops`, each with whether it
+    /// runs only behind the taken edge of a branch on `dx.op` `status_op`'s result `== k`:
+    /// some block that dominates the call has that branch's block as its only way in, and
+    /// is that branch's true side. (A call outside every such block could run where the
+    /// test failed.)
+    #[cfg(test)]
+    pub(crate) fn calls_behind_test(&self, ops: &[u32], status_op: u32, k: u64) -> Vec<(u32, bool)> {
+        let tree = self.dominator_tree();
+        let opcode = |v: V| -> Option<u32> {
+            let V::Inst(i) = v else { return None };
+            let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+            if !self.funcs[*f as usize].name.starts_with("dx.op.") {
+                return None;
+            }
+            self.int_k(*args.first()?).map(|(_, op)| op as u32)
+        };
+        let is_test = |c: V| {
+            let V::Inst(i) = c else { return false };
+            let Op::Cmp(pred::EQ, a, b) = self.insts[i as usize].op else { return false };
+            (opcode(a) == Some(status_op) && self.int_k(b).map(|x| x.1) == Some(k))
+                || (opcode(b) == Some(status_op) && self.int_k(a).map(|x| x.1) == Some(k))
+        };
+        let behind = |mut b: usize| loop {
+            if let [p] = tree.preds[b][..]
+                && let Some(Term::CondBr(c, yes, no)) = self.blocks[p].term
+                && yes == b
+                && no != b
+                && is_test(c)
+            {
+                return true;
+            }
+            if b == 0 {
+                return false;
+            }
+            b = tree.idom[b];
+        };
+        let mut out = Vec::new();
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                if let Some(op) = opcode(V::Inst(i)).filter(|op| ops.contains(op)) {
+                    out.push((op, behind(b)));
+                }
+            }
+        }
+        out
+    }
+
+    /// Tests: a phi's incoming (value, block) pairs; `None` for any other value.
+    #[cfg(test)]
+    pub(crate) fn phi_incoming(&self, v: V) -> Option<Vec<(V, usize)>> {
+        let V::Inst(i) = v else { return None };
+        let Op::Phi(incoming) = &self.insts[i as usize].op else { return None };
+        Some(incoming.clone())
+    }
+
+    /// Tests: the opcode of a call to a `dx.op`; `None` for any other value.
+    #[cfg(test)]
+    pub(crate) fn dx_opcode(&self, v: V) -> Option<u32> {
+        let V::Inst(i) = v else { return None };
+        let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+        if !self.funcs[*f as usize].name.starts_with("dx.op.") {
+            return None;
+        }
+        self.int_k(*args.first()?).map(|(_, op)| op as u32)
+    }
+
     /// The blocks reached from the entry.
     pub(super) fn reached(&self) -> Vec<bool> {
         let mut seen = vec![false; self.blocks.len()];

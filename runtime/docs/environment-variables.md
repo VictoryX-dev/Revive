@@ -250,6 +250,7 @@ The metrics are the layer's own counts, nothing is added to a frame's work: the 
 | `VICTORYX_PAGER_WARM_MB` | `<MiB>`, `0` | hardware-scaled | Configures the warm geometry/resource pool and async mip detile workers (`VICTORYX_ASYNC_LOADED_DETILE=0` disables). |
 | `VICTORYX_ECOQOS` | `0`, `1` | `0` (off — EcoQoS opted out) | `1` keeps Windows EcoQoS power throttling active while retaining high-resolution mixer timer opt-out; `VICTORYX_DENORMALS=keep` disables MXCSR FTZ/DAZ on audio workers; `VICTORYX_XMA_MMCSS=0` disables `"Pro Audio"` MMCSS (`VICTORYX_XMA_PRIORITY=<-2..2>`). |
 | `VICTORYX_ZERO_GS_RECT` | `0`, `1` | `1` (on) | Replaces eligible rectangle geometry-shader expansions with zero-GS vertex expansion on tiled lighting passes. |
+| `VICTORYX_RQ_GUARD` | `0`, `off` | on | Translated ray queries read the committed hit's front face, barycentrics and instance, geometry and primitive getters only where the query committed a triangle; DXR leaves them undefined on a miss, and such reads can run past the structure's records on RDNA 4 and hang the card. The values are the same as before. `0` reads them in every lane that traced, as before, for comparison. Part of the shader cache's key (a change translates again). After `skuza-oss/vodka` 6a18028 (GPL-3.0-or-later). |
 
 ### Measurement
 | Variable | Values | Default | Description |
