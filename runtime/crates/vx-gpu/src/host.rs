@@ -10918,12 +10918,15 @@ impl Host {
     /// the queue it is given. With `unmaps` (mappings taken out) the queue
     /// goes behind every compute flight in the air first
     /// ([`Host::graphics_send`]): a list that holds nothing of the tiles
-    /// may still run there; and behind every upload sent to the copy queue
-    /// so far ([`Host::behind_copies`], unless `VICTORYX_UNMAP_AFTER_COPIES`
-    /// is `0`): an upload still in flight into a chunk must not see its
-    /// tiles taken out and handed to another chunk. Unmaps are rare (a chunk
-    /// idle for 2 s, a buffer ended), and the wait is skipped where the copy
-    /// queue is done. After skuza-oss/vodka ad61e45 (tiles_send)
+    /// may still run there; with `VICTORYX_UNMAP_AFTER_COPIES=1` (default
+    /// off), also behind every upload sent to the copy queue so far
+    /// ([`Host::behind_copies`]): an upload still in flight into a chunk must
+    /// not see its tiles taken out and handed to another chunk. That race is
+    /// not seen here (no D3D12 message 1047 read yet), and the wait is a
+    /// cost: from the submission's own tile send it holds the whole graphics
+    /// queue behind this submission's uploads too, which its lists otherwise
+    /// wait for only where they use them, and unmaps gather at area changes.
+    /// After skuza-oss/vodka ad61e45 (tiles_send)
     /// (GPL-3.0-or-later). New mappings need no wait: nothing sent before
     /// them reaches their tiles. Either way the send is marked, so that every
     /// compute submission from here on goes behind it ([`Host::sends_signal`]).
@@ -21368,11 +21371,43 @@ mod sent_with_tests {
 }
 
 // batch B4
-/// Whether tile unmaps go behind the copy queue's uploads ([`Host::tiles_send`]): on unless
-/// `VICTORYX_UNMAP_AFTER_COPIES` is `0` or `off`.
+/// Whether tile unmaps go behind the copy queue's uploads ([`Host::tiles_send`]): only when
+/// `VICTORYX_UNMAP_AFTER_COPIES` is `1` or `on`. Off by default: it is a queue wait whose race
+/// is not seen here, so it waits for a debug-layer run (message 1047) and a hitch compare at
+/// area changes before it can be the default.
 fn unmap_after_copies() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !matches!(vx_core::switch::word("VICTORYX_UNMAP_AFTER_COPIES", &["0", "1", "off", "on"]), Some("0" | "off"))
+        let on = unmap_after_copies_said(std::env::var_os("VICTORYX_UNMAP_AFTER_COPIES").as_deref());
+        if on {
+            tracing::info!("tiles: unmaps wait for the copy queue's uploads (VICTORYX_UNMAP_AFTER_COPIES=1)");
+        }
+        on
     })
+}
+
+/// [`unmap_after_copies`] for a value read.
+fn unmap_after_copies_said(value: Option<&std::ffi::OsStr>) -> bool {
+    matches!(
+        vx_core::switch::word_in("VICTORYX_UNMAP_AFTER_COPIES", value, &["0", "1", "off", "on"]),
+        Some("1" | "on")
+    )
+}
+
+#[cfg(test)]
+mod unmap_after_copies_tests {
+    use super::unmap_after_copies_said as said;
+    use std::ffi::OsStr;
+
+    /// Off unless asked: today's order is the default.
+    #[test]
+    fn off_unless_asked() {
+        assert!(!said(None));
+        assert!(!said(Some(OsStr::new(""))));
+        assert!(!said(Some(OsStr::new("0"))));
+        assert!(!said(Some(OsStr::new("off"))));
+        assert!(!said(Some(OsStr::new("maybe"))));
+        assert!(said(Some(OsStr::new("1"))));
+        assert!(said(Some(OsStr::new("ON"))));
+    }
 }

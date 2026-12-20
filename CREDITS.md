@@ -187,8 +187,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     (`VICTORYX_RT_VISIBLE_READERS`) (07bf934, #3295); one global UAV barrier past 32 scoped
     ones (da49dd6); the sun-tile guard's unpromoted bindings on every vendor
     (`VICTORYX_SUN_TILE_GUARD`) (1280548, #2571); the constant-view counters counted only
-    when a line reads them (45c0aaf); tile unmaps behind the copy queue's uploads
-    (`VICTORYX_UNMAP_AFTER_COPIES`) (ad61e45).
+    when a line reads them (45c0aaf); tile unmaps behind the copy queue's uploads, as a
+    switch (`VICTORYX_UNMAP_AFTER_COPIES`) (ad61e45).
 
 ## Fixes from larp-more-better
 
