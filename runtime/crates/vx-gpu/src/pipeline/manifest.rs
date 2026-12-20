@@ -1105,7 +1105,7 @@ mod tests {
     /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = vx_shader::SWITCHES.iter().copied().chain(["VICTORYX_SHADER_REPLACE", "VICTORYX_PIPELINE_BLOBS"]);
+        let inputs = vx_shader::SWITCHES.iter().copied().chain(["VICTORYX_SHADER_REPLACE", "VICTORYX_RETIRED_REPLACEMENTS", "VICTORYX_PIPELINE_BLOBS"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
