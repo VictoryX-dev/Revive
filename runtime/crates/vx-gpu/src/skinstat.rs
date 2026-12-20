@@ -124,3 +124,148 @@ pub(crate) fn line(frames: f64) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SAMPLE_DESC,
+    };
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    fn tan() -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R10G10B10A2_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        }
+    }
+
+    fn reset() {
+        *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    #[test]
+    fn is_accepts_only_256_tan_textures_with_unordered_access() {
+        assert!(is(&tan()));
+        for f in 21..=27 {
+            let mut d = tan();
+            d.Format.0 = f;
+            assert_eq!(is(&d), (23..=25).contains(&f), "format {f}");
+        }
+        let mut d = tan();
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        assert!(!is(&d));
+        for (width, height, mips) in [
+            (255, 256, 1),
+            (257, 256, 1),
+            (256, 255, 1),
+            (256, 257, 1),
+            (256, 256, 0),
+            (256, 256, 2),
+        ] {
+            let mut d = tan();
+            d.Width = width;
+            d.Height = height;
+            d.MipLevels = mips;
+            assert!(!is(&d), "width={width} height={height} mips={mips}");
+        }
+        for dimension in [
+            D3D12_RESOURCE_DIMENSION_BUFFER,
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        ] {
+            assert!(!is(&D3D12_RESOURCE_DESC {
+                Dimension: dimension,
+                ..tan()
+            }));
+        }
+        let mut d = tan();
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        assert!(!is(&d));
+        d.Flags.0 |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+        assert!(is(&d));
+    }
+
+    #[test]
+    fn read_and_written_count_totals_and_line_keeps_them() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        line(1.0);
+        let d = tan();
+        let frame = crate::frame::current();
+        read(0x1000, &d);
+        read(0x1000, &d);
+        {
+            let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let s = seen.as_ref().and_then(|m| m.get(&0x1000)).expect("seen");
+            assert_eq!((s.reads, s.writes, s.all_reads, s.all_writes), (2, 0, 2, 0));
+            assert_eq!(s.unwritten_reads, 2);
+            assert_eq!(s.first_read, Some(frame));
+            assert_eq!(s.last_read, frame);
+            assert_eq!(s.first_write, None);
+            assert_eq!(s.last_write, 0);
+        }
+        written(0x1000, &d);
+        written(0x1000, &d);
+        read(0x1000, &d);
+        {
+            let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let s = seen.as_ref().and_then(|m| m.get(&0x1000)).expect("seen");
+            assert_eq!((s.reads, s.writes, s.all_reads, s.all_writes), (3, 2, 3, 2));
+            assert_eq!(s.unwritten_reads, 2);
+            assert_eq!((s.first_read, s.last_read), (Some(frame), frame));
+            assert_eq!((s.first_write, s.last_write), (Some(frame), frame));
+        }
+        // A description that is not a sun-tan texture is ignored entirely.
+        let mut small = tan();
+        small.Width = 128;
+        read(0x2000, &small);
+        written(0x2000, &small);
+        // Another texture has its own entry and its first read is before a write.
+        read(0x3000, &d);
+        {
+            let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let map = seen.as_ref().expect("map");
+            assert!(!map.contains_key(&0x2000));
+            let other = map.get(&0x3000).expect("second texture");
+            assert_eq!(
+                (other.reads, other.all_reads, other.unwritten_reads),
+                (1, 1, 1)
+            );
+            assert_eq!((other.all_writes, other.first_write), (0, None));
+        }
+        // Without a debug-enabled tracing subscriber `line`'s event fields are not
+        // evaluated, so its per-period reset is not observable here; the totals,
+        // starts and entries stay intact and it does not panic.
+        line(2.0);
+        {
+            let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let map = seen.as_ref().expect("map");
+            let first = map.get(&0x1000).expect("seen");
+            assert_eq!(
+                (first.all_reads, first.all_writes, first.unwritten_reads),
+                (3, 2, 2)
+            );
+            assert_eq!((first.first_read, first.last_read), (Some(frame), frame));
+            assert_eq!((first.first_write, first.last_write), (Some(frame), frame));
+            let other = map.get(&0x3000).expect("second texture");
+            assert_eq!((other.all_reads, other.writes), (1, 0));
+        }
+        reset();
+    }
+}
