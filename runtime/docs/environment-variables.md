@@ -258,3 +258,9 @@ The metrics are the layer's own counts, nothing is added to a frame's work: the 
 | `VICTORYX_BENCH_COORDS` | `1` | unset (off) | Logs the player's position every 5 s and appends a `[[spot]]` to `%LOCALAPPDATA%\VictoryX\bench_bookmarks.toml` on Ctrl+F11. |
 | `VICTORYX_RT` | `0`, `off` | unset (automatic) | Host ray tracing off, as on a device below ray-tracing tier 1.1 (structures not built, ray-query dispatches dropped). For measurements with and without it. |
 | `VICTORYX_VIEW_AGE` | `0`/`off`, `1`/`on` | on under Wine on NVIDIA, off elsewhere | A streamed texture's host view is made ahead in a scratch heap, and its title slot waits until every submission started before the view was made has finished, so no in-flight list reads a view younger than itself (NVIDIA under Wine/Proton `vkd3d-proton`: Xid 109 / Xid 31 hangs, ported from `larpcity/larp#5655`). An off word counts young writes in the log (`view age` line) without holding; an on word forces the hold on outside NVIDIA+Wine. |
+
+<!-- batch B9 -->
+### Title threads, audio, saves, files and card waits
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `VICTORYX_CARD_WAIT_BOUND_S` | whole seconds, `0` | `0` (no bound) | A wait of ours for the card (fence event) that lasts this long ends the run: the stall report (`stalls.log`) and each queue's done and signalled fence values go to the log, then the run fails with that. For a fence that nothing will ever signal, which a driver timeout does not end. Off by default: a legitimate long wait must not end the run. `60` is a reasonable value. In diagnostics builds it is checked after the 10 s report. |

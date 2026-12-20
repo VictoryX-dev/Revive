@@ -14995,7 +14995,7 @@ fn unfinished_flights() {
 /// removed device's fences stay where they were (its `command.c`,
 /// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
 #[cfg(feature = "diagnostics")]
-fn wait_long(event: HANDLE, what: &str) {
+fn wait_long(event: HANDLE, what: &str, started: std::time::Instant) {
     loop {
         // SAFETY: an event of ours.
         if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
@@ -15007,7 +15007,66 @@ fn wait_long(event: HANDLE, what: &str) {
         {
             fail(format_args!("host GPU device removed while {what} waited for the card"));
         }
+        card_wait_bound_check(what, started);
     }
+}
+
+/// How long a wait for the card may last before the run ends with a report
+/// (`VICTORYX_CARD_WAIT_BOUND_S`, whole seconds; unset or 0: no bound).
+///
+/// Why: a hung shader ends through the driver's timeout and our removal
+/// check, but a fence that nothing will ever signal (a cross-queue bug of
+/// ours, a wait on a value never sent) leaves the title frozen forever with
+/// no exit. With a bound that becomes an exit with a stall report. Off by
+/// default, because a false end of a long but legitimate wait (a slow
+/// first build on a cold cache) is worse than a freeze someone can kill.
+/// Ported from skuza-oss/vodka da4549a `host/cardwait.rs`
+/// (GPL-3.0-or-later), which bounds at 30 s; ours keeps its 10 s report
+/// and adds only the bound.
+fn card_wait_bound() -> Option<std::time::Duration> {
+    static BOUND: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *BOUND.get_or_init(|| {
+        let bound = parse_card_wait_bound_s(std::env::var("VICTORYX_CARD_WAIT_BOUND_S").ok().as_deref());
+        if let Some(bound) = bound {
+            tracing::info!(s = bound.as_secs(), "card waits end the run after VICTORYX_CARD_WAIT_BOUND_S");
+        }
+        bound
+    })
+}
+
+/// `VICTORYX_CARD_WAIT_BOUND_S`'s bound: a whole number of seconds above 0,
+/// padding allowed; anything else is no bound.
+fn parse_card_wait_bound_s(value: Option<&str>) -> Option<std::time::Duration> {
+    let s: u64 = value?.trim().parse().ok()?;
+    (s > 0).then(|| std::time::Duration::from_secs(s))
+}
+
+/// Ends the run when a wait for the card that began at `started` has passed
+/// [`card_wait_bound`]: says where every thread of ours stands
+/// ([`crate::stall::say`]) and what each queue has done against what was
+/// signalled, then [`fail`]s with that.
+fn card_wait_bound_check(what: &str, started: std::time::Instant) {
+    let Some(bound) = card_wait_bound() else {
+        return;
+    };
+    if started.elapsed() < bound {
+        return;
+    }
+    let mut stand = String::new();
+    if let Some(host) = host() {
+        // SAFETY: plain queries.
+        let done = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+        let sent = [host.signalled[0].load(Ordering::Acquire), host.signalled[1].load(Ordering::Acquire)];
+        stand = format!(
+            "; graphics done {} of {} signalled, compute done {} of {} signalled",
+            done[0], sent[0], done[1], sent[1]
+        );
+    }
+    crate::stall::say(&format!("{what} waited {} s for the card", bound.as_secs()));
+    fail(format_args!(
+        "{what} waited {} s for the card without an end (VICTORYX_CARD_WAIT_BOUND_S){stand}",
+        bound.as_secs()
+    ));
 }
 
 /// Waits for `event`, which the card sets at a fence value. With the
@@ -15015,7 +15074,9 @@ fn wait_long(event: HANDLE, what: &str) {
 /// again when it ends): a title that stops making frames with no other
 /// line then shows whether the card is what it waits for (a shader that
 /// does not end, a fence nothing signals) or not; a removed device found
-/// after that ends the run ([`wait_long`]).
+/// after that ends the run ([`wait_long`]). With `VICTORYX_CARD_WAIT_BOUND_S`
+/// a wait past the bound ends the run with a report
+/// ([`card_wait_bound_check`]; in diagnostics builds after the 10 s line).
 fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     #[cfg(feature = "diagnostics")]
@@ -15027,7 +15088,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
         }
         tracing::warn!(what, "card wait: not ended after 10 s");
         unfinished_flights();
-        wait_long(event, what);
+        wait_long(event, what, started);
         tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
     }
     #[cfg(not(feature = "diagnostics"))]
@@ -15065,6 +15126,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
             if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
                 fail(format_args!("host GPU device removed while {what} waited for the card"));
             }
+            card_wait_bound_check(what, started);
         }
     }
 }
@@ -21276,5 +21338,24 @@ mod sent_with_tests {
         assert!(first.is_empty());
         ahead_of(&mut first, &mut lists, &mut ends);
         assert_eq!((lists.len(), ends), (5, vec![3, 4]), "nothing to put ahead changes nothing");
+    }
+}
+
+// batch B9
+#[cfg(test)]
+mod card_wait_bound_tests {
+    use super::parse_card_wait_bound_s;
+    use std::time::Duration;
+
+    #[test]
+    fn the_bound_is_whole_seconds_above_zero_and_off_otherwise() {
+        assert_eq!(parse_card_wait_bound_s(None), None);
+        assert_eq!(parse_card_wait_bound_s(Some("0")), None);
+        assert_eq!(parse_card_wait_bound_s(Some(" 0 ")), None);
+        assert_eq!(parse_card_wait_bound_s(Some("60")), Some(Duration::from_secs(60)));
+        assert_eq!(parse_card_wait_bound_s(Some("60 ")), Some(Duration::from_secs(60)));
+        assert_eq!(parse_card_wait_bound_s(Some("-5")), None);
+        assert_eq!(parse_card_wait_bound_s(Some("soon")), None);
+        assert_eq!(parse_card_wait_bound_s(Some("1.5")), None);
     }
 }
