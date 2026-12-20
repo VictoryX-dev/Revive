@@ -1042,6 +1042,11 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
+        if !mapped && mouse::mouse_captured() {
+            // The mouse buttons' messages while held back press nothing once
+            // the hold ends (`mouse::hold_back_buttons`); a button held through is held.
+            mouse::hold_back_buttons(false);
+        }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(|| bench.unwrap_or_default());

@@ -172,12 +172,98 @@ fn button_poll() -> bool {
     *ON.get_or_init(|| mbuttons::wanted_by(std::env::var("VICTORYX_MOUSE_BUTTON_POLL").ok().as_deref()))
 }
 
+/// The newest time (the poll's clock, from the message's own time) of a mouse
+/// or key message the title's window handled (`mbuttons::Downs::pump`).
+static LAST_PUMP_US: AtomicU64 = AtomicU64::new(0);
+/// Our process has the foreground window, as last looked (`refresh_foreground`).
+static FOREGROUND: AtomicBool = AtomicBool::new(true);
+
+/// When the message being handled was made (µs, the poll's clock): its
+/// `GetMessageTime`, not when the title got round to it.
+fn message_time_us() -> u64 {
+    let now = super::now();
+    #[cfg(all(windows, not(test)))]
+    {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetMessageTime;
+        // SAFETY: plain queries of this thread's last message and the tick clock.
+        let age_ms = unsafe { GetTickCount().wrapping_sub(GetMessageTime() as u32) };
+        // A time just ahead of the tick (their coarse steps) or absurdly old: now.
+        if age_ms <= 60_000 {
+            return now.saturating_sub(u64::from(age_ms) * 1000);
+        }
+    }
+    now
+}
+
+/// The title's window handled a mouse or key message made at `at` (after
+/// counting it, if a button-down: the poll reads this before the counts).
+fn note_pumped(at: u64) {
+    LAST_PUMP_US.fetch_max(at, Ordering::Release);
+}
+
+/// Mouse and key messages: the input queue's, which come in the order made.
+#[cfg(windows)]
+fn is_input_message(message: u32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    (wm::WM_KEYFIRST..=wm::WM_KEYLAST).contains(&message) || (wm::WM_MOUSEFIRST..=wm::WM_MOUSELAST).contains(&message)
+}
+
+/// Whether our process has the foreground window now (and keeps that for
+/// the raw motion's check); unit tests keep what they set.
+fn refresh_foreground() -> bool {
+    #[cfg(all(windows, not(test)))]
+    {
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+        let mut process = 0;
+        // SAFETY: plain queries; a null window gives process 0.
+        let ours = unsafe {
+            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
+            process == GetCurrentProcessId()
+        };
+        FOREGROUND.store(ours, Ordering::Relaxed);
+        ours
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        FOREGROUND.load(Ordering::Relaxed)
+    }
+}
+
 /// A button-down message of button `index` (`MB_*`'s bit) while captured.
 fn note_button_down(index: usize) {
+    let at = message_time_us();
     if CAPTURED.load(Ordering::Relaxed) {
-        DOWN_AT[index].store(super::now(), Ordering::Relaxed);
+        DOWN_AT[index].store(at, Ordering::Relaxed);
         DOWN_COUNT[index].fetch_add(1, Ordering::Release);
     }
+    note_pumped(at);
+}
+
+/// The window's button messages as the poll reads them: the pump time first,
+/// so every down message up to it is in the counts.
+fn read_downs() -> mbuttons::Downs {
+    let mut downs = mbuttons::Downs { pump: LAST_PUMP_US.load(Ordering::Acquire), ..Default::default() };
+    for i in 0..mbuttons::BUTTONS {
+        downs.count[i] = DOWN_COUNT[i].load(Ordering::Acquire);
+        downs.at[i] = DOWN_AT[i].load(Ordering::Relaxed);
+    }
+    downs
+}
+
+/// While the buttons go to nothing (input held back from the title, or
+/// another process has the focus): the window's messages meanwhile press
+/// nothing afterwards (`mbuttons::Sampler::hold_back`).
+pub(super) fn hold_back_buttons(swallow_held: bool) {
+    if !button_poll() {
+        return;
+    }
+    let downs = read_downs();
+    BUTTON_SAMPLER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .hold_back(physical_buttons(), &downs, swallow_held);
 }
 
 /// The mouse buttons down now, logical order (`mbuttons::logical`); none in unit tests.
@@ -209,11 +295,7 @@ fn captured_buttons() -> u32 {
     }
     let epoch = CAPTURE_EPOCH.load(Ordering::Acquire);
     let held = HELD_AT_CAPTURE.load(Ordering::Relaxed);
-    let mut downs = mbuttons::Downs::default();
-    for i in 0..mbuttons::BUTTONS {
-        downs.count[i] = DOWN_COUNT[i].load(Ordering::Acquire);
-        downs.at[i] = DOWN_AT[i].load(Ordering::Relaxed);
-    }
+    let downs = read_downs();
     BUTTON_SAMPLER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2189,6 +2271,9 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
     }
     unsafe {
         if capture {
+            // Counts that slipped in as the mouse was let go (the raw-input
+            // thread's check raced the release) are not this capture's.
+            discard_motion();
             clip_cursor_to_client_center(hwnd);
             while ShowCursor(0) >= 0 {}
             tracing::debug!("mouse: captured for camera look (centre-locked)");
@@ -2259,6 +2344,14 @@ pub fn handle_window_message(
     };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    // How far the title has handled its input (a button-down stamps this
+    // itself, after counting it: `note_button_down`).
+    if is_input_message(message)
+        && !matches!(message, wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN)
+    {
+        note_pumped(message_time_us());
+    }
+
     if !mnk_enabled() {
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
@@ -2315,16 +2408,27 @@ pub fn handle_window_message(
         }
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
-        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+        && (matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+            // The raw-input thread's ask (`raw_motion_released`): the mouse
+            // moved, though maybe not over this window.
+            || (message == recheck_message() && refresh_foreground()))
         && !menu_open
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
         set_capture(hwnd, true);
     }
-    // The poll's recheck (above, the map or the menu let the mouse go): ours alone.
+    // The poll's or the raw-input thread's recheck (above: the map or the menu
+    // let the mouse go, or it is taken back): ours alone.
     if message == recheck_message() {
         RECHECK_POSTED.store(false, Ordering::Release);
+        // Another process has the focus and this window has not heard yet
+        // (a stall): let the mouse go as `WM_KILLFOCUS` would.
+        if CAPTURED.load(Ordering::Relaxed) && !refresh_foreground() {
+            MAP_RELEASED.store(false, Ordering::Relaxed);
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+            set_capture(hwnd, false);
+        }
         return true;
     }
 
@@ -2521,7 +2625,9 @@ pub fn handle_window_message(
 /// window's `WM_INPUT` or the raw-input thread's (`crate::rawmouse`): the
 /// right stick's share, and the direct camera's.
 pub(crate) fn on_raw_mouse(dx: i32, dy: i32) {
-    if !CAPTURED.load(Ordering::Relaxed) {
+    // Not while another process has the focus (the raw-input thread hears
+    // the mouse in the background) and this window has not let it go yet.
+    if !CAPTURED.load(Ordering::Relaxed) || !FOREGROUND.load(Ordering::Relaxed) {
         return;
     }
     RAW_DX.fetch_add(dx, Ordering::Relaxed);
@@ -2562,36 +2668,78 @@ static CAPTURE_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 static RECHECK_POSTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the 8 ms poll asks the title's window to look at the capture again:
-/// the raw input is on its own thread, the mouse is captured, and the `F10`
-/// menu or the map (which lets the mouse go) is open.
-fn wants_recheck(raw_thread: bool, captured: bool, menu_open: bool, map_open: bool, map_wheel_only: bool) -> bool {
-    raw_thread && captured && (menu_open || (map_open && !map_wheel_only))
+/// the mouse is captured and either another process has the focus (the
+/// window lets it go at once, not after a stall), or the raw input is on its
+/// own thread and the `F10` menu or the map (which lets the mouse go) is open.
+fn wants_recheck(
+    raw_thread: bool,
+    captured: bool,
+    foreground: bool,
+    menu_open: bool,
+    map_open: bool,
+    map_wheel_only: bool,
+) -> bool {
+    captured && (!foreground || (raw_thread && (menu_open || (map_open && !map_wheel_only))))
 }
 
-/// From the 8 ms poll: see [`recheck_message`]. One message at a time.
+/// Whether raw motion while the mouse is let go asks the title's window to
+/// take it back: it was let go for the map or the `F10` menu, our process
+/// has the focus, and neither is (known to be) open still. The window looks
+/// again itself before it takes the mouse.
+fn wants_recapture(released_for_overlay: bool, foreground: bool, menu_open: bool, map_known_open: bool) -> bool {
+    released_for_overlay && foreground && !menu_open && !map_known_open
+}
+
+/// Posts [`recheck_message`] to the window last captured for; one at a time.
+#[cfg(windows)]
+fn post_recheck() {
+    let hwnd = CAPTURE_HWND.load(Ordering::Relaxed);
+    if hwnd == 0 || RECHECK_POSTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // SAFETY: a posted message; a window that is gone just fails.
+    let ok = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd as _, recheck_message(), 0, 0) };
+    if ok == 0 {
+        RECHECK_POSTED.store(false, Ordering::Release);
+    }
+}
+
+/// From the 8 ms poll: see [`recheck_message`].
 pub(super) fn recheck_capture() {
     #[cfg(windows)]
     {
         let map_open = MAP_OPEN_HINT.load(Ordering::Relaxed);
-        if !wants_recheck(
+        if wants_recheck(
             crate::rawmouse::active(),
             CAPTURED.load(Ordering::Relaxed),
+            refresh_foreground(),
             crate::settings::is_open(),
             map_open,
             map_open && crate::mapmouse::wheel_only(),
         ) {
-            return;
+            post_recheck();
         }
-        let hwnd = CAPTURE_HWND.load(Ordering::Relaxed);
-        if hwnd == 0 || RECHECK_POSTED.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        // SAFETY: a posted message; a window that is gone just fails.
-        let ok = unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd as _, recheck_message(), 0, 0)
+    }
+}
+
+/// Raw motion from the raw-input thread (`crate::rawmouse`) while the mouse
+/// is not captured. The title's window used to take the mouse back after the
+/// map or the `F10` menu at its first `WM_INPUT`, which it no longer gets:
+/// this asks it to, wherever the cursor is.
+pub(crate) fn raw_motion_released() {
+    #[cfg(windows)]
+    {
+        let hint_fresh = {
+            let last = LAST_MAP_POLL_US.load(Ordering::Acquire);
+            last != 0 && super::now().saturating_sub(last) <= MAP_HINT_MAX_AGE_US
         };
-        if ok == 0 {
-            RECHECK_POSTED.store(false, Ordering::Release);
+        if wants_recapture(
+            MAP_RELEASED.load(Ordering::Relaxed) || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN,
+            FOREGROUND.load(Ordering::Relaxed),
+            crate::settings::is_open(),
+            hint_fresh && MAP_OPEN_HINT.load(Ordering::Relaxed),
+        ) {
+            post_recheck();
         }
     }
 }
@@ -2947,10 +3095,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
-    let mb = if captured {
+    let mb = if !captured {
+        0
+    } else if refresh_foreground() {
         // The poll's own reading (`VICTORYX_MOUSE_BUTTON_POLL`), or the window's messages.
         captured_buttons()
     } else {
+        // Another process has the focus and the title has not handled its
+        // losing it yet (a stall): the buttons are the other app's clicks.
+        hold_back_buttons(true);
         0
     };
     let on_any = |vks: &[u8]| -> f32 {
@@ -3159,15 +3312,43 @@ mod tests {
 
     #[test]
     fn the_poll_rechecks_the_capture_only_for_the_raw_thread_when_the_map_or_menu_opens() {
-        // (raw thread, captured, menu open, map open, map wheel only)
-        assert!(wants_recheck(true, true, true, false, false));
-        assert!(wants_recheck(true, true, false, true, false));
+        // (raw thread, captured, foreground, menu open, map open, map wheel only)
+        assert!(wants_recheck(true, true, true, true, false, false));
+        assert!(wants_recheck(true, true, true, false, true, false));
         // The map with `VICTORYX_MAP_MOUSE=wheel` keeps the mouse.
-        assert!(!wants_recheck(true, true, false, true, true));
-        assert!(!wants_recheck(true, true, false, false, false));
-        assert!(!wants_recheck(true, false, true, true, false));
+        assert!(!wants_recheck(true, true, true, false, true, true));
+        assert!(!wants_recheck(true, true, true, false, false, false));
+        assert!(!wants_recheck(true, false, true, true, true, false));
         // The title's window hears the mouse itself without the thread.
-        assert!(!wants_recheck(false, true, true, true, false));
+        assert!(!wants_recheck(false, true, true, true, true, false));
+    }
+
+    #[test]
+    fn the_poll_has_the_window_let_the_mouse_go_once_another_process_has_the_focus() {
+        // (raw thread, captured, foreground, menu open, map open, map wheel only)
+        assert!(wants_recheck(true, true, false, false, false, false));
+        assert!(wants_recheck(false, true, false, false, false, false));
+        assert!(wants_recheck(false, true, false, false, true, true));
+        // Not captured: nothing to let go.
+        assert!(!wants_recheck(true, false, false, false, false, false));
+    }
+
+    #[test]
+    fn raw_motion_after_the_map_or_menu_asks_for_the_mouse_back_only_when_it_may_be() {
+        // (released for the map or menu, foreground, menu open, map known open)
+        assert!(wants_recapture(true, true, false, false));
+        assert!(!wants_recapture(false, true, false, false), "let go some other way (F6, focus): a click takes it");
+        assert!(!wants_recapture(true, false, false, false), "another process has the focus");
+        assert!(!wants_recapture(true, true, true, false), "the menu is still open");
+        assert!(!wants_recapture(true, true, false, true), "the map is still open");
+    }
+
+    #[test]
+    fn pumped_input_stamps_move_forward_only() {
+        let before = LAST_PUMP_US.load(Ordering::Relaxed);
+        note_pumped(before + 10);
+        note_pumped(before + 5);
+        assert!(LAST_PUMP_US.load(Ordering::Relaxed) >= before + 10);
     }
 
     fn ks(vk: u8) -> KeyState {
@@ -4201,5 +4382,22 @@ mod tests {
         crate::settings::set_menu_open_for_test(false);
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
         assert!(!mouse_captured());
+
+        // With the raw input on its own thread the window hears no `WM_INPUT`:
+        // the recheck (the poll's, the raw-input thread's) stands in for it,
+        // and is ours alone (handled, never the title's).
+        CAPTURED.store(true, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        crate::settings::set_menu_open_for_test(true);
+        assert!(handle_window_message(hwnd, recheck_message(), 0, 0));
+        assert!(!mouse_captured(), "the menu is still open");
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
+        crate::settings::set_menu_open_for_test(false);
+        assert!(handle_window_message(hwnd, recheck_message(), 0, 0));
+        assert!(mouse_captured(), "the menu closed: the mouse is taken back without a move over the window");
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+        // Captured, our process in front: a recheck changes nothing.
+        assert!(handle_window_message(hwnd, recheck_message(), 0, 0));
+        assert!(mouse_captured());
     }
 }

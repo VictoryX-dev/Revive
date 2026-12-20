@@ -29,6 +29,9 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 const OWNER_TIMER: usize = 1;
 #[cfg(windows)]
 const OWNER_CHECK_MS: u32 = 1000;
+/// `start`'s word for a thread that did not answer within its wait.
+#[cfg(windows)]
+const TIMED_OUT: &str = "timed out starting";
 
 /// Whether `VICTORYX_MOUSE_RAW_THREAD` (its value, if set) asks for the thread:
 /// on unless one of the usual off words.
@@ -83,12 +86,17 @@ pub fn start() {
         let outcome = match spawned {
             Ok(_) => rx
                 .recv_timeout(std::time::Duration::from_millis(500))
-                .unwrap_or_else(|_| Err("timed out starting".to_owned())),
+                .unwrap_or_else(|_| Err(TIMED_OUT.to_owned())),
             Err(e) => Err(format!("could not spawn: {e}")),
         };
         match outcome {
             Ok(()) => tracing::info!(
                 "mouse: raw input on a thread of its own (the camera's counts no longer wait for the title's message pump; VICTORYX_MOUSE_RAW_THREAD)"
+            ),
+            // Still starting: it may yet take the mouse (it logs when it does).
+            Err(why) if why == TIMED_OUT => tracing::warn!(
+                why,
+                "mouse: the raw-input thread has not taken the mouse yet; the title's window has it until the thread does"
             ),
             Err(why) => tracing::warn!(why, "mouse: no raw-input thread; raw input stays on the title's window"),
         }
@@ -180,7 +188,10 @@ fn run(tx: std::sync::mpsc::SyncSender<Result<(), String>>) {
         return;
     }
     ACTIVE.store(true, Ordering::Release);
-    let _ = tx.send(Ok(()));
+    if tx.send(Ok(())).is_err() {
+        // `start` stopped waiting (and said so): the thread has it now.
+        tracing::info!("mouse: the raw-input thread took the mouse after its start wait (VICTORYX_MOUSE_RAW_THREAD)");
+    }
     // SAFETY: zeroed MSG is a valid out value.
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     // SAFETY: a blocking loop over this thread's own window only.
@@ -213,7 +224,10 @@ unsafe extern "system" fn window_proc(
 ) -> isize {
     use windows_sys::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE};
     use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_INPUT};
-    if message == WM_INPUT && crate::modules::gameinput::mouse::mouse_captured() {
+    if message == WM_INPUT && !crate::modules::gameinput::mouse::mouse_captured() {
+        // Let go (the map, the F10 menu): the title's window may take the mouse back.
+        crate::modules::gameinput::mouse::raw_motion_released();
+    } else if message == WM_INPUT {
         let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
         let mut size = size_of::<RAWINPUT>() as u32;
         // SAFETY: the packet of this WM_INPUT into a buffer of `size` bytes.
@@ -229,7 +243,7 @@ unsafe extern "system" fn window_proc(
         if got != u32::MAX {
             // SAFETY: zero-initialised and (partly) filled above.
             let raw = unsafe { raw.assume_init() };
-            if raw.header.dwType == RIM_TYPEMOUSE as u32 {
+            if raw.header.dwType == RIM_TYPEMOUSE {
                 // SAFETY: a mouse packet's union member.
                 let m = unsafe { raw.data.mouse };
                 if (m.usFlags & 1) == 0 {

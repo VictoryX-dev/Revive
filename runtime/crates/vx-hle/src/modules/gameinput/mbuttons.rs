@@ -24,10 +24,17 @@ pub(super) const BUTTONS: usize = 5;
 /// `VK_XBUTTON1`, `VK_XBUTTON2`).
 #[cfg_attr(test, allow(dead_code))]
 pub(super) const VKS: [u8; BUTTONS] = [0x01, 0x02, 0x04, 0x05, 0x06];
-/// A click the poll did not see is pressed only while its message is this fresh.
+/// A click the poll did not see is pressed only while its message is this
+/// fresh: how long ago the click itself was (the message's own time), not when
+/// the title got round to it.
 const TAP_KEEP_US: u64 = 500_000;
-/// A press the poll saw waits this long for its message, then stops waiting.
-const SEEN_KEEP_US: u64 = 300_000;
+/// A press the poll saw stops waiting for its message once the title has
+/// handled input from more than this after it (the poll's step and the
+/// message clock's coarse ticks, with room to spare): input messages come in
+/// order, so its message, if it comes at all, has come by then. A title that
+/// stalls handles nothing meanwhile, so a press seen before a stall still
+/// meets its late message and is not pressed again.
+const SEEN_MARGIN_US: u64 = 50_000;
 
 /// Whether `VICTORYX_MOUSE_BUTTON_POLL` (its value, if set) asks for the poll's
 /// reading: on unless one of the usual off words.
@@ -49,11 +56,14 @@ pub(super) fn logical(physical: u32, swapped: bool) -> u32 {
 }
 
 /// The window's button-down messages since the start, per button, and when
-/// the newest came (µs, the poll's clock).
+/// the newest was clicked (µs, the poll's clock, from the message's own
+/// time); `pump`: the newest time of any mouse or key message the title has
+/// handled (read before the counts, so every down message up to it is counted).
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) struct Downs {
     pub(super) count: [u32; BUTTONS],
     pub(super) at: [u64; BUTTONS],
+    pub(super) pump: u64,
 }
 
 /// The poll's side: what it has seen of the buttons and their messages.
@@ -103,7 +113,10 @@ impl Sampler {
                 self.seen[i] = (self.seen[i] + 1).min(4);
                 self.seen_at[i] = now;
             }
-            if self.seen[i] != 0 && now.saturating_sub(self.seen_at[i]) > SEEN_KEEP_US {
+            // The newest message is of a click after the seen press: that
+            // press's own message, if it came, is among these, and at least
+            // one of them is a click the poll did not see.
+            if self.seen[i] != 0 && new != 0 && downs.at[i] > self.seen_at[i] + SEEN_MARGIN_US {
                 self.seen[i] = 0;
             }
             let matched = new.min(self.seen[i]);
@@ -115,8 +128,29 @@ impl Sampler {
             {
                 out |= bit;
             }
+            // The title has handled input from well after the seen press: its
+            // message is not coming (it went elsewhere), stop waiting for it.
+            if self.seen[i] != 0 && downs.pump > self.seen_at[i] + SEEN_MARGIN_US {
+                self.seen[i] = 0;
+            }
         }
         out
+    }
+
+    /// While the buttons go to nothing (input held back, or another process
+    /// has the focus): the messages meanwhile press nothing later, and no seen
+    /// press waits for its message. With `swallow_held`, buttons held now
+    /// press nothing until let go (as at a capture); without, a button held
+    /// through counts as held, not as a new press.
+    pub(super) fn hold_back(&mut self, physical: u32, downs: &Downs, swallow_held: bool) {
+        self.counted = downs.count;
+        self.seen = [0; BUTTONS];
+        if swallow_held {
+            self.swallowed = physical;
+        } else {
+            self.swallowed &= physical;
+        }
+        self.previous = physical & !self.swallowed;
     }
 }
 
@@ -198,8 +232,75 @@ mod tests {
         let mut d = Downs::default();
         assert_eq!(s.sample(L, &d, 1, 0, 0), L);
         assert_eq!(s.sample(0, &d, 1, 0, 8_000), 0);
-        // Long after, a click the poll misses: its message presses it.
-        press(&mut d, 0, SEEN_KEEP_US + 10_000);
-        assert_eq!(s.sample(0, &d, 1, 0, SEEN_KEEP_US + 16_000), L);
+        // Later, a click the poll misses: its message presses it.
+        press(&mut d, 0, SEEN_MARGIN_US + 10_000);
+        assert_eq!(s.sample(0, &d, 1, 0, SEEN_MARGIN_US + 16_000), L);
+    }
+
+    #[test]
+    fn a_seen_press_stops_waiting_once_the_title_handled_later_input() {
+        let mut s = Sampler::default();
+        let mut d = Downs::default();
+        assert_eq!(s.sample(L, &d, 1, 0, 0), L);
+        assert_eq!(s.sample(0, &d, 1, 0, 8_000), 0);
+        // A key message from well after it: the press's message is not coming.
+        d.pump = SEEN_MARGIN_US + 1;
+        assert_eq!(s.sample(0, &d, 1, 0, SEEN_MARGIN_US + 8_000), 0);
+        // So a missed click's message, even one stamped close by, presses.
+        press(&mut d, 0, SEEN_MARGIN_US + 2);
+        assert_eq!(s.sample(0, &d, 1, 0, SEEN_MARGIN_US + 16_000), L);
+    }
+
+    #[test]
+    fn a_press_seen_before_a_long_stall_is_not_pressed_again_by_its_late_message() {
+        let mut s = Sampler::default();
+        let mut d = Downs::default();
+        assert_eq!(s.sample(0, &d, 1, 0, 0), 0);
+        // Clicked at 6 ms; the poll sees it down, then up, while the title stalls.
+        assert_eq!(s.sample(L, &d, 1, 0, 8_000), L);
+        let mut now = 16_000;
+        while now < 408_000 {
+            assert_eq!(s.sample(0, &d, 1, 0, now), 0);
+            now += 8_000;
+        }
+        // The title resumes and handles the click (its own time: 6 ms) and the
+        // release: the same click, not pressed a second time.
+        press(&mut d, 0, 6_000);
+        d.pump = 7_000;
+        assert_eq!(s.sample(0, &d, 1, 0, now), 0);
+        assert_eq!(s.sample(0, &d, 1, 0, now + 8_000), 0);
+        // A later click the poll missed is still pressed.
+        press(&mut d, 0, now + 10_000);
+        d.pump = now + 10_000;
+        assert_eq!(s.sample(0, &d, 1, 0, now + 16_000), L);
+    }
+
+    #[test]
+    fn a_click_stamped_long_ago_presses_nothing_however_late_its_message_comes() {
+        let mut s = Sampler::default();
+        let mut d = Downs::default();
+        assert_eq!(s.sample(0, &d, 1, 0, 0), 0);
+        // A click between polls at 5 ms whose message waits out a 600 ms stall.
+        press(&mut d, 1, 5_000);
+        assert_eq!(s.sample(0, &d, 1, 0, 605_000), 0);
+    }
+
+    #[test]
+    fn held_back_buttons_press_nothing_afterwards() {
+        let mut s = Sampler::default();
+        let mut d = Downs::default();
+        assert_eq!(s.sample(0, &d, 1, 0, 0), 0);
+        // Input held back: a click comes and goes meanwhile, a press is held through.
+        press(&mut d, 0, 10_000);
+        s.hold_back(R, &d, false);
+        s.hold_back(R, &d, false);
+        // Held back no more: the click is not pressed late, the held button is held.
+        assert_eq!(s.sample(R, &d, 1, 0, 24_000), R);
+        assert_eq!(s.sample(0, &d, 1, 0, 32_000), 0);
+        // Another process had the focus: what is held as it comes back waits for a let-go.
+        s.hold_back(L, &d, true);
+        assert_eq!(s.sample(L, &d, 1, 0, 40_000), 0);
+        assert_eq!(s.sample(0, &d, 1, 0, 48_000), 0);
+        assert_eq!(s.sample(L, &d, 1, 0, 56_000), L);
     }
 }
