@@ -1763,6 +1763,9 @@ impl Module {
                             DepCall::CrossLane => {
                                 d |= ctrl;
                             }
+                            DepCall::None if self.is_derivative_call(*f, args) => {
+                                d |= ctrl;
+                            }
                             DepCall::StoreOutput | DepCall::None => {}
                         },
                         _ => {}
@@ -3461,10 +3464,11 @@ impl Module {
                             | Op::Cmp(..)
                             | Op::Select(..)
                             | Op::Extract(..) => true,
-                            Op::Call(f, _) => {
-                                safe_pure_call[*f as usize]
-                                    || heap_handle_call[*f as usize]
-                                    || self.fixed_read(i, allow_any_fixed, &ff)
+                            Op::Call(f, args) => {
+                                !self.is_derivative_call(*f, args)
+                                    && (safe_pure_call[*f as usize]
+                                        || heap_handle_call[*f as usize]
+                                        || self.fixed_read(i, allow_any_fixed, &ff))
                             }
                             _ => false,
                         };
@@ -3528,8 +3532,18 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
+            Op::Call(f, args) if self.is_derivative_call(*f, args) => Effect::Lanes,
             Op::Call(f, _) => effects[*f as usize],
         }
+    }
+
+    /// Whether `dx.op.unary.*` call `f` with `args` is a quad derivative opcode (`83..=86`:
+    /// `DerivCoarseX`, `DerivCoarseY`, `DerivFineX`, `DerivFineY`).
+    fn is_derivative_call(&self, f: u32, args: &[V]) -> bool {
+        let name = self.funcs[f as usize].name.as_str();
+        let short = name.strip_prefix("dx.op.").unwrap_or(name);
+        short.starts_with("unary.")
+            && args.first().and_then(|&a| self.int_value(a)).is_some_and(|k| matches!(k, 83..=86))
     }
 
     /// Whether the program holds a store to a buffer or an atomic in any reached
@@ -9310,5 +9324,27 @@ mod exact_const_fold_tests {
         // `z1` and `z2` folded directly to constant `0`
         assert_eq!(m.int_k(sink_args[3]), Some((32, 0)));
         assert_eq!(m.int_k(sink_args[4]), Some((32, 0)));
+    }
+
+    #[test]
+    fn dxil_derivative_unary_opcodes_classify_as_lanes() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let x = s.m.f32(1.0f32.to_bits());
+        let mut calls = Vec::new();
+        for opcode in 83..=86u32 {
+            let call = s.op(b, "unary.f32", Attr::ReadNone, f32t, opcode, &[x]);
+            let V::Inst(id) = call else { panic!("expected call inst") };
+            calls.push(id);
+        }
+        let non_deriv = s.op(b, "unary.f32", Attr::ReadNone, f32t, 23, &[x]);
+        let V::Inst(non_deriv_id) = non_deriv else { panic!("expected call inst") };
+        s.m.terminate(b, Term::Ret);
+        let effects = s.m.effects();
+        for id in calls {
+            assert_eq!(s.m.class(&effects, id), Effect::Lanes);
+        }
+        assert_eq!(s.m.class(&effects, non_deriv_id), Effect::Pure);
     }
 }
