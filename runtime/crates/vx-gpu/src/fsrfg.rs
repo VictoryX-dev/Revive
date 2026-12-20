@@ -471,7 +471,7 @@ impl Context {
             return Err(format!("configuring returned FidelityFX {result}"));
         }
         let frame_ms = if f.frame_ms.is_finite() { f.frame_ms.clamp(0.1, 250.0) } else { 16.667 };
-        let meters = if f.meters.is_finite() && f.meters >= 0.0 { f.meters } else { 0.0 };
+        let meters = prepare_meters(f.meters);
         let prepare = Prepare {
             header: Header::new(match self.library {
                 ffx::Library::Amd => ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2,
@@ -580,6 +580,39 @@ fn parse_proxy_setting(setting: Option<&str>, is_amd: bool, on_wine: bool) -> bo
         setting.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
         Some("1" | "on" | "true" | "yes")
     )
+}
+
+/// The view-space-to-meters factor given to FSR frame generation's prepare: 0 (unknown to
+/// the runtime, as skuza-oss/vodka and larp-more-better give it) unless
+/// `VICTORYX_FSR_FG_METERS` is `title` (or `1`/`on`), when the title's own factor is given,
+/// as before. The title's value is logged once.
+fn prepare_meters(title: f32) -> f32 {
+    static SETTING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let use_title = *SETTING.get_or_init(|| meters_from_title(std::env::var("VICTORYX_FSR_FG_METERS").ok().as_deref()));
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(
+            title,
+            given = use_title,
+            "FSR frame generation: the title's view-space-to-meters factor ({}; VICTORYX_FSR_FG_METERS=title gives it)",
+            if use_title { "given" } else { "0 given instead" }
+        );
+    }
+    meters_for(title, use_title)
+}
+
+/// `VICTORYX_FSR_FG_METERS`: whether the title's factor is given (`title`, `1`, `on`, `true`,
+/// `yes`); anything else, and unset, gives 0.
+fn meters_from_title(setting: Option<&str>) -> bool {
+    matches!(
+        setting.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("title" | "1" | "on" | "true" | "yes")
+    )
+}
+
+/// The factor given: the title's when it is a usable one and asked for, else 0.
+fn meters_for(title: f32, use_title: bool) -> f32 {
+    if use_title && title.is_finite() && title >= 0.0 { title } else { 0.0 }
 }
 
 fn proxy_enabled(is_amd: bool, on_wine: bool) -> bool {
@@ -938,6 +971,20 @@ impl Proxy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meters_are_zero_unless_the_title_s_are_asked_for() {
+        for unset_or_other in [None, Some(""), Some("0"), Some("off"), Some("zero")] {
+            assert!(!meters_from_title(unset_or_other), "{unset_or_other:?}");
+        }
+        for asked in ["title", " Title ", "1", "on", "true", "yes"] {
+            assert!(meters_from_title(Some(asked)), "{asked}");
+        }
+        assert_eq!(meters_for(0.01, false), 0.0);
+        assert_eq!(meters_for(0.01, true), 0.01);
+        assert_eq!(meters_for(f32::NAN, true), 0.0);
+        assert_eq!(meters_for(-1.0, true), 0.0);
+    }
 
     #[test]
     fn pick_swap_chain_version_prefers_4_x_and_falls_back_to_newest() {

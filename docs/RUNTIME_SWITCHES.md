@@ -52,6 +52,7 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `VICTORYX_PERF_OVERLAY` | `1` shows the F9 performance HUD from the start (`benchmark` with the benchmark preset) |
 | `VICTORYX_RT` | `0` turns host ray tracing off |
 | `VICTORYX_PRESENT_QUEUE` | `0` puts swap-chain presents back on the graphics queue instead of the dedicated high-priority present queue (on by default) |
+| `VICTORYX_FG_CADENCE_GATE`, `VICTORYX_FG_GAP_CUT`, `VICTORYX_FG_CARRY_RESET`, `VICTORYX_FSR_FG_METERS`, `VICTORYX_FG_HUDLESS_SKIP_PLANES` | Frame generation after skuza-oss/vodka: off-rhythm frames and frames after a gap over 100 ms or out of focus are shown as they are, a missed upscale resets the next generation, FSR gets 0 for the meters factor (`title` for the title's), and the interface-free capture is skipped while planes make it unused. All on by default; `0` restores the old behaviour for A/B (for the meters factor, `title` does) |
 | `VICTORYX_DEFER_UPSCALER_RESET` | `auto` (default) makes F10 upscaler and upscaler-mode changes take effect at the next start on AMD GPUs (hang guard against `0x887A0006` at the frame reset), `1` on every GPU; `0` takes them live, at the title's frame reset, as before |
 | `VICTORYX_BENCH`, `VICTORYX_BENCH_COORDS` | The automated benchmark harness and its bookmark recorder ([BENCHMARKING.md](BENCHMARKING.md)) |
 | `VICTORYX_LOG` | Tracing filter for the log (capped at info in release builds) |
