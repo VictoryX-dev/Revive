@@ -206,3 +206,126 @@ static FUNCTIONS: Table<24> = {
     f[7] = object::parent_device as *const (); // 0x38
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desc(flags: u32) -> Desc {
+        Desc {
+            parameter_count: 3,
+            parameters: 0x10 as *const c_void,
+            sampler_count: 2,
+            samplers: 0x20 as *const c_void,
+            flags,
+        }
+    }
+
+    #[test]
+    fn without_console_flags_strips_only_the_console_byte() {
+        let cases = [
+            (0u32, 0u32),
+            (0x5, 0x5),
+            (0xff00_0000, 0),
+            (0xfd12_3456, 0x0012_3456),
+            (0x00ff_ffff, 0x00ff_ffff),
+        ];
+        for (flags, kept) in cases {
+            let out = without_console_flags(desc(flags));
+            assert_eq!(out.flags, kept, "{flags:#x}");
+            assert_eq!(out.parameter_count, 3);
+            assert_eq!(out.parameters, 0x10 as *const c_void);
+            assert_eq!(out.sampler_count, 2);
+            assert_eq!(out.samplers, 0x20 as *const c_void);
+        }
+    }
+
+    #[test]
+    fn serialize_entry_points_reject_a_null_description() {
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let err = serialize(std::ptr::null(), 1, &mut out, std::ptr::null_mut());
+        assert_eq!(err, E_INVALIDARG);
+        let err = serialize_versioned(std::ptr::null(), &mut out, std::ptr::null_mut());
+        assert_eq!(err, E_INVALIDARG);
+        assert!(out.is_null());
+    }
+
+    #[test]
+    fn create_deserializer_rejects_null_blob_or_out() {
+        let blob = [0u8; 4];
+        let iid = ROOT_SIGNATURE_IIDS[0];
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let err = create_deserializer(std::ptr::null(), 0, &iid, &mut out);
+        assert_eq!(err, E_INVALIDARG);
+        let err = create_deserializer(blob.as_ptr(), blob.len(), &iid, std::ptr::null_mut());
+        assert_eq!(err, E_INVALIDARG);
+        assert!(out.is_null());
+    }
+
+    #[test]
+    fn create_rejects_null_or_empty_blobs() {
+        let blob = [1u8, 2, 3, 4];
+        let iid = ROOT_SIGNATURE_IIDS[0];
+        let mut out: This = std::ptr::null();
+        let err = create(std::ptr::null(), 0, std::ptr::null(), 0, &iid, &mut out);
+        assert_eq!(err, E_INVALIDARG);
+        let err = create(std::ptr::null(), 0, blob.as_ptr(), 0, &iid, &mut out);
+        assert_eq!(err, E_INVALIDARG);
+        assert!(out.is_null());
+    }
+
+    #[test]
+    fn create_hands_out_a_root_signature_with_its_known_iids() {
+        let blob = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut object: This = std::ptr::null();
+        let hr = create(
+            std::ptr::null(),
+            0,
+            blob.as_ptr(),
+            blob.len(),
+            &ROOT_SIGNATURE_IIDS[0],
+            &mut object,
+        );
+        assert_eq!(hr, object::S_OK);
+        assert!(!object.is_null());
+
+        // Every known interface answers with the same object and a new reference.
+        let mut queried: This = std::ptr::null();
+        for iid in &ROOT_SIGNATURE_IIDS[1..] {
+            let hr = query(object, iid, &mut queried);
+            assert_eq!(hr, object::S_OK);
+            assert_eq!(queried, object);
+        }
+
+        // An unknown or null iid gives E_NOINTERFACE and a null out.
+        let unknown = guid(0x1234_5678, 0x9abc, 0xdef0, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut none: This = object;
+        let hr = query(object, &unknown, &mut none);
+        assert_eq!(hr, object::E_NOINTERFACE);
+        assert!(none.is_null());
+        none = object;
+        let hr = query(object, std::ptr::null(), &mut none);
+        assert_eq!(hr, object::E_NOINTERFACE);
+        assert!(none.is_null());
+
+        // A null out is E_POINTER.
+        let hr = query(object, &ROOT_SIGNATURE_IIDS[0], std::ptr::null_mut());
+        assert_eq!(hr, object::E_POINTER);
+
+        // A null out with a known iid only asks whether creation would succeed.
+        let hr = create(
+            std::ptr::null(),
+            0,
+            blob.as_ptr(),
+            blob.len(),
+            &ROOT_SIGNATURE_IIDS[0],
+            std::ptr::null_mut(),
+        );
+        assert_eq!(hr, object::S_FALSE);
+
+        // 1 reference from create plus 2 from the known queries, then down to 0.
+        assert_eq!(release(queried), 2);
+        assert_eq!(release(object), 1);
+        assert_eq!(release(object), 0);
+    }
+}
