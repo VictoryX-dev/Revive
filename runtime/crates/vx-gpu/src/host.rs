@@ -14811,6 +14811,44 @@ fn unfinished_flights() {
     say_flights(&flights, "unfinished", 1, false);
 }
 
+/// Whether a card wait's `WaitForSingleObject` result is the event signalled
+/// (`Ok(true)`) or a timeout (`Ok(false)`); `WAIT_FAILED` and any other
+/// result are errors the wait ends the run on.
+fn wait_ended(
+    result: windows::Win32::Foundation::WAIT_EVENT,
+) -> Result<bool, windows::Win32::Foundation::WAIT_EVENT> {
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    if result == WAIT_OBJECT_0 {
+        Ok(true)
+    } else if result == WAIT_TIMEOUT {
+        Ok(false)
+    } else {
+        Err(result)
+    }
+}
+
+/// Waits up to `ms` for `event`: true when the card signalled it, false on a
+/// timeout; a failed wait ends the run with the host's error code.
+fn waited(event: HANDLE, ms: u32, what: &str) -> bool {
+    use windows::Win32::Foundation::{GetLastError, WAIT_FAILED};
+    // SAFETY: an event of ours.
+    match wait_ended(unsafe { WaitForSingleObject(event, ms) }) {
+        Ok(signalled) => signalled,
+        Err(result) => {
+            // SAFETY: reads this thread's last error.
+            let error = if result == WAIT_FAILED {
+                unsafe { GetLastError() }.0
+            } else {
+                0
+            };
+            fail(format_args!(
+                "host wait failed while {what} waited for the card: {:#x} (error {error})",
+                result.0
+            ));
+        }
+    }
+}
+
 /// Diagnostics: the rest of a wait for the card that already took long, in
 /// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
 /// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
@@ -14819,8 +14857,7 @@ fn unfinished_flights() {
 #[cfg(feature = "diagnostics")]
 fn wait_long(event: HANDLE, what: &str) {
     loop {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+        if waited(event, 1000, what) {
             return;
         }
         // SAFETY: a plain query.
@@ -14843,8 +14880,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
     #[cfg(feature = "diagnostics")]
     {
         let started = std::time::Instant::now();
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+        if waited(event, 10_000, what) {
             return;
         }
         tracing::warn!(what, "card wait: not ended after 10 s");
@@ -14859,8 +14895,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
         let started = std::time::Instant::now();
         let mut said = false;
         loop {
-            // SAFETY: an event of ours.
-            if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+            if waited(event, 1000, what) {
                 if said {
                     tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
                 }
@@ -14888,6 +14923,66 @@ fn wait_card(event: HANDLE, what: &'static str) {
                 fail(format_args!("host GPU device removed while {what} waited for the card"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::{on_failure, wait_card, wait_ended};
+    use std::panic::catch_unwind;
+    use windows::Win32::Foundation::{
+        CloseHandle, HANDLE, WAIT_ABANDONED_0, WAIT_EVENT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+
+    fn report(text: &str) -> ! {
+        panic!("host failure: {text}");
+    }
+
+    #[test]
+    fn wait_ended_separates_signal_and_timeout_from_failures() {
+        assert_eq!(wait_ended(WAIT_OBJECT_0), Ok(true));
+        assert_eq!(wait_ended(WAIT_TIMEOUT), Ok(false));
+        assert_eq!(wait_ended(WAIT_FAILED), Err(WAIT_FAILED));
+        assert_eq!(wait_ended(WAIT_ABANDONED_0), Err(WAIT_ABANDONED_0));
+        assert_eq!(wait_ended(WAIT_EVENT(7)), Err(WAIT_EVENT(7)));
+    }
+
+    #[test]
+    fn wait_ended_follows_the_host_wait_contract() {
+        // SAFETY: plain event APIs on an event of this test's own.
+        unsafe {
+            let event = CreateEventW(None, false, false, None).expect("event");
+            assert_eq!(wait_ended(WaitForSingleObject(event, 0)), Ok(false));
+            SetEvent(event).expect("set");
+            assert_eq!(wait_ended(WaitForSingleObject(event, 0)), Ok(true));
+            // A null handle makes the host return WAIT_FAILED at once.
+            assert_eq!(
+                wait_ended(WaitForSingleObject(HANDLE::default(), 0)),
+                Err(WAIT_FAILED)
+            );
+            let _ = CloseHandle(event);
+        }
+    }
+
+    #[test]
+    fn wait_card_fails_the_run_on_a_failed_wait() {
+        on_failure(report);
+        // A null event handle makes the wait fail with ERROR_INVALID_HANDLE (6).
+        let result = catch_unwind(|| wait_card(HANDLE::default(), "a test wait"));
+        let panic = result.expect_err("wait_card returned on WAIT_FAILED");
+        let text = panic
+            .downcast_ref::<String>()
+            .map_or("", String::as_str)
+            .to_owned();
+        assert!(
+            text.contains("host wait failed while a test wait waited for the card"),
+            "got: {text}"
+        );
+        assert!(
+            text.contains("error 6"),
+            "expected ERROR_INVALID_HANDLE, got: {text}"
+        );
     }
 }
 
