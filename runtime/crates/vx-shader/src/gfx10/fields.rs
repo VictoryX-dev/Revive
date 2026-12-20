@@ -817,3 +817,810 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         whole + 2 * derivs + packed
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inst(encoding: Encoding, opcode: u16, words: &[u32]) -> Instruction {
+        Instruction {
+            offset: 0,
+            encoding,
+            opcode,
+            words: words.to_vec(),
+        }
+    }
+
+    fn s(code: u8, dwords: u8) -> Operand {
+        Operand::Scalar { code, dwords }
+    }
+
+    fn v(reg: u8, dwords: u8) -> Operand {
+        Operand::Vector { reg, dwords }
+    }
+
+    #[test]
+    fn sop_widths_destinations_and_literals() {
+        let w0 = (5 << 16) | (2 << 8) | 1;
+        assert_eq!(
+            inst(Encoding::Sop2, 0x000, &[w0, 0]).fields(false),
+            Fields::Sop {
+                dst: Some(s(5, 1)),
+                src: vec![s(1, 1), s(2, 1)],
+                imm: None
+            }
+        );
+        let w0 = (5 << 16) | (255 << 8) | 1;
+        assert_eq!(
+            inst(Encoding::Sop2, 0x000, &[w0, 0xDEAD_BEEF]).fields(false),
+            Fields::Sop {
+                dst: Some(s(5, 1)),
+                src: vec![s(1, 1), Operand::Literal(0xDEAD_BEEF)],
+                imm: None
+            }
+        );
+        let w0 = (6 << 16) | 9;
+        assert_eq!(
+            inst(Encoding::Sop1, 0x003, &[w0, 0]).fields(false),
+            Fields::Sop {
+                dst: Some(s(6, 1)),
+                src: vec![s(9, 1)],
+                imm: None
+            }
+        );
+        assert_eq!(
+            inst(Encoding::Sop1, 0x004, &[w0, 0]).fields(false),
+            Fields::Sop {
+                dst: Some(s(6, 2)),
+                src: vec![s(9, 2)],
+                imm: None
+            }
+        );
+        assert_eq!(
+            inst(Encoding::Sop1, 0x01f, &[w0, 0]).fields(false),
+            Fields::Sop {
+                dst: Some(s(6, 2)),
+                src: vec![],
+                imm: None
+            }
+        );
+        for op in [0x020, 0x022] {
+            assert_eq!(
+                inst(Encoding::Sop1, op, &[w0, 0]).fields(false),
+                Fields::Sop {
+                    dst: None,
+                    src: vec![s(9, 2)],
+                    imm: None
+                }
+            );
+        }
+        let w0 = (33 << 8) | 7;
+        assert_eq!(
+            inst(Encoding::Sopc, 0x000, &[w0, 0]).fields(false),
+            Fields::Sop {
+                dst: None,
+                src: vec![s(7, 1), s(33, 1)],
+                imm: None
+            }
+        );
+        assert_eq!(
+            inst(Encoding::Sopc, 0x00e, &[w0, 0]).fields(false),
+            Fields::Sop {
+                dst: None,
+                src: vec![s(7, 2), s(33, 1)],
+                imm: None
+            }
+        );
+        assert_eq!(
+            inst(Encoding::Sopc, 0x012, &[w0, 0]).fields(false),
+            Fields::Sop {
+                dst: None,
+                src: vec![s(7, 2), s(33, 2)],
+                imm: None
+            }
+        );
+    }
+
+    #[test]
+    fn sopk_keeps_sixteen_bit_immediate() {
+        let w0 = (3 << 16) | 0xABCD;
+        assert_eq!(
+            inst(Encoding::Sopk, 0x000, &[w0]).fields(false),
+            Fields::Sop {
+                dst: Some(s(3, 1)),
+                src: vec![],
+                imm: Some(0xABCD)
+            }
+        );
+        assert_eq!(
+            inst(Encoding::Sopk, 0x001, &[w0]).fields(false),
+            Fields::Sop {
+                dst: None,
+                src: vec![],
+                imm: Some(0xABCD)
+            }
+        );
+        for op in [0x003, 0x00e, 0x013, 0x018, 0x01a] {
+            assert_eq!(
+                inst(Encoding::Sopk, op, &[w0]).fields(false),
+                Fields::Sop {
+                    dst: None,
+                    src: vec![s(3, 1)],
+                    imm: Some(0xABCD)
+                },
+                "opcode {op:#x}"
+            );
+        }
+        assert_eq!(
+            inst(Encoding::Sopk, 0x015, &[w0, 0x1122_3344]).fields(false),
+            Fields::Sop {
+                dst: None,
+                src: vec![Operand::Literal(0x1122_3344)],
+                imm: Some(0xABCD)
+            }
+        );
+        assert_eq!(
+            inst(Encoding::Sopk, 0x016, &[w0]).fields(false),
+            Fields::Sop {
+                dst: Some(s(3, 2)),
+                src: vec![],
+                imm: Some(0xABCD)
+            }
+        );
+        assert_eq!(
+            inst(Encoding::Sopk, 0x00f, &[w0]).fields(false),
+            Fields::Sop {
+                dst: Some(s(3, 1)),
+                src: vec![],
+                imm: Some(0xABCD)
+            }
+        );
+    }
+
+    #[test]
+    fn sopp_keeps_low_half_of_word() {
+        for (w0, imm) in [
+            (0x0000_0000, 0),
+            (0xFFFF_7FFF, 0x7FFF),
+            (0x1234_ABCD, 0xABCD),
+        ] {
+            assert_eq!(
+                inst(Encoding::Sopp, 0x002, &[w0]).fields(false),
+                Fields::Sopp { imm }
+            );
+        }
+    }
+
+    #[test]
+    fn smem_data_widths_base_and_cache() {
+        let soffset = 105u32 << 25;
+        let w1 = soffset | 0x0F_FFFF;
+        let w0 = (9 << 6) | 0x25 | (1 << 16) | (1 << 14);
+        let cache = Cache {
+            glc: true,
+            slc: false,
+            dlc: true,
+        };
+        assert_eq!(
+            inst(Encoding::Smem, 0x002, &[w0, w1]).fields(false),
+            Fields::Smem {
+                data: Some(s(9, 4)),
+                base: s(0x4A, 2),
+                offset: 0x0F_FFFF,
+                soffset: s(105, 1),
+                cache
+            }
+        );
+        assert_eq!(
+            inst(Encoding::Smem, 0x00a, &[w0, w1]).fields(false),
+            Fields::Smem {
+                data: Some(s(9, 4)),
+                base: s(0x4A, 4),
+                offset: 0x0F_FFFF,
+                soffset: s(105, 1),
+                cache
+            }
+        );
+        assert_eq!(
+            inst(Encoding::Smem, 0x019, &[w0, (w1 & !0x1F_FFFF) | 0x10_0000]).fields(false),
+            Fields::Smem {
+                data: Some(s(9, 2)),
+                base: s(0x4A, 4),
+                offset: -0x10_0000,
+                soffset: s(105, 1),
+                cache
+            }
+        );
+        for (op, data) in [
+            (0x01f, None),
+            (0x028, None),
+            (0x024, Some(2)),
+            (0x0a2, Some(2)),
+        ] {
+            assert_eq!(
+                inst(Encoding::Smem, op, &[w0, w1]).fields(false),
+                Fields::Smem {
+                    data: data.map(|d| s(9, d)),
+                    base: s(0x4A, 2),
+                    offset: 0x0F_FFFF,
+                    soffset: s(105, 1),
+                    cache
+                },
+                "opcode {op:#x}"
+            );
+        }
+        let w0 = 0x3F;
+        assert_eq!(
+            inst(Encoding::Smem, 0x000, &[w0, 0]).fields(false),
+            Fields::Smem {
+                data: Some(s(0, 1)),
+                base: s(126, 2),
+                offset: 0,
+                soffset: s(0, 1),
+                cache: Cache::default()
+            }
+        );
+    }
+
+    #[test]
+    fn vintrp_attr_and_source_forms() {
+        let w0 = (100 << 18) | (33 << 10) | (2 << 8) | 77;
+        let p1 = inst(Encoding::Vintrp, 0x000, &[w0]).fields(false);
+        assert_eq!(
+            p1,
+            Fields::Vintrp {
+                dst: v(100, 1),
+                src: v(77, 1),
+                attr: Operand::Attr {
+                    index: 33,
+                    chan: 2,
+                    high: false
+                }
+            }
+        );
+        let w0 = (200 << 18) | (63 << 10) | (3 << 8) | 255;
+        assert_eq!(
+            inst(Encoding::Vintrp, 0x002, &[w0]).fields(false),
+            Fields::Vintrp {
+                dst: v(200, 1),
+                src: Operand::Const(255),
+                attr: Operand::Attr {
+                    index: 63,
+                    chan: 3,
+                    high: false
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn valu_vop1_vop2_and_vopc_sources() {
+        assert_eq!(
+            inst(Encoding::Vop1, 0x000, &[0xFFFF_FFFF]).fields(false),
+            Fields::Valu(Valu::default())
+        );
+        let cases = [
+            (
+                Encoding::Vop1,
+                0x001,
+                [(7 << 17) | 277, 0],
+                v(7, 1),
+                vec![v(21, 1)],
+            ),
+            (
+                Encoding::Vop1,
+                0x006,
+                [(5 << 17) | 255, 0x3F80_0000],
+                v(5, 1),
+                vec![Operand::Literal(0x3F80_0000)],
+            ),
+            (
+                Encoding::Vop2,
+                0x003,
+                [(3 << 17) | (5 << 9) | 257, 0],
+                v(3, 1),
+                vec![v(1, 1), v(5, 1)],
+            ),
+            (
+                Encoding::Vop2,
+                0x020,
+                [(4 << 17) | (3 << 9) | 2, 0x4000_0000],
+                v(4, 1),
+                vec![s(2, 1), Operand::Literal(0x4000_0000), v(3, 1)],
+            ),
+            (
+                Encoding::Vop2,
+                0x021,
+                [(4 << 17) | (3 << 9) | 2, 0x4040_0000],
+                v(4, 1),
+                vec![s(2, 1), v(3, 1), Operand::Literal(0x4040_0000)],
+            ),
+        ];
+        for (enc, op, words, dst, src) in cases {
+            assert_eq!(
+                inst(enc, op, &words).fields(false),
+                Fields::Valu(Valu {
+                    dst: Some(dst),
+                    src,
+                    ..Valu::default()
+                }),
+                "opcode {op:#x}"
+            );
+        }
+        assert_eq!(
+            inst(Encoding::Vop2, 0x001, &[(4 << 17) | (3 << 9) | 2]).fields(true),
+            Fields::Valu(Valu {
+                dst: Some(v(4, 1)),
+                src: vec![s(2, 1), v(3, 1), s(VCC, 2)],
+                ..Valu::default()
+            })
+        );
+        for (op, mask) in [(0x002, VCC), (0x012, EXEC)] {
+            assert_eq!(
+                inst(Encoding::Vopc, op, &[(3 << 9) | 2]).fields(false),
+                Fields::Valu(Valu {
+                    dst: Some(s(mask, 1)),
+                    src: vec![s(2, 1), v(3, 1)],
+                    ..Valu::default()
+                }),
+                "opcode {op:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn valu_sdwa_compare_and_vop3_modifiers() {
+        let ext: u32 = (2 << 8)
+            | (1 << 11)
+            | (1 << 13)
+            | (2 << 14)
+            | (3 << 16)
+            | (1 << 19)
+            | (1 << 20)
+            | (1 << 21)
+            | (4 << 24)
+            | (1 << 27)
+            | (1 << 28)
+            | (1 << 29)
+            | (1 << 31)
+            | 0x22;
+        assert_eq!(
+            inst(Encoding::Vop2, 0x003, &[(3 << 17) | (5 << 9) | 0xF9, ext]).fields(false),
+            Fields::Valu(Valu {
+                dst: Some(v(3, 1)),
+                src: vec![v(0x22, 1), s(5, 1)],
+                neg: 3,
+                abs: 3,
+                clamp: true,
+                omod: 2,
+                sdwa: Some(Sdwa {
+                    dst_sel: 2,
+                    dst_unused: 1,
+                    src_sel: [3, 4],
+                    sext: 3
+                }),
+                ..Valu::default()
+            })
+        );
+        let cmp_ext: u32 = (0x2A << 8) | (1 << 15) | (1 << 20) | (1 << 31) | 0x33;
+        assert_eq!(
+            inst(Encoding::Vopc, 0x002, &[0xF9, cmp_ext]).fields(false),
+            Fields::Valu(Valu {
+                dst: Some(s(0x2A, 1)),
+                src: vec![v(0x33, 1), s(0, 1)],
+                neg: 1,
+                sdwa: Some(Sdwa {
+                    dst_sel: 6,
+                    dst_unused: 0,
+                    src_sel: [0, 0],
+                    sext: 0
+                }),
+                ..Valu::default()
+            })
+        );
+    }
+
+    #[test]
+    fn valu_vop3_and_vop3p_modifiers() {
+        let w0 = 4 | (5 << 8) | (0xB << 11) | (1 << 15);
+        let w1 = 2 | (259 << 9) | (255 << 18) | (3 << 27) | (6 << 29);
+        assert_eq!(
+            inst(Encoding::Vop3, 0x14b, &[w0, w1, 0xCAFE_BABE]).fields(false),
+            Fields::Valu(Valu {
+                dst: Some(v(4, 1)),
+                src: vec![s(2, 1), v(3, 1), Operand::Literal(0xCAFE_BABE)],
+                neg: 6,
+                abs: 5,
+                opsel: 0xB,
+                clamp: true,
+                omod: 3,
+                ..Valu::default()
+            })
+        );
+        assert_eq!(
+            inst(Encoding::Vop3, 0x30f, &[4 | (7 << 8) | (1 << 15), 0, 0]).fields(false),
+            Fields::Valu(Valu {
+                dst: Some(v(4, 1)),
+                carry: Some(s(7, 1)),
+                src: vec![s(0, 1), s(0, 1)],
+                clamp: true,
+                ..Valu::default()
+            })
+        );
+        assert_eq!(
+            inst(Encoding::Vop3, 0x002, &[10, 0, 0]).fields(false),
+            Fields::Valu(Valu {
+                dst: Some(s(10, 1)),
+                src: vec![s(0, 1), s(0, 1)],
+                ..Valu::default()
+            })
+        );
+        let w0 = 6 | (5 << 8) | (3 << 11) | (1 << 14);
+        let w1 = 2 | (7 << 9) | (8 << 18) | (2 << 27) | (3 << 29);
+        assert_eq!(
+            inst(Encoding::Vop3p, 0x013, &[w0, w1, 0]).fields(false),
+            Fields::Valu(Valu {
+                dst: Some(v(6, 1)),
+                src: vec![s(2, 1), s(7, 1), s(8, 1)],
+                neg: 3,
+                neg_hi: 5,
+                opsel: 3,
+                opsel_hi: 6,
+                ..Valu::default()
+            })
+        );
+    }
+
+    #[test]
+    fn ds_forms_destinations_addresses_and_offsets() {
+        let w0 = 0x0002_0304;
+        assert_eq!(
+            inst(Encoding::Ds, 0x036, &[w0, (0x20 << 24) | 0x10]).fields(false),
+            Fields::Ds {
+                dst: Some(v(0x20, 1)),
+                addr: Some(v(0x10, 1)),
+                data: vec![],
+                offset0: 4,
+                offset1: 3,
+                gds: true
+            }
+        );
+        assert_eq!(
+            inst(Encoding::Ds, 0x037, &[w0, (0x40 << 24) | 0x10]).fields(false),
+            Fields::Ds {
+                dst: Some(v(0x40, 2)),
+                addr: Some(v(0x10, 1)),
+                data: vec![],
+                offset0: 4,
+                offset1: 3,
+                gds: true
+            }
+        );
+        assert_eq!(
+            inst(
+                Encoding::Ds,
+                0x035,
+                &[w0, (0x41 << 24) | (0x77 << 8) | 0x12]
+            )
+            .fields(false),
+            Fields::Ds {
+                dst: Some(v(0x41, 1)),
+                addr: Some(v(0x12, 1)),
+                data: vec![],
+                offset0: 4,
+                offset1: 3,
+                gds: true
+            }
+        );
+        assert_eq!(
+            inst(Encoding::Ds, 0x00d, &[w0, (0x30 << 8) | 0x10]).fields(false),
+            Fields::Ds {
+                dst: None,
+                addr: Some(v(0x10, 1)),
+                data: vec![v(0x30, 1)],
+                offset0: 4,
+                offset1: 3,
+                gds: true
+            }
+        );
+        for op in [0x014, 0x01a] {
+            assert_eq!(
+                inst(Encoding::Ds, op, &[0, 0]).fields(false),
+                Fields::Ds {
+                    dst: None,
+                    addr: None,
+                    data: vec![],
+                    offset0: 0,
+                    offset1: 0,
+                    gds: false
+                },
+                "opcode {op:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn buffer_forms_widths_formats_and_cache() {
+        let w0 = (1 << 13) | (1 << 12) | (1 << 14) | (1 << 15) | 0xABC;
+        let w1 = (5 << 24) | (3 << 16) | (1 << 23) | (1 << 22) | (0x22 << 8) | 0x11;
+        let load = Fields::Buffer {
+            data: Some(v(0x22, 2)),
+            addr: v(0x11, 2),
+            rsrc: s(12, 4),
+            soffset: s(5, 1),
+            offset: 0xABC,
+            offen: true,
+            idxen: true,
+            format: None,
+            lds: false,
+            tfe: true,
+            cache: Cache {
+                glc: true,
+                slc: true,
+                dlc: true,
+            },
+        };
+        assert_eq!(inst(Encoding::Mubuf, 0x00c, &[w0, w1]).fields(false), load);
+        assert_eq!(inst(Encoding::Mubuf, 0x01c, &[w0, w1]).fields(false), load);
+        assert_eq!(
+            inst(Encoding::Mubuf, 0x080, &[0, (0x22 << 8) | 0x11]).fields(false),
+            Fields::Buffer {
+                data: Some(v(0x22, 1)),
+                addr: v(0x11, 1),
+                rsrc: s(0, 4),
+                soffset: s(0, 1),
+                offset: 0,
+                offen: false,
+                idxen: false,
+                format: None,
+                lds: false,
+                tfe: false,
+                cache: Cache::default()
+            }
+        );
+        let mtbuf = Fields::Buffer {
+            data: Some(v(0x20, 4)),
+            addr: v(0x11, 1),
+            rsrc: s(8, 4),
+            soffset: s(11, 1),
+            offset: 0,
+            offen: false,
+            idxen: false,
+            format: Some(0x2A),
+            lds: false,
+            tfe: false,
+            cache: Cache::default(),
+        };
+        assert_eq!(
+            inst(
+                Encoding::Mtbuf,
+                0x003,
+                &[(0x2A << 19), (0x0B << 24) | (2 << 16) | (0x20 << 8) | 0x11]
+            )
+            .fields(false),
+            mtbuf
+        );
+    }
+
+    #[test]
+    fn flat_global_and_scratch_forms() {
+        let w0 = (1 << 16) | (1 << 17) | (1 << 12) | (1 << 13) | 0x7FF;
+        assert_eq!(
+            inst(
+                Encoding::Flat,
+                0x00c,
+                &[w0, (0x2A << 24) | (0x33 << 8) | 0x1F]
+            )
+            .fields(false),
+            Fields::Flat {
+                dst: Some(v(0x2A, 1)),
+                addr: Some(v(0x1F, 2)),
+                data: None,
+                saddr: None,
+                offset: 2047,
+                lds: true,
+                cache: Cache {
+                    glc: true,
+                    slc: true,
+                    dlc: true
+                }
+            }
+        );
+        assert_eq!(
+            inst(Encoding::Flat, 0x01c, &[0, (0x33 << 8) | 0x1F]).fields(false),
+            Fields::Flat {
+                dst: None,
+                addr: Some(v(0x1F, 2)),
+                data: Some(v(0x33, 1)),
+                saddr: None,
+                offset: 0,
+                lds: false,
+                cache: Cache::default()
+            }
+        );
+        assert_eq!(
+            inst(
+                Encoding::Flat,
+                0x032,
+                &[(1 << 16) | 0x10, (0x2A << 24) | (0x33 << 8) | 0x1F]
+            )
+            .fields(false),
+            Fields::Flat {
+                dst: Some(v(0x2A, 1)),
+                addr: Some(v(0x1F, 2)),
+                data: Some(v(0x33, 1)),
+                saddr: None,
+                offset: 0x10,
+                lds: false,
+                cache: Cache {
+                    glc: true,
+                    slc: false,
+                    dlc: false
+                }
+            }
+        );
+        assert_eq!(
+            inst(
+                Encoding::Global,
+                0x00c,
+                &[0xFFF, (0x2A << 24) | (125 << 16) | 0x1F]
+            )
+            .fields(false),
+            Fields::Flat {
+                dst: Some(v(0x2A, 1)),
+                addr: Some(v(0x1F, 2)),
+                data: None,
+                saddr: Some(s(125, 2)),
+                offset: -1,
+                lds: false,
+                cache: Cache::default()
+            }
+        );
+        assert_eq!(
+            inst(
+                Encoding::Global,
+                0x01c,
+                &[0, (8 << 16) | (0x33 << 8) | 0x1F]
+            )
+            .fields(false),
+            Fields::Flat {
+                dst: None,
+                addr: Some(v(0x1F, 1)),
+                data: Some(v(0x33, 1)),
+                saddr: Some(s(8, 2)),
+                offset: 0,
+                lds: false,
+                cache: Cache::default()
+            }
+        );
+        assert_eq!(
+            inst(
+                Encoding::Global,
+                0x031,
+                &[1 << 16, (0x2A << 24) | (8 << 16) | (0x33 << 8) | 0x1F]
+            )
+            .fields(false),
+            Fields::Flat {
+                dst: Some(v(0x2A, 1)),
+                addr: Some(v(0x1F, 1)),
+                data: Some(v(0x33, 2)),
+                saddr: Some(s(8, 2)),
+                offset: 0,
+                lds: false,
+                cache: Cache {
+                    glc: true,
+                    slc: false,
+                    dlc: false
+                }
+            }
+        );
+        assert_eq!(
+            inst(
+                Encoding::Scratch,
+                0x00c,
+                &[0, (0x2A << 24) | (125 << 16) | 0x1F]
+            )
+            .fields(false),
+            Fields::Flat {
+                dst: Some(v(0x2A, 1)),
+                addr: Some(v(0x1F, 1)),
+                data: None,
+                saddr: Some(s(125, 1)),
+                offset: 0,
+                lds: false,
+                cache: Cache::default()
+            }
+        );
+        assert_eq!(
+            inst(
+                Encoding::Scratch,
+                0x00d,
+                &[0, (0x2A << 24) | (20 << 16) | 0x1F]
+            )
+            .fields(false),
+            Fields::Flat {
+                dst: Some(v(0x2A, 2)),
+                addr: None,
+                data: None,
+                saddr: Some(s(20, 1)),
+                offset: 0,
+                lds: false,
+                cache: Cache::default()
+            }
+        );
+    }
+
+    #[test]
+    fn image_forms_address_lists_and_sampler() {
+        let w0 = (1 << 1) | (1 << 3) | (0b0101 << 8) | (1 << 15) | (1 << 16) | (1 << 17);
+        let w1 = (3 << 16) | (0x22 << 8) | 0x1F;
+        assert_eq!(
+            inst(Encoding::Mimg, 0x000, &[w0, w1, 0x3C]).fields(false),
+            Fields::Image {
+                data: v(0x22, 3),
+                addr: vec![v(0x1F, 1), v(0x3C, 1)],
+                rsrc: s(12, 4),
+                sampler: None,
+                dmask: 0b0101,
+                dim: 1,
+                unorm: false,
+                r128: true,
+                a16: false,
+                d16: false,
+                tfe: true,
+                lwe: true,
+                cache: Cache::default()
+            }
+        );
+        let w0 = (1 << 3) | (0b1111 << 8);
+        let w1 = (3 << 21) | (2 << 16) | (0x22 << 8) | 0x1F;
+        assert_eq!(
+            inst(Encoding::Mimg, 0x020, &[w0, w1]).fields(false),
+            Fields::Image {
+                data: v(0x22, 4),
+                addr: vec![v(0x1F, 2)],
+                rsrc: s(8, 8),
+                sampler: Some(s(12, 4)),
+                dmask: 0b1111,
+                dim: 1,
+                unorm: false,
+                r128: false,
+                a16: false,
+                d16: false,
+                tfe: false,
+                lwe: false,
+                cache: Cache::default()
+            }
+        );
+    }
+
+    #[test]
+    fn exp_target_channels_and_compression() {
+        let w1 = 0x1312_1110;
+        assert_eq!(
+            inst(
+                Encoding::Exp,
+                0,
+                &[(0x12 << 4) | 1 | (1 << 2) | (1 << 11) | (1 << 12), w1]
+            )
+            .fields(false),
+            Fields::Exp {
+                target: 0x12,
+                src: [Some(v(0x10, 1)), None, Some(v(0x12, 1)), None],
+                compr: false,
+                done: true,
+                vm: true
+            }
+        );
+        assert_eq!(
+            inst(Encoding::Exp, 0, &[(1 << 4) | 1 | 2 | (1 << 10), w1]).fields(false),
+            Fields::Exp {
+                target: 1,
+                src: [Some(v(0x10, 1)), Some(v(0x10, 1)), None, None],
+                compr: true,
+                done: false,
+                vm: false
+            }
+        );
+    }
+}
