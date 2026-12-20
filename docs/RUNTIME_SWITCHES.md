@@ -52,6 +52,8 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `VICTORYX_PRIORITY_BOOST` | `keep` (default) keeps Windows' dynamic priority boost though the title turns it off; `0` passes the title's call on |
 | `VICTORYX_BG_TAIL_CORES` | `1` steers background workers onto the last 1-2 cores of a uniform 6-9 core CPU, as before; off by default (they run on every core) |
 | `VICTORYX_PRELOAD_THREADS` | Worker threads for pipeline compilation (`low`, `medium`, `high`, `max` or a number) |
+| `VICTORYX_HOLD_ALL_PIPELINES` | On by default: every listed and created pipeline is made at the start, none left to its first draw (one long first start after an update that changes translation). `0` (or `VICTORYX_LAZY_PIPELINES=1`) leaves those no earlier run drew to their first draw: a quick start, compile hitches in play |
+| `VICTORYX_PIPELINE_ASK_AHEAD` | On by default: a pipeline not made yet is asked for when the title binds it, ahead of its draw; `0` asks at the draw only |
 | `VICTORYX_FRAME_RATE` | Frame-rate cap, `<1..1000>`; `1000` for uncapped measurements |
 | `VICTORYX_PERF_OVERLAY` | `1` shows the F9 performance HUD from the start (`benchmark` with the benchmark preset) |
 | `VICTORYX_RT` | `0` turns host ray tracing off |

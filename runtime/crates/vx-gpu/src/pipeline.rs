@@ -686,6 +686,9 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// A list has set it and [`ask_ahead`] handed it on once: it is made,
+    /// or asked for at the draw's priority, so later sets skip the ask.
+    ahead: std::sync::atomic::AtomicBool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -713,6 +716,32 @@ pub(crate) fn bound(this: This) {
     for shader in &p.shaders {
         tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "pipeline: first bind");
     }
+}
+
+/// List method, at a list's setting of `this` (before its draws or
+/// dispatches ask for it with [`host_pipeline`]): its host pipeline is asked
+/// for now, without waiting (`make::ask_ahead`, `VICTORYX_PIPELINE_ASK_AHEAD`),
+/// so the pipelines one list misses are made at the same time on the workers
+/// rather than one after another at each draw. Never waits, never skips or
+/// changes a draw: the draw still waits for its pipeline as before.
+///
+/// Once per title pipeline: after the first ask it is made, or asked for at
+/// the draw's priority and kept once made. The structure builder's and the
+/// skipped ones (`VICTORYX_SKIP_PIPELINES`) are never made, so never asked.
+/// Only where the title's watchdog is fed (`make::ask_ahead`).
+pub(crate) fn ask_ahead(this: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return;
+    }
+    let p = pipeline(this);
+    if p.ahead.load(Relaxed) || p.ahead.swap(true, Relaxed) {
+        return;
+    }
+    if p.builder || p.shaders.is_empty() || skipped_shader(&p.shaders).is_some() {
+        return;
+    }
+    make::ask_ahead(&p.host);
 }
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
@@ -898,6 +927,7 @@ fn hand_out(
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
+        ahead: std::sync::atomic::AtomicBool::new(false),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
@@ -1316,4 +1346,44 @@ pub(crate) fn make_waiting() -> u64 {
 pub(crate) fn rec_counters() -> [u64; 2] {
     let (from_blob, compiled) = blobs::in_play_counts();
     [make::blocked_us_total(), from_blob.n + compiled.n]
+}
+
+#[cfg(test)]
+mod ask_ahead_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    fn unmade(builder: bool) -> Box<Pipeline> {
+        Box::new(Pipeline {
+            object: Object::new(&FUNCTIONS),
+            packet: [0; 8],
+            shaders: Vec::new(),
+            bound: AtomicBool::new(false),
+            host: Arc::new(make::Pending::new(Vec::new(), None)),
+            quad: OnceLock::new(),
+            builder,
+            ahead: AtomicBool::new(false),
+        })
+    }
+
+    /// A list's unsetting of its pipeline asks for nothing.
+    #[test]
+    fn null_is_a_no_op() {
+        ask_ahead(std::ptr::null());
+    }
+
+    /// The structure builder's, and one with no shaders, are never made:
+    /// asked once, they are passed over, and never handed to the workers.
+    #[test]
+    fn never_made_ones_are_passed_over_once() {
+        for builder in [true, false] {
+            let p = unmade(builder);
+            let this: This = std::ptr::from_ref(&*p).cast();
+            ask_ahead(this);
+            assert!(p.ahead.load(Relaxed));
+            ask_ahead(this);
+            assert!(p.ahead.load(Relaxed));
+            assert_eq!(Arc::strong_count(&p.host), 1);
+        }
+    }
 }

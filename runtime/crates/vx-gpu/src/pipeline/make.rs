@@ -32,9 +32,15 @@
 //! and a supported title watchdog, an existing cached compute pipeline is
 //! loaded on first dispatch. Newly compiled compute pipelines stay resident.
 //!
-//! With `VICTORYX_WARM_BACKGROUND=auto` the listed graphics pipelines no draw
-//! of an earlier run asked for, left to their first draw at the start, are
-//! made for their blobs in play, a few at a time ([`play_lane`]).
+//! By default the title is held until every listed and created pipeline is
+//! made ([`hold_all_pipelines`], `VICTORYX_HOLD_ALL_PIPELINES`). With it `0`,
+//! the listed graphics pipelines no draw of an earlier run asked for are left
+//! to their first draw, and with `VICTORYX_WARM_BACKGROUND=auto` made for
+//! their blobs in play, a few at a time ([`play_lane`]).
+//!
+//! A pipeline the title binds is asked for ahead of its draw ([`ask_ahead`],
+//! `VICTORYX_PIPELINE_ASK_AHEAD`): the workers start on it while the title
+//! records the rest of its list.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -65,6 +71,10 @@ pub(crate) struct Pending {
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
+    /// The title bound it ahead of its first draw ([`ask_ahead`]): kept once
+    /// made, as if a draw had asked ([`Pending::needs_blob_only`],
+    /// [`Pending::release_if_unasked`]), without counting as drawn.
+    ahead: AtomicBool,
     /// It was made with nothing asking for it and released
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
@@ -133,6 +143,7 @@ impl Pending {
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
+            ahead: AtomicBool::new(false),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -159,6 +170,7 @@ impl Pending {
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
+            ahead: AtomicBool::new(false),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -371,9 +383,7 @@ impl Pending {
     /// `QUEUED`/`MAKING` pipeline (which would leak `WAITING`/`HOLD_WAITING`).
     pub(super) fn skip_if_unqueued(&self) -> bool {
         let _queue = QUEUE.lock();
-        if self.asked.load(Ordering::Relaxed) != u64::MAX
-            || self.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
-        {
+        if self.wanted() || self.queue_state.load(Ordering::Relaxed) != NOT_QUEUED {
             return false;
         }
         self.warmed.store(true, Ordering::Relaxed);
@@ -381,13 +391,14 @@ impl Pending {
     }
 
     /// Leaves a disk-warmed pipeline available to be queued by its first
-    /// draw. An ask racing the warmup observes this change under QUEUE.
+    /// draw. An ask racing the warmup observes this change under QUEUE, and
+    /// so does a bind asking ahead ([`ask_ahead`]): either keeps it.
     pub(super) fn release_if_unasked(&self, keep_resident: bool) -> bool {
         if keep_resident {
             return false;
         }
         let _queue = QUEUE.lock();
-        if self.asked.load(Ordering::Relaxed) != u64::MAX {
+        if self.wanted() {
             return false;
         }
         self.warmed.store(true, Ordering::Relaxed);
@@ -396,7 +407,13 @@ impl Pending {
     }
 
     pub(super) fn needs_blob_only(&self, keep_resident: bool) -> bool {
-        !keep_resident && self.asked.load(Ordering::Relaxed) == u64::MAX
+        !keep_resident && !self.wanted()
+    }
+
+    /// Whether a draw or dispatch asked for it ([`ready`]) or the title bound
+    /// it ahead of its draw ([`ask_ahead`]).
+    fn wanted(&self) -> bool {
+        self.asked.load(Ordering::Relaxed) != u64::MAX || self.ahead.load(Ordering::Relaxed)
     }
 
     /// Whether it is a compute pipeline.
@@ -800,19 +817,67 @@ const WAIT_BUDGET: Duration = Duration::from_millis(500);
 
 /// Pipelines queued and not made yet (all lanes).
 static WAITING: AtomicU64 = AtomicU64::new(0);
-/// Critical hold-tier pipelines queued and not made yet (compute, drawn, quad,
-/// world, requested — or all pipelines when no drawn set exists / preload / hold-all).
+/// Hold-tier pipelines queued and not made yet: by default every listed and
+/// created one ([`hold_all_pipelines`]); with `VICTORYX_HOLD_ALL_PIPELINES=0`
+/// only compute, drawn, quad, world, foreseen and requested ones (all of them
+/// still when no drawn set exists).
 static HOLD_WAITING: AtomicU64 = AtomicU64::new(0);
 /// Count of pipelines read from `created-pipelines.bin` at startup.
 static LISTED_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// Whether every listed and created pipeline is held for (made at the start,
+/// before input), none left to its first draw ([`is_background_tier`]).
+///
+/// On by default: a graphics pipeline left to its first draw stands for its
+/// whole compile on the title's thread, and in an area change the title asks
+/// for several in a row (one run: 0.4 to 1.6 s frames at each, every one a
+/// pipeline no earlier run had drawn). The cost is one long start after each
+/// update that changes translation (every pipeline compiled once); later
+/// starts pass the made ones over for their blobs (`super::manifest`).
+/// `VICTORYX_HOLD_ALL_PIPELINES=0` (or `VICTORYX_LAZY_PIPELINES=1`) leaves
+/// those no draw of an earlier run asked for to their first draw, as before.
+///
+/// Ported from skuza-oss/vodka (GPL-3.0-or-later): its `prepareMode` full,
+/// lazy pipelines off unless `LARP_LAZY_PIPELINES` (larp-gpu
+/// `pipeline/make.rs`, `preload_on_creation`).
 fn hold_all_pipelines() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        preload_asked(std::env::var("VICTORYX_PRELOAD").ok().as_deref())
-            || std::env::var("VICTORYX_HOLD_ALL_PIPELINES")
-                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+        let on = hold_all_asked(
+            std::env::var("VICTORYX_PRELOAD").ok().as_deref(),
+            std::env::var("VICTORYX_HOLD_ALL_PIPELINES").ok().as_deref(),
+            std::env::var("VICTORYX_LAZY_PIPELINES").ok().as_deref(),
+        );
+        if on {
+            tracing::info!(
+                "pipelines (VICTORYX_HOLD_ALL_PIPELINES): every listed and created pipeline is made at the start, \
+                 none left to its first draw (a long first start after an update; 0 = lazy). \
+                 Ported from skuza-oss/vodka (GPL-3.0-or-later)"
+            );
+        } else {
+            tracing::info!(
+                "pipelines (VICTORYX_HOLD_ALL_PIPELINES=0): graphics pipelines no earlier run drew are left to their first draw"
+            );
+        }
+        on
     })
+}
+
+/// [`hold_all_pipelines`] from the values of `VICTORYX_PRELOAD`,
+/// `VICTORYX_HOLD_ALL_PIPELINES` and `VICTORYX_LAZY_PIPELINES`: on for a
+/// preload run; else as `VICTORYX_HOLD_ALL_PIPELINES` says (`0`, `off`,
+/// `false`, `no`: off; `1`, `on`, `true`, `yes`: on; case and surrounding
+/// whitespace ignored, so `0 ` from cmd is off); else off only with
+/// `VICTORYX_LAZY_PIPELINES` on, its alias for the opt-out.
+fn hold_all_asked(preload: Option<&str>, hold_all: Option<&str>, lazy: Option<&str>) -> bool {
+    if preload_asked(preload) {
+        return true;
+    }
+    match hold_all.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => !lazy.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")),
+    }
 }
 
 /// When the non-drawn `background_tier` graphics pipelines are made
@@ -839,7 +904,9 @@ fn parse_warm_background(value: Option<&str>) -> WarmBackground {
 }
 
 /// Whether non-drawn `background_tier` graphics pipelines are eagerly queued
-/// for background warming (`VICTORYX_WARM_BACKGROUND=1`). Off by default once a
+/// for background warming (`VICTORYX_WARM_BACKGROUND=1`). Only matters with
+/// `VICTORYX_HOLD_ALL_PIPELINES=0` ([`hold_all_pipelines`], on by default,
+/// leaves no pipeline in the background tier). There, off by default once a
 /// `drawn-pipelines.txt` history exists: ~90% of listed graphics pipelines are
 /// never drawn in play, so leaving them lazy cuts cold/update builds 5-10x and
 /// stops minutes of background compiling during gameplay; any unseen pipeline
@@ -864,9 +931,10 @@ fn warm_background() -> WarmBackground {
 }
 
 /// Whether `p` belongs in the low-priority background lane rather than holding
-/// the menu or `wait_until_all_made`. Non-drawn graphics pipelines warm in the
-/// background once a `drawn-pipelines.txt` history exists (unless `VICTORYX_PRELOAD=1`,
-/// `VICTORYX_HOLD_ALL_PIPELINES=1`, or `keep_graphics_pipelines` is active).
+/// the menu or `wait_until_all_made`. None does by default
+/// ([`hold_all_pipelines`]). With `VICTORYX_HOLD_ALL_PIPELINES=0` (and no
+/// `VICTORYX_PRELOAD=1` or `keep_graphics_pipelines`), non-drawn graphics
+/// pipelines do once a `drawn-pipelines.txt` history exists.
 fn is_background_tier(p: &Pending, priority: u8) -> bool {
     if priority == REQUESTED
         || p.computes()
@@ -961,6 +1029,88 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::waited::note(&p.key, began.elapsed());
     }
     p.made.get()?.as_ref()
+}
+
+/// The title binds `p` for draws or dispatches to come (its list's
+/// `set_pipeline`): if it is not made, it is asked for now, ahead of the
+/// queued ones, so that the workers make it while the title records the rest
+/// of its list, and the pipelines one list misses are made side by side
+/// rather than one after another at their draws (one area change: two
+/// compiles of 0.93 and 0.64 s in a row, a 1.6 s frame). Never waits, and
+/// never makes a pipeline on the calling thread.
+///
+/// It is kept once made, as a draw's would be ([`Pending::wanted`]), but the
+/// bind is no draw: `asked`, the drawn list (`super::created::note_drawn`)
+/// and the first wait's time ([`ready`]) are left to the draw that comes.
+/// A quad mask variant is left out: its draws go on with the base pipeline
+/// while it is made. `VICTORYX_PIPELINE_ASK_AHEAD=0` turns it off.
+///
+/// A draw then waits as before ([`ready`]); nothing is skipped or drawn
+/// with another pipeline.
+///
+/// Only where the title's watchdog is fed ([`HEARTBEAT`], so every draw
+/// waits for its pipeline however long, [`waits_for_all`]). Without it a
+/// draw whose pipeline a worker is making waits only for what is left of its
+/// frame's budget, and one not lasting is then left out, where a pipeline
+/// nobody had taken yet was made whole on the draw's thread: asking ahead
+/// would turn that full wait into a dropped draw. Read from the atomic, not
+/// [`waits_for_all`], so its answer is not fixed before the heartbeat is
+/// known.
+pub(crate) fn ask_ahead(p: &Arc<Pending>) {
+    if HEARTBEAT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    ask_ahead_fed(p);
+}
+
+/// [`ask_ahead`] where the title's watchdog is fed.
+fn ask_ahead_fed(p: &Arc<Pending>) {
+    if !ask_ahead_on() || p.made.get().is_some() || p.base.is_some() {
+        return;
+    }
+    let state = p.queue_state.load(Ordering::Relaxed);
+    if state == REQUESTED || (state == MAKING && p.ahead.load(Ordering::Relaxed)) {
+        return;
+    }
+    // Marked under the queue's lock, where a worker that made it decides
+    // whether to release it ([`Pending::release_if_unasked`]): one being made
+    // only for its blob now is kept, one released already is asked for again.
+    let state = {
+        let _queue = QUEUE.lock();
+        p.ahead.store(true, Ordering::Relaxed);
+        p.queue_state.load(Ordering::Relaxed)
+    };
+    if ahead_starts(state) && workers() {
+        ASKED_AHEAD.fetch_add(1, Ordering::Relaxed);
+        start(p, REQUESTED);
+    }
+}
+
+/// Whether [`ask_ahead`] puts a pipeline standing at `state` among those
+/// asked for: only one not asked for and not being made.
+fn ahead_starts(state: u8) -> bool {
+    state < REQUESTED
+}
+
+/// Pipelines [`ask_ahead`] asked for.
+static ASKED_AHEAD: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORYX_PIPELINE_ASK_AHEAD`: on unless `0`, `off`, `false` or `no`.
+fn ask_ahead_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_ask_ahead(std::env::var("VICTORYX_PIPELINE_ASK_AHEAD").ok().as_deref());
+        if on {
+            tracing::info!(
+                "pipelines (VICTORYX_PIPELINE_ASK_AHEAD): a pipeline not made yet is asked for when the title binds it, ahead of its draw"
+            );
+        }
+        on
+    })
+}
+
+fn parse_ask_ahead(value: Option<&str>) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
 }
 
 /// `VICTORYX_ASYNC_GEOMETRY=1` (off by default; IT LOWERS THE PICTURE): a
@@ -2189,10 +2339,11 @@ fn listed() {
         if pretranslated > 0 {
             tracing::info!(
                 unique_shaders = pretranslated,
+                held_total = hold_tier,
                 threads = pretranslate_threads,
                 chunk_size = PRETRANSLATE_CHUNK,
                 ms = pretranslate_began.elapsed().as_millis() as u64,
-                "pipelines: pre-translated unique shaders for hold-tier pipelines"
+                "pipelines: pre-translated unique shaders for held pipelines"
             );
         }
         for p in &bg_batch {
@@ -3836,11 +3987,17 @@ fn set_own_priority(
 
 /// Raises a worker that just took `p` ([`Queue::pop`]) itself (`raise`), if
 /// a draw asked for `p` before ([`ready`] marks the ask before it queues it,
-/// under the queue's lock): whether it did ([`raise_marked`]). A thread that
-/// waits for `p` and looks at its maker later ([`boost_maker`]) finds it
-/// marked and leaves it.
+/// under the queue's lock), or a list bound it ahead of its draw
+/// ([`ask_ahead`] marks it under that lock too): whether it did
+/// ([`raise_marked`]). A thread that waits for `p` and looks at its maker
+/// later ([`boost_maker`]) finds it marked and leaves it.
+///
+/// One bound ahead is the draw's own pipeline a few calls early: left at
+/// the workers' below-normal priority until the draw comes and raises it,
+/// it would lose most of its head start at a busy area change, where the
+/// title's thread made it at normal priority before.
 fn boost_on_pop(lock: &Mutex<()>, mark: &AtomicU8, p: &Pending, raise: impl FnOnce() -> bool) -> bool {
-    p.asked.load(Ordering::Relaxed) != u64::MAX && raise_marked(lock, mark, || true, raise)
+    p.wanted() && raise_marked(lock, mark, || true, raise)
 }
 
 /// Raises the worker making `p` (`raise`, given its index), through its
@@ -4058,6 +4215,7 @@ fn say_drained() {
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
+            asked_ahead_at_bind = ASKED_AHEAD.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
             lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
@@ -4846,6 +5004,132 @@ mod tests {
             "SystemCommit::sample(): K32GetPerformanceInfo={old_us:.2} us/call vs GlobalMemoryStatusEx={new_us:.3} us/call ({:.1}x faster)",
             old_us / new_us
         );
+    }
+
+    /// Every listed and created pipeline is held for unless the switch says
+    /// `0` (or its alias `VICTORYX_LAZY_PIPELINES` says `1`); a preload run
+    /// always is.
+    #[test]
+    fn every_pipeline_is_held_for_unless_turned_off() {
+        // Unset, empty or unknown: on.
+        assert!(hold_all_asked(None, None, None));
+        assert!(hold_all_asked(None, Some(""), None));
+        assert!(hold_all_asked(None, Some("maybe"), None));
+        for on in ["1", "on", "TRUE", " yes "] {
+            assert!(hold_all_asked(None, Some(on), None), "{on:?}");
+        }
+        // The opt-out, cmd's trailing space included.
+        for off in ["0", "0 ", " off", "False", "NO"] {
+            assert!(!hold_all_asked(None, Some(off), None), "{off:?}");
+        }
+        // VODKA's name for the opt-out.
+        for lazy in ["1", "on", " true ", "yes"] {
+            assert!(!hold_all_asked(None, None, Some(lazy)), "{lazy:?}");
+        }
+        for not_lazy in ["0", "", "off", "no"] {
+            assert!(hold_all_asked(None, None, Some(not_lazy)), "{not_lazy:?}");
+        }
+        // An explicit value of the switch itself wins over the alias.
+        assert!(hold_all_asked(None, Some("1"), Some("1")));
+        assert!(!hold_all_asked(None, Some("0"), Some("0")));
+        // A preload run holds for all, whatever the others say.
+        assert!(hold_all_asked(Some("1"), Some("0"), Some("1")));
+        assert!(!hold_all_asked(Some("0 "), Some("0"), None));
+    }
+
+    #[test]
+    fn asking_ahead_is_on_unless_turned_off() {
+        assert!(parse_ask_ahead(None));
+        for on in ["1", "", "on", "yes", "anything"] {
+            assert!(parse_ask_ahead(Some(on)), "{on:?}");
+        }
+        for off in ["0", "0 ", "off", "FALSE", " no"] {
+            assert!(!parse_ask_ahead(Some(off)), "{off:?}");
+        }
+    }
+
+    /// One bound ahead of its draw ([`ask_ahead`]) is kept as one a draw
+    /// asked for: not made only for its blob, not released once made.
+    #[test]
+    fn a_pipeline_asked_ahead_is_neither_made_for_its_blob_nor_released() {
+        let p = pending("pixel", "bound ahead");
+        assert!(p.needs_blob_only(false));
+        p.ahead.store(true, Ordering::Relaxed);
+        assert!(!p.needs_blob_only(false));
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!p.release_if_unasked(false));
+        assert!(!p.warmed.load(Ordering::Relaxed));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+        // Passed over by the manifest before the bind: made after all.
+        let made = warm_or_make(true, || panic!("undescribed"), || p.release_if_unasked(false), || Some("host pipeline"));
+        assert_eq!(made, Some(Some("host pipeline")));
+        // Nor fast-skipped at the start.
+        p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        assert!(!p.skip_if_unqueued());
+        // Without the mark: released as before.
+        let q = pending("pixel", "not bound");
+        q.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(q.release_if_unasked(false));
+        assert!(q.warmed.load(Ordering::Relaxed));
+        assert_eq!(q.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        // The bind is no draw.
+        assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    /// [`ask_ahead`] leaves alone a pipeline that is made, a quad mask
+    /// variant, and one a draw asked for already; one being made is only
+    /// marked to be kept. None of these reach the workers.
+    #[test]
+    fn asking_ahead_leaves_made_quad_and_asked_pipelines_alone() {
+        let made = pending("pixel", "made");
+        let _ = made.made.set(None);
+        ask_ahead_fed(&made);
+        assert!(!made.ahead.load(Ordering::Relaxed));
+        assert_eq!(made.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+
+        let base = pending("pixel", "base");
+        let quad = Arc::new(Pending::quad_of(&base));
+        ask_ahead_fed(&quad);
+        assert!(!quad.ahead.load(Ordering::Relaxed));
+        assert_eq!(quad.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+
+        let asked = pending("pixel", "asked");
+        asked.queue_state.store(REQUESTED, Ordering::Relaxed);
+        ask_ahead_fed(&asked);
+        assert!(!asked.ahead.load(Ordering::Relaxed));
+        assert_eq!(asked.queue_state.load(Ordering::Relaxed), REQUESTED);
+
+        let making = pending("pixel", "making");
+        making.queue_state.store(MAKING, Ordering::Relaxed);
+        ask_ahead_fed(&making);
+        assert_eq!(making.ahead.load(Ordering::Relaxed), ask_ahead_on());
+        assert_eq!(making.queue_state.load(Ordering::Relaxed), MAKING);
+        assert_eq!(making.asked.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    /// Where the title's watchdog heartbeat is not known (tests never feed
+    /// it), a bind asks for nothing: a draw then waits only within its
+    /// frame's budget for one a worker took, and would lose a draw it made
+    /// whole on its own thread before.
+    #[test]
+    fn asking_ahead_does_nothing_without_the_watchdog_heartbeat() {
+        assert_eq!(HEARTBEAT.load(Ordering::Relaxed), 0);
+        let making = pending("pixel", "making, no heartbeat");
+        making.queue_state.store(MAKING, Ordering::Relaxed);
+        ask_ahead(&making);
+        assert!(!making.ahead.load(Ordering::Relaxed));
+        let unqueued = pending("pixel", "not queued, no heartbeat");
+        ask_ahead(&unqueued);
+        assert!(!unqueued.ahead.load(Ordering::Relaxed));
+        assert_eq!(unqueued.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+    }
+
+    #[test]
+    fn asking_ahead_queues_only_what_is_not_asked_for_or_being_made() {
+        assert!(ahead_starts(NOT_QUEUED));
+        assert!(ahead_starts(QUEUED));
+        assert!(!ahead_starts(REQUESTED));
+        assert!(!ahead_starts(MAKING));
     }
 
     #[test]
@@ -5965,6 +6249,16 @@ mod tests {
         assert!(Arc::ptr_eq(&second, &unasked));
         assert!(!boost_on_pop(&locks[1], &boosted[1], &second, || panic!("not asked for")));
         assert_eq!(boosted[1].load(Ordering::SeqCst), BOOST_NONE);
+
+        // One a list bound ahead of its draw is raised as one a draw asked for.
+        let bound = pending("pixel", "bound ahead");
+        bound.ahead.store(true, Ordering::Relaxed);
+        assert_eq!(queue.push(&bound, REQUESTED), Some(true));
+        let third = queue.pop(3).unwrap();
+        assert!(Arc::ptr_eq(&third, &bound));
+        assert!(boost_on_pop(&locks[3], &boosted[3], &third, || true), "raised at the pop");
+        assert_eq!(boosted[3].load(Ordering::SeqCst), BOOST_RAISED);
+        assert_eq!(third.asked.load(Ordering::Relaxed), u64::MAX, "the bind is no draw");
     }
 
     /// The warm manifest passes a pipeline over for its blob (`warming`

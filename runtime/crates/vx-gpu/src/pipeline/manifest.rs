@@ -100,6 +100,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_LEAVE_OUT",
     "VICTORYX_DEFER_CACHED_COMPUTE",
     "VICTORYX_HOLD_ALL_PIPELINES",
+    "VICTORYX_LAZY_PIPELINES",
+    "VICTORYX_PIPELINE_ASK_AHEAD",
     "VICTORYX_BG_PROCESSING",
     "VICTORYX_GPU_DETILE",
     "VICTORYX_TEX_BLOCK_MB",
@@ -389,6 +391,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_BUDGET_ZERO_AT_CLOSE",
     "VICTORYX_CARD_CLOCK_OWN_FENCES",
     "VICTORYX_THIN_EMPTY_ELIDE",
+    // A meter of the list waits of calls outside the stream (`list::thin`).
+    "VICTORYX_THIN_EXTERNAL_METER",
     "VICTORYX_MERGE_PRELUDES",
     // When the card's clock runs, and the occlusion query chunks' pool: read
     // at submit and record time; no pipeline description sees them.
@@ -1410,6 +1414,9 @@ mod tests {
             "VICTORYX_DATA_DIR",
             "VICTORYX_DSTORAGE_WORKERS",
             "VICTORYX_WARM_BACKGROUND",
+            "VICTORYX_HOLD_ALL_PIPELINES",
+            "VICTORYX_LAZY_PIPELINES",
+            "VICTORYX_PIPELINE_ASK_AHEAD",
             "VICTORYX_TRAINER",
         ] {
             assert!(!affects_blobs(OsStr::new(key)), "{key} should not invalidate warm-manifest-v1.bin");

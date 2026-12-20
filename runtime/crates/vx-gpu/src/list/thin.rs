@@ -1530,7 +1530,15 @@ pub(crate) fn for_external(this: This) -> This {
     let Some(recording) = recording else {
         return std::ptr::null();
     };
-    recording.wait(false);
+    // Timed for the deferred lists' line (`VICTORYX_THIN_EXTERNAL_METER`);
+    // the wait is the same either way.
+    if waits::external_metered() {
+        let at = std::time::Instant::now();
+        recording.wait(false);
+        waits::external(at.elapsed());
+    } else {
+        recording.wait(false);
+    }
     recording.back()
 }
 
@@ -2202,7 +2210,7 @@ plain! {
     GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
     COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
     GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
-    SET_PIPELINE set_pipeline = super::set_pipeline, (pipeline: This);
+    SET_PIPELINE set_pipeline_put = super::set_pipeline, (pipeline: This);
     DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
     DISPATCH dispatch = state::dispatch, (x: u32, y: u32, z: u32);
@@ -2224,6 +2232,16 @@ plain! {
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64, flags: u32);
     SYNC_CACHE sync_cache = super::sync_cache, (flags: u32, control: u32, address: u64, size: u64);
     SYNC_WAIT sync_wait = super::sync_wait, (flags: u32, control: u32, address: u64, size: u64);
+}
+
+/// The title's setting of a pipeline (vtable slot 25): its host pipeline is
+/// asked for at once ([`crate::pipeline::ask_ahead`], no wait), while the
+/// call is only written down and translated later, so a list's missing
+/// pipelines are made together before its draws reach them; then written
+/// down as every plain call ([`set_pipeline_put`]).
+extern "system" fn set_pipeline(this: This, pipeline: This) {
+    crate::pipeline::ask_ahead(pipeline);
+    set_pipeline_put(this, pipeline);
 }
 
 const fn after(n: u64) -> u64 {
@@ -3430,7 +3448,10 @@ mod upload_tests {
         // Begin a recording and bind `dummy` as pipeline.
         list.thin.get_mut().begin(0, dummy);
         // Repeated consecutive bind is deduplicated (still 1 retained ref).
-        super::set_pipeline(this, dummy);
+        // The plain write-down, not slot 25's `set_pipeline`: that asks for
+        // the pipeline ahead (`crate::pipeline::ask_ahead`), which reads the
+        // pointer as a whole `Pipeline`, and `Dummy` is far smaller.
+        super::set_pipeline_put(this, dummy);
         assert_eq!(list.thin.get_mut().refs.len(), 1);
 
         // Simulate title releasing its own reference while the deferred recording is still live.

@@ -315,6 +315,13 @@ which licence. Nothing listed here is presented as ReVIve's own.
     (`VICTORYX_PRIORITY_BOOST`, also jaxe's), and of background workers not confined to a few
     cores of a CPU whose cores are all alike (`VICTORYX_BG_TAIL_CORES=1` confines them as
     before) (its `placement.rs`).
+  - Full pipeline preparation by default (v0.8.1, da4549a; its launcher's `prepareMode`
+    `full` with `lazyPipelines` off): every listed pipeline and every one the title creates
+    is made before the input is let go, not only those drawn in earlier runs, with lazy
+    preparation an opt-out. Its `larp-gpu` `pipeline/make.rs` `lazy_pipelines` and
+    `preload_on_creation` became `vx-gpu` `pipeline/make.rs` `hold_all_asked`, as a switch
+    on by default (`VICTORYX_HOLD_ALL_PIPELINES`, `0` to opt out), with its
+    `LARP_LAZY_PIPELINES` as `VICTORYX_LAZY_PIPELINES`.
 
 ## Fixes from larp-more-better
 
