@@ -1212,6 +1212,104 @@ mod tests {
         assert_eq!(blocked_part_of_run(3, false, true, true, 700, 900), 0);
     }
 
+    /// Where the `E8 rel32` call at `rva`, whose bytes are `call`, goes.
+    fn rel32_target(rva: usize, call: &[u8]) -> usize {
+        assert_eq!(call[0], 0xE8);
+        let rel = i32::from_le_bytes(call[1..5].try_into().unwrap());
+        (rva + 5).wrapping_add_signed(rel as isize)
+    }
+
+    #[test]
+    fn p11_fix_checks_name_what_the_fixes_call_and_fail_closed() {
+        let find = |rva: usize| P11_FIX_TARGET_CHECKS.iter().find(|c| c.rva == rva).unwrap();
+        let cleanup = find(P11_CLEANUP);
+        assert_eq!(rel32_target(P11_CLEANUP, cleanup.expected), 0x0200_F610);
+        // The old epilog check is the cleanup check's tail.
+        let epilog = P11_TARGET_CHECKS.iter().find(|c| c.name == "p11 epilog").unwrap();
+        assert_eq!(epilog.rva, P11_CLEANUP + 5);
+        assert_eq!(&cleanup.expected[5..], epilog.expected);
+        let request = find(0x0125_9248);
+        assert_eq!(request.rva + request.expected.len(), 0x0125_9295);
+        assert_eq!(rel32_target(request.rva + 3, &request.expected[3..]), P11_SCENE_UAV_GETTER);
+        assert_eq!(rel32_target(request.rva + 0x48, &request.expected[0x48..]), P11_TRACK_REQUEST);
+        // cmp cx, [rip + disp32] at +0x18 reads the limit.
+        assert_eq!(request.expected[0x18..0x1B], [0x66, 0x3B, 0x0D]);
+        let disp = i32::from_le_bytes(request.expected[0x1B..0x1F].try_into().unwrap());
+        assert_eq!((request.rva + 0x1F).wrapping_add_signed(disp as isize), P11_TEXTURE_LIMIT);
+        // mov byte [rdi + 0x121a4], 1 and the 0x105 code, as repeated.
+        assert_eq!(request.expected[0x3A..0x41], [0xC6, 0x87, 0xA4, 0x21, 0x01, 0x00, 0x01]);
+        assert_eq!(request.expected[0x46..0x48], [0x05, 0x01]);
+        assert_eq!(find(P11_END_RT).expected[2..4], [0x7C, 0x23]);
+        for check in &P11_FIX_TARGET_CHECKS {
+            let mut image = check.expected.to_vec();
+            let local = [ByteCheck { rva: 0, ..*check }];
+            // SAFETY: `image` covers the whole check at offset 0.
+            assert!(unsafe { verify_byte_checks(image.as_ptr() as usize, &local) }.is_ok());
+            for i in 0..image.len() {
+                image[i] ^= 0x01;
+                // SAFETY: as above.
+                let err = unsafe { verify_byte_checks(image.as_ptr() as usize, &local) }.unwrap_err();
+                assert!(err.contains(check.name), "{err}");
+                image[i] ^= 0x01;
+            }
+        }
+    }
+
+    #[test]
+    fn p11_b_repeats_the_scene_uav_request_with_the_titles_skips() {
+        extern "system" fn record(ctx: usize, write: u8, texture: usize, range: *const u8, code: u16) {
+            // SAFETY: the test's context starts with four scratch words; the
+            // range is the caller's 6 (of 8) bytes.
+            unsafe {
+                let out = ctx as *mut [u64; 4];
+                let mut bytes = [0u8; 8];
+                std::ptr::copy_nonoverlapping(range, bytes.as_mut_ptr(), 6);
+                *out = [texture as u64, u64::from(write), u64::from(code), u64::from_le_bytes(bytes)];
+            }
+        }
+        let mut context = vec![0u64; 0x121A8 / 8 + 1];
+        let ctx = context.as_mut_ptr() as usize;
+        let mut texture = [0u16; 12];
+        let tex = texture.as_mut_ptr() as usize;
+        // view: +8 texture, +0x12 the u32 and u16 range.
+        let mut view = [0u64; 4];
+        let vp = view.as_mut_ptr() as usize;
+        // SAFETY: the fixtures cover every field the request reads or writes.
+        unsafe {
+            ((vp + 0x12) as *mut [u8; 6]).write([1, 2, 3, 4, 5, 6]);
+            p11_track_scene_uav(ctx, 0, 7, record);
+            p11_track_scene_uav(ctx, vp, 7, record);
+            ((vp + 8) as *mut usize).write(tex);
+            // The title tracks only ids 1..=limit.
+            for id in [0u16, 8, 9, u16::MAX] {
+                ((tex + 0x12) as *mut u16).write(id);
+                p11_track_scene_uav(ctx, vp, 7, record);
+            }
+            assert!(context.iter().all(|&w| w == 0));
+            for id in [1u16, 7] {
+                ((tex + 0x12) as *mut u16).write(id);
+                p11_track_scene_uav(ctx, vp, 7, record);
+                assert_eq!(context[..4], [tex as u64, 1, 0x105, 0x0605_0403_0201]);
+                assert_eq!(((ctx + 0x121A4) as *const u8).read(), 1);
+                context.fill(0);
+            }
+        }
+    }
+
+    #[test]
+    fn p11_a_ends_its_render_targets_as_the_title_does() {
+        // SAFETY: null is a no-op.
+        unsafe { clear_p11_rt_active_flag(0) };
+        let mut context = vec![0u8; 0x12380];
+        let ctx = context.as_mut_ptr() as usize;
+        for (before, after) in [(1u8, 0u8), (0, 0), (2, 2), (0xFF, 0xFF)] {
+            context[0x1237C] = before;
+            // SAFETY: `context` covers +0x1237c.
+            unsafe { clear_p11_rt_active_flag(ctx) };
+            assert_eq!(context[0x1237C], after, "{before}");
+        }
+    }
+
     #[test]
     fn split_fixes_are_on_unless_turned_off() {
         for on in [None, Some("1"), Some(""), Some("yes"), Some("maybe")] {
@@ -1879,6 +1977,56 @@ const P11_TARGET_CHECKS: [ByteCheck; 3] = [
     ByteCheck { name: "p11 body", rva: 0x0125_8AE0, expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57] },
     ByteCheck { name: "p11 0x6d target", rva: 0x0125_90B2, expected: &[0x49, 0x8B, 0x0F, 0xBA, 0x6D, 0x00, 0x00, 0x00] },
     ByteCheck { name: "p11 epilog", rva: 0x0125_9375, expected: &[0x48, 0x89, 0xF1, 0xBA, 0xCA, 0x33, 0x36, 0x2F] },
+];
+
+/// Where P11 Part A resumes with `VICTORYX_SPLIT_FIXES`: the call to
+/// 0x200f610 right before the epilog (0x1259375), which flushes the worker's
+/// batch and clears its viewport and TLS state (0x12b8, 0x972).
+const P11_CLEANUP: usize = 0x0125_9370;
+const P11_SCENE_UAV_GETTER: usize = 0x0542_5710;
+const P11_TRACK_REQUEST: usize = 0x04DB_CE00;
+/// The texture id limit the title compares against before tracking.
+const P11_TEXTURE_LIMIT: usize = 0x0A94_3AB8;
+const P11_END_RT: usize = 0x004A_DDF0;
+/// What the phase 11 fixes copy or call (`VICTORYX_SPLIT_FIXES`), checked
+/// with `P11_TARGET_CHECKS` before the split goes in.
+const P11_FIX_TARGET_CHECKS: [ByteCheck; 5] = [
+    // call 0x200f610, then the epilog `P11_TARGET_CHECKS` checks at +5.
+    ByteCheck {
+        name: "p11 cleanup and epilog",
+        rva: P11_CLEANUP,
+        expected: &[0xE8, 0x9B, 0x62, 0xDB, 0x00, 0x48, 0x89, 0xF1, 0xBA, 0xCA, 0x33, 0x36, 0x2F],
+    },
+    // EndRenderTargets: cmp byte [rcx + 0x1237c], 1 / jne / mov byte [rcx + 0x1237c], 0 / ret.
+    // Part A jumps past the title's call to it; `clear_p11_rt_active_flag` does the same.
+    ByteCheck {
+        name: "p11 end render targets",
+        rva: P11_END_RT,
+        expected: &[0x80, 0xB9, 0x7C, 0x23, 0x01, 0x00, 0x01, 0x75, 0x07, 0xC6, 0x81, 0x7C, 0x23, 0x01, 0x00, 0x00, 0xC3],
+    },
+    // mov rax, [rip + ..] / ret: the scene colour UAV.
+    ByteCheck { name: "p11 scene UAV getter", rva: P11_SCENE_UAV_GETTER, expected: &[0x48, 0x8B, 0x05, 0x41, 0x04, 0x24, 0x02, 0xC3] },
+    // The tracker's prologue (push r15 .. push rbx).
+    ByteCheck {
+        name: "p11 track request",
+        rva: P11_TRACK_REQUEST,
+        expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+    },
+    // The title's own request on Part A, 0x1259248..0x1259295, whose
+    // arguments `p11_track_scene_uav` repeats on Part B: rdi = gctx,
+    // view = getter(), tex = [view + 8], skip unless ([tex + 0x12] - 1) as u16
+    // is below the limit, range = 6 bytes at view + 0x12, byte
+    // [gctx + 0x121a4] = 1, track(gctx, 1, tex, &range, 0x105).
+    ByteCheck {
+        name: "p11 scene UAV request",
+        rva: 0x0125_9248,
+        expected: &[
+            0x49, 0x8B, 0x3F, 0xE8, 0xC0, 0xC4, 0x1C, 0x04, 0x48, 0x85, 0xC0, 0x74, 0x40, 0x4C, 0x8B, 0x40, 0x08, 0x41, 0x0F, 0xB7,
+            0x48, 0x12, 0xFF, 0xC9, 0x66, 0x3B, 0x0D, 0x51, 0xA8, 0x6E, 0x09, 0x73, 0x2C, 0x0F, 0xB7, 0x48, 0x16, 0x4C, 0x8D, 0x4C,
+            0x24, 0x48, 0xB2, 0x01, 0x66, 0x41, 0x89, 0x49, 0x04, 0x48, 0x89, 0xF9, 0x8B, 0x40, 0x12, 0x41, 0x89, 0x01, 0xC6, 0x87,
+            0xA4, 0x21, 0x01, 0x00, 0x01, 0x66, 0xC7, 0x44, 0x24, 0x20, 0x05, 0x01, 0xE8, 0x6B, 0x3B, 0xB6, 0x03,
+        ],
+    },
 ];
 
 /// Subrender worker-queue scheduling mode (`VICTORYX_SUBRENDER_LPT`):
@@ -3838,17 +3986,94 @@ extern "C" fn on_p11_at_58(this_ptr: usize) -> usize {
         bind_cbv_1();
         bind_cbv_2();
         bind_gi_cbv();
+        if gctx != 0 && P11_EXACT.load(Ordering::Relaxed) {
+            let scene_uav: extern "system" fn() -> usize = std::mem::transmute(base + P11_SCENE_UAV_GETTER);
+            let track: TrackRequest = std::mem::transmute(base + P11_TRACK_REQUEST);
+            let limit = *((base + P11_TEXTURE_LIMIT) as *const u16);
+            p11_track_scene_uav(gctx, scene_uav(), limit, track);
+        }
     }
     base + 0x0125_90B2
 }
 
-/// Called by `vx_p11_at_6d` (`0x12590ba: call 0x369a50`, Marker `0x6d`).
-/// For P11 Part A (`role == 1`), returns Epilog (`0x1259375`).
-extern "C" fn on_p11_at_6d() -> usize {
-    if TLS_P11_ROLE.with(Cell::get) == 1 {
-        return LPT_BASE.load(Ordering::Relaxed) + 0x0125_9375;
+/// Whether the phase 11 split runs with `VICTORYX_SPLIT_FIXES`: set once
+/// `P11_FIX_TARGET_CHECKS` passed and the split went in.
+static P11_EXACT: AtomicBool = AtomicBool::new(false);
+
+/// The title's tracker at 0x4dbce00: (gctx, write, texture, range, code).
+type TrackRequest = extern "system" fn(usize, u8, usize, *const u8, u16);
+
+/// Repeats on Part B the scene colour UAV request the title makes at
+/// 0x1259248, which the split leaves on Part A's list: the sky dispatch at
+/// 0x1185f13 on B writes scene colour without tracking it itself, so B's
+/// list did not know the texture was written as a UAV, and the list fixup
+/// could put the later UAV-to-render-target transition ahead of the sky,
+/// which can then flicker. Same arguments, same skips as the title's.
+///
+/// Ported from skuza-oss/vodka f202b48 (GPL-3.0-or-later; after iPixzl's #3186).
+///
+/// # Safety
+/// `gctx` is B's open context; `view` is null or the live scene UAV view
+/// (its texture at +8, its range at +0x12); `track` has the tracker's ABI.
+unsafe fn p11_track_scene_uav(gctx: usize, view: usize, limit: u16, track: TrackRequest) {
+    if view == 0 {
+        return;
     }
-    0
+    // SAFETY: per the contract, layouts as checked at 0x1259248..0x1259295.
+    unsafe {
+        let texture = ((view + 8) as *const usize).read();
+        if texture == 0 || ((texture + 0x12) as *const u16).read().wrapping_sub(1) >= limit {
+            return;
+        }
+        let mut range = [0u8; 8];
+        std::ptr::copy_nonoverlapping((view + 0x12) as *const u8, range.as_mut_ptr(), 6);
+        ((gctx + 0x121A4) as *mut u8).write(1);
+        track(gctx, 1, texture, range.as_ptr(), 0x105);
+    }
+}
+
+/// What 0x4addf0 (EndRenderTargets) does to a context: its open render
+/// target flag at +0x1237c goes from 1 to 0, any other value stays.
+///
+/// Ported from skuza-oss/vodka 6fe66ca (GPL-3.0-or-later).
+///
+/// # Safety
+/// `gctx` is 0 or a live context covering +0x1237c.
+unsafe fn clear_p11_rt_active_flag(gctx: usize) {
+    if gctx == 0 {
+        return;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let flag = (gctx + 0x1237C) as *mut u8;
+        if flag.read() == 1 {
+            flag.write(0);
+        }
+    }
+}
+
+/// Called by `vx_p11_at_6d` (`0x12590ba: call 0x369a50`, Marker `0x6d`).
+/// For P11 Part A (`role == 1`), returns where A ends. Before the fixes,
+/// that was the epilog (0x1259375), past the title's 0x200f610 cleanup at
+/// 0x1259370 and with A's context left with an open render target. With
+/// `VICTORYX_SPLIT_FIXES`, A ends its render targets as the title would
+/// at the end of B's range and resumes at the cleanup call: the worker's
+/// batch is flushed and its viewport and TLS state cleared, whichever
+/// worker B runs on.
+extern "C" fn on_p11_at_6d() -> usize {
+    if TLS_P11_ROLE.with(Cell::get) != 1 {
+        return 0;
+    }
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    if !P11_EXACT.load(Ordering::Relaxed) {
+        return base + 0x0125_9375;
+    }
+    // SAFETY: P11 Part A's worker, live TLS; its context covers the flag.
+    unsafe {
+        let gctx = *((read_tls_base() + 0x12A8) as *const usize);
+        clear_p11_rt_active_flag(gctx);
+    }
+    base + P11_CLEANUP
 }
 
 /// Called by `vx_light_at_63b4` (`0x15b63b4: call 0x52d22e0`, right before
@@ -4617,19 +4842,26 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
 
         // 5. Phase 11 split (verified and placed whole or not at all).
         if free_ok && want_p11_split {
-            let p11 = verify_byte_checks(base, &P11_TARGET_CHECKS).and_then(|()| {
-                install_sites(
-                    base,
-                    &[
-                        (SITE_P11_58, jump(vx_p11_at_58 as *const () as usize)),
-                        (SITE_P11_6D, jump(vx_p11_at_6d as *const () as usize)),
-                    ],
-                )
-            });
+            // With the fixes, also what they call or copy; a mismatch
+            // leaves phase 11 unsplit.
+            let exact = split_fixes_enabled();
+            let fix_checks: &[ByteCheck] = if exact { &P11_FIX_TARGET_CHECKS } else { &[] };
+            let p11 = verify_byte_checks(base, &P11_TARGET_CHECKS)
+                .and_then(|()| verify_byte_checks(base, fix_checks))
+                .and_then(|()| {
+                    install_sites(
+                        base,
+                        &[
+                            (SITE_P11_58, jump(vx_p11_at_58 as *const () as usize)),
+                            (SITE_P11_6D, jump(vx_p11_at_6d as *const () as usize)),
+                        ],
+                    )
+                });
             match p11 {
                 Ok(()) => {
+                    P11_EXACT.store(exact, Ordering::Release);
                     P11_SPLIT_INSTALLED.store(true, Ordering::Release);
-                    tracing::info!("phase=11 split: installed (Part A=0x58..0x6c, Part B=0x6d..0x6f)");
+                    tracing::info!("phase=11 split: installed (Part A=0x58..0x6c, Part B=0x6d..0x6f, fixes={exact})");
                 }
                 Err(e) => tracing::warn!("phase=11 split: not placed, falling back to unsplit: {e}"),
             }

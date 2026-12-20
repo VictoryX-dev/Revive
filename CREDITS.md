@@ -175,6 +175,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - The split lighting's Part A2 resuming with Part A1's own `dil` predicate, a worker starting
     the producer part before a part that waits for it, and a part's wait left out of its
     scheduling weight (6fe66ca, f202b48), as `VICTORYX_SPLIT_FIXES`.
+  - The phase 11 split's Part A ending its render targets and running the title's cleanup
+    call, and Part B repeating the scene colour UAV request (6fe66ca, f202b48; VODKA credits
+    the latter to iPixzl's #3186), under the same switch.
 
 ## Fixes from larp-more-better
 
