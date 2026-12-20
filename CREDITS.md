@@ -143,6 +143,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     (`VICTORYX_PLACE_AT_RESET`).
   - Mesh shaders of console 32-lane waves declaring `WaveSize(32)` on RDNA 4
     (`VICTORYX_MESH_WAVE32`).
+  - The pause between title wait polls held as low as jaxe's flat 1 µs cadence, as a switch
+    (`VICTORYX_WAIT_POLL_MAX_US`).
 
 ## Projects larp builds on (as larp credits them)
 
