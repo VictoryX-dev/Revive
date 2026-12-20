@@ -56,6 +56,18 @@ pub(crate) fn budget_zero_at_close() -> bool {
     read_once(&ON, "VICTORYX_BUDGET_ZERO_AT_CLOSE", false)
 }
 
+/// `VICTORYX_CARD_CLOCK_OWN_FENCES`: the card's clock (the busy share of
+/// the frame line and the HUD) sends a signal of its own on a queue's clock
+/// fence behind every send, as it always did. `0`: a send that signals a
+/// fence right behind its lists (every submission does) is watched by that
+/// signal instead (`crate::host` `ClockMark`), one `Signal` call less on
+/// the submitting thread each. On by default until the busy share is
+/// checked against the old way on a play.
+pub(crate) fn card_clock_own_fences() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    read_once(&ON, "VICTORYX_CARD_CLOCK_OWN_FENCES", true)
+}
+
 /// Whether a list may start on a budget the end of its last run zeroed: only
 /// when zeroing at close is on and that run was submitted with the zero
 /// recorded. Otherwise the list zeroes the budget itself before its first

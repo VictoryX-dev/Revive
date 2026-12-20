@@ -178,6 +178,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - A tag of the hash in each place of the placed views' shape index, so a search passes over
     other shapes without reading them, and two shapes per set in a thread's own list of
     shape numbers (8d16ed3).
+  - The card's clock watching the fence a submission signals behind its lists instead of a
+    signal of its own per send, as a switch (`VICTORYX_CARD_CLOCK_OWN_FENCES=0`) (294efd7
+    `ClockMark`).
 
 ## Fixes from larp-more-better
 

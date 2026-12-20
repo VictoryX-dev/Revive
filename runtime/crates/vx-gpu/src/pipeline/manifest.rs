@@ -223,6 +223,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // batch B10: submission and list CPU switches (`submitcpu`), read at
     // record and submit time; no pipeline description sees them.
     "VICTORYX_BUDGET_ZERO_AT_CLOSE",
+    "VICTORYX_CARD_CLOCK_OWN_FENCES",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
