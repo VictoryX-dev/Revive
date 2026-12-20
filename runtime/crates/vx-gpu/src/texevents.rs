@@ -3674,17 +3674,18 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return };
     add(UNMAPS_WRITTEN, 1);
     let address = memory as u64;
-    let found = if crate::resource::addressed(resource) {
-        crate::resource::textures_at(address)
+    let upload = |found| feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0);
+    let uploaded = if crate::resource::addressed(resource) {
+        crate::resource::with_textures_at(address, upload)
     } else {
-        vec![crate::resource::AtAddress {
+        upload(vec![crate::resource::AtAddress {
             resource,
             placed: false,
             desc,
             host: crate::resource::host_copy_made(resource),
-        }]
+        }])
     };
-    if feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0) == 0 {
+    if uploaded == 0 {
         add(UNMAP_NO_HOST, 1);
     }
 }
@@ -4085,25 +4086,26 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
 
 /// One plane of [`video_written`], at window-B `address` (window-A `at`).
 fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
-    let found = crate::resource::textures_at(address);
-    if found.is_empty() {
-        add(VIDEO_NO_TEXTURE, 1);
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Relaxed) < 16 {
-            tracing::warn!(
-                window_b = format_args!("{address:#x}"),
-                window_a = format_args!("{at:#x}"),
-                plane,
-                set,
-                object_at_window_a = !crate::resource::textures_at(at as u64).is_empty(),
-                "texture events: a video plane written back with no texture the title fills at its address"
-            );
+    crate::resource::with_textures_at(address, |found| {
+        if found.is_empty() {
+            add(VIDEO_NO_TEXTURE, 1);
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Relaxed) < 16 {
+                tracing::warn!(
+                    window_b = format_args!("{address:#x}"),
+                    window_a = format_args!("{at:#x}"),
+                    plane,
+                    set,
+                    object_at_window_a = crate::resource::with_textures_at(at as u64, |found| !found.is_empty()),
+                    "texture events: a video plane written back with no texture the title fills at its address"
+                );
+            }
+            return;
         }
-        return;
-    }
-    if feed(address, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0) > 0 {
-        add(VIDEO_PLANES, 1);
-    }
+        if feed(address, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0) > 0 {
+            add(VIDEO_PLANES, 1);
+        }
+    });
 }
 
 /// Whether `resource`'s host copy gets its contents at the title's events

@@ -355,6 +355,7 @@ pub(crate) extern "system" fn wait(
         // The title's frame as it begins one: the origin event's new token.
         vx_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
+        crate::resource::reap_evicted_held_tick();
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {
