@@ -190,6 +190,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     (`poolfull.rs`), as `VICTORYX_POOL_EMPTY_SOFT`.
   - A composite entity's child with a null vtable skipped instead of called (`crashguard.rs`),
     as `VICTORYX_CHILD_GUARD`.
+  - The stochastic reflections' destroy freeing an object both tile lists name once, the
+    destroy guard alone of `rtultra.rs`, as `VICTORYX_SR_DESTROY_GUARD`.
 
 ## Pipeline workers from VIctory Bogdy
 

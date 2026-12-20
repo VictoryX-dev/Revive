@@ -1,5 +1,6 @@
 //! Guards in the title's code against objects the PC's memory no longer
-//! holds as the console's would (`VICTORYX_CHILD_GUARD`).
+//! holds as the console's would (`VICTORYX_CHILD_GUARD`), and against an
+//! object the title frees twice (`VICTORYX_SR_DESTROY_GUARD`, [`install_sr_destroy`]).
 //!
 //! A composite entity (children in an array at +0x170, their count at
 //! +0x16C) passes its state on to each child with a virtual call
@@ -15,7 +16,8 @@
 //! is written; another build places nothing.
 //!
 //! Ported from larp-more-better/larp-more-better 2f3d9c9
-//! (`crates/larp-hle/src/crashguard.rs`, GPL-3.0-or-later).
+//! (`crates/larp-hle/src/crashguard.rs`, and of `crates/larp-hle/src/rtultra.rs`
+//! its destroy guard alone; GPL-3.0-or-later).
 
 /// The one build whose bytes these are.
 const KNOWN_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -92,6 +94,90 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The stochastic reflections' destroy (`sr_destroy`, title+0x358_D170):
+/// for each of three slots it frees the reflection tiles' buffer of list A
+/// (title+0x876_E640) and of list B (+0x876_E680) with the buffer free, and
+/// their views (+0x876_E660, +0x876_E6A0) with the view free, then clears
+/// the four. When a setting change or a reset left list A naming the very
+/// same object as list B (seen with global illumination at Ultra), the
+/// second free is of freed memory, and the title crashes there or later.
+const SR_DESTROY: usize = 0x0358_D170;
+/// Its first instructions: six pushes and `sub rsp, 28h`.
+const SR_DESTROY_ENTRY: [u8; 16] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28,
+];
+/// The pairs of lists (A, B) whose slots are freed alike, three slots of a
+/// pointer each.
+const TILE_LISTS: [(usize, usize); 2] = [(0x0876_E640, 0x0876_E680), (0x0876_E660, 0x0876_E6A0)];
+const SLOTS: usize = 3;
+
+static SR_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SR_CLEARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Clears every slot of list A that names the same object as list B's,
+/// so that object is freed once (by B); `A` and `B` are read and written
+/// through `slot` (list, index). Returns how many were cleared.
+fn clear_aliases(mut slot: impl FnMut(usize, usize, Option<u64>) -> u64) -> u32 {
+    let mut cleared = 0;
+    for (a, b) in TILE_LISTS {
+        for k in 0..SLOTS {
+            let first = slot(a, k, None);
+            if first != 0 && first == slot(b, k, None) {
+                slot(a, k, Some(0));
+                cleared += 1;
+            }
+        }
+    }
+    cleared
+}
+
+/// At the destroy's entry, on the thread that runs it.
+unsafe extern "C" fn sr_destroying(_: *mut vx_loader::callhook::Regs) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let base = SR_BASE.load(Relaxed);
+    let cleared = clear_aliases(|list, k, write| {
+        let at = (base + list + k * 8) as *mut u64;
+        // SAFETY: globals of the retail image's data, the destroy's own,
+        // read and written on the thread about to free what they name.
+        unsafe {
+            match write {
+                Some(value) => {
+                    at.write_volatile(value);
+                    value
+                }
+                None => at.read_volatile(),
+            }
+        }
+    });
+    if cleared > 0 && SR_CLEARED.fetch_add(1, Relaxed) < 4 {
+        tracing::info!(cleared, "subrender destroy guard: a reflection tile object named twice is freed once");
+    }
+}
+
+/// Places the subrender destroy guard (`VICTORYX_SR_DESTROY_GUARD`, on
+/// unless `0`).
+///
+/// # Safety
+/// `base` is the mapped title image of the build `blake3_hex` names, and no
+/// title thread runs yet.
+pub unsafe fn install_sr_destroy(blake3_hex: &str, base: usize) {
+    if !on(std::env::var("VICTORYX_SR_DESTROY_GUARD").ok().as_deref()) {
+        tracing::info!("subrender destroy guard: off (VICTORYX_SR_DESTROY_GUARD=0)");
+        return;
+    }
+    if !blake3_hex.eq_ignore_ascii_case(KNOWN_BLAKE3) {
+        tracing::debug!("subrender destroy guard: none for this build");
+        return;
+    }
+    SR_BASE.store(base, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: the caller's; `hook_entry` compares the entry's bytes (whole,
+    // position-independent instructions no branch enters) first.
+    match unsafe { vx_loader::callhook::hook_entry(base + SR_DESTROY, &SR_DESTROY_ENTRY, sr_destroying) } {
+        Ok(()) => tracing::info!("subrender destroy guard: an object both reflection tile lists name is freed once"),
+        Err(e) => tracing::warn!("subrender destroy guard: not placed ({e})"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,6 +204,40 @@ mod tests {
         assert_eq!(ASK_STUB[6..11], ASK_OLD);
         assert_eq!(PASS_ON_STUB.last(), Some(&0xC3));
         assert_eq!(ASK_STUB.last(), Some(&0xC3));
+    }
+
+    /// Only a slot of list A equal to list B's and not null is cleared;
+    /// list B, which frees it, is never touched.
+    #[test]
+    fn only_aliased_slots_of_list_a_are_cleared() {
+        let mut lists = std::collections::HashMap::new();
+        for (i, (a, b)) in TILE_LISTS.into_iter().enumerate() {
+            let i = i as u64 * 0x100;
+            lists.insert(a, [0x1000 + i, 0, 0x3000 + i]);
+            lists.insert(b, [0x1000 + i, 0, 0x3333 + i]);
+        }
+        let before = lists.clone();
+        let cleared = clear_aliases(|list, k, write| {
+            let slot = &mut lists.get_mut(&list).expect("a list of the table")[k];
+            if let Some(value) = write {
+                *slot = value;
+            }
+            *slot
+        });
+        assert_eq!(cleared, 2, "slot 0 of each pair; slot 1 is null in both, slot 2 differs");
+        for (a, b) in TILE_LISTS {
+            assert_eq!(lists[&a], [0, 0, before[&a][2]]);
+            assert_eq!(lists[&b], before[&b]);
+        }
+    }
+
+    /// The pairs are the ones the destroy frees alike: the buffers' lists
+    /// and the views' lists, each B 0x40 past its A.
+    #[test]
+    fn the_pairs_are_buffers_with_buffers_and_views_with_views() {
+        assert_eq!(TILE_LISTS.map(|(a, b)| b - a), [0x40, 0x40]);
+        assert_eq!(TILE_LISTS[1].0 - TILE_LISTS[0].0, 0x20);
+        assert!(SLOTS * 8 <= 0x20);
     }
 
     /// The two stubs, run behind a call as the title's sites make them: a
