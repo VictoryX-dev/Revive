@@ -220,6 +220,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // counted. Read at record time and reaches no pipeline description, so an
     // A/B of it keeps the warm manifest.
     "VICTORYX_VIEW_AGE",
+    // batch B7
+    // Which count the buffer memos of the bind path stand under; read at
+    // record time, reaches no pipeline description.
+    "VICTORYX_BUFFER_SEQ_ISOLATE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

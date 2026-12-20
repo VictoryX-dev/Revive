@@ -24,8 +24,9 @@
 //! - with `crate::texevents` or `crate::formatviews` on, the texture a
 //!   placed texture's view shows changes: its entry is made, replaced or
 //!   removed at the title's events, or a texture object comes to lie or
-//!   lies no more at its address ([`changed`] of the address, by
-//!   `crate::texevents` and `crate::resource`).
+//!   lies no more at its address ([`placed_texture_changed`] of the
+//!   address, [`placed_mip_changed`] of a mip handle, by `crate::texevents`
+//!   and `crate::resource`).
 //!
 //! Each is told at its event, and the views it meets answer no more from
 //! then on: a bind finds none and makes the view again, in another slot
@@ -598,6 +599,17 @@ impl Drop for Live {
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
+/// The changes of host copies of buffers alone ([`changed`]), not of
+/// placed textures or mip handles: what the answers that only ever hold
+/// buffer copies stand under with `VICTORYX_BUFFER_SEQ_ISOLATE=1`
+/// ([`buffer_seq`]). Every texture event and mip exchange moves [`SEQ`],
+/// and a move of `SEQ` empties every recording thread's buffer memo and
+/// its constant caches (`crate::draw`), though no buffer copy changed:
+/// streaming bursts (aim zoom, area changes) cost all of them at once.
+/// Ported from skuza-oss/vodka 8df4d24 (GPL-3.0-or-later), which adapted
+/// it from recompdev/tequila 49973e7 and larp-more-better v0.6.1 B7.
+static BUFFER_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// The host copy that answers for addresses in `[start, end)` may be
 /// another from now on (`crate::shadow`): the staged buffer views there
 /// answer no more and are made again at their next use, and the answers
@@ -605,6 +617,39 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
+    invalidate(start, end, true);
+}
+
+/// What `crate::resource::object_at` or the texture registry
+/// (`crate::texevents`) answers for the placed texture at `address` may be
+/// another from now on; no buffer's host copy changed. The staged views
+/// there answer no more, as with [`changed`], but the buffer answers keep
+/// ([`buffer_seq`]).
+pub(crate) fn placed_texture_changed(address: u64) {
+    invalidate(address, address.saturating_add(1), false);
+}
+
+/// The texture a mip handle shows (`crate::texevents`' handle entry) is
+/// another from now on: as [`placed_texture_changed`].
+pub(crate) fn placed_mip_changed(handle: u64) {
+    placed_texture_changed(handle);
+}
+
+/// Moves the counts for one change: the buffer count first (a bind that
+/// reads the new shared count reads the new buffer count too), only for a
+/// change of a buffer's copy (`buffer`); the shared count, whose new value
+/// is returned, always.
+fn count_change(seq: &AtomicU64, buffers: &AtomicU64, buffer: bool) -> u64 {
+    if buffer {
+        buffers.fetch_add(1, SeqCst);
+    }
+    seq.fetch_add(1, SeqCst) + 1
+}
+
+/// The counts and the log moved for a change of `[start, end)`, then the
+/// views it meets cleared; `buffer`: a buffer's host copy changed, not
+/// only a texture's.
+fn invalidate(start: u64, end: u64, buffer: bool) {
     if end <= start {
         return;
     }
@@ -612,7 +657,7 @@ pub(crate) fn changed(start: u64, end: u64) {
         let mut log = CHANGES.lock();
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
-        let seq = SEQ.fetch_add(1, SeqCst) + 1;
+        let seq = count_change(&SEQ, &BUFFER_SEQ, buffer);
         if log.len() == LOG {
             log.pop_front();
         }
@@ -711,11 +756,44 @@ pub(crate) fn moved() -> u64 {
     MOVED.load(Acquire)
 }
 
-/// The count of changes told ([`changed`]): an answer of `crate::shadow`'s
-/// `find` taken while it was this count is what `find` gives while it still
-/// is.
+/// The count of changes told ([`changed`], [`placed_texture_changed`]): an
+/// answer of `crate::shadow`'s `find` taken while it was this count is what
+/// `find` gives while it still is. The count [`changes_in`] and
+/// [`met_since`] take.
 pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
+}
+
+/// What an answer holding only buffer copies (`crate::draw`'s memo, its
+/// constant-view caches, its vertex and index buffers) stands under:
+/// [`seq`], or with `VICTORYX_BUFFER_SEQ_ISOLATE=1` the count of buffer
+/// changes alone ([`BUFFER_SEQ`]), which texture events leave. Not a count
+/// [`changes_in`] or [`met_since`] take.
+#[inline]
+pub(crate) fn buffer_seq() -> u64 {
+    buffer_count(buffer_seq_isolated(), &SEQ, &BUFFER_SEQ)
+}
+
+/// [`buffer_seq`] of the counts given.
+#[inline]
+fn buffer_count(isolated: bool, seq: &AtomicU64, buffers: &AtomicU64) -> u64 {
+    if isolated { buffers.load(SeqCst) } else { seq.load(SeqCst) }
+}
+
+/// `VICTORYX_BUFFER_SEQ_ISOLATE` (default off: today's [`seq`] for every
+/// answer). Read once.
+fn buffer_seq_isolated() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on("VICTORYX_BUFFER_SEQ_ISOLATE");
+        if on {
+            tracing::info!(
+                "descriptor: VICTORYX_BUFFER_SEQ_ISOLATE=1, buffer memos stand under buffer changes alone \
+                 (texture events no longer empty them)"
+            );
+        }
+        on
+    })
 }
 
 /// The changes told with counts in `(after, upto]` as (start, end); `None`
@@ -2700,6 +2778,47 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Ported from skuza-oss/vodka 8df4d24 (GPL-3.0-or-later),
+    // `buffer_seq_ignores_texture_changes` and the rollback test, on counts
+    // of the test's own (the process's are moved by other tests at once).
+    #[test]
+    fn texture_changes_leave_the_buffer_count() {
+        let (seq, buffers) = (AtomicU64::new(7), AtomicU64::new(3));
+        assert_eq!(count_change(&seq, &buffers, false), 8);
+        assert_eq!(count_change(&seq, &buffers, false), 9);
+        assert_eq!(buffers.load(SeqCst), 3);
+        assert_eq!(buffer_count(true, &seq, &buffers), 3);
+        // Even a one-byte change can replace a buffer's copy.
+        assert_eq!(count_change(&seq, &buffers, true), 10);
+        assert_eq!(buffer_count(true, &seq, &buffers), 4);
+    }
+
+    #[test]
+    fn buffer_count_off_is_the_shared_count() {
+        let (seq, buffers) = (AtomicU64::new(0), AtomicU64::new(0));
+        count_change(&seq, &buffers, false);
+        assert_eq!(buffer_count(false, &seq, &buffers), 1);
+        count_change(&seq, &buffers, true);
+        assert_eq!(buffer_count(false, &seq, &buffers), 2);
+        assert_eq!(buffer_count(false, &seq, &buffers), seq.load(SeqCst));
+    }
+
+    #[test]
+    fn texture_changes_stay_in_the_shared_log() {
+        // Addresses no other test tells.
+        let at = 0x0DEA_D000_0000u64;
+        let stamp = seq();
+        placed_texture_changed(at);
+        assert!(seq() > stamp);
+        assert!(met_since(stamp, (at, at + 1)));
+        assert!(!met_since(stamp, (at + 0x100, at + 0x200)));
+        let handle = crate::mips::HANDLE | 0x0BAD_0042;
+        let stamp = seq();
+        placed_mip_changed(handle);
+        assert!(met_since(stamp, (handle, handle + 1)));
+        assert!(changes_in(stamp, seq()).is_some_and(|c| c.contains(&(handle, handle + 1))));
+    }
 
     fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
         Arc::new(Kept {

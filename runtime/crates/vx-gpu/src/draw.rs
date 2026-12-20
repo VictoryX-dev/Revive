@@ -703,11 +703,11 @@ pub(crate) struct State {
     /// Per-(list_id, texture_writes) read-only `SHADER_READ` texture deduplication
     /// and batching cache (`HostList::uses_shader_read_batch`).
     tex_reads: TexReadCache,
-    /// `(HostList::id, refresh_epoch, indirect_epoch, stage::seq)` for which `cbv_gpu_cache` holds
+    /// `(HostList::id, refresh_epoch, indirect_epoch, stage::buffer_seq)` for which `cbv_gpu_cache` holds
     /// resolved 256-byte-aligned GPU VAs for promoted static table CBVs.
     cbv_cache_key: (u64, u64, u64, u64),
     cbv_gpu_cache: crate::host::FastMap<(u64, u32), u64>,
-    /// `(HostList::id, refresh_epoch, stage::seq, objects_emptied)` for which
+    /// `(HostList::id, refresh_epoch, stage::buffer_seq, objects_emptied)` for which
     /// `srv_gpu_cache` holds resolved 16-byte-aligned `(gpu_va, bias)` pairs for
     /// promoted static constant-offset table buffer SRVs keyed by `(i, generation, max_bytes)`.
     srv_cache_key: (u64, u64, u64, u64),
@@ -715,7 +715,7 @@ pub(crate) struct State {
     /// Per-list cache of CPU-padded scratch GPU VAs for truncated fed-heap
     /// promoted SRVs keyed by `(title_addr, view_len, max_bytes)`.
     fed_srv_pad_cache: crate::host::FastMap<(u64, u32, u32), u64>,
-    /// `(HostList::id, refresh_epoch, indirect_epoch, stage::seq, objects_emptied)`
+    /// `(HostList::id, refresh_epoch, indirect_epoch, stage::buffer_seq, objects_emptied)`
     /// scoping `srv_pad_gpu_cache` and `fed_pad_gpu_cache`. Invalidated whenever
     /// any barrier, dispatch, copy, clear, or UAV-writing draw runs on the list,
     /// so consecutive draws inside the same render pass reuse the GPU-padded
@@ -1347,8 +1347,10 @@ const MEMO_SLOTS: usize = 64;
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
 /// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
-/// (`crate::descriptor::stage::seq`: every change of what `find` answers
-/// for an address is told, `crate::shadow`), in the frame it was given in.
+/// (`crate::descriptor::stage::buffer_seq`: every change of what `find`
+/// answers for an address is told, `crate::shadow`; with
+/// `VICTORYX_BUFFER_SEQ_ISOLATE=1` texture events are not counted there, as
+/// they change no buffer copy), in the frame it was given in.
 /// Emptied when the count moves or the frame changes (at the next ask), and
 /// when the list's tables are done or its state cleared: it holds copies no
 /// longer than the list's own refreshes do, and never keeps a window of
@@ -1388,7 +1390,7 @@ impl Memo {
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_FED, 1);
-                let stamp = crate::descriptor::stage::seq();
+                let stamp = crate::descriptor::stage::buffer_seq();
                 let fresh = crate::shadow::find(address, len);
                 resolved_check::compare(
                     asker.words(),
@@ -1404,7 +1406,7 @@ impl Memo {
             return Some(fed);
         }
         // Before the find: a change it does not see moves the count after.
-        let seq = crate::descriptor::stage::seq();
+        let seq = crate::descriptor::stage::buffer_seq();
         let frame = crate::frame::current();
         if seq != self.seq || frame != self.frame {
             self.clear();
@@ -1493,7 +1495,13 @@ mod resolved_check {
         // kept answer may be one a change on another thread replaced
         // meanwhile. None: a change of the answer was not told (the
         // premise of the kept answers).
-        let now = crate::descriptor::stage::seq();
+        // (A memo's stamp is of the buffer count, a staged view's of the
+        // shared one, which the log takes.)
+        let now = if range.is_some() {
+            crate::descriptor::stage::seq()
+        } else {
+            crate::descriptor::stage::buffer_seq()
+        };
         let told = match range {
             Some(range) => crate::descriptor::stage::met_since(stamp, range),
             None => now != stamp,
@@ -4516,7 +4524,8 @@ impl State {
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
-        let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
+        // (Vertex and index buffers read buffer copies alone.)
+        let at = (list.refresh_key(), crate::descriptor::stage::buffer_seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);
@@ -4783,15 +4792,20 @@ impl State {
         let hoisted_epochs = if any_lists || any_promoted_srvs || any_promoted_views || any_promoted_cbvs {
             let refresh_key = list.refresh_key();
             let indirect_epoch = list.indirect_epoch();
+            // The stage cache and the table views' slots below may hold
+            // texture views: the shared count. The constant and buffer-view
+            // caches hold buffer copies alone: the buffer count (ported from
+            // skuza-oss/vodka 8df4d24, GPL-3.0-or-later).
             let stage_seq = crate::descriptor::stage::seq();
+            let buffer_seq = crate::descriptor::stage::buffer_seq();
             self.seen.refreshes_now(list);
             self.seen.textures_now(list);
             self.seen.objects_now();
             if any_promoted_srvs {
-                self.prepare_srv_cache(refresh_key, indirect_epoch, stage_seq);
+                self.prepare_srv_cache(refresh_key, indirect_epoch, buffer_seq);
             }
             if any_promoted_cbvs || any_promoted_srvs {
-                self.prepare_cbv_cache(refresh_key, indirect_epoch, stage_seq);
+                self.prepare_cbv_cache(refresh_key, indirect_epoch, buffer_seq);
             }
             Some((refresh_key, indirect_epoch, stage_seq))
         } else {
@@ -7350,7 +7364,7 @@ impl State {
                     return Ok(zeros());
                 }
                 if u64::from(size) >= need {
-                    self.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::seq());
+                    self.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::buffer_seq());
                     inc_promoted_srv(7);
                     return Ok((self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, steady_out)?, 0));
                 }
@@ -12042,7 +12056,7 @@ mod root_view_and_clamp_tests {
         let handle = slot.as_mut_ptr() as u64;
         crate::descriptor::create_cbv(std::ptr::null_mut(), &[address as u32, (address >> 32) as u32, 16, 0], handle);
         state.set_table(false, 0, handle);
-        state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::seq());
+        state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::buffer_seq());
         let first = state.promoted_cbv_gpu(&list, false, 0, 0).unwrap();
         assert_ne!(first, 0);
         assert_eq!(state.cbv_gpu_cache.get(&(address, 16)), Some(&first));
@@ -12055,7 +12069,7 @@ mod root_view_and_clamp_tests {
         assert_eq!(promoted_mirror_source(&list, address, 16), PromotedSource::Cpu);
         shadow.gpu_writes(&list, address + 12, 4);
         list.bump_indirect_epoch();
-        state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::seq());
+        state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::buffer_seq());
         assert_eq!(promoted_mirror_source(&list, address, 16), PromotedSource::Card);
         assert_ne!(state.promoted_cbv_gpu(&list, false, 0, 0).unwrap(), first);
         assert!(!state.cbv_gpu_cache.contains_key(&(address, 16)));

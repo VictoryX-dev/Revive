@@ -170,6 +170,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Level 0 of a CPU-readable streamed texture detiled once per slice, for the title's CPU
     image and the upload alike (3377e4e); VODKA adapted it from EmanuelErnesto's
     larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
+  - A count of buffer copy changes apart from texture events, which the bind path's buffer
+    memos stand under, as a switch (`VICTORYX_BUFFER_SEQ_ISOLATE`) (8df4d24; VODKA adapted
+    it from recompdev/tequila 49973e7 and larp-more-better v0.6.1).
 
 ## Fixes from larp-more-better
 

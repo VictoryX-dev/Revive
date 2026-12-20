@@ -250,6 +250,7 @@ The metrics are the layer's own counts, nothing is added to a frame's work: the 
 | `VICTORYX_PAGER_WARM_MB` | `<MiB>`, `0` | hardware-scaled | Configures the warm geometry/resource pool and async mip detile workers (`VICTORYX_ASYNC_LOADED_DETILE=0` disables). |
 | `VICTORYX_ECOQOS` | `0`, `1` | `0` (off — EcoQoS opted out) | `1` keeps Windows EcoQoS power throttling active while retaining high-resolution mixer timer opt-out; `VICTORYX_DENORMALS=keep` disables MXCSR FTZ/DAZ on audio workers; `VICTORYX_XMA_MMCSS=0` disables `"Pro Audio"` MMCSS (`VICTORYX_XMA_PRIORITY=<-2..2>`). |
 | `VICTORYX_ZERO_GS_RECT` | `0`, `1` | `1` (on) | Replaces eligible rectangle geometry-shader expansions with zero-GS vertex expansion on tiled lighting passes. |
+| `VICTORYX_BUFFER_SEQ_ISOLATE` | `0`, `1` | `0` (off) | The bind path's answers that hold buffer copies only (each list's memo of host copies, its constant-view and buffer-view caches, its vertex and index buffers) are kept until a buffer's host copy changes, not until any texture event or mip exchange, which changes no buffer. Off, every texture event empties them on every recording thread, as before. Staged views and the caches of texture views are unchanged. Meant for an A/B on area changes and aim zoom. Ported from VODKA (8df4d24). |
 
 ### Measurement
 | Variable | Values | Default | Description |

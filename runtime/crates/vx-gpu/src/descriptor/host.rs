@@ -4232,7 +4232,8 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
     if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
         return Some(fed.clone());
     }
-    let seq_before = crate::descriptor::stage::seq();
+    // (Buffer copies alone: the buffer count, `stage::buffer_seq`.)
+    let seq_before = crate::descriptor::stage::buffer_seq();
     let frame_before = crate::frame::current();
     COPY_MEMO.with(|m| {
         m.borrow_mut().get_or_insert_with(
@@ -4241,7 +4242,7 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
             frame_before,
             address,
             len,
-            crate::descriptor::stage::seq,
+            crate::descriptor::stage::buffer_seq,
             crate::frame::current,
             |shadow| shadow.used_again(),
             crate::shadow::find,
