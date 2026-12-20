@@ -322,3 +322,255 @@ pub(crate) fn report(frames: f64) {
         None => tracing::debug!("  root view sizes past the end of our copy of the buffer: none"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::MutexGuard;
+
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn locked() -> MutexGuard<'static, ()> {
+        let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        HOOKED.store(false, Relaxed);
+        SET.with(|set| {
+            for kind in set {
+                kind.set((0, 0, 0));
+            }
+        });
+        #[cfg(feature = "diagnostics")]
+        {
+            *SIZES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            LEARNED.store(0, Relaxed);
+            UNCONSUMED.store(0, Relaxed);
+            *TALLY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        g
+    }
+
+    fn set_slot(compute: bool) -> (u64, u64, u64) {
+        SET.with(|set| set[usize::from(compute)].get())
+    }
+
+    #[test]
+    fn learned_ignores_zero_and_keeps_one_pending_per_kind() {
+        let _g = locked();
+        learned(false, 0, 64);
+        assert_eq!(set_slot(false), (0, 0, 0));
+        assert_eq!(set_slot(true), (0, 0, 0));
+        #[cfg(feature = "diagnostics")]
+        {
+            assert_eq!(LEARNED.load(Relaxed), 0);
+            assert!(SIZES.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        }
+
+        let frame = crate::frame::current();
+        learned(false, 0x1000, 64);
+        assert_eq!(set_slot(false), (0x1000, 64, frame));
+        assert_eq!(set_slot(true), (0, 0, 0));
+        learned(true, 0x2000, 128);
+        assert_eq!(set_slot(true), (0x2000, 128, frame));
+        assert_eq!(set_slot(false), (0x1000, 64, frame));
+
+        learned(false, 0x3000, 32);
+        assert_eq!(set_slot(false), (0x3000, 32, frame));
+        assert_eq!(set_slot(true), (0x2000, 128, frame));
+        #[cfg(feature = "diagnostics")]
+        {
+            assert_eq!(LEARNED.load(Relaxed), 3);
+            assert_eq!(UNCONSUMED.load(Relaxed), 1);
+            let sizes = SIZES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .expect("sizes map");
+            assert_eq!(sizes.len(), 3);
+            assert_eq!(sizes.get(&0x1000), Some(&64));
+            assert_eq!(sizes.get(&0x2000), Some(&128));
+            assert_eq!(sizes.get(&0x3000), Some(&32));
+        }
+    }
+
+    #[test]
+    fn bound_requires_hooks_matching_kind_address_and_a_positive_size() {
+        let _g = locked();
+        let frame = crate::frame::current();
+        SET.with(|set| {
+            set[0].set((0x1000, 256, frame));
+            set[1].set((0, 0, 0));
+        });
+
+        assert_eq!(bound(false, false, 0, 0x1000), None, "not hooked");
+        assert_eq!(set_slot(false), (0x1000, 256, frame));
+        hooked();
+
+        assert_eq!(bound(true, false, 0, 0x1000), None, "another kind");
+        assert_eq!(set_slot(false), (0x1000, 256, frame));
+        assert_eq!(bound(false, true, 0, 0x1000), None, "a UAV takes no size");
+        assert_eq!(set_slot(false), (0x1000, 256, frame));
+        assert_eq!(bound(false, false, 0, 0), None, "address zero");
+        assert_eq!(set_slot(false), (0x1000, 256, frame));
+        assert_eq!(bound(false, false, 0, 0x9999), None, "another address");
+        assert_eq!(set_slot(false), (0x1000, 256, frame));
+
+        assert_eq!(bound(false, false, 5, 0x1000), Some(256));
+        assert_eq!(set_slot(false), (0, 0, 0));
+        assert_eq!(bound(false, false, 5, 0x1000), None, "used up by one bind");
+
+        SET.with(|set| set[1].set((0x5000, 0, frame)));
+        assert_eq!(
+            bound(true, false, 2, 0x5000),
+            None,
+            "a zero size is no size"
+        );
+        assert_eq!(set_slot(true), (0, 0, 0), "the entry is still taken");
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn bound_tallies_null_sized_and_unknown_binds_by_kind_and_slot() {
+        let _g = locked();
+        hooked();
+        let frame = crate::frame::current();
+        SET.with(|set| {
+            set[0].set((0x2000, 512, frame));
+            set[1].set((0, 0, 0));
+        });
+        {
+            let mut sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
+            let sizes = sizes.get_or_insert_with(HashMap::new);
+            sizes.insert(0x2000, 512);
+            sizes.insert(0x3000, 128);
+        }
+
+        assert_eq!(bound(false, false, 7, 0), None);
+        assert_eq!(bound(false, false, 7, 0x2000), Some(512));
+        assert_eq!(
+            bound(false, false, 7, 0x3000),
+            None,
+            "unknown but the address was seen"
+        );
+        assert_eq!(
+            bound(false, false, 7, 0x9999),
+            None,
+            "unknown and never seen"
+        );
+        assert_eq!(bound(false, true, 7, 0x3000), None, "a UAV is never sized");
+
+        let tg = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+        let tally = tg.as_ref().expect("tally");
+        let srv = tally
+            .binds
+            .get(&(false, false, 7))
+            .expect("graphics SRV slot 7");
+        assert_eq!(
+            (srv.sized, srv.unknown, srv.by_address, srv.null),
+            (1, 2, 1, 1)
+        );
+        let uav = tally
+            .binds
+            .get(&(false, true, 7))
+            .expect("graphics UAV slot 7");
+        assert_eq!(
+            (uav.sized, uav.unknown, uav.by_address, uav.null),
+            (0, 1, 1, 0)
+        );
+        assert_eq!(tally.binds.len(), 2);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn used_aggregates_sizes_unknowns_and_the_furthest_past_the_end() {
+        let _g = locked();
+        used(false, 0x100, 0, 50, 80);
+        assert!(
+            TALLY.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            "nothing while not hooked"
+        );
+        hooked();
+
+        used(false, 0x100, 0, 50, 80);
+        used(false, 0x200, 64, 60, 100);
+        used(false, 0x300, 128, 70, 160);
+        used(false, 0x400, 256, 80, 64);
+        used(false, 0x500, 128, 90, 64);
+        used(false, 0x600, 512, 100, 128);
+        used(true, 0xa00, 0, 10, 10);
+
+        let mut tg = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+        let tally = tg.as_ref().expect("tally");
+        let srv = &tally.uses[0];
+        assert_eq!(
+            (
+                srv.sized,
+                srv.unknown,
+                srv.engine,
+                srv.taken,
+                srv.smallest,
+                srv.largest,
+                srv.unknown_taken
+            ),
+            (5, 1, 1088, 400, 64, 512, 50)
+        );
+        assert_eq!(tally.past, 3);
+        assert_eq!(tally.worst, Some((0x600, 512, 128)));
+        let uav = &tally.uses[1];
+        assert_eq!(
+            (uav.sized, uav.unknown, uav.taken, uav.unknown_taken),
+            (0, 1, 0, 10)
+        );
+
+        tg.as_mut().expect("tally").worst = None;
+        drop(tg);
+        used(false, 0x700, 256, 0, 256);
+        let tg = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+        let tally = tg.as_ref().expect("tally");
+        assert_eq!(
+            tally.past, 3,
+            "a size fitting the bytes left is not past the end"
+        );
+        assert_eq!(tally.worst, None);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn taken_exact_accumulates_and_report_takes_the_tally_only_when_hooked() {
+        let _g = locked();
+        taken_exact(3, 1000, 200, 50);
+        report(2.0);
+        {
+            let tg = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+            let tally = tg.as_ref().expect("not hooked: tally kept");
+            assert_eq!(
+                (
+                    tally.exact,
+                    tally.exact_bytes,
+                    tally.exact_busy,
+                    tally.exact_us
+                ),
+                (3, 1000, 200, 50)
+            );
+        }
+
+        hooked();
+        taken_exact(2, 500, 25, 10);
+        let _ = SIZES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(0x1000, 64);
+        report(2.0);
+        assert!(
+            TALLY.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            "report takes the tally"
+        );
+        let sizes = SIZES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .expect("sizes kept");
+        assert_eq!(sizes.get(&0x1000), Some(&64));
+        report(1.0);
+        assert!(TALLY.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+    }
+}
