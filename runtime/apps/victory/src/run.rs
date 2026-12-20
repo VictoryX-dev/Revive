@@ -274,6 +274,7 @@ pub fn run(
     crate::heap_events::heap_events(&hash, image.base());
     // batch B3: the title's crash guards; each compares the bytes it changes and refuses another build.
     crate::record_room::install(&hash, image.base());
+    crate::poolfull::install(&hash, image.base());
     // Direct 1:1 mouse camera (`VICTORYX_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vx_hle::mousehook::install(image.base()) };

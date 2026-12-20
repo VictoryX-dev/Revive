@@ -223,6 +223,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // batch B3: the title's crash guards and its lock's spin, patched in the title's code
     // before it runs; none reaches a pipeline description.
     "VICTORYX_RECORD_POOL",
+    "VICTORYX_POOL_EMPTY_SOFT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

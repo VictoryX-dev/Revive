@@ -17,6 +17,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod poolfull;
 mod record_room;
 mod run;
 mod shader;
