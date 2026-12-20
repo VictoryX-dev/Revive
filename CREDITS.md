@@ -170,6 +170,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Level 0 of a CPU-readable streamed texture detiled once per slice, for the title's CPU
     image and the upload alike (3377e4e); VODKA adapted it from EmanuelErnesto's
     larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
+  - Its idea of naming every runtime-only switch, so that a launcher setting does not throw
+    the warm pipeline manifest away (60e4ffd): our own names, with a test that keeps the
+    switches only the HLE and core crates read on the list (`vx-gpu` `pipeline/manifest.rs`).
 
 ## Fixes from larp-more-better
 
