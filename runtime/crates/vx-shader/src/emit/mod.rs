@@ -115,6 +115,9 @@ mod lower;
 /// `VICTORYX_LOOP_EXIT`'s stuck flag is each invocation's own, run on the host GPU.
 #[cfg(all(test, windows))]
 mod loop_exit_tests;
+/// `VICTORYX_QUAD_DERIVS`'s derivatives: counted, and compared bit for bit on the host GPU.
+#[cfg(test)]
+mod quad_derivs_tests;
 mod made;
 mod meshexact;
 mod origins;

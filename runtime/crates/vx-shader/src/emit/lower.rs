@@ -1175,8 +1175,11 @@ struct Lower<'a> {
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
     quad_pos: Option<V>,
     /// [`all_lane_blocks`], made at a compute program's first sample with derivatives
-    /// ([`Self::quad_lanes`]).
+    /// ([`Self::quad_lanes`]) or a pixel program's first quad read with [`quad_derivs`].
     quad_every: Option<Option<Vec<bool>>>,
+    /// With [`quad_derivs`]: the value and pattern of each quad read made where every lane of
+    /// the wave runs ([`Self::quad_read`]), by its result; emptied at a discard.
+    quad_reads: HashMap<V, (V, [u32; 4])>,
     /// Loads being lowered behind `gone`: see [`Span`].
     span: Option<Span>,
     /// A guard and "the wave is not gone" together, by DXIL block and guard.
@@ -3559,6 +3562,43 @@ pub(super) fn in_lane_pairs() -> bool {
     LANE_PAIRS.get()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`quad_derivs`] on (`Some(true)`) or off, whatever the
+    /// environment says.
+    pub(super) static TEST_QUAD_DERIVS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORYX_QUAD_DERIVS=1`: a pixel program's difference of two quad reads that is the fine
+/// derivative of the value read in every lane is lowered as that derivative
+/// ([`Lower::fine_derivative`]), one DXIL operation where the quad reads take a select chain each.
+/// Off by default until a GPU bit comparison (`quad_derivs_tests`) and a count of the programs
+/// it changes say it is worth it. Part of the translation: the shader cache keys on it
+/// ([`crate::SWITCHES`]).
+pub(super) fn quad_derivs() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_QUAD_DERIVS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORYX_QUAD_DERIVS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The DXIL derivative that `minuend - subtrahend`, two quad reads of one value by these
+/// patterns ([`Lower::quad_read`]), is in every lane of every quad: DerivFineX (85) for
+/// right minus left of each row (`[1,1,3,3]` minus `[0,0,2,2]`), DerivFineY (86) for bottom
+/// minus top of each column (`[2,3,2,3]` minus `[0,1,0,1]`). Any other pair is none: the
+/// coarse patterns (one row or column for the whole quad) are not, as DXIL lets a coarse
+/// derivative take either row or column, and the reversed difference is not either (`b - a`
+/// is +0 where `-(a - b)` is -0).
+pub(super) fn fine_derivative_op(minuend: [u32; 4], subtrahend: [u32; 4]) -> Option<u32> {
+    match (minuend, subtrahend) {
+        ([1, 1, 3, 3], [0, 0, 2, 2]) => Some(85),
+        ([2, 3, 2, 3], [0, 1, 0, 1]) => Some(86),
+        _ => None,
+    }
+}
+
 /// Whether an instruction of this name samples with implicit derivatives, which the console
 /// takes from the lanes of a quad (in a compute program: [`Lower::quad_lanes`]).
 fn implicit_derivatives(name: &str) -> bool {
@@ -4377,6 +4417,7 @@ impl<'a> Lower<'a> {
             quad_whole: None,
             quad_pos: None,
             quad_every: None,
+            quad_reads: HashMap::default(),
             left: &fixed.left,
             inner: vec![None; p.blocks.len()],
             ways: Vec::new(),
@@ -8556,7 +8597,76 @@ impl<'a> Lower<'a> {
     /// whole quad is a quad read of that lane; one that is a fixed exchange (across x,
     /// across y, the diagonal) is that quad operation; any other takes, by this lane's
     /// position, its own value or that of one such exchange.
+    ///
+    /// With [`quad_derivs`], a read where every lane of the wave runs is noted
+    /// ([`Self::fine_derivative`]).
     fn quad_read(&mut self, x: V, pick: [u32; 4]) -> V {
+        let r = self.quad_read_made(x, pick);
+        // (a pattern that reads each lane's own value gives `x` back)
+        if r != x && quad_derivs() && self.every_lane_here() {
+            self.quad_reads.insert(r, (x, pick));
+        }
+        r
+    }
+
+    /// Whether every lane of the wave runs the IR block being lowered ([`all_lane_blocks`]).
+    fn every_lane_here(&mut self) -> bool {
+        let b = self.cur_ir;
+        let every = self.quad_every.get_or_insert_with(|| all_lane_blocks(self.x.st));
+        every.as_ref().is_some_and(|e| e.get(b).copied().unwrap_or(false))
+    }
+
+    /// `minuend - subtrahend` (`v_sub_f32`, or `v_subrev_f32` with `rev`) of a pixel program
+    /// as one DXIL fine derivative, where both are quad reads of one value whose patterns make
+    /// the difference that derivative in every lane ([`fine_derivative_op`]); else none.
+    ///
+    /// Exact: the host's derivative is the same subtraction of the same two lanes of the quad,
+    /// helper lanes included as the quad reads include them. Only where every lane of the wave
+    /// runs, the reads too ([`Self::quad_read`]), as a derivative is defined there alone; with
+    /// no guard (the result written in every lane) and no operand modifiers. Clamp and output
+    /// modifiers apply to the result as before. `VICTORYX_QUAD_DERIVS`, off by default
+    /// ([`quad_derivs`]).
+    ///
+    /// Ported from skuza-oss/vodka 250f2de (`fold_quad_derivatives`, GPL-3.0-or-later), there
+    /// on the translated module, here as the subtraction is lowered; the fine patterns alone,
+    /// so no quad read spreads the result.
+    fn fine_derivative(&mut self, inst: &Inst, rev: bool, guard: Option<V>) -> Option<V> {
+        if !self.s.pixel || guard.is_some() || !quad_derivs() {
+            return None;
+        }
+        let Fields::Valu(v) = &inst.fields else { return None };
+        if v.abs & 3 != 0 || v.neg & 3 != 0 || Self::sdwa_src(inst, 0).is_some() || Self::sdwa_src(inst, 1).is_some() {
+            return None;
+        }
+        if !self.every_lane_here() {
+            return None;
+        }
+        let read = |l: &Self, k: usize| -> Option<(V, [u32; 4])> {
+            let x = match (k, l.src0) {
+                (0, Some(x)) => x,
+                _ => {
+                    let Some(&Operand::Vector { reg, .. }) = v.src.get(k) else { return None };
+                    let val = inst.read(Reg::V(reg))?;
+                    match l.vals.get(&val) {
+                        Some(&Val::I32(x)) if !l.floats.contains_key(&val) => x,
+                        _ => return None,
+                    }
+                }
+            };
+            l.quad_reads.get(&x).copied()
+        };
+        let (a, b) = (read(self, 0)?, read(self, 1)?);
+        let ((x, minuend), (y, subtrahend)) = if rev { (b, a) } else { (a, b) };
+        if x != y {
+            return None;
+        }
+        let op = fine_derivative_op(minuend, subtrahend)?;
+        let f = self.as_float(x);
+        Some(self.unary(op, f))
+    }
+
+    /// [`Self::quad_read`] made.
+    fn quad_read_made(&mut self, x: V, pick: [u32; 4]) -> V {
         self.s.flags |= flags::WAVE_OPS;
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -13927,6 +14037,11 @@ impl<'a> Lower<'a> {
         if let Some(op) = name.strip_prefix("v_pk_") {
             return self.packed16(inst, op, guard);
         }
+        if matches!(name, "v_sub_f32" | "v_subrev_f32")
+            && let Some(r) = self.fine_derivative(inst, name == "v_subrev_f32", guard)
+        {
+            return float(self, r);
+        }
         match name {
             "v_mad_u64_u32" => {
                 // a * b + c, c and the result 64 bits wide; the carry out
@@ -18240,6 +18355,8 @@ impl<'a> Lower<'a> {
             let kill = self.s.m.bin(c, Bin::Xor, g, t);
             self.s
                 .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+            // (quad reads before it are not taken for derivatives after it: [`Self::fine_derivative`])
+            self.quad_reads.clear();
         }
         if mesh && e.target == Target::Primitive {
             return self.emit_indices(e, guard);

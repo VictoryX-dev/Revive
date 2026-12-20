@@ -170,6 +170,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Level 0 of a CPU-readable streamed texture detiled once per slice, for the title's CPU
     image and the upload alike (3377e4e); VODKA adapted it from EmanuelErnesto's
     larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
+  - A pixel program's difference of two quad reads that is a fine derivative lowered as that
+    derivative, the fine patterns only, as a switch (`VICTORYX_QUAD_DERIVS`) (250f2de,
+    `fold_quad_derivatives`).
 
 ## Fixes from larp-more-better
 
