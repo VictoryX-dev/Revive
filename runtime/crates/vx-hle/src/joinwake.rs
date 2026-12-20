@@ -471,6 +471,16 @@ fn reports(m: Mode, spill: bool, descriptor_wait: bool, main_prio: i32) -> bool 
     m == Mode::Report || (m != Mode::Off && (spill || descriptor_wait || main_prio != 0))
 }
 
+/// The title's main thread's id once it has been identified at its world
+/// join (only while the join hook is placed); `None` before that. Other
+/// modules' logs use it to say whether they ran on the main thread.
+pub fn main_tid() -> Option<u32> {
+    match MAIN_TID.load(Relaxed) {
+        0 => None,
+        tid => Some(tid),
+    }
+}
+
 /// Places the join's hooks for `VICTORYX_JOIN_WAKE`, if enabled (auto on 12+
 /// logical threads) and the bytes match the known build.
 ///
