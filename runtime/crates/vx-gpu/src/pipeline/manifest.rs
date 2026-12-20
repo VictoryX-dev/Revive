@@ -294,6 +294,21 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_WARM_BY_WAITS",
     // Whether a draw waits for its pipeline (`make::async_geometry`).
     "VICTORYX_ASYNC_GEOMETRY",
+    // The rest of the launcher's start options (`menu_choices` in the app's
+    // `run.rs`): the HUD panel's look (`overlay::hud`, drawn by its own
+    // pipeline on the shown picture), the frame generation unlocker
+    // (`mfg`, a patch of the DLSS-G library's gate) and its DLL, and the
+    // queue XeFG runs on (`xefg`). None reaches a title pipeline's
+    // description; `launcher_start_options_are_runtime_only` keeps the
+    // launcher's whole table here.
+    "VICTORYX_PANEL_CORNER",
+    "VICTORYX_PANEL_OPACITY",
+    "VICTORYX_PANEL_SCALE",
+    "VICTORYX_PANEL_COLOR",
+    "VICTORYX_PANEL_SMALL_DETAIL",
+    "VICTORYX_MFG_UNLOCKER",
+    "VICTORYX_MFG_UNLOCKER_DLL",
+    "VICTORYX_XEFG_QUEUE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
@@ -1083,6 +1098,64 @@ mod tests {
             .filter(|name| affects_blobs(OsStr::new(name.as_str())))
             .collect();
         assert!(missing.is_empty(), "add these to RUNTIME_ONLY: {missing:?}");
+    }
+
+    /// The whole switch names written right after each `marker` in `text`.
+    fn names_after(text: &str, marker: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(marker) {
+            let tail = &rest[at + marker.len()..];
+            let len = tail
+                .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                .unwrap_or(tail.len());
+            if len > 0 && tail[len..].starts_with('"') && !tail[..len].ends_with('_') {
+                names.push(format!("VICTORYX_{}", &tail[..len]));
+            }
+            rest = &tail[len..];
+        }
+        names
+    }
+
+    /// Every switch the launcher's start options set is runtime-only: the
+    /// table in the app's `menu_choices` (`("key", "VICTORYX_…", …)`), the
+    /// variables it sets by name (`VICTORYX_HUD`), and the start rows of the
+    /// title's settings menu (`first: Some("VICTORYX_…")`). Changing any of
+    /// them in the launcher must keep the warm manifest. The HLE test above
+    /// leaves out the names the GPU crate also reads (the HUD panel, frame
+    /// generation); this one does not, so a new launcher option cannot bring
+    /// the slow start back.
+    #[test]
+    fn launcher_start_options_are_runtime_only() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |path: &str| {
+            let path = root.join(path);
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        };
+        let run = read("apps/victory/src/run.rs");
+        let rows = read("crates/vx-hle/src/settings/extra.rs");
+        let table = names_after(&run, "\", \"VICTORYX_");
+        let set = names_after(&run, "set_var(\"VICTORYX_");
+        let start = names_after(&rows, "first: Some(\"VICTORYX_");
+        // The scan still finds the tables it is about.
+        assert!(table.len() >= 20 && table.iter().any(|n| n == "VICTORYX_PANEL_COLOR"), "{table:?}");
+        assert!(set.iter().any(|n| n == "VICTORYX_HUD"), "{set:?}");
+        assert!(start.len() >= 20 && start.iter().any(|n| n == "VICTORYX_CONTROLS"), "{start:?}");
+        let mut missing: Vec<_> = table
+            .iter()
+            .chain(&set)
+            .chain(&start)
+            .filter(|name| affects_blobs(OsStr::new(name.as_str())))
+            .collect();
+        missing.sort();
+        missing.dedup();
+        assert!(missing.is_empty(), "add these to RUNTIME_ONLY: {missing:?}");
+    }
+
+    #[test]
+    fn names_after_takes_whole_quoted_names_only() {
+        let text = r#"("a", "VICTORYX_A_1", x) ("b", "VICTORYX_DS_" + k) ("c", "VICTORYX_B")"#;
+        assert_eq!(names_after(text, "\", \"VICTORYX_"), ["VICTORYX_A_1", "VICTORYX_B"]);
     }
 
     fn name(n: u8) -> [u8; 16] {
