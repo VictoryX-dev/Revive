@@ -147,6 +147,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
     (`VICTORYX_WAIT_POLL_MAX_US`).
   - A DirectStorage submit waking only as many file workers as it brought reads (0d0dc76),
     as a switch (`VICTORYX_DSTORAGE_TARGETED_WAKE`).
+  - Texture upload arenas made by one thread while the others wait, and the next made ahead in
+    the background, as a switch (`VICTORYX_UPLOAD_ARENA_AHEAD`); jaxe took this from iPixzl's
+    VODKA 0.6.1 streaming work (iPixzl/larp, GPL-3.0-or-later).
 
 ## Projects larp builds on (as larp credits them)
 

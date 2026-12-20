@@ -1469,6 +1469,10 @@ struct Queue {
     /// once all GPU copies referencing them complete (`references == 1`,
     /// inspired by `larpcity/larp#6796`, GPL-3.0-or-later).
     ring: Vec<Arena>,
+    /// An arena is being made, by a cut short of room or ahead of need by
+    /// the arena thread ([`make_ahead`]); only with
+    /// `VICTORYX_UPLOAD_ARENA_AHEAD` ([`arena_ahead`]).
+    making: bool,
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
@@ -1690,31 +1694,70 @@ pub(crate) fn trim_uploads(now_ms: u64) {
 /// with the new memory, which replaces the arena only if it still lacks
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
+///
+/// With `VICTORYX_UPLOAD_ARENA_AHEAD=1` ([`arena_ahead`]) one thread makes
+/// an arena while the others short of room wait for it ([`ARENA_MADE`]),
+/// and a cut past a quarter of the arena has the next one made in the
+/// background ([`make_ahead`]).
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     let uma = crate::host::uma_opt();
     let tight = crate::cardmem::tight();
     let over_budget = crate::cardmem::figures().is_some_and(|f| f.over_budget());
     let ring_cap = upload_ring_cap(uma, tight, over_budget);
     let now_ms = crate::host::now_ms();
-    let want = {
+    let shared = arena_ahead();
+    let mut waiting: Option<std::time::Instant> = None;
+    let (want, mine) = {
         let mut g = QUEUE.lock();
-        let q = g.get_or_insert_with(Queue::default);
-        if !may(q) {
-            return None;
-        }
-        match q.cut(len, None, now_ms, ring_cap) {
-            Ok((cut, spares)) => {
-                let r = then(q, cut);
-                drop(g);
-                drop(spares);
-                return Some(r);
+        loop {
+            let q = g.get_or_insert_with(Queue::default);
+            if !may(q) {
+                return None;
             }
-            Err(want) => want,
+            match q.cut(len, None, now_ms, ring_cap) {
+                Ok((cut, spares)) => {
+                    let ahead = shared && q.make_ahead(ring_cap, tight || over_budget);
+                    let r = then(q, cut);
+                    drop(g);
+                    drop(spares);
+                    if ahead {
+                        make_ahead();
+                    }
+                    return Some(r);
+                }
+                Err(Want::Arena)
+                    if shared
+                        && q.making
+                        && waiting.get_or_insert_with(std::time::Instant::now).elapsed() < ARENA_WAIT =>
+                {
+                    // Another thread is making the arena this cut lacks.
+                    ARENA_MADE.wait_for(&mut g, ARENA_WAIT_STEP);
+                }
+                Err(want) => {
+                    // This cut makes the arena: the others short of room
+                    // wait for it. After waiting out another's making, this
+                    // one is made beside it, and `making` stays the other's.
+                    let mine = shared && matches!(want, Want::Arena) && !q.making;
+                    if mine {
+                        q.making = true;
+                    }
+                    break (want, mine);
+                }
+            }
         }
     };
-    let made = make_upload(want)?;
+    let made = make_upload(want);
+    if made.is_none() && !mine {
+        return None;
+    }
     let mut g = QUEUE.lock();
     let q = g.get_or_insert_with(Queue::default);
+    if mine {
+        // The waiters run once this lock is let go, the arena in by then.
+        q.making = false;
+        ARENA_MADE.notify_all();
+    }
+    let made = made?;
     if !may(q) {
         drop(g);
         drop(made);
@@ -1725,6 +1768,113 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     drop(g);
     drop(spares);
     Some(r)
+}
+
+// Shared and ahead-made upload arenas. Ported from MrEikka/jaxe 22318a8
+// (GPL-3.0-or-later), its `JAXE_UPLOAD_ARENA_SHARED` and
+// `JAXE_UPLOAD_ARENA_AHEAD`, which jaxe took from iPixzl's VODKA 0.6.1
+// streaming work (iPixzl/larp, GPL-3.0-or-later).
+
+/// How long a cut short of room waits in all for an arena another thread
+/// is making before it makes one itself: a creation that never ends must
+/// not stop the uploads.
+const ARENA_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// One wait for it: the wake comes from [`ARENA_MADE`], this only bounds a
+/// missed one.
+const ARENA_WAIT_STEP: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Woken when an arena being made ([`Queue::making`]) is there, or failed.
+static ARENA_MADE: Condvar = Condvar::new();
+
+/// `VICTORYX_UPLOAD_ARENA_AHEAD=1`: a new upload arena is made by one
+/// thread while the others short of room wait, and the next one in the
+/// background once a quarter of the current one is cut, so a burst of
+/// texture uploads at an area change does not stop for a 32 MiB creation
+/// (a driver call) on the threads that read the textures, and two of them
+/// short at once do not both make one. Unset or `0`: each cut short of
+/// room makes its own, when it runs out, as before. Only when upload memory
+/// is made changes, never what is uploaded. Read once.
+fn arena_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORYX_UPLOAD_ARENA_AHEAD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("texture events: upload arenas made ahead, one maker at a time (VICTORYX_UPLOAD_ARENA_AHEAD)");
+        }
+        on
+    })
+}
+
+/// Whether the next arena is made ahead now: past a quarter of the
+/// current arena (`used` of `capacity`), none made already, none idle to
+/// recycle, room in the ring for it (`parked` of `ring_cap`), and card
+/// memory not short (`short`), where an arena more is not wanted.
+fn ahead(used: u64, capacity: u64, making: bool, parked: usize, ring_cap: usize, short: bool) -> bool {
+    !making && !short && parked < ring_cap && used > capacity / 4
+}
+
+impl Queue {
+    /// Decides [`ahead`] after a cut, and if so says an arena is being made
+    /// ([`Queue::making`]); the caller then has [`make_ahead`] make it,
+    /// after the lock.
+    fn make_ahead(&mut self, ring_cap: usize, short: bool) -> bool {
+        let Some(a) = self.arena.as_ref() else {
+            return false;
+        };
+        // The idle check (a COM reference count) last: only when the rest holds.
+        let go = ahead(a.used, a.capacity, self.making, self.ring.len(), ring_cap, short)
+            && !self.ring.iter().any(Arena::is_idle);
+        if go {
+            self.making = true;
+        }
+        go
+    }
+}
+
+/// Makes the next arena on the arena thread (started at the first) and
+/// parks it in the ring ([`Queue::ring`]), where the next cut short of room
+/// takes it as an idle arena; [`Queue::making`] is set by the caller and
+/// cleared here. Without the thread, nothing is made ahead.
+fn make_ahead() {
+    static THREAD: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::sync_channel::<()>(1);
+        let work = move || {
+            crate::host::frame_thread();
+            for () in receive {
+                let made = make_upload(Want::Arena);
+                let ring_cap = upload_ring_cap(
+                    crate::host::uma_opt(),
+                    crate::cardmem::tight(),
+                    crate::cardmem::figures().is_some_and(|f| f.over_budget()),
+                );
+                let mut g = QUEUE.lock();
+                let q = g.get_or_insert_with(Queue::default);
+                q.making = false;
+                let extra = match made {
+                    Some(Made::Arena(arena)) => q.park_arena(arena, ring_cap),
+                    other => other,
+                };
+                drop(g);
+                ARENA_MADE.notify_all();
+                // A COM release can enter the driver: after the lock.
+                drop(extra);
+            }
+        };
+        match std::thread::Builder::new().name("vx-upload-arenas".into()).spawn(work) {
+            Ok(_) => Some(send),
+            Err(error) => {
+                tracing::warn!(%error, "texture events: no arena thread, arenas are made when one runs out");
+                None
+            }
+        }
+    });
+    let sent = thread.as_ref().is_some_and(|send| send.try_send(()).is_ok());
+    if !sent {
+        with_queue(|q| q.making = false);
+        ARENA_MADE.notify_all();
+    }
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
@@ -5685,6 +5835,27 @@ mod release_accounting_tests {
         assert_eq!(upload_ring_cap(true, false, false), 1);
         assert_eq!(upload_ring_cap(false, false, true), 0);
         assert_eq!(upload_ring_cap(true, true, true), 0);
+    }
+
+    #[test]
+    fn the_next_arena_is_made_ahead_past_a_quarter_with_room_to_park_it() {
+        use super::{ARENA, ARENA_UMA, ahead};
+        let cap = ARENA;
+        // past a quarter, nothing being made, room in the ring, memory not short
+        assert!(ahead(cap / 4 + 1, cap, false, 0, 3, false));
+        assert!(ahead(cap, cap, false, 2, 3, false));
+        // not yet a quarter cut
+        assert!(!ahead(cap / 4, cap, false, 0, 3, false));
+        assert!(!ahead(0, cap, false, 0, 3, false));
+        // one is being made already
+        assert!(!ahead(cap, cap, true, 0, 3, false));
+        // the ring is full, or has no room at all (over budget)
+        assert!(!ahead(cap, cap, false, 3, 3, false));
+        assert!(!ahead(cap, cap, false, 0, 0, false));
+        // card memory short
+        assert!(!ahead(cap, cap, false, 0, 1, true));
+        // a UMA arena counts its own size
+        assert!(ahead(ARENA_UMA / 4 + 1, ARENA_UMA, false, 0, 1, false));
     }
 
     #[test]
