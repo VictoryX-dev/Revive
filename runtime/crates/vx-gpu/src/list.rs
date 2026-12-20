@@ -134,7 +134,13 @@ struct List {
 struct Recorded {
     uploads: Vec<Vec<u8>>,
     host: Option<Arc<HostLease>>,
-    state: crate::draw::State,
+    /// Boxed: a submission takes it and gives the list a spare one, and the
+    /// state is over a kilobyte, copied at each hand-over when held inline.
+    state: Box<crate::draw::State>,
+    /// `state` is a spare cleared when its last submission was recycled
+    /// ([`spare_state`]), and nothing has used it since: the next reset only
+    /// has to bind its pipeline. Every use of the state takes the mark.
+    pristine: bool,
     earlier: Vec<Part>,
     gate: Vec<ValueWait>,
     taken: bool,
@@ -198,6 +204,7 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 #[inline]
 fn with_back_state(back: &mut Recorded, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = back.host.as_ref() else { return };
+    back.pristine = false;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     f(list, &mut back.state);
@@ -227,6 +234,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         }
         let mut list = locked_recording(this);
         if !waits_in(&list) {
+            list.pristine = false;
             list.state.tables_done();
         }
     }
@@ -341,6 +349,7 @@ pub(crate) fn with_recording<R>(
     }
     // SAFETY: one of our lists, by its table; exclusively recorded on this thread.
     let list = unsafe { recording(this) };
+    list.pristine = false;
     let host = list.host.as_ref()?;
     Some(f(host, &mut list.state))
 }
@@ -354,7 +363,7 @@ pub(crate) struct Detached {
     _uploads: Vec<Vec<u8>>,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
-    _state: Option<crate::draw::State>,
+    _state: Option<Box<crate::draw::State>>,
 }
 
 impl Detached {
@@ -365,7 +374,9 @@ impl Detached {
 
 /// A host list that has run and waits to be used again, and the bytes of
 /// upload memory it keeps.
-struct Idle(crate::host::HostList, u64);
+/// Boxed: a host list is kilobytes, and a hundred or more a frame go from
+/// this pool to a lease and back.
+struct Idle(Box<crate::host::HostList>, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -408,11 +419,15 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
 /// recording. At most [`IDLE_MOST`]'s count of them.
-static SPARE_STATES: parking_lot::Mutex<Vec<crate::draw::State>> = parking_lot::Mutex::new(Vec::new());
+static SPARE_STATES: parking_lot::Mutex<Vec<Box<crate::draw::State>>> = parking_lot::Mutex::new(Vec::new());
 
-/// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> crate::draw::State {
-    SPARE_STATES.lock().pop().unwrap_or_default()
+/// A cleared draw state ([`SPARE_STATES`]), or a new one, and whether it
+/// came cleared from the pool (a new one is cleared at its first reset).
+fn spare_state() -> (Box<crate::draw::State>, bool) {
+    match SPARE_STATES.lock().pop() {
+        Some(state) => (state, true),
+        None => (Box::default(), false),
+    }
 }
 
 /// Host allocator kind for a title command list of type `kind` (`2` = compute).
@@ -431,7 +446,7 @@ fn idle_bucket(alloc_kind: usize) -> usize {
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one of `alloc_kind` is kept.
-fn idle_list(alloc_kind: usize) -> Option<crate::host::HostList> {
+fn idle_list(alloc_kind: usize) -> Option<Box<crate::host::HostList>> {
     let mut idle = IDLE.lock();
     let Idle(list, bytes) = idle.0[idle_bucket(alloc_kind)].pop()?;
     idle.1 -= bytes;
@@ -441,13 +456,13 @@ fn idle_list(alloc_kind: usize) -> Option<crate::host::HostList> {
 
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list(alloc_kind: usize) -> Option<crate::host::HostList> {
+fn fresh_list(alloc_kind: usize) -> Option<Box<crate::host::HostList>> {
     match idle_list(alloc_kind) {
         Some(list) => {
             list.open();
             Some(list)
         }
-        None => crate::host::host().and_then(|h| h.new_list_kind(alloc_kind).ok()),
+        None => crate::host::host().and_then(|h| h.new_list_kind(alloc_kind).ok()).map(Box::new),
     }
 }
 
@@ -455,20 +470,22 @@ fn fresh_list(alloc_kind: usize) -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list(alloc_kind: usize) -> Option<crate::host::HostList> {
-    idle_list(alloc_kind).or_else(|| crate::host::host().and_then(|h| h.new_closed_list_kind(alloc_kind).ok()))
+fn spare_list(alloc_kind: usize) -> Option<Box<crate::host::HostList>> {
+    idle_list(alloc_kind)
+        .or_else(|| crate::host::host().and_then(|h| h.new_closed_list_kind(alloc_kind).ok()).map(Box::new))
 }
 
 /// Recycle only after both the queue and any borrowers of this closed list
 /// have finished. The final `Arc` may go away on either side of a reset.
 struct HostLease {
-    host: Option<crate::host::HostList>,
+    /// Boxed for its whole life, as in the idle pool ([`Idle`]).
+    host: Option<Box<crate::host::HostList>>,
     ran: std::sync::atomic::AtomicBool,
 }
 
 impl HostLease {
     #[allow(clippy::arc_with_non_send_sync)]
-    fn new(host: crate::host::HostList) -> Arc<Self> {
+    fn new(host: Box<crate::host::HostList>) -> Arc<Self> {
         Arc::new(Self {
             host: Some(host),
             ran: std::sync::atomic::AtomicBool::new(false),
@@ -480,7 +497,7 @@ impl std::ops::Deref for HostLease {
     type Target = crate::host::HostList;
 
     fn deref(&self) -> &Self::Target {
-        self.host.as_ref().expect("host taken only at drop")
+        self.host.as_deref().expect("host taken only at drop")
     }
 }
 
@@ -593,7 +610,7 @@ fn cut_with(
     this: This,
     wait: ValueWait,
     forward_pix: bool,
-    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+    make_fresh: impl FnOnce() -> Option<Box<crate::host::HostList>>,
 ) {
     waited_at(&wait);
     if this.is_null() {
@@ -709,7 +726,7 @@ fn end_at_write_with(
     what: Written,
     bytes: usize,
     forward_pix: bool,
-    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+    make_fresh: impl FnOnce() -> Option<Box<crate::host::HostList>>,
 ) {
     use crate::queues::{WRITE_ENDED, WRITE_JOINED, WRITE_NO_LIST, write};
     // SAFETY: the title passes one of our lists; a list is recorded by one
@@ -864,12 +881,14 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 }
 
 impl Recorded {
-    fn take_payload(&mut self) -> (Vec<Vec<u8>>, crate::draw::State) {
-        (std::mem::take(&mut self.uploads), std::mem::replace(&mut self.state, spare_state()))
+    fn take_payload(&mut self) -> (Vec<Vec<u8>>, Box<crate::draw::State>) {
+        let (spare, cleared) = spare_state();
+        self.pristine = cleared;
+        (std::mem::take(&mut self.uploads), std::mem::replace(&mut self.state, spare))
     }
 }
 
-type TakenRecording = (Arc<HostLease>, Vec<Part>, Vec<ValueWait>, Vec<Vec<u8>>, crate::draw::State);
+type TakenRecording = (Arc<HostLease>, Vec<Part>, Vec<ValueWait>, Vec<Vec<u8>>, Box<crate::draw::State>);
 
 /// Both detach paths replace the entire recording under the same guard as
 /// `tables_done`. A repeated submission takes the spare and repeats only syncs.
@@ -1040,7 +1059,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
     let mut recorded = Recorded {
         host: match made {
             Made::Title => crate::host::host().and_then(|h| match h.new_list_kind(host_kind(kind)) {
-                Ok(list) => Some(list),
+                Ok(list) => Some(Box::new(list)),
                 Err(e) => {
                     tracing::warn!(error = %e, "command lists: no host command list");
                     None
@@ -1101,6 +1120,7 @@ extern "system" fn close(this: This) -> HRESULT {
     if !this.is_null() {
         // SAFETY: the title passes one of our lists; closed on its recording thread.
         let list = unsafe { recording(this) };
+        list.pristine = false;
         if let Some(host) = list.host.as_ref() {
             list.state.flush_counts();
             crate::descriptor::host::clear_list_memo(std::ptr::from_ref(&**host) as usize);
@@ -1119,7 +1139,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // Every submission of the list has run (submissions are waited for).
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
-    {
+    let pristine = {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { recording(this) };
@@ -1133,12 +1153,20 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.syncs = 0;
         // SAFETY: exclusive reset on `this`; `open_events` is disjoint from `recorded`.
         unsafe { (*this.cast_mut().cast::<List>()).open_events.get_mut() }.clear();
-    }
+        std::mem::take(&mut list.pristine)
+    };
     with_state(this, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
-        state.reset(pipeline);
+        if pristine {
+            // Cleared when its last submission was recycled and untouched since:
+            // clearing it again would only walk its empty tables. Ported from
+            // skuza-oss/vodka 823ce57 (GPL-3.0-or-later).
+            state.reset_cleared(pipeline);
+        } else {
+            state.reset(pipeline);
+        }
     });
     S_OK
 }
@@ -3616,7 +3644,7 @@ mod pix_table_tests {
 
     fn test_list(host: crate::host::HostList) -> Box<List> {
         let recorded = Recorded {
-            host: Some(HostLease::new(host)),
+            host: Some(HostLease::new(Box::new(host))),
             ..Recorded::default()
         };
         Box::new(List {
@@ -3692,7 +3720,7 @@ mod pix_table_tests {
             reference: 0,
             mask: None,
         };
-        cut_with(this, zero_wait, true, || Some(part1));
+        cut_with(this, zero_wait, true, || Some(Box::new(part1)));
 
         // Part 0 closed with 2 balanced EndEvents; Part 1 immediately replayed
         // both open BeginEvent scopes in stack order.
@@ -3723,7 +3751,7 @@ mod pix_table_tests {
         apply_pix_marker_if(this, marker(EventKind::BeginEvent, "Lighting"), true);
         let (part2, log2) = mock_host_list();
         end_at_write_with(this, scratch_addr, Written::Value(2), 4, true, || {
-            Some(part2)
+            Some(Box::new(part2))
         });
 
         log1.assert_no_failures();
@@ -3965,5 +3993,40 @@ mod spec_guard_tests {
         assert_eq!(indirect_buffer_address(0x1000, 64, 48, 32), None);
         assert_eq!(indirect_buffer_address(u64::MAX - 8, 64, 16, 16), None);
         assert_eq!(indirect_buffer_address(0x1000, 64, u64::MAX, 4), None);
+    }
+}
+
+#[cfg(test)]
+mod pristine_tests {
+    use super::*;
+
+    /// A submission takes a list's state and leaves it a spare: one cleared
+    /// from the pool is pristine (its reset only binds the pipeline), a new
+    /// one is not (its first reset clears it as before).
+    #[test]
+    fn only_a_pooled_spare_leaves_the_list_pristine() {
+        let mut recorded = Recorded::default();
+        assert!(!recorded.pristine);
+        SPARE_STATES.lock().push(Box::default());
+        let (_, taken) = recorded.take_payload();
+        assert!(recorded.pristine, "the spare came cleared from the pool");
+        drop(taken);
+        SPARE_STATES.lock().clear();
+        let (_, _) = recorded.take_payload();
+        assert!(!recorded.pristine, "a new state is cleared at its first reset");
+    }
+
+    /// Whatever touches the state of a list with a host takes the mark.
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn a_use_of_the_state_takes_the_mark() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skip: no D3D12 host");
+            return;
+        };
+        let Ok(list) = host.new_closed_list_kind(crate::allocators::DIRECT) else { return };
+        let mut recorded = Recorded { host: Some(HostLease::new(Box::new(list))), pristine: true, ..Recorded::default() };
+        with_back_state(&mut recorded, |_, s| s.upload_block(0x1000, 16));
+        assert!(!recorded.pristine);
     }
 }

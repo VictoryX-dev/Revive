@@ -370,6 +370,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_DSP_ASYNC",
     "VICTORYX_FENCE_POLL_SLEEP",
     "VICTORYX_SAVE_BACKGROUND",
+    // batch B10: submission and list CPU switches (`submitcpu`), read at
+    // record and submit time; no pipeline description sees them.
+    "VICTORYX_BUDGET_ZERO_AT_CLOSE",
+    "VICTORYX_CARD_CLOCK_OWN_FENCES",
+    "VICTORYX_THIN_EMPTY_ELIDE",
+    "VICTORYX_MERGE_PRELUDES",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

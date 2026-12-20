@@ -4845,6 +4845,12 @@ fn copy_zeros(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: 
             // SAFETY: an open list, a live texture the list holds and a buffer that is never let go.
             unsafe { list.CopyTextureRegion(&to, 0, y, z, &from, None) };
         }
+        // For the frame line (`crate::submitcpu`): the bytes a copy zeroed.
+        let footprint = whole.Footprint;
+        crate::submitcpu::zeroed(
+            u64::from(footprint.RowPitch) * u64::from(footprint.Height) * u64::from(footprint.Depth),
+            true,
+        );
     }
 }
 
@@ -4992,6 +4998,13 @@ fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub:
                     host.device.CreateRenderTargetView(texture, Some(&view), handle);
                     list.ClearRenderTargetView(handle, &[0.0; 4], None);
                 }
+                // For the frame line (`crate::submitcpu`): the bytes the clear zeroed.
+                let mut bytes = 0u64;
+                // SAFETY: a plain query of the device for one subresource.
+                unsafe {
+                    host.device.GetCopyableFootprints(&desc, mip + slice * mips, 1, 0, None, None, None, Some(&mut bytes));
+                }
+                crate::submitcpu::zeroed(bytes, false);
             }
         }
     });

@@ -181,6 +181,12 @@ pub(super) struct Front {
     /// Only `CLOSE` or abandonment releases them, and `begin` clears the
     /// cache via `leave` before accepting binds for a new recording.
     retained_cache: [usize; 32],
+    /// A command of this recording is not pure state ([`is_pure_state_op`]):
+    /// its translation may be seen outside the list.
+    has_work: bool,
+    /// Words of this recording were handed over before its close: a list of
+    /// ours may hold them, or work recorded on it from outside the stream.
+    handed_any: bool,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -247,6 +253,8 @@ impl Front {
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
         self.unrecorded.clear();
+        self.has_work = false;
+        self.handed_any = false;
         self.closed = false;
         self.submitted = false;
         self.retain(pipeline);
@@ -258,6 +266,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.has_work |= !is_pure_state_op(op);
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= chunk() {
@@ -297,6 +306,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.has_work |= !is_pure_state_op(op);
         let mut payload_words = args.len();
         for blob in blobs {
             payload_words += blob.len().div_ceil(8);
@@ -322,6 +332,7 @@ impl Front {
         let words = if self.closed {
             std::mem::take(&mut self.words)
         } else {
+            self.handed_any = true;
             std::mem::replace(&mut self.words, take_word_buf())
         };
         let word_count = words.len() as u64;
@@ -362,6 +373,30 @@ impl Front {
     fn close(&mut self) {
         if self.closed {
             return;
+        }
+        // Counted for the frame line (`crate::submitcpu`): a recording that holds
+        // only state commands since its reset, with nothing handed over.
+        if !self.has_work
+            && !self.handed_any
+            && let Some(recording) = &self.recording
+        {
+            crate::submitcpu::pure_state_closed();
+            // With `VICTORYX_THIN_EMPTY_ELIDE=1`: such a recording leaves
+            // nothing on the card (state does not pass from one list to the
+            // next), so it is done here, with no list of ours and no turn on
+            // a translating thread; a submission of it names no list. Not with
+            // the profiler or the card's zones on: a list's reset marks it
+            // there. Ported from skuza-oss/vodka b96831a (GPL-3.0-or-later).
+            if crate::submitcpu::thin_empty_elide() && !vx_tracy::ON && !crate::cardzones::times() {
+                self.closed = true;
+                recording.mark_empty_done();
+                self.retained_cache.fill(0);
+                self.words.clear();
+                give_back(vec![std::mem::take(&mut self.words)]);
+                release_refs(std::mem::take(&mut self.refs));
+                crate::submitcpu::empty_elided();
+                return;
+            }
         }
         self.put(CLOSE, &[]);
         self.closed = true;
@@ -981,6 +1016,23 @@ impl Recording {
         self.done.load(Acquire)
     }
 
+    /// Done with nothing handed over and no list of ours
+    /// (`VICTORYX_THIN_EMPTY_ELIDE`): closed, and whoever waits for it is
+    /// told. Its back stays null, which a submission passes over
+    /// ([`submitted`]).
+    fn mark_empty_done(&self) {
+        let mut inner = held(&self.inner);
+        debug_assert!(!inner.scheduled && inner.back == 0 && inner.chunks.is_empty());
+        inner.closed = true;
+        self.finished.store(waits::now(), Relaxed);
+        self.done.store(true, Release);
+        let wake = self.waiters.load(Acquire) != 0;
+        drop(inner);
+        if wake {
+            self.moved.notify_all();
+        }
+    }
+
     /// The list of ours it went to (null: none yet).
     fn back(&self) -> This {
         let p = self.back_ptr.load(Acquire);
@@ -1187,6 +1239,14 @@ impl Drop for Recording {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
+            // Frame generation's inputs are kept by the list of ours a
+            // submission will name; that list's next reset would let go of
+            // the inputs of a recording the title gave up, but with empty
+            // recordings done without one it may be long in coming. Ported
+            // from skuza-oss/vodka b96831a (GPL-3.0-or-later).
+            if *self.abandoned.get_mut() {
+                crate::dlssfg::discard_recording(inner.back as This);
+            }
             if !inner.closed {
                 // Left in the middle.
                 super::close(inner.back as This);
@@ -1472,6 +1532,34 @@ fn resolve_slots(out: &mut Vec<This>, slots: Vec<(usize, Arc<Recording>)>) {
     }
 }
 
+/// Whether sending a submission's lists ahead of its first cut at a memory
+/// wait early (VODKA's prefix send, G094) could have put work on the card
+/// sooner: `lists` are the submission's in order, each as (cut at a memory
+/// wait, a list to send, still being translated when the submission began).
+/// Only when there is a list to send ahead of the cut and a list at or
+/// behind it was still being translated; lists being translated ahead of
+/// the cut alone hold the prefix back as much as the whole submission.
+fn prefix_could_go_first(lists: impl IntoIterator<Item = (bool, bool, bool)>) -> bool {
+    let mut ahead = false;
+    let mut cut = false;
+    for (is_cut, present, pending) in lists {
+        if !cut {
+            if !is_cut {
+                ahead |= present;
+                continue;
+            }
+            if !ahead {
+                return false;
+            }
+            cut = true;
+        }
+        if pending {
+            return true;
+        }
+    }
+    false
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
@@ -1608,6 +1696,24 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                     check_ready = true;
                 }
             }
+        }
+    }
+    // For the frame line (`crate::submitcpu`): the submission is cut at a memory
+    // wait with lists ahead of the cut, and a list at or behind the cut was still
+    // being translated when this call began, so the lists ahead of the cut could
+    // have gone to the card while it was. Taken before the slots are resolved,
+    // whose indices are of `out` as it is now.
+    if !slots.is_empty() {
+        let mut at_slot = slots.iter().map(|(at, r)| (*at, r)).peekable();
+        let lists = out.iter().enumerate().map(|(i, &l)| match at_slot.next_if(|(at, _)| *at == i) {
+            Some((_, recording)) => {
+                let back = recording.back();
+                (super::cut_list(back), !back.is_null(), true)
+            }
+            None => (super::cut_list(l), !l.is_null(), false),
+        });
+        if prefix_could_go_first(lists) {
+            crate::submitcpu::cut_in_flight();
         }
     }
     resolve_slots(&mut out, slots);
@@ -1896,6 +2002,41 @@ const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
 
+/// Whether translating `op` only changes the state of the list of ours it is
+/// made on: a list that records nothing else does nothing when run (D3D12
+/// lists inherit no state), and nothing outside it sees the translation.
+/// The reset only keeps its pipeline. Not pure: setting a pipeline (first
+/// use, warming), the topology (says once), tables (persistent layouts),
+/// targets (the views behind them), uploads (blocks handed to the title),
+/// barriers (layouts), every command the card runs, and any op not named.
+/// Diagnostics builds count quad masks and note root views and their
+/// writers at translation, so those are not pure there. Ported from
+/// skuza-oss/vodka b96831a (GPL-3.0-or-later) `is_pure_state_op`, checked
+/// against what our translation of each does.
+const fn is_pure_state_op(op: u64) -> bool {
+    matches!(
+        op,
+        RESET
+            | CLOSE
+            | VIEWPORTS
+            | SCISSORS
+            | BLEND_FACTOR
+            | HEAPS
+            | COMPUTE_CONSTANTS
+            | GRAPHICS_CONSTANTS
+            | INDEX_BUFFER
+            | VERTEX_BUFFERS
+            | ROOT_VIEW
+    ) || op == Plain::COMPUTE_CONSTANT as u64
+        || op == Plain::GRAPHICS_CONSTANT as u64
+        || (!cfg!(feature = "diagnostics")
+            && (op == Plain::STENCIL_REF as u64
+                || op == Plain::DEPTH_BOUNDS as u64
+                || op == Plain::QUAD_MASK as u64
+                || op == Plain::COMPUTE_VIEW as u64
+                || op == Plain::GRAPHICS_VIEW as u64))
+}
+
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
     if items.is_null() || count == 0 {
@@ -2060,6 +2201,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
     // Write header, `[count, 1]`, group heads, and record blobs straight into
     // `f.words` with zero intermediate `Vec` allocations.
+    f.has_work = true;
     f.words.reserve(1 + payload_words);
     f.words.push(BARRIER_GROUPS | (payload_words as u64) << 16);
     f.words.push(u64::from(count));
@@ -3234,6 +3376,32 @@ mod upload_tests {
         assert!(buf_dropped.load(Ordering::SeqCst));
     }
 
+    // batch B10
+    /// The G094 count: (cut at a memory wait, a list to send, still being
+    /// translated) per list, in order.
+    #[test]
+    fn a_prefix_counts_only_with_translations_at_or_behind_the_cut() {
+        let plain = (false, true, false);
+        let pending = (false, true, true);
+        let cut = (true, true, false);
+        let cut_pending = (true, true, true);
+        let gone = (false, false, true);
+        // Behind the cut, or the cut list itself, still being translated.
+        assert!(super::prefix_could_go_first([plain, cut, pending]));
+        assert!(super::prefix_could_go_first([plain, cut_pending]));
+        assert!(super::prefix_could_go_first([pending, plain, cut, plain, gone]));
+        // Only lists ahead of the cut were: nothing could have gone sooner.
+        assert!(!super::prefix_could_go_first([pending, cut, plain]));
+        assert!(!super::prefix_could_go_first([plain, pending, cut]));
+        // Nothing to send ahead of the cut (none, or only lists that are no list).
+        assert!(!super::prefix_could_go_first([cut, pending]));
+        assert!(!super::prefix_could_go_first([gone, (false, false, false), cut, pending]));
+        // No cut.
+        assert!(!super::prefix_could_go_first([plain, pending, pending]));
+        // Only the first cut counts as the one the prefix ends at.
+        assert!(super::prefix_could_go_first([plain, cut, plain, cut, pending]));
+    }
+
     #[test]
     fn mixed_slots_keep_plain_nulls_and_skip_missing_backs() {
         let plain = std::ptr::null();
@@ -3752,7 +3920,7 @@ mod upload_tests {
             return;
         };
         let mut back = super::super::back_list_boxed(0);
-        back.recorded.get_mut().host = host.new_list().ok().map(HostLease::new);
+        back.recorded.get_mut().host = host.new_list().ok().map(|l| HostLease::new(Box::new(l)));
         let back_this: This = (&raw mut *back).cast_const().cast();
         // Build a 128-command stream of state setters (constants, root views, tables, index buffer).
         let mut rec_list = closed_list();
@@ -3837,5 +4005,174 @@ mod upload_tests {
             "list::LIST_COUNTERS 4T x {DRAW_ITERS} draws: shared atomic={old_cnt_us:.1} us vs 16x128B sharded={new_cnt_us:.1} us, speedup={:.2}x",
             old_cnt_us / new_cnt_us.max(0.01),
         );
+    }
+}
+
+#[cfg(test)]
+mod pure_state_tests {
+    use super::*;
+
+    /// Every op up to the last one of ours, with the ones whose translation
+    /// may be seen outside the list named by hand.
+    #[test]
+    fn only_state_setters_are_pure_state() {
+        let mut work = vec![
+            Plain::TOPOLOGY as u64,
+            Plain::SET_PIPELINE as u64,
+            Plain::DRAW as u64,
+            Plain::DRAW_INDEXED as u64,
+            Plain::DISPATCH as u64,
+            Plain::DISPATCH_X as u64,
+            Plain::DISPATCH_MESH as u64,
+            Plain::DISPATCH_MESH_X as u64,
+            Plain::COPY_BUFFER as u64,
+            Plain::COPY_RESOURCE as u64,
+            Plain::COPY_RESOURCE_X as u64,
+            Plain::COPY_MEMORY as u64,
+            Plain::RESOLVE as u64,
+            Plain::BEGIN_QUERY as u64,
+            Plain::END_QUERY as u64,
+            Plain::RESOLVE_QUERIES as u64,
+            Plain::EXECUTE_INDIRECT as u64,
+            Plain::WRITE32 as u64,
+            Plain::WRITE64 as u64,
+            Plain::WAIT_VALUE as u64,
+            Plain::WAIT_VALUE64 as u64,
+            Plain::SYNC_CACHE as u64,
+            Plain::SYNC_WAIT as u64,
+            UPLOAD,
+            BARRIER,
+            BARRIER_GROUPS,
+            TARGETS,
+            CLEAR_RTV,
+            CLEAR_DSV,
+            COPY_TEXTURE,
+            TABLE,
+        ];
+        if cfg!(feature = "diagnostics") {
+            work.extend([
+                Plain::STENCIL_REF as u64,
+                Plain::DEPTH_BOUNDS as u64,
+                Plain::QUAD_MASK as u64,
+                Plain::COMPUTE_VIEW as u64,
+                Plain::GRAPHICS_VIEW as u64,
+            ]);
+        }
+        for op in 0..=ROOT_VIEW {
+            assert_eq!(is_pure_state_op(op), !work.contains(&op), "op {op}");
+        }
+        assert!((ROOT_VIEW + 1..0x1_0000).all(|op| !is_pure_state_op(op)));
+    }
+
+    #[test]
+    fn a_front_knows_whether_it_holds_only_state_and_whether_it_handed_any() {
+        let mut f = Front::default();
+        f.begin(0, std::ptr::null());
+        let recording = f.recording.clone().unwrap();
+        f.put(VIEWPORTS, &[0]);
+        f.put(Plain::GRAPHICS_CONSTANT as u64, &[0, 1, 0]);
+        f.put_with(GRAPHICS_CONSTANTS, &[0, 0], &[]);
+        assert!(!f.has_work && !f.handed_any);
+        // Kept from the translating threads: this test only looks at the front.
+        held(&recording.inner).scheduled = true;
+        f.hand_over();
+        assert!(f.handed_any && !f.has_work);
+        f.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+        assert!(f.has_work);
+        f.begin(0, std::ptr::null());
+        assert!(!f.has_work && !f.handed_any, "a new recording starts with neither");
+    }
+}
+
+/// `VICTORYX_THIN_EMPTY_ELIDE`: which recordings are done at their close
+/// with no list of ours, and what a submission of them names. After
+/// skuza-oss/vodka b96831a's tests (GPL-3.0-or-later), for our fronts.
+#[cfg(test)]
+mod empty_elide_tests {
+    use super::super::*;
+    use super::*;
+    use crate::submitcpu::tests::with_empty_elide;
+
+    fn elided_here() -> bool {
+        !vx_tracy::ON && !crate::cardzones::times()
+    }
+
+    #[test]
+    fn a_recording_of_state_only_is_done_at_its_close_with_nothing_handed() {
+        with_empty_elide(true, || {
+            let mut f = Front::default();
+            f.begin(0, std::ptr::null());
+            let recording = f.recording.clone().unwrap();
+            f.put(VIEWPORTS, &[0]);
+            f.put(Plain::COMPUTE_CONSTANT as u64, &[0, 42, 0]);
+            if !elided_here() {
+                return;
+            }
+            f.close();
+            assert!(recording.done() && held(&recording.inner).closed);
+            assert_eq!(recording.handed.load(Acquire), 0);
+            assert!(recording.back().is_null());
+            assert!(!held(&READY).queue.iter().any(|r| Arc::ptr_eq(r, &recording)));
+            assert_eq!(f.words.capacity(), 0, "the stream went back to the pool");
+            assert!(f.refs.is_empty() && f.retained_cache.iter().all(|&p| p == 0));
+            // A second close changes nothing.
+            f.close();
+            assert_eq!(recording.handed.load(Acquire), 0);
+        });
+    }
+
+    #[test]
+    fn work_or_a_hand_over_keeps_the_translation() {
+        for on in [false, true] {
+            with_empty_elide(on, || {
+                // Off: every recording is handed over at its close.
+                let mut f = Front::default();
+                f.begin(0, std::ptr::null());
+                let recording = f.recording.clone().unwrap();
+                held(&recording.inner).scheduled = true;
+                f.put(VIEWPORTS, &[0]);
+                if on {
+                    f.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+                }
+                f.close();
+                assert!(!recording.done(), "on {on}");
+                assert_eq!(recording.handed.load(Acquire), 1);
+                assert_eq!(held(&recording.inner).chunks.back().and_then(|c| c.last()), Some(&CLOSE));
+            });
+        }
+        with_empty_elide(true, || {
+            // Words handed over before the close (a list of ours may hold
+            // work recorded on it from outside the stream).
+            let mut f = Front::default();
+            f.begin(0, std::ptr::null());
+            let recording = f.recording.clone().unwrap();
+            held(&recording.inner).scheduled = true;
+            f.put(VIEWPORTS, &[0]);
+            f.hand_over();
+            f.close();
+            assert!(!recording.done());
+            assert_eq!(recording.handed.load(Acquire), 2);
+        });
+    }
+
+    #[test]
+    fn a_submission_names_no_list_for_an_elided_recording() {
+        with_empty_elide(true, || {
+            let mut list = boxed(0, std::ptr::null(), Made::Front);
+            let this: This = (&raw mut *list).cast_const().cast();
+            assert_eq!(list_reset(this, this, std::ptr::null()), S_OK);
+            viewports(this, 1, &D3D12_VIEWPORT::default());
+            let recording = locked_front(this).recording.clone().unwrap();
+            assert_eq!(list_close(this), S_OK);
+            if !elided_here() {
+                return;
+            }
+            assert!(recording.done());
+            assert!(submitted(&[this]).is_empty());
+            assert!(super::submitted_as(this).is_null());
+            // Reset again and given up: nothing is left behind.
+            assert_eq!(list_reset(this, this, std::ptr::null()), S_OK);
+            assert_eq!(Arc::strong_count(&recording), 1);
+        });
     }
 }

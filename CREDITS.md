@@ -276,6 +276,23 @@ which licence. Nothing listed here is presented as ReVIve's own.
     as a switch (`VICTORYX_DSP_ASYNC`) (6afd6b4, with f57e5a4's priority).
   - Game-save updates applied off the title's thread in submission order, as a switch
     (`VICTORYX_SAVE_BACKGROUND`) (ad61e45 `xgamesave/order.rs`).
+  - Which commands of a deferred list only set state (b96831a `is_pure_state_op`), checked against
+    our translation of each, for a count of such recordings on the frame line (`list/thin.rs`).
+  - A title list's draw state and the idle host lists boxed, so a submission and the idle pool
+    hand over a pointer, and the reset of a list whose state came cleared from the pool binding
+    only its pipeline (823ce57).
+  - A tag of the hash in each place of the placed views' shape index, so a search passes over
+    other shapes without reading them, and two shapes per set in a thread's own list of
+    shape numbers (8d16ed3).
+  - The card's clock watching the fence a submission signals behind its lists instead of a
+    signal of its own per send, as a switch (`VICTORYX_CARD_CLOCK_OWN_FENCES=0`) (294efd7
+    `ClockMark`).
+  - A deferred recording of state commands only done at its close with no list of ours, as a
+    switch (`VICTORYX_THIN_EMPTY_ELIDE`), and frame generation's inputs of a recording the
+    title gave up let go when its list of ours is (b96831a).
+  - A title list's waits recorded again and its fills on the card in one list of ours ahead of
+    it, as a switch (`VICTORYX_MERGE_PRELUDES`) (94e8ede `record_prelude`, its standalone part;
+    not its appending to title lists or its barrier folding).
 
 ## Fixes from larp-more-better
 
@@ -324,6 +341,11 @@ which licence. Nothing listed here is presented as ReVIve's own.
     `VICTORYX_MAIN_PRIO`) (`joinwake.rs`).
   - The title's own thread priorities retuned by thread entry, as a switch
     (`VICTORYX_TITLE_PRIO`) (`placement.rs`).
+  - The card's copy of a list's indirect budget zeroed at the end of the list's run, after its
+    notes are copied out, and a recording that starts on such a copy doing no zero of its own,
+    as a switch (`VICTORYX_BUDGET_ZERO_AT_CLOSE`); with its tests, written for our lists. Our
+    zero there is a copy from zeros (its `WriteBufferImmediate` path ran ahead of the copy
+    out on an RDNA card in our test).
 
 ## Pipeline workers from VIctory Bogdy
 

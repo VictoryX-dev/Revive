@@ -1628,19 +1628,73 @@ struct CardClock {
     waits: [std::sync::Condvar; 2],
 }
 
+/// The signal behind one send to a queue, which the card reaches once it
+/// has run the send's lists. With `VICTORYX_CARD_CLOCK_OWN_FENCES=0`
+/// (batch B10) a title submission is marked by the signal on the host's
+/// fence it sends anyway, and the clock sends no signal of its own for it:
+/// one `Signal` call less on the submitting thread for each submission.
+/// Every other send keeps the clock's own signal. Ported from
+/// skuza-oss/vodka 294efd7 (GPL-3.0-or-later) `ClockMark`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ClockMark {
+    /// The clock's own fence of the queue ([`CardClock::fences`]).
+    Own(u64),
+    /// The host's fence of the queue ([`Host::fences`]).
+    Host(u64),
+}
+
+/// What the clock's threads wait for to know that a queue has run every
+/// send noted on it so far: the newest value of the clock's own fence and
+/// the largest of the host's fence among the sends' marks.
+///
+/// Not just the mark of the send noted last: sends to a queue come from
+/// several threads, and a host fence's signal is noted after it was sent,
+/// outside the clock's lock, so a mark noted later may stand earlier on the
+/// queue than one noted before it (the title signals host 10; another
+/// thread sends lists and the clock's own 5 behind them; then host 10 is
+/// noted). Each fence alone is signalled in the order of its values (the
+/// clock's own under the clock's lock, the host's under the submission
+/// lock), so once the card has reached both maxima every noted send has run.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ClockMarks {
+    own: u64,
+    host: u64,
+}
+
+impl ClockMarks {
+    /// `mark`, a send's, noted.
+    fn noted(&mut self, mark: ClockMark) {
+        match mark {
+            ClockMark::Own(value) => self.own = self.own.max(value),
+            ClockMark::Host(value) => self.host = self.host.max(value),
+        }
+    }
+
+    /// The fences and values to wait for on host queue `queue`; a value of
+    /// 0 (no send marked on that fence yet) needs no wait.
+    fn on<'a>(&self, clock: &'a CardClock, queue: usize) -> [(&'a ID3D12Fence, u64); 2] {
+        [(&clock.fences[queue], self.own), (&clock.host[queue], self.host)]
+    }
+}
+
 /// [`CardClock`]'s state.
 struct ClockState {
-    /// Signals sent so far on each queue's fence.
+    /// Sends noted so far on each queue.
     sent: [u64; 2],
+    /// Signals sent so far on each queue's own fence of the clock (all of
+    /// the sends with `VICTORYX_CARD_CLOCK_OWN_FENCES` on, the default).
+    own: [u64; 2],
+    /// Per queue, what its sends noted so far are marked by.
+    marks: [ClockMarks; 2],
     /// Per queue, since when the card has reached its last signal (`None`
     /// while something sent to it is not run).
     idle: [Option<std::time::Instant>; 2],
     /// While both are idle: since when, and what [`worked`] said then.
     none: Option<(std::time::Instant, u64)>,
     /// Per queue, the waits for the other queue put on it and not yet
-    /// watched, oldest first: the signals sent on its fence before the
+    /// watched, oldest first: the marks of the sends noted before the
     /// wait, and the value of the other queue's host fence it waits for.
-    waits: [std::collections::VecDeque<(u64, u64)>; 2],
+    waits: [std::collections::VecDeque<(ClockMarks, u64)>; 2],
     /// Per queue, while it stands at a wait for the other queue (what was
     /// sent to it before the wait has run, the other has not reached the
     /// wait's value): since when.
@@ -1670,7 +1724,7 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         return;
     };
-    let reached = |fence: &ID3D12Fence, value: u64| {
+    let reached = |(fence, value): (&ID3D12Fence, u64)| {
         // SAFETY: a plain query; the fence and this thread's event.
         unsafe {
             if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
@@ -1690,7 +1744,9 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
                 state = clock.waits[queue].wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
-        reached(&clock.fences[queue], before);
+        for mark in before.on(clock, queue) {
+            reached(mark);
+        }
         // SAFETY: a plain query.
         if unsafe { clock.host[other].GetCompletedValue() } >= value {
             continue;
@@ -1700,13 +1756,31 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
             state.held[queue] = Some(std::time::Instant::now());
             clock_both(&mut state);
         }
-        reached(&clock.host[other], value);
+        reached((&clock.host[other], value));
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(since) = state.held[queue].take() {
             CARD_CLOCK_US[4 + queue].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         clock_both(&mut state);
     }
+}
+
+/// A send to host queue `queue` marked `mark` ([`Host::card_sent`]): the
+/// queue's idle stretch, if one was under way, ends here, with the card's
+/// if the other queue was idle too, and its clock thread waits for `mark`
+/// as well as for every mark noted before it ([`ClockMarks`]).
+fn clock_noted(clock: &CardClock, mut state: std::sync::MutexGuard<'_, ClockState>, queue: usize, mark: ClockMark) {
+    state.sent[queue] += 1;
+    state.marks[queue].noted(mark);
+    if state.idle[queue].take().is_some() {
+        if let Some((since, worked_then)) = state.none.take() {
+            CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
+        }
+        clock_both(&mut state);
+    }
+    drop(state);
+    clock.sent[queue].notify_one();
 }
 
 // SAFETY: fences (free-threaded) behind a lock.
@@ -1727,18 +1801,25 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
     let other = crate::queues::other(queue);
     let mut seen = 0;
     loop {
-        let target = {
+        let (target, mark) = {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
             let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
             while state.sent[queue] == seen {
                 state = clock.sent[queue].wait(state).unwrap_or_else(|e| e.into_inner());
             }
-            state.sent[queue]
+            (state.sent[queue], state.marks[queue])
         };
-        // SAFETY: the clock's fence and this thread's event.
-        unsafe {
-            if clock.fences[queue].SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
+        // Both fences, the clock's own and the host's: either may hold the
+        // mark of a send that stands last on the queue ([`ClockMarks`]).
+        for (fence, value) in mark.on(clock, queue) {
+            if value == 0 {
+                continue;
+            }
+            // SAFETY: a fence signalled on the queue and this thread's event.
+            unsafe {
+                if fence.SetEventOnCompletion(value, event).is_ok() {
+                    WaitForSingleObject(event, INFINITE);
+                }
             }
         }
         seen = target;
@@ -3135,6 +3216,20 @@ pub(crate) struct HostList {
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
     card_budget: OnceLock<Option<ID3D12Resource>>,
+    /// With `VICTORYX_BUDGET_ZERO_AT_CLOSE` (batch B10): this recording's
+    /// close zeroed the card's copy after copying it out and left it common
+    /// ([`HostList::card_budget_out`]). Cleared with the recording.
+    card_budget_zero_at_close: std::sync::atomic::AtomicBool,
+    /// The last submission of the list ran a recording that zeroed the card's
+    /// copy at its close: the next recording's clamps may start on it as it
+    /// is, with no zeroing of their own ([`HostList::budget`]). Kept across
+    /// resets (it says what the buffer holds); set at each submission that
+    /// sends a recording that used the budget.
+    card_budget_primed: std::sync::atomic::AtomicBool,
+    /// The host queue and fence value of the list's last submission that
+    /// used the budget: a submission of it on the other queue goes behind it,
+    /// so that its clamps never charge the buffer before that run zeroed it.
+    card_budget_submission: Mutex<Option<(usize, u64)>>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
@@ -4949,6 +5044,10 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
+    /// A clamp of this recording charged the card's copy of the budget, or
+    /// the recording zeroed it: the copy is in the unordered-access state at
+    /// the close, not common (`VICTORYX_BUDGET_ZERO_AT_CLOSE`, batch B10).
+    budget_charged: bool,
     /// The bytes of the indirect scratch buffer the clamps of this
     /// recording wrote, from its start ([`HostList::indirect_slot`]).
     indirect_used: u64,
@@ -5025,6 +5124,7 @@ impl Deferred {
             readbacks,
             readback_backs,
             budget_zeroed,
+            budget_charged,
             indirect_used,
             open_uses,
             at_close,
@@ -5055,6 +5155,7 @@ impl Deferred {
         readbacks.reuse();
         readback_backs.reuse();
         *budget_zeroed = false;
+        *budget_charged = false;
         *indirect_used = 0;
         open_uses.reuse();
         at_close.reuse();
@@ -8082,6 +8183,9 @@ impl Host {
                 leases: Mutex::new([lease, None, None]),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
+                card_budget_zero_at_close: std::sync::atomic::AtomicBool::new(false),
+                card_budget_primed: std::sync::atomic::AtomicBool::new(false),
+                card_budget_submission: Mutex::default(),
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
@@ -8124,6 +8228,8 @@ impl Host {
                     host: self.fences.clone(),
                     state: Mutex::new(ClockState {
                         sent: [0; 2],
+                        own: [0; 2],
+                        marks: [ClockMarks::default(); 2],
                         idle: [Some(now); 2],
                         none: None,
                         waits: Default::default(),
@@ -8188,12 +8294,17 @@ impl Host {
     /// until submission `number` has finished, so that no list is sent
     /// again while it may be on the card. `None` where no list could be
     /// had, the wait not be recorded or the list not be closed.
-    fn sync_list(&self, queue: usize, number: u64) -> Option<ID3D12CommandList> {
-        let kind = if queue == crate::queues::COMPUTE && crate::queues::async_compute_queue() {
+    /// The allocator kind of [`Host::sync_list`]'s list for host queue `queue`.
+    fn sync_kind(queue: usize) -> usize {
+        if queue == crate::queues::COMPUTE && crate::queues::async_compute_queue() {
             crate::allocators::COMPUTE
         } else {
             crate::allocators::DIRECT
-        };
+        }
+    }
+
+    fn sync_list(&self, queue: usize, number: u64) -> Option<ID3D12CommandList> {
+        let kind = Self::sync_kind(queue);
         let (lease, list) = self.small_list_kind(kind)?;
         crate::cardzones::layer(&list, false, "layer: title's waits for earlier work, recorded again");
         let recorded = crate::barriers::sync_on(&list).is_ok();
@@ -9311,23 +9422,29 @@ impl Host {
     /// way, ends here, with the card's if the other queue was idle too
     /// ([`CARD_CLOCK_US`]).
     fn card_sent(&self, queue: usize) {
+        self.card_noted(queue, None);
+    }
+
+    /// [`Host::card_sent`] for a send that signalled `mark` on host queue
+    /// `queue` right behind its lists: with `VICTORYX_CARD_CLOCK_OWN_FENCES=0`
+    /// the clock watches that signal instead of sending one of its own.
+    fn card_sent_at(&self, queue: usize, mark: ClockMark) {
+        self.card_noted(queue, (!crate::submitcpu::card_clock_own_fences()).then_some(mark));
+    }
+
+    fn card_noted(&self, queue: usize, mark: Option<ClockMark>) {
         let Some(clock) = self.card_clock() else {
             return;
         };
         let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.sent[queue] += 1;
-        // SAFETY: our queue and the clock's fence.
-        let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
-        if state.idle[queue].take().is_some() {
-            if let Some((since, worked_then)) = state.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-                CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
-            }
-            clock_both(&mut state);
-        }
-        drop(state);
-        clock.sent[queue].notify_one();
+        let mark = mark.unwrap_or_else(|| {
+            state.own[queue] += 1;
+            // SAFETY: our queue and the clock's fence.
+            let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.own[queue]) };
+            ClockMark::Own(state.own[queue])
+        });
+        clock_noted(clock, state, queue, mark);
     }
 
     /// Whether the host has what copies in the card's memory need (three
@@ -10584,8 +10701,14 @@ impl Host {
                     }
                     list.Close()?;
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    self.card_sent(crate::queues::GRAPHICS);
+                    let own = crate::submitcpu::card_clock_own_fences();
+                    if own {
+                        self.card_sent(crate::queues::GRAPHICS);
+                    }
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
+                    if !own {
+                        self.card_sent_at(crate::queues::GRAPHICS, ClockMark::Host(value));
+                    }
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
                     wait_card(self.event, "a submission waited for at once");
@@ -10658,7 +10781,7 @@ impl Host {
         // was sent to it so far has run, until the other reaches `value`.
         if let Some(clock) = self.card_clock() {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            let before = state.sent[queue];
+            let before = state.marks[queue];
             state.waits[queue].push_back((before, value));
             drop(state);
             clock.waits[queue].notify_one();
@@ -11641,6 +11764,12 @@ impl Host {
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
+        // The sync and fill lists before title lists, and the copy-back list behind them,
+        // for the frame line (`crate::submitcpu`).
+        let (mut prelude_lists, mut behind_lists) = (0usize, 0usize);
+        // The lists whose budget copy takes part in the zero at close
+        // (`VICTORYX_BUDGET_ZERO_AT_CLOSE`), told the submission once sent.
+        let mut budget_sent: Vec<&HostList> = Vec::new();
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -11674,14 +11803,24 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
-            if repeat.again
-                && repeat.syncs
+            let sync = repeat.again && repeat.syncs;
+            // With `VICTORYX_MERGE_PRELUDES=1` the title's waits recorded
+            // again go first in the list's prelude where it has one: one
+            // list of ours ahead of the title's instead of two.
+            let merged = sync
+                && crate::submitcpu::merge_preludes()
+                && Self::sync_kind(queue) == list.alloc_kind
+                && list.has_card_fills();
+            if sync
+                && !merged
                 && let Some(sync) = self.sync_list(queue, this_submission)
             {
                 lists.push(Some(sync));
+                prelude_lists += 1;
             }
-            if let Some(prelude) = list.prelude(&mut noted) {
+            if let Some(prelude) = list.prelude(&mut noted, merged) {
                 lists.push(Some(prelude));
+                prelude_lists += 1;
             }
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
@@ -11699,6 +11838,17 @@ impl Host {
                 // leave are the textures' from here.
                 list.layouts_submitted();
                 lists.push(Some((&*list.list).clone()));
+                // The budget's copy zeroed at the close of the list's last
+                // run on the other queue: this run goes behind it.
+                if list.card_budget_tracked() {
+                    let prior = *list.card_budget_submission.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((prior_queue, fence)) = prior
+                        && prior_queue != queue
+                    {
+                        self.order(queue, fence, crate::queues::WHY_SHARED);
+                    }
+                    budget_sent.push(list);
+                }
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -11717,6 +11867,7 @@ impl Host {
         if !own {
             if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
                 lists.push(Some(behind));
+                behind_lists += 1;
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
@@ -11829,6 +11980,7 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        crate::submitcpu::submission(lists.len(), prelude_lists, behind_lists);
         // The signal behind the sends: with some of them in this submission's own lists, the
         // first one behind those.
         let sends_in_lists = with.as_ref().is_some_and(|with| !with.lists.is_empty());
@@ -11908,12 +12060,18 @@ impl Host {
                 self.behind_copies(queue);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
-            self.card_sent(queue);
+            match &signalled {
+                Ok((_, fence)) => self.card_sent_at(queue, ClockMark::Host(*fence)),
+                Err(_) => self.card_sent(queue),
+            }
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            for list in budget_sent.drain(..) {
+                list.card_budget_submitted(queue, fence);
+            }
             for handle in with.into_iter().flat_map(|with| with.loaded) {
                 crate::mips::sent(handle);
             }
@@ -12007,7 +12165,7 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
-                    self.card_sent(crate::queues::GRAPHICS);
+                    self.card_sent_at(crate::queues::GRAPHICS, ClockMark::Host(value));
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
                 match waited {
@@ -12087,6 +12245,10 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        // Run and waited for: nothing to go behind.
+        for list in budget_sent.drain(..) {
+            list.card_budget_submitted(crate::queues::GRAPHICS, 0);
+        }
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
@@ -12644,6 +12806,7 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
+        self.card_budget_zero_at_close.store(false, Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
             deferred.clear();
@@ -13182,14 +13345,27 @@ impl HostList {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
     }
 
+    /// Whether the list has fills for its prelude ([`HostList::prelude`]).
+    fn has_card_fills(&self) -> bool {
+        !self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
     /// At submission: the list that runs just before this one with the
     /// fills done on the card ([`fill_late`]), if it has any. What it
     /// reads goes into `noted`.
-    fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
+    ///
+    /// With `sync` (`VICTORYX_MERGE_PRELUDES`, batch B10) the title's waits
+    /// for earlier work, recorded again for a list submitted again
+    /// ([`Host::sync_list`]), go first in it: the same global barrier ahead
+    /// of the same copies, in one list of ours instead of two. The caller
+    /// passes it only for a list with fills, on the sync list's kind. After
+    /// skuza-oss/vodka 94e8ede `record_prelude` (GPL-3.0-or-later), its
+    /// standalone part only: nothing is appended to a title list.
+    fn prelude(&self, noted: &mut PreludeNotes, sync: bool) -> Option<ID3D12CommandList> {
         let _zone = vx_tracy::zone!("list prelude");
         let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
         noted.read.extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
-        if fills.is_empty() {
+        if fills.is_empty() && !sync {
             return None;
         }
         let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list_kind(self.alloc_kind))).as_ref() else {
@@ -13200,6 +13376,13 @@ impl HostList {
         // buffers are live.
         let recorded = unsafe {
             self.open_side(LEASE_PRELUDE, list).and_then(|()| {
+                if sync {
+                    crate::cardzones::layer(list, false, "layer: title's waits for earlier work, recorded again");
+                    // As the sync list: where the barrier interface is missing,
+                    // nothing is recorded again.
+                    let _ = crate::barriers::sync_on(list);
+                    crate::cardzones::layer_close(list);
+                }
                 crate::cardzones::layer(list, false, "layer: preludes");
                 // Behind what the flights' shaders wrote to the copies,
                 // into the scratch (a GPU upload heap's buffer, in the
@@ -14030,11 +14213,48 @@ impl HostList {
             })));
             drop(deferred);
             if let Some(card) = card {
-                self.zero_card_budget(card);
+                // With the zero at close: a list whose last submitted run
+                // zeroed the copy at its end starts on it as it is, common,
+                // and its first clamp promotes it ([`HostList::budget_charged`]).
+                if crate::submitcpu::zero_at_begin(
+                    crate::submitcpu::budget_zero_at_close(),
+                    self.card_budget_primed.load(Ordering::Relaxed),
+                ) {
+                    self.zero_card_budget(card);
+                    self.deferred().budget_charged = true;
+                } else {
+                    self.mark_work();
+                }
             }
         }
         // SAFETY: a live buffer.
         Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+    }
+
+    /// A clamp (or the diagnostics' check) recorded a dispatch that charges
+    /// [`HostList::budget`]: the card's copy is in the unordered-access state
+    /// from there (promoted from common when nothing zeroed it in the list),
+    /// and the close transitions it from that state.
+    pub(crate) fn budget_charged(&self) {
+        self.deferred().budget_charged = true;
+    }
+
+    /// The list is in a submission sent to `queue`, signalled at `fence` (0:
+    /// one waited for, finished at the return): whether its recording zeroed
+    /// the budget's copy at its close is what the next recording starts on.
+    fn card_budget_submitted(&self, queue: usize, fence: u64) {
+        self.card_budget_primed
+            .store(self.card_budget_zero_at_close.load(Ordering::Relaxed), Ordering::Relaxed);
+        *self.card_budget_submission.lock().unwrap_or_else(|e| e.into_inner()) = (fence > 0).then_some((queue, fence));
+    }
+
+    /// Whether the list's submission takes part in the budget's zero at
+    /// close: it used the card's copy, and the switch is on or its last run
+    /// left the copy zeroed.
+    fn card_budget_tracked(&self) -> bool {
+        (crate::submitcpu::budget_zero_at_close() || self.card_budget_primed.load(Ordering::Relaxed))
+            && self.card_budget.get().is_some_and(Option::is_some)
+            && self.deferred().budget_zeroed
     }
 
     /// The budget's words in the card's own memory, zeroed by the list itself
@@ -14079,8 +14299,20 @@ impl HostList {
     /// Before the list closes, if this recording charged the card's copy
     /// of the budget: its notes on mesh records go to the mapped words
     /// (read at the next submission), and it goes back to common.
+    ///
+    /// With `VICTORYX_BUDGET_ZERO_AT_CLOSE` (batch B10) the copy is zeroed
+    /// here too, after the copy out, for the list's next recording: the
+    /// zero and its two transitions move from before the first clamp, in
+    /// the middle of the title's work, to the end of the list, next to the
+    /// transitions already there. A recording that started on a zeroed copy
+    /// and charged nothing leaves it as it is (common, still zero). Ported
+    /// from larp-more-better/larp-more-better 2f3d9c9 (GPL-3.0-or-later).
     fn card_budget_out(&self) {
-        if !self.deferred().budget_zeroed {
+        let (zeroed, charged) = {
+            let deferred = self.deferred();
+            (deferred.budget_zeroed, deferred.budget_charged)
+        };
+        if !zeroed {
             return;
         }
         let (Some(Some(card)), Some(Some((mapped, _)))) =
@@ -14088,6 +14320,17 @@ impl HostList {
         else {
             return;
         };
+        // The zero is a copy from zeros: a `WriteBufferImmediate` there ran
+        // ahead of the copy out before it on an RDNA card, the transition
+        // between them notwithstanding, and the notes read back were zero.
+        // With no zeros to copy, the next recording zeroes the copy itself.
+        let zeros = crate::submitcpu::budget_zero_at_close().then(|| host().and_then(zeros_copy_source)).flatten();
+        let at_close = zeros.is_some();
+        if !charged {
+            let primed = self.card_budget_primed.load(Ordering::Relaxed);
+            self.card_budget_zero_at_close.store(at_close && primed, Ordering::Relaxed);
+            return;
+        }
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         self.mark_work();
@@ -14099,12 +14342,27 @@ impl HostList {
             )]);
             // The budget spent too, for the frame line (`BUDGET_SPENT`).
             self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            )]);
+            if let Some(zeros) = zeros {
+                self.list.ResourceBarrier(&[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                self.list.CopyBufferRegion(card, 0, zeros, 0, 40);
+                self.list.ResourceBarrier(&[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            } else {
+                self.list.ResourceBarrier(&[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
         }
+        self.card_budget_zero_at_close.store(at_close, Ordering::Relaxed);
     }
 
     /// A device-local unordered-access buffer of at least `size` bytes for
@@ -16370,6 +16628,7 @@ impl Meter {
             );
         }
         late_line(frames);
+        crate::submitcpu::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -20039,6 +20298,9 @@ pub(crate) mod pix_test_support {
             leases: Mutex::new([None, None, None]),
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
+            card_budget_zero_at_close: std::sync::atomic::AtomicBool::new(false),
+            card_budget_primed: std::sync::atomic::AtomicBool::new(false),
+            card_budget_submission: Mutex::default(),
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
             has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
@@ -21500,5 +21762,351 @@ mod card_wait_bound_tests {
         assert_eq!(parse_card_wait_bound_s(Some("-5")), None);
         assert_eq!(parse_card_wait_bound_s(Some("soon")), None);
         assert_eq!(parse_card_wait_bound_s(Some("1.5")), None);
+    }
+}
+
+// batch B10
+/// `VICTORYX_BUDGET_ZERO_AT_CLOSE` on a real card: what the card's copy of
+/// a list's budget holds after each run, and which recordings start on it
+/// as it is. After larp-more-better/larp-more-better 2f3d9c9's tests
+/// (GPL-3.0-or-later), written for our lists.
+#[cfg(test)]
+mod budget_zero_at_close_tests {
+    use super::*;
+    use crate::submitcpu::tests::with_budget_zero_at_close;
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+    const WORDS: usize = 10;
+    const GARBAGE: u32 = 0xBAD0_0000;
+
+    /// A list of the test's own that records `record`, then runs and is
+    /// waited for.
+    fn side(host: &Host, record: impl FnOnce(&HostList)) {
+        let list = host.new_list().expect("a host list");
+        list.mark_work();
+        record(&list);
+        list.close();
+        host.execute(&[&list]);
+    }
+
+    fn write(list: &ID3D12GraphicsCommandList, card: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES, words: &[(usize, u32)]) {
+        let list2: ID3D12GraphicsCommandList2 = list.cast().expect("list2");
+        // SAFETY: an open list; a live buffer, in `from`.
+        unsafe {
+            let at = card.GetGPUVirtualAddress();
+            let params: Vec<_> = words
+                .iter()
+                .map(|&(k, value)| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + 4 * k as u64, Value: value })
+                .collect();
+            list.ResourceBarrier(&[transition(card, from, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list2.WriteBufferImmediate(params.len() as u32, params.as_ptr(), None);
+            list.ResourceBarrier(&[transition(card, D3D12_RESOURCE_STATE_COPY_DEST, to)]);
+        }
+    }
+
+    /// What a clamp does to the copy: writes it, leaving it for unordered
+    /// access (a promotion from common on a copy nothing zeroed in the list).
+    fn charge(list: &HostList, card: &ID3D12Resource, words: &[(usize, u32)]) {
+        let from = if list.deferred().budget_charged {
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+        } else {
+            D3D12_RESOURCE_STATE_COMMON
+        };
+        write(&list.list, card, from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, words);
+        list.budget_charged();
+    }
+
+    fn card_words(host: &Host, card: &ID3D12Resource) -> Vec<u32> {
+        let (probe, data) = host.shared_buffer(Pool::Bind, 256).expect("a probe buffer");
+        // SAFETY: the probe's mapped bytes.
+        unsafe { std::ptr::write_bytes(data, 0xEE, 256) };
+        // SAFETY: an open list; both buffers live and common.
+        side(host, |l| unsafe { l.list.CopyBufferRegion(&probe, 0, card, 0, 4 * WORDS as u64) });
+        // SAFETY: the probe's mapped words, written by the run waited for.
+        (0..WORDS).map(|k| unsafe { data.cast::<u32>().add(k).read_volatile() }).collect()
+    }
+
+    fn mapped(list: &HostList) -> Vec<u32> {
+        let (_, data) = list.budget.get().and_then(Option::as_ref).expect("the mapped budget");
+        // SAFETY: the list's mapped words.
+        (0..WORDS).map(|k| unsafe { (*data as *const u32).add(k).read_volatile() }).collect()
+    }
+
+    fn primed(list: &HostList) -> bool {
+        list.card_budget_primed.load(Ordering::Relaxed)
+    }
+
+    fn with(words: &[(usize, u32)]) -> Vec<u32> {
+        let mut out = vec![0; WORDS];
+        for &(k, value) in words {
+            out[k] = value;
+        }
+        out
+    }
+
+    /// A host list with its card copy, the copy filled with garbage.
+    fn setup() -> Option<(&'static Host, HostList, ID3D12Resource)> {
+        let host = host()?;
+        let list = host.new_list().ok()?;
+        let card = list.card_budget.get_or_init(|| list.make_card_budget()).clone()?;
+        let garbage: Vec<(usize, u32)> = (0..WORDS).map(|k| (k, GARBAGE + k as u32)).collect();
+        side(host, |l| write(&l.list, &card, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON, &garbage));
+        Some((host, list, card))
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn on_each_run_leaves_the_copy_zeroed_and_the_next_starts_on_it() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, list, card)) = setup() else { return };
+        with_budget_zero_at_close(true, || {
+            let first = [(0, 0x100), (1, 0x101), (5, 0x105)];
+            assert!(list.budget().is_some());
+            assert!(list.deferred().budget_charged, "never submitted: zeroed in the list");
+            charge(&list, &card, &first);
+            list.close();
+            assert!(!primed(&list), "primed only by a submission");
+            host.execute(&[&list]);
+            assert!(primed(&list));
+            assert_eq!(mapped(&list), with(&first), "copied out before the zero");
+            assert_eq!(card_words(host, &card), vec![0; WORDS]);
+
+            list.reset();
+            assert!(primed(&list), "a reset keeps what the buffer holds");
+            assert!(list.budget().is_some());
+            assert!(!list.deferred().budget_charged, "started on the zeroed copy");
+            let second = [(0, 0x200), (2, 0x202)];
+            charge(&list, &card, &second);
+            list.close();
+            host.execute(&[&list]);
+            assert_eq!(mapped(&list), with(&second), "no residue of the first run");
+            assert_eq!(card_words(host, &card), vec![0; WORDS]);
+            // The same recording again (the title's list run twice).
+            host.execute(&[&list]);
+            assert_eq!(mapped(&list), with(&second));
+            assert_eq!(card_words(host, &card), vec![0; WORDS]);
+            assert!(primed(&list));
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn on_a_primed_recording_that_charges_nothing_changes_nothing() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, list, card)) = setup() else { return };
+        with_budget_zero_at_close(true, || {
+            assert!(list.budget().is_some());
+            charge(&list, &card, &[(3, 0x303)]);
+            list.close();
+            host.execute(&[&list]);
+            list.reset();
+            // A budget asked for and no clamp recorded: no transition at the
+            // close (the copy is common, not unordered access).
+            assert!(list.budget().is_some());
+            list.close();
+            host.execute(&[&list]);
+            assert!(primed(&list));
+            assert_eq!(mapped(&list), vec![0; WORDS]);
+            assert_eq!(card_words(host, &card), vec![0; WORDS]);
+            // SAFETY: a plain query.
+            unsafe { host.device.GetDeviceRemovedReason() }.expect("the device stays");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn on_a_recording_given_up_leaves_the_list_unprimed() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, list, card)) = setup() else { return };
+        with_budget_zero_at_close(true, || {
+            assert!(list.budget().is_some());
+            list.close();
+            list.reset();
+            assert!(!primed(&list));
+            assert!(list.budget().is_some());
+            assert!(list.deferred().budget_charged, "still zeroed in the list");
+            let words = [(4, 0x404)];
+            charge(&list, &card, &words);
+            list.close();
+            host.execute(&[&list]);
+            assert!(primed(&list));
+            assert_eq!(mapped(&list), with(&words));
+            assert_eq!(card_words(host, &card), vec![0; WORDS]);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn off_keeps_the_zero_in_the_list_and_the_copy_written() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, list, card)) = setup() else { return };
+        with_budget_zero_at_close(false, || {
+            let first = [(0, 0x100), (6, 0x106)];
+            assert!(list.budget().is_some());
+            charge(&list, &card, &first);
+            list.close();
+            host.execute(&[&list]);
+            assert!(!primed(&list));
+            assert_eq!(mapped(&list), with(&first));
+            assert_eq!(card_words(host, &card), with(&first), "as today: zeroed at the next use");
+            list.reset();
+            assert!(list.budget().is_some());
+            assert!(list.deferred().budget_charged);
+            let second = [(1, 0x201)];
+            charge(&list, &card, &second);
+            list.close();
+            host.execute(&[&list]);
+            assert_eq!(mapped(&list), with(&second));
+        });
+    }
+}
+
+// batch B10
+/// The card's clock watching the host's fence as well as its own
+/// (`VICTORYX_CARD_CLOCK_OWN_FENCES=0`): a queue is idle once both fences
+/// reach the largest values noted on them, and not before.
+#[cfg(test)]
+mod clock_mark_tests {
+    use super::*;
+
+    fn idle(clock: &CardClock, queue: usize) -> bool {
+        clock.state.lock().unwrap().idle[queue].is_some()
+    }
+
+    fn until(what: impl Fn() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            if what() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        false
+    }
+
+    /// A mark noted late (a host value sent before an own one noted ahead
+    /// of it) neither lowers a fence's value nor replaces the other's.
+    #[test]
+    fn marks_keep_the_largest_value_of_each_fence() {
+        let mut marks = ClockMarks::default();
+        for mark in [ClockMark::Host(10), ClockMark::Own(5), ClockMark::Host(7), ClockMark::Own(4)] {
+            marks.noted(mark);
+        }
+        assert_eq!(marks, ClockMarks { own: 5, host: 10 });
+    }
+
+    /// A clock over fresh fences of `host`'s device, its watching thread
+    /// started for `queue`.
+    fn watched(host: &Host, queue: usize) -> &'static CardClock {
+        // SAFETY: plain fences on our device, signalled from the CPU here.
+        let fence = || unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let clock: &'static CardClock = Box::leak(Box::new(CardClock {
+            fences: [fence(), fence()],
+            host: [fence(), fence()],
+            state: Mutex::new(ClockState {
+                sent: [0; 2],
+                own: [0; 2],
+                marks: [ClockMarks::default(); 2],
+                idle: [Some(std::time::Instant::now()); 2],
+                none: None,
+                waits: Default::default(),
+                held: [None; 2],
+                both: None,
+            }),
+            sent: [std::sync::Condvar::new(), std::sync::Condvar::new()],
+            waits: [std::sync::Condvar::new(), std::sync::Condvar::new()],
+        }));
+        std::thread::spawn(move || card_clock_watch(clock, queue));
+        clock
+    }
+
+    /// The race the marks are kept for: host 5 is noted, then the clock's
+    /// own 1, which the queue reached first or last. Either way the queue
+    /// is not idle until both are reached.
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn a_queue_is_idle_only_once_both_fences_are_reached() {
+        let Some(host) = host() else { return };
+        let queue = crate::queues::GRAPHICS;
+        for own_first in [false, true] {
+            let clock = watched(host, queue);
+            clock_noted(clock, clock.state.lock().unwrap(), queue, ClockMark::Host(5));
+            clock_noted(clock, clock.state.lock().unwrap(), queue, ClockMark::Own(1));
+            let mut signals = [(&clock.host[queue], 5), (&clock.fences[queue], 1)];
+            if own_first {
+                signals.reverse();
+            }
+            let [(first, at), (last, value)] = signals;
+            // SAFETY: the test's fences, signalled from the CPU.
+            unsafe { first.Signal(at) }.unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(!idle(clock, queue), "idle with one of the fences not reached (own first: {own_first})");
+            // SAFETY: as above.
+            unsafe { last.Signal(value) }.unwrap();
+            assert!(until(|| idle(clock, queue)), "not idle with both fences reached (own first: {own_first})");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn a_queue_is_idle_once_the_fence_of_its_last_mark_is_reached() {
+        let Some(host) = host() else { return };
+        let queue = crate::queues::GRAPHICS;
+        let clock = watched(host, queue);
+        let marks = [
+            (ClockMark::Host(3), &clock.host[queue], 3),
+            (ClockMark::Own(1), &clock.fences[queue], 1),
+            (ClockMark::Host(7), &clock.host[queue], 7),
+        ];
+        for (mark, fence, value) in marks {
+            clock_noted(clock, clock.state.lock().unwrap(), queue, mark);
+            assert!(!idle(clock, queue));
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(!idle(clock, queue), "idle before the mark's fence was reached");
+            // SAFETY: the test's fence, signalled from the CPU.
+            unsafe { fence.Signal(value) }.unwrap();
+            assert!(until(|| idle(clock, queue)), "not idle after the mark's fence was reached");
+        }
+    }
+}
+
+// batch B10
+/// `VICTORYX_MERGE_PRELUDES`: the title's waits recorded again in a list's
+/// own prelude.
+#[cfg(test)]
+mod merged_prelude_tests {
+    use super::*;
+
+    #[test]
+    fn the_sync_list_kind_follows_the_queue() {
+        assert_eq!(Host::sync_kind(crate::queues::GRAPHICS), crate::allocators::DIRECT);
+        let compute = Host::sync_kind(crate::queues::COMPUTE);
+        assert!(compute == crate::allocators::COMPUTE || compute == crate::allocators::DIRECT);
+    }
+
+    /// A prelude with the waits and no fills is still a list the card runs
+    /// (the waits alone); without either there is none.
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn a_prelude_holds_the_waits_recorded_again() {
+        let Some(host) = host() else { return };
+        let list = host.new_list().expect("a host list");
+        list.close();
+        let mut noted = PreludeNotes::default();
+        assert!(!list.has_card_fills());
+        assert!(list.prelude(&mut noted, false).is_none());
+        let prelude = list.prelude(&mut noted, true).expect("the waits alone");
+        let queue = &host.queues[crate::queues::GRAPHICS];
+        // SAFETY: a closed list of ours, run and waited for.
+        unsafe {
+            queue.ExecuteCommandLists(&[Some(prelude)]);
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            assert_eq!(WaitForSingleObject(event, 10_000), windows::Win32::Foundation::WAIT_OBJECT_0);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            host.device.GetDeviceRemovedReason().expect("the device stays");
+        }
     }
 }

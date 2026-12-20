@@ -1,0 +1,247 @@
+//! The submission and list work of the processor: what it counts once a
+//! second, and the switches of the ports from the forks that change it.
+//!
+//! Why the counts: each switch below saves the processor (or the card a
+//! barrier) a little, and each is in the class of change (submission order,
+//! list boundaries, state across submissions) that cost us a week of flicker
+//! before. They stay off until a measured run shows the work they save is
+//! there on this title, and the counts say how much of it there is: lists per
+//! frame and per submission (prelude lists alone), translations that held
+//! only state, title submissions whose lists at or behind a cut at a memory
+//! wait were still being translated, with lists ahead of the cut that could
+//! have gone to the card meanwhile, and the bytes of the alias pool's
+//! zeroing done by a clear and by a copy.
+//!
+//! Every switch is read once, and each is off (today's behaviour) unless set.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Whether `value` turns a switch that is off by default on: `1`, `on`,
+/// `true` or `yes`, trimmed, any case.
+fn on_word(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|w| v.eq_ignore_ascii_case(w)))
+}
+
+/// Whether `value` turns a switch that is on by default off: `0`, `off`,
+/// `false` or `no`, trimmed, any case.
+fn off_word(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| ["0", "off", "false", "no"].iter().any(|w| v.eq_ignore_ascii_case(w)))
+}
+
+fn read_once(cell: &OnceLock<bool>, var: &str, default: bool) -> bool {
+    *cell.get_or_init(|| {
+        let value = std::env::var(var).ok();
+        let on = if default { !off_word(value.as_deref()) } else { on_word(value.as_deref()) };
+        if on != default {
+            tracing::info!(on, "submission CPU: {var} set");
+        }
+        on
+    })
+}
+
+/// `VICTORYX_BUDGET_ZERO_AT_CLOSE=1`: the indirect budget a list's clamps
+/// charge is zeroed at the end of the list's run, ready for the next one,
+/// instead of in the middle of the list before its first clamp
+/// (`crate::host` `HostList::budget`). Off by default.
+pub(crate) fn budget_zero_at_close() -> bool {
+    #[cfg(test)]
+    if let Some(on) = tests::BUDGET_AT_CLOSE.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    read_once(&ON, "VICTORYX_BUDGET_ZERO_AT_CLOSE", false)
+}
+
+/// `VICTORYX_CARD_CLOCK_OWN_FENCES`: the card's clock (the busy share of
+/// the frame line and the HUD) sends a signal of its own on a queue's clock
+/// fence behind every send, as it always did. `0`: a title submission,
+/// which signals the host's fence right behind its lists, is watched by
+/// that signal instead (`crate::host` `ClockMark`), one `Signal` call less
+/// on the submitting thread each; the clock then waits for both fences
+/// (`crate::host` `ClockMarks`). On by default until the busy share is
+/// checked against the old way on a play.
+pub(crate) fn card_clock_own_fences() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    read_once(&ON, "VICTORYX_CARD_CLOCK_OWN_FENCES", true)
+}
+
+/// `VICTORYX_THIN_EMPTY_ELIDE=1`: a deferred recording that holds only
+/// state commands since its reset, with nothing handed over, is done at its
+/// close with no list of ours and no translation (`crate::list::thin`). Off
+/// by default.
+pub(crate) fn thin_empty_elide() -> bool {
+    #[cfg(test)]
+    if let Some(on) = tests::EMPTY_ELIDE.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    read_once(&ON, "VICTORYX_THIN_EMPTY_ELIDE", false)
+}
+
+/// `VICTORYX_MERGE_PRELUDES=1`: a title list submitted again whose waits
+/// are recorded again, and that has fills done on the card ahead of it,
+/// gets one list of ours ahead of it holding both, instead of two
+/// (`crate::host` `HostList::prelude`). Off by default.
+pub(crate) fn merge_preludes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    read_once(&ON, "VICTORYX_MERGE_PRELUDES", false)
+}
+
+/// Whether a list may start on a budget the end of its last run zeroed: only
+/// when zeroing at close is on and that run was submitted with the zero
+/// recorded. Otherwise the list zeroes the budget itself before its first
+/// clamp, as before.
+pub(crate) fn zero_at_begin(at_close: bool, primed: bool) -> bool {
+    !(at_close && primed)
+}
+
+/// Counts of the last second, read by [`line`].
+static LISTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const SUBMISSIONS: usize = 0;
+const SENT: usize = 1;
+const PRELUDES: usize = 2;
+const BEHIND: usize = 3;
+
+/// A title submission of ours went to a host queue: `sent` lists in all, of
+/// them `preludes` the sync and fill lists before title lists and `behind`
+/// the copy-back list after them.
+pub(crate) fn submission(sent: usize, preludes: usize, behind: usize) {
+    LISTS[SUBMISSIONS].fetch_add(1, Relaxed);
+    LISTS[SENT].fetch_add(sent as u64, Relaxed);
+    LISTS[PRELUDES].fetch_add(preludes as u64, Relaxed);
+    LISTS[BEHIND].fetch_add(behind as u64, Relaxed);
+}
+
+/// Deferred lists (`crate::list::thin`): recordings closed with only state
+/// commands since their reset, title submissions that held a list cut at a
+/// memory wait while lists before it were still being translated, and
+/// pure-state recordings marked done without a list of ours.
+static THIN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const PURE_STATE: usize = 0;
+const CUT_IN_FLIGHT: usize = 1;
+const ELIDED: usize = 2;
+
+/// A deferred recording was closed holding only state commands.
+pub(crate) fn pure_state_closed() {
+    THIN[PURE_STATE].fetch_add(1, Relaxed);
+}
+
+/// A pure-state recording was marked done without a list of ours
+/// (`VICTORYX_THIN_EMPTY_ELIDE`).
+pub(crate) fn empty_elided() {
+    THIN[ELIDED].fetch_add(1, Relaxed);
+}
+
+/// A title submission's lists had a cut at a memory wait with lists ahead
+/// of it, and a list at or behind the cut was still being translated when
+/// the submission began to wait for them: the lists ahead of the cut could
+/// have gone to the card meanwhile (VODKA's prefix send, G094).
+pub(crate) fn cut_in_flight() {
+    THIN[CUT_IN_FLIGHT].fetch_add(1, Relaxed);
+}
+
+/// The alias pool's zeroing of textures taken into use after a discard
+/// (`crate::barriers` `zero_textures`): bytes by a render target clear, then
+/// bytes by a copy from a buffer of zeros.
+static ZEROED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `bytes` of a subresource zeroed by a clear (`copied` false) or a copy.
+pub(crate) fn zeroed(bytes: u64, copied: bool) {
+    ZEROED[usize::from(copied)].fetch_add(bytes, Relaxed);
+}
+
+/// The frame line's part of these counts, per frame, over `frames` frames.
+pub(crate) fn line(frames: f64) {
+    let lists = LISTS.each_ref().map(|c| c.swap(0, Relaxed));
+    let thin = THIN.each_ref().map(|c| c.swap(0, Relaxed));
+    let zeroed = ZEROED.each_ref().map(|c| c.swap(0, Relaxed));
+    if lists[SUBMISSIONS] == 0 && thin.iter().all(|&n| n == 0) && zeroed.iter().all(|&n| n == 0) {
+        return;
+    }
+    let per = |n: u64| n as f64 / frames.max(1.0);
+    tracing::debug!(
+        "submission CPU per frame: {:.1} submissions of title lists sending {:.1} host lists ({:.1} a submission), of them \
+         {:.1} prelude lists and {:.2} copy-back lists; deferred recordings with only state commands {:.1} (of them {:.1} \
+         elided), submissions waiting on translations at or behind a cut at a memory wait with lists ahead of it \
+         {:.2}; alias pool zeroed by clears {:.2} MB, by copies {:.2} MB",
+        per(lists[SUBMISSIONS]),
+        per(lists[SENT]),
+        lists[SENT] as f64 / (lists[SUBMISSIONS].max(1)) as f64,
+        per(lists[PRELUDES]),
+        per(lists[BEHIND]),
+        per(thin[PURE_STATE]),
+        per(thin[ELIDED]),
+        per(thin[CUT_IN_FLIGHT]),
+        per(zeroed[0]) / 1e6,
+        per(zeroed[1]) / 1e6,
+    );
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    thread_local! {
+        /// A test's own value of [`budget_zero_at_close`] on its thread.
+        pub(crate) static BUDGET_AT_CLOSE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        /// A test's own value of [`thin_empty_elide`] on its thread.
+        pub(crate) static EMPTY_ELIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Runs `f` with [`thin_empty_elide`] as `on` on this thread.
+    pub(crate) fn with_empty_elide<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                EMPTY_ELIDE.with(|c| c.set(self.0));
+            }
+        }
+        let _restore = Restore(EMPTY_ELIDE.with(|c| c.replace(Some(on))));
+        f()
+    }
+
+    /// Runs `f` with [`budget_zero_at_close`] as `on` on this thread.
+    pub(crate) fn with_budget_zero_at_close<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                BUDGET_AT_CLOSE.with(|c| c.set(self.0));
+            }
+        }
+        let _restore = Restore(BUDGET_AT_CLOSE.with(|c| c.replace(Some(on))));
+        f()
+    }
+
+    #[test]
+    fn off_by_default_switches_take_only_on_words() {
+        for v in ["1", "on", " TRUE ", "Yes"] {
+            assert!(on_word(Some(v)), "{v}");
+        }
+        for v in [None, Some(""), Some("0"), Some("off"), Some("2"), Some("auto")] {
+            assert!(!on_word(v), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn on_by_default_switches_take_only_off_words() {
+        for v in ["0", "off", " FALSE ", "No"] {
+            assert!(off_word(Some(v)), "{v}");
+        }
+        for v in [None, Some(""), Some("1"), Some("on"), Some("2")] {
+            assert!(!off_word(v), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_zeroes_its_own_budget_unless_a_zeroed_run_was_submitted() {
+        assert!(zero_at_begin(false, false));
+        assert!(zero_at_begin(false, true));
+        assert!(zero_at_begin(true, false));
+        assert!(!zero_at_begin(true, true));
+    }
+}
