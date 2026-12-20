@@ -1623,11 +1623,25 @@ fn inflate_into_vec(source: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<
 }
 
 /// Inflates a zlib stream into a newly allocated buffer of up to `max_out`
-/// bytes without zero-initializing it first (used by `inflate_cache` misses).
+/// bytes without zero-initializing it first.
+#[cfg_attr(not(test), allow(dead_code))]
 fn inflate_vec(source: &[u8], max_out: usize) -> Result<Vec<u8>, HRESULT> {
     let _zone = vx_tracy::zone!("dstorage: inflate");
     stats::timed(Phase::Inflate, || {
         vx_formats::deflate::zlib_decompress_vec(source, max_out).map_err(|err| {
+            tracing::debug!(?err, "dstorage: zlib stream");
+            INVALID_DATA
+        })
+    })
+}
+
+/// Inflates a zlib stream into an existing reusable buffer `out` of up to
+/// `max_out` bytes without zero-initializing it first (used by `inflate_cache`
+/// misses so evicted buffers are reused without fresh page faults).
+fn inflate_into_vec(source: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<usize, HRESULT> {
+    let _zone = vx_tracy::zone!("dstorage: inflate");
+    stats::timed(Phase::Inflate, || {
+        vx_formats::deflate::zlib_decompress_into_vec(source, out, max_out).map_err(|err| {
             tracing::debug!(?err, "dstorage: zlib stream");
             INVALID_DATA
         })

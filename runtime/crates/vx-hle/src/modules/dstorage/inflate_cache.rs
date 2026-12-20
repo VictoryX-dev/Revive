@@ -5,6 +5,7 @@
 //! Adapted from `iceboerg00/larp-amd` (GPL-3.0-or-later).
 use super::{HRESULT, MEMORY_SOURCE, Request, ZLIB};
 use rustc_hash::FxHashMap;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -12,6 +13,65 @@ use std::sync::{Arc, Mutex, OnceLock};
 const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
 const MAX_ENTRIES: usize = 4096;
+/// Per-worker cap for evicted output buffers kept for reuse (adapted from
+/// `skuza-oss/vodka` `eaee8e6`, GPL-3.0-or-later).
+const SPARE_BYTES: usize = MIB;
+const SPARE_COUNT: usize = 64;
+
+/// Buffers evicted from the cache, kept per worker for its next outputs so
+/// steady-state misses reuse resident pages instead of faulting fresh ones.
+struct Spares {
+    idle: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+impl Spares {
+    const fn new() -> Self {
+        Self { idle: Vec::new(), bytes: 0 }
+    }
+
+    /// Smallest spare that holds `size` while wasting at most one eighth.
+    fn take(&mut self, size: usize) -> Option<Vec<u8>> {
+        let (i, _) = self
+            .idle
+            .iter()
+            .enumerate()
+            .filter(|(_, data)| (size..=size + size / 8).contains(&data.capacity()))
+            .min_by_key(|(_, data)| data.capacity())?;
+        let data = self.idle.remove(i);
+        self.bytes -= data.capacity();
+        Some(data)
+    }
+
+    /// Keeps `data` (cleared, never exposing old bytes) unless too large,
+    /// evicting oldest entries when the per-worker cap is reached.
+    fn put(&mut self, mut data: Vec<u8>) {
+        let capacity = data.capacity();
+        if !(1..=SPARE_BYTES).contains(&capacity) {
+            return;
+        }
+        while self.bytes + capacity > SPARE_BYTES || self.idle.len() == SPARE_COUNT {
+            self.bytes -= self.idle.remove(0).capacity();
+        }
+        data.clear();
+        self.bytes += capacity;
+        self.idle.push(data);
+    }
+}
+
+thread_local! {
+    static SPARES: RefCell<Spares> = const { RefCell::new(Spares::new()) };
+}
+
+fn take_spare(size: usize, limit: usize) -> Option<Vec<u8>> {
+    let data = SPARES.with_borrow_mut(|spares| spares.take(size))?;
+    // Never spend an output the cache would refuse for its capacity.
+    (data.capacity() <= limit).then_some(data)
+}
+
+fn put_spare(data: Vec<u8>) {
+    SPARES.with_borrow_mut(|spares| spares.put(data));
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Source {
@@ -45,7 +105,15 @@ impl Shard {
 
     // Second chance for frequently zoomed assets. A scan of unrelated world
     // data should evict cold entries first. One order entry per live key.
-    fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize) {
+    // Evicted entries are returned in `evicted` so dropping/recycling happens
+    // outside the shard lock.
+    fn insert(
+        &mut self,
+        key: Key,
+        value: Arc<Vec<u8>>,
+        budget: usize,
+        evicted: &mut Vec<Arc<Vec<u8>>>,
+    ) {
         let cost = value.capacity();
         if cost > budget || self.data.contains_key(&key) {
             return;
@@ -62,6 +130,7 @@ impl Shard {
             }
             if let Some((old, _)) = self.data.remove(&old) {
                 self.used -= old.capacity();
+                evicted.push(old);
             }
         }
         self.order.push_back(key);
@@ -178,15 +247,24 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8
     // successful results, and never remember uninitialised destination tails.
     Some((|| {
         let compressed = super::unpacked_source(request, 0)?;
-        let data = super::inflate_vec(&compressed, size as usize)
-            .map_err(|hr| super::fail(request, hr, "zlib"))?;
+        let mut data = take_spare(size as usize, limit).unwrap_or_default();
+        if let Err(hr) = super::inflate_into_vec(&compressed, &mut data, size as usize) {
+            put_spare(data);
+            return Err(super::fail(request, hr, "zlib"));
+        }
         drop(compressed);
 
         let decoded = Arc::new(data);
+        let mut evicted = Vec::new();
         bucket
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, decoded.clone(), limit);
+            .insert(key, decoded.clone(), limit, &mut evicted);
+        for old in evicted {
+            if let Ok(buf) = Arc::try_unwrap(old) {
+                put_spare(buf);
+            }
+        }
         Ok(decoded)
     })())
 }
@@ -209,15 +287,16 @@ mod tests {
     #[test]
     fn clock_keeps_hot_entries_and_active_copies_survive_eviction() {
         let mut cache = Shard::default();
+        let mut evicted = Vec::new();
         for i in 0..2 {
-            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16);
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16, &mut evicted);
         }
         let hold = cache.get(&key(0)).unwrap();
-        cache.insert(key(2), Arc::new(vec![2; 8]), 16);
+        cache.insert(key(2), Arc::new(vec![2; 8]), 16, &mut evicted);
         assert!(cache.get(&key(1)).is_none());
         assert!(cache.get(&key(0)).is_some());
         for i in 3..9 {
-            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16);
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16, &mut evicted);
         }
         assert_eq!(hold.as_slice(), &[0; 8]);
         assert_eq!(cache.used, 16);
@@ -226,13 +305,14 @@ mod tests {
     #[test]
     fn concurrent_misses_cannot_double_charge_or_override_a_value() {
         let mut cache = Shard::default();
+        let mut evicted = Vec::new();
         for _ in 0..4 {
-            cache.insert(key(1), Arc::new(vec![3; 8]), 8);
+            cache.insert(key(1), Arc::new(vec![3; 8]), 8, &mut evicted);
         }
         assert_eq!((cache.used, cache.order.len()), (8, 1));
         assert!(cache.get(&key(2)).is_none());
         assert!(cache.get(&Key { size: 7, ..key(1) }).is_none());
-        cache.insert(key(3), Arc::new(vec![0; 9]), 8);
+        cache.insert(key(3), Arc::new(vec![0; 9]), 8, &mut evicted);
         assert!(cache.get(&key(1)).is_some());
         assert_eq!(budget_mb(Some(8)), 0);
         assert_eq!(budget_mb(Some(16)), 192);
@@ -298,6 +378,84 @@ mod tests {
     }
 
     #[test]
+    fn spares_reuse_within_slack_bound_and_cap_total_bytes() {
+        let mut spares = Spares::new();
+        let mut big = Vec::with_capacity(9000);
+        big.extend_from_slice(&[0xAA; 16]);
+        let big_ptr = big.as_ptr();
+        spares.put(big);
+        assert!(spares.take(7999).is_none(), "waste > 1/8 must be rejected");
+        let reused = spares.take(8192).expect("within 1/8 slack");
+        assert!(reused.is_empty(), "cleared before reuse");
+        assert_eq!(reused.as_ptr(), big_ptr);
+        assert_eq!(spares.bytes, 0);
+
+        // Oversized buffer (> SPARE_BYTES) is dropped, not retained.
+        spares.put(Vec::with_capacity(SPARE_BYTES + 1));
+        assert_eq!((spares.idle.len(), spares.bytes), (0, 0));
+
+        // Putting beyond SPARE_BYTES evicts the oldest spares first.
+        for _ in 0..5 {
+            spares.put(Vec::with_capacity(256 << 10));
+        }
+        assert!(spares.bytes <= SPARE_BYTES);
+        assert_eq!(spares.idle.len(), 4);
+    }
+
+    #[test]
+    fn evicted_buffer_is_reused_when_unique_and_never_when_shared() {
+        let mut cache = Shard::default();
+        let mut evicted = Vec::new();
+        let first = Arc::new(vec![0x11u8; 8192]);
+        let first_ptr = first.as_ptr();
+        cache.insert(key(1), first, 8192, &mut evicted);
+        assert!(evicted.is_empty());
+
+        // Shared entry stays valid and cannot be unwrapped into spares.
+        let held = cache.get(&key(1)).unwrap();
+        cache.insert(key(2), Arc::new(vec![0x22u8; 8192]), 8192, &mut evicted);
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::try_unwrap(evicted.pop().unwrap()).is_err());
+        assert_eq!(held.as_slice(), &[0x11u8; 8192]);
+        drop(held);
+
+        // Unshared evicted entry unwraps cleanly for spare reuse.
+        cache.insert(key(3), Arc::new(vec![0x33u8; 8192]), 8192, &mut evicted);
+        assert_eq!(evicted.len(), 1);
+        let buf = Arc::try_unwrap(evicted.pop().unwrap()).expect("unique evicted buffer");
+        assert_eq!(buf.capacity(), 8192);
+        // Reference first_ptr to verify the first held buffer stayed distinct.
+        assert_ne!(buf.as_ptr(), first_ptr);
+    }
+
+    #[test]
+    fn failed_inflate_returns_spare_without_exposing_stale_bytes() {
+        SPARES.set(Spares::new());
+        let seed = vec![0x5Au8; 8192];
+        let seed_ptr = seed.as_ptr();
+        put_spare(seed);
+
+        let mut bad = vx_formats::deflate::zlib_compress(&[0x41u8; 4096], 6);
+        *bad.last_mut().unwrap() ^= 1;
+        let req = Request {
+            options: ZLIB | MEMORY_SOURCE,
+            source: bad.as_ptr().cast(),
+            offset: 0,
+            source_size: bad.len() as u32,
+            destination_size: 8192,
+            intermediate_size: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert!(matches!(serve_with_limit(&req, MIB), Some(Err(_))));
+        let returned = take_spare(8192, MIB).expect("spare returned after failed inflate");
+        assert!(returned.is_empty());
+        assert_eq!(returned.as_ptr(), seed_ptr);
+    }
+
+    #[test]
     #[ignore = "benchmark"]
     fn inflate_cache_vs_raw_inflate_bench() {
         use std::time::Instant;
@@ -340,10 +498,11 @@ mod tests {
                 size: size as u32,
             };
             let bucket = shard(&key);
+            let mut evicted = Vec::new();
             bucket
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(key, Arc::new(payload.clone()), 16 * MIB);
+                .insert(key, Arc::new(payload.clone()), 16 * MIB, &mut evicted);
 
             let t1 = Instant::now();
             let mut sum_cached = 0usize;
