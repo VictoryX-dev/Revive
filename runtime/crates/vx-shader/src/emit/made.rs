@@ -607,3 +607,328 @@ fn alike(
     }
     Ok((needed, compares))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::build;
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    // VOP1: bits 31:25 = 0x3F, opcode at 16:9.
+    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    // VOP2: opcode at 31:25, vsrc1 at 16:9.
+    const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    // VOPC: bits 31:25 = 0x3E, opcode at 24:17, vsrc1 at 16:9.
+    const fn vopc(op: u16, vsrc1: u8, src0: u16) -> u32 {
+        0x7C00_0000 | (op as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    // VOP3: bits 31:26 = 0x35, opcode at 25:16, vdst at 7:0.
+    const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            0x35 << 26 | (op as u32 & 0x3FF) << 16 | vdst as u32,
+            (src2 as u32 & 0x1FF) << 18 | (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
+        ]
+    }
+
+    // VOP3P: bits 31:26 = 0x33, opcode at 22:16, vdst at 7:0.
+    const fn vop3p(op: u16, vdst: u8, src0: u16, src1: u16) -> [u32; 2] {
+        [
+            0x33 << 26 | (op as u32 & 0x7F) << 16 | vdst as u32,
+            (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
+        ]
+    }
+
+    const V_CNDMASK_B32: u8 = 0x01;
+    const V_DOT2C_F32_F16: u8 = 0x02;
+    const V_ADD_F32: u8 = 0x03;
+    const V_LSHRREV_B32: u8 = 0x16;
+    const V_FMAC_F32: u8 = 0x2b;
+    const V_ADD_F16: u8 = 0x32;
+
+    const V_MOV_B32: u16 = 0x001;
+    const V_READFIRSTLANE_B32: u16 = 0x002;
+    const V_CVT_F16_F32: u16 = 0x00a;
+    const V_CVT_F32_F16: u16 = 0x00b;
+
+    const V_CMP_EQ_F32: u16 = 0x002;
+    const V_CMPX_EQ_F32: u16 = 0x012;
+
+    const V_PK_ADD_F16: u16 = 0x00f;
+    const V_MAD_U64_U32: u16 = 0x176;
+    const V_ADD_CO_U32: u16 = 0x30f;
+    const V_MBCNT_LO_U32_B32: u16 = 0x365;
+
+    /// `v<reg>` as a 9-bit source field; `s<code>` is the code itself.
+    const fn v(reg: u8) -> u16 {
+        256 + reg as u16
+    }
+
+    fn program(words: &[u32]) -> Program {
+        let mut all = words.to_vec();
+        all.push(S_ENDPGM);
+        let bytes = all
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        build(&bytes, true, 8).expect("build")
+    }
+
+    fn first_kind(p: &Program) -> Option<Kind> {
+        kind(&p.blocks[0].insts[0])
+    }
+
+    /// The SSA value written by write `write` of instruction `inst` of block 0.
+    fn written(p: &Program, inst: usize, write: usize) -> Value {
+        p.blocks[0].insts[inst].writes[write].1
+    }
+
+    fn names(p: &Program) -> Vec<&'static str> {
+        p.blocks[0].insts.iter().map(Inst::name).collect()
+    }
+
+    #[test]
+    fn partial_flags_16_and_8_bit_results_but_not_packed_or_32_bit() {
+        for name in [
+            "v_add_f16",
+            "v_cvt_f16_f32",
+            "v_add_i16",
+            "v_lshlrev_b16",
+            "v_add_u8",
+        ] {
+            assert!(partial(name), "{name}");
+        }
+        for name in [
+            "v_mixlo_f16",
+            "v_mixhi_f16",
+            "v_fma_mixlo_f16",
+            "v_fma_mixhi_f16",
+        ] {
+            assert!(partial(name), "{name}");
+        }
+        for name in [
+            "v_add_f32",
+            "v_cvt_f32_f16",
+            "v_cndmask_b32",
+            "v_mad_u32_u24",
+            "v_dot2c_f32_f16",
+            "v_pk_add_f16",
+            "v_pk_fmac_f16",
+            "v_cvt_pk_u8_f32",
+            "v_lshrrev_b32",
+        ] {
+            assert!(!partial(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn kind_accepts_plain_vector_instructions_and_rejects_16_bit_results() {
+        let p = program(&[
+            vop1(V_MOV_B32, 1, v(0)),        // v_mov_b32 v1, v0
+            vop2(V_ADD_F32, 2, 3, v(1)),     // v_add_f32 v2, v1, v3
+            vop2(V_LSHRREV_B32, 4, 5, v(2)), // v_lshrrev_b32 v4, v2, v5
+            vop1(V_CVT_F32_F16, 6, v(4)),    // v_cvt_f32_f16 v6, v4
+            vop2(V_ADD_F16, 7, 5, v(2)),     // v_add_f16 v7, v2, v5
+            vop1(V_CVT_F16_F32, 8, v(2)),    // v_cvt_f16_f32 v8, v2
+        ]);
+        assert_eq!(
+            names(&p)[..6],
+            [
+                "v_mov_b32",
+                "v_add_f32",
+                "v_lshrrev_b32",
+                "v_cvt_f32_f16",
+                "v_add_f16",
+                "v_cvt_f16_f32"
+            ]
+        );
+        for (inst, reg) in [(0, 1), (1, 2), (2, 4), (3, 6)] {
+            let w = written(&p, inst, 0);
+            assert_eq!(
+                kind(&p.blocks[0].insts[inst]),
+                Some(Kind::Plain(w)),
+                "inst {inst}"
+            );
+            assert_eq!(p.blocks[0].insts[inst].writes[0].0, Reg::V(reg));
+        }
+        assert_eq!(kind(&p.blocks[0].insts[4]), None);
+        assert_eq!(kind(&p.blocks[0].insts[5]), None);
+
+        // A packed 16-bit pair writes one dword without keeping an old half.
+        let packed = program(&vop3p(V_PK_ADD_F16, 1, v(0), v(2)));
+        assert_eq!(names(&packed)[0], "v_pk_add_f16");
+        assert_eq!(
+            first_kind(&packed),
+            Some(Kind::Plain(written(&packed, 0, 0)))
+        );
+    }
+
+    #[test]
+    fn kind_reads_a_selects_mask_dword() {
+        let p = program(&[
+            vop2(V_CNDMASK_B32, 2, 1, v(0)), // v_cndmask_b32 v2, v0, v1, vcc
+            vop2(V_ADD_F32, 3, 1, v(0)),     // v_add_f32 v3, v0, v1
+        ]);
+        assert_eq!(names(&p)[..2], ["v_cndmask_b32", "v_add_f32"]);
+        let select = &p.blocks[0].insts[0];
+        let mask = select
+            .read(Reg::S(crate::ir::VCC))
+            .expect("the select reads vcc");
+        assert_eq!(kind(select), Some(Kind::Select(written(&p, 0, 0), mask)));
+        assert_eq!(select_mask(select), Some(crate::ir::VCC));
+        assert_eq!(select_mask(&p.blocks[0].insts[1]), None);
+    }
+
+    #[test]
+    fn kind_accepts_a_compare_to_vcc_and_rejects_a_cmpx_that_writes_exec() {
+        let p = program(&[
+            vopc(V_CMP_EQ_F32, 1, v(0)),  // v_cmp_eq_f32 vcc, v0, v1
+            vopc(V_CMPX_EQ_F32, 1, v(0)), // v_cmpx_eq_f32 vcc, v0, v1
+        ]);
+        assert_eq!(names(&p)[..2], ["v_cmp_eq_f32", "v_cmpx_eq_f32"]);
+        let compare = &p.blocks[0].insts[0];
+        let vcc = compare
+            .write(Reg::S(crate::ir::VCC))
+            .expect("the compare writes vcc");
+        assert_eq!(kind(compare), Some(Kind::Compare(vcc)));
+        let cmpx = &p.blocks[0].insts[1];
+        assert!(
+            cmpx.writes.iter().any(|(r, _)| *r == Reg::S(EXEC)),
+            "{:?}",
+            cmpx.writes
+        );
+        assert_eq!(kind(cmpx), None);
+    }
+
+    #[test]
+    fn kind_rejects_lane_operations_lane_mask_operands_and_carries() {
+        let mut words = vec![
+            vop1(V_READFIRSTLANE_B32, 10, v(0)), // v_readfirstlane_b32 s10, v0
+        ];
+        words.extend(vop3(V_MBCNT_LO_U32_B32, 1, v(0), v(1), 0)); // v_mbcnt_lo_u32_b32 v1, v0, v1
+        words.extend(vop3(V_ADD_CO_U32, 1, v(0), v(1), 0)); // v_add_co_u32 v1, vcc, v0, v1
+        words.push(vop1(V_MOV_B32, 1, EXEC as u16)); // v_mov_b32 v1, exec_lo
+        words.push(vop1(V_MOV_B32, 1, 252)); // v_mov_b32 v1, 252
+        words.extend(vop3(V_MAD_U64_U32, 1, v(0), v(1), v(2))); // v_mad_u64_u32 v[1:2], v0, v1, v[2:3]
+        words.push(vop2(V_ADD_F32, 4, 1, v(0))); // v_add_f32 v4, v0, v1
+        let p = program(&words);
+        assert_eq!(
+            names(&p)[..7],
+            [
+                "v_readfirstlane_b32",
+                "v_mbcnt_lo_u32_b32",
+                "v_add_co_u32",
+                "v_mov_b32",
+                "v_mov_b32",
+                "v_mad_u64_u32",
+                "v_add_f32",
+            ]
+        );
+        assert!(matches!(
+            p.blocks[0].insts[3].fields,
+            Fields::Valu(ref v) if v.src[0] == Operand::Scalar { code: EXEC, dwords: 1 }
+        ));
+        assert!(matches!(
+            p.blocks[0].insts[4].fields,
+            Fields::Valu(ref v) if v.src[0] == Operand::Const(252)
+        ));
+        for inst in 0..6 {
+            assert_eq!(
+                kind(&p.blocks[0].insts[inst]),
+                None,
+                "inst {inst}: {}",
+                names(&p)[inst]
+            );
+        }
+        assert_eq!(
+            kind(&p.blocks[0].insts[6]),
+            Some(Kind::Plain(written(&p, 6, 0)))
+        );
+    }
+
+    #[test]
+    fn kind_rejects_dpp_and_sdwa_vector_instructions() {
+        // src0 = 0xFA selects DPP16, 0xF9 selects SDWA; both read the extension word.
+        let dpp = program(&[vop2(V_ADD_F32, 1, 2, 0xFA), 0]);
+        let sdwa = program(&[vop2(V_ADD_F32, 1, 2, 0xF9), 0]);
+        assert_eq!(names(&dpp)[0], "v_add_f32");
+        assert_eq!(names(&sdwa)[0], "v_add_f32");
+        assert!(matches!(dpp.blocks[0].insts[0].fields, Fields::Valu(ref v) if v.dpp.is_some()));
+        assert!(matches!(sdwa.blocks[0].insts[0].fields, Fields::Valu(ref v) if v.sdwa.is_some()));
+        assert_eq!(first_kind(&dpp), None);
+        assert_eq!(first_kind(&sdwa), None);
+    }
+
+    #[test]
+    fn operands_include_the_destination_only_for_accumulating_instructions() {
+        let p = program(&[
+            vop2(V_ADD_F32, 1, 2, v(0)),       // v_add_f32 v1, v0, v2
+            vop2(V_FMAC_F32, 3, 2, v(0)),      // v_fmac_f32 v3, v0, v2
+            vop2(V_DOT2C_F32_F16, 4, 2, v(0)), // v_dot2c_f32_f16 v4, v0, v2
+        ]);
+        assert_eq!(
+            names(&p)[..3],
+            ["v_add_f32", "v_fmac_f32", "v_dot2c_f32_f16"]
+        );
+        let plain = operands(&p, &p.blocks[0].insts[0]);
+        assert!(
+            plain.contains(&Reg::V(0)) && plain.contains(&Reg::V(2)),
+            "{plain:?}"
+        );
+        assert!(!plain.contains(&Reg::V(1)), "{plain:?}");
+        for (inst, dst) in [(1, 3), (2, 4)] {
+            let regs = operands(&p, &p.blocks[0].insts[inst]);
+            assert_eq!(
+                regs.iter().filter(|r| **r == Reg::V(dst)).count(),
+                1,
+                "{regs:?}"
+            );
+            assert!(
+                regs.contains(&Reg::V(0)) && regs.contains(&Reg::V(2)),
+                "{regs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn find_serves_a_first_lane_read_of_values_made_of_scalars_and_selects() {
+        let p = program(&[
+            vop1(V_MOV_B32, 1, 0),               // v_mov_b32 v1, s0
+            vop1(V_MOV_B32, 2, 1),               // v_mov_b32 v2, s1
+            vopc(V_CMP_EQ_F32, 2, v(1)),         // v_cmp_eq_f32 vcc, v1, v2
+            vop2(V_CNDMASK_B32, 3, 2, v(1)),     // v_cndmask_b32 v3, v1, v2, vcc
+            vop1(V_READFIRSTLANE_B32, 10, v(3)), // v_readfirstlane_b32 s10, v3
+        ]);
+        assert_eq!(
+            names(&p)[..5],
+            [
+                "v_mov_b32",
+                "v_mov_b32",
+                "v_cmp_eq_f32",
+                "v_cndmask_b32",
+                "v_readfirstlane_b32"
+            ]
+        );
+        let wide = HashSet::default();
+        let st = crate::structure::structure_wide(&p, &wide).expect("structure");
+        let all = crate::emit::lower::all_lane_blocks(&st).expect("all-lane blocks");
+        let made = find(&p, &st, &all);
+        assert_eq!(made.reads, [(0, 4)].into_iter().collect());
+        assert_eq!(made.compares, [(0, 2)].into_iter().collect());
+        let expected: HashSet<Value> = [0, 1, 3].into_iter().map(|i| written(&p, i, 0)).collect();
+        assert_eq!(made.needed, expected);
+        assert!(
+            p.blocks[0].insts[4]
+                .writes
+                .iter()
+                .all(|(r, _)| *r == Reg::S(10))
+        );
+    }
+}
