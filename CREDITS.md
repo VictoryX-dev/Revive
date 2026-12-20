@@ -188,6 +188,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Where the vehicles' two-layer buffer pool's allocate and free lie in the title, from
     `vehfree.rs`'s account of a title job spinning 22 s in the free-list walk: named in the
     stall observer's title-thread samples and in crash reports (`vx-loader` `title_sample`).
+  - DirectStorage fills of texture memory read by the texture thread as they land, with its
+    `own_write` rule for which reader may read them, as a switch
+    (`VICTORYX_STORAGE_WRITES_AHEAD`).
 
 ## Pipeline workers from VIctory Bogdy
 

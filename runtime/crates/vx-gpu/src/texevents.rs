@@ -566,6 +566,10 @@ pub(crate) struct Hosted {
     /// Whether this texture has been published to a registry entry or loaded
     /// resource object (and thus could already be referenced by a GPU view).
     published: AtomicBool,
+    /// Where its newest upload is in [`Queue::uploads`] (set by
+    /// [`Queue::enqueue`] under the queue's lock; stale once a drain takes
+    /// the queue, which [`Queue::latest`] tells by the entry found there).
+    last_upload: AtomicUsize,
     /// The state each drain leaves it in, where every slot showing it reads
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for mip-handle and loaded-handle textures ([`Hosted::for_handle`],
@@ -649,6 +653,7 @@ impl Hosted {
             left: AtomicBool::new(false),
             entries: Default::default(),
             published: AtomicBool::new(false),
+            last_upload: AtomicUsize::new(usize::MAX),
             rest: SHADER_READ,
             viewed: Mutex::new(Vec::new()),
             first_view: OnceLock::new(),
@@ -1633,10 +1638,45 @@ impl Queue {
     // uploads the worker must wait for without reading (`ReadBy::DrainOnly`).
     fn enqueue(&mut self, late: Arc<Late>, frame: u64, shards: &[Arc<Shard>]) {
         late.hosted.queued.fetch_add(1, Relaxed);
+        late.hosted.last_upload.store(self.uploads.len(), Relaxed);
         self.uploads.push(Pending { late: late.clone(), frame });
         if !shards.is_empty() {
             shards[shard_index(late.address, shards.len())].push(late);
         }
+    }
+
+    /// The newest upload queued for `hosted` since the last drain took the
+    /// queue, if any. (Uploads are only appended, and taken whole.)
+    fn latest(&self, hosted: &Arc<Hosted>) -> Option<&Pending> {
+        self.uploads
+            .get(hosted.last_upload.load(Relaxed))
+            .filter(|p| Arc::ptr_eq(&p.late.hosted, hosted))
+    }
+
+    /// Who may read the upload for a DirectStorage fill of the entry at
+    /// `address` showing `hosted`, the bytes in already
+    /// (`VICTORYX_STORAGE_WRITES_AHEAD`); `None`: none is needed.
+    ///
+    /// The texture thread may read it, unless the newest upload queued for
+    /// the texture is the drain's only: that one is a write of ours told
+    /// before its bytes (a shader copy-back), and a snapshot of the worker's
+    /// must not be the last one of a texture a copy-back may still be
+    /// writing. None is queued when the newest for the texture is at the
+    /// same address and its read has not begun: it reads these bytes too.
+    /// (An upload a worker leaves to the drain over the upload bound holds
+    /// its reader's place in the address's queue, so nothing behind it is
+    /// read first.)
+    ///
+    /// Ported from `larp-more-better/larp-more-better` `2f3d9c9`
+    /// (`texevents.rs` `own_write`, GPL-3.0-or-later).
+    fn storage_read_by(&self, address: u64, hosted: &Arc<Hosted>) -> Option<ReadBy> {
+        let Some(last) = self.latest(hosted) else { return Some(ReadBy::Either) };
+        let drain_only = matches!(last.late.read_by, ReadBy::DrainOnly);
+        // The state's lock orders the completed write before the read begins.
+        if last.late.address == address && matches!(*last.late.state(), Bytes::Waiting) {
+            return None;
+        }
+        Some(if drain_only { ReadBy::DrainOnly } else { ReadBy::Either })
     }
 
     /// Whether a read of `total` bytes may cut upload memory now: only while
@@ -3716,6 +3756,61 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
 /// (`crate::watch::writing`): an entry whose range it meets is counted and
 /// uploaded again at the next drain. `at` may be the pager's CPU window.
 pub(crate) fn ours(at: usize, len: usize) {
+    ours_with(at, len, false);
+}
+
+/// [`ours`] for a DirectStorage request's fill of title memory, told once
+/// its bytes are in (`crate::watch::storage_wrote`). With
+/// `VICTORYX_STORAGE_WRITES_AHEAD=1` ([`storage_writes_ahead`]) the texture
+/// thread may read, detile and upload what it filled as it lands
+/// ([`Queue::storage_read_by`]), instead of the next drain, on the frame's
+/// path, doing it all: an area change's burst of fills then costs the
+/// drains less. Only who reads the bytes changes and when, not what is
+/// uploaded, nor in which order. Off (the default), as [`ours`].
+pub(crate) fn storage_ours(at: usize, len: usize) {
+    ours_with(at, len, storage_writes_ahead());
+    if storage_writes_ahead() {
+        storage_line();
+    }
+}
+
+/// DirectStorage fills given to the texture thread, and those whose
+/// texture's newest upload, not begun, reads them already (none queued),
+/// with `VICTORYX_STORAGE_WRITES_AHEAD`.
+static STORAGE_READS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// At most once a second, while fills come: [`STORAGE_READS`] since the last.
+fn storage_line() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let Some(mut last) = LAST.try_lock() else { return };
+    if last.is_some_and(|at| at.elapsed().as_secs() < 1) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    let [ahead, covered] = STORAGE_READS.each_ref().map(|n| n.swap(0, Relaxed));
+    if ahead + covered > 0 {
+        tracing::info!(
+            "texture events: DirectStorage fills since the last line: {ahead} read by the texture thread, \
+             {covered} read by an upload queued already"
+        );
+    }
+}
+
+/// `VICTORYX_STORAGE_WRITES_AHEAD`: read once.
+fn storage_writes_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORYX_STORAGE_WRITES_AHEAD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("texture events: DirectStorage fills read by the texture thread (VICTORYX_STORAGE_WRITES_AHEAD)");
+        }
+        on
+    })
+}
+
+/// [`ours`], or with `storage` a fill whose bytes are in already.
+fn ours_with(at: usize, len: usize, storage: bool) {
     if len == 0 {
         return;
     }
@@ -3740,7 +3835,15 @@ pub(crate) fn ours(at: usize, len: usize) {
                         crate::frame::current(),
                         format!("write {start:#x}+{:#x}", end - start),
                     );
-                    let late = Late::new(e.hosted.clone(), e.shape.clone(), a, ReadBy::DrainOnly);
+                    let read_by = if storage { q.storage_read_by(a, &e.hosted) } else { Some(ReadBy::DrainOnly) };
+                    let Some(read_by) = read_by else {
+                        STORAGE_READS[1].fetch_add(1, Relaxed);
+                        continue;
+                    };
+                    if storage && matches!(read_by, ReadBy::Either) {
+                        STORAGE_READS[0].fetch_add(1, Relaxed);
+                    }
+                    let late = Late::new(e.hosted.clone(), e.shape.clone(), a, read_by);
                     q.enqueue(late, crate::frame::current(), shards);
                 }
             });
@@ -6333,6 +6436,50 @@ mod release_accounting_tests {
         first.read_with(true, || (Bytes::Read(None, 0), None));
         assert_eq!(b_rx.recv_timeout(LIMIT).unwrap(), "newer");
         worker2.join().unwrap();
+    }
+
+    /// `VICTORYX_STORAGE_WRITES_AHEAD`: a fill goes to the texture thread
+    /// unless the texture's newest upload is the drain's only; none is
+    /// queued while the newest at the same address has not begun its read.
+    #[test]
+    fn storage_fills_go_ahead_only_behind_a_worker_readable_upload() {
+        use std::sync::Arc;
+        use super::{Hosted, Late, ReadBy, make_shape};
+
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+        let hosted = Arc::new(Hosted::make(&shape, 0).unwrap());
+        let other = Arc::new(Hosted::make(&shape, 0).unwrap());
+        let (a, b) = (0x1000_0000u64, 0x2000_0000u64);
+        let either = |r: Option<ReadBy>| matches!(r, Some(ReadBy::Either));
+        let drain_only = |r: Option<ReadBy>| matches!(r, Some(ReadBy::DrainOnly));
+
+        let mut q = Queue::default();
+        assert!(either(q.storage_read_by(a, &hosted)));
+        // A placed event's upload, not read yet: it reads the fill too.
+        let placed = Late::new(hosted.clone(), shape.clone(), a, ReadBy::Either);
+        q.enqueue(placed.clone(), 0, &[]);
+        assert!(q.storage_read_by(a, &hosted).is_none());
+        assert!(either(q.storage_read_by(b, &hosted)));
+        assert!(either(q.storage_read_by(a, &other)));
+        // Its read begun: the fill needs its own.
+        *placed.state() = Bytes::Read(None, 0);
+        assert!(either(q.storage_read_by(a, &hosted)));
+        // A copy-back of ours newest: the drain reads the fill after it.
+        let copy_back = Late::new(hosted.clone(), shape.clone(), b, ReadBy::DrainOnly);
+        q.enqueue(copy_back.clone(), 0, &[]);
+        assert!(drain_only(q.storage_read_by(a, &hosted)));
+        assert!(q.storage_read_by(b, &hosted).is_none());
+        *copy_back.state() = Bytes::Read(None, 0);
+        assert!(drain_only(q.storage_read_by(b, &hosted)));
+        // Another texture's upload in between changes nothing for this one.
+        q.enqueue(Late::new(other.clone(), shape.clone(), b, ReadBy::Either), 0, &[]);
+        assert!(drain_only(q.storage_read_by(a, &hosted)));
+        // A drain took the queue: nothing queued for it any more.
+        q.taken();
+        let taken = std::mem::take(&mut q.uploads);
+        assert!(either(q.storage_read_by(a, &hosted)));
+        drop(taken);
     }
 
     #[test]

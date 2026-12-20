@@ -1864,7 +1864,7 @@ fn into_destination(
     // the file and decodes, and told before it a submission or a texture
     // drain that began meanwhile took the destination half written, with
     // nothing to tell it again. (After a failure too: part may be written.)
-    vx_gpu::kernel_wrote(request.destination as usize, len);
+    vx_gpu::storage_wrote(request.destination as usize, len);
     done.map(drop)
 }
 

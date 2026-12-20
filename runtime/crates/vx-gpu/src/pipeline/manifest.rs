@@ -225,6 +225,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // buffer's memory comes from: none reaches a pipeline description.
     "VICTORYX_UPLOAD_HOLD_S",
     "VICTORYX_TEXEVENTS_SHOWN_BIT",
+    "VICTORYX_STORAGE_WRITES_AHEAD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
