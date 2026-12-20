@@ -27,6 +27,7 @@ use crate::{HleExport, HleModule};
 
 pub mod mouse;
 mod haptics;
+mod mbuttons;
 mod taps;
 mod playstation;
 mod ps5_trigger;
@@ -954,6 +955,9 @@ impl Hub {
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || vx_gpu::pipeline::holding_input();
         let events = self.state().poll(&self.devices, pads, keys, blocked);
+        // The map or the F10 menu opened while captured: the title's window lets
+        // the mouse go (with the raw input on its own thread, `crate::rawmouse`).
+        mouse::recheck_capture();
         stats::polled();
         self.deliver(events);
     }

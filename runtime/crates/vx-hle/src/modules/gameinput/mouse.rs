@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK,
-    UP, VIEW, X, Y, KeyState,
+    UP, VIEW, X, Y, KeyState, mbuttons,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,6 +155,70 @@ static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAP_OPEN_HINT: AtomicBool = AtomicBool::new(false);
 static LAST_MAP_POLL_US: AtomicU64 = AtomicU64::new(0);
 const MAP_HINT_MAX_AGE_US: u64 = 50_000;
+
+/// The window's button-down messages while captured, per button (`mbuttons`).
+static DOWN_COUNT: [AtomicU32; mbuttons::BUTTONS] = [const { AtomicU32::new(0) }; mbuttons::BUTTONS];
+static DOWN_AT: [AtomicU64; mbuttons::BUTTONS] = [const { AtomicU64::new(0) }; mbuttons::BUTTONS];
+/// Bumped at each capture; the buttons held as it began (set before the bump).
+static CAPTURE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static HELD_AT_CAPTURE: AtomicU32 = AtomicU32::new(0);
+/// A button the capturing message itself pressed, for the next capture.
+static CAPTURE_CLICK: AtomicU32 = AtomicU32::new(0);
+static BUTTON_SAMPLER: Mutex<mbuttons::Sampler> = Mutex::new(mbuttons::Sampler::NEW);
+
+/// `VICTORYX_MOUSE_BUTTON_POLL`: the 8 ms poll reads the mouse buttons itself (`mbuttons`).
+fn button_poll() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| mbuttons::wanted_by(std::env::var("VICTORYX_MOUSE_BUTTON_POLL").ok().as_deref()))
+}
+
+/// A button-down message of button `index` (`MB_*`'s bit) while captured.
+fn note_button_down(index: usize) {
+    if CAPTURED.load(Ordering::Relaxed) {
+        DOWN_AT[index].store(super::now(), Ordering::Relaxed);
+        DOWN_COUNT[index].fetch_add(1, Ordering::Release);
+    }
+}
+
+/// The mouse buttons down now, logical order (`mbuttons::logical`); none in unit tests.
+fn physical_buttons() -> u32 {
+    #[cfg(all(windows, not(test)))]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+        let physical = mbuttons::VKS
+            .iter()
+            .enumerate()
+            // SAFETY: plain queries.
+            .filter(|&(_, &vk)| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+            .fold(0u32, |all, (i, _)| all | 1 << i);
+        // SAFETY: plain query.
+        mbuttons::logical(physical, unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0)
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        0
+    }
+}
+
+/// The mouse buttons for the pad while captured: the poll's own reading
+/// with the messages' clicks it missed (`mbuttons`), or the messages alone.
+fn captured_buttons() -> u32 {
+    if !button_poll() {
+        return MOUSE_BUTTONS.load(Ordering::Relaxed);
+    }
+    let epoch = CAPTURE_EPOCH.load(Ordering::Acquire);
+    let held = HELD_AT_CAPTURE.load(Ordering::Relaxed);
+    let mut downs = mbuttons::Downs::default();
+    for i in 0..mbuttons::BUTTONS {
+        downs.count[i] = DOWN_COUNT[i].load(Ordering::Acquire);
+        downs.at[i] = DOWN_AT[i].load(Ordering::Relaxed);
+    }
+    BUTTON_SAMPLER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sample(physical_buttons(), &downs, epoch, held, super::now())
+}
 
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
@@ -2057,7 +2121,9 @@ pub fn look_invert_y() -> bool {
 #[cfg(windows)]
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    if !mnk_enabled() || REGISTERED.swap(true, Ordering::Relaxed) {
+    // With the raw input on its own thread (`crate::rawmouse`) the title's
+    // window must not take it from there.
+    if !mnk_enabled() || crate::rawmouse::active() || REGISTERED.swap(true, Ordering::Relaxed) {
         return;
     }
     let _ = load_config();
@@ -2107,7 +2173,17 @@ fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
 #[cfg(windows)]
 pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, ShowCursor};
-    let prev = CAPTURED.swap(capture, Ordering::Relaxed);
+    if capture {
+        CAPTURE_HWND.store(hwnd as usize, Ordering::Relaxed);
+        if !CAPTURED.load(Ordering::Relaxed) {
+            // Before the capture shows: the buttons held as it begins press
+            // nothing until let go (`mbuttons`).
+            let held = physical_buttons() | CAPTURE_CLICK.swap(0, Ordering::Relaxed);
+            HELD_AT_CAPTURE.store(held, Ordering::Relaxed);
+            CAPTURE_EPOCH.fetch_add(1, Ordering::Release);
+        }
+    }
+    let prev = CAPTURED.swap(capture, Ordering::Release);
     if prev == capture {
         return;
     }
@@ -2187,6 +2263,10 @@ pub fn handle_window_message(
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
         }
+        if message == recheck_message() {
+            RECHECK_POSTED.store(false, Ordering::Release);
+            return true;
+        }
         let foreground = unsafe { wm::GetForegroundWindow() == hwnd };
         if should_hide_pad_cursor(message, lparam, foreground) {
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
@@ -2242,6 +2322,11 @@ pub fn handle_window_message(
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
         set_capture(hwnd, true);
     }
+    // The poll's recheck (above, the map or the menu let the mouse go): ours alone.
+    if message == recheck_message() {
+        RECHECK_POSTED.store(false, Ordering::Release);
+        return true;
+    }
 
     match message {
         wm::WM_SIZE | wm::WM_MOVE => {
@@ -2274,10 +2359,12 @@ pub fn handle_window_message(
             }
             if !CAPTURED.load(Ordering::Relaxed) && super::maps_keys() {
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                CAPTURE_CLICK.store(MB_LEFT, Ordering::Relaxed);
                 set_capture(hwnd, true);
                 return true;
             }
             MOUSE_BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
+            note_button_down(0);
             false
         }
         wm::WM_LBUTTONUP => {
@@ -2286,6 +2373,7 @@ pub fn handle_window_message(
         }
         wm::WM_RBUTTONDOWN => {
             MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
+            note_button_down(1);
             false
         }
         wm::WM_RBUTTONUP => {
@@ -2298,6 +2386,7 @@ pub fn handle_window_message(
                 return true;
             }
             MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
+            note_button_down(2);
             false
         }
         wm::WM_MBUTTONUP => {
@@ -2317,8 +2406,10 @@ pub fn handle_window_message(
             }
             if hi == 1 {
                 MOUSE_BUTTONS.fetch_or(MB_X1, Ordering::Relaxed);
+                note_button_down(3);
             } else if hi == 2 {
                 MOUSE_BUTTONS.fetch_or(MB_X2, Ordering::Relaxed);
+                note_button_down(4);
             }
             false
         }
@@ -2416,21 +2507,92 @@ pub fn handle_window_message(
                     let m = unsafe { raw.data.mouse };
                     if (m.usFlags & 1) == 0 {
                         // Relative motion
-                        RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
-                        RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
-                        if m.lLastX != 0 || m.lLastY != 0 {
-                            crate::vehicle::note_mouse_motion();
-                        }
-                        // The direct camera's share (VICTORYX_MOUSE_CAMERA=direct; nothing otherwise).
-                        if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                            crate::mousehook::add_motion(m.lLastX, m.lLastY);
-                        }
+                        on_raw_mouse(m.lLastX, m.lLastY);
                     }
                 }
             }
             false
         }
         _ => false,
+    }
+}
+
+/// Relative raw mouse motion (counts) while captured, from the title
+/// window's `WM_INPUT` or the raw-input thread's (`crate::rawmouse`): the
+/// right stick's share, and the direct camera's.
+pub(crate) fn on_raw_mouse(dx: i32, dy: i32) {
+    if !CAPTURED.load(Ordering::Relaxed) {
+        return;
+    }
+    RAW_DX.fetch_add(dx, Ordering::Relaxed);
+    RAW_DY.fetch_add(dy, Ordering::Relaxed);
+    if dx != 0 || dy != 0 {
+        crate::vehicle::note_mouse_motion();
+    }
+    // The direct camera's share (VICTORYX_MOUSE_CAMERA=direct; nothing otherwise).
+    if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+        crate::mousehook::add_motion(dx, dy);
+    }
+}
+
+/// The raw-input thread let the mouse go (`crate::rawmouse`): the title's
+/// window registers it again at its next message.
+pub(crate) fn raw_thread_ended() {
+    REGISTERED.store(false, Ordering::Relaxed);
+}
+
+/// A message of ours to the title's window (`RegisterWindowMessageW`, so no
+/// title message shares it): with the raw input on its own thread, the
+/// title's window no longer hears the mouse move while it is captured, so
+/// the 8 ms poll sends this when the map or the `F10` menu opens, for the
+/// window to let the mouse go as a `WM_INPUT` used to make it.
+#[cfg(windows)]
+fn recheck_message() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    *MESSAGE.get_or_init(|| {
+        let name: Vec<u16> = "VictoryXMouseRecheck\0".encode_utf16().collect();
+        // SAFETY: a NUL-ended name.
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(name.as_ptr()) }
+    })
+}
+
+/// The window the mouse was last captured for (0: none yet).
+static CAPTURE_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// A recheck is posted and not yet handled.
+static RECHECK_POSTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the 8 ms poll asks the title's window to look at the capture again:
+/// the raw input is on its own thread, the mouse is captured, and the `F10`
+/// menu or the map (which lets the mouse go) is open.
+fn wants_recheck(raw_thread: bool, captured: bool, menu_open: bool, map_open: bool, map_wheel_only: bool) -> bool {
+    raw_thread && captured && (menu_open || (map_open && !map_wheel_only))
+}
+
+/// From the 8 ms poll: see [`recheck_message`]. One message at a time.
+pub(super) fn recheck_capture() {
+    #[cfg(windows)]
+    {
+        let map_open = MAP_OPEN_HINT.load(Ordering::Relaxed);
+        if !wants_recheck(
+            crate::rawmouse::active(),
+            CAPTURED.load(Ordering::Relaxed),
+            crate::settings::is_open(),
+            map_open,
+            map_open && crate::mapmouse::wheel_only(),
+        ) {
+            return;
+        }
+        let hwnd = CAPTURE_HWND.load(Ordering::Relaxed);
+        if hwnd == 0 || RECHECK_POSTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // SAFETY: a posted message; a window that is gone just fails.
+        let ok = unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd as _, recheck_message(), 0, 0)
+        };
+        if ok == 0 {
+            RECHECK_POSTED.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -2779,14 +2941,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
 
     let direct_active = crate::mousehook::active();
-    let captured = CAPTURED.load(Ordering::Relaxed);
+    let captured = CAPTURED.load(Ordering::Acquire);
     let map_open = crate::mapmouse::is_map_active();
     MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
     let mb = if captured {
-        MOUSE_BUTTONS.load(Ordering::Relaxed)
+        // The poll's own reading (`VICTORYX_MOUSE_BUTTON_POLL`), or the window's messages.
+        captured_buttons()
     } else {
         0
     };
@@ -2992,6 +3155,19 @@ mod tests {
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTLEFT as isize, true));
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false));
         assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true));
+    }
+
+    #[test]
+    fn the_poll_rechecks_the_capture_only_for_the_raw_thread_when_the_map_or_menu_opens() {
+        // (raw thread, captured, menu open, map open, map wheel only)
+        assert!(wants_recheck(true, true, true, false, false));
+        assert!(wants_recheck(true, true, false, true, false));
+        // The map with `VICTORYX_MAP_MOUSE=wheel` keeps the mouse.
+        assert!(!wants_recheck(true, true, false, true, true));
+        assert!(!wants_recheck(true, true, false, false, false));
+        assert!(!wants_recheck(true, false, true, true, false));
+        // The title's window hears the mouse itself without the thread.
+        assert!(!wants_recheck(false, true, true, true, false));
     }
 
     fn ks(vk: u8) -> KeyState {
