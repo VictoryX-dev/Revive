@@ -1584,9 +1584,13 @@ fn promote_pending(
 /// Takes one of the batch's `pending` recordings out of the `ready` queue for
 /// the submitting thread to translate: the first queued in `pending`'s order,
 /// or with `smallest` the one with the least work left, and then only when
-/// no worker is idle (`idle`) unless `even_with_idle` (a wait for the workers
-/// has timed out). Only who translates changes. Ported from
-/// `skuza-oss/vodka` (`list/thin.rs` `claim_pending`, GPL-3.0-or-later).
+/// more of the batch is queued than there are idle workers (`idle`) to take
+/// it, unless `even_with_idle` (a wait for the workers has timed out). A
+/// worker woken for the batch counts as idle until it holds the queue's lock
+/// again, so it is counted against one queued recording, not as a reason to
+/// leave the surplus queued while this thread sleeps. Only who translates
+/// changes. Ported from `skuza-oss/vodka` (`list/thin.rs` `claim_pending`,
+/// GPL-3.0-or-later).
 fn claim_pending(
     ready: &mut VecDeque<Arc<Recording>>,
     pending: &[Arc<Recording>],
@@ -1594,8 +1598,14 @@ fn claim_pending(
     idle: usize,
     even_with_idle: bool,
 ) -> Option<Arc<Recording>> {
-    if ready.is_empty() || smallest && idle > 0 && !even_with_idle {
+    if ready.is_empty() {
         return None;
+    }
+    if smallest && !even_with_idle && idle > 0 {
+        let queued = ready.iter().filter(|r| pending.iter().any(|p| Arc::ptr_eq(p, r))).count();
+        if queued <= idle {
+            return None;
+        }
     }
     if !smallest {
         for rec in pending {
@@ -4496,14 +4506,27 @@ mod prefix_send_tests {
         let (big, mid, small, other) = (recording(900), recording(50), recording(10), recording(1));
         let pending = vec![big.clone(), mid.clone(), small.clone()];
         let fresh = || VecDeque::from(vec![other.clone(), big.clone(), mid.clone(), small.clone()]);
-        // Idle workers take the batch.
-        let mut ready = fresh();
-        assert!(claim_pending(&mut ready, &pending, true, 2, false).is_none());
-        assert_eq!(ready.len(), 4);
+        // Idle workers enough for the queued batch take it (another
+        // submission's recording does not count).
+        for idle in [3, 4] {
+            let mut ready = fresh();
+            assert!(claim_pending(&mut ready, &pending, true, idle, false).is_none());
+            assert_eq!(ready.len(), 4);
+        }
         // Unless a wait for them timed out.
         let mut ready = fresh();
-        let got = claim_pending(&mut ready, &pending, true, 2, true).unwrap();
+        let got = claim_pending(&mut ready, &pending, true, 3, true).unwrap();
         assert!(Arc::ptr_eq(&got, &small));
+        // Fewer idle workers (woken ones count as idle until they run) than
+        // queued recordings of the batch: the submitter takes the surplus,
+        // smallest first, and stops once each queued one has a worker.
+        let mut ready = fresh();
+        let got = claim_pending(&mut ready, &pending, true, 1, false).unwrap();
+        assert!(Arc::ptr_eq(&got, &small));
+        let got = claim_pending(&mut ready, &pending, true, 1, false).unwrap();
+        assert!(Arc::ptr_eq(&got, &mid));
+        assert!(claim_pending(&mut ready, &pending, true, 1, false).is_none());
+        assert_eq!(ready.len(), 2);
         // None idle: the smallest of the batch, never another submission's.
         let mut ready = fresh();
         let got = claim_pending(&mut ready, &pending, true, 0, false).unwrap();

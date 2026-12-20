@@ -81,7 +81,8 @@ pub(crate) fn card_clock_own_fences() -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClockMode {
     /// `auto`, the default: while something reads the busy share as it
-    /// goes (the HUD shown, a diagnostics build, `VICTORYX_CARD_TIMES`).
+    /// goes (the HUD shown, a diagnostics build, `VICTORYX_CARD_TIMES`,
+    /// the bench recorder `VICTORYX_BENCH_CSV`).
     Auto,
     /// `1`: always, as before (the frame line's busy share in every log).
     Always,
@@ -104,14 +105,27 @@ pub(crate) fn clock_mode(value: Option<&str>) -> ClockMode {
     }
 }
 
-/// Whether the card's clock runs now, under `mode`: in `auto`, while the
-/// HUD (`hud`) shows, in a diagnostics build (`diagnostics`) or with the
-/// card's times on (`times`).
-pub(crate) fn clock_wanted(mode: ClockMode, diagnostics: bool, hud: bool, times: bool) -> bool {
+/// What reads the card's clock as it goes, for [`clock_wanted`] in `auto`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ClockReaders {
+    /// A diagnostics build.
+    pub diagnostics: bool,
+    /// The HUD is shown.
+    pub hud: bool,
+    /// The card's times are on (`VICTORYX_CARD_TIMES`).
+    pub times: bool,
+    /// The per-frame recorder (`VICTORYX_BENCH_CSV`), whose `card_idle_ms`
+    /// column is the clock's.
+    pub recorder: bool,
+}
+
+/// Whether the card's clock runs now, under `mode`: in `auto`, while any of
+/// `readers` reads it.
+pub(crate) fn clock_wanted(mode: ClockMode, readers: ClockReaders) -> bool {
     match mode {
         ClockMode::Always => true,
         ClockMode::Never => false,
-        ClockMode::Auto => diagnostics || hud || times,
+        ClockMode::Auto => readers.diagnostics || readers.hud || readers.times || readers.recorder,
     }
 }
 
@@ -130,14 +144,19 @@ pub(crate) fn card_clock_wanted() -> bool {
         }
         mode
     });
+    // The recorder's switch is read once: its check looks at the disk.
+    static RECORDER: OnceLock<bool> = OnceLock::new();
     match mode {
         ClockMode::Auto => clock_wanted(
             mode,
-            cfg!(feature = "diagnostics"),
-            crate::overlay::hud::shown(),
-            crate::cardzones::times(),
+            ClockReaders {
+                diagnostics: cfg!(feature = "diagnostics"),
+                hud: crate::overlay::hud::shown(),
+                times: crate::cardzones::times(),
+                recorder: *RECORDER.get_or_init(crate::framerec::wanted),
+            },
         ),
-        _ => clock_wanted(mode, false, false, false),
+        _ => clock_wanted(mode, ClockReaders::default()),
     }
 }
 
@@ -338,16 +357,20 @@ pub(crate) mod tests {
     #[test]
     fn the_card_clock_runs_in_auto_only_while_something_reads_it() {
         use ClockMode::*;
+        let none = ClockReaders::default();
+        let all = ClockReaders { diagnostics: true, hud: true, times: true, recorder: true };
         // Always and never ignore what reads the clock.
-        for (d, h, t) in [(false, false, false), (true, true, true)] {
-            assert!(clock_wanted(Always, d, h, t));
-            assert!(!clock_wanted(Never, d, h, t));
+        for r in [none, all] {
+            assert!(clock_wanted(Always, r));
+            assert!(!clock_wanted(Never, r));
         }
         // Auto: off with nothing reading it, on with any reader.
-        assert!(!clock_wanted(Auto, false, false, false));
-        assert!(clock_wanted(Auto, true, false, false));
-        assert!(clock_wanted(Auto, false, true, false));
-        assert!(clock_wanted(Auto, false, false, true));
+        assert!(!clock_wanted(Auto, none));
+        assert!(clock_wanted(Auto, ClockReaders { diagnostics: true, ..none }));
+        assert!(clock_wanted(Auto, ClockReaders { hud: true, ..none }));
+        assert!(clock_wanted(Auto, ClockReaders { times: true, ..none }));
+        // The bench recorder's card_idle_ms column is the clock's.
+        assert!(clock_wanted(Auto, ClockReaders { recorder: true, ..none }));
     }
 
     #[test]

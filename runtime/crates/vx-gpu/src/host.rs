@@ -1711,10 +1711,13 @@ struct ClockState {
 /// clock did not see all of.
 static CLOCK_UNSEEN: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
 
-/// A send went by unseen ([`CLOCK_UNSEEN`]).
+/// A send went by unseen ([`CLOCK_UNSEEN`]). A flag already set is only
+/// read, so the sends of every thread do not keep writing the shared line.
 fn clock_unseen() {
     for flag in &CLOCK_UNSEEN {
-        flag.store(true, Ordering::Relaxed);
+        if !flag.load(Ordering::Relaxed) {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
 }
 

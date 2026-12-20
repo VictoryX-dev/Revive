@@ -299,14 +299,18 @@ mod tests {
     #[test]
     fn the_fill_counts_the_records_marked_taken() {
         let taken = [1u8, 0, 1, 3, 0, 2];
-        let mut pool = [0u8; 0x28];
-        pool[..8].copy_from_slice(&(taken.as_ptr() as usize).to_le_bytes());
-        pool[0x24..0x28].copy_from_slice(&6u32.to_le_bytes());
+        // Aligned as the title's object is: `fill` reads a pointer at +0 and
+        // a count at +0x24, which a byte array on the stack need not align.
+        #[repr(C, align(8))]
+        struct Pool([u8; 0x28]);
+        let mut pool = Pool([0u8; 0x28]);
+        pool.0[..8].copy_from_slice(&(taken.as_ptr() as usize).to_le_bytes());
+        pool.0[0x24..0x28].copy_from_slice(&6u32.to_le_bytes());
         // SAFETY: a pool object of ours over `taken`.
-        assert_eq!(unsafe { fill(pool.as_ptr() as usize) }, Some((3, 6)));
+        assert_eq!(unsafe { fill(pool.0.as_ptr() as usize) }, Some((3, 6)));
         assert_eq!(unsafe { fill(0) }, None);
-        pool[0x24..0x28].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(unsafe { fill(pool.as_ptr() as usize) }, None);
+        pool.0[0x24..0x28].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(unsafe { fill(pool.0.as_ptr() as usize) }, None);
     }
 
     static NONE: u32 = 77;

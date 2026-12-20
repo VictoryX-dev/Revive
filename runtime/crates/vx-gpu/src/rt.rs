@@ -4633,11 +4633,13 @@ enum TopLevel {
 /// `VICTORYX_RT_TLAS_FAST_BUILD`: unset or `trace` the fast trace (as VODKA and
 /// ByBogdy/victory-bogdy V2.4 build it), `1` or `build` the fast build, `0` the title's
 /// flags; another word is the default. Build preferences change how the structure is laid
-/// out, not what a ray finds.
+/// out: a ray finds the same closest hit, but which of equally distant hits, or which hit a
+/// search that stops at the first one, is taken can differ, as with any build preference
+/// (the fast build before too; no D3D12 structure is walked as the console's is).
 fn parse_top_level(value: Option<&str>) -> TopLevel {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "false") => TopLevel::Title,
-        Some("1" | "build" | "on" | "true") => TopLevel::FastBuild,
+        Some("0" | "off" | "false" | "no") => TopLevel::Title,
+        Some("1" | "build" | "on" | "true" | "yes") => TopLevel::FastBuild,
         _ => TopLevel::FastTrace,
     }
 }
@@ -9298,6 +9300,8 @@ mod rt_optimization_tests {
             (Some(" BUILD "), TopLevel::FastBuild),
             (Some(" off "), TopLevel::Title),
             (Some("0"), TopLevel::Title),
+            (Some("No"), TopLevel::Title),
+            (Some("yes"), TopLevel::FastBuild),
         ] {
             assert_eq!(parse_top_level(value), prefers, "{value:?}");
         }
