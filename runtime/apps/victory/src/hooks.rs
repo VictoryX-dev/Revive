@@ -856,6 +856,18 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
             set_getter(item, layout);
             return crate::copyback::item_block(item as usize, resource, layout);
         }
+        {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                tracing::info!(
+                    width = item.add(8).cast::<u16>().read_unaligned(),
+                    height = item.add(0xA).cast::<u16>().read_unaligned(),
+                    format,
+                    resource = resource != 0,
+                    "copies back: a readback item read from the title's memory (texture not seen as written by the card)"
+                );
+            }
+        }
         // The getter's block: the texture's descriptor (its first 14
         // bytes), the memory flags' low two bits, the item's mip (eight
         // bytes), the bind flags, the kind. The title leaves byte 15 and
