@@ -186,15 +186,19 @@ impl Pressure {
     /// Steps by one frame's figures; returns the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
+        if self.since_lower != u32::MAX && self.since_lower.is_multiple_of(BOUNCE_FRAMES) {
+            self.bounces = self.bounces.saturating_sub(1);
+        }
         let floor = if s.refused > 0 { MOST_PRESSURE } else { s.card_floor };
         if self.level < floor {
             self.calm = 0;
             self.hot += 1;
             if self.hot >= RAISE_FRAMES {
                 self.hot = 0;
-                if self.since_lower <= BOUNCE_FRAMES {
+                if self.since_lower < BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
                 }
+                self.since_lower = u32::MAX;
                 self.level += 1;
                 return Some(self.level);
             }
@@ -210,9 +214,6 @@ impl Pressure {
             self.calm = 0;
             self.level -= 1;
             self.since_lower = 0;
-            if self.level == 0 {
-                self.bounces = self.bounces.saturating_sub(1);
-            }
             return Some(self.level);
         }
         None
@@ -995,6 +996,46 @@ mod tests {
             assert_eq!(p.step(calm), None);
         }
         assert_eq!(p.step(calm), Some(3));
+    }
+
+    #[test]
+    fn pressure_bounce_backoff_decays_after_calm_even_above_zero() {
+        let over_budget = Sample { refused: 0, pool_milli: 0, card_floor: MOST_PRESSURE };
+        let calm = Sample { refused: 0, pool_milli: 0, card_floor: 0 };
+        let mut p = Pressure::default();
+        // Raise to 1, lower to 0, re-raise quickly to bump bounces to 1.
+        for _ in 0..RAISE_FRAMES {
+            let _ = p.step(over_budget);
+        }
+        for _ in 0..LOWER_FRAMES {
+            let _ = p.step(calm);
+        }
+        assert_eq!(p.level, 0);
+        for _ in 0..RAISE_FRAMES {
+            let _ = p.step(over_budget);
+        }
+        assert_eq!(p.level, 1);
+        assert_eq!(p.bounces, 1);
+        // Raise again to 2 (since_lower is u32::MAX so bounces stays 1).
+        for _ in 0..RAISE_FRAMES {
+            let _ = p.step(over_budget);
+        }
+        assert_eq!(p.level, 2);
+        // Lower to 1: takes LOWER_FRAMES << 1 calm frames.
+        for _ in 0..(LOWER_FRAMES << 1) - 1 {
+            assert_eq!(p.step(calm), None);
+        }
+        assert_eq!(p.step(calm), Some(1));
+        // Staying calm for BOUNCE_FRAMES decays bounces back to 0 even at level 1.
+        for _ in 0..super::BOUNCE_FRAMES {
+            let _ = p.step(calm);
+        }
+        assert_eq!(p.bounces, 0);
+        // Remaining calm frames to lower from 1 to 0 is LOWER_FRAMES - BOUNCE_FRAMES.
+        for _ in 0..(LOWER_FRAMES - super::BOUNCE_FRAMES - 1) {
+            assert_eq!(p.step(calm), None);
+        }
+        assert_eq!(p.step(calm), Some(0));
     }
 
     #[test]
