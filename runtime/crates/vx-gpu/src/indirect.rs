@@ -654,6 +654,9 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
 pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
     let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
+    // As in `clamp_into_at`: the check reads the record now, so behind the
+    // title's queued barriers.
+    list.flush_pending_barriers();
     // SAFETY: a live D3D12 buffer resource.
     let base = unsafe { src.GetGPUVirtualAddress() };
     let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
@@ -707,6 +710,12 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
+    // The title's coalesced barriers (`HostList::flush_pending_barriers`)
+    // can be the ones that order the GPU writes of the record or count the
+    // clamp reads; left queued, they would land after the clamp. Ported
+    // from skuza-oss/vodka 0ed001f (GPL-3.0-or-later), after
+    // recompdev/tequila d1ddaed7.
+    list.flush_pending_barriers();
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
