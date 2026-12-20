@@ -220,6 +220,14 @@ const RUNTIME_ONLY: &[&str] = &[
     // counted. Read at record time and reaches no pipeline description, so an
     // A/B of it keeps the warm manifest.
     "VICTORYX_VIEW_AGE",
+    // batch B1: the lighting split's tiers and Part C's wait (`subrender`),
+    // read once when the hooks go in; they decide which recording thread runs
+    // a part of a phase, never what a pipeline is.
+    "VICTORYX_LIGHTING_SPLIT",
+    "VICTORYX_LIGHTING_SPLIT_3WAY",
+    "VICTORYX_LIGHTING_SPLIT_4WAY",
+    "VICTORYX_LIGHTING_3WAY_SYNC",
+    "VICTORYX_SPLIT_FIXES",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

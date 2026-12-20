@@ -170,6 +170,25 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Level 0 of a CPU-readable streamed texture detiled once per slice, for the title's CPU
     image and the upload alike (3377e4e); VODKA adapted it from EmanuelErnesto's
     larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
+  - The lighting split's Part C waits until Part A has passed marker 0x46 unless told
+    otherwise, and a request for no wait turns the 3-way and 4-way splits off (6fe66ca,
+    VODKA's port of #2784, co-authored by lixonik).
+  - The split lighting's Part A2 resuming with Part A1's own `dil` predicate, a worker starting
+    the producer part before a part that waits for it, and a part's wait left out of its
+    scheduling weight (6fe66ca, VODKA's port of #2784, co-authored by lixonik; f202b48), as
+    `VICTORYX_SPLIT_FIXES`.
+  - The phase 11 split's Part A ending its render targets and running the title's cleanup
+    call, and Part B repeating the scene colour UAV request (6fe66ca, VODKA's port of #2784,
+    co-authored by lixonik; f202b48, where VODKA credits the latter to iPixzl's #3186), under
+    the same switch.
+  - Each split lighting part's own copy of the phase's viewport (f202b48; VODKA credits it to
+    uttogg's #3051), under the same switch.
+  - The mirror temporal filter weights Part A/A2 uploads, carried to Part B's context where the
+    mirror is resolved (7fc1ea0, VODKA's port of skuza-oss/vodka#3543 by CHampppppppp), under
+    the same switch.
+  - The recording threads' fast pop kept off by default: its segment stamp that wraps instead
+    of switching the bound off, no bound while a split producer must go first, and no wave
+    reorder without hoist room (f202b48, e3ff0e0), for `VICTORYX_SUBRENDER_FAST_POP=1`.
 
 ## Fixes from larp-more-better
 
