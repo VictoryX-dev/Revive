@@ -170,6 +170,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Level 0 of a CPU-readable streamed texture detiled once per slice, for the title's CPU
     image and the upload alike (3377e4e); VODKA adapted it from EmanuelErnesto's
     larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
+  - The texture readers chosen by a SplitMix64 hash of the page, so the 64 KiB-aligned textures
+    of one 16 MiB window spread over them (f95c0ab).
 
 ## Fixes from larp-more-better
 

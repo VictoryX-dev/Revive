@@ -1357,8 +1357,25 @@ fn texevent_threads_for(logical: usize, raw: Option<&str>) -> usize {
         .unwrap_or_else(|| pool_workers(logical))
 }
 
+/// Which reader owns the page holding `address`.
+///
+/// The page number goes through the SplitMix64 finaliser before the modulo.
+/// The old `(page ^ page >> 12) % count` sent every 64 KiB-aligned texture of
+/// one 16 MiB window to the same reader when there are two readers (the low
+/// page bits are all zero there), so an area change's burst of neighbouring
+/// textures queued on one reader while the other idled. All events of one page
+/// still land on one reader, so per-address order and the drain are unchanged.
+///
+/// Ported from `skuza-oss/vodka` `f95c0ab` (GPL-3.0-or-later).
 fn shard_index(address: u64, count: usize) -> usize {
-    ((address >> 12) ^ (address >> 24)) as usize % count
+    if count <= 1 {
+        return 0;
+    }
+    let mut page = address >> 12;
+    page = (page ^ (page >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    page = (page ^ (page >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    page ^= page >> 31;
+    (page % count as u64) as usize
 }
 
 // Each address has one reader. Producers enqueue under the registry + queue
@@ -5873,9 +5890,45 @@ mod release_accounting_tests {
         for invalid in ["0", "9", "bogus"] {
             assert_eq!(texevent_threads_for(12, Some(invalid)), 2);
         }
-        assert_eq!(shard_index(0x1000, 2), 1);
-        assert_eq!(shard_index(0x100_0000, 2), 1);
-        assert_eq!(shard_index(0x100_1000, 2), 0);
+        assert_eq!(shard_index(u64::MAX, 0), 0);
+        assert_eq!(shard_index(u64::MAX, 1), 0);
+        for count in 1..=8 {
+            for page in [0, 0x1000, 0x100_0000, 1 << 48, u64::MAX & !0xfff] {
+                assert!(shard_index(page, count) < count);
+            }
+        }
+    }
+
+    #[test]
+    fn texture_shards_keep_one_reader_per_page() {
+        use super::shard_index;
+        for count in 1..=8 {
+            for page in [0u64, 0x1000, 0x1000_0000, 1 << 48, u64::MAX & !0xfff] {
+                let reader = shard_index(page, count);
+                for offset in [1, 0x7ff, 0xfff] {
+                    assert_eq!(shard_index(page + offset, count), reader);
+                }
+            }
+        }
+    }
+
+    /// The old hash put all sixteen 64 KiB-aligned textures of one 16 MiB
+    /// window on one of two readers ([16, 0]).
+    #[test]
+    fn texture_shards_spread_aligned_textures_of_one_window() {
+        use super::shard_index;
+        let mut two = [0; 2];
+        for i in 0..16u64 {
+            two[shard_index(0x1000_0000 + i * 0x1_0000, 2)] += 1;
+        }
+        assert_eq!(two, [10, 6]);
+        for count in 2..=4 {
+            let mut hits = vec![0; count];
+            for i in 0..64u64 {
+                hits[shard_index(0x2000_0000 + i * 0x1_0000, count)] += 1;
+            }
+            assert!(hits.iter().all(|&n| n > 0), "{count} readers: {hits:?}");
+        }
     }
 
     #[test]
@@ -5897,9 +5950,12 @@ mod release_accounting_tests {
         for late in &events {
             shards[shard_index(late.address, shards.len())].push(late.clone());
         }
-        for (index, expected) in [(1, &[0, 2, 3, 5][..]), (0, &[1, 4][..])] {
+        for index in 0..shards.len() {
+            let expected: Vec<usize> = (0..events.len())
+                .filter(|&i| shard_index(events[i].address, shards.len()) == index)
+                .collect();
             assert_eq!(shards[index].waiting.lock().len(), expected.len());
-            for &i in expected {
+            for i in expected {
                 assert!(Arc::ptr_eq(&shards[index].pop(), &events[i]));
             }
         }
