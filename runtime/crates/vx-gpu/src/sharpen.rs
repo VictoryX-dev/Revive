@@ -503,3 +503,134 @@ pub(crate) fn report(frames: f64) {
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    fn assert_close(actual: f32, expected: f32) {
+        assert!(close(actual, expected), "got {actual}, expected {expected}");
+    }
+
+    #[test]
+    fn ask_clamps_strength_and_treats_non_finite_as_off() {
+        ask(0.25);
+        assert_eq!(strength(), 0.25);
+        ask(-1.0);
+        assert_eq!(strength(), 0.0);
+        ask(2.0);
+        assert_eq!(strength(), 1.0);
+        ask(f64::NAN);
+        assert_eq!(strength(), 0.0);
+        ask(f64::INFINITY);
+        assert_eq!(strength(), 0.0);
+        ask(f64::NEG_INFINITY);
+        assert_eq!(strength(), 0.0);
+        ask(0.0);
+        assert_eq!(strength(), 0.0);
+    }
+
+    #[test]
+    fn config_at_the_middle_uses_the_unscaled_curves_for_hdr_and_sdr() {
+        let hdr = config(0.5, 3840, 2160, true);
+        assert_eq!(hdr.detect_ratio, 2.0 * 1127.0 / 1024.0);
+        assert_eq!(hdr.detect_thres, 32.0 / 1024.0);
+        assert_eq!(hdr.min_contrast_ratio, 1.5);
+        assert_eq!(hdr.ratio_norm, 1.0 / (5.0 - 1.5));
+        assert_eq!(hdr.contrast_boost, 1.0);
+        assert_eq!(hdr.eps, 1.0 / 255.0);
+        assert_eq!(hdr.sharp_start_y, 0.3);
+        assert_close(hdr.sharp_scale_y, 1.0 / 0.2);
+        assert_eq!(hdr.sharp_strength_min, 0.4);
+        assert_eq!(hdr.sharp_strength_scale, 2.2 - 0.4);
+        assert_eq!(hdr.sharp_limit_min, 0.10);
+        assert_eq!(hdr.sharp_limit_scale, 0.6 - 0.10);
+        assert_eq!(hdr.scale, [1.0, 1.0]);
+        assert_eq!(hdr.dst_norm, [1.0 / 3840.0, 1.0 / 2160.0]);
+        assert_eq!(hdr.src_norm, [1.0 / 3840.0, 1.0 / 2160.0]);
+        assert_eq!(hdr.input_viewport, [0, 0, 3840, 2160]);
+        assert_eq!(hdr.output_viewport, [0, 0, 3840, 2160]);
+        assert_eq!(hdr.reserved, [0.0, 0.0]);
+
+        let sdr = config(0.5, 1920, 1080, false);
+        assert_eq!(sdr.detect_thres, 64.0 / 1024.0);
+        assert_eq!(sdr.min_contrast_ratio, 2.0);
+        assert_eq!(sdr.ratio_norm, 1.0 / (10.0 - 2.0));
+        assert_eq!(sdr.sharp_start_y, 0.45);
+        assert_close(sdr.sharp_scale_y, 1.0 / 0.45);
+        assert_eq!(sdr.sharp_strength_min, 0.4);
+        assert_eq!(sdr.sharp_strength_scale, 1.6 - 0.4);
+        assert_eq!(sdr.sharp_limit_min, 0.14);
+        assert_eq!(sdr.sharp_limit_scale, 0.5 - 0.14);
+        assert_eq!(sdr.input_viewport, [0, 0, 1920, 1080]);
+    }
+
+    #[test]
+    fn config_below_the_middle_clamps_the_low_strength_and_limit() {
+        let hdr = config(0.0, 2560, 1440, true);
+        assert_close(hdr.sharp_strength_min, 0.0);
+        assert_close(hdr.sharp_strength_scale, 2.2 - 0.5 * 1.75 * 1.8);
+        assert_close(hdr.sharp_limit_min, 0.06);
+        assert_close(hdr.sharp_limit_scale, (0.6 - 0.5 * 0.6) - 0.06);
+
+        let sdr = config(0.0, 2560, 1440, false);
+        assert_close(sdr.sharp_strength_min, 0.0);
+        assert_close(sdr.sharp_strength_scale, 1.6 - 0.5 * 1.75 * 1.8);
+        assert_close(sdr.sharp_limit_min, 0.1);
+        assert_close(sdr.sharp_limit_scale, (0.5 - 0.5 * 0.6) - 0.1);
+    }
+
+    #[test]
+    fn config_above_the_middle_uses_the_high_scale_and_clamps_the_input() {
+        let hdr = config(1.0, 2560, 1440, true);
+        assert_close(hdr.sharp_strength_min, 0.4 + 0.5 * 1.25 * 1.1);
+        assert_close(
+            hdr.sharp_strength_scale,
+            2.2 + 0.5 * 1.25 * 1.8 - (0.4 + 0.5 * 1.25 * 1.1),
+        );
+        assert_close(hdr.sharp_limit_min, 0.10 + 0.5 * 1.25 * 0.28);
+        assert_close(
+            hdr.sharp_limit_scale,
+            0.6 + 0.5 * 1.25 * 0.6 - (0.10 + 0.5 * 1.25 * 0.28),
+        );
+
+        let sdr = config(1.0, 2560, 1440, false);
+        assert_close(sdr.sharp_strength_min, 0.4 + 0.5 * 1.25 * 1.2);
+        assert_close(sdr.sharp_limit_min, 0.14 + 0.5 * 1.25 * 0.32);
+
+        let clamped_high = config(5.0, 2560, 1440, false);
+        let clamped_low = config(-3.0, 2560, 1440, false);
+        assert_eq!(clamped_high.sharp_strength_min, sdr.sharp_strength_min);
+        assert_eq!(clamped_high.sharp_strength_scale, sdr.sharp_strength_scale);
+        assert_eq!(
+            clamped_low.sharp_strength_min,
+            config(0.0, 2560, 1440, false).sharp_strength_min
+        );
+    }
+
+    #[test]
+    fn source_defines_the_nis_options_and_inlines_the_scaler() {
+        let hdr = source(true);
+        assert!(hdr.starts_with(
+            "#define NIS_SCALER 0\n#define NIS_HDR_MODE 1\n#define NIS_CLAMP_OUTPUT 0\n\
+             #define NIS_BLOCK_WIDTH 32\n#define NIS_BLOCK_HEIGHT 32\n\
+             #define NIS_THREAD_GROUP_SIZE 128\n"
+        ));
+        let include = "#include \"NIS_Scaler.h\"";
+        assert!(!hdr.contains(include));
+        assert!(hdr.len() > NIS_MAIN.len());
+        let tail = &NIS_MAIN[NIS_MAIN.find(include).unwrap() + include.len()..];
+        assert!(hdr.ends_with(tail));
+
+        let sdr = source(false);
+        assert!(sdr.starts_with(
+            "#define NIS_SCALER 0\n#define NIS_HDR_MODE 0\n#define NIS_CLAMP_OUTPUT 1\n\
+             #define NIS_BLOCK_WIDTH 32\n"
+        ));
+        assert!(!sdr.contains(include));
+    }
+}
