@@ -2570,6 +2570,8 @@ fn require_ray_queries(device: &ID3D12Device) {
             if cfg!(test) {
                 panic!("host device below DXR tier 1.0");
             }
+            // The line reaches the launcher before the process ends.
+            vx_core::stdio::finish();
             std::process::exit(EXIT_UNSUPPORTED_GPU);
         }
     }

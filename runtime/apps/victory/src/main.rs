@@ -283,7 +283,16 @@ fn main() -> Result<()> {
     vx_hle::hostheap::set_check(in_our_heap);
     vx_tracy::thread_name("vx-main");
     vx_tracy::wait_for_profiler();
-    let cli = Cli::parse();
+    // For `--version`, `--help` and a wrong argument clap prints and ends the
+    // process itself: the relay ends first, so its line reaches the pipe.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            #[cfg(windows)]
+            drop(_pipes);
+            e.exit()
+        }
+    };
     vx_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {

@@ -4,12 +4,15 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`stdio`]: hooks into the app's standard output relay (child
+//!   processes, deliberate exits).
 
 pub mod config;
 pub mod i18n;
 pub mod logging;
 pub mod pad;
 pub mod policy;
+pub mod stdio;
 pub mod switch;
 
 pub use config::Config;

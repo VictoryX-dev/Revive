@@ -427,6 +427,8 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
         if duplicated {
             command.env(RELAUNCHED_FROM, (me as usize).to_string());
         }
+        // The new process outlives our output relay: it gets the originals.
+        vx_core::stdio::give_originals(&mut command);
         command.spawn()
     });
     match spawned {
@@ -461,6 +463,8 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     vx_gpu::pipeline::save_pipeline_cache();
+    // What was just logged reaches the launcher before the process ends.
+    vx_core::stdio::finish();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

@@ -22,18 +22,30 @@
 //! and the tracing writer (`vx_core::logging`, `std::io::stderr`) all go
 //! through our pipe once `SetStdHandle` has run, wherever they were set up.
 //!
-//! When `main` returns, the [`Relay`] guard flushes stdout, points the
-//! standard handles back at the originals, closes our write ends and waits
-//! (at most [`FINISH_WAIT`]) until each thread has copied the rest, so the
-//! last lines of a short command are not lost. A game run ends with
-//! `TerminateProcess`, which ends the threads with it: what they had not
-//! copied by then (normally nothing, as they copy at once) is lost.
+//! `finish` flushes stdout, points the standard handles back at the
+//! originals, closes our write ends and waits until each thread has copied
+//! the rest, so the last lines are not lost. It runs when `main` returns (the
+//! `Guard`, waiting at most [`FINISH_WAIT`]), before clap prints and ends
+//! the process (`--version`, `--help`, a wrong argument), and, through
+//! `vx_core::stdio::finish` (at most `vx_core::stdio::EXIT_WAIT`), before
+//! the library crates end the process themselves. It holds stdout's and
+//! stderr's locks while it swaps the handles, so no writer of the standard
+//! library is between looking our handle up and writing to it. Where the
+//! original's reader has gone (a write there failed), it leaves that handle
+//! on our pipe, which the thread keeps draining: a later print must not
+//! panic on the dead original. A game run otherwise ends with
+//! `TerminateProcess`, which ends the threads with it.
+//!
+//! A child started while the relay is in place would inherit our pipe, which
+//! nobody reads once this process has ended; `vx_core::stdio::give_originals`
+//! gives it the original handles instead (the F10 restart, the relaunch).
 //!
 //! `VICTORYX_PIPE_RELAY=0` (or `off`, `false`, `no`) leaves the standard
 //! handles as they are. Output, timing and the title are otherwise untouched.
 
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The opt-out switch's name.
 pub const SWITCH: &str = "VICTORYX_PIPE_RELAY";
@@ -67,12 +79,12 @@ pub struct Relayed {
 }
 
 /// Copy `input` to `output` until `input` ends. After the first write error
-/// it keeps reading and drops what it reads, so whoever writes into `input`
-/// never blocks on, or sees, the output's failure. It never panics. It
-/// returns at the end of `input` (a read of 0 bytes; a Windows pipe whose
-/// write ends are all closed reads so), or at a read error other than an
-/// interruption, which is retried.
-pub fn relay(input: &mut impl Read, output: &mut impl Write) -> Relayed {
+/// it sets `broken` and keeps reading, dropping what it reads, so whoever
+/// writes into `input` never blocks on, or sees, the output's failure. It
+/// never panics. It returns at the end of `input` (a read of 0 bytes; a
+/// Windows pipe whose write ends are all closed reads so), or at a read error
+/// other than an interruption, which is retried.
+pub fn relay(input: &mut impl Read, output: &mut impl Write, broken: &AtomicBool) -> Relayed {
     let mut buf = [0u8; 16 * 1024];
     let mut done = Relayed::default();
     loop {
@@ -89,14 +101,20 @@ pub fn relay(input: &mut impl Read, output: &mut impl Write) -> Relayed {
         if done.write_failed.is_none() {
             match output.write_all(&buf[..n]) {
                 Ok(()) => done.written += n as u64,
-                Err(e) => done.write_failed = Some(e.kind()),
+                Err(e) => {
+                    done.write_failed = Some(e.kind());
+                    broken.store(true, Ordering::Release);
+                }
             }
         }
     }
 }
 
-/// The longest the [`Relay`] guard waits for its threads to copy the rest.
+/// The longest the guard `install` returns waits for the threads to copy the rest.
 pub const FINISH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a thread whose read failed waits before it reads again.
+pub const READ_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 
 #[cfg(windows)]
 pub use imp::install;
@@ -107,8 +125,10 @@ mod imp {
     use std::io::Write;
     use std::mem::ManuallyDrop;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, sync_channel};
-    use std::time::Instant;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
@@ -117,7 +137,7 @@ mod imp {
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
 
-    use super::{FINISH_WAIT, SWITCH, relay, wanted};
+    use super::{FINISH_WAIT, READ_RETRY, SWITCH, relay, wanted};
 
     /// Our pipe's buffer: room for a burst of lines while the thread copies.
     const PIPE_SIZE: u32 = 64 * 1024;
@@ -125,24 +145,33 @@ mod imp {
     /// One standard handle put behind our pipe.
     struct Route {
         std: STD_HANDLE,
-        /// The original handle (a pipe), as an address so the guard is `Send`.
+        /// The original handle (a pipe), as an address so the routes are `Send`.
         original: usize,
-        /// Our pipe's write end, the standard handle while the guard lives.
+        /// Our pipe's write end, the standard handle while the relay is on.
         ours: Option<OwnedHandle>,
-        /// Told when the thread has copied everything (or given up reading).
+        /// Told when the thread has copied everything.
         done: Receiver<()>,
+        /// Set by the thread when a write to the original failed: its reader
+        /// has gone.
+        broken: Arc<AtomicBool>,
     }
 
-    /// The installed relays; dropping it puts the original handles back and
-    /// lets the threads finish (see the module docs).
-    pub struct Relay {
-        routes: Vec<Route>,
+    /// The installed routes, until [`finish`] takes them.
+    static ROUTES: Mutex<Vec<Route>> = Mutex::new(Vec::new());
+
+    /// Ends the relay when `main` returns (see [`finish`]).
+    pub struct Guard(());
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            finish(FINISH_WAIT);
+        }
     }
 
     /// Put each of stdout and stderr that is a pipe behind a pipe of ours
     /// (see the module docs). `None` when the switch is off or neither is a
     /// pipe. Call it before anything prints.
-    pub fn install() -> Option<Relay> {
+    pub fn install() -> Option<Guard> {
         if !wanted(std::env::var_os(SWITCH).as_deref()) {
             return None;
         }
@@ -150,7 +179,17 @@ mod imp {
             .into_iter()
             .filter_map(route)
             .collect();
-        (!routes.is_empty()).then_some(Relay { routes })
+        if routes.is_empty() {
+            return None;
+        }
+        let original = |std: STD_HANDLE| routes.iter().find(|r| r.std == std).map(|r| r.original);
+        vx_core::stdio::set_relay(
+            original(STD_OUTPUT_HANDLE),
+            original(STD_ERROR_HANDLE),
+            finish,
+        );
+        *ROUTES.lock().unwrap_or_else(|e| e.into_inner()) = routes;
+        Some(Guard(()))
     }
 
     fn route(std: STD_HANDLE) -> Option<Route> {
@@ -179,6 +218,8 @@ mod imp {
         };
         let original_addr = original as usize;
         let (tx, done) = sync_channel(1);
+        let broken = Arc::new(AtomicBool::new(false));
+        let thread_broken = Arc::clone(&broken);
         let name = if std == STD_OUTPUT_HANDLE {
             "vx-stdout-relay"
         } else {
@@ -192,11 +233,19 @@ mod imp {
                 // process; `ManuallyDrop` keeps this `File` from closing it.
                 let mut output =
                     ManuallyDrop::new(unsafe { File::from_raw_handle(original_addr as HANDLE) });
-                let end = relay(&mut input, &mut *output);
-                if end.read_failed.is_some() {
-                    // Keep our read end open, so writers into it block when it
-                    // is full rather than fail.
-                    std::mem::forget(input);
+                loop {
+                    let end = if thread_broken.load(Ordering::Acquire) {
+                        relay(&mut input, &mut std::io::sink(), &thread_broken)
+                    } else {
+                        relay(&mut input, &mut *output, &thread_broken)
+                    };
+                    if end.read_failed.is_none() {
+                        break;
+                    }
+                    // A failed read (not seen in practice: a pipe whose
+                    // writers are gone reads as its end) must not leave
+                    // writers blocked on a full pipe: read again.
+                    std::thread::sleep(READ_RETRY);
                 }
                 let _ = tx.send(());
             });
@@ -212,26 +261,44 @@ mod imp {
             original: original_addr,
             ours: Some(write),
             done,
+            broken,
         })
     }
 
-    impl Drop for Relay {
-        fn drop(&mut self) {
-            let _ = std::io::stdout().flush();
-            let _ = std::io::stderr().flush();
-            for route in &self.routes {
-                // SAFETY: puts back the handle the process started with.
-                unsafe { SetStdHandle(route.std, route.original as HANDLE) };
+    /// Ends the relay (see the module docs); waits at most `wait` for the
+    /// threads. The first call does the work, later ones (and calls without
+    /// a relay) return at once; a call made while another runs waits for it.
+    pub fn finish(wait: Duration) {
+        let mut routes = ROUTES.lock().unwrap_or_else(|e| e.into_inner());
+        if routes.is_empty() {
+            return;
+        }
+        let routes = std::mem::take(&mut *routes);
+        // Held to the end: no writer of the standard library is between
+        // looking up our handle and writing to it while it is swapped and
+        // closed, and later lines come after the copied ones.
+        let stdout = std::io::stdout();
+        let mut stdout = stdout.lock();
+        let _ = stdout.flush();
+        let stderr = std::io::stderr();
+        let mut stderr = stderr.lock();
+        let _ = stderr.flush();
+        let until = Instant::now() + wait;
+        let mut waiting = Vec::new();
+        for mut route in routes {
+            if route.broken.load(Ordering::Acquire) {
+                // The original's reader has gone: writers stay on our pipe,
+                // which the thread keeps draining, so none panics on it.
+                std::mem::forget(route.ours.take());
+                continue;
             }
-            for route in &mut self.routes {
-                route.ours = None;
-            }
-            let until = Instant::now() + FINISH_WAIT;
-            for route in &self.routes {
-                let _ = route
-                    .done
-                    .recv_timeout(until.saturating_duration_since(Instant::now()));
-            }
+            // SAFETY: puts back the handle the process started with.
+            unsafe { SetStdHandle(route.std, route.original as HANDLE) };
+            route.ours = None;
+            waiting.push(route.done);
+        }
+        for done in waiting {
+            let _ = done.recv_timeout(until.saturating_duration_since(Instant::now()));
         }
     }
 }
@@ -294,7 +361,8 @@ mod tests {
     fn copies_everything_while_the_output_takes_it() {
         let data = bytes(100_000);
         let mut out = Vec::new();
-        let end = relay(&mut Cursor::new(data.clone()), &mut out);
+        let broken = AtomicBool::new(false);
+        let end = relay(&mut Cursor::new(data.clone()), &mut out, &broken);
         assert_eq!(out, data);
         assert_eq!(
             end,
@@ -305,6 +373,7 @@ mod tests {
                 read_failed: None
             }
         );
+        assert!(!broken.load(Ordering::Acquire));
     }
 
     /// The launcher went away after `room` bytes: the pipe's `ERROR_NO_DATA`
@@ -325,7 +394,8 @@ mod tests {
                 kind,
                 fails: 0,
             };
-            let end = relay(&mut input, &mut out);
+            let broken = AtomicBool::new(false);
+            let end = relay(&mut input, &mut out, &broken);
             assert_eq!(input.at, data.len(), "all input read");
             assert_eq!(end.read, data.len() as u64);
             assert_eq!(end.write_failed, Some(kind));
@@ -333,6 +403,7 @@ mod tests {
             assert_eq!(out.got, data[..50_000], "what fit came first and in order");
             assert_eq!(out.fails, 1, "no write is tried after the first failure");
             assert!(end.written <= 50_000);
+            assert!(broken.load(Ordering::Acquire), "the failure is told");
         }
     }
 
@@ -344,9 +415,14 @@ mod tests {
                 Err(io::Error::from(io::ErrorKind::PermissionDenied))
             }
         }
-        let end = relay(&mut Broken, &mut Vec::new());
+        let broken = AtomicBool::new(false);
+        let end = relay(&mut Broken, &mut Vec::new(), &broken);
         assert_eq!(end.read_failed, Some(io::ErrorKind::PermissionDenied));
         assert_eq!(end.read, 0);
+        assert!(
+            !broken.load(Ordering::Acquire),
+            "a read error is not a broken output"
+        );
     }
 
     #[test]
@@ -390,10 +466,96 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(ERROR_NO_DATA as i32));
         let data = bytes(300_000);
         let mut input = Cursor::new(data.clone());
-        let end = relay(&mut input, &mut gone);
+        let broken = AtomicBool::new(false);
+        let end = relay(&mut input, &mut gone, &broken);
         assert_eq!(input.position(), data.len() as u64);
         assert_eq!(end.read, data.len() as u64);
         assert_eq!(end.written, 0);
         assert!(end.write_failed.is_some());
+        assert!(broken.load(Ordering::Acquire));
+    }
+
+    /// Set in the child processes of [`a_line_before_an_exit_and_a_child_outliving_us_arrive`]:
+    /// which part to play.
+    #[cfg(windows)]
+    const PROBE: &str = "VICTORYX_PIPE_RELAY_PROBE";
+
+    /// This test binary run as a child of the test, playing `part`, with its
+    /// stdout and stderr on pipes the test reads to their end.
+    #[cfg(windows)]
+    fn run_probe(part: &str) -> std::process::Output {
+        std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                "pipe_relay::tests::a_line_before_an_exit_and_a_child_outliving_us_arrive",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PROBE, part)
+            .env_remove(SWITCH)
+            .output()
+            .expect("the probe starts")
+    }
+
+    /// End to end, in child processes: with the relay installed, a line
+    /// written just before `std::process::exit` arrives (the relay is
+    /// finished first, as the runtime's own exits do), and so does the line
+    /// of a child started with `give_originals` that writes after we have
+    /// ended (the F10 restart, the relaunch).
+    #[cfg(windows)]
+    #[test]
+    fn a_line_before_an_exit_and_a_child_outliving_us_arrive() {
+        match std::env::var(PROBE).as_deref() {
+            Ok("parent") => {
+                let guard = install();
+                assert!(guard.is_some(), "stdout and stderr are pipes here");
+                let mut child =
+                    std::process::Command::new(std::env::current_exe().expect("this test binary"));
+                child
+                    .args([
+                        "--exact",
+                        "pipe_relay::tests::a_line_before_an_exit_and_a_child_outliving_us_arrive",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(PROBE, "child")
+                    .env(SWITCH, "0");
+                vx_core::stdio::give_originals(&mut child);
+                child.spawn().expect("the grandchild starts");
+                println!("probe: parent's last line");
+                eprintln!("probe: parent's last error line");
+                vx_core::stdio::finish();
+                std::process::exit(0);
+            }
+            Ok("child") => {
+                // Writes once the parent has surely ended.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                println!("probe: child's line");
+                eprintln!("probe: child's error line");
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+        for _ in 0..5 {
+            let out = run_probe("parent");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{stdout}\n{stderr}");
+            for line in ["probe: parent's last line", "probe: child's line"] {
+                assert!(
+                    stdout.contains(line),
+                    "{line:?} missing:\n{stdout}\n{stderr}"
+                );
+            }
+            for line in [
+                "probe: parent's last error line",
+                "probe: child's error line",
+            ] {
+                assert!(
+                    stderr.contains(line),
+                    "{line:?} missing:\n{stdout}\n{stderr}"
+                );
+            }
+        }
     }
 }
