@@ -476,7 +476,7 @@ impl Memory {
 impl Drop for Memory {
     fn drop(&mut self) {
         if self.pooled {
-            read_pool::give(self.at, self.cap);
+            read_pool::give(self.at, self.len, self.cap);
             return;
         }
         // SAFETY: the box `zeroed` made, freed only here.
@@ -493,11 +493,18 @@ impl Drop for Memory {
 /// pages are in already. Blocks idle for [`IDLE`] are freed
 /// ([`trim`], from [`submission`]).
 ///
-/// A taken block is cleared over the buffer's length before it is handed
-/// out: a storage request writes only the bytes it produces (a stream that
-/// ends short of its destination, a plain read smaller than it), and the
-/// rest must read as zeros, as a fresh buffer's do. (VODKA's form needs no
-/// clearing because its storage queue writes the tails as zeros.) So what
+/// Every idle block is all zeros, so a taken one is handed out as it is: a
+/// storage request writes only the bytes it produces (a stream that ends
+/// short of its destination, a plain read smaller than it), and the rest
+/// must read as zeros, as a fresh buffer's do. A block is cleared over its
+/// buffer's length when it is given back ([`give`]), on the thread that
+/// drops the buffer's last reference (the landing storage worker or the
+/// detile), never on the title's thread that asks for the buffer
+/// ([`read_into`]): clearing tens of MiB there would put on a title
+/// thread the very cost the pool exists to keep off it. Bytes past the
+/// length were never written (a new block is zeroed, and no request names
+/// memory outside its buffer, [`destination`]). (VODKA's form needs
+/// no clearing because its storage queue writes the tails as zeros.) So what
 /// is detiled is the same either way; only where the bytes come from
 /// changes. A failed read is never detiled ([`landed`]). Off (the default):
 /// a buffer of its own, as before. Read once.
@@ -552,8 +559,9 @@ mod read_pool {
         (class < CLASSES).then_some((class, cap))
     }
 
-    /// `len` zeroed bytes from the pool: a kept block cleared, or a new one
-    /// of the class; none with the pool off or past its classes.
+    /// `len` zeroed bytes from the pool: a kept block (zeroed when it was
+    /// given back, [`give`]), or a new one of the class; none with the pool
+    /// off or past its classes.
     pub(super) fn take(len: usize) -> Option<Memory> {
         if !on() {
             return None;
@@ -575,9 +583,8 @@ mod read_pool {
         let at = match kept {
             Some((at, _)) => {
                 TAKEN[0].fetch_add(1, Relaxed);
-                // SAFETY: a block of `cap >= len` bytes the pool owned; the
-                // buffer owns it from here.
-                unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
+                // No clearing here, on the title's thread: the block is all
+                // zeros already ([`give`]). The buffer owns it from here.
                 at as *mut u8
             }
             None => {
@@ -588,22 +595,33 @@ mod read_pool {
         Some(Memory { at, len, cap, pooled: true })
     }
 
-    /// A pooled buffer's block, given back: kept while the pool holds less
-    /// than [`MOST`], else freed (outside the pool's lock).
-    pub(super) fn give(at: *mut u8, cap: usize) {
+    /// A pooled buffer's block of `cap` bytes, of which the buffer's `len`
+    /// may have been written, given back: cleared over `len` and kept while
+    /// the pool holds less than [`MOST`], else freed uncleared. Runs where
+    /// the buffer's last reference goes (a storage worker or the detile),
+    /// so the clearing stays off the title's threads ([`take`] hands a kept
+    /// block out as it is). The room is taken under the pool's lock, the
+    /// clearing done outside it, so no taker waits on a clearing.
+    pub(super) fn give(at: *mut u8, len: usize, cap: usize) {
         let Some((class, _)) = class_of(cap) else {
             free(at, cap);
             return;
         };
-        {
+        let room = {
             let mut pool = POOL.lock();
-            if pool.bytes + cap <= MOST {
+            let room = pool.bytes + cap <= MOST;
+            if room {
                 pool.bytes += cap;
-                pool.idle[class].push((at as usize, Instant::now()));
-                return;
             }
+            room
+        };
+        if !room {
+            free(at, cap);
+            return;
         }
-        free(at, cap);
+        // SAFETY: the block's `cap >= len` bytes, owned here until pushed.
+        unsafe { std::ptr::write_bytes(at, 0, len.min(cap)) };
+        POOL.lock().idle[class].push((at as usize, Instant::now()));
     }
 
     /// Frees the blocks idle for [`IDLE`] or longer (after the pool's lock).
@@ -4494,8 +4512,9 @@ mod read_pool_tests {
         let len = (3 << 20) + 5;
         let first = pooled(len).expect("pooled");
         assert_eq!(first.cap, 4 << 20);
-        // SAFETY: the buffer's own bytes, written before any reader.
-        unsafe { std::ptr::write_bytes(first.at, 0xab, first.cap) };
+        // SAFETY: the buffer's own bytes, written before any reader (all a
+        // request can write: no request names memory past its length).
+        unsafe { std::ptr::write_bytes(first.at, 0xab, first.len) };
         let at = first.at;
         drop(first);
         let again = pooled(len - 100).expect("pooled");
@@ -4503,5 +4522,48 @@ mod read_pool_tests {
         // SAFETY: as above; every byte of the buffer is its own.
         assert!(unsafe { again.bytes() }.iter().all(|&b| b == 0));
         assert_eq!(again.len, len - 100);
+        assert!(whole_block_is_zero(&again));
+    }
+
+    /// Every byte of `memory`'s block, past its length too.
+    fn whole_block_is_zero(memory: &super::Memory) -> bool {
+        // SAFETY: the block's `cap` bytes, owned by `memory`, no writer.
+        unsafe { std::slice::from_raw_parts(memory.at, memory.cap) }.iter().all(|&b| b == 0)
+    }
+
+    /// A block written over a larger length, taken by a smaller buffer and
+    /// then by a larger one again, reads as zeros over every byte each time:
+    /// a giving back clears what its buffer could have written, and a
+    /// taking clears nothing (it runs on the title's thread).
+    #[test]
+    fn a_block_reused_smaller_then_larger_reads_as_zeros() {
+        // A class no other test takes (the pool is the process's): 8 MiB.
+        let (large, small) = ((8 << 20) - 3, (4 << 20) + 1);
+        let first = pooled(large).expect("pooled");
+        assert_eq!(first.cap, 8 << 20);
+        assert!(whole_block_is_zero(&first), "a new block is zeroed");
+        let at = first.at;
+        // SAFETY: the buffer's own bytes, written before any reader.
+        unsafe { std::ptr::write_bytes(first.at, 0xab, first.len) };
+        drop(first);
+
+        let second = pooled(small).expect("pooled");
+        assert_eq!(second.at, at, "the block kept is taken again");
+        assert!(whole_block_is_zero(&second));
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(second.at, 0xcd, second.len) };
+        drop(second);
+
+        let third = pooled(large).expect("pooled");
+        assert_eq!(third.at, at, "the block kept is taken again");
+        assert_eq!(third.len, large);
+        assert!(whole_block_is_zero(&third));
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(third.at, 0xef, third.len) };
+        drop(third);
+
+        let fourth = pooled(small).expect("pooled");
+        assert_eq!(fourth.at, at);
+        assert!(whole_block_is_zero(&fourth));
     }
 }
