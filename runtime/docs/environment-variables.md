@@ -258,3 +258,9 @@ The metrics are the layer's own counts, nothing is added to a frame's work: the 
 | `VICTORYX_BENCH_COORDS` | `1` | unset (off) | Logs the player's position every 5 s and appends a `[[spot]]` to `%LOCALAPPDATA%\VictoryX\bench_bookmarks.toml` on Ctrl+F11. |
 | `VICTORYX_RT` | `0`, `off` | unset (automatic) | Host ray tracing off, as on a device below ray-tracing tier 1.1 (structures not built, ray-query dispatches dropped). For measurements with and without it. |
 | `VICTORYX_VIEW_AGE` | `0`/`off`, `1`/`on` | on under Wine on NVIDIA, off elsewhere | A streamed texture's host view is made ahead in a scratch heap, and its title slot waits until every submission started before the view was made has finished, so no in-flight list reads a view younger than itself (NVIDIA under Wine/Proton `vkd3d-proton`: Xid 109 / Xid 31 hangs, ported from `larpcity/larp#5655`). An off word counts young writes in the log (`view age` line) without holding; an on word forces the hold on outside NVIDIA+Wine. |
+
+<!-- batch B5 -->
+### Layer memory and locks
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `VICTORYX_SPARSE_COALESCE` | `0`/`off` | on | Tile mappings of reserved buffers (ray tracing's structure memory, streamed geometry's pieces) that lie next to each other in the buffer and in the heap, or both map to NULL, go to `UpdateTileMappings` as one region: the same mappings, fewer ranges for the driver to walk at a streaming burst (ported from `skuza-oss/vodka` `468eb24`). An off word sends one region a chunk, as before. |

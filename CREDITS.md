@@ -172,6 +172,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
   - GPU-detile scratch arenas: a mip goes into the fullest arena it fits in, not the first
     (25f7ef9).
+  - Neighbouring tile mappings of a reserved buffer sent to `UpdateTileMappings` as one region
+    (468eb24), with a switch to send one a chunk (`VICTORYX_SPARSE_COALESCE=0`).
 
 ## Fixes from larp-more-better
 
