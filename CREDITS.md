@@ -172,6 +172,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
     larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
   - The texture readers chosen by a SplitMix64 hash of the page, so the 64 KiB-aligned textures
     of one 16 MiB window spread over them (f95c0ab).
+  - The DirectStorage zlib cache freeing what it evicts after the shard's lock, a refused
+    output allocation failing the request after the cache gives its blocks back instead of
+    aborting, and clears of title memory no view meets returning at once (d494eb0).
   - The mip handles a drain sends marked under one lock, batched where VODKA defers them
     (c4a948a), with a switch to turn it off (`VICTORYX_MIPS_SENT_BATCH=0`).
   - Mip read buffers kept by power-of-two size class for reuse, as a switch

@@ -1160,6 +1160,32 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     1
 }
 
+/// Whether no view meets the `n` pages at `base`, so that clearing them
+/// takes nothing away. Views do not overlap: only the last one starting
+/// below the end can reach into the range, and it must end at or before
+/// `base`. Anything uncertain (an unaligned or null base, a range past the
+/// address space, a view not of whole pages) answers no, and the clear goes
+/// the usual way.
+///
+/// Ported from `skuza-oss/vodka` `d494eb0` (GPL-3.0-or-later).
+fn meets_no_view(physical: &Physical, base: usize, n: usize) -> bool {
+    if n == 0 {
+        return true;
+    }
+    let Some(end) = n.checked_mul(PAGE).and_then(|len| base.checked_add(len)) else {
+        return false;
+    };
+    if base == 0 || !base.is_multiple_of(PAGE) {
+        return false;
+    }
+    physical.views.range(..end).next_back().is_none_or(|(&at, &(size, _))| {
+        size != 0
+            && at.is_multiple_of(PAGE)
+            && size.is_multiple_of(PAGE)
+            && at.checked_add(size).is_some_and(|to| to <= base)
+    })
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -1171,6 +1197,13 @@ pub extern "system" fn XMemMapPhysicalPages(
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
+    // A clear of a range no view meets changes nothing (`unmap` finds no
+    // view), so it skips the wait for reads in place over the range below,
+    // which holds the table, and with it every other mapping call, behind a
+    // reader of title memory.
+    if pages.is_null() && meets_no_view(&physical, base, n) {
+        return address;
+    }
     // Pages already shown where the title maps them are left as they are.
     // Each change of mapping takes whole views away and maps them again,
     // and under Wine each of those holds the lock over the process's memory
@@ -1939,6 +1972,52 @@ pub(crate) fn release_module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A clear skips only ranges no view meets: a view ending at the range's
+    /// start or starting at its end is not met, any shared page is, and
+    /// every uncertain case goes the usual way.
+    #[test]
+    fn a_clear_meets_no_view_only_when_none_intersects() {
+        // A section of no handle, never dropped (its drop closes the handle).
+        static SECTION: std::sync::LazyLock<Arc<Section>> = std::sync::LazyLock::new(|| {
+            Arc::new(Section(std::ptr::null_mut(), Box::default(), 32 * PAGE, Mutex::default(), false))
+        });
+        let slice = || Slice { section: SECTION.clone(), index: 0 };
+        let mut table = Physical::default();
+        // Views over pages 3..6 and 9.
+        table.views.insert(3 * PAGE, (3 * PAGE, slice()));
+        table.views.insert(9 * PAGE, (PAGE, slice()));
+        for first in 1..=12 {
+            for count in 0..=10 {
+                let met = (first..first + count).any(|p| (3..6).contains(&p) || p == 9);
+                assert_eq!(meets_no_view(&table, first * PAGE, count), !met, "pages {first}+{count}");
+            }
+        }
+        // Adjacent on both sides, not met.
+        assert!(meets_no_view(&table, 6 * PAGE, 3));
+        assert!(meets_no_view(&table, PAGE, 2));
+        // Uncertain: past the address space, unaligned, null.
+        assert!(meets_no_view(&table, usize::MAX, 0));
+        assert!(!meets_no_view(&table, PAGE, usize::MAX / PAGE + 1));
+        assert!(!meets_no_view(&table, usize::MAX - (PAGE - 1), 1));
+        assert!(!meets_no_view(&table, PAGE + 1, 1));
+        assert!(!meets_no_view(&table, 0, 1));
+        // A view below the range of no size, not of whole pages, or running
+        // past the address space.
+        for size in [0, PAGE - 1, usize::MAX - (PAGE - 1)] {
+            table.views.insert(12 * PAGE, (size, slice()));
+            assert!(!meets_no_view(&table, 14 * PAGE, 1), "a view of {size:#x} bytes");
+        }
+    }
+
+    /// Clears of pages nothing maps succeed, again and again.
+    #[test]
+    fn clears_of_unmapped_pages_succeed() {
+        let at = (12 * PAGE) as *mut c_void;
+        for n in [0, 2, 2, 1] {
+            assert_eq!(XMemMapPhysicalPages(at, n, std::ptr::null()), at);
+        }
+    }
 
     /// A complete walk's total.
     fn walk(reservations: &mut BTreeMap<usize, usize>) -> usize {

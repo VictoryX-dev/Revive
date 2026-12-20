@@ -5,6 +5,7 @@
 //! Adapted from `iceboerg00/larp-amd` (GPL-3.0-or-later).
 use super::{HRESULT, MEMORY_SOURCE, Request, ZLIB};
 use rustc_hash::FxHashMap;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -45,7 +46,10 @@ impl Shard {
 
     // Second chance for frequently zoomed assets. A scan of unrelated world
     // data should evict cold entries first. One order entry per live key.
-    fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize) {
+    // Evicted blocks go to `retired` while it has room, for the caller to
+    // free after the shard's lock ([`insert_and_collect`]); past its room
+    // they are freed here, as before.
+    fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize, retired: &mut Vec<Arc<Vec<u8>>>) {
         let cost = value.capacity();
         if cost > budget || self.data.contains_key(&key) {
             return;
@@ -62,11 +66,81 @@ impl Shard {
             }
             if let Some((old, _)) = self.data.remove(&old) {
                 self.used -= old.capacity();
+                if retired.len() < retired.capacity() {
+                    retired.push(old);
+                }
             }
         }
         self.order.push_back(key);
         self.used += cost;
         self.data.insert(key, (value, false));
+    }
+}
+
+thread_local! {
+    /// The blocks a worker's last insert evicted, freed after the shard's
+    /// lock; kept empty between inserts, its room kept for the next.
+    static RETIRED: RefCell<Vec<Arc<Vec<u8>>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Inserts `decoded` under `bucket`'s lock and frees what it evicts after
+/// the lock: freeing a block of up to 4 MiB is a trip into the allocator
+/// (and for large ones the OS), and the other DirectStorage workers that
+/// look up the same shard wait for its lock meanwhile, in the bursts of an
+/// area change. Room for every entry a shard can hold is reserved before
+/// the lock, so nothing is allocated under it.
+///
+/// Ported from `skuza-oss/vodka` `d494eb0` (GPL-3.0-or-later).
+fn insert_and_collect(bucket: &Mutex<Shard>, key: Key, decoded: &Arc<Vec<u8>>, limit: usize) {
+    RETIRED.with_borrow_mut(|retired| {
+        insert_collecting(bucket, key, decoded, limit, retired);
+        retired.clear();
+    });
+}
+
+/// [`insert_and_collect`]'s step under the lock: what the insert evicts is
+/// left in `retired` (emptied first), with the lock already let go.
+fn insert_collecting(
+    bucket: &Mutex<Shard>,
+    key: Key,
+    decoded: &Arc<Vec<u8>>,
+    limit: usize,
+    retired: &mut Vec<Arc<Vec<u8>>>,
+) {
+    retired.clear();
+    let _ = retired.try_reserve_exact(MAX_ENTRIES);
+    bucket.lock().unwrap_or_else(|e| e.into_inner()).insert(key, decoded.clone(), limit, retired);
+}
+
+/// Room for a decoded block of `size` bytes. When the allocator refuses it,
+/// the decoded blocks the cache holds are given back once
+/// ([`release_decoded`]) and it is asked again; refused again, the request
+/// fails with `E_OUTOFMEMORY` instead of the process aborting.
+///
+/// Ported from `skuza-oss/vodka` `d494eb0` (GPL-3.0-or-later).
+fn allocate_output(
+    size: usize,
+    mut reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), std::collections::TryReserveError>,
+    release: impl FnOnce(),
+) -> Result<Vec<u8>, ()> {
+    let mut data = Vec::new();
+    if reserve(&mut data, size).is_err() {
+        release();
+        reserve(&mut data, size).map_err(|_| ())?;
+    }
+    Ok(data)
+}
+
+/// Gives back every decoded block the cache holds (blocks being copied to
+/// the title are their requests' own). Each shard is emptied under its
+/// lock and freed after it.
+#[cold]
+fn release_decoded() {
+    if let Some(shards) = CACHE.get() {
+        for shard in shards {
+            let old = std::mem::take(&mut *shard.lock().unwrap_or_else(|e| e.into_inner()));
+            drop(old);
+        }
     }
 }
 
@@ -92,8 +166,9 @@ fn budget() -> usize {
     })
 }
 
+static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
+
 fn shard(key: &Key) -> &'static Mutex<Shard> {
-    static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
     let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
     let seed = match key.source {
         Source::File {
@@ -178,15 +253,14 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8
     // successful results, and never remember uninitialised destination tails.
     Some((|| {
         let compressed = super::unpacked_source(request, 0)?;
-        let data = super::inflate_vec(&compressed, size as usize)
+        let mut data = allocate_output(size as usize, Vec::try_reserve_exact, release_decoded)
+            .map_err(|()| super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output"))?;
+        super::inflate_into_vec(&compressed, &mut data, size as usize)
             .map_err(|hr| super::fail(request, hr, "zlib"))?;
         drop(compressed);
 
         let decoded = Arc::new(data);
-        bucket
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, decoded.clone(), limit);
+        insert_and_collect(bucket, key, &decoded, limit);
         Ok(decoded)
     })())
 }
@@ -210,14 +284,14 @@ mod tests {
     fn clock_keeps_hot_entries_and_active_copies_survive_eviction() {
         let mut cache = Shard::default();
         for i in 0..2 {
-            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16);
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16, &mut Vec::new());
         }
         let hold = cache.get(&key(0)).unwrap();
-        cache.insert(key(2), Arc::new(vec![2; 8]), 16);
+        cache.insert(key(2), Arc::new(vec![2; 8]), 16, &mut Vec::new());
         assert!(cache.get(&key(1)).is_none());
         assert!(cache.get(&key(0)).is_some());
         for i in 3..9 {
-            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16);
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16, &mut Vec::new());
         }
         assert_eq!(hold.as_slice(), &[0; 8]);
         assert_eq!(cache.used, 16);
@@ -227,17 +301,97 @@ mod tests {
     fn concurrent_misses_cannot_double_charge_or_override_a_value() {
         let mut cache = Shard::default();
         for _ in 0..4 {
-            cache.insert(key(1), Arc::new(vec![3; 8]), 8);
+            cache.insert(key(1), Arc::new(vec![3; 8]), 8, &mut Vec::new());
         }
         assert_eq!((cache.used, cache.order.len()), (8, 1));
         assert!(cache.get(&key(2)).is_none());
         assert!(cache.get(&Key { size: 7, ..key(1) }).is_none());
-        cache.insert(key(3), Arc::new(vec![0; 9]), 8);
+        cache.insert(key(3), Arc::new(vec![0; 9]), 8, &mut Vec::new());
         assert!(cache.get(&key(1)).is_some());
         assert_eq!(budget_mb(Some(8)), 0);
         assert_eq!(budget_mb(Some(16)), 192);
         assert_eq!(budget_mb(Some(32)), 512);
         assert_eq!(budget_mb(Some(64)), 768);
+    }
+
+    /// A refused allocation gives the cache's blocks back once and asks
+    /// once more; refused again, it is an error, not an abort.
+    #[test]
+    fn a_refused_output_releases_the_cache_once_then_fails() {
+        for second_refused in [false, true] {
+            let mut asked = 0;
+            let released = std::cell::Cell::new(0);
+            let got = allocate_output(
+                4096,
+                |data, size| {
+                    assert_eq!(released.get(), asked, "released before the second ask only");
+                    asked += 1;
+                    let refuse = asked == 1 || second_refused;
+                    data.try_reserve_exact(if refuse { usize::MAX } else { size })
+                },
+                || released.set(released.get() + 1),
+            );
+            assert_eq!((asked, released.get()), (2, 1));
+            match got {
+                Ok(data) => {
+                    assert!(!second_refused);
+                    assert!(data.is_empty() && data.capacity() >= 4096);
+                }
+                Err(()) => assert!(second_refused),
+            }
+        }
+        let data = allocate_output(4096, Vec::try_reserve_exact, || panic!("nothing to release")).unwrap();
+        assert!(data.capacity() >= 4096);
+    }
+
+    /// What an insert evicts comes back to the caller with the shard's lock
+    /// let go, still alive until the caller drops it; blocks a request still
+    /// copies stay alive after that.
+    #[test]
+    fn evicted_blocks_are_freed_after_the_shard_lock() {
+        let bucket = Mutex::new(Shard::default());
+        let mut retired = Vec::new();
+        let budget = 64 * 8;
+        let mut weak = Vec::new();
+        for i in 0..64 {
+            let value = Arc::new(vec![1u8; 8]);
+            weak.push(Arc::downgrade(&value));
+            insert_collecting(&bucket, key(i), &value, budget, &mut retired);
+            assert!(retired.is_empty());
+        }
+        let copying = bucket.lock().unwrap().get(&key(5)).unwrap();
+        let mut big = Vec::with_capacity(budget);
+        big.push(2u8);
+        let big = Arc::new(big);
+        insert_collecting(&bucket, key(1000), &big, budget, &mut retired);
+        // Every old block left (the one being copied too: the cache's own
+        // reference), and the lock is free while they are still held here.
+        assert_eq!(retired.len(), 64);
+        {
+            let shard = bucket.try_lock().expect("the shard's lock is let go before the frees");
+            assert_eq!((shard.used, shard.data.len()), (budget, 1));
+        }
+        assert!(weak.iter().all(|w| w.upgrade().is_some()));
+        retired.clear();
+        assert!(weak[0].upgrade().is_none());
+        assert_eq!(copying.as_slice(), &[1; 8]);
+        // A second insert of the same key evicts nothing and keeps the first.
+        insert_collecting(&bucket, key(1000), &Arc::new(vec![3u8; 8]), budget, &mut retired);
+        assert!(retired.is_empty());
+        assert!(Arc::ptr_eq(&bucket.lock().unwrap().get(&key(1000)).unwrap(), &big));
+    }
+
+    /// With no room to note them, evicted blocks are freed under the lock as
+    /// before, and the cache's accounting is the same.
+    #[test]
+    fn evictions_without_room_are_freed_in_place() {
+        let mut cache = Shard::default();
+        let mut none = Vec::new();
+        for i in 0..4 {
+            cache.insert(key(i), Arc::new(vec![0u8; 8]), 16, &mut none);
+        }
+        assert!(none.is_empty());
+        assert_eq!((cache.used, cache.data.len()), (16, 2));
     }
 
     #[test]
@@ -343,7 +497,7 @@ mod tests {
             bucket
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(key, Arc::new(payload.clone()), 16 * MIB);
+                .insert(key, Arc::new(payload.clone()), 16 * MIB, &mut Vec::new());
 
             let t1 = Instant::now();
             let mut sum_cached = 0usize;
