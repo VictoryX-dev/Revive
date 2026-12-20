@@ -2153,7 +2153,9 @@ mod tests {
 
     #[test]
     fn photo_layout_sites_call_the_same_retail_initializer() {
-        let copy = retail().copy_back.unwrap();
+        let copy = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.copy_back)
+            .expect("the build's entry");
         assert_eq!(copy.calls.linear_layout_init, 0x1F7_A220);
         assert_eq!(copy.linear_layout_inits.map(|s| s.rva), [0x249_ABBA, 0x249_C28C, 0x249_C75B]);
         for site in copy.linear_layout_inits {

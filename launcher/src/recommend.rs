@@ -89,7 +89,6 @@ pub fn ps5_pro(hw: &HardwareInfo) -> Vec<(&'static str, &'static str)> {
         ("upscaler", if nvidia { "dlss" } else { "fsr" }),
         ("upscaler_mode", "quality"),
         ("motion_blur", "off"),
-        ("draw_scale", "100%"),
         ("bvh_quality", "ultra"),
         ("rt_directional_shadows", "low"),
         ("rt_lod_light_shadows", "on"),
@@ -111,14 +110,14 @@ pub fn ps5_pro(hw: &HardwareInfo) -> Vec<(&'static str, &'static str)> {
         ("async_compute_enabled", "off"),
         ("damage_models_enabled", "on"),
         ("decal_quality", "high"),
-        ("decoration_resolution_shift", "0"),
+        ("decoration_texture_shift", "0"),
         ("deepsurface_quality", "high"),
         ("fur_display_quality", "high"),
         ("hair_gpu_memory_budget", "high"),
         ("hair_simulation_quality", "high"),
         ("texture_streaming_quality", "high"),
-        ("ped_max_texture_quality", "high"),
-        ("ped_prop_max_texture_quality", "high"),
+        ("people_texture_limit", "high"),
+        ("people_props_texture_limit", "high"),
         ("pom_quality", "high"),
         ("shadow_alpha_shadow_quality", "high"),
         ("shadow_alpha_tinted_shadows", "on"),
@@ -126,14 +125,14 @@ pub fn ps5_pro(hw: &HardwareInfo) -> Vec<(&'static str, &'static str)> {
         ("shadow_long_shadows", "on"),
         ("shadow_particle_shadows", "on"),
         ("tree_tessellation_enabled", "off"),
-        ("vehicle_max_texture_quality", "ultra"),
+        ("vehicle_texture_limit", "ultra"),
         ("vehicle_hd_count", "2"),
         ("volumetrics_lighting_quality", "medium"),
         ("volumetrics_raymarch_resolution_unclamped", "off"),
         ("water_lighting_quality", "high"),
         ("water_simulation_quality", "high"),
         ("water_surface_wave_sim_quality", "high"),
-        ("weapon_max_texture_quality", "medium"),
+        ("weapon_texture_limit", "medium"),
         ("map_msaa", "on"),
         ("vrs_enabled", "off"),
         ("timecycle_quality", "medium"),
@@ -252,7 +251,7 @@ mod tests {
         assert!(list.contains(&("bvh_quality", "ultra")));
         assert!(list.contains(&("rt_lod_light_shadows", "on")));
         assert!(list.contains(&("shadow_long_shadows", "on")));
-        assert!(list.contains(&("vehicle_max_texture_quality", "ultra")));
+        assert!(list.contains(&("vehicle_texture_limit", "ultra")));
         assert!(!list.iter().any(|(k, _)| *k == "hdr" || *k == "frame_rate"));
         for (k, _) in &list {
             assert!(

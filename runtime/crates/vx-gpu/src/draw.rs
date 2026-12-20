@@ -6115,50 +6115,65 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
-        #[cfg(not(feature = "diagnostics"))]
-        if parallel_heap_pass() && slots.len() >= HEAP_PASS_MIN_PARALLEL {
-            let mut resolved: Vec<ResolvedSlot> = (0..slots.len()).map(|_| ResolvedSlot::Held).collect();
-            heap_pass_pool().map_chunks(
-                slots.len(),
-                HEAP_PASS_CHUNK,
-                &mut resolved,
-                crate::descriptor::host::HeapPassWalk::enter,
-                |n, _walk| {
-                    let index = slots[n];
-                    if host.buffer_slot_held(index) {
-                        return ResolvedSlot::Held;
+        let ran_parallel = {
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                if parallel_heap_pass() && slots.len() >= HEAP_PASS_MIN_PARALLEL {
+                    let heap_geom = heap.geometry();
+                    let mut resolved: Vec<ResolvedSlot> = (0..slots.len()).map(|_| ResolvedSlot::Held).collect();
+                    heap_pass_pool().map_chunks(
+                        slots.len(),
+                        HEAP_PASS_CHUNK,
+                        &mut resolved,
+                        crate::descriptor::host::HeapPassWalk::enter,
+                        |n, _walk| {
+                            let index = slots[n];
+                            if host.buffer_slot_held(index) {
+                                return ResolvedSlot::Held;
+                            }
+                            let handle = heap_geom.and_then(|(start, step, end)| {
+                                start.checked_add(u64::from(index).checked_mul(step)?).filter(|&h| h < end)
+                            });
+                            let view = handle.and_then(|handle| host.mirror(index, handle, true));
+                            if view.is_none() && host.buffer_slot_held(index) {
+                                return ResolvedSlot::Held;
+                            }
+                            let now = match (&view, handle) {
+                                (Some(view), Some(handle)) => {
+                                    crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+                                        let copy = found.map(|((shadow, address, len), _)| {
+                                            (shadow.shared(), address, address + len)
+                                        });
+                                        Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
+                                    })
+                                }
+                                _ => None,
+                            };
+                            ResolvedSlot::Done(now)
+                        },
+                    );
+                    if alive && let Some(why) = crate::descriptor::host::device_removed() {
+                        alive = false;
+                        GONE.store(true, Ordering::Relaxed);
+                        tracing::error!(why, slots = slots.len(), "host device: removed during parallel heap pass");
+                        crate::host::log_removal_context();
                     }
-                    let handle = heap.handle(index);
-                    let view = handle.and_then(|handle| host.mirror(index, handle, true));
-                    if view.is_none() && host.buffer_slot_held(index) {
-                        return ResolvedSlot::Held;
-                    }
-                    let now = match (&view, handle) {
-                        (Some(view), Some(handle)) => {
-                            crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
-                                let copy = found.map(|((shadow, address, len), _)| {
-                                    (shadow.shared(), address, address + len)
-                                });
-                                Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
-                            })
+                    for (&index, slot) in slots.iter().zip(resolved.drain(..)) {
+                        if let ResolvedSlot::Done(now) = slot {
+                            picks.update(index, now);
                         }
-                        _ => None,
-                    };
-                    ResolvedSlot::Done(now)
-                },
-            );
-            if alive && let Some(why) = crate::descriptor::host::device_removed() {
-                alive = false;
-                GONE.store(true, Ordering::Relaxed);
-                tracing::error!(why, slots = slots.len(), "host device: removed during parallel heap pass");
-                crate::host::log_removal_context();
-            }
-            for (&index, slot) in slots.iter().zip(resolved.drain(..)) {
-                if let ResolvedSlot::Done(now) = slot {
-                    picks.update(index, now);
+                    }
+                    true
+                } else {
+                    false
                 }
             }
-        } else {
+            #[cfg(feature = "diagnostics")]
+            {
+                false
+            }
+        };
+        if !ran_parallel {
         let _pass_walk = crate::descriptor::host::HeapPassWalk::enter();
         for (n, &index) in slots.iter().enumerate() {
             // A buffer view slot the title freed keeps what it reads until
@@ -6265,7 +6280,6 @@ impl State {
             picks.update(index, now);
         }
         drop(_pass_walk);
-        #[cfg(not(feature = "diagnostics"))]
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
