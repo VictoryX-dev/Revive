@@ -321,15 +321,64 @@ fn guest_order<'a>(this: This) -> Option<std::sync::MutexGuard<'a, ()>> {
 /// queue's guest order is kept from then until the rest is queued. No lock
 /// of the ready queue, a recording, the queue's `held` or the host's
 /// submission is held while the rest is translated.
+///
+/// The prefix never waits for anything a title thread holds: it goes only
+/// with the rewrite gate open (`crate::list::thin_prefix_open`: no global
+/// table rewrite registered, and none takes a table lock until the rest is
+/// queued) and the queue's guest order free at once (`try_lock`); else the
+/// submission goes as with the switch off. The rest's translation then
+/// waits for no table write lock, and every call waiting on the guest order
+/// or the gate waits only for this submission's translation and sends
+/// ([`prefix_locks`]).
 pub(crate) struct ThinBatch<'a> {
     host: &'a crate::host::Host,
     queue: &'a Queue,
     order: Option<std::sync::MutexGuard<'a, ()>>,
+    /// The rewrite gate, kept open from the prefix until the rest is queued.
+    open: Option<crate::list::ThinOpen>,
     /// The lists sent ahead (the first of the submission's lists).
     sent: usize,
     /// Their readbacks' hold for the submission's last part
     /// (`VICTORYX_READBACKS_WHOLE`).
     split_held: Option<std::sync::Arc<crate::copyback::buffers::Held>>,
+}
+
+/// Why a prefix did not go ([`prefix_locks`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refused {
+    /// A global table rewrite is under way (or registered), on this thread
+    /// or another.
+    Rewriting,
+    /// Another call holds the title queue's guest order.
+    QueueBusy,
+    /// The queue holds work behind a wait: the lists would go behind it.
+    QueueHeld,
+}
+
+/// What a prefix goes under, each only tried, in this order: not inside a
+/// rewrite on this thread, the rewrite gate open (`open`), the title
+/// queue's guest order (`order`) free, then its `held` line, empty
+/// (`held_empty`). On a refusal everything taken is let go again, the order
+/// before the gate.
+fn prefix_locks<'a, O, H>(
+    rewriting_here: bool,
+    open: impl FnOnce() -> Option<O>,
+    order: &'a std::sync::Mutex<()>,
+    held: &'a std::sync::Mutex<H>,
+    held_empty: impl FnOnce(&H) -> bool,
+) -> Result<(O, std::sync::MutexGuard<'a, ()>, std::sync::MutexGuard<'a, H>), Refused> {
+    if rewriting_here {
+        return Err(Refused::Rewriting);
+    }
+    let open = open().ok_or(Refused::Rewriting)?;
+    // (A poisoned order is left to the path with the switch off, which
+    // takes it as it is.)
+    let order = order.try_lock().map_err(|_| Refused::QueueBusy)?;
+    let held = lock(held);
+    if !held_empty(&held) {
+        return Err(Refused::QueueHeld);
+    }
+    Ok((open, order, held))
 }
 
 impl ThinBatch<'_> {
@@ -339,12 +388,31 @@ impl ThinBatch<'_> {
         if !lists.iter().any(|&l| crate::list::host_lists_of(l).iter().any(|h| !h.untouched())) {
             return;
         }
-        let order = lock(&self.queue.order);
-        let held = lock(&self.queue.held);
-        if !held.is_empty() {
-            // `submit_cut` would hold them behind what the queue holds.
-            return;
-        }
+        let taken = prefix_locks(
+            crate::list::tables_rewriting(),
+            crate::list::thin_prefix_open,
+            &self.queue.order,
+            &self.queue.held,
+            |held| held.is_empty(),
+        );
+        let (open, order, held) = match taken {
+            Ok(taken) => taken,
+            Err(why) => {
+                // `submit_cut` would hold them behind what the queue holds,
+                // or the guest order or the gate is not free now.
+                crate::submitcpu::prefix(
+                    match why {
+                        Refused::Rewriting => crate::submitcpu::Prefix::Rewriting,
+                        Refused::QueueBusy => crate::submitcpu::Prefix::QueueBusy,
+                        Refused::QueueHeld => crate::submitcpu::Prefix::QueueHeld,
+                    },
+                    1,
+                );
+                return;
+            }
+        };
+        crate::submitcpu::prefix(crate::submitcpu::Prefix::Sent, 1);
+        self.open = Some(open);
         self.order = Some(order);
         // The cut list behind them has host lists (`Prefix` saw to it), as
         // `submit_cut` requires for this hold.
@@ -1068,7 +1136,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         let mut batch = None;
         let lists = if crate::list::thin_on() {
             made = if !this.is_null() && lists.len() > 1 && pipeline_enabled() {
-                let mut call = ThinBatch { host, queue: queue(this), order: None, sent: 0, split_held: None };
+                let mut call = ThinBatch { host, queue: queue(this), order: None, open: None, sent: 0, split_held: None };
                 let translated = crate::list::thin_submitted_prefix(lists, |ready| call.send_prefix(ready));
                 batch = Some(call);
                 translated
@@ -1091,7 +1159,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             let began = std::time::Instant::now();
             // With the prefix send: the guest order taken when the prefix
             // went, else taken now, until the rest is queued.
-            let (sent, order, sent_held) = batch.map_or((0, None, None), |call| (call.sent, call.order, call.split_held));
+            // The gate is let go after the guest order (declared first):
+            // both once the rest is queued.
+            let (sent, open, order, sent_held) =
+                batch.map_or((0, None, None, None), |call| (call.sent, call.open, call.order, call.split_held));
+            let _open = open;
             let _order = order.or_else(|| guest_order(this));
             submit_cut(this, lists, sent, sent_held);
             if crate::list::thin_on() {
@@ -1766,6 +1838,87 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
 
 static FUNCTIONS: Table<38> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
+
+#[cfg(test)]
+mod prefix_lock_tests {
+    use super::{Refused, prefix_locks};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// An open gate of the model: counts its closes.
+    struct Opened(&'static AtomicUsize);
+    impl Drop for Opened {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn closes() -> &'static AtomicUsize {
+        Box::leak(Box::new(AtomicUsize::new(0)))
+    }
+
+    #[test]
+    fn send_prefix_declines_on_rewriting_thread_busy_order_and_held() {
+        let order = Mutex::new(());
+        let empty: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        let holding: Mutex<Vec<u32>> = Mutex::new(vec![1]);
+
+        // In a rewrite on this thread: the gate is not even asked.
+        let r = prefix_locks(true, || -> Option<Opened> { panic!("asked") }, &order, &empty, Vec::is_empty);
+        assert_eq!(r.err(), Some(Refused::Rewriting));
+
+        // A rewrite registered elsewhere: the gate is shut.
+        let r = prefix_locks(false, || None::<Opened>, &order, &empty, Vec::is_empty);
+        assert_eq!(r.err(), Some(Refused::Rewriting));
+
+        // Another call holds the guest order: refused at once, the gate
+        // let go again.
+        let n = closes();
+        let busy = order.lock().unwrap();
+        let r = prefix_locks(false, || Some(Opened(n)), &order, &empty, Vec::is_empty);
+        assert_eq!(r.err(), Some(Refused::QueueBusy));
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        drop(busy);
+
+        // The queue holds work: refused, everything let go.
+        let n = closes();
+        let r = prefix_locks(false, || Some(Opened(n)), &order, &holding, Vec::is_empty);
+        assert_eq!(r.err(), Some(Refused::QueueHeld));
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        assert!(order.try_lock().is_ok() && holding.try_lock().is_ok());
+
+        // All free: the three are held until let go.
+        let n = closes();
+        let (open, guard, held) = prefix_locks(false, || Some(Opened(n)), &order, &empty, Vec::is_empty).expect("sent");
+        assert!(order.try_lock().is_err() && empty.try_lock().is_err());
+        assert_eq!(n.load(Ordering::SeqCst), 0);
+        drop((held, guard, open));
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        assert!(order.try_lock().is_ok());
+    }
+
+    #[test]
+    fn a_busy_guest_order_from_another_thread_is_never_waited_for() {
+        let order: &'static Mutex<()> = Box::leak(Box::new(Mutex::new(())));
+        let empty: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        let (locked_tx, locked) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            let held = order.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            drop(held);
+        });
+        locked.recv().unwrap();
+        let n = closes();
+        let began = std::time::Instant::now();
+        let r = prefix_locks(false, || Some(Opened(n)), order, &empty, Vec::is_empty);
+        assert_eq!(r.err(), Some(Refused::QueueBusy));
+        assert!(began.elapsed() < std::time::Duration::from_secs(1));
+        release.send(()).unwrap();
+        other.join().unwrap();
+    }
+}
 
 #[cfg(test)]
 mod tests {

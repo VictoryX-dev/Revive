@@ -301,8 +301,15 @@ which licence. Nothing listed here is presented as ReVIve's own.
     send-as-prepared weight of 512 up to 16 frame threads, as a switch
     (`VICTORYX_SEND_AS_PREPARED_MAX_INFLIGHT`) (`should_split`).
   - A deferred submission's lists ahead of its first memory wait sent once translated, as a
-    switch, off (`VICTORYX_THIN_PREFIX_SEND`), and the submitting thread translating the
-    smallest of its lists while idle workers take the rest (`VICTORYX_THIN_STEAL_SMALLEST`).
+    switch, on (`VICTORYX_THIN_PREFIX_SEND`), with a gate of ours between it and global table
+    rewrites so that it cannot hang, and the submitting thread translating the smallest of its
+    lists while idle workers take the rest (`VICTORYX_THIN_STEAL_SMALLEST`).
+  - The prelude work of title lists not sent shared in one list of ours ahead of the next one
+    sent, and the barriers of title lists holding nothing else folded into it, as a switch
+    (`VICTORYX_FOLD_PRELUDES`) (`PreludeWork`, `queue_prelude`, `queue_barriers`,
+    `can_fold_here`, `note_barriers`, `record_batches`; its default path, nothing appended to
+    a title list), and fence group ends with no list between them sharing one value, as a
+    switch (`VICTORYX_GROUP_MARK_REUSE`) (`plan_group_actions`).
   - A pixel program's difference of two quad reads that is a fine derivative lowered as that
     derivative, the fine patterns only, as a switch (`VICTORYX_QUAD_DERIVS`) (250f2de,
     `fold_quad_derivatives`).

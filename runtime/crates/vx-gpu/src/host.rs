@@ -325,7 +325,15 @@ impl Spans {
 }
 
 mod copy_stream;
+pub(crate) mod fold;
 pub(crate) mod sendprep;
+
+use fold::{LIST_BARRIERS, LIST_COMMANDS, LIST_EMPTY};
+
+/// A fill done on the card ahead of a title list ([`fill_late`]): the
+/// list's scratch chunk, the offset in it, the host copy, the offset in that
+/// and the bytes.
+type CardFill = (ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64);
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -3279,6 +3287,14 @@ pub(crate) struct HostList {
     /// Coalesced in-list enhanced barriers queued until the next GPU action or
     /// list close (`VICTORYX_COALESCE_LIST_BARRIERS`, default ON).
     pending_barriers: Mutex<crate::barriers::Batch>,
+    /// What the list holds since it was opened ([`LIST_EMPTY`],
+    /// [`LIST_BARRIERS`]: title barrier calls only, [`LIST_COMMANDS`]), for
+    /// the fold of barrier-only lists into the submission's prelude
+    /// (`VICTORYX_FOLD_PRELUDES`, [`HostList::barriers_only`]).
+    work: std::sync::atomic::AtomicU8,
+    /// The title barrier calls of a list that holds nothing else yet
+    /// ([`HostList::note_barriers`]), in their order.
+    barrier_batches: Mutex<Vec<crate::barriers::Batch>>,
     /// Fast-path flag indicating `deferred.gpu_writes` is non-empty for this recording.
     has_gpu_writes: std::sync::atomic::AtomicBool,
     /// What those copies read: the host copy (its pointer) and the title
@@ -3299,7 +3315,7 @@ pub(crate) struct HostList {
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
-    card_fills: Mutex<Vec<(ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
+    card_fills: Mutex<Vec<CardFill>>,
     /// With [`copy_late`]: the ranges of host copies this submission's
     /// card copies write (copy, address, bytes), declared as shaders'
     /// writes are (`Step::GpuWrite`) so that the flight's landing puts
@@ -8227,6 +8243,8 @@ impl Host {
                 card_constants: Mutex::default(),
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 pending_barriers: Mutex::default(),
+                work: std::sync::atomic::AtomicU8::new(LIST_EMPTY),
+                barrier_batches: Mutex::default(),
                 has_gpu_writes: std::sync::atomic::AtomicBool::new(false),
                 card_reads: Mutex::default(),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
@@ -8363,6 +8381,113 @@ impl Host {
         let out = if recorded && closed { list.cast().ok() } else { None };
         keep_small_kind(kind, number, (lease, list), Vec::new());
         out
+    }
+
+    /// With `VICTORYX_FOLD_PRELUDES`: the prelude work collected since the
+    /// last list sent ([`fold`]), recorded in order into one of the small
+    /// lists of the queue's kind ([`Host::sync_kind`]), closed and put into
+    /// `lists`; kept, with the host copies its fills read, until submission
+    /// `number` has finished. False (nothing done) with no work. Ported from
+    /// `skuza-oss/vodka` (`flush_prelude`, `open_prelude`,
+    /// GPL-3.0-or-later), with no title list left open.
+    fn flush_prelude(
+        &self,
+        queue: usize,
+        number: u64,
+        work: &mut Vec<fold::PreludeWork<CardFill>>,
+        lists: &mut Vec<Option<ID3D12CommandList>>,
+    ) -> bool {
+        if work.is_empty() {
+            return false;
+        }
+        let kind = Self::sync_kind(queue);
+        let Some((lease, list)) = self.small_list_kind(kind) else {
+            fail(format_args!("no host list for the submission's prelude"));
+        };
+        let held = Self::record_prelude(&list, kind, work);
+        // SAFETY: an open list of ours.
+        if let Err(e) = unsafe { list.Close() } {
+            fail(format_args!("a host prelude did not close ({e})"));
+        }
+        let Ok(sent) = list.cast::<ID3D12CommandList>() else {
+            fail(format_args!("a host prelude is no command list"));
+        };
+        keep_small_kind(kind, number, (lease, list), held);
+        lists.push(Some(sent));
+        true
+    }
+
+    /// Records `work` into `list` (open, of allocator kind `kind`) in its
+    /// order, each item in a layer of the card's times, as the lists ahead
+    /// of title lists record it without the fold ([`Host::sync_list`],
+    /// [`HostList::prelude`]); the host copies the fills read, to be held
+    /// with the list. Ported from `skuza-oss/vodka` (`record_prelude`,
+    /// GPL-3.0-or-later).
+    fn record_prelude(
+        list: &ID3D12GraphicsCommandList,
+        kind: usize,
+        work: &mut Vec<fold::PreludeWork<CardFill>>,
+    ) -> Vec<std::sync::Arc<crate::shadow::Shadow>> {
+        let mut held = Vec::new();
+        let list7: Option<ID3D12GraphicsCommandList7> = work
+            .iter()
+            .any(|w| matches!(w, fold::PreludeWork::TitleBarriers(_)))
+            .then(|| list.cast().unwrap_or_else(|e| fail(format_args!("no host barrier interface ({e})"))));
+        // As `HostList::prelude` with the list's kind.
+        let read_state = if kind == crate::allocators::COMPUTE {
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                | D3D12_RESOURCE_STATE_COPY_SOURCE
+        } else {
+            D3D12_RESOURCE_STATE_GENERIC_READ
+        };
+        for item in work.drain(..) {
+            let name = match &item {
+                fold::PreludeWork::Sync => "layer: title's waits for earlier work, recorded again",
+                fold::PreludeWork::TitleBarriers(_) => "layer: title's barriers",
+                fold::PreludeWork::Fills(_) => "layer: preludes",
+            };
+            crate::cardzones::layer(list, false, name);
+            match item {
+                fold::PreludeWork::Sync => {
+                    // As the sync list: where the barrier interface is
+                    // missing, nothing is recorded again.
+                    let _ = crate::barriers::sync_on(list);
+                }
+                fold::PreludeWork::TitleBarriers(batches) => {
+                    if let Some(list7) = &list7 {
+                        crate::barriers::record_batches(list7, &batches);
+                    }
+                }
+                fold::PreludeWork::Fills(fills) => {
+                    // Behind what the flights' shaders wrote to the copies,
+                    // into the scratch chunks (in the common state, taken to
+                    // the copy state by the copy), which the lists' draws then
+                    // read; each chunk moved to the read state once.
+                    // SAFETY: an open list; the chunks are the title lists'
+                    // own until their reset and the copies are held with
+                    // the list.
+                    unsafe {
+                        uav_barriers_for(list, fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer));
+                        let mut chunks: Vec<&ID3D12Resource> = Vec::new();
+                        for (chunk, at, shadow, from, len) in &fills {
+                            list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
+                            if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
+                                chunks.push(chunk);
+                            }
+                        }
+                        let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
+                            .iter()
+                            .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
+                            .collect();
+                        list.ResourceBarrier(&read);
+                    }
+                    held.extend(fills.into_iter().map(|(_, _, shadow, _, _)| shadow));
+                }
+            }
+            crate::cardzones::layer_close(list);
+        }
+        held
     }
 
     /// Ahead of submission `number`'s lists, and of the card's other copies
@@ -10994,17 +11119,28 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
     ) -> windows::core::Result<(Vec<u64>, u64)> {
-        let mut marks = Vec::with_capacity(ends.len());
+        let mut marks: Vec<u64> = Vec::with_capacity(ends.len());
         let mut start = 0;
-        for &end in ends {
-            if end > start {
-                crate::cardzones::sending(self, queue);
-                // SAFETY: closed lists and our queue.
-                unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+        // `VICTORYX_GROUP_MARK_REUSE`: an end with no list since the last
+        // takes its value (`fold::plan_group_actions`).
+        for action in fold::plan_group_actions(ends, crate::submitcpu::group_mark_reuse()) {
+            match action {
+                fold::GroupAction::ReusePreviousMark => {
+                    let previous = *marks.last().expect("a mark before a reused one");
+                    marks.push(previous);
+                    crate::submitcpu::mark_reused();
+                    continue;
+                }
+                fold::GroupAction::ExecuteAndSignal(from, end) => {
+                    crate::cardzones::sending(self, queue);
+                    // SAFETY: closed lists and our queue.
+                    unsafe { self.queues[queue].ExecuteCommandLists(&lists[from..end]) };
+                    start = end;
+                }
+                fold::GroupAction::SignalEmpty => {}
             }
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
-            start = end;
         }
         let last = self.send_lists(submitted, queue, &lists[start..])?;
         Ok((marks, last))
@@ -11817,6 +11953,27 @@ impl Host {
         // The lists whose budget copy takes part in the zero at close
         // (`VICTORYX_BUDGET_ZERO_AT_CLOSE`), told the submission once sent.
         let mut budget_sent: Vec<&HostList> = Vec::new();
+        // `VICTORYX_FOLD_PRELUDES` (`fold`): the work of the lists of ours
+        // ahead of title lists is collected while title lists are not sent
+        // and goes into one list of ours ahead of the next one sent or of a
+        // group's end; title lists of barrier calls only fold into it. A
+        // submission the fold does not run for goes as before.
+        #[cfg(feature = "diagnostics")]
+        let watched = crate::capture::folder().is_some() || crate::passrec::on();
+        #[cfg(not(feature = "diagnostics"))]
+        let watched = crate::capture::folder().is_some();
+        let fold = fold::fold_submission(
+            crate::submitcpu::fold_preludes(),
+            own,
+            late,
+            runs.iter().all(|r| r.alloc_kind == Self::sync_kind(queue)),
+            fold::all_unique(runs.iter().map(|r| std::ptr::from_ref::<HostList>(r) as usize)),
+            watched || dred_on(),
+        );
+        let mut work: Vec<fold::PreludeWork<CardFill>> = Vec::new();
+        // For the frame line: title lists folded, lists of ours that took
+        // the work of more than one run.
+        let (mut folded_lists, mut shared_preludes, mut work_runs) = (0usize, 0usize, 0usize);
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -11851,31 +12008,85 @@ impl Host {
             firsts.push(lists.len());
             let repeat = list.repeat();
             let sync = repeat.again && repeat.syncs;
-            // With `VICTORYX_MERGE_PRELUDES=1` the title's waits recorded
-            // again go first in the list's prelude where it has one: one
-            // list of ours ahead of the title's instead of two.
-            let merged = sync
-                && crate::submitcpu::merge_preludes()
-                && Self::sync_kind(queue) == list.alloc_kind
-                && list.has_card_fills();
-            if sync
-                && !merged
-                && let Some(sync) = self.sync_list(queue, this_submission)
-            {
-                lists.push(Some(sync));
-                prelude_lists += 1;
-            }
-            if let Some(prelude) = list.prelude(&mut noted, merged) {
-                lists.push(Some(prelude));
-                prelude_lists += 1;
-            }
+            let released = list.released();
+            let mut folded = false;
+            let elide = if fold {
+                let fills = list.prelude_fills(&mut noted);
+                if sync || !fills.is_empty() {
+                    work_runs += 1;
+                }
+                fold::queue_prelude(&mut work, sync, fills);
+                let write_mark = late && list.ends_at_write();
+                let facts = fold::RunFacts {
+                    released,
+                    barriers_only: !released && list.barriers_only(),
+                    elide: !released && should_elide_untouched(own, late, list.untouched()),
+                    write_mark,
+                };
+                let action = fold::plan_run(facts, || {
+                    fold::can_fold_here(!work.is_empty(), write_mark, || {
+                        let next = runs.get(i + 1)?;
+                        if next.released() {
+                            return None;
+                        }
+                        let repeat = next.repeat();
+                        Some(fold::NextRun {
+                            work: next.work_level(),
+                            sync: repeat.again && repeat.syncs,
+                            fills: next.has_card_fills(),
+                        })
+                    })
+                });
+                if action.folded {
+                    // Its title barriers run at its place, in a list of
+                    // ours: the layouts they leave are the textures' from
+                    // here.
+                    folded = true;
+                    folded_lists += 1;
+                    list.layouts_submitted();
+                    fold::queue_prelude_barriers(&mut work, list.folded_barriers());
+                    crate::allocators::skipped();
+                    crate::hudless::submitted(list.take_hudless());
+                    work_runs += 1;
+                }
+                if action.flush && self.flush_prelude(queue, this_submission, &mut work, &mut lists) {
+                    prelude_lists += 1;
+                    if work_runs > 1 {
+                        shared_preludes += 1;
+                    }
+                    work_runs = 0;
+                }
+                !action.send
+            } else {
+                // With `VICTORYX_MERGE_PRELUDES=1` the title's waits recorded
+                // again go first in the list's prelude where it has one: one
+                // list of ours ahead of the title's instead of two.
+                let merged = sync
+                    && crate::submitcpu::merge_preludes()
+                    && Self::sync_kind(queue) == list.alloc_kind
+                    && list.has_card_fills();
+                if sync
+                    && !merged
+                    && let Some(sync) = self.sync_list(queue, this_submission)
+                {
+                    lists.push(Some(sync));
+                    prelude_lists += 1;
+                }
+                if let Some(prelude) = list.prelude(&mut noted, merged) {
+                    lists.push(Some(prelude));
+                    prelude_lists += 1;
+                }
+                !released && should_elide_untouched(own, late, list.untouched())
+            };
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
             // title list submitted again with no reset) is not run: its
             // allocator may have been reset since.
-            if list.released() {
+            if folded {
+                // (Done above.)
+            } else if released {
                 crate::allocators::skipped();
-            } else if should_elide_untouched(own, late, list.untouched()) {
+            } else if elide {
                 #[cfg(feature = "diagnostics")]
                 crate::allocators::sent_untouched();
                 list.layouts_submitted();
@@ -11907,6 +12118,16 @@ impl Host {
             if late && list.ends_at_write() {
                 ends.push(lists.len());
             }
+        }
+        // The work of runs behind the last list sent (in the last group).
+        if fold && self.flush_prelude(queue, this_submission, &mut work, &mut lists) {
+            prelude_lists += 1;
+            if work_runs > 1 {
+                shared_preludes += 1;
+            }
+        }
+        if fold {
+            crate::submitcpu::folded(folded_lists, shared_preludes);
         }
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
@@ -12738,7 +12959,9 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
-        self.flush_pending_barriers();
+        // The barriers queued last, recorded: not a command of another kind
+        // (what the close itself records marks its work).
+        self.flush_pending_barriers_slow_if_any();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -12877,6 +13100,11 @@ impl HostList {
         self.has_gpu_work.store(false, Ordering::Relaxed);
         self.has_pending_barriers.store(false, Ordering::Relaxed);
         self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // (Batches are noted only from the empty level on: none were if it
+        // never left it.)
+        if self.work.swap(LIST_EMPTY, Ordering::Relaxed) != LIST_EMPTY && crate::submitcpu::fold_preludes() {
+            self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.has_gpu_writes.store(false, Ordering::Relaxed);
         self.indirect_epoch.store(0, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -13397,6 +13625,25 @@ impl HostList {
         !self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
+    /// At submission with `VICTORYX_FOLD_PRELUDES`: the fills done on the
+    /// card ([`fill_late`]) ahead of this list, taken for the submission's
+    /// prelude work ([`Host::flush_prelude`]). What they read goes into
+    /// `noted`. Their scratch chunks stay the list's own until its reset.
+    /// After `skuza-oss/vodka` `prelude_fills` (GPL-3.0-or-later).
+    fn prelude_fills(&self, noted: &mut PreludeNotes) -> Vec<CardFill> {
+        let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
+        if !fills.is_empty() {
+            noted.read.extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
+            FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
+        }
+        fills
+    }
+
+    /// The level of [`HostList::work`] (`crate::host::fold`).
+    fn work_level(&self) -> u8 {
+        self.work.load(Ordering::Relaxed)
+    }
+
     /// At submission: the list that runs just before this one with the
     /// fills done on the card ([`fill_late`]), if it has any. What it
     /// reads goes into `noted`.
@@ -13647,11 +13894,64 @@ impl HostList {
 
     /// Flushes any queued title barriers onto `self.list7` before a GPU action
     /// or list close. Inline fast path costs one atomic load when empty.
+    ///
+    /// Every caller records a command of another kind next (the coalescing
+    /// relies on it: queued barriers go ahead of it), so the list no longer
+    /// holds only title barriers ([`HostList::barriers_only`]). The close
+    /// flushes with [`HostList::flush_pending_barriers_slow_if_any`].
     #[inline]
     pub(crate) fn flush_pending_barriers(&self) {
+        if self.work.load(Ordering::Relaxed) != LIST_COMMANDS {
+            self.work.store(LIST_COMMANDS, Ordering::Relaxed);
+        }
+        self.flush_pending_barriers_slow_if_any();
+    }
+
+    /// [`HostList::flush_pending_barriers`] without marking a command of
+    /// another kind: for the close.
+    #[inline]
+    fn flush_pending_barriers_slow_if_any(&self) {
         if self.has_pending_barriers.load(Ordering::Acquire) {
             self.flush_pending_barriers_slow();
         }
+    }
+
+    /// A title barrier call (or the title's wait for earlier work) queued on
+    /// the list ([`HostList::queue_barriers`]): kept, in order, while the
+    /// list holds nothing but such calls, for a fold of their barriers into
+    /// the submission's prelude list (`VICTORYX_FOLD_PRELUDES`). Ported from
+    /// `skuza-oss/vodka` (`note_barriers`, GPL-3.0-or-later).
+    pub(crate) fn note_barriers(&self, globals: &[crate::barriers::Global], textures: &[crate::barriers::Texture]) {
+        if !crate::submitcpu::fold_preludes() || (globals.is_empty() && textures.is_empty()) {
+            return;
+        }
+        if self.work.load(Ordering::Relaxed) < LIST_COMMANDS {
+            self.barrier_batches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(crate::barriers::Batch::new(globals, textures));
+            self.work.store(LIST_BARRIERS, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the list holds title barrier calls and nothing else that
+    /// runs or is done for it: no command of another kind, no step deferred
+    /// to its submission, no tracked card budget, no hudless copy. Its
+    /// barriers may then run in a list of ours at its place
+    /// ([`HostList::folded_barriers`]).
+    fn barriers_only(&self) -> bool {
+        self.work.load(Ordering::Relaxed) == LIST_BARRIERS
+            && self.hudless() == 0
+            && !self.card_budget_tracked()
+            && self.deferred_empty(true)
+    }
+
+    /// The title barrier calls of a list that holds nothing else
+    /// ([`HostList::barriers_only`]), to be recorded at its place in the
+    /// submission instead of the list; its card zones are not sent.
+    fn folded_barriers(&self) -> Vec<crate::barriers::Batch> {
+        self.zones.reset();
+        self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     #[cold]
@@ -13683,22 +13983,37 @@ impl HostList {
         if self.has_gpu_work.load(Ordering::Relaxed) {
             return false;
         }
-        {
-            let deferred = self.deferred();
-            if !(deferred.copies.is_empty()
-                && deferred.uploads.is_empty()
-                && deferred.kept.is_empty()
-                && deferred.copies_held.is_empty()
-                && deferred.held.is_empty()
-                && deferred.textures.is_empty()
-                && deferred.writes.is_empty()
-                && deferred.backs.is_empty()
-                && deferred.at_close.is_empty())
-            {
-                return false;
-            }
+        if !self.deferred_empty(false) {
+            return false;
         }
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Whether no step is deferred to the list's submission: no copy,
+    /// upload, held step, texture step, bottom-of-pipe write, copy-back or
+    /// fill held for the close, and (unless `for_fold`) no object kept for
+    /// the list's commands. `for_fold` ([`HostList::barriers_only`]): the
+    /// kept objects only live until the reset and may stay, and the list
+    /// has no write range, readback, copy-back, buffer object use or value
+    /// write at its end either.
+    fn deferred_empty(&self, for_fold: bool) -> bool {
+        let deferred = self.deferred();
+        deferred.copies.is_empty()
+            && deferred.uploads.is_empty()
+            && (for_fold || deferred.kept.is_empty())
+            && deferred.copies_held.is_empty()
+            && deferred.held.is_empty()
+            && deferred.textures.is_empty()
+            && deferred.writes.is_empty()
+            && deferred.backs.is_empty()
+            && deferred.at_close.is_empty()
+            && (!for_fold
+                || (deferred.gpu_writes.is_empty()
+                    && deferred.texture_backs.is_empty()
+                    && deferred.readbacks.is_empty()
+                    && deferred.readback_backs.is_empty()
+                    && deferred.open_uses.is_empty()
+                    && !deferred.ends_at_write))
     }
 
     /// Deduplicated, sorted pipeline names recorded on this list (for fault
@@ -20352,6 +20667,8 @@ pub(crate) mod pix_test_support {
             card_constants: Mutex::default(),
             has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
             pending_barriers: Mutex::default(),
+            work: std::sync::atomic::AtomicU8::new(LIST_EMPTY),
+            barrier_batches: Mutex::default(),
             has_gpu_writes: std::sync::atomic::AtomicBool::new(false),
             card_reads: Mutex::default(),
             rt_read: std::sync::atomic::AtomicBool::new(false),
@@ -22186,5 +22503,93 @@ mod merged_prelude_tests {
             let _ = windows::Win32::Foundation::CloseHandle(event);
             host.device.GetDeviceRemovedReason().expect("the device stays");
         }
+    }
+}
+
+/// `VICTORYX_FOLD_PRELUDES`: what a host list holds, for the fold of
+/// barrier-only lists (`crate::host::fold`).
+#[cfg(test)]
+mod fold_list_tests {
+    use super::pix_test_support::mock_host_list;
+    use super::*;
+    use crate::barriers::{FULL, Global};
+
+    const NARROWER: Global = Global { sync: [0, 0], access: [0, 0] };
+
+    #[test]
+    fn note_barriers_stops_at_first_command() {
+        crate::submitcpu::tests::with_fold_preludes(true, || {
+            let (list, _log) = mock_host_list();
+            assert_eq!(list.work_level(), LIST_EMPTY);
+            assert!(!list.barriers_only());
+            list.note_barriers(&[FULL], &[]);
+            list.note_barriers(&[NARROWER], &[]);
+            assert_eq!(list.work_level(), LIST_BARRIERS);
+            assert!(list.barriers_only());
+            assert_eq!(list.folded_barriers().len(), 2);
+            // A command of another kind (nothing queued: nothing recorded).
+            list.mark_work();
+            assert_eq!(list.work_level(), LIST_COMMANDS);
+            list.note_barriers(&[FULL], &[]);
+            assert_eq!(list.work_level(), LIST_COMMANDS);
+            assert_eq!(list.barrier_batches.lock().unwrap().len(), 2);
+            assert!(!list.barriers_only());
+            // The reset starts it over.
+            list.work.store(LIST_EMPTY, Ordering::Relaxed);
+            list.barrier_batches.lock().unwrap().clear();
+            assert!(!list.barriers_only());
+        });
+    }
+
+    #[test]
+    fn any_flush_ahead_of_a_command_ends_barrier_only() {
+        crate::submitcpu::tests::with_fold_preludes(true, || {
+            let (list, _log) = mock_host_list();
+            list.note_barriers(&[FULL], &[]);
+            // The barrier path with side commands (twins, zeroing) and every
+            // command of ours flush first.
+            list.flush_pending_barriers();
+            assert_eq!(list.work_level(), LIST_COMMANDS);
+            assert!(!list.barriers_only());
+        });
+    }
+
+    #[test]
+    fn the_close_flush_keeps_a_list_barrier_only() {
+        crate::submitcpu::tests::with_fold_preludes(true, || {
+            let (list, _log) = mock_host_list();
+            list.note_barriers(&[FULL], &[]);
+            list.flush_pending_barriers_slow_if_any();
+            assert!(list.barriers_only());
+        });
+    }
+
+    #[test]
+    fn barriers_are_not_noted_with_the_fold_off() {
+        crate::submitcpu::tests::with_fold_preludes(false, || {
+            let (list, _log) = mock_host_list();
+            list.note_barriers(&[FULL], &[]);
+            assert_eq!(list.work_level(), LIST_EMPTY);
+            assert!(list.barrier_batches.lock().unwrap().is_empty());
+            assert!(!list.barriers_only());
+        });
+    }
+
+    #[test]
+    fn a_list_with_deferred_steps_or_a_hudless_copy_is_not_barrier_only() {
+        crate::submitcpu::tests::with_fold_preludes(true, || {
+            let (list, _log) = mock_host_list();
+            list.note_barriers(&[FULL], &[]);
+            list.mark_hudless(7);
+            assert!(!list.barriers_only());
+            list.take_hudless();
+            assert!(list.barriers_only());
+            list.deferred().writes.push((0x1000, crate::queue::Written::Value(1), 8));
+            assert!(!list.barriers_only());
+            list.deferred().writes.clear();
+            list.deferred().ends_at_write = true;
+            assert!(!list.barriers_only());
+            list.deferred().ends_at_write = false;
+        });
     }
 }

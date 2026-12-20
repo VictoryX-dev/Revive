@@ -1930,9 +1930,13 @@ fn ordering_boundary(globals: &[Global], textures: &[Texture]) -> bool {
 }
 
 impl Batch {
-    #[cfg(test)]
     pub(crate) fn new(globals: &[Global], textures: &[Texture]) -> Self {
         Self { globals: globals.to_vec(), textures: textures.to_vec() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn globals(&self) -> &[Global] {
+        &self.globals
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -1996,7 +2000,6 @@ impl Batch {
     }
 }
 
-#[cfg(test)]
 fn coalesce_batches(batches: &[Batch], enabled: bool, mut emit: impl FnMut(&Batch)) {
     if !enabled || batches.len() < 2 {
         for batch in batches.iter().filter(|b| !b.is_empty()) {
@@ -2015,6 +2018,15 @@ fn coalesce_batches(batches: &[Batch], enabled: bool, mut emit: impl FnMut(&Batc
     if !pending.is_empty() {
         emit(&pending);
     }
+}
+
+/// Title barrier calls taken out of a list that held nothing else
+/// (`VICTORYX_FOLD_PRELUDES`, `crate::host` `HostList::folded_barriers`),
+/// recorded into a list of ours in their order, coalesced as the title list
+/// itself coalesces them ([`coalesce_list_barriers`]). Ported from
+/// `skuza-oss/vodka` (`record_batches`, GPL-3.0-or-later).
+pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch]) {
+    coalesce_batches(batches, coalesce_list_barriers(), |batch| batch.record(list));
 }
 
 /// A title call `(count, groups)` on `list`: read, and recorded as one
@@ -2093,6 +2105,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             if !has_side_commands && coalesce_list_barriers() {
+                // Kept for a fold into the submission's prelude while the
+                // list holds nothing else (`VICTORYX_FOLD_PRELUDES`).
+                list.note_barriers(&read.kept, &read.textures);
                 list.queue_barriers(&read.kept, &read.textures);
             } else {
                 list.mark_work();
@@ -2147,6 +2162,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     if coalesce_list_barriers() {
+        list.note_barriers(&[FULL], &[]);
         list.queue_barriers(&[FULL], &[]);
     } else {
         list.mark_work();

@@ -390,6 +390,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_CARD_CLOCK_OWN_FENCES",
     "VICTORYX_THIN_EMPTY_ELIDE",
     "VICTORYX_MERGE_PRELUDES",
+    "VICTORYX_FOLD_PRELUDES",
+    "VICTORYX_GROUP_MARK_REUSE",
     // When the card's clock runs, and the occlusion query chunks' pool: read
     // at submit and record time; no pipeline description sees them.
     "VICTORYX_CARD_CLOCK",
