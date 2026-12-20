@@ -179,6 +179,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Slots of a shared small page of the streaming allocator kept out of reuse while a storage
     read still writes them (c21b51c), with a switch to free them at once
     (`VICTORYX_PAGER_SLOT_REST=0`).
+  - One maker a kind for the layer's placed-buffer heaps, a retry a second after a heap refused for
+    want of memory, and an upload heap made ahead on a thread of its own as a switch
+    (`VICTORYX_HEAP_GROW_ONE`), from its `heaps.rs` (`needs_room`, growth lock, `Growth::RetryAfter`).
 
 ## Fixes from larp-more-better
 
