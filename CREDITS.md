@@ -145,6 +145,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     (`VICTORYX_MESH_WAVE32`).
   - The pause between title wait polls held as low as jaxe's flat 1 µs cadence, as a switch
     (`VICTORYX_WAIT_POLL_MAX_US`).
+  - A DirectStorage submit waking only as many file workers as it brought reads (0d0dc76),
+    as a switch (`VICTORYX_DSTORAGE_TARGETED_WAKE`).
 
 ## Projects larp builds on (as larp credits them)
 
