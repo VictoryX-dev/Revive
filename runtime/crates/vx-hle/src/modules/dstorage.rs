@@ -1552,6 +1552,26 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         if !matches!(into, Some(Destination::Title | Destination::Buffer(_))) {
             return Err(fail(E_INVALIDARG, "copying"));
         }
+        // A file read into a mip handle's transient buffer is read straight
+        // there: the buffer is the layer's own memory, with no guard to fault
+        // into, so reading beside it only cost a copy (and, past the retained
+        // scratch size, an allocation and its zero-fill). A read that fails
+        // may leave part of its bytes there, but the failure is told at
+        // `vx_gpu::mips::landed`, which uploads none of a failed buffer's
+        // levels; the request fails as before, with the same result.
+        //
+        // Ported from skuza-oss/vodka 7971c01 (GPL-3.0-or-later).
+        if options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Buffer(_))) {
+            let mut read = Ok(());
+            let written = stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    read = read_into(request, out);
+                    read.map(|()| size)
+                })
+            });
+            read.map_err(|hr| fail(hr, "reading the plain source"))?;
+            return written.map(|()| Served::Plain).map_err(|hr| fail(hr, "copying"));
+        }
         // A file read into a title address is the kernel's write, and the
         // kernel does not fault into the GPU side's guard: a block guarded
         // again between `kernel_write_begins` and the read (the guard over all
@@ -2594,6 +2614,54 @@ mod queue_tests {
         );
         vx_gpu::mips::release(handle);
         release(q);
+    }
+
+    /// A plain file read into a mip handle's buffer is read straight there:
+    /// the bytes at the offset, a read past the end failing as before, and
+    /// an empty read served.
+    #[test]
+    fn plain_file_reads_land_straight_in_a_mip_buffer() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let payload: Vec<u8> = (0..256u32).map(|i| (i * 7 + 3) as u8).collect();
+        let dir = std::env::temp_dir().join("revive-dstorage-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{}-direct-mip.bin", std::process::id()));
+        std::fs::write(&path, &payload).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(io::archive_file_flags())
+            .open(&path)
+            .unwrap();
+        let source = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File { file, id: None, generation: 0 },
+        );
+
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let into = vx_gpu::mips::destination(ptr as usize, 64);
+        let request = |offset: u64, source_size: u32| Request {
+            options: 0,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: source.cast_const(),
+            offset,
+            source_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert!(matches!(execute(&request(100, 64), Some(&into)), Ok(Served::Plain)));
+        // SAFETY: the hold keeps the buffer's 64 bytes until it lands.
+        assert_eq!(unsafe { std::slice::from_raw_parts(ptr, 64) }, &payload[100..164]);
+        assert!(execute(&request(224, 64), Some(&into)).is_err(), "a read past the file's end fails");
+        assert!(matches!(execute(&request(0, 0), Some(&into)), Ok(Served::Plain)));
+
+        vx_gpu::mips::landed(into, false);
+        vx_gpu::mips::release(handle);
+        release::<File>(source.cast());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

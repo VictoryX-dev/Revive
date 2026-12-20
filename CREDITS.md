@@ -165,6 +165,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     block mixed into the stripe (bc10254, which uses 4096).
   - A reader of a descriptor record parked until the writer wakes it, instead of sleeping
     1 ms, as a switch (`VICTORYX_DESCRIPTOR_PARK`) (bc10254).
+  - Plain DirectStorage file reads into a mip handle's transient buffer read straight there,
+    not beside it and copied (7971c01).
 
 ## Projects larp builds on (as larp credits them)
 
