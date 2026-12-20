@@ -261,7 +261,7 @@ The metrics are the layer's own counts, nothing is added to a frame's work: the 
 
 <!-- batch B10 -->
 ### Submission and list CPU
-Each switch below keeps today's behaviour unless set. The `submission CPU per frame` debug line (once a second) counts the work each would save on a play: host lists sent per title submission and how many of them are preludes or copy-backs, deferred recordings that only set state, submissions that waited on translations with a cut at a memory wait behind their first list, and the bytes the alias pool zeroed by clear and by copy.
+Each switch below keeps today's behaviour unless set. The `submission CPU per frame` debug line (once a second) counts the work each would save on a play: host lists sent per title submission and how many of them are preludes or copy-backs, deferred recordings that only set state, submissions that waited on translations of lists at or behind a cut at a memory wait that has lists ahead of it (those could have gone to the card first), and the bytes the alias pool zeroed by clear and by copy.
 
 | Variable | Values | Default | Description |
 |---|---|---|---|

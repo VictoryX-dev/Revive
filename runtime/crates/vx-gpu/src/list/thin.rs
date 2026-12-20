@@ -1532,6 +1532,34 @@ fn resolve_slots(out: &mut Vec<This>, slots: Vec<(usize, Arc<Recording>)>) {
     }
 }
 
+/// Whether sending a submission's lists ahead of its first cut at a memory
+/// wait early (VODKA's prefix send, G094) could have put work on the card
+/// sooner: `lists` are the submission's in order, each as (cut at a memory
+/// wait, a list to send, still being translated when the submission began).
+/// Only when there is a list to send ahead of the cut and a list at or
+/// behind it was still being translated; lists being translated ahead of
+/// the cut alone hold the prefix back as much as the whole submission.
+fn prefix_could_go_first(lists: impl IntoIterator<Item = (bool, bool, bool)>) -> bool {
+    let mut ahead = false;
+    let mut cut = false;
+    for (is_cut, present, pending) in lists {
+        if !cut {
+            if !is_cut {
+                ahead |= present;
+                continue;
+            }
+            if !ahead {
+                return false;
+            }
+            cut = true;
+        }
+        if pending {
+            return true;
+        }
+    }
+    false
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
@@ -1670,14 +1698,25 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             }
         }
     }
-    let waited = !slots.is_empty();
-    resolve_slots(&mut out, slots);
-    // For the frame line (`crate::submitcpu`): lists were still being translated
-    // when this call began, and the submission is cut at a memory wait after its
-    // first list, so the lists before the cut could have gone to the card first.
-    if waited && out.iter().position(|&l| super::cut_list(l)).is_some_and(|at| at > 0) {
-        crate::submitcpu::cut_in_flight();
+    // For the frame line (`crate::submitcpu`): the submission is cut at a memory
+    // wait with lists ahead of the cut, and a list at or behind the cut was still
+    // being translated when this call began, so the lists ahead of the cut could
+    // have gone to the card while it was. Taken before the slots are resolved,
+    // whose indices are of `out` as it is now.
+    if !slots.is_empty() {
+        let mut at_slot = slots.iter().map(|(at, r)| (*at, r)).peekable();
+        let lists = out.iter().enumerate().map(|(i, &l)| match at_slot.next_if(|(at, _)| *at == i) {
+            Some((_, recording)) => {
+                let back = recording.back();
+                (super::cut_list(back), !back.is_null(), true)
+            }
+            None => (super::cut_list(l), !l.is_null(), false),
+        });
+        if prefix_could_go_first(lists) {
+            crate::submitcpu::cut_in_flight();
+        }
     }
+    resolve_slots(&mut out, slots);
     waits::add(waits::Count::Calls, 1);
     waits::waited(began.elapsed());
     waits::line_due();
@@ -3335,6 +3374,32 @@ mod upload_tests {
         list.thin.get_mut().leave();
         assert!(tex_dropped.load(Ordering::SeqCst));
         assert!(buf_dropped.load(Ordering::SeqCst));
+    }
+
+    // batch B10
+    /// The G094 count: (cut at a memory wait, a list to send, still being
+    /// translated) per list, in order.
+    #[test]
+    fn a_prefix_counts_only_with_translations_at_or_behind_the_cut() {
+        let plain = (false, true, false);
+        let pending = (false, true, true);
+        let cut = (true, true, false);
+        let cut_pending = (true, true, true);
+        let gone = (false, false, true);
+        // Behind the cut, or the cut list itself, still being translated.
+        assert!(super::prefix_could_go_first([plain, cut, pending]));
+        assert!(super::prefix_could_go_first([plain, cut_pending]));
+        assert!(super::prefix_could_go_first([pending, plain, cut, plain, gone]));
+        // Only lists ahead of the cut were: nothing could have gone sooner.
+        assert!(!super::prefix_could_go_first([pending, cut, plain]));
+        assert!(!super::prefix_could_go_first([plain, pending, cut]));
+        // Nothing to send ahead of the cut (none, or only lists that are no list).
+        assert!(!super::prefix_could_go_first([cut, pending]));
+        assert!(!super::prefix_could_go_first([gone, (false, false, false), cut, pending]));
+        // No cut.
+        assert!(!super::prefix_could_go_first([plain, pending, pending]));
+        // Only the first cut counts as the one the prefix ends at.
+        assert!(super::prefix_could_go_first([plain, cut, plain, cut, pending]));
     }
 
     #[test]

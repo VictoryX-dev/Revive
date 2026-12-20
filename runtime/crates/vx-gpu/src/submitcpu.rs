@@ -7,8 +7,9 @@
 //! before. They stay off until a measured run shows the work they save is
 //! there on this title, and the counts say how much of it there is: lists per
 //! frame and per submission (prelude lists alone), translations that held
-//! only state, title submissions whose lists were still being translated
-//! when a cut at a memory wait was known, and the bytes of the alias pool's
+//! only state, title submissions whose lists at or behind a cut at a memory
+//! wait were still being translated, with lists ahead of the cut that could
+//! have gone to the card meanwhile, and the bytes of the alias pool's
 //! zeroing done by a clear and by a copy.
 //!
 //! Every switch is read once, and each is off (today's behaviour) unless set.
@@ -136,9 +137,10 @@ pub(crate) fn empty_elided() {
     THIN[ELIDED].fetch_add(1, Relaxed);
 }
 
-/// A title submission's lists had a cut at a memory wait and some lists
-/// before the cut were still being translated when the submission began to
-/// wait for them.
+/// A title submission's lists had a cut at a memory wait with lists ahead
+/// of it, and a list at or behind the cut was still being translated when
+/// the submission began to wait for them: the lists ahead of the cut could
+/// have gone to the card meanwhile (VODKA's prefix send, G094).
 pub(crate) fn cut_in_flight() {
     THIN[CUT_IN_FLIGHT].fetch_add(1, Relaxed);
 }
@@ -165,8 +167,8 @@ pub(crate) fn line(frames: f64) {
     tracing::debug!(
         "submission CPU per frame: {:.1} submissions of title lists sending {:.1} host lists ({:.1} a submission), of them \
          {:.1} prelude lists and {:.2} copy-back lists; deferred recordings with only state commands {:.1} (of them {:.1} \
-         elided), submissions waiting on translations ahead of a cut at a memory wait {:.2}; alias pool zeroed by clears \
-         {:.2} MB, by copies {:.2} MB",
+         elided), submissions waiting on translations at or behind a cut at a memory wait with lists ahead of it \
+         {:.2}; alias pool zeroed by clears {:.2} MB, by copies {:.2} MB",
         per(lists[SUBMISSIONS]),
         per(lists[SENT]),
         lists[SENT] as f64 / (lists[SUBMISSIONS].max(1)) as f64,
