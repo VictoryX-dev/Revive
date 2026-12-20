@@ -207,6 +207,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
     as the `hitches` and `worst_hitch_ms` fields of `BENCH_FRAMES` (`vx-gpu` `bench_frames`).
   - Where the vehicle pool's per-object update and the title lock's acquire lie in the title
     (`vehicle_pool.rs`), named in title-thread samples and crash reports.
+  - Its warm-up pacing: background pipeline work stands back 750 ms after an urgent compile
+    or a frame over 1.5 times the usual plus 2 ms, as a switch for the pipelines made in play
+    (`VICTORYX_WARM_BACKOFF_MS`, `vx-gpu` `pipeline/make.rs`; 9293224).
 
 ## Projects larp builds on (as larp credits them)
 

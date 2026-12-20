@@ -1164,6 +1164,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 DONE_WAITERS.fetch_sub(1, Ordering::SeqCst);
             }
         }
+        back_off_play();
         DONE_WAITERS.fetch_add(1, Ordering::SeqCst);
         let _wg = WaitGuard;
         let (lock, done) = &DONE;
@@ -1584,6 +1585,7 @@ fn until_made(p: &Pending, left: Duration) {
             DONE_WAITERS.fetch_sub(1, Ordering::SeqCst);
         }
     }
+    back_off_play();
     DONE_WAITERS.fetch_add(1, Ordering::SeqCst);
     let _wg = WaitGuard;
     let (lock, done) = &DONE;
@@ -2559,6 +2561,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
     }
+    if priority == REQUESTED {
+        back_off_play();
+    }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
             p.make(None);
@@ -2591,7 +2596,7 @@ fn next(worker: usize) -> (Arc<Pending>, bool) {
         if let Some(p) = queue.pop(worker) {
             return (p, false);
         }
-        if let Some(p) = queue.pop_play(worker, others_wanted()) {
+        if let Some(p) = queue.pop_play(worker, others_wanted() || play_paused()) {
             return (p, true);
         }
         AVAILABLE.wait(&mut queue);
@@ -2602,6 +2607,126 @@ fn next(worker: usize) -> (Arc<Pending>, bool) {
 /// made, or a thread waits for any: the lane hands out none meanwhile.
 fn others_wanted() -> bool {
     WAITING.load(Ordering::Relaxed) != 0 || DONE_WAITERS.load(Ordering::Relaxed) != 0
+}
+
+/// How long the lane made in play stands back after a sign that the title
+/// needs the processors (`VICTORYX_WARM_BACKOFF_MS`, only with
+/// `VICTORYX_WARM_BACKGROUND=auto`): `None` while it does not.
+///
+/// [`others_wanted`] holds the lane back only while urgent work is queued
+/// or waited for at that instant. In an area change the title asks for its
+/// pipelines one after another, and a background compile of 0.2 to 0.7 s
+/// that starts in the gap between two of them still runs when the next one
+/// comes; a slow frame says the same of the title's own threads. After
+/// either the lane takes nothing new for a while ([`back_off_play`]).
+/// Pipelines it is making then are finished.
+///
+/// Ported from PengVIn bd66bed (GPL-3.0-or-later), its warm-up pacing
+/// (`back_off`, 750 ms, and its slow-frame test); its pressure readings are
+/// Linux's and are not taken.
+fn warm_backoff() -> Option<Duration> {
+    static BACKOFF: OnceLock<Option<Duration>> = OnceLock::new();
+    *BACKOFF.get_or_init(|| {
+        let raw = std::env::var("VICTORYX_WARM_BACKOFF_MS").ok();
+        let backoff = parse_warm_backoff(raw.as_deref()).filter(|_| warm_background() == WarmBackground::InPlay);
+        if let Some(d) = backoff {
+            tracing::info!(
+                ms = d.as_millis() as u64,
+                "pipelines in play: the lane stands back after an urgent pipeline or a slow frame (VICTORYX_WARM_BACKOFF_MS)"
+            );
+        }
+        backoff
+    })
+}
+
+/// The back-off PengVIn uses ([`warm_backoff`]).
+const WARM_BACKOFF_DEFAULT: Duration = Duration::from_millis(750);
+
+/// The words `VICTORYX_WARM_BACKOFF_MS` takes: unset, `0` or `off` for none
+/// (the lane as it was), `on` for [`WARM_BACKOFF_DEFAULT`], or milliseconds
+/// (up to a minute).
+fn parse_warm_backoff(raw: Option<&str>) -> Option<Duration> {
+    let raw = raw?.trim().to_ascii_lowercase();
+    match raw.as_str() {
+        "" | "0" | "off" | "false" | "no" => None,
+        "on" | "true" | "yes" => Some(WARM_BACKOFF_DEFAULT),
+        ms => ms.parse::<u64>().ok().filter(|&ms| ms > 0).map(|ms| Duration::from_millis(ms.min(60_000))),
+    }
+}
+
+/// Microseconds since the first look at this clock: the lane's pause and the
+/// presents' pace are kept in these.
+fn pace_now_us() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Until when (in [`pace_now_us`]) the lane made in play takes nothing new;
+/// 0: never paused.
+static PLAY_PAUSE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// A pipeline is urgent, or a frame was slow: the lane takes nothing new for
+/// [`warm_backoff`] from now (later, if it was paused longer already).
+fn back_off_play() {
+    if let Some(d) = warm_backoff() {
+        let until = pace_now_us().saturating_add(u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
+        PLAY_PAUSE_UNTIL.fetch_max(until, Ordering::Relaxed);
+    }
+}
+
+/// Whether the lane made in play stands back now ([`back_off_play`]).
+fn play_paused() -> bool {
+    paused_at(PLAY_PAUSE_UNTIL.load(Ordering::Relaxed), pace_now_us())
+}
+
+fn paused_at(until_us: u64, now_us: u64) -> bool {
+    until_us > now_us
+}
+
+/// The pace of the title's presents: a frame much slower than the usual is a
+/// sign that its threads want the processors ([`note_present`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct Pace {
+    /// The last present (0: none yet) and the usual time between two, in µs
+    /// (0: not known yet).
+    last_us: u64,
+    usual_us: u64,
+}
+
+impl Pace {
+    /// Frames this short or long say nothing of the usual pace: a burst of
+    /// presents, or a load or a pause.
+    const USUAL_FROM_US: u64 = 1_000;
+    const USUAL_TO_US: u64 = 150_000;
+
+    /// A present at `now_us`: whether the frame it ends was slow, over one and
+    /// a half times the usual plus 2 ms. The usual follows frames of 1 to 150 ms
+    /// at 1/32 a frame.
+    fn present(&mut self, now_us: u64) -> bool {
+        let last = std::mem::replace(&mut self.last_us, now_us);
+        if last == 0 {
+            return false;
+        }
+        let frame = now_us.saturating_sub(last);
+        let slow = self.usual_us != 0 && frame > self.usual_us.saturating_mul(3) / 2 + 2_000;
+        if (Self::USUAL_FROM_US..=Self::USUAL_TO_US).contains(&frame) {
+            self.usual_us = if self.usual_us == 0 { frame } else { (self.usual_us * 31 + frame) / 32 };
+        }
+        slow
+    }
+}
+
+/// The title presented a frame (`crate::host`): one that was slow makes the
+/// lane made in play stand back ([`back_off_play`]). Nothing without
+/// [`warm_backoff`].
+pub(crate) fn note_present() {
+    if warm_backoff().is_none() {
+        return;
+    }
+    static PACE: Mutex<Pace> = Mutex::new(Pace { last_us: 0, usual_us: 0 });
+    if PACE.lock().present(pace_now_us()) {
+        back_off_play();
+    }
 }
 
 /// A worker is done with `p` (or lost with it, [`lost`]): counted as finished
@@ -2856,7 +2981,9 @@ fn play_lane(drawn_shaders: &FxHashSet<usize>, mut last: Vec<Arc<Pending>>) {
                 queue.play.push_front(p);
             }
             queue.play_cap = if low || ends.is_some() { 0 } else { cap };
-            if !others_wanted() {
+            // Paused ([`back_off_play`]): the workers are woken again at the
+            // first tick after the pause.
+            if !others_wanted() && !play_paused() {
                 for _ in 0..queue.play_cap.saturating_sub(queue.play_making).min(queue.play.len()) {
                     AVAILABLE.notify_one();
                 }
@@ -4716,6 +4843,45 @@ mod tests {
         assert_eq!(queue.play_making, 2);
         queue.play.push_back(pending("vertex", "e"));
         assert!(queue.pop_play(2, false).is_none(), "the cap");
+    }
+
+    #[test]
+    fn the_back_off_is_off_unless_asked_and_takes_ms_or_on() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some(" no "), Some("soon"), Some("-5")] {
+            assert_eq!(parse_warm_backoff(off), None, "{off:?}");
+        }
+        assert_eq!(parse_warm_backoff(Some("on")), Some(WARM_BACKOFF_DEFAULT));
+        assert_eq!(parse_warm_backoff(Some("750")), Some(Duration::from_millis(750)));
+        assert_eq!(parse_warm_backoff(Some(" 200 ")), Some(Duration::from_millis(200)));
+        assert_eq!(parse_warm_backoff(Some("999999")), Some(Duration::from_secs(60)), "a minute at most");
+        assert!(paused_at(1_000, 999));
+        assert!(!paused_at(1_000, 1_000));
+        assert!(!paused_at(0, 0), "never paused");
+    }
+
+    #[test]
+    fn a_frame_half_again_as_slow_as_the_usual_plus_2_ms_is_slow() {
+        let mut pace = Pace::default();
+        let mut at = 1_000_000;
+        assert!(!pace.present(at), "the first present has no frame");
+        for _ in 0..64 {
+            at += 20_000;
+            assert!(!pace.present(at));
+        }
+        assert_eq!(pace.usual_us, 20_000);
+        // 1.5 x 20 ms + 2 ms = 32 ms.
+        assert!(!{ pace }.present(at + 32_000), "at the line");
+        at += 32_001;
+        assert!(pace.present(at), "past it");
+        // A load of seconds is slow, and leaves the usual pace as it was.
+        let usual = pace.usual_us;
+        at += 3_000_000;
+        assert!(pace.present(at));
+        assert_eq!(pace.usual_us, usual);
+        // So does a burst of presents under a millisecond apart.
+        at += 500;
+        assert!(!pace.present(at));
+        assert_eq!(pace.usual_us, usual);
     }
 
     #[test]

@@ -1102,6 +1102,12 @@ pub(crate) use manifest::{PIPELINE_SOURCES, SHADER_DATA_SOURCES};
 pub(crate) mod samplers;
 mod split;
 
+/// The title presented a frame: the lane made in play stands back after a
+/// slow one (`make::note_present`, `VICTORYX_WARM_BACKOFF_MS`).
+pub(crate) fn note_present() {
+    make::note_present();
+}
+
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
 pub(crate) fn save_lists_soon() {

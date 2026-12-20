@@ -285,6 +285,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // every title pipeline's description as it was.
     "VICTORYX_STRETCH",
     "VICTORYX_FG_BACKEND",
+    // When the pipelines made in play are taken (`make::warm_backoff`).
+    "VICTORYX_WARM_BACKOFF_MS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
