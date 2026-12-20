@@ -1163,6 +1163,50 @@ impl Module {
         self.exec_folds().0
     }
 
+    /// Census: the `discard` calls outside block `b` (a pixel program's watchdog exit).
+    pub(crate) fn discards_outside(&self, b: usize) -> usize {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != b)
+            .flat_map(|(_, block)| &block.body)
+            .filter(|&&id| self.call_args(V::Inst(id), "dx.op.discard").is_some())
+            .count()
+    }
+
+    /// Census: the `waveReadLaneAt` calls whose lane is one of the reader's own quad: the
+    /// quad's first lane, `waveGetLaneIndex() & m` with `m` one of `~3`, `60` or `28` (the
+    /// quad within a wave of any width, of 64, of 32), alone or with a constant lane `k`
+    /// below 4 added or or-ed in (the forms skuza-oss/vodka's `quad_lane_pattern` folds).
+    pub(crate) fn quad_lane_reads(&self) -> usize {
+        let k_of = |v: V| self.int_k(v).map(|(_, k)| k as u32);
+        let quad_base = |v: V| {
+            matches!(self.op_of(v), Some(&Op::Bin(Bin::And, x, m, _))
+                if k_of(m).is_some_and(|m| m == !3u32 || m == 60 || m == 28)
+                    && self.call_args(x, "dx.op.waveGetLaneIndex").is_some())
+        };
+        let in_quad = |lane: V| {
+            quad_base(lane)
+                || matches!(self.op_of(lane), Some(&Op::Bin(Bin::Or | Bin::Add, a, b, _))
+                    if (quad_base(a) && k_of(b).is_some_and(|k| k < 4))
+                        || (quad_base(b) && k_of(a).is_some_and(|k| k < 4)))
+        };
+        let mut n = 0;
+        for block in &self.blocks {
+            for &id in &block.body {
+                let &Op::Call(f, ref args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                if self.funcs[f as usize].name.starts_with("dx.op.waveReadLaneAt")
+                    && args.get(2).is_some_and(|&lane| in_quad(lane))
+                {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
     /// Tests: the reached calls of a `dx.op` whose opcode is in `ops`, each with whether it
     /// runs only behind the taken edge of a branch on `dx.op` `status_op`'s result `== k`:
     /// some block that dominates the call has that branch's block as its only way in, and

@@ -166,6 +166,13 @@ enum Command {
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
+        /// Also count (`--counts`), per program hash, what later translator changes could act on: lane
+        /// reads at a computed lane of the reader's own quad, pixel programs whose only
+        /// discard is the watchdog's, user-data dwords declared but not read, and the wave
+        /// votes and nested selects `VICTORYX_EXEC_CLEANUP` would fold. What is emitted
+        /// does not change.
+        #[arg(long)]
+        counts: bool,
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
@@ -289,6 +296,7 @@ fn main() -> Result<()> {
             validate,
             pipelines,
             list,
+            counts,
             jobs,
         } => {
             // `VICTORYX_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
@@ -296,7 +304,7 @@ fn main() -> Result<()> {
             if let Some(n) = view_limit_from_env(std::env::var("VICTORYX_VIEW_LIMIT").ok().as_deref()) {
                 vx_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+            translate::run(paths, validate, pipelines, list, counts, jobs.map(std::num::NonZeroUsize::get))
         }
         Command::Run {
             exe,

@@ -2759,4 +2759,51 @@ mod tests {
         t.m.prune();
         assert!(matches!(t.m.blocks[arm].term, Some(Term::Br(b)) if b == inner_arm));
     }
+
+    #[test]
+    fn the_census_finds_reads_of_the_readers_own_quad_and_discards_outside_a_block() {
+        let mut t = Votes::new();
+        let (entry, x) = (t.entry, t.x);
+        let (void, i1, i32t) = (t.m.void(), t.m.int(1), t.m.int(32));
+        let lane_sig = t.m.func_ty(i32t, vec![i32t]);
+        t.m.ptr(lane_sig);
+        let lane_fn = t.m.function("dx.op.waveGetLaneIndex", lane_sig, Some(Attr::ReadOnly), false);
+        let read_sig = t.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        t.m.ptr(read_sig);
+        let read_fn = t.m.function("dx.op.waveReadLaneAt.i32", read_sig, Some(Attr::NoUnwind), false);
+        let (op111, op117) = (t.m.i32(111), t.m.i32(117));
+        let lane = t.m.call(entry, lane_fn, vec![op111]);
+        let not3 = t.m.i32(!3);
+        let first = t.m.bin(entry, Bin::And, lane, not3);
+        let k1 = t.m.i32(1);
+        let second = t.m.bin(entry, Bin::Or, first, k1);
+        let m60 = t.m.i32(60);
+        let wave64_quad = t.m.bin(entry, Bin::And, lane, m60);
+        let k2 = t.m.i32(2);
+        let third = t.m.bin(entry, Bin::Add, wave64_quad, k2);
+        let k4 = t.m.i32(4);
+        let next_quad = t.m.bin(entry, Bin::Add, first, k4);
+        for at in [first, second, third, next_quad, x] {
+            let v = t.m.call(entry, read_fn, vec![op117, x, at]);
+            let z = t.m.i32(0);
+            let c = t.m.cmp(entry, pred::NE, v, z);
+            t.keep(entry, c);
+        }
+        assert_eq!(t.m.quad_lane_reads(), 3, "neither the next quad nor a thread id is the quad");
+
+        let discard_sig = t.m.func_ty(void, vec![i32t, i1]);
+        t.m.ptr(discard_sig);
+        let discard = t.m.function("dx.op.discard", discard_sig, Some(Attr::NoUnwind), false);
+        let (op82, yes) = (t.m.i32(82), t.m.bool(true));
+        let (abort, rest) = (t.m.new_block(), t.m.new_block());
+        t.m.call(abort, discard, vec![op82, yes]);
+        t.m.terminate(abort, Term::Ret);
+        let z = t.m.i32(0);
+        let c = t.m.cmp(entry, pred::EQ, x, z);
+        t.m.terminate(entry, Term::CondBr(c, abort, rest));
+        t.m.terminate(rest, Term::Ret);
+        assert_eq!(t.m.discards_outside(abort), 0, "the watchdog's is the only discard");
+        t.m.call(rest, discard, vec![op82, c]);
+        assert_eq!(t.m.discards_outside(abort), 1);
+    }
 }

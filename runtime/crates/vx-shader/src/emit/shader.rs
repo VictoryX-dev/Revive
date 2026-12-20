@@ -6,6 +6,7 @@ use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
 mod nonuniform;
+pub(crate) mod census;
 
 #[cfg(test)]
 thread_local! {
@@ -1095,6 +1096,13 @@ impl Shader {
         // On native Windows AMD D3D12, pixel shaders with no whole-quad ops never run
         // helper lanes (`Module::helpers_never_run`, Edynu/larp-amd-rdna `171fe5e0`).
         let helpers = self.pixel && super::host_native_amd() && self.m.helpers_never_run() > 0;
+        // The translate tool's census (`census::wanted`): whether a pixel program's only
+        // discard is the watchdog's, looked at before clean-up can merge its exit away.
+        let mut counted = census::Census::default();
+        if census::wanted() {
+            counted.watchdog_only_discard =
+                self.pixel && self.abort.is_some_and(|a| self.m.discards_outside(a) == 0);
+        }
         if passes != 0 || abort.is_some() || helpers {
             match abort {
                 Some(a) => {
@@ -1137,6 +1145,12 @@ impl Shader {
             if self.can_recover_early_depth(&used) && early_depth_recover() {
                 self.flags |= flags::EARLY_DEPTH;
             }
+        }
+        if census::wanted() {
+            counted.quad_lane_reads = self.m.quad_lane_reads();
+            let folds = self.m.exec_fold_candidates();
+            (counted.exec_votes, counted.exec_selects) = (folds.votes, folds.selects);
+            census::record(counted);
         }
         inspect(&self);
         #[cfg(test)]
