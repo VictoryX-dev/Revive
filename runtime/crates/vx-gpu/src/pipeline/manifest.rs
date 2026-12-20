@@ -227,6 +227,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_JOINWAKE_5DF640",
     "VICTORYX_MAIN_PRIO",
     "VICTORYX_TITLE_PRIO",
+    "VICTORYX_DSP_ASYNC",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

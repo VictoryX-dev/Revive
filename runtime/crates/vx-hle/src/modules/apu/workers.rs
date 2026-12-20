@@ -20,7 +20,8 @@ fn timing_enabled() -> bool {
 #[derive(Clone, Copy)]
 pub(crate) enum Pool {
     Apu,
-    #[cfg(test)]
+    /// The DSP's convolution reverb (`super::super::dsp`,
+    /// `VICTORYX_DSP_ASYNC`): threads `vx-dsp-N`.
     Dsp,
 }
 
@@ -31,7 +32,6 @@ impl Pool {
     fn count(self, logical: usize) -> usize {
         match self {
             Self::Apu => (logical / 4).clamp(1, 4),
-            #[cfg(test)]
             Self::Dsp => (logical / 8).clamp(1, 2),
         }
     }
@@ -87,7 +87,6 @@ impl<J: Send + 'static> Workers<J> {
         let count = pool.count(config.logical);
         let name = match pool {
             Pool::Apu => "apu",
-            #[cfg(test)]
             Pool::Dsp => "dsp",
         };
         if config.timing
