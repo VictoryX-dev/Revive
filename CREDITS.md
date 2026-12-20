@@ -184,6 +184,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - A deferred recording of state commands only done at its close with no list of ours, as a
     switch (`VICTORYX_THIN_EMPTY_ELIDE`), and frame generation's inputs of a recording the
     title gave up let go when its list of ours is (b96831a).
+  - A title list's waits recorded again and its fills on the card in one list of ours ahead of
+    it, as a switch (`VICTORYX_MERGE_PRELUDES`) (94e8ede `record_prelude`, its standalone part;
+    not its appending to title lists or its barrier folding).
 
 ## Fixes from larp-more-better
 

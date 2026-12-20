@@ -8193,12 +8193,17 @@ impl Host {
     /// until submission `number` has finished, so that no list is sent
     /// again while it may be on the card. `None` where no list could be
     /// had, the wait not be recorded or the list not be closed.
-    fn sync_list(&self, queue: usize, number: u64) -> Option<ID3D12CommandList> {
-        let kind = if queue == crate::queues::COMPUTE && crate::queues::async_compute_queue() {
+    /// The allocator kind of [`Host::sync_list`]'s list for host queue `queue`.
+    fn sync_kind(queue: usize) -> usize {
+        if queue == crate::queues::COMPUTE && crate::queues::async_compute_queue() {
             crate::allocators::COMPUTE
         } else {
             crate::allocators::DIRECT
-        };
+        }
+    }
+
+    fn sync_list(&self, queue: usize, number: u64) -> Option<ID3D12CommandList> {
+        let kind = Self::sync_kind(queue);
         let (lease, list) = self.small_list_kind(kind)?;
         crate::cardzones::layer(&list, false, "layer: title's waits for earlier work, recorded again");
         let recorded = crate::barriers::sync_on(&list).is_ok();
@@ -11679,14 +11684,22 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
-            if repeat.again
-                && repeat.syncs
+            let sync = repeat.again && repeat.syncs;
+            // With `VICTORYX_MERGE_PRELUDES=1` the title's waits recorded
+            // again go first in the list's prelude where it has one: one
+            // list of ours ahead of the title's instead of two.
+            let merged = sync
+                && crate::submitcpu::merge_preludes()
+                && Self::sync_kind(queue) == list.alloc_kind
+                && list.has_card_fills();
+            if sync
+                && !merged
                 && let Some(sync) = self.sync_list(queue, this_submission)
             {
                 lists.push(Some(sync));
                 prelude_lists += 1;
             }
-            if let Some(prelude) = list.prelude(&mut noted) {
+            if let Some(prelude) = list.prelude(&mut noted, merged) {
                 lists.push(Some(prelude));
                 prelude_lists += 1;
             }
@@ -13213,14 +13226,27 @@ impl HostList {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
     }
 
+    /// Whether the list has fills for its prelude ([`HostList::prelude`]).
+    fn has_card_fills(&self) -> bool {
+        !self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
     /// At submission: the list that runs just before this one with the
     /// fills done on the card ([`fill_late`]), if it has any. What it
     /// reads goes into `noted`.
-    fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
+    ///
+    /// With `sync` (`VICTORYX_MERGE_PRELUDES`, batch B10) the title's waits
+    /// for earlier work, recorded again for a list submitted again
+    /// ([`Host::sync_list`]), go first in it: the same global barrier ahead
+    /// of the same copies, in one list of ours instead of two. The caller
+    /// passes it only for a list with fills, on the sync list's kind. After
+    /// skuza-oss/vodka 94e8ede `record_prelude` (GPL-3.0-or-later), its
+    /// standalone part only: nothing is appended to a title list.
+    fn prelude(&self, noted: &mut PreludeNotes, sync: bool) -> Option<ID3D12CommandList> {
         let _zone = vx_tracy::zone!("list prelude");
         let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
         noted.read.extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
-        if fills.is_empty() {
+        if fills.is_empty() && !sync {
             return None;
         }
         let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list_kind(self.alloc_kind))).as_ref() else {
@@ -13231,6 +13257,13 @@ impl HostList {
         // buffers are live.
         let recorded = unsafe {
             self.open_side(LEASE_PRELUDE, list).and_then(|()| {
+                if sync {
+                    crate::cardzones::layer(list, false, "layer: title's waits for earlier work, recorded again");
+                    // As the sync list: where the barrier interface is missing,
+                    // nothing is recorded again.
+                    let _ = crate::barriers::sync_on(list);
+                    crate::cardzones::layer_close(list);
+                }
                 crate::cardzones::layer(list, false, "layer: preludes");
                 // Behind what the flights' shaders wrote to the copies,
                 // into the scratch (a GPU upload heap's buffer, in the
@@ -21735,6 +21768,47 @@ mod clock_mark_tests {
             // SAFETY: the test's fence, signalled from the CPU.
             unsafe { fence.Signal(value) }.unwrap();
             assert!(until(|| idle(clock, queue)), "not idle after the mark's fence was reached");
+        }
+    }
+}
+
+// batch B10
+/// `VICTORYX_MERGE_PRELUDES`: the title's waits recorded again in a list's
+/// own prelude.
+#[cfg(test)]
+mod merged_prelude_tests {
+    use super::*;
+
+    #[test]
+    fn the_sync_list_kind_follows_the_queue() {
+        assert_eq!(Host::sync_kind(crate::queues::GRAPHICS), crate::allocators::DIRECT);
+        let compute = Host::sync_kind(crate::queues::COMPUTE);
+        assert!(compute == crate::allocators::COMPUTE || compute == crate::allocators::DIRECT);
+    }
+
+    /// A prelude with the waits and no fills is still a list the card runs
+    /// (the waits alone); without either there is none.
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn a_prelude_holds_the_waits_recorded_again() {
+        let Some(host) = host() else { return };
+        let list = host.new_list().expect("a host list");
+        list.close();
+        let mut noted = PreludeNotes::default();
+        assert!(!list.has_card_fills());
+        assert!(list.prelude(&mut noted, false).is_none());
+        let prelude = list.prelude(&mut noted, true).expect("the waits alone");
+        let queue = &host.queues[crate::queues::GRAPHICS];
+        // SAFETY: a closed list of ours, run and waited for.
+        unsafe {
+            queue.ExecuteCommandLists(&[Some(prelude)]);
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            assert_eq!(WaitForSingleObject(event, 10_000), windows::Win32::Foundation::WAIT_OBJECT_0);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            host.device.GetDeviceRemovedReason().expect("the device stays");
         }
     }
 }

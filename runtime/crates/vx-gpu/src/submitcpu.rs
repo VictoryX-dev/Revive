@@ -81,6 +81,15 @@ pub(crate) fn thin_empty_elide() -> bool {
     read_once(&ON, "VICTORYX_THIN_EMPTY_ELIDE", false)
 }
 
+/// `VICTORYX_MERGE_PRELUDES=1`: a title list submitted again whose waits
+/// are recorded again, and that has fills done on the card ahead of it,
+/// gets one list of ours ahead of it holding both, instead of two
+/// (`crate::host` `HostList::prelude`). Off by default.
+pub(crate) fn merge_preludes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    read_once(&ON, "VICTORYX_MERGE_PRELUDES", false)
+}
+
 /// Whether a list may start on a budget the end of its last run zeroed: only
 /// when zeroing at close is on and that run was submitted with the zero
 /// recorded. Otherwise the list zeroes the budget itself before its first
