@@ -1047,6 +1047,7 @@ impl Shader {
         let mut passes = opt_flags & super::bitcode::opt::MODULE;
         let fast_fp = opt_flags & super::bitcode::opt::FAST_FP != 0;
         self.m.set_fast_fp(fast_fp);
+        self.m.set_exact_facts(super::exact_opt() && !fast_fp);
         let strict_outputs: Vec<u32> = self
             .outputs
             .iter()

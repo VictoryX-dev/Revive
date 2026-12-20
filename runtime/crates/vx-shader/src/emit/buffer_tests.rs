@@ -1786,6 +1786,221 @@ pub(super) mod gpu {
         assert_eq!(a, want, "every lane stores through the first view");
     }
 
+    // ---- Clamps to literal bounds (`Lower::literal_clamp`, `VICTORYX_EXACT_OPT`) ----
+
+    /// VOP3 `v_med3_f32 v0, src0, src1, src2`, with the literal a source 255 reads.
+    fn med3_body(src: [u16; 3], literal: Option<u32>) -> Vec<u32> {
+        let [a, b, c] = src.map(|s| u32::from(s) & 0x1FF);
+        let mut body = vec![0x35 << 26 | 0x157 << 16, a | b << 9 | c << 18];
+        body.extend(literal);
+        body
+    }
+
+    /// `s_cmp_eq_u32 s1, 0` then `s_cselect_b32 s12, k1, k2`: `s12` is one of two inline
+    /// constants by root constant 1, as a console program picks one of two literals.
+    fn choice_then(k1: u8, k2: u8, mut med3: Vec<u32>) -> Vec<u32> {
+        let mut body = vec![
+            0xBF00_0000 | 6 << 16 | 128 << 8 | 1,
+            0x8000_0000 | 10 << 23 | 12 << 16 | u32::from(k2) << 8 | u32::from(k1),
+        ];
+        body.append(&mut med3);
+        body
+    }
+
+    const V1: u16 = 257;
+    const V2: u16 = 258;
+    const S12: u16 = 12;
+    // Inline constants (0, 0.5, 1.0, -1.0, 2.0, -4.0) and the literal.
+    const K0: u16 = 128;
+    const KHALF: u16 = 240;
+    const K1: u16 = 242;
+    const KM1: u16 = 243;
+    const K2: u16 = 244;
+    const KM4: u16 = 247;
+    const LIT: u16 = 255;
+
+    /// Clamps the rewrite takes: bounds whose every value is a normal or infinite constant
+    /// (literals, inline constants, a choice of two), in a fixed order, in every operand
+    /// position.
+    fn clamps_taken() -> Vec<(&'static str, Vec<u32>)> {
+        vec![
+            ("x, 1e-4 (literal), 1.0", med3_body([V1, LIT, K1], Some(1e-4f32.to_bits()))),
+            ("x, -1.0, 1.0", med3_body([V1, KM1, K1], None)),
+            ("1.0, x, -1.0", med3_body([K1, V1, KM1], None)),
+            ("0.5, 7.5 (literal), x", med3_body([KHALF, LIT, V1], Some(7.5f32.to_bits()))),
+            ("-Inf (literal), x, 2.0", med3_body([LIT, V1, K2], Some(f32::NEG_INFINITY.to_bits()))),
+            ("x, 2.0, +Inf (literal)", med3_body([V1, K2, LIT], Some(f32::INFINITY.to_bits()))),
+            ("s12 in {-1, -2}, x, 2.0", choice_then(243, 245, med3_body([S12, V1, K2], None))),
+        ]
+    }
+
+    /// Clamps left to the general form: a bound that may be ±0, a denormal or NaN, bounds in
+    /// no fixed order, and one constant only.
+    fn clamps_left() -> Vec<(&'static str, Vec<u32>)> {
+        vec![
+            ("x, 0, 65408", med3_body([V1, K0, LIT], Some(65408f32.to_bits()))),
+            ("x, -0.0, 1.0", med3_body([V1, LIT, K1], Some(0x8000_0000))),
+            ("x, denormal, 1.0", med3_body([V1, LIT, K1], Some(1))),
+            ("x, NaN, 1.0", med3_body([V1, LIT, K1], Some(0x7FC0_0000))),
+            ("x, sNaN, 1.0", med3_body([V1, LIT, K1], Some(0x7F80_0001))),
+            ("s12 in {-1, 4}, x, 2.0", choice_then(243, 246, med3_body([S12, V1, K2], None))),
+            ("s12 in {-1, 0}, x, 2.0", choice_then(243, 128, med3_body([S12, V1, K2], None))),
+            ("x, y, 1.0", med3_body([V1, V2, K1], None)),
+            ("x, y, -4.0", med3_body([V1, V2, KM4], None)),
+        ]
+    }
+
+    /// `body` translated with `VICTORYX_EXACT_OPT` `on`, for an AMD host or not, and the
+    /// `dx.op` calls the lowering made.
+    fn clamp_translated(body: &[u32], on: bool, amd: bool) -> (HostShader, Vec<String>) {
+        let was = lower::TEST_HOST_AMD.replace(Some(amd));
+        let r = super::super::with_exact_opt(on, || super::super::shader::recording(|| build_valu_cs(body)));
+        lower::TEST_HOST_AMD.set(was);
+        r
+    }
+
+    fn fmin_fmax(ops: &[String]) -> usize {
+        ops.iter().filter(|o| *o == "binary.f32").count()
+    }
+
+    /// With `VICTORYX_EXACT_OPT`, a console clamp to literal bounds is `FMin(hi, FMax(lo, x))`,
+    /// 2 operations on any host (no bound is ±0, so `max_min` adds no zero fixup); without
+    /// it, the general form's 5 FMin/FMax.
+    #[test]
+    fn clamps_to_literal_bounds_take_two_operations_with_exact_opt() {
+        for amd in [true, false] {
+            for (name, body) in clamps_taken() {
+                let (off, off_ops) = clamp_translated(&body, false, amd);
+                let (on, on_ops) = clamp_translated(&body, true, amd);
+                assert_eq!(fmin_fmax(&off_ops), 5, "{name} (amd {amd}), off: {off_ops:?}");
+                assert_eq!(fmin_fmax(&on_ops), 2, "{name} (amd {amd}), on: {on_ops:?}");
+                assert!(on.dxil.len() < off.dxil.len(), "{name} (amd {amd}): no smaller");
+            }
+        }
+    }
+
+    /// Negative cases: what the rewrite must not take keeps the general form, the same DXIL
+    /// with the switch on as off; and a fast-FP translation is left as it was.
+    #[test]
+    fn clamps_the_rewrite_cannot_prove_keep_the_general_form() {
+        for amd in [true, false] {
+            for (name, body) in clamps_left() {
+                let (off, off_ops) = clamp_translated(&body, false, amd);
+                let (on, on_ops) = clamp_translated(&body, true, amd);
+                assert_eq!(fmin_fmax(&on_ops), 5, "{name} (amd {amd}): {on_ops:?}");
+                assert_eq!(fmin_fmax(&off_ops), 5, "{name} (amd {amd}): {off_ops:?}");
+                assert_eq!(on.dxil, off.dxil, "{name} (amd {amd}): the DXIL changed");
+            }
+        }
+        let fast = lower::TEST_AMD_FAST_FP.replace(Some(true));
+        for (name, body) in clamps_taken() {
+            let (off, _) = clamp_translated(&body, false, true);
+            let (on, ops) = clamp_translated(&body, true, true);
+            assert_eq!(fmin_fmax(&ops), 5, "{name}, fast-FP: {ops:?}");
+            assert_eq!(on.dxil, off.dxil, "{name}, fast-FP: the DXIL changed");
+        }
+        lower::TEST_AMD_FAST_FP.set(fast);
+    }
+
+    /// VOP2 `v_max_f32` (0x10) or `v_min_f32` (0x0F) `v0, literal, v1`.
+    fn max_min_body(op: u32, literal: u32) -> Vec<u32> {
+        vec![op << 25 | 1 << 9 | 255, literal]
+    }
+
+    /// `max_min` on a host other than AMD's: a literal that is never ±0 drops the zero fixup
+    /// with the switch; a zero literal keeps it. On an AMD host there is no fixup either way.
+    #[test]
+    fn max_min_with_a_nonzero_literal_drops_the_zero_fixup_with_exact_opt() {
+        for op in [0x10, 0x0F] {
+            for (literal, drops) in [(0.5f32.to_bits(), true), (1, true), (0x7FC0_0000, true), (0, false), (0x8000_0000, false)] {
+                let body = max_min_body(op, literal);
+                let (off, _) = clamp_translated(&body, false, false);
+                let (on, _) = clamp_translated(&body, true, false);
+                assert_eq!(on.dxil.len() < off.dxil.len(), drops, "op {op:#x}, literal {literal:#x}");
+                if !drops {
+                    assert_eq!(on.dxil, off.dxil, "op {op:#x}, literal {literal:#x}");
+                }
+                let (off, _) = clamp_translated(&body, false, true);
+                let (on, _) = clamp_translated(&body, true, true);
+                assert_eq!(on.dxil, off.dxil, "AMD, op {op:#x}, literal {literal:#x}");
+            }
+        }
+    }
+
+    /// The `x` the clamp tests run: zeros, denormals, the bounds and their neighbours,
+    /// infinities, quiet and signalling NaNs of both signs and several payloads.
+    fn clamp_inputs() -> Vec<u32> {
+        let mut xs = vec![
+            0x0000_0000, 0x8000_0000, 0x0000_0001, 0x8000_0001, 0x007F_FFFF, 0x807F_FFFF,
+            0x0080_0000, 0x8080_0000, 0x7F7F_FFFF, 0xFF7F_FFFF, 0x7F80_0000, 0xFF80_0000,
+            0x7FC0_0000, 0xFFC0_0000, 0x7F80_0001, 0xFF80_0001, 0x7FBF_FFFF, 0x7FC1_2345,
+            0xFFFF_FFFF,
+        ];
+        for k in [1e-5f32, 1e-4, 0.5, 1.0, 2.0, 4.0, 7.5, 65408.0, 3.0e38] {
+            for v in [k, -k] {
+                xs.extend([v.to_bits(), v.next_up().to_bits(), v.next_down().to_bits()]);
+            }
+        }
+        xs
+    }
+
+    /// The clamps' and `max_min`'s rewrites store the same bits as the general forms, run on
+    /// WARP (a made-up program on the card is what the differential test avoids), for every
+    /// input of [`clamp_inputs`], both choices of a picked bound, and translations for an
+    /// AMD host and for another.
+    #[test]
+    fn clamps_and_max_min_store_the_same_with_exact_opt_on_warp() {
+        let mut cases = Vec::new();
+        for x in clamp_inputs() {
+            for pick in [0, 1] {
+                cases.push([x, pick, 0, 0]);
+            }
+        }
+        let mut programs: Vec<(String, Vec<u32>)> =
+            clamps_taken().into_iter().map(|(n, b)| (n.to_owned(), b)).collect();
+        for op in [0x10, 0x0F] {
+            for literal in [0.5f32.to_bits(), (-2.0f32).to_bits(), 1, 0x7FC0_0000] {
+                programs.push((format!("max/min {op:#x} literal {literal:#x}"), max_min_body(op, literal)));
+            }
+        }
+        let built: Vec<_> = programs
+            .iter()
+            .flat_map(|(name, body)| {
+                [true, false].map(|amd| {
+                    let (off, _) = clamp_translated(body, false, amd);
+                    let (on, _) = clamp_translated(body, true, amd);
+                    (format!("{name} (amd {amd})"), off, on)
+                })
+            })
+            .collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = match device(true) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("WARP: no device: {e}");
+                return;
+            }
+        };
+        for (name, off, on) in &built {
+            let a = run(&host, off, &cases, None).unwrap_or_else(|e| panic!("{name}, off: {e}"));
+            let b = run(&host, on, &cases, None).unwrap_or_else(|e| panic!("{name}, on: {e}"));
+            for ((case, a), b) in cases.iter().zip(&a).zip(&b) {
+                assert_eq!(a, b, "{name}: x = {:#010x}, pick {}: {a:#010x} off, {b:#010x} on", case[0], case[1]);
+            }
+        }
+        // And the clamp is the clamp (a NaN gives the lower bound): `x, -1.0, 1.0`.
+        let (_, _, on) = built.iter().find(|b| b.0 == "x, -1.0, 1.0 (amd true)").expect("built");
+        let got = run(&host, on, &cases, None).expect("run");
+        for (case, got) in cases.iter().zip(got) {
+            let x = f32::from_bits(case[0]);
+            if x.is_subnormal() {
+                continue;
+            }
+            let want = if x.is_nan() || x < -1.0 { (-1.0f32).to_bits() } else if x > 1.0 { 1.0f32.to_bits() } else { case[0] };
+            assert_eq!(got, want, "med3({x:e}, -1, 1) = {got:#010x}");
+        }
+    }
+
     /// MUBUF `buffer_atomic_add` (0x32) or `buffer_atomic_cmpswap` (0x31)
     /// `vdata, vaddr, s[srsrc:srsrc+3], 0 [idxen]`, returning the memory's
     /// value with `glc`.

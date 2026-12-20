@@ -6725,6 +6725,14 @@ impl<'a> Lower<'a> {
         super::shader_opt() & super::bitcode::opt::FAST_FP != 0
     }
 
+    /// Whether the float rewrites of `VICTORYX_EXACT_OPT` apply: the switch,
+    /// and never with fast-FP. A rewrite there changes what the f32 facts can
+    /// prove downstream (`Module::exact_facts` says why that matters only with
+    /// fast-FP), so fast-FP translations stay exactly as they were.
+    fn exact_float_opt(&self) -> bool {
+        super::exact_opt() && !self.fast_fp()
+    }
+
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero.
@@ -6735,11 +6743,26 @@ impl<'a> Lower<'a> {
         // (or `v_max_num_f32`/`v_min_num_f32`), which already orders -0 < +0.
         // On any host, if either operand is a non-zero float constant the two
         // operands cannot both be ±0.0, so the signed-zero fixup is a no-op.
+        //
+        // With `VICTORYX_EXACT_OPT` the constant may also be an `i32` literal
+        // bitcast to float, the form every console literal takes here, or a
+        // select or phi of such literals (`f32_choices`). Exact: the fixup's
+        // select is taken only where the two operands' bits, ORed, have no
+        // magnitude bit, and an operand whose every possible bit pattern has
+        // one (a NaN or a denormal too: these are integer tests, nothing
+        // flushes) never lets that happen, so the result is `r` for every input.
+        let exact = self.exact_float_opt();
         let nonzero = |v: V| {
-            self.s
-                .m
-                .float_bits(v)
-                .is_some_and(|bits| (bits & 0x7FFF_FFFF) != 0)
+            if exact {
+                self.s.m.f32_choices(v).is_some_and(|ks| {
+                    ks.iter().all(|k| (k.to_bits() & 0x7FFF_FFFF) != 0)
+                })
+            } else {
+                self.s
+                    .m
+                    .float_bits(v)
+                    .is_some_and(|bits| (bits & 0x7FFF_FFFF) != 0)
+            }
         };
         if self.fast_fp() || host_is_amd() || nonzero(a) || nonzero(b) {
             return r;
@@ -7218,6 +7241,66 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(c, pred::IUGT, abs, inf)
     }
 
+    /// `(x, lo, hi)` where two of `med3`'s operands are bounds `lo <= hi`
+    /// whose every possible value is a normal or infinite constant
+    /// (`f32_choices`: a literal, which the lowering always gives as a bitcast
+    /// `i32`, or a select or phi of literals), every value of `lo` at most
+    /// every value of `hi`; the pairs are tried in `med3`'s order.
+    ///
+    /// Why: the console clamps with `v_med3_f32 x, K1, K2`, and the general
+    /// form `med3` emits for it is 8 operations (5 FMin/FMax, the NaN test of
+    /// `x`, a select) where `FMin(hi, FMax(lo, x))` is 2, which the AMD driver
+    /// can make one `v_med3`. `med3`'s own constant test sees only float
+    /// constants, which the lowering never makes, so it never fired.
+    ///
+    /// Exact (`VICTORYX_EXACT_OPT`), bit for bit with the general form for
+    /// every `x` and every choice of the bounds in a lane:
+    /// - `x` a NaN of any payload: the general form takes `least`, the FMin of
+    ///   the three, which skips the NaN: `lo`. `FMax(lo, NaN)` is `lo`, and
+    ///   `FMin(hi, lo)` is `lo`. Both give `lo`'s bits; no NaN comes out.
+    /// - Any other `x` (±Inf too): both are the median, one of the three
+    ///   operands. Where two of them have equal values they have the same
+    ///   bits, unless both are zeros. No bound is ±0, so no FMin/FMax of either
+    ///   form ever compares two zeros, and the host's choice between ±0 (the
+    ///   reason `max_min` exists, and the `v_med3_num` ordering the AMD driver
+    ///   may pick) is never asked. `x` = ±0 comes out as itself in both forms.
+    /// - A denormal `x`: no bound is a denormal, so it orders against the
+    ///   bounds the same flushed or not, and where it is the result, both
+    ///   forms give it through FMin/FMax, flushed or kept by the same rule.
+    /// - Everything is per lane: no cross-lane read, so helper lanes and
+    ///   partial waves are alike.
+    ///
+    /// Left to the general form: a bound that may be ±0 (the RGB9E5 clamps to
+    /// [0, 65408]) or a denormal or a NaN, and bounds in no fixed order. No
+    /// `Saturate` shortcut here: it needs a +0 bound.
+    fn literal_clamp(&self, a: V, b: V, third: V) -> Option<(V, V, V)> {
+        let bound = |v: V| {
+            self.s
+                .m
+                .f32_choices(v)
+                .filter(|ks| ks.iter().all(|k| k.is_normal() || k.is_infinite()))
+        };
+        let (ka, kb, kc) = (bound(a), bound(b), bound(third));
+        let top = |ks: &[f32]| ks.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let bottom = |ks: &[f32]| ks.iter().copied().fold(f32::INFINITY, f32::min);
+        for (x, (v1, k1), (v2, k2)) in [
+            (third, (a, &ka), (b, &kb)),
+            (b, (a, &ka), (third, &kc)),
+            (a, (b, &kb), (third, &kc)),
+        ] {
+            let (Some(k1), Some(k2)) = (k1, k2) else {
+                continue;
+            };
+            if top(k1) <= bottom(k2) {
+                return Some((x, v1, v2));
+            }
+            if top(k2) <= bottom(k1) {
+                return Some((x, v2, v1));
+            }
+        }
+        None
+    }
+
     /// The median of three. With a NaN among them the hardware gives the
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
@@ -7254,6 +7337,13 @@ impl<'a> Lower<'a> {
             if lo_b == 0x0000_0000 && hi_b == 0x3F80_0000 {
                 return self.unary(7, x);
             }
+            let t = self.max_min(true, lo_v, x);
+            return self.max_min(false, hi_v, t);
+        }
+        if self.exact_float_opt()
+            && let Some((x, lo_v, hi_v)) = self.literal_clamp(a, b, third)
+        {
+            // Bounds never ±0, so `max_min` adds no zero fixup on any host.
             let t = self.max_min(true, lo_v, x);
             return self.max_min(false, hi_v, t);
         }
