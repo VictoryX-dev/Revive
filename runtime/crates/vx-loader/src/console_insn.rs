@@ -24,6 +24,9 @@
 //! Windows interface; the rest is compiled for Windows only.
 
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
+
+#[cfg(windows)]
+mod insertq_thunk;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 #[cfg(windows)]
@@ -525,6 +528,7 @@ static DECODE_CACHE_ENABLED: AtomicBool = AtomicBool::new(true);
 pub(crate) fn configure_decode_cache() {
     let enabled = std::env::var_os("VICTORYX_INSN_CACHE").is_none_or(|value| value != "0");
     DECODE_CACHE_ENABLED.store(enabled, Relaxed);
+    insertq_thunk::configure();
 }
 
 /// Exceptions handled (diagnostics).
@@ -554,6 +558,13 @@ static REPLACING: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     let rip = ctx.Rip;
+    // A site being replaced with a call to an SSE2 thunk (`insertq_thunk`)
+    // may still fault on a thread that saw the old instruction before the
+    // patch: if the `E8` call is already in place, resume at it.
+    // SAFETY: `rip` is the faulting instruction's address, readable by the CPU.
+    if unsafe { std::ptr::read_volatile(rip as *const u8) } == 0xE8 && insertq_thunk::resumes(rip) {
+        return -1;
+    }
     let mut bytes = [0u8; WINDOW];
     let room = (PAGE - (rip & (PAGE - 1))).min(WINDOW as u64) as usize;
     // SAFETY: `room` bytes from `Rip` stay inside its page, which the
@@ -694,7 +705,13 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let Some(&s) = xmm.get(src) else { return false };
             let (len, index) = match field {
-                Field::Immediate { len, index } => (len, index),
+                Field::Immediate { len, index } => {
+                    // Patch immediate-form `insertq` to a native SSE2 thunk so
+                    // future executions skip the exception handler entirely.
+                    // SAFETY: `ctx.Rip..next` is the faulting instruction.
+                    unsafe { insertq_thunk::patch(ctx.Rip, next, dst, src, len, index) };
+                    (len, index)
+                }
                 Field::Register(_) => field_of(s.High as u64),
             };
             let Some(d) = xmm.get_mut(dst) else {
