@@ -41,7 +41,7 @@
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -452,8 +452,9 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    // For [`RESET_GRACE`] after a frame reset other than the first (the
-    // upscaler or its quality changed mid-game) the line is the target, by
+    // With VICTORYX_PLACE_AT_RESET=1, for [`RESET_GRACE`] after a frame
+    // reset other than the first (the upscaler or its quality changed
+    // mid-game; [`frame_reset`]) the line is the target, by
     // the use at the reset: the title makes its render-size set again while
     // the old one is still being released, so the use is past the budget
     // for seconds. Without this every copy made then went to PC memory and
@@ -533,50 +534,98 @@ fn parse_place_percent(value: Option<&std::ffi::OsStr>) -> Option<u64> {
 const RESET_GRACE: Duration = Duration::from_secs(20);
 /// The title's frame resets so far; the first is the start's.
 static RESETS: AtomicU64 = AtomicU64::new(0);
-/// When the last frame reset past the first was, and the use then.
-static GRACE: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+/// When the grace of the last frame reset past the first ends, in
+/// `crate::host::now_ms`; 0 when there is none, or once it has ended. Plain
+/// atomics, not a lock: [`may_place`] asks for every copy placed, for the
+/// rest of the run, so outside a grace it must cost one load.
+static GRACE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// The use at that reset. Stored before [`GRACE_UNTIL_MS`] (release) and
+/// read after it (acquire), so a reader that sees the end sees this use.
+static GRACE_USED: AtomicU64 = AtomicU64::new(0);
 /// The bytes [`may_place`] allowed since the last frame reset, in its grace.
 static PLACED_SINCE_RESET: AtomicU64 = AtomicU64::new(0);
 
-/// The title's frame reset (`crate::dlss::resetting`). The first is the
-/// start's and changes nothing. After a later one, copies are placed up to
-/// the target by the use before it for [`RESET_GRACE`] ([`may_place`]), and
-/// then by the usual limit again. On unless `VICTORYX_PLACE_AT_RESET=0` (or
-/// `off`). Ported from MrEikka/jaxe 22318a8 (GPL-3.0-or-later).
+/// The title's frame reset (`crate::dlss::resetting`). The first is taken
+/// for the start's and changes nothing. With `VICTORYX_PLACE_AT_RESET=1`
+/// ([`place_at_reset`]), after a later one copies are placed up to the
+/// target by the use before it for [`RESET_GRACE`] ([`may_place`]), and
+/// then by the usual limit again. Every reset is logged with its frame,
+/// switch on or off: whether the title resets more than once before the
+/// world is up decides whether this may become the default. Ported from
+/// MrEikka/jaxe 22318a8 (GPL-3.0-or-later).
 pub(crate) fn frame_reset() {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let n = RESETS.fetch_add(1, Relaxed) + 1;
-    if n < 2 {
+    let on = place_at_reset();
+    let figures = figures();
+    if n < 2 || !on {
+        tracing::info!(
+            "card memory: frame reset {n} at frame {}, use {} MB{}",
+            crate::frame::current(),
+            figures.map_or(0, |f| f.used >> 20),
+            if n < 2 { " (taken for the start's)" } else { "" }
+        );
         return;
     }
-    if !crate::perf_flags::env_bool(&ON, "VICTORYX_PLACE_AT_RESET", "copies placed by the use before a frame reset") {
-        return;
-    }
-    let Some(f) = figures() else { return };
+    let Some(f) = figures else { return };
     PLACED_SINCE_RESET.store(0, Relaxed);
-    *GRACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), f.used));
+    GRACE_USED.store(f.used, Relaxed);
+    // Never 0 (that is "none"): now_ms() counts from its first call.
+    GRACE_UNTIL_MS.store(crate::host::now_ms() + RESET_GRACE.as_millis() as u64, Release);
     tracing::info!(
-        "card memory: frame reset {n} at a use of {} MB of a target of {} MB: for {} s copies of title memory are \
-         placed on the card up to the target",
+        "card memory: frame reset {n} at frame {}, use {} MB of a target of {} MB: for {} s copies of title memory \
+         are placed on the card up to the target (VICTORYX_PLACE_AT_RESET)",
+        crate::frame::current(),
         f.used >> 20,
         f.target() >> 20,
         RESET_GRACE.as_secs()
     );
 }
 
-/// The use at the last frame reset, while within [`RESET_GRACE`] of it.
-/// Before a second reset (every run that changes no setting) no lock is
-/// taken.
-fn after_reset() -> Option<u64> {
-    if RESETS.load(Relaxed) < 2 {
-        return None;
-    }
-    in_grace(*GRACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner), Instant::now())
+/// `VICTORYX_PLACE_AT_RESET`: `1` (also `on`/`true`/`yes`) turns the
+/// placement after a frame reset on; unset or anything else, off. Off by
+/// default because the first reset is only taken for the start's: if the
+/// title also resets on its way from the menu into the world, the grace
+/// would place copies up to the target by the menu's low use during the
+/// world load, and the textures and targets made after could push the card
+/// past its budget (a stall of many frames). Not yet checked on this title.
+/// Read once, logged once.
+fn place_at_reset() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_place_at_reset(std::env::var_os("VICTORYX_PLACE_AT_RESET").as_deref());
+        tracing::info!(on, "card memory: copies placed by the use before a frame reset (VICTORYX_PLACE_AT_RESET)");
+        on
+    })
 }
 
-/// The use at the reset of `grace` if `now` is within [`RESET_GRACE`] of it.
-fn in_grace(grace: Option<(Instant, u64)>, now: Instant) -> Option<u64> {
-    grace.and_then(|(at, used)| (now.saturating_duration_since(at) < RESET_GRACE).then_some(used))
+/// Whether a `VICTORYX_PLACE_AT_RESET` value turns the switch on: `1`,
+/// `on`, `true` or `yes`, case and surrounding whitespace ignored.
+fn parse_place_at_reset(value: Option<&std::ffi::OsStr>) -> bool {
+    value.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| {
+        ["1", "on", "true", "yes"].iter().any(|word| v.eq_ignore_ascii_case(word))
+    })
+}
+
+/// The use at the last frame reset, while within [`RESET_GRACE`] of it.
+/// Outside a grace (before a second reset, and again once it has ended) one
+/// atomic load and no clock read: the first call past the end clears
+/// [`GRACE_UNTIL_MS`], so later ones stop at the load.
+fn after_reset() -> Option<u64> {
+    let until = GRACE_UNTIL_MS.load(Acquire);
+    if until == 0 {
+        return None;
+    }
+    if in_grace(until, crate::host::now_ms()) {
+        return Some(GRACE_USED.load(Relaxed));
+    }
+    // Only this grace's end: a reset in between has stored a later one.
+    let _ = GRACE_UNTIL_MS.compare_exchange(until, 0, Relaxed, Relaxed);
+    None
+}
+
+/// Whether `now_ms` is before the grace's end `until_ms` (0: no grace).
+fn in_grace(until_ms: u64, now_ms: u64) -> bool {
+    now_ms < until_ms
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -976,11 +1025,11 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 mod tests {
     use super::{
         BudgetWindow, CARD_OVER_MOST, COPY_PACK_UNDER, Figures, LOWER_FRAMES, MOST_PRESSURE, Pressure, RAISE_FRAMES,
-        RESET_GRACE, Sample, format_host_memory, host_memory_mb, in_grace, packs_on, parse_place_percent, place_limit,
+        RESET_GRACE, Sample, format_host_memory, host_memory_mb, in_grace, packs_on, parse_place_at_reset,
+        parse_place_percent, place_limit,
         reserve_for, reserve_placement, share_decision, shares_by_need, uma_budget_cap, uma_figures,
     };
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    use std::time::{Duration, Instant};
 
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;
@@ -1192,13 +1241,28 @@ mod tests {
 
     #[test]
     fn the_grace_after_a_frame_reset_ends_after_twenty_seconds() {
-        let at = Instant::now();
-        assert_eq!(in_grace(None, at), None);
-        assert_eq!(in_grace(Some((at, 7 * GB)), at), Some(7 * GB));
-        assert_eq!(in_grace(Some((at, 7 * GB)), at + RESET_GRACE - Duration::from_millis(1)), Some(7 * GB));
-        assert_eq!(in_grace(Some((at, 7 * GB)), at + RESET_GRACE), None);
+        let at = 5_000;
+        let until = at + RESET_GRACE.as_millis() as u64;
+        // 0 is no grace, whatever the clock
+        assert!(!in_grace(0, 0));
+        assert!(!in_grace(0, at));
+        assert!(in_grace(until, at));
+        assert!(in_grace(until, until - 1));
+        assert!(!in_grace(until, until));
         // a clock read before the reset is still in it
-        assert_eq!(in_grace(Some((at + Duration::from_secs(1), GB)), at), Some(GB));
+        assert!(in_grace(until, at - 1_000));
+    }
+
+    #[test]
+    fn the_placement_after_a_reset_is_off_unless_asked() {
+        use std::ffi::OsStr;
+        assert!(!parse_place_at_reset(None));
+        for off in ["", " ", "0", "off", "false", "no", "2", "maybe"] {
+            assert!(!parse_place_at_reset(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "Yes"] {
+            assert!(parse_place_at_reset(Some(OsStr::new(on))), "{on:?}");
+        }
     }
 
     #[test]

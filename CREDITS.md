@@ -293,6 +293,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - A title list's waits recorded again and its fills on the card in one list of ours ahead of
     it, as a switch (`VICTORYX_MERGE_PRELUDES`) (94e8ede `record_prelude`, its standalone part;
     not its appending to title lists or its barrier folding).
+  - A pixel program's difference of two quad reads that is a fine derivative lowered as that
+    derivative, the fine patterns only, as a switch (`VICTORYX_QUAD_DERIVS`) (250f2de,
+    `fold_quad_derivatives`).
 
 ## Fixes from larp-more-better
 
