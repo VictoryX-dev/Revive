@@ -278,3 +278,180 @@ pub(crate) fn module() -> HleModule {
         ],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::ptr::{null, null_mut};
+
+    static METHODS: Methods<1> = Methods([missing::<0> as *const ()]);
+
+    #[test]
+    fn guid_display_is_lowercase_dashed() {
+        let g = Guid::new(
+            0xdfcd_4649,
+            0x4ff8,
+            0x4043,
+            [0xba, 0x07, 0x35, 0xd6, 0x07, 0xdf, 0x98, 0xb0],
+        );
+        assert_eq!(g.to_string(), "dfcd4649-4ff8-4043-ba07-35d607df98b0");
+        assert_eq!(
+            Guid::new(0xAABB_CCDD, 0x0012, 0x3456, [0, 1, 2, 3, 4, 5, 6, 7]).to_string(),
+            "aabbccdd-0012-3456-0001-020304050607"
+        );
+    }
+
+    #[test]
+    fn put_writes_a_value_and_rejects_a_null_out() {
+        assert_eq!(put(null_mut::<u32>(), 5), xasync::E_INVALIDARG);
+        let mut value = 0u32;
+        assert_eq!(put(&mut value, 0x1234_5678), S_OK);
+        assert_eq!(value, 0x1234_5678);
+        let mut pair = (0i32, 0i32);
+        assert_eq!(put(&mut pair, (-1, 2)), S_OK);
+        assert_eq!(pair, (-1, 2));
+    }
+
+    #[test]
+    fn put_string_copies_nul_terminated_bytes_without_touching_the_tail() {
+        let mut buffer = [0xAAu8; 8];
+        let mut used = 99usize;
+        assert_eq!(
+            put_string("hi", buffer.len(), buffer.as_mut_ptr(), &mut used),
+            S_OK
+        );
+        assert_eq!(used, 3);
+        assert_eq!(&buffer, b"hi\0\xAA\xAA\xAA\xAA\xAA");
+
+        let mut exact = [0x55u8; 3];
+        let mut used = 0usize;
+        assert_eq!(put_string("hi", 3, exact.as_mut_ptr(), &mut used), S_OK);
+        assert_eq!(&exact, b"hi\0");
+        assert_eq!(used, 3);
+
+        let mut too_small = [0x77u8; 2];
+        let mut used = 42usize;
+        assert_eq!(
+            put_string("hi", 2, too_small.as_mut_ptr(), &mut used),
+            xasync::E_NOT_SUFFICIENT_BUFFER
+        );
+        assert_eq!(too_small, [0x77u8; 2]);
+        assert_eq!(used, 42);
+        assert_eq!(
+            put_string("hi", 8, null_mut(), &mut used),
+            xasync::E_NOT_SUFFICIENT_BUFFER
+        );
+        assert_eq!(used, 42);
+        assert_eq!(
+            put_string("", 0, buffer.as_mut_ptr(), &mut used),
+            xasync::E_NOT_SUFFICIENT_BUFFER
+        );
+        let mut empty = [0xFFu8; 2];
+        assert_eq!(put_string("", 1, empty.as_mut_ptr(), null_mut()), S_OK);
+        assert_eq!(empty, [0, 0xFF]);
+
+        let mut utf8 = [0u8; 4];
+        let mut used = 0usize;
+        assert_eq!(put_string("é", 4, utf8.as_mut_ptr(), &mut used), S_OK);
+        assert_eq!(&utf8[..3], b"\xC3\xA9\0");
+        assert_eq!(used, 3);
+        assert_eq!(utf8[3], 0);
+    }
+
+    #[test]
+    fn text_reads_nul_terminated_strings_lossily() {
+        assert_eq!(text(null()), None);
+        let ascii = CString::new("hello").unwrap();
+        assert_eq!(text(ascii.as_ptr()), Some("hello".to_owned()));
+        let empty = CString::new("").unwrap();
+        assert_eq!(text(empty.as_ptr()), Some(String::new()));
+        let bad = [b'a', 0xFF, b'b', 0];
+        assert_eq!(text(bad.as_ptr().cast()), Some("a\u{FFFD}b".to_owned()));
+    }
+
+    #[test]
+    fn token_is_positive_and_increasing_and_add_ref_is_one() {
+        let a = token();
+        let b = token();
+        let c = token();
+        assert!(a > 0);
+        assert!(a < b && b < c);
+        let object = Object::new("test", &METHODS);
+        assert_eq!(add_ref(&object), 1);
+        assert_eq!(add_ref(&object), 1);
+    }
+
+    #[test]
+    fn query_api_impl_returns_registered_objects_and_refuses_the_rest() {
+        assert_eq!(QueryApiImpl(null(), null(), &mut null_mut()), NOT_SUPPORTED);
+        assert_eq!(
+            QueryApiImpl(&PROVIDER, null(), &mut null_mut()),
+            NOT_SUPPORTED
+        );
+        let mut out: *mut c_void = null_mut();
+        for area in AREAS {
+            for &(provider, iid, expected) in *area {
+                assert_eq!(QueryApiImpl(&provider, &iid, &mut out), S_OK);
+                assert_eq!(out, (expected as *const Object).cast_mut().cast());
+                assert_eq!(QueryApiImpl(&provider, &iid, null_mut()), NOT_SUPPORTED);
+            }
+        }
+        let unknown = Guid::new(1, 2, 3, [4; 8]);
+        let mut sentinel = 0x1234usize as *mut c_void;
+        assert_eq!(
+            QueryApiImpl(&unknown, &unknown, &mut sentinel),
+            NOT_SUPPORTED
+        );
+        assert_eq!(sentinel, 0x1234usize as *mut c_void);
+        assert_eq!(
+            QueryApiImpl(&unknown, &unknown, &mut sentinel),
+            NOT_SUPPORTED
+        );
+        assert_eq!(sentinel, 0x1234usize as *mut c_void);
+        assert_eq!(
+            QueryApiImpl(&PROVIDER, &unknown, &mut sentinel),
+            NOT_SUPPORTED
+        );
+        assert_eq!(
+            QueryApiImpl(&unknown, &PROVIDER, &mut sentinel),
+            NOT_SUPPORTED
+        );
+    }
+
+    #[test]
+    fn module_declares_its_exports_and_error_reporting_accepts_null() {
+        let module = module();
+        assert_eq!(module.name, "xgameruntime");
+        assert_eq!(module.dlls, &["xgameruntime.dll"]);
+        let names: Vec<_> = module.exports.iter().map(|e| e.name).collect();
+        assert_eq!(
+            names,
+            [
+                "XGameRuntimeInitialize",
+                "XGameRuntimeUninitialize",
+                "InitializeApiImpl",
+                "InitializeApiImplEx",
+                "InitializeApiImplEx2",
+                "UninitializeApiImpl",
+                "QueryApiImpl",
+                "XErrorReport",
+            ]
+        );
+        assert!(module.exports.iter().all(|e| e.address != 0));
+        assert_eq!(
+            module.exports[0].address,
+            XGameRuntimeInitialize as *const () as usize
+        );
+        assert_eq!(
+            module.exports[6].address,
+            QueryApiImpl as *const () as usize
+        );
+        XErrorReport(0, null());
+        let message = CString::new("boom").unwrap();
+        XErrorReport(E_FAIL_TEST, message.as_ptr());
+    }
+
+    const E_FAIL_TEST: HRESULT = 0x8000_4005u32 as i32;
+    const PROVIDER: Guid = Guid::new(0, 0, 0, [0; 8]);
+}
