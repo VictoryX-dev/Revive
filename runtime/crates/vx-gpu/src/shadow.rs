@@ -6003,6 +6003,19 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             (key, Seen::of(entry), plan)
         };
         let bytes = seen.end - key.0;
+        // With `VICTORYX_ONE_MAKER`, one thread at a time makes the copy of
+        // a buffer as read ([`MakerTurn`]); one that waited for another's
+        // asks again and finds it stored. The turn is held until the copy
+        // is stored or let go (the end of this pass of the loop). The fed
+        // heap has a maker's lock of its own ([`fed_for`]).
+        let _turn = match plan {
+            Plan::Fed(..) => None,
+            _ if !one_maker() => None,
+            _ => match MakerTurn::take((key.0, seen.end, seen.object.as_ref().map_or(0, |o| Arc::as_ptr(o) as usize))) {
+                Turn::Mine(turn) => turn,
+                Turn::Waited => continue 'ask,
+            },
+        };
         // Made with no lock held.
         let copy = match plan {
             Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
@@ -6130,22 +6143,112 @@ fn lost(copy: Arc<Shadow>) {
     drop(copy);
 }
 
+/// batch B5: whether one thread at a time makes the copy of a title
+/// buffer (`VICTORYX_ONE_MAKER=1`). Off, as before: threads that meet a new
+/// buffer at once each make a copy and all but the first are let go
+/// ([`LOST`]). Ported from `larp-more-better/larp-more-better` `2f3d9c9`
+/// (`LARP_ONE_MAKER`, GPL-3.0-or-later).
+fn one_maker() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on("VICTORYX_ONE_MAKER");
+        if on {
+            tracing::info!("host copies: one thread at a time makes a title buffer's copy (VICTORYX_ONE_MAKER)");
+        }
+        on
+    })
+}
+
+/// A title buffer as [`lookup`] read it: its start, end, and buffer
+/// object (its address; 0 for none).
+type Making = (u64, u64, usize);
+
+/// The buffers whose copies are being made now, by one thread each
+/// ([`MakerTurn`]); a few at most, one per making thread.
+static MAKING: Mutex<Vec<Making>> = Mutex::new(Vec::new());
+/// Woken when a turn ends.
+static MADE_ONE: Condvar = Condvar::new();
+/// How long a thread waits for another's copy before it makes its own, as
+/// without the switch: a maker that waits on something the waiter holds
+/// is not waited for longer than this.
+const MAKER_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+/// Since the last [`makers_line`]: asks that waited for another thread's
+/// copy and asked again, and those that waited [`MAKER_WAIT`] in vain.
+static MAKER_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+thread_local! {
+    /// Whether this thread holds a turn: a copy made inside the making of
+    /// another (none is now, but a wait there could never end) takes none.
+    static HOLDS_TURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A thread's turn to make a buffer's copy ([`one_maker`]): let go when
+/// dropped, which wakes the threads waiting for it.
+struct MakerTurn(Making);
+
+/// What [`MakerTurn::take`] gives.
+enum Turn {
+    /// This thread makes the copy: under its turn, or with none where it
+    /// holds one already or waited in vain.
+    Mine(Option<MakerTurn>),
+    /// Another thread's turn for the buffer ended: ask again.
+    Waited,
+}
+
+impl MakerTurn {
+    fn take(making: Making) -> Turn {
+        if HOLDS_TURN.try_with(std::cell::Cell::get).unwrap_or(true) {
+            return Turn::Mine(None);
+        }
+        let mut list = MAKING.lock();
+        if !list.contains(&making) {
+            list.push(making);
+            drop(list);
+            let _ = HOLDS_TURN.try_with(|h| h.set(true));
+            return Turn::Mine(Some(MakerTurn(making)));
+        }
+        let until = std::time::Instant::now() + MAKER_WAIT;
+        while list.contains(&making) {
+            if MADE_ONE.wait_until(&mut list, until).timed_out() && list.contains(&making) {
+                MAKER_WAITS[1].fetch_add(1, Ordering::Relaxed);
+                return Turn::Mine(None);
+            }
+        }
+        MAKER_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        Turn::Waited
+    }
+}
+
+impl Drop for MakerTurn {
+    fn drop(&mut self) {
+        let mut list = MAKING.lock();
+        if let Some(at) = list.iter().position(|m| *m == self.0) {
+            list.swap_remove(at);
+        }
+        drop(list);
+        let _ = HOLDS_TURN.try_with(|h| h.set(false));
+        MADE_ONE.notify_all();
+    }
+}
+
 /// batch B5: the release line of title buffers' copies made per frame: copies
-/// made twice and let go ([`LOST`]); copies committed because their slabs'
-/// bound refused another heap (`crate::ownedslab`); and the bytes
-/// [`card_for`] left in the PC's memory, by reason.
+/// made twice and let go ([`LOST`]); with `VICTORYX_ONE_MAKER`, asks that
+/// waited for another thread's copy (and in vain); copies committed because
+/// their slabs' bound refused another heap (`crate::ownedslab`); and the
+/// bytes [`card_for`] left in the PC's memory, by reason.
 pub(crate) fn makers_line(frames: f64) {
     let per = |c: &AtomicU64| c.swap(0, Ordering::Relaxed) as f64 / frames;
     let lost = per(&LOST);
+    let [waited, waited_out] = MAKER_WAITS.each_ref().map(per);
     let owned_refused = crate::ownedslab::refusals() as f64 / frames;
     let [most, budget, ram] = CARD_REFUSED.each_ref().map(|c| per(c) / (1 << 20) as f64);
-    if [lost, owned_refused, most, budget, ram].iter().all(|&v| v == 0.0) {
+    if [lost, waited, waited_out, owned_refused, most, budget, ram].iter().all(|&v| v == 0.0) {
         return;
     }
     tracing::debug!(
-        "title buffers' copies per frame: {lost:.2} made twice and let go; committed past the slabs' bound \
-         {owned_refused:.2}; left in the PC's memory {most:.2} MB by the card copies' cap, {budget:.2} MB by the card \
-         budget, {ram:.2} MB below the RAM floor"
+        "title buffers' copies per frame: {lost:.2} made twice and let go, {waited:.2} asks waited for another thread's \
+         ({waited_out:.2} in vain); committed past the slabs' bound {owned_refused:.2}; left in the PC's memory \
+         {most:.2} MB by the card copies' cap, {budget:.2} MB by the card budget, {ram:.2} MB below the RAM floor"
     );
 }
 
@@ -7272,5 +7375,60 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+#[cfg(test)]
+mod maker_turn_tests {
+    use super::{MAKER_WAIT, MakerTurn, Turn};
+    use std::time::{Duration, Instant};
+
+    fn mine(turn: Turn) -> Option<MakerTurn> {
+        match turn {
+            Turn::Mine(turn) => turn,
+            Turn::Waited => panic!("waited with no other maker"),
+        }
+    }
+
+    /// The first thread makes; a second that meets the same buffer waits
+    /// for it and asks again, and the buffer is free once the turn ends.
+    #[test]
+    fn a_second_maker_waits_for_the_first_and_asks_again() {
+        let key = (0x7100_0000, 0x7101_0000, 0);
+        let turn = mine(MakerTurn::take(key)).expect("the first maker holds a turn");
+        let waiter = std::thread::spawn(move || matches!(MakerTurn::take(key), Turn::Waited));
+        std::thread::sleep(Duration::from_millis(20));
+        drop(turn);
+        assert!(waiter.join().unwrap());
+        assert!(mine(MakerTurn::take(key)).is_some());
+    }
+
+    /// A thread that holds a turn takes none inside it, for any buffer, so
+    /// it never waits for itself; another buffer is not held up.
+    #[test]
+    fn a_thread_holding_a_turn_takes_none_inside_it() {
+        let outer = mine(MakerTurn::take((0x7200_0000, 0x7201_0000, 0))).expect("a turn");
+        assert!(mine(MakerTurn::take((0x7200_0000, 0x7201_0000, 0))).is_none());
+        assert!(mine(MakerTurn::take((0x7300_0000, 0x7301_0000, 0))).is_none());
+        drop(outer);
+        let other = std::thread::spawn(|| mine(MakerTurn::take((0x7300_0000, 0x7301_0000, 0))).is_some());
+        assert!(other.join().unwrap());
+    }
+
+    /// A maker that never ends its turn is waited for [`MAKER_WAIT`] at
+    /// most; the waiter then makes its own copy without a turn.
+    #[test]
+    fn a_stuck_maker_is_waited_for_a_bounded_time() {
+        let key = (0x7400_0000, 0x7401_0000, 0x1234);
+        let turn = mine(MakerTurn::take(key)).expect("a turn");
+        let started = Instant::now();
+        let waiter = std::thread::spawn(move || matches!(MakerTurn::take(key), Turn::Mine(None)));
+        assert!(waiter.join().unwrap());
+        let took = started.elapsed();
+        assert!(took >= MAKER_WAIT && took < MAKER_WAIT * 10, "{took:?}");
+        drop(turn);
+        // Another object at the same range is another buffer.
+        let other = std::thread::spawn(move || mine(MakerTurn::take((key.0, key.1, 0x5678))).is_some());
+        assert!(other.join().unwrap());
     }
 }

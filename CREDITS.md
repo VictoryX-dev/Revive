@@ -197,6 +197,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Where the vehicles' two-layer buffer pool's allocate and free lie in the title, from
     `vehfree.rs`'s account of a title job spinning 22 s in the free-list walk: named in the
     stall observer's title-thread samples and in crash reports (`vx-loader` `title_sample`).
+  - One thread at a time makes the host copy of a title buffer, the others waiting for it, as a
+    switch (`VICTORYX_ONE_MAKER`), from its `LARP_ONE_MAKER`.
 
 ## Pipeline workers from VIctory Bogdy
 

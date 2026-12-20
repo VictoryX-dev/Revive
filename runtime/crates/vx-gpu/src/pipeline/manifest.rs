@@ -226,6 +226,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_HEAP_GROW_ONE",
     "VICTORYX_HEAP_HOLD_S",
     "VICTORYX_LOOSE_UNLOCKED_MAKE",
+    "VICTORYX_ONE_MAKER",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
