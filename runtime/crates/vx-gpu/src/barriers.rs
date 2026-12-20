@@ -2078,13 +2078,23 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         let has_side_commands =
             !read.twins.is_empty() || !read.twin_waits.is_empty() || !read.zeroed.is_empty() || !read.copied.is_empty();
         if has_side_commands {
-            list.flush_pending_barriers();
+            // Barriers only: a twin copy recorded behind the queued ones
+            // still has only barriers behind it (`HostList::twin_out`).
+            list.flush_title_barriers();
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
+        // A discard, or a texture taken out of the undefined layout (the
+        // alias pool's zeros, a texture sharing memory taken into use),
+        // may change what a texture holds without a command: no twin copy
+        // recorded ahead of this call is taken as still holding
+        // (`VICTORYX_TWIN_TRIM`). The copies back above went first.
+        if read.textures.iter().any(|t| t.flags != 0 || t.layout.contains(&LAYOUT_UNDEFINED)) {
+            list.twin_repeat_clear();
+        }
         if !read.twin_waits.is_empty() {
-            list.mark_work();
+            list.mark_barrier_work();
             for twin in &read.twin_waits {
                 list.holds_twin(twin);
             }
@@ -2093,7 +2103,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 crate::host::uav_barriers_for(
                     &list.list,
                     read.twin_waits.iter().flat_map(|twin| {
-                        std::iter::once(&twin.colour.texture).chain(twin.plane.iter().map(|plane| &plane.texture))
+                        std::iter::once(&twin.colour.texture).chain(twin.plane().map(|plane| &plane.texture))
                     }),
                 );
             }
@@ -2109,13 +2119,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 // list holds nothing else (`VICTORYX_FOLD_PRELUDES`).
                 list.note_barriers(&read.kept, &read.textures);
                 list.queue_barriers(&read.kept, &read.textures);
+            } else if read.zeroed.is_empty() && read.copied.is_empty() {
+                // Barriers only (`HostList::mark_barrier_work`).
+                list.mark_barrier_work();
+                record(&list.list7, &read.kept, &read.textures);
             } else {
                 list.mark_work();
-                if read.zeroed.is_empty() && read.copied.is_empty() {
-                    record(&list.list7, &read.kept, &read.textures);
-                } else {
-                    zero_textures(list, read);
-                }
+                zero_textures(list, read);
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);

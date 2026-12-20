@@ -403,6 +403,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // Where stdout and stderr go (the app's `pipe_relay`); read before
     // anything else, reaches no pipeline description.
     "VICTORYX_PIPE_RELAY",
+    // Depth twins (`crate::resource::twin_trim`): read at texture making and
+    // record time; no pipeline description sees it.
+    "VICTORYX_TWIN_TRIM",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
