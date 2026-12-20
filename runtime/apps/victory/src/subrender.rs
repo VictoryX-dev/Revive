@@ -1022,6 +1022,41 @@ mod tests {
             assert_eq!(unsafe { vx_test_site_5120(a, b) }, a.wrapping_mul(3) ^ b);
         }
     }
+
+    #[test]
+    fn part_c_waits_past_marker_46_unless_told_otherwise() {
+        for unset_or_unknown in [None, Some(""), Some(" "), Some("sometimes")] {
+            assert_eq!(parse_three_way_sync(unset_or_unknown), ThreeWaySync::Past46);
+        }
+        let words = [
+            ("past46", ThreeWaySync::Past46),
+            (" 46 ", ThreeWaySync::Past46),
+            ("PAST47", ThreeWaySync::Past47),
+            ("47", ThreeWaySync::Past47),
+            ("full", ThreeWaySync::Full),
+            ("All", ThreeWaySync::Full),
+            ("none", ThreeWaySync::None),
+            ("0", ThreeWaySync::None),
+            ("OFF", ThreeWaySync::None),
+        ];
+        for (word, mode) in words {
+            assert_eq!(parse_three_way_sync(Some(word)), mode, "{word:?}");
+        }
+    }
+
+    #[test]
+    fn a_part_c_that_would_not_wait_is_never_split_off() {
+        for word in ["none", "0", " off "] {
+            assert!(!allow_three_way(parse_three_way_sync(Some(word)), None), "{word:?}");
+        }
+        for mode in [ThreeWaySync::Past46, ThreeWaySync::Past47, ThreeWaySync::Full] {
+            assert!(allow_three_way(mode, None));
+            assert!(allow_three_way(mode, Some("1")));
+            for off in ["0", "false", " OFF ", "no"] {
+                assert!(!allow_three_way(mode, Some(off)), "{mode:?} {off:?}");
+            }
+        }
+    }
 }
 
 unsafe extern "C" {
@@ -2527,12 +2562,29 @@ fn lighting_split_enabled() -> bool {
 fn lighting_split_3way_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        lighting_split_enabled()
-            && !matches!(
-                std::env::var("VICTORYX_LIGHTING_SPLIT_3WAY").ok().as_deref().map(str::trim),
-                Some("0" | "false" | "off" | "no")
-            )
+        let sync = lighting_3way_sync();
+        let toggle = std::env::var("VICTORYX_LIGHTING_SPLIT_3WAY").ok();
+        let on = allow_three_way(sync, toggle.as_deref());
+        if !on && sync == ThreeWaySync::None && lighting_split_enabled() {
+            tracing::info!(
+                "lighting split: VICTORYX_LIGHTING_3WAY_SYNC=none asks Part C not to wait, which is never safe; 3-way and 4-way are off, 2-way stays"
+            );
+        }
+        lighting_split_enabled() && on
     })
+}
+
+/// Whether Part C may be split off at all. Part C has to wait for something:
+/// before marker 0x47, Part A (A2 in four ways) calls 0x16c8250 at 0x15b57e3,
+/// which writes 0x8769dc0, 0x8769dc4 and 0x8769d2c, and its call at 0x15b57f2
+/// reads 0x8d422a0 and 0x8d422b0 before Part C writes them. A C that does not
+/// wait races both and stripes lit surfaces, so a request for no wait turns
+/// the split that needs it off instead.
+///
+/// Ported from skuza-oss/vodka 6fe66ca (GPL-3.0-or-later).
+fn allow_three_way(sync: ThreeWaySync, toggle: Option<&str>) -> bool {
+    sync != ThreeWaySync::None
+        && !toggle.is_some_and(|v| ["0", "false", "off", "no"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
 }
 
 fn lighting_split_4way_enabled() -> bool {
@@ -2577,18 +2629,24 @@ enum ThreeWaySync {
     Full,
 }
 
+/// `VICTORYX_LIGHTING_3WAY_SYNC`. Unset or unknown is `Past46`: the console
+/// runs Part C's work after the writes before marker 0x47 (see
+/// [`allow_three_way`]), and waiting just for those keeps that order while C
+/// still overlaps the rest of A and B. `none` is accepted only to turn
+/// three ways off.
+fn parse_three_way_sync(val: Option<&str>) -> ThreeWaySync {
+    match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("none" | "0" | "off") => ThreeWaySync::None,
+        Some("past46" | "46") => ThreeWaySync::Past46,
+        Some("past47" | "47") => ThreeWaySync::Past47,
+        Some("full" | "all") => ThreeWaySync::Full,
+        _ => ThreeWaySync::Past46,
+    }
+}
+
 fn lighting_3way_sync() -> ThreeWaySync {
     static MODE: OnceLock<ThreeWaySync> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORYX_LIGHTING_3WAY_SYNC") {
-        Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
-            "none" | "0" | "off" => ThreeWaySync::None,
-            "past46" | "46" => ThreeWaySync::Past46,
-            "past47" | "47" => ThreeWaySync::Past47,
-            "full" | "all" => ThreeWaySync::Full,
-            _ => ThreeWaySync::None,
-        },
-        Err(_) => ThreeWaySync::None,
-    })
+    *MODE.get_or_init(|| parse_three_way_sync(std::env::var("VICTORYX_LIGHTING_3WAY_SYNC").ok().as_deref()))
 }
 
 fn lighting_prof_enabled() -> bool {
@@ -2915,14 +2973,12 @@ fn light_wait_past_46() {
 }
 
 fn light_wait_part_c() {
+    // `None` never gets here: it turns three ways off (`allow_three_way`).
+    // Should a Part C run anyway, it waits as for `Past46`, never not at all.
     let mode = lighting_3way_sync();
-    if mode == ThreeWaySync::None {
-        return;
-    }
     let t0 = if lighting_prof_enabled() { light_prof_now_us() } else { 0 };
     let ready_fast = || match mode {
-        ThreeWaySync::None => true,
-        ThreeWaySync::Past46 => PAST_46_FAST.load(Ordering::Acquire),
+        ThreeWaySync::None | ThreeWaySync::Past46 => PAST_46_FAST.load(Ordering::Acquire),
         ThreeWaySync::Past47 => PAST_47_FAST.load(Ordering::Acquire),
         ThreeWaySync::Full => PART_A_DONE_FAST.load(Ordering::Acquire) && PART_B_DONE_FAST.load(Ordering::Acquire),
     };
@@ -2931,8 +2987,7 @@ fn light_wait_part_c() {
         let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
         while g.0 == my_epoch
             && !match mode {
-                ThreeWaySync::None => true,
-                ThreeWaySync::Past46 => g.1,
+                ThreeWaySync::None | ThreeWaySync::Past46 => g.1,
                 ThreeWaySync::Past47 => g.2,
                 ThreeWaySync::Full => g.3 && g.4,
             }
@@ -3473,7 +3528,7 @@ extern "system" fn light_at_49b(a: usize, b: usize, c: usize, d: usize) -> u64 {
 
 /// Replaces `0x15b644a: call 0x369a50` (`Marker 0x4e`). In 2-way mode, Part B
 /// waits for `PART_A_DONE`; in 3/4-way mode, Part C syncs at `0x15b63b4` via
-/// `VICTORYX_LIGHTING_3WAY_SYNC` (default `none`).
+/// `VICTORYX_LIGHTING_3WAY_SYNC` (default `past46`; `none` turns three ways off).
 extern "system" fn light_at_4e(ctx: usize, marker_id: u32) -> u64 {
     let role = TLS_LIGHT_ROLE.with(Cell::get);
     if role == 2 || role == 3 {

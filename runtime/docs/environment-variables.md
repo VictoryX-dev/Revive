@@ -250,6 +250,8 @@ The metrics are the layer's own counts, nothing is added to a frame's work: the 
 | `VICTORYX_PAGER_WARM_MB` | `<MiB>`, `0` | hardware-scaled | Configures the warm geometry/resource pool and async mip detile workers (`VICTORYX_ASYNC_LOADED_DETILE=0` disables). |
 | `VICTORYX_ECOQOS` | `0`, `1` | `0` (off — EcoQoS opted out) | `1` keeps Windows EcoQoS power throttling active while retaining high-resolution mixer timer opt-out; `VICTORYX_DENORMALS=keep` disables MXCSR FTZ/DAZ on audio workers; `VICTORYX_XMA_MMCSS=0` disables `"Pro Audio"` MMCSS (`VICTORYX_XMA_PRIORITY=<-2..2>`). |
 | `VICTORYX_ZERO_GS_RECT` | `0`, `1` | `1` (on) | Replaces eligible rectangle geometry-shader expansions with zero-GS vertex expansion on tiled lighting passes. |
+| `VICTORYX_LIGHTING_3WAY_SYNC` | `past46`/`46`, `past47`/`47`, `full`/`all`, `none`/`0`/`off` | `past46` | What the lighting split's Part C waits for before it starts: Part A (A2 in four ways) passing marker 0x46, 0x47, or A and B both done. Before 0x47, A writes globals that C reads, so a C that does not wait stripes lit surfaces: `none` turns the 3-way and 4-way splits off (2-way stays) instead of running C unsynchronised (after `skuza-oss/vodka` 6fe66ca). `VICTORYX_LIGHTING_SPLIT_3WAY=0` / `VICTORYX_LIGHTING_SPLIT_4WAY=0` turn the tiers off. |
+<!-- batch B1 -->
 
 ### Measurement
 | Variable | Values | Default | Description |

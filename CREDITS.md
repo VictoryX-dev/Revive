@@ -170,6 +170,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Level 0 of a CPU-readable streamed texture detiled once per slice, for the title's CPU
     image and the upload alike (3377e4e); VODKA adapted it from EmanuelErnesto's
     larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
+  - The lighting split's Part C waits until Part A has passed marker 0x46 unless told
+    otherwise, and a request for no wait turns the 3-way and 4-way splits off (6fe66ca).
 
 ## Fixes from larp-more-better
 
