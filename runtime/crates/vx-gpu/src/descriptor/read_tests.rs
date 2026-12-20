@@ -9,6 +9,7 @@ enum Step {
 }
 
 thread_local! {
+    static PARK: Cell<bool> = const { Cell::new(false) };
     static SPINS: Cell<u32> = const { Cell::new(0) };
     static STEPS: RefCell<Option<Sender<(Step, Sender<()>)>>> = const { RefCell::new(None) };
 }
@@ -23,6 +24,11 @@ fn pause_at(step: Step) {
             }
         }
     });
+}
+
+// VICTORYX_DESCRIPTOR_PARK for this test thread only.
+pub(super) fn park_on() -> bool {
+    PARK.get()
 }
 
 pub(super) fn spin_loop() {
@@ -113,4 +119,50 @@ fn records_in_a_row_and_at_equal_offsets_apart_use_different_stripes() {
         super::stripe_index(base + 64),
         super::stripe_index(base + 64 + block)
     );
+}
+
+#[test]
+fn only_the_last_writer_of_a_parked_stripe_clears_it_and_wakes() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let (parked, done) = (super::STRIPE_PARKED, super::STRIPE_DONE);
+    let stripe = AtomicU64::new(parked | 2);
+    assert!(!super::write_done(&stripe));
+    assert_eq!(stripe.load(Ordering::Relaxed), done | parked | 1);
+    assert!(super::write_done(&stripe));
+    assert_eq!(stripe.load(Ordering::Relaxed), 2 * done);
+    // Nobody parked (the switch off): nothing to wake, as before.
+    let stripe = AtomicU64::new(1);
+    assert!(!super::write_done(&stripe));
+    assert_eq!(stripe.load(Ordering::Relaxed), done);
+}
+
+#[test]
+fn parked_reader_reads_the_record_once_the_writer_wakes_it() {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+    #[repr(align(32))]
+    struct Slot([u32; 8]);
+    let mut slot = Slot([0; 8]);
+    let record = &raw mut slot.0;
+    let handle = record as u64;
+    let stripe = super::stripe(handle);
+    let first = [3; 8];
+
+    std::thread::scope(|scope| {
+        let writer = super::writing(handle);
+        let reader = scope.spawn(move || {
+            PARK.set(true);
+            super::read_record::<8>(handle)
+        });
+        let until = Instant::now() + Duration::from_secs(10);
+        while stripe.load(Ordering::Acquire) & super::STRIPE_PARKED == 0 {
+            assert!(Instant::now() < until, "reader did not park");
+            std::thread::yield_now();
+        }
+        // SAFETY: the reader keeps reading again while the write is under way.
+        unsafe { record.write(first) };
+        drop(writer);
+        assert_eq!(reader.join().unwrap(), first);
+    });
+    assert_eq!(stripe.load(Ordering::Relaxed) & super::STRIPE_PARKED, 0);
 }

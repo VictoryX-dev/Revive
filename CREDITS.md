@@ -163,6 +163,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
 - **What was taken** (each port says so in a comment):
   - 1024 stripes for the layer's descriptor record writes instead of 64, with the record's
     block mixed into the stripe (bc10254, which uses 4096).
+  - A reader of a descriptor record parked until the writer wakes it, instead of sleeping
+    1 ms, as a switch (`VICTORYX_DESCRIPTOR_PARK`) (bc10254).
 
 ## Projects larp builds on (as larp credits them)
 

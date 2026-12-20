@@ -1803,9 +1803,18 @@ struct Stripe(std::sync::atomic::AtomicU64);
 /// played with and kept, nothing bad seen.
 const STRIPES: usize = 1024;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
-/// A stripe's word: the writes under way below this, the writes done in
-/// units of it.
-const STRIPE_DONE: u64 = 1 << 16;
+/// A stripe's word: the writes under way in the bits below
+/// [`STRIPE_PARKED`] ([`STRIPE_WRITERS`]), then that bit, then the writes
+/// done in units of [`STRIPE_DONE`].
+///
+/// Set by a reader that parks on the stripe ([`park`], only with
+/// `VICTORYX_DESCRIPTOR_PARK=1`): the last writer of the stripe clears it
+/// and wakes the parked readers. Never set otherwise.
+const STRIPE_PARKED: u64 = 1 << 16;
+/// The writes under way in a stripe's word.
+const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
+/// One write done, in a stripe's word.
+const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 
 /// The stripe of the record at `handle`: by its 32-byte slot, with the
 /// slot's 1024-slot block mixed in, so slots at equal offsets in heaps
@@ -1827,9 +1836,32 @@ pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        // The record's words are stored before the write counts done.
-        self.0.fetch_add(STRIPE_DONE - 1, std::sync::atomic::Ordering::Release);
+        if write_done(self.0) {
+            // SAFETY: the stripe is a live 8-byte word for the life of the
+            // process; the address only keys the wake.
+            unsafe {
+                windows_sys::Win32::System::Threading::WakeByAddressAll(
+                    self.0.as_ptr().cast::<std::ffi::c_void>(),
+                );
+            }
+        }
     }
+}
+
+/// Counts the write in `stripe` done. True when it was the stripe's last
+/// write under way and a reader had parked on it ([`park`]): the parked
+/// bit is then cleared and the parked readers are to be woken. A writer
+/// that is not the last leaves the bit for the last one, so readers wake
+/// once, when they can read.
+fn write_done(stripe: &std::sync::atomic::AtomicU64) -> bool {
+    use std::sync::atomic::Ordering;
+    // The record's words are stored before the write counts done.
+    let old = stripe.fetch_add(STRIPE_DONE - 1, Ordering::Release);
+    if old & (STRIPE_PARKED | STRIPE_WRITERS) == STRIPE_PARKED | 1 {
+        stripe.fetch_and(!STRIPE_PARKED, Ordering::Release);
+        return true;
+    }
+    false
 }
 
 /// The layer is about to write the record at `handle` (its stores follow,
@@ -1845,9 +1877,10 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
-/// Spin iterations in [`read_record`] before yielding or sleeping 1 ms
-/// (`skuza-oss/vodka` `4d323f0`, GPL-3.0-or-later): keeps fast cache-miss
-/// retries without burning SMT sibling cores when a writer is preempted.
+/// Spin iterations in [`read_record`] before yielding or sleeping 1 ms,
+/// or parking ([`park`]) (`skuza-oss/vodka` `4d323f0`, GPL-3.0-or-later):
+/// keeps fast cache-miss retries without burning SMT sibling cores when a
+/// writer is preempted.
 const READ_RECORD_YIELD: u32 = 64;
 const READ_SPINS: u32 = 128;
 
@@ -1856,7 +1889,7 @@ const READ_SPINS: u32 = 128;
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(test)]
-    use read_tests::{read_words, sleep, spin_loop};
+    use read_tests::{park_on, read_words, sleep, spin_loop};
     #[cfg(not(test))]
     use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
@@ -1866,7 +1899,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     let mut again = false;
     loop {
         let before = stripe.load(Ordering::Acquire);
-        if before.is_multiple_of(STRIPE_DONE) {
+        if before & STRIPE_WRITERS == 0 {
             let words = read_words::<N>(handle);
             // The words are read before the stripe is read again.
             fence(Ordering::Acquire);
@@ -1890,9 +1923,67 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
                 std::thread::yield_now();
             }
             spin_loop();
-        } else {
+        } else if !park_on() {
             sleep(std::time::Duration::from_millis(1));
+        } else if before & STRIPE_WRITERS != 0 {
+            park(stripe, before);
+            spins_left = READ_SPINS;
+        } else {
+            // No write under way: one finished while the record was read.
+            // Read again at once; the next try finds it settled.
+            spin_loop();
         }
+    }
+}
+
+/// Whether a reader of a record that meets a write under way parks until
+/// the writer wakes it ([`park`]) instead of sleeping 1 ms after its spins
+/// (`VICTORYX_DESCRIPTOR_PARK=1`; default off, the sleep). The sleep holds
+/// a translator 1 ms even when the write ends a few microseconds later.
+#[cfg(not(test))]
+fn park_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORYX_DESCRIPTOR_PARK").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "descriptors: record readers park until the writer wakes them \
+                 (VICTORYX_DESCRIPTOR_PARK=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Parks the reader of `stripe`, last read as `observed` with a write
+/// under way, until the stripe's last writer wakes it ([`write_done`]) or
+/// 1 ms passes, as long as the sleep it replaces. Marks the stripe parked
+/// only against the word observed: if it changed meanwhile, the reader
+/// returns at once and reads again, and `WaitOnAddress` returns at once
+/// too when the word changes before the wait begins, so no wake is lost.
+///
+/// Ported from skuza-oss/vodka bc10254 (GPL-3.0-or-later), its
+/// `wait_for_writer`.
+#[cold]
+fn park(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
+    use std::sync::atomic::Ordering;
+    let expected = observed | STRIPE_PARKED;
+    if expected != observed
+        && stripe
+            .compare_exchange(observed, expected, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    // SAFETY: the stripe and `expected` are live, aligned 8-byte words for
+    // the whole wait.
+    unsafe {
+        windows_sys::Win32::System::Threading::WaitOnAddress(
+            stripe.as_ptr().cast::<std::ffi::c_void>(),
+            (&raw const expected).cast::<std::ffi::c_void>(),
+            size_of::<u64>(),
+            1,
+        );
     }
 }
 
