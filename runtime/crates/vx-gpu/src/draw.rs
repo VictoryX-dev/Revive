@@ -245,6 +245,26 @@ fn quad_report(frames: f64) {
     );
 }
 
+/// `VICTORYX_NIGHT_WINDOW_BARRIER` (on by default; `0`/`off` = no wait):
+/// after a dispatch of `CS_DistanceWindowEmissivesCulling`, a global barrier
+/// so its compute writes (the visibility list and draw arguments of the lit
+/// windows) are ordered before later work on the queue
+/// ([`crate::barriers::Wait::WindowVisibility`]). Ordering only. Off: one
+/// load. Ported from victory-bogdy V2.7.0 (GPL-3.0-only),
+/// `BOGDY_AMD_NIGHT_BARRIER`, after the community's PR #72 to victory-bogdy.
+fn order_compute_output(list: &HostList, p: &HostPipeline) {
+    if !crate::barriers::night_window_barrier_on() {
+        return;
+    }
+    if let Some(wait) =
+        p.stages.first().and_then(|s| crate::barriers::Wait::after_compute(s.shader.hash.as_str(), true))
+    {
+        crate::barriers::wait(list, wait);
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("night window barrier: ordered the window visibility dispatch's writes"));
+    }
+}
+
 /// Default-on runtime optimization flag.
 fn opt_flag(name: &str) -> bool {
     std::env::var(name).map_or(true, |v| {
@@ -6275,6 +6295,11 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
+        // After `note_views`, as in the indirect path: the views this dispatch
+        // stores are stamped with the barrier count before its barrier, so a
+        // later reader sees the barrier between them (diagnostics' unordered
+        // view count).
+        order_compute_output(list, p);
         self.local_dispatched += 1;
     }
 
@@ -10294,6 +10319,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
+            order_compute_output(list, p);
             self.local_dispatched += 1;
         } else {
             self.local_drawn += 1;

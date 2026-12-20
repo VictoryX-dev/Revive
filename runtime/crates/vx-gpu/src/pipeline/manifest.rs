@@ -52,6 +52,7 @@ const RECORD: usize = 32;
 /// runtime knobs, launcher/UI/input settings, logging, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_KEEP_SRV_LAYOUT",
+    "VICTORYX_NIGHT_WINDOW_BARRIER",
     "VICTORYX_SCOPED_BARRIERS",
     "VICTORYX_SCOPED_TEXTURE_SYNC",
     "VICTORYX_TRANSITION_RUNS",
@@ -202,6 +203,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_AUDIO_LOCK",
     "VICTORYX_OWNERLESS_VIEWS",
     "VICTORYX_KEPT_MIPS_MB",
+    "VICTORYX_TEX_KEEP_HOT",
     "VICTORYX_FAST_HEAP_TABLES",
     "VICTORYX_TEXHEAP_FAST_SEARCH",
     "VICTORYX_OPT_COPY_BATCH",

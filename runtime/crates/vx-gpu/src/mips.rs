@@ -154,7 +154,9 @@
 //! (`crate::cardmem`): they may hold what the target leaves. While the
 //! card's use is far under the target nothing is dropped, and the host
 //! textures' heaps grow as they fill (`crate::texheap`). Near it they stop
-//! growing, and the kept side is dropped least recently kept first until
+//! growing, and the kept side is dropped least recently kept first (with
+//! `VICTORYX_TEX_KEEP_HOT`, the ones never taken back before the ones taken
+//! back: [`KeepHot`]; the same bytes go either way) until
 //! the heaps' free space is the budget's reserve and what the use is past
 //! the target less the reserve: `free >= use + reserve - target`, so that
 //! what is in use and not free space fits under the target with the
@@ -2069,6 +2071,10 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// The frame it was last kept at, and how often it was taken back from
+    /// the kept side ([`KeepHot`]).
+    kept_frame: u64,
+    reuses: u32,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -2119,6 +2125,10 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             KEPT_NONEMPTY.store(!self.kept.is_empty(), Relaxed);
             add(FROM_KEPT, 1);
+            if keep_hot().is_some() && s.since >= HOT_BIT {
+                add(KEPT_HOT_REUSED, 1);
+            }
+            s.reuses = s.reuses.saturating_add(1);
         } else {
             add(FROM_SHOWN, 1);
         }
@@ -2142,7 +2152,8 @@ impl Store {
             KEPT_NONEMPTY.store(!self.kept.is_empty(), Relaxed);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        let stored = Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, kept_frame: 0, reuses: 0, hashes };
+        self.by_name.insert(name, stored);
         true
     }
 
@@ -2159,16 +2170,27 @@ impl Store {
             self.by_name.remove(&name);
             return;
         };
-        self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
-        self.kept.insert(self.tick, name);
-        self.kept_bytes += bytes;
-        KEPT_NONEMPTY.store(true, Relaxed);
-        add(KEPT_ENTERED, 1);
+        self.keep(name, bytes, keep_hot().is_some(), crate::frame::current());
         self.trim();
     }
 
-    /// Drops kept textures, least recently kept first, until the host
+    /// `name`'s texture, of `bytes` on the card and with no users left, goes
+    /// to the kept side at `frame` (not trimmed here). With `hot`
+    /// (`VICTORYX_TEX_KEEP_HOT`, [`KeepHot`]) one taken back before is kept
+    /// on the hot side of the keys, dropped after the others.
+    fn keep(&mut self, name: Name, bytes: u64, hot: bool, frame: u64) {
+        let Some(s) = self.by_name.get_mut(&name) else { return };
+        self.tick += 1;
+        let since = if hot && s.reuses > 0 { self.tick | HOT_BIT } else { self.tick };
+        (s.since, s.bytes, s.kept_frame) = (since, bytes, frame);
+        self.kept.insert(since, name);
+        self.kept_bytes += bytes;
+        KEPT_NONEMPTY.store(true, Relaxed);
+        add(KEPT_ENTERED, 1);
+    }
+
+    /// Drops kept textures in [`Store::drop_next`]'s order (least recently
+    /// kept first unless `VICTORYX_TEX_KEEP_HOT`), until the host
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
@@ -2217,7 +2239,7 @@ impl Store {
         {
             let mut free = heaps.saturating_sub(taken) + going;
             while free < asked {
-                let Some(bytes) = self.drop_oldest(frame) else { break };
+                let Some(bytes) = self.drop_next(frame, keep_hot()) else { break };
                 free += bytes;
             }
         }
@@ -2227,7 +2249,7 @@ impl Store {
 
     fn trim_to_limit(&mut self, frame: u64) {
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+            if self.drop_next(frame, keep_hot()).is_none() {
                 break;
             }
         }
@@ -2248,11 +2270,28 @@ impl Store {
         self.going.push_back((started, frame, bytes));
     }
 
-    /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept. Its `Arc<Hosted>` is pushed to
-    /// `self.evicted` so D3D12 COM teardown runs outside the `MIPS` write lock.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+    /// The next kept texture leaves the store (counted): its bytes, none
+    /// with nothing kept. The least recently kept one; with `hot`
+    /// (`VICTORYX_TEX_KEEP_HOT`, [`KeepHot`]) in [`victim`]'s order, which
+    /// drops the ones never taken back before the ones taken back (the bytes
+    /// kept are the same either way: only which textures go changes). Its
+    /// `Arc<Hosted>` is pushed to `self.evicted` so D3D12 COM teardown runs
+    /// outside the `MIPS` write lock.
+    fn drop_next(&mut self, frame: u64, hot: Option<KeepHot>) -> Option<u64> {
+        let name = match hot {
+            Some(hot) => {
+                let by_name = &self.by_name;
+                let (since, recent) =
+                    victim(&self.kept, |n| by_name.get(n).map(|s| s.kept_frame), frame, KEEP_HOT_COLD_FRAMES, hot.frames)?;
+                if since >= HOT_BIT {
+                    add(KEPT_HOT_DROPPED, 1);
+                } else if recent && self.kept.range(HOT_BIT..).next().is_some() {
+                    add(KEPT_COLD_FOR_HOT, 1);
+                }
+                self.kept.remove(&since)?
+            }
+            None => self.kept.pop_first()?.1,
+        };
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         KEPT_NONEMPTY.store(!self.kept.is_empty(), Relaxed);
@@ -2264,6 +2303,246 @@ impl Store {
         let bytes = s.bytes;
         self.evicted.push(s.hosted);
         Some(bytes)
+    }
+}
+
+/// `VICTORYX_TEX_KEEP_HOT` ([`KeepHot`]): the keys of [`Store::kept`] at or
+/// over this are of textures taken back at least once (hot), under it of
+/// the others (cold); each side in the order they were kept. The tick never
+/// reaches it. Ported from victory-bogdy V2.7.0 (ByBogdy; `BOGDY_TEX_KEEP_HOT`,
+/// V2.6.0), GPL-3.0-only.
+const HOT_BIT: u64 = 1 << 63;
+
+/// `VICTORYX_TEX_KEEP_HOT`: how long a cold (never taken back) kept texture
+/// counts as recent, in title frames (600: 10 s at 60 fps, longer at fewer
+/// frames a second, as in victory-bogdy): a recent cold one is dropped
+/// before a hot one only once no older texture of either side is left
+/// ([`victim`]). victory-bogdy's default for its `BOGDY_TEX_KEEP_RECENT` hold,
+/// here used for the order only (no bytes are held for it).
+const KEEP_HOT_COLD_FRAMES: u64 = 10 * 60;
+
+/// [`KeepHot`]'s default time for a taken-back texture, in seconds.
+const KEEP_HOT_SECS: u64 = 60;
+
+/// `VICTORYX_TEX_KEEP_HOT` (off by default): the trims of the kept mip
+/// textures (module comment, "Kept textures") drop one never taken back from
+/// the kept side before one taken back (kept up to 3600 title frames ago: 60 s
+/// at 60 fps, longer at fewer frames a second), so the textures
+/// the title asks for again and again are not read and decoded again each
+/// time. The bytes kept, the limit and the reserve trims are unchanged: only
+/// which textures go. The same texture bytes are drawn either way, so the
+/// picture is exactly the same.
+/// `1`/`on`/`true`/`yes`/`order`: on, 60 s at 60 fps for a taken-back texture.
+/// `<seconds>` (1-600): on, with that many times 60 frames. Unset, empty,
+/// `0`/`off`/`false`/`no` or anything else: off, the least recently kept
+/// first.
+///
+/// Ported from victory-bogdy V2.7.0 (ByBogdy; `BOGDY_TEX_KEEP_HOT`, V2.6.0),
+/// GPL-3.0-only: its order of drops ([`victim`]) and the marking of
+/// taken-back textures. Its steps of the VRAM guard and its byte hold
+/// (`BOGDY_TEX_KEEP_RECENT`) are not ported: this runtime has neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeepHot {
+    /// A texture taken back goes after the cold ones while kept less than
+    /// this many title frames ago (counted as 60 a second, as victory-bogdy
+    /// does: at 30-40 fps the time is 1.5 to 2 times as long).
+    frames: u64,
+}
+
+fn parse_keep_hot(value: Option<&str>) -> Option<KeepHot> {
+    let on = |secs: u64| Some(KeepHot { frames: secs.min(600) * 60 });
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" | "order" => on(KEEP_HOT_SECS),
+        n => match n.parse::<u64>() {
+            Ok(0) | Err(_) => None,
+            Ok(secs) => on(secs),
+        },
+    }
+}
+
+fn keep_hot() -> Option<KeepHot> {
+    static HOT: OnceLock<Option<KeepHot>> = OnceLock::new();
+    *HOT.get_or_init(|| {
+        let value = std::env::var("VICTORYX_TEX_KEEP_HOT").ok();
+        let hot = parse_keep_hot(value.as_deref());
+        if let Some(h) = hot {
+            tracing::info!(
+                hot_frames = h.frames,
+                "kept mip textures: the ones taken back are dropped last, the bytes kept unchanged \
+                 (VICTORYX_TEX_KEEP_HOT)"
+            );
+        } else if value.is_some() {
+            tracing::info!("kept mip textures: least recently kept dropped first (VICTORYX_TEX_KEEP_HOT off)");
+        }
+        hot
+    })
+}
+
+/// `VICTORYX_TEX_KEEP_HOT` ([`KeepHot`]): the key of the kept texture to drop
+/// next, and whether it was kept less than `recent_frames` ago. Keys under
+/// [`HOT_BIT`] are cold, the rest hot; `kept_at` gives the frame a texture
+/// was kept at. In this order: the oldest cold one kept `recent_frames` ago
+/// or more, the oldest hot one kept `hot_frames` ago or more, the oldest cold
+/// one, the oldest hot one. Ported from victory-bogdy V2.7.0 (ByBogdy;
+/// `BOGDY_TEX_KEEP_HOT`, V2.6.0), GPL-3.0-only.
+fn victim<V>(
+    kept: &BTreeMap<u64, V>,
+    kept_at: impl Fn(&V) -> Option<u64>,
+    frame: u64,
+    recent_frames: u64,
+    hot_frames: u64,
+) -> Option<(u64, bool)> {
+    let age = |(since, v): (&u64, &V)| (*since, kept_at(v).map_or(u64::MAX, |at| frame.saturating_sub(at)));
+    let cold = kept.range(..HOT_BIT).next().map(age);
+    let hot = kept.range(HOT_BIT..).next().map(age);
+    let hot_frames = hot_frames.max(recent_frames);
+    let (since, age) = match (cold, hot) {
+        (Some(c), _) if c.1 >= recent_frames => c,
+        (_, Some(h)) if h.1 >= hot_frames => h,
+        (Some(c), _) => c,
+        (None, Some(h)) => h,
+        (None, None) => return None,
+    };
+    Some((since, age < recent_frames))
+}
+
+#[cfg(test)]
+mod keep_hot_tests {
+    use super::*;
+
+    /// The store's own steps: a texture taken back from the kept side counts
+    /// as taken back, its next keep puts it on the hot side, the trim then
+    /// drops the cold one first, and the kept bytes follow every step. With
+    /// the switch off a taken-back texture is kept on the cold side as before.
+    #[test]
+    fn taken_back_texture_is_kept_hot_and_dropped_last() {
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let hot = Some(KeepHot { frames: 3600 });
+        let (a, b) = (Name { path: 1, index: 0, first: 0 }, Name { path: 2, index: 0, first: 0 });
+        let mut store = Store::default();
+        // As `release` does once the last user is gone (the bytes are given
+        // here: these textures are described, not made on a card).
+        let let_go = |store: &mut Store, name: Name, hot: bool, frame: u64| {
+            let s = store.by_name.get_mut(&name).unwrap();
+            s.users -= 1;
+            assert_eq!(s.users, 0);
+            store.keep(name, 100, hot, frame);
+        };
+        for name in [a, b] {
+            let hosted = crate::texevents::Hosted::described_handle(&key).unwrap();
+            assert!(store.enter(name, key, &hosted, None));
+            let_go(&mut store, name, true, 0);
+        }
+        assert!(store.kept.keys().all(|&k| k < HOT_BIT));
+        assert_eq!(store.kept_bytes, 200);
+
+        // Taken back: off the kept side, counted.
+        assert!(store.find(a, &key, 0).is_some());
+        assert_eq!(store.by_name[&a].reuses, 1);
+        assert_eq!(store.by_name[&a].users, 1);
+        assert_eq!(store.kept.len(), 1);
+        assert_eq!(store.kept_bytes, 100);
+
+        // Kept again with the switch on: on the hot side, under its own key.
+        let_go(&mut store, a, true, 100);
+        let since = store.by_name[&a].since;
+        assert!(since >= HOT_BIT);
+        assert_eq!(store.kept.get(&since), Some(&a));
+        assert_eq!(store.kept_bytes, 200);
+
+        // Both old enough: the cold one goes first though it was kept first
+        // and the hot one later, then the hot one; nothing is lost.
+        assert_eq!(store.drop_next(10_000, hot), Some(100));
+        assert!(!store.by_name.contains_key(&b));
+        assert!(store.by_name.contains_key(&a));
+        assert_eq!(store.drop_next(10_000, hot), Some(100));
+        assert_eq!(store.drop_next(10_000, hot), None);
+        assert!(store.by_name.is_empty() && store.kept.is_empty());
+        assert_eq!(store.kept_bytes, 0);
+        assert_eq!(store.evicted.len(), 2);
+
+        // Switch off: a taken-back texture is kept on the cold side, and the
+        // least recently kept goes first.
+        let mut store = Store::default();
+        for name in [a, b] {
+            let hosted = crate::texevents::Hosted::described_handle(&key).unwrap();
+            assert!(store.enter(name, key, &hosted, None));
+            let_go(&mut store, name, false, 0);
+        }
+        assert!(store.find(a, &key, 0).is_some());
+        let_go(&mut store, a, false, 100);
+        assert!(store.by_name[&a].since < HOT_BIT);
+        assert_eq!(store.drop_next(10_000, None), Some(100));
+        assert!(!store.by_name.contains_key(&b));
+    }
+
+    // Adapted from victory-bogdy V2.7.0's `keep_hot_tests` (GPL-3.0-only).
+    #[test]
+    fn keep_hot_is_off_unless_asked_for() {
+        let default = Some(KeepHot { frames: 3600 });
+        for v in [None, Some(""), Some("0"), Some("00"), Some("off"), Some(" OFF "), Some("false"), Some("no"), Some("x")] {
+            assert_eq!(parse_keep_hot(v), None, "{v:?}");
+        }
+        for v in ["1", "on", " ON ", "true", "yes", "order"] {
+            assert_eq!(parse_keep_hot(Some(v)), default, "{v:?}");
+        }
+        assert_eq!(parse_keep_hot(Some("30")), Some(KeepHot { frames: 1800 }));
+        assert_eq!(parse_keep_hot(Some("9999")), Some(KeepHot { frames: 600 * 60 }));
+    }
+
+    /// The drop order: an old cold one, a stale hot one, any cold one, any hot one.
+    #[test]
+    fn victim_drops_cold_before_hot_and_ages_both() {
+        let mut kept: BTreeMap<u64, u64> = BTreeMap::new();
+        // key -> frame kept at.
+        kept.insert(1, 900);
+        kept.insert(2, 990);
+        kept.insert(HOT_BIT | 3, 100);
+        kept.insert(HOT_BIT | 4, 950);
+        let at = |f: &u64| Some(*f);
+        // At frame 1000, recent 50, hot 600: the cold one kept 100 frames ago.
+        assert_eq!(victim(&kept, at, 1000, 50, 600), Some((1, false)));
+        kept.remove(&1);
+        // The cold one left is recent (10 frames); the hot one kept 900 ago is stale.
+        assert_eq!(victim(&kept, at, 1000, 50, 600), Some((HOT_BIT | 3, false)));
+        kept.remove(&(HOT_BIT | 3));
+        // A recent cold one goes before a fresh hot one.
+        assert_eq!(victim(&kept, at, 1000, 50, 600), Some((2, true)));
+        kept.remove(&2);
+        assert_eq!(victim(&kept, at, 1000, 50, 600), Some((HOT_BIT | 4, false)));
+        kept.remove(&(HOT_BIT | 4));
+        assert_eq!(victim(&kept, at, 1000, 50, 600), None);
+    }
+
+    #[test]
+    fn victim_with_no_recent_window_drops_every_cold_one_first() {
+        let mut kept: BTreeMap<u64, u64> = BTreeMap::new();
+        kept.insert(HOT_BIT | 1, 0);
+        kept.insert(2, 999);
+        // No recent window: every cold one goes before any hot one, even a stale hot one.
+        assert_eq!(victim(&kept, |f| Some(*f), 1000, 0, 600), Some((2, false)));
+        // The windows used here: a stale hot one (3600+ frames) before a recent cold one (under 600).
+        let mut kept: BTreeMap<u64, u64> = BTreeMap::new();
+        kept.insert(HOT_BIT | 1, 1000);
+        kept.insert(2, 4900);
+        assert_eq!(victim(&kept, |f| Some(*f), 5000, KEEP_HOT_COLD_FRAMES, 3600), Some((HOT_BIT | 1, false)));
+        // A hot one kept under 3600 frames ago stays: the recent cold one goes.
+        kept.insert(HOT_BIT | 1, 2000);
+        assert_eq!(victim(&kept, |f| Some(*f), 5000, KEEP_HOT_COLD_FRAMES, 3600), Some((2, true)));
+    }
+
+    #[test]
+    fn hot_keys_sort_after_every_cold_key_in_kept_order() {
+        let mut kept = BTreeMap::new();
+        for (tick, hot) in [(1u64, true), (2, false), (3, true), (4, false)] {
+            kept.insert(if hot { tick | HOT_BIT } else { tick }, tick);
+        }
+        let order: Vec<u64> = kept.values().copied().collect();
+        assert_eq!(order, [2, 4, 1, 3]);
+        // An unknown kept frame counts as old.
+        let mut one = BTreeMap::new();
+        one.insert(5u64, ());
+        assert_eq!(victim(&one, |_| None, 10, KEEP_HOT_COLD_FRAMES, 3600), Some((5, false)));
     }
 }
 
@@ -3912,7 +4191,13 @@ const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
 const KEPT_BACK: usize = 44;
-const COUNTS: usize = 45;
+/// `VICTORYX_TEX_KEEP_HOT` ([`KeepHot`]): kept textures taken back from the hot
+/// side, hot ones dropped, and cold ones kept under 10 s ago dropped while hot
+/// ones stay.
+const KEPT_HOT_REUSED: usize = 45;
+const KEPT_HOT_DROPPED: usize = 46;
+const KEPT_COLD_FOR_HOT: usize = 47;
+const COUNTS: usize = 48;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -4057,6 +4342,17 @@ pub(crate) fn line(frames: f64) {
                 kept_bytes as f64 / 1e6,
                 stored - kept,
             );
+            if keep_hot().is_some() {
+                let hot = with_mips_read(|m| m.map_or(0, |m| m.store.kept.range(HOT_BIT..).count()));
+                tracing::debug!(
+                    "kept mip textures taken back before (VICTORYX_TEX_KEEP_HOT) per frame: taken back again {:.2}, \
+                     dropped {:.2}; cold ones kept under 10 s ago dropped while these stay {:.2}; now {hot} of the \
+                     {kept} kept",
+                    c[KEPT_HOT_REUSED],
+                    c[KEPT_HOT_DROPPED],
+                    c[KEPT_COLD_FOR_HOT],
+                );
+            }
         }
     }
     #[cfg(not(feature = "diagnostics"))]
