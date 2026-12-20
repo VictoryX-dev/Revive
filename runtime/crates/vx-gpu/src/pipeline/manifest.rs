@@ -226,6 +226,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_UPLOAD_HOLD_S",
     "VICTORYX_TEXEVENTS_SHOWN_BIT",
     "VICTORYX_STORAGE_WRITES_AHEAD",
+    "VICTORYX_MIPS_READ_POOL",
     "VICTORYX_MIPS_SENT_BATCH",
 ];
 /// Nor do those with these prefixes.

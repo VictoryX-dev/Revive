@@ -174,6 +174,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     of one 16 MiB window spread over them (f95c0ab).
   - The mip handles a drain sends marked under one lock, batched where VODKA defers them
     (c4a948a), with a switch to turn it off (`VICTORYX_MIPS_SENT_BATCH=0`).
+  - Mip read buffers kept by power-of-two size class for reuse, as a switch
+    (`VICTORYX_MIPS_READ_POOL`).
   - A count per bucket of the descriptor slots the texture registry knows, so that a slot it
     cannot know is torn down without the registry's lock (be442fa), as a switch
     (`VICTORYX_TEXEVENTS_SHOWN_BIT`).

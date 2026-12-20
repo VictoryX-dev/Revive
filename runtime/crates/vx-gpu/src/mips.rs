@@ -432,9 +432,18 @@ struct Buffer {
 /// A transient buffer's bytes, freed with the last reference to them: the
 /// map's, and one per storage request that names memory in them, from the
 /// request's enqueue to its end ([`Hold`]).
+///
+/// With `VICTORYX_MIPS_READ_POOL=1` ([`read_pool`]) the bytes are a block of
+/// a power-of-two size class taken back from an earlier buffer where one is
+/// idle, and given back at the end; off (the default), zeroed bytes of their
+/// own, freed at the end.
 struct Memory {
     at: *mut u8,
     len: usize,
+    /// The block's bytes: its class's for a pooled one ([`read_pool`]), else
+    /// `len`.
+    cap: usize,
+    pooled: bool,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -446,8 +455,11 @@ unsafe impl Sync for Memory {}
 impl Memory {
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Arc<Memory> {
+        if let Some(memory) = read_pool::take(len) {
+            return Arc::new(memory);
+        }
         let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        Arc::new(Memory { at, len, cap: len, pooled: false })
     }
 
     /// The bytes, to read.
@@ -463,8 +475,168 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        if self.pooled {
+            read_pool::give(self.at, self.cap);
+            return;
+        }
         // SAFETY: the box `zeroed` made, freed only here.
         drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+    }
+}
+
+/// `VICTORYX_MIPS_READ_POOL=1`: the blocks of mip handles' transient read
+/// buffers are kept when a buffer ends, by power-of-two size class from
+/// 4 KiB, up to 128 MiB of them idle, and the next buffer of the class takes
+/// one. A fresh buffer is fresh pages from the system, each faulted in and
+/// zeroed by the kernel on the first write of a storage worker (about 16,000
+/// faults for 64 MiB), which delays the texture's arrival; a kept block's
+/// pages are in already. Blocks idle for [`IDLE`] are freed
+/// ([`trim`], from [`submission`]).
+///
+/// A taken block is cleared over the buffer's length before it is handed
+/// out: a storage request writes only the bytes it produces (a stream that
+/// ends short of its destination, a plain read smaller than it), and the
+/// rest must read as zeros, as a fresh buffer's do. (VODKA's form needs no
+/// clearing because its storage queue writes the tails as zeros.) So what
+/// is detiled is the same either way; only where the bytes come from
+/// changes. A failed read is never detiled ([`landed`]). Off (the default):
+/// a buffer of its own, as before. Read once.
+///
+/// Ported from `skuza-oss/vodka` (`mips.rs` read pool, at `da4549a`,
+/// GPL-3.0-or-later).
+mod read_pool {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    use parking_lot::Mutex;
+
+    use super::Memory;
+
+    /// The smallest class: 4 KiB.
+    const MIN_SHIFT: u32 = 12;
+    /// Classes up to 128 MiB; a larger buffer has bytes of its own.
+    const CLASSES: usize = 16;
+    /// The most bytes kept idle.
+    const MOST: usize = 128 << 20;
+    /// A block idle this long is freed.
+    const IDLE: Duration = Duration::from_secs(10);
+
+    struct Pool {
+        /// By class: the idle blocks' addresses and since when they are idle.
+        idle: [Vec<(usize, Instant)>; CLASSES],
+        bytes: usize,
+    }
+
+    static POOL: Mutex<Pool> = Mutex::new(Pool { idle: [const { Vec::new() }; CLASSES], bytes: 0 });
+    /// Buffers that took a kept block, and those that found none.
+    pub(super) static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("VICTORYX_MIPS_READ_POOL")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+            if on {
+                tracing::info!("mips: transient read buffers kept for reuse (VICTORYX_MIPS_READ_POOL)");
+            }
+            on
+        })
+    }
+
+    /// The class of a buffer of `len` bytes, and its block's size; none past
+    /// the largest class.
+    pub(super) fn class_of(len: usize) -> Option<(usize, usize)> {
+        let cap = len.max(1).checked_next_power_of_two()?.max(1 << MIN_SHIFT);
+        let class = (cap.trailing_zeros() - MIN_SHIFT) as usize;
+        (class < CLASSES).then_some((class, cap))
+    }
+
+    /// `len` zeroed bytes from the pool: a kept block cleared, or a new one
+    /// of the class; none with the pool off or past its classes.
+    pub(super) fn take(len: usize) -> Option<Memory> {
+        if !on() {
+            return None;
+        }
+        pooled(len)
+    }
+
+    /// [`take`] with the pool on.
+    pub(super) fn pooled(len: usize) -> Option<Memory> {
+        let (class, cap) = class_of(len)?;
+        let kept = {
+            let mut pool = POOL.lock();
+            let kept = pool.idle[class].pop();
+            if kept.is_some() {
+                pool.bytes -= cap;
+            }
+            kept
+        };
+        let at = match kept {
+            Some((at, _)) => {
+                TAKEN[0].fetch_add(1, Relaxed);
+                // SAFETY: a block of `cap >= len` bytes the pool owned; the
+                // buffer owns it from here.
+                unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
+                at as *mut u8
+            }
+            None => {
+                TAKEN[1].fetch_add(1, Relaxed);
+                Box::into_raw(vec![0u8; cap].into_boxed_slice()).cast::<u8>()
+            }
+        };
+        Some(Memory { at, len, cap, pooled: true })
+    }
+
+    /// A pooled buffer's block, given back: kept while the pool holds less
+    /// than [`MOST`], else freed (outside the pool's lock).
+    pub(super) fn give(at: *mut u8, cap: usize) {
+        let Some((class, _)) = class_of(cap) else {
+            free(at, cap);
+            return;
+        };
+        {
+            let mut pool = POOL.lock();
+            if pool.bytes + cap <= MOST {
+                pool.bytes += cap;
+                pool.idle[class].push((at as usize, Instant::now()));
+                return;
+            }
+        }
+        free(at, cap);
+    }
+
+    /// Frees the blocks idle for [`IDLE`] or longer (after the pool's lock).
+    pub(super) fn trim() {
+        if !on() {
+            return;
+        }
+        let mut old = Vec::new();
+        {
+            let mut pool = POOL.lock();
+            let mut freed = 0;
+            for (class, idle) in pool.idle.iter_mut().enumerate() {
+                let cap = 1usize << (class as u32 + MIN_SHIFT);
+                idle.retain(|&(at, since)| {
+                    let keep = since.elapsed() < IDLE;
+                    if !keep {
+                        old.push((at, cap));
+                        freed += cap;
+                    }
+                    keep
+                });
+            }
+            pool.bytes -= freed;
+        }
+        for (at, cap) in old {
+            free(at as *mut u8, cap);
+        }
+    }
+
+    fn free(at: *mut u8, cap: usize) {
+        // SAFETY: a block of `cap` bytes `take` made as a boxed slice, owned
+        // by the caller and freed only here.
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(at, cap)) });
     }
 }
 
@@ -2318,6 +2490,7 @@ pub(crate) fn submission() {
     {
         crate::detile_gpu::trim_idle();
         crate::texevents::trim_uploads(now);
+        read_pool::trim();
         if host_memory_status().is_some_and(|(_, _, commit)| commit < PAGER_RECLAIM_HEADROOM_BYTES) {
             crate::pager::reclaim_kept();
         }
@@ -4292,5 +4465,43 @@ mod cpu_mip_tests {
         p.footprint.Footprint.Depth = 2;
         assert!(cpu_mip0(&r, &tiled, &p, 268, &mut upload).is_none());
         assert!(upload.iter().all(|&b| b == 0xcd));
+    }
+}
+
+#[cfg(test)]
+mod read_pool_tests {
+    use super::read_pool::{class_of, pooled};
+
+    #[test]
+    fn classes_are_powers_of_two_from_4k_to_128m() {
+        assert_eq!(class_of(0), Some((0, 4096)));
+        assert_eq!(class_of(1), Some((0, 4096)));
+        assert_eq!(class_of(4096), Some((0, 4096)));
+        assert_eq!(class_of(4097), Some((1, 8192)));
+        assert_eq!(class_of(64 << 20), Some((14, 64 << 20)));
+        assert_eq!(class_of(128 << 20), Some((15, 128 << 20)));
+        assert_eq!(class_of((128 << 20) + 1), None);
+        assert_eq!(class_of(usize::MAX), None);
+    }
+
+    /// A block given back and taken again reads as zeros over the new
+    /// buffer's length, whatever the last one left in it: a request that
+    /// writes short of its destination leaves zeros there, as in a fresh
+    /// buffer.
+    #[test]
+    fn a_reused_block_reads_as_zeros() {
+        // A class no other test takes (the pool is the process's).
+        let len = (3 << 20) + 5;
+        let first = pooled(len).expect("pooled");
+        assert_eq!(first.cap, 4 << 20);
+        // SAFETY: the buffer's own bytes, written before any reader.
+        unsafe { std::ptr::write_bytes(first.at, 0xab, first.cap) };
+        let at = first.at;
+        drop(first);
+        let again = pooled(len - 100).expect("pooled");
+        assert_eq!(again.at, at, "the block kept is taken again");
+        // SAFETY: as above; every byte of the buffer is its own.
+        assert!(unsafe { again.bytes() }.iter().all(|&b| b == 0));
+        assert_eq!(again.len, len - 100);
     }
 }
