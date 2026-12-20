@@ -540,14 +540,31 @@ struct CpuSetPlan {
     compat_mask: Option<usize>,
 }
 
+/// `VICTORYX_BG_TAIL_CORES`: `1` (or `on`/`true`/`yes`) steers the background
+/// workers of a CPU whose 6 to 9 cores are all alike under one L3 onto its
+/// last one or two cores ([`select_cpu_sets`]), as before. Unset or anything
+/// else (the default): such a CPU binds nothing and the workers run on every
+/// core, as on VODKA, which confines them on hybrid CPUs only. Read once.
+fn background_tail_cores() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_background_tail_cores(std::env::var("VICTORYX_BG_TAIL_CORES").ok().as_deref()))
+}
+
+fn parse_background_tail_cores(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
 /// Computes a [`CpuSetPlan`] from CPU Set entries and L3 cache domains.
 /// Returns `None` if all allowed processors are homogeneous / symmetric under
-/// `Mode::Fast` (matching `#1802`).
+/// `Mode::Fast` (matching `#1802`). `tail_cores` ([`background_tail_cores`]):
+/// whether a uniform 6-9 core CPU still steers its background workers onto its
+/// last cores; without it that CPU binds nothing.
 fn select_cpu_sets(
     entries: &[CpuSetEntry],
     l3_domains: &[(u16, u64, u64)],
     allowed_group0: Option<u64>,
     mode: Mode,
+    tail_cores: bool,
 ) -> Option<CpuSetPlan> {
     if !matches!(mode, Mode::Fast | Mode::Ccd) || entries.is_empty() {
         return None;
@@ -615,9 +632,10 @@ fn select_cpu_sets(
     let background_ids: Vec<u32> = if primary_ids.len() == allowed.len() {
         // Homogeneous single-CCD (or symmetric <14-thread CCD) CPU:
         // - < 6 physical cores: stay unbound.
-        // - 6..=9 physical cores (e.g. 6c 9600X, 8c 7800X3D): leave title & recording
-        //   threads unbound across all cores (avoid starving 8 recording threads), and
-        //   only steer background workers onto the last 1-2 cores.
+        // - 6..=9 physical cores (e.g. 6c 9600X, 8c 7800X3D): stay unbound by default;
+        //   with `VICTORYX_BG_TAIL_CORES=1` leave title & recording threads unbound
+        //   across all cores (avoid starving 8 recording threads), and only steer
+        //   background workers onto the last 1-2 cores.
         // - >= 10 physical cores (e.g. 12c 5900X): split primary (first N - N/3 cores)
         //   and background (last N/3 cores) since the title still gets >= 8 cores.
         let mut phys_cores: Vec<((u16, u8), u8)> = Vec::new();
@@ -631,7 +649,9 @@ fn select_cpu_sets(
         }
         phys_cores.sort_by_key(|c| (c.0.0, c.1));
         let n_cores = phys_cores.len();
-        if n_cores < 6 {
+        // (6-9 cores without `tail_cores`: the background workers are not confined
+        // to one or two cores; the title's threads are unbound there in either case.)
+        if n_cores < 6 || (n_cores < 10 && !tail_cores) {
             return None;
         }
         let bg_cores = if n_cores <= 6 {
@@ -838,7 +858,7 @@ fn binding() -> Option<&'static Binding> {
                 && let Some(entries) = query_cpu_sets(get_sets)
             {
                 let l3 = l3_cache_domains();
-                if let Some(plan) = select_cpu_sets(&entries, &l3, allowed_g0, m) {
+                if let Some(plan) = select_cpu_sets(&entries, &l3, allowed_g0, m, background_tail_cores()) {
                     if plan.primary_ids.is_empty() {
                         tracing::info!(
                             background_cpus = plan.background_ids.len(),
@@ -1560,7 +1580,7 @@ mod tests {
             .collect();
         let l3 = [(0, FIRST, 96 << 20), (0, SECOND, 32 << 20)];
         for m in [Mode::Fast, Mode::Ccd] {
-            let plan = super::select_cpu_sets(&entries, &l3, Some(FIRST | SECOND), m)
+            let plan = super::select_cpu_sets(&entries, &l3, Some(FIRST | SECOND), m, false)
                 .expect("X3D must pick V-Cache CCD");
             let expected_primary: Vec<u32> = (256..272).collect();
             let expected_bg: Vec<u32> = (272..288).collect();
@@ -1582,7 +1602,7 @@ mod tests {
         }
         let all = (1u64 << 24) - 1;
         let l3 = [(0, all, 36 << 20)];
-        let plan = super::select_cpu_sets(&entries, &l3, Some(all), Mode::Fast)
+        let plan = super::select_cpu_sets(&entries, &l3, Some(all), Mode::Fast, false)
             .expect("hybrid CPU must split P-cores and E-cores");
         assert_eq!(plan.primary_ids, (256..272).collect::<Vec<u32>>());
         assert_eq!(plan.background_ids, (272..280).collect::<Vec<u32>>());
@@ -1596,7 +1616,7 @@ mod tests {
             .collect();
         let l3 = [(0, FIRST, 32 << 20), (0, SECOND, 32 << 20)];
         for m in [Mode::Fast, Mode::Ccd] {
-            let plan = super::select_cpu_sets(&entries, &l3, Some(FIRST | SECOND), m)
+            let plan = super::select_cpu_sets(&entries, &l3, Some(FIRST | SECOND), m, false)
                 .expect("16-core dual-CCD must split CCD0 primary and CCD1 background via soft CPU Sets");
             assert_eq!(plan.primary_ids, (256..272).collect::<Vec<u32>>());
             assert_eq!(plan.background_ids, (272..288).collect::<Vec<u32>>());
@@ -1624,7 +1644,7 @@ mod tests {
             (1, 0x0000_0000_0000_ffff, 96 << 20), // V-Cache CCD on Group 1!
             (1, 0x0000_0000_ffff_0000, 32 << 20),
         ];
-        let plan = super::select_cpu_sets(&entries, &l3, None, Mode::Fast)
+        let plan = super::select_cpu_sets(&entries, &l3, None, Mode::Fast, false)
             .expect("multi-group X3D must pick Group 1 V-Cache CCD");
         assert_eq!(plan.primary_ids.len(), 16);
         assert_eq!(plan.background_ids.len(), 80);
@@ -1636,19 +1656,27 @@ mod tests {
     fn cpu_sets_homogeneous_single_ccd_adapts_by_core_count() {
         // 4-core (8 threads): too few cores to split -> stays unbound.
         let quad: Vec<_> = (0..8u8).map(|lp| make_entry(256 + u32::from(lp), 0, lp, 0, 0)).collect();
-        assert!(super::select_cpu_sets(&quad, &[(0, 0xff, 16 << 20)], Some(0xff), Mode::Fast).is_none());
+        for tail in [false, true] {
+            assert!(super::select_cpu_sets(&quad, &[(0, 0xff, 16 << 20)], Some(0xff), Mode::Fast, tail).is_none());
+        }
 
-        // 6-core (12 threads, e.g. 9600X): title unbound (all 6 cores), bg workers prefer last 1 core.
+        // 6-core (12 threads, e.g. 9600X): by default nothing is bound (background workers on every core).
         let hex: Vec<_> = (0..12u8).map(|lp| make_entry(256 + u32::from(lp), 0, lp, 0, 0)).collect();
-        let p6 = super::select_cpu_sets(&hex, &[(0, 0xfff, 32 << 20)], Some(0xfff), Mode::Fast)
+        assert!(super::select_cpu_sets(&hex, &[(0, 0xfff, 32 << 20)], Some(0xfff), Mode::Fast, false).is_none());
+        // With VICTORYX_BG_TAIL_CORES=1: title unbound (all 6 cores), bg workers prefer last 1 core.
+        let p6 = super::select_cpu_sets(&hex, &[(0, 0xfff, 32 << 20)], Some(0xfff), Mode::Fast, true)
             .expect("6-core must isolate background workers on last 1 core");
         assert!(p6.primary_ids.is_empty());
         assert_eq!(p6.background_ids, (266..268).collect::<Vec<u32>>());
         assert_eq!(p6.compat_mask, None);
 
-        // 8-core (16 threads, e.g. 7800X3D): title unbound (all 8 cores), bg workers prefer last 2 cores.
+        // 8-core (16 threads, e.g. 7800X3D): by default nothing is bound, in either mode.
         let oct: Vec<_> = (0..16u8).map(|lp| make_entry(256 + u32::from(lp), 0, lp, 0, 0)).collect();
-        let p8 = super::select_cpu_sets(&oct, &[(0, FIRST, 96 << 20)], Some(FIRST), Mode::Fast)
+        for m in [Mode::Fast, Mode::Ccd] {
+            assert!(super::select_cpu_sets(&oct, &[(0, FIRST, 96 << 20)], Some(FIRST), m, false).is_none());
+        }
+        // With VICTORYX_BG_TAIL_CORES=1: title unbound (all 8 cores), bg workers prefer last 2 cores.
+        let p8 = super::select_cpu_sets(&oct, &[(0, FIRST, 96 << 20)], Some(FIRST), Mode::Fast, true)
             .expect("8-core must isolate background workers on last 2 cores");
         assert!(p8.primary_ids.is_empty());
         assert_eq!(p8.background_ids, (268..272).collect::<Vec<u32>>());
@@ -1664,11 +1692,44 @@ mod tests {
             &[(0, 0xfff, 32 << 20), (0, 0xfff_000, 32 << 20)],
             Some(all24),
             Mode::Fast,
+            false,
         )
         .expect("12-core must adaptively split 8+4");
         assert_eq!(p12.primary_ids, (256..272).collect::<Vec<u32>>());
         assert_eq!(p12.background_ids, (272..280).collect::<Vec<u32>>());
         assert_eq!(p12.compat_mask, Some(0xffff));
+        // 10 cores and more keep their split whatever VICTORYX_BG_TAIL_CORES says.
+        let l3 = [(0, 0xfff, 32 << 20), (0, 0xfff_000, 32 << 20)];
+        assert_eq!(super::select_cpu_sets(&dec2, &l3, Some(all24), Mode::Fast, true), Some(p12));
+    }
+
+    #[test]
+    fn background_tail_cores_are_off_unless_asked() {
+        for v in [None, Some(""), Some("0"), Some("off"), Some("keep")] {
+            assert!(!super::parse_background_tail_cores(v), "{v:?}");
+        }
+        for v in ["1", " ON ", "true", "yes"] {
+            assert!(super::parse_background_tail_cores(Some(v)), "{v:?}");
+        }
+    }
+
+    /// The other kinds of CPU are placed as before whatever `VICTORYX_BG_TAIL_CORES` says.
+    #[test]
+    fn background_tail_cores_change_only_uniform_six_to_nine_core_cpus() {
+        let x3d: Vec<_> = (0..32u8).map(|lp| make_entry(256 + u32::from(lp), 0, lp, lp / 16, 0)).collect();
+        let l3 = [(0, FIRST, 96 << 20), (0, SECOND, 32 << 20)];
+        assert_eq!(
+            super::select_cpu_sets(&x3d, &l3, Some(FIRST | SECOND), Mode::Fast, false),
+            super::select_cpu_sets(&x3d, &l3, Some(FIRST | SECOND), Mode::Fast, true)
+        );
+        let mut hybrid = Vec::new();
+        for lp in 0..24u8 {
+            hybrid.push(make_entry(256 + u32::from(lp), 0, lp, 0, u8::from(lp < 16)));
+        }
+        let all = (1u64 << 24) - 1;
+        let l3 = [(0, all, 36 << 20)];
+        let plan = super::select_cpu_sets(&hybrid, &l3, Some(all), Mode::Fast, false).expect("hybrid splits");
+        assert_eq!(Some(plan), super::select_cpu_sets(&hybrid, &l3, Some(all), Mode::Fast, true));
     }
 
     #[test]
