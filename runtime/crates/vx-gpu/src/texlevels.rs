@@ -330,3 +330,275 @@ pub(crate) fn report(frames: f64) {
         two(&HELD_SAME_LEVELS),
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed as R;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    fn clear() {
+        for a in &BOUND {
+            a.store(0, R);
+        }
+        *ROWS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        for a in &AT_ONCE {
+            for n in a {
+                n.store(0, R);
+            }
+        }
+        for a in &HELD {
+            a.store(0, R);
+        }
+        for a in &HELD_SAME_LEVELS {
+            a.store(0, R);
+        }
+        for a in &MOVED {
+            for n in a {
+                n.store(0, R);
+            }
+        }
+        for a in &NOTHING_BEFORE {
+            for n in a {
+                n.store(0, R);
+            }
+        }
+        NAMED.store(0, R);
+        *STAMPS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *BINDS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn locked() -> std::sync::MutexGuard<'static, ()> {
+        let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        g
+    }
+
+    fn tex(address: u64) -> Tex {
+        Tex {
+            address,
+            bytes: 64,
+            width: 4,
+            height: 4,
+            slices: 1,
+            mips: 2,
+            format: 28,
+            registry: true,
+        }
+    }
+
+    fn count(a: &AtomicU64) -> u64 {
+        a.load(R)
+    }
+
+    #[test]
+    fn lacking_names_only_the_lacking_kinds() {
+        for kind in 0..KINDS {
+            assert_eq!(
+                lacking(kind),
+                matches!(kind, NEVER | MISSING | OBJ_MISSING),
+                "kind {kind}"
+            );
+        }
+        assert!(!lacking(CLAMPED));
+    }
+
+    #[test]
+    fn bound_counts_and_records_only_lacking_or_clamped_views() {
+        let _g = locked();
+        let t = tex(0x1000);
+        bound(
+            FULL,
+            false,
+            || panic!("a full view is not named"),
+            (0, 2),
+            0,
+            0,
+        );
+        assert_eq!(count(&BOUND[FULL]), 1);
+        assert!(ROWS.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+
+        bound(NEVER, false, || t, (1, 5), 0, 3);
+        assert_eq!(count(&BOUND[NEVER]), 1);
+        {
+            let rows = ROWS.lock().unwrap_or_else(|e| e.into_inner());
+            let row = rows
+                .as_ref()
+                .and_then(|r| r.get(&t))
+                .expect("never-viewed texture named");
+            assert_eq!(row.binds[NEVER], 1);
+            assert_eq!(row.viewed, (1, 5));
+            assert_eq!(row.held, 0);
+            assert_eq!(row.present, 3);
+        }
+
+        bound(MISSING, false, || t, (0, 2), 1, NEVER_READ);
+        {
+            let rows = ROWS.lock().unwrap_or_else(|e| e.into_inner());
+            let row = rows.as_ref().and_then(|r| r.get(&t)).expect("row");
+            assert_eq!((row.binds[NEVER], row.binds[MISSING]), (1, 1));
+            assert_eq!(row.viewed, (0, 2));
+            assert_eq!(row.held, 1);
+            assert_eq!(row.present, NEVER_READ);
+        }
+
+        let obj = tex(0x2000);
+        bound(OBJ_FED, true, || obj, (0, 1), 0, 0);
+        assert_eq!((count(&BOUND[OBJ_FED]), count(&BOUND[CLAMPED])), (1, 1));
+        {
+            let rows = ROWS.lock().unwrap_or_else(|e| e.into_inner());
+            let row = rows
+                .as_ref()
+                .and_then(|r| r.get(&obj))
+                .expect("clamped object named");
+            assert_eq!((row.binds[OBJ_FED], row.binds[CLAMPED]), (1, 1));
+        }
+
+        let clamped_full = tex(0x3000);
+        bound(FULL, true, || clamped_full, (0, 1), 0, 0);
+        assert_eq!((count(&BOUND[FULL]), count(&BOUND[CLAMPED])), (2, 2));
+        {
+            let rows = ROWS.lock().unwrap_or_else(|e| e.into_inner());
+            let row = rows
+                .as_ref()
+                .and_then(|r| r.get(&clamped_full))
+                .expect("clamped full named");
+            assert_eq!((row.binds[FULL], row.binds[CLAMPED]), (1, 1));
+        }
+    }
+
+    #[test]
+    fn exposed_sorts_at_once_holds_moved_and_nothing_by_class() {
+        let _g = locked();
+        exposed(1, false, None, BEFORE_COPIED, false, || {
+            panic!("not in flight: no name")
+        });
+        assert_eq!((count(&AT_ONCE[1][0]), count(&AT_ONCE[1][1])), (1, 0));
+        assert_eq!(
+            (
+                count(&NOTHING_BEFORE[BEFORE_COPIED as usize][0]),
+                count(&NOTHING_BEFORE[BEFORE_COPIED as usize][1])
+            ),
+            (1, 0)
+        );
+        assert_eq!(count(&NAMED), 0);
+
+        exposed(1, false, Some(true), BEFORE_OWN, true, || {
+            String::from("tex")
+        });
+        assert_eq!((count(&AT_ONCE[1][0]), count(&AT_ONCE[1][1])), (2, 1));
+        assert_eq!((count(&MOVED[0][0]), count(&MOVED[0][1])), (1, 1));
+        assert_eq!((count(&MOVED[1][0]), count(&MOVED[1][1])), (1, 1));
+        assert_eq!(
+            (
+                count(&NOTHING_BEFORE[BEFORE_OWN as usize][0]),
+                count(&NOTHING_BEFORE[BEFORE_OWN as usize][1])
+            ),
+            (1, 1)
+        );
+        assert_eq!(count(&NAMED), 1);
+
+        exposed(3, true, Some(false), 0, true, || {
+            panic!("a hold is not named")
+        });
+        assert_eq!((count(&HELD[0]), count(&HELD[1])), (1, 1));
+        assert_eq!(
+            (count(&HELD_SAME_LEVELS[0]), count(&HELD_SAME_LEVELS[1])),
+            (1, 1)
+        );
+        assert_eq!((count(&MOVED[0][0]), count(&MOVED[1][0])), (1, 1));
+        assert_eq!(count(&AT_ONCE[3][0]), 0);
+
+        exposed(2, true, None, 0, false, || panic!("a hold is not named"));
+        assert_eq!((count(&HELD[0]), count(&HELD[1])), (2, 1));
+        assert_eq!(
+            (count(&HELD_SAME_LEVELS[0]), count(&HELD_SAME_LEVELS[1])),
+            (1, 1)
+        );
+
+        exposed(99, false, None, 0, false, || {
+            panic!("not in flight: no name")
+        });
+        assert_eq!(count(&AT_ONCE[CLASSES - 1][0]), 1);
+        assert_eq!(count(&AT_ONCE[0][0]), 0);
+    }
+
+    #[test]
+    fn bind_dedupes_and_reset_forgets_the_list() {
+        let _g = locked();
+        bind(0x100, 7);
+        bind(0x100, 7);
+        bind(0x100, 8);
+        bind(0x200, 9);
+        {
+            let binds = BINDS.lock().unwrap_or_else(|e| e.into_inner());
+            let b = binds.as_ref().expect("binds");
+            assert_eq!(b.get(&0x100).map(Vec::as_slice), Some([7, 8].as_slice()));
+            assert_eq!(b.get(&0x200).map(Vec::as_slice), Some([9].as_slice()));
+        }
+
+        submitted(0x100, 5);
+        submitted(0x100, 5);
+        {
+            let stamps = STAMPS.lock().unwrap_or_else(|e| e.into_inner());
+            let s = stamps.as_ref().expect("stamps");
+            assert_eq!(s.get(&7).copied(), Some([5, 0]));
+            assert_eq!(s.get(&8).copied(), Some([5, 0]));
+            assert_eq!(s.get(&9), None);
+        }
+        submitted(0x100, 6);
+        {
+            let stamps = STAMPS.lock().unwrap_or_else(|e| e.into_inner());
+            let s = stamps.as_ref().expect("stamps");
+            assert_eq!(s.get(&7).copied(), Some([6, 5]));
+        }
+        submitted(0x100, 7);
+        submitted(0x300, 8);
+        {
+            let stamps = STAMPS.lock().unwrap_or_else(|e| e.into_inner());
+            let s = stamps.as_ref().expect("stamps");
+            assert_eq!(s.get(&7).copied(), Some([7, 6]));
+            assert_eq!(s.get(&8).copied(), Some([7, 6]));
+            assert_eq!(s.get(&9), None);
+        }
+        assert!(!in_flight(7, 0));
+
+        reset(0x100);
+        {
+            let binds = BINDS.lock().unwrap_or_else(|e| e.into_inner());
+            let b = binds.as_ref().expect("binds");
+            assert_eq!(b.get(&0x100), None);
+            assert_eq!(b.get(&0x200).map(Vec::as_slice), Some([9].as_slice()));
+        }
+        submitted(0x100, 9);
+        {
+            let stamps = STAMPS.lock().unwrap_or_else(|e| e.into_inner());
+            let s = stamps.as_ref().expect("stamps");
+            assert_eq!(s.get(&7).copied(), Some([7, 6]));
+            assert_eq!(s.get(&8).copied(), Some([7, 6]));
+        }
+    }
+
+    #[test]
+    fn report_takes_and_returns_the_period_counters() {
+        let _g = locked();
+        let t = tex(0x4000);
+        bound(NEVER, false, || t, (0, 2), 0, NEVER_READ);
+        exposed(1, false, Some(true), 0, true, || String::from("t"));
+        bind(0x50, 3);
+        report(2.0);
+        for kind in 0..KINDS {
+            assert_eq!(count(&BOUND[kind]), 0, "bound {kind}");
+        }
+        assert!(ROWS.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        for a in &AT_ONCE {
+            assert_eq!((a[0].load(R), a[1].load(R)), (0, 0));
+        }
+        // `MOVED`/`HELD`/`HELD_SAME_LEVELS` are swapped inline in `tracing::debug!`
+        // arguments, which without a subscriber are not evaluated; they are not asserted.
+        for a in &NOTHING_BEFORE {
+            assert_eq!((a[0].load(R), a[1].load(R)), (0, 0));
+        }
+    }
+}
