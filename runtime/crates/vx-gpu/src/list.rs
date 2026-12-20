@@ -2384,6 +2384,9 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = vx_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
+    // Asked for now, not at the first draw: one list's missing pipelines
+    // are made together (`VICTORYX_PIPELINE_ASK_AHEAD`; never waits).
+    crate::pipeline::ask_ahead(pipeline);
     with_state(this, |_, state| state.set_pipeline(pipeline));
 }
 

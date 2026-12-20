@@ -51,9 +51,16 @@ pub(super) enum Count {
     Passed,
     RanAsked,
     PassedAsked,
+    /// Calls made outside the stream on a list written down
+    /// (`super::for_external`: a method not written down, an upscaler's or a
+    /// ray tracing build's recording), and the time they waited for the
+    /// list's earlier calls to be translated (`VICTORYX_THIN_EXTERNAL_METER`).
+    /// They wait the same with the meter off.
+    Externals,
+    External,
 }
 
-const N: usize = Count::PassedAsked as usize + 1;
+const N: usize = Count::External as usize + 1;
 
 /// The counts of one translating thread (the last: every other thread's), on
 /// cache lines of their own.
@@ -62,6 +69,9 @@ struct Lane([AtomicU64; N]);
 static TOTAL: [Lane; super::SHARDS] = [const { Lane([const { AtomicU64::new(0) }; N]) }; super::SHARDS];
 /// The longest wait of one call since the last line, in nanoseconds.
 static LONGEST: AtomicU64 = AtomicU64::new(0);
+/// The longest wait of one call outside the stream since the last line
+/// ([`external`]), in nanoseconds.
+static LONGEST_EXTERNAL: AtomicU64 = AtomicU64::new(0);
 
 /// A chunk of fewer words is not asked about the cycles it ran: the asking
 /// takes longer than such a chunk may.
@@ -85,6 +95,21 @@ pub(super) fn now() -> u64 {
 pub(super) fn waited(time: Duration) {
     add_time(Count::Wait, time);
     LONGEST.fetch_max(time.as_nanos() as u64, Relaxed);
+}
+
+/// Whether calls made outside the stream time their wait for the list's
+/// earlier calls ([`external`]; `VICTORYX_THIN_EXTERNAL_METER`, on unless `0`).
+/// Only the reading of the clock: the wait itself is the same either way.
+pub(super) fn external_metered() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::default_on_flag(std::env::var("VICTORYX_THIN_EXTERNAL_METER").ok().as_deref()))
+}
+
+/// One call outside the stream waited `time` for its list's earlier calls.
+pub(super) fn external(time: Duration) {
+    add(Count::Externals, 1);
+    add_time(Count::External, time);
+    LONGEST_EXTERNAL.fetch_max(time.as_nanos() as u64, Relaxed);
 }
 
 /// The submitting thread slept from `from` to `to`; `ends` are when the lists
@@ -184,10 +209,31 @@ pub(super) fn line_due() {
     let before = last.replace((now, total, frame));
     drop(last);
     let longest = LONGEST.swap(0, Relaxed);
+    let longest_external = LONGEST_EXTERNAL.swap(0, Relaxed);
     if let Some((_, counts, first)) = before {
-        let d: [u64; N] = std::array::from_fn(|i| total[i].saturating_sub(counts[i]));
-        tracing::info!("{}", say(&d, frame.saturating_sub(first), longest));
+        let d = window(&total, &counts);
+        let mut line = say(&d, frame.saturating_sub(first), longest);
+        if external_metered() {
+            line.push_str(&say_external(&d, frame.saturating_sub(first), longest_external));
+        }
+        tracing::info!("{line}");
     }
+}
+
+/// What was counted since the last line: the running totals less those at it.
+fn window(total: &[u64; N], at_last: &[u64; N]) -> [u64; N] {
+    std::array::from_fn(|i| total[i].saturating_sub(at_last[i]))
+}
+
+/// The line's part on calls made outside the stream ([`external`]).
+fn say_external(d: &[u64; N], frames: u64, longest: u64) -> String {
+    let f = frames.max(1) as f64;
+    format!(
+        "; outside the stream {:.1} calls waiting {:.2} ms for their lists (the longest {:.2})",
+        d[Count::Externals as usize] as f64 / f,
+        d[Count::External as usize] as f64 / 1e6 / f,
+        longest as f64 / 1e6,
+    )
 }
 
 fn say(d: &[u64; N], frames: u64, longest: u64) -> String {
@@ -243,6 +289,32 @@ mod tests {
         assert!(line.contains("6.00 asleep for one list, 0.00 for several, 3.00 else"), "{line}");
         assert!(line.contains("75% on a core"), "{line}");
         assert!(!say(&[0; N], 0, 0).contains("NaN"));
+    }
+
+    #[test]
+    fn external_waits_add_up_and_start_again_each_line() {
+        // Two calls outside the stream: counted and timed in the window.
+        let mut total = [0; N];
+        let at_last = total;
+        for ms in [3, 5] {
+            total[Count::Externals as usize] += 1;
+            total[Count::External as usize] += ms * 1_000_000;
+        }
+        let d = window(&total, &at_last);
+        assert_eq!(d[Count::Externals as usize], 2);
+        assert_eq!(d[Count::External as usize], 8_000_000);
+        let line = say_external(&d, 4, 5_000_000);
+        assert!(line.contains("0.5 calls waiting 2.00 ms for their lists (the longest 5.00)"), "{line}");
+        // The next line counts from this one: nothing since, nothing said.
+        let d = window(&total, &total);
+        assert!(d.iter().all(|&n| n == 0));
+        assert!(say_external(&d, 0, 0).contains("0.0 calls waiting 0.00 ms"));
+        // The live counters add up on this thread's lane.
+        let before = TOTAL.iter().map(|l| l.0[Count::Externals as usize].load(Relaxed)).sum::<u64>();
+        external(Duration::from_millis(1));
+        external(Duration::from_millis(2));
+        let after = TOTAL.iter().map(|l| l.0[Count::Externals as usize].load(Relaxed)).sum::<u64>();
+        assert!(after >= before + 2);
     }
 
     #[test]
