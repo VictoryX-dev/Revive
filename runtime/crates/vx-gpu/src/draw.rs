@@ -9755,7 +9755,7 @@ impl State {
             let from = v.address + u64::from(first) * stride;
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
+                || !vertices_fit(first, count, stride, u64::from(v.size))
                 || crate::shadow::find(from, rects * 3 * stride).is_none()
             {
                 once!(slot, "rectangles: vertices outside their buffer, not drawn");
@@ -10920,6 +10920,16 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
+/// Whether `count` vertices starting at `first` with byte `stride` fit inside
+/// a vertex buffer of `size` bytes without `u32` addition or `u64` multiply
+/// wrapping (ported from `skuza-oss/vodka` `de38e0d`, GPL-3.0-or-later).
+#[inline]
+fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
+    (u64::from(first) + u64::from(count))
+        .checked_mul(stride)
+        .is_some_and(|bytes| bytes <= size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10942,6 +10952,17 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+
+    #[test]
+    fn rectangles_refuse_a_vertex_range_whose_u32_sum_wraps() {
+        let (first, count, stride, size) = (0xffff_fff0u32, 0x20u32, 4u64, 4096u64);
+        // The u32 sum wraps to 16 vertices, 64 bytes: inside the buffer.
+        assert_eq!(u64::from(first.wrapping_add(count)) * stride, 64);
+        assert!(!vertices_fit(first, count, stride, size));
+        assert!(vertices_fit(100, 300, 16, 6400));
+        assert!(!vertices_fit(100, 301, 16, 6400));
+        assert!(!vertices_fit(u32::MAX, u32::MAX, u64::MAX, u64::MAX));
     }
 }
 

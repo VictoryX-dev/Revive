@@ -17587,15 +17587,49 @@ fn window_alive(hwnd: HWND) -> bool {
     unsafe { IsWindow(Some(hwnd)) }.as_bool()
 }
 
+/// The smallest client area a foreign window must have to be presented to.
+const MIN_FOREIGN_WINDOW: (i32, i32) = (320, 200);
+
+/// The class of a standard Win32 dialog (`MessageBox`, `DialogBox`): `#32770`.
+fn is_dialog_class(class: &[u16]) -> bool {
+    class.iter().copied().eq("#32770".encode_utf16())
+}
+
+/// Filters out tool, overlay, no-activate, transparent, dialog, and tiny mod
+/// windows so the swap chain presents to a real game window (adapted from
+/// `jotaroxyz/vodka-rdna4` `bfdcf45`, GPL-3.0-or-later; Revive intentionally
+/// avoids `SetPropW` window properties in `vx-hle`).
+fn plausible_game_window(ex_style: u32, dialog: bool, width: i32, height: i32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    };
+    !dialog
+        && ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) == 0
+        && width >= MIN_FOREIGN_WINDOW.0
+        && height >= MIN_FOREIGN_WINDOW.1
+}
+
 fn title_window() -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetClassNameW, GetClientRect, GetWindowLongPtrW,
+    };
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
-            if process == windows::Win32::System::Threading::GetCurrentProcessId()
-                && IsWindowVisible(hwnd).as_bool()
+            if process != windows::Win32::System::Threading::GetCurrentProcessId()
+                || !IsWindowVisible(hwnd).as_bool()
             {
+                return true.into();
+            }
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let mut class = [0u16; 16];
+            let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+            let dialog = is_dialog_class(&class[..len.min(class.len())]);
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            if plausible_game_window(ex_style, dialog, client.right - client.left, client.bottom - client.top) {
                 *(found.0 as *mut Option<HWND>) = Some(hwnd);
                 return false.into();
             }
@@ -17606,6 +17640,35 @@ fn title_window() -> Option<HWND> {
     // SAFETY: the callback only writes `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
     found
+}
+
+#[cfg(test)]
+mod title_window_tests {
+    use super::{is_dialog_class, plausible_game_window};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    };
+
+    #[test]
+    fn a_mod_window_is_never_presented_to() {
+        assert!(!plausible_game_window(0, false, 1, 1));
+        assert!(!plausible_game_window(0, false, 64, 64));
+        assert!(!plausible_game_window(WS_EX_TOOLWINDOW.0, false, 2560, 1440));
+        assert!(!plausible_game_window(WS_EX_NOACTIVATE.0, false, 2560, 1440));
+        assert!(!plausible_game_window(WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0, false, 2560, 1440));
+        assert!(!plausible_game_window(0, true, 720, 420));
+        assert!(plausible_game_window(0, false, 2458, 1353));
+    }
+
+    #[test]
+    fn only_the_dialog_class_counts_as_a_dialog() {
+        let utf16 = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        assert!(is_dialog_class(&utf16("#32770")));
+        assert!(!is_dialog_class(&utf16("#3277")));
+        assert!(!is_dialog_class(&utf16("#327700")));
+        assert!(!is_dialog_class(&utf16("ReviveWindow")));
+        assert!(!is_dialog_class(&[]));
+    }
 }
 
 /// The window the swap chain shows the picture in; 0 before there is one.
