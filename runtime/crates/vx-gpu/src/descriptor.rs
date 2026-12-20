@@ -1792,15 +1792,34 @@ fn write_words_in_table(handle: u64, i: u32, generation: u32, carried: Option<[u
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+/// Many: a writer that loses its processor between its two counts holds
+/// up every reader of its stripe, and those readers then sleep. With 64,
+/// slots 2 KiB apart shared a stripe and a profile found translators
+/// asleep in [`read_record`] behind writes of records they never read.
+/// 1024 stripes of 128 bytes are 128 KiB.
+///
+/// Ported from skuza-oss/vodka bc10254 (GPL-3.0-or-later), which uses
+/// 4096 hashed stripes; 1024 is the count our dropped trial (d473c2d)
+/// played with and kept, nothing bad seen.
+const STRIPES: usize = 1024;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
 
-/// The stripe of the record at `handle`: by its 32-byte slot.
+/// The stripe of the record at `handle`: by its 32-byte slot, with the
+/// slot's 1024-slot block mixed in, so slots at equal offsets in heaps
+/// apart do not land in one stripe every time. Slots in a row still lie
+/// in stripes apart.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    &STRIPE[stripe_index(handle)].0
+}
+
+/// The index of [`stripe`].
+fn stripe_index(handle: u64) -> usize {
+    const _: () = assert!(STRIPES.is_power_of_two());
+    let slot = (handle >> 5) as usize;
+    (slot ^ (slot >> STRIPES.trailing_zeros())) & (STRIPES - 1)
 }
 
 /// A write of the record at a handle under way ([`writing`]).

@@ -155,6 +155,15 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Windows' dynamic priority boost kept though the title turns it off (c3a9cd2), as a switch
     (`VICTORYX_PRIORITY_BOOST=keep`).
 
+## Fixes from VODKA
+
+- **Project:** VODKA, a larp fork, https://github.com/skuza-oss/vodka, by **skuza-oss**;
+  commit da4549a.
+- **Licence:** GPL-3.0-or-later.
+- **What was taken** (each port says so in a comment):
+  - 1024 stripes for the layer's descriptor record writes instead of 64, with the record's
+    block mixed into the stripe (bc10254, which uses 4096).
+
 ## Projects larp builds on (as larp credits them)
 
 | Project | Licence | What |

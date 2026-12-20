@@ -98,3 +98,19 @@ fn contended_reader_retries_until_the_record_is_published() {
         assert_eq!(reader.join().unwrap(), last);
     });
 }
+
+#[test]
+fn records_in_a_row_and_at_equal_offsets_apart_use_different_stripes() {
+    let base = 0x7_0000_0000_u64;
+    let row: std::collections::HashSet<usize> = (0..super::STRIPES as u64)
+        .map(|k| super::stripe_index(base + 32 * k))
+        .collect();
+    assert_eq!(row.len(), super::STRIPES);
+    // The same slot of the next 1024-slot block (32 KiB on) is in another stripe.
+    let block = 32 * super::STRIPES as u64;
+    assert_ne!(super::stripe_index(base), super::stripe_index(base + block));
+    assert_ne!(
+        super::stripe_index(base + 64),
+        super::stripe_index(base + 64 + block)
+    );
+}
