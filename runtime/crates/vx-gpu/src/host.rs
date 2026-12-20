@@ -5354,9 +5354,15 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// has reached `completed` on each queue's fence: everything ahead of the
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
-/// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+/// bottom-of-pipe writes, signals) never before the flight. `None` when a
+/// fence reads `u64::MAX`, as a removed device's do: that proves no flight
+/// ran, and landing one would recycle lists and memory the card may still
+/// name. Ported from skuza-oss/vodka d0ac26f (GPL-3.0-or-later).
+fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> Option<usize> {
+    if completed.contains(&u64::MAX) {
+        return None;
+    }
+    Some(line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len()))
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -5415,6 +5421,27 @@ fn merge_release_ranges(
         } else {
             into.to_mut().push(range);
         }
+    }
+}
+
+// batch B4
+#[cfg(test)]
+mod landable_tests {
+    use super::landable;
+
+    /// Flights land in order up to the first the card has not run; a
+    /// removed device's fences (`u64::MAX`) land nothing. After
+    /// skuza-oss/vodka d0ac26f (GPL-3.0-or-later).
+    #[test]
+    fn flights_land_in_order_and_none_on_a_removed_device() {
+        let line = [Some((0, 5)), None, Some((1, 3)), Some((0, 9)), None];
+        assert_eq!(landable(&line, [4, 10]), Some(0));
+        assert_eq!(landable(&line, [5, 2]), Some(2));
+        assert_eq!(landable(&line, [8, 3]), Some(3));
+        assert_eq!(landable(&line, [9, 3]), Some(5));
+        assert_eq!(landable(&[], [0, 0]), Some(0));
+        assert_eq!(landable(&line, [u64::MAX, 3]), None);
+        assert_eq!(landable(&line, [9, u64::MAX]), None);
     }
 }
 
@@ -7290,7 +7317,21 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                let Some(n) = landable(&fences, completed) else {
+                    // batch B4: the device is removed. Nothing in the line
+                    // is landed: its lists and memory stay held until the
+                    // process ends, and the line's lock is let go before
+                    // the report, which may wait on other threads.
+                    line.settling = true;
+                    let kept = std::mem::take(&mut line.line);
+                    drop(line);
+                    fail(format_args!(
+                        "host GPU device removed: the relay found its fences at {completed:?}; {} flights and {} \
+                         things in all left in the line, not landed",
+                        fences.iter().flatten().count(),
+                        kept.len()
+                    ));
+                };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
