@@ -56,6 +56,7 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `VICTORYX_MOUSE_RAW_THREAD` | On by default: the mouse's raw input on a thread of its own, so the direct camera's counts no longer wait for the title's once-a-frame message pump; `0` puts it back on the title's window |
 | `VICTORYX_MOUSE_BUTTON_POLL` | On by default: the 8 ms input poll reads the mouse buttons itself, so shoot and aim no longer wait for the title's once-a-frame message pump; `0` uses the window's button messages alone |
 | `VICTORYX_MOUSE_HITCH_KEEP` | On by default: the direct mouse camera keeps the turn made during a hitch of up to 250 ms while the mouse moves; `0` drops it after 100 ms (or gives it to the emulated stick), as before |
+| `VICTORYX_FG_HITCH_RESET` | On by default: a hitch over 100 ms stays out of frame generation's frame time, so the title's own picture is not held back for frames after it; `0` averages it in, as before |
 | `VICTORYX_BENCH`, `VICTORYX_BENCH_COORDS` | The automated benchmark harness and its bookmark recorder ([BENCHMARKING.md](BENCHMARKING.md)) |
 | `VICTORYX_LOG` | Tracing filter for the log (capped at info in release builds) |
 | `VICTORYX_PIPE_RELAY` | On by default: stdout and stderr that are pipes (the launcher's) go through a pipe of the runtime's own, so the game keeps running when the launcher is closed; `0` writes to the launcher's pipes directly |
