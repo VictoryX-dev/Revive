@@ -696,6 +696,13 @@ impl Hosted {
         Some(Arc::new(hosted))
     }
 
+    /// Tests: a mip handle's texture of the title description `key`,
+    /// described and not made (no card needed, as [`Hosted::described`]).
+    #[cfg(test)]
+    pub(crate) fn described_handle(key: &[u32; 14]) -> Option<Arc<Hosted>> {
+        Hosted::described(&make_shape(key, 0, true)?, MIP_HANDLE).map(Arc::new)
+    }
+
     /// The state each drain leaves it in ([`Hosted::rest`]).
     pub(crate) fn rest(&self) -> D3D12_RESOURCE_STATES {
         self.rest

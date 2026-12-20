@@ -6291,11 +6291,15 @@ impl State {
             unsafe { list.list.Dispatch(x, y, z) };
         }
         list.bump_indirect_epoch();
-        order_compute_output(list, p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
+        // After `note_views`, as in the indirect path: the views this dispatch
+        // stores are stamped with the barrier count before its barrier, so a
+        // later reader sees the barrier between them (diagnostics' unordered
+        // view count).
+        order_compute_output(list, p);
         self.local_dispatched += 1;
     }
 

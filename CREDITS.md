@@ -387,7 +387,7 @@ which licence. Nothing listed here is presented as ReVIve's own.
 
 - **Project:** VIctory Bogdy, a related runtime, https://github.com/ByBogdy/victory-bogdy,
   by **ByBogdy**; release `v2.4.0`.
-- **Licence:** GPL-3.0-or-later.
+- **Licence:** GPL-3.0 (version 3 only, per its NOTICE.md).
 - **What was taken:** the share of the processors that compile pipelines in play, a sixth of
   the logical ones from 1 to 3 (`in_world_worker_cap`, there after MiniXS #501), for
   `VICTORYX_WARM_BACKGROUND=auto` in `vx-gpu` (`pipeline/make.rs`, `play_workers_for`). The
@@ -441,7 +441,7 @@ which licence. Nothing listed here is presented as ReVIve's own.
 ## Ideas from victory-bogdy
 
 - **Project:** VIctory Bogdy, https://github.com/ByBogdy/victory-bogdy, V2.4.0,
-  GPL-3.0-or-later.
+  GPL-3.0 (version 3 only, per its NOTICE.md).
 - **Taken:** the narrower last search of a texture heap
   (`runtime/crates/vx-gpu/d3d12ma/D3D12MemAlloc.cpp`) and the optional priority
   switches of the list translators (`runtime/crates/vx-gpu/src/list/thin.rs`).
