@@ -289,10 +289,13 @@ pub fn launch(o: &Overrides) -> ExitCode {
     if !running.discarded.is_empty() {
         println!("Discarded inherited values for {}.", running.discarded.join(", "));
     }
+    let mut code = None;
     loop {
         match running.rx.recv() {
             Ok(process::Event::Line(l)) => println!("{l}"),
-            Ok(process::Event::Exit(code)) => {
+            Ok(process::Event::Exit(c)) => code = Some(c),
+            Ok(process::Event::OutputDone) => {
+                let code = code.flatten();
                 println!("exit code: {code:?}");
                 return ExitCode::from(code.map_or(1, |c| (c & 0xFF) as u8));
             }
