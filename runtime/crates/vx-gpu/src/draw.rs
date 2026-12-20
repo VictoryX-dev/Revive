@@ -357,6 +357,18 @@ fn note_shape_mismatch(uav: bool, expected: u8, actual: u8) {
     }
 }
 
+/// Promoted table views made as a null in place of a view that could not
+/// be made now, and so kept out of the list's caches: counted, and said in
+/// the log at the first few and at each power of two.
+#[cold]
+fn placeholder_not_cached() {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if seen <= 4 || seen.is_power_of_two() {
+        tracing::info!(seen, "draw: promoted placeholder not cached (a table view not made now, tried again at its next bind)");
+    }
+}
+
 #[inline]
 fn inc_promoted_more(idx: usize, n: u64) {
     if crate::cardzones::draws_by_pipeline() {
@@ -8111,13 +8123,22 @@ impl State {
             }
         }
         let slot = self.single(heap_key, host)?;
-        let made = if is_raw_uav {
+        let (made, held) = if is_raw_uav {
             host.make_held_raw_uav(slot, &view)
         } else {
             host.make_held(slot, &view)
         };
         if let Some(resource) = made {
             self.held.push(HeldResource(resource));
+        }
+        // A null in place of a view that could not be made now: not what
+        // the record says, so neither this list's slot cache nor the stage
+        // cache keeps it; the next bind tries again (after skuza-oss/vodka
+        // b3fd722, GPL-3.0-or-later).
+        let placeholder = held == crate::descriptor::host::HeldKind::Placeholder;
+        if placeholder {
+            *steady_out = false;
+            placeholder_not_cached();
         }
         // The staged path tracks its own readiness in Seen.
         let steady = if already_readable {
@@ -8131,10 +8152,12 @@ impl State {
                 *steady_out = false;
             }
             let bias = if is_raw_view { u32::from(host.slot_shift(slot)) } else { 0 };
-            self.table_srv_slot_cache.insert(
-                slot_key,
-                PromotedTableSlot { slot, bias, steady, texture_writes: list.texture_writes() },
-            );
+            if !placeholder {
+                self.table_srv_slot_cache.insert(
+                    slot_key,
+                    PromotedTableSlot { slot, bias, steady, texture_writes: list.texture_writes() },
+                );
+            }
             inc_promoted_table_srv(if is_raw_srv { 3 } else { 6 });
             return Some((slot, bias));
         }
@@ -9299,7 +9322,7 @@ impl State {
                     Some(index) => index,
                     None => {
                         let index = self.single(heap_key, host)?;
-                        if let Some(resource) = host.make_held(index, &view) {
+                        if let (Some(resource), _) = host.make_held(index, &view) {
                             self.held.push(HeldResource(resource));
                         }
                         index
@@ -9378,7 +9401,7 @@ impl State {
             return Some(host.title_null());
         };
         let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, &view) {
+        if let (Some(resource), _) = host.make_held(index, &view) {
             self.held.push(HeldResource(resource));
         }
         readable(list, kind, &view, None, Some(&mut self.tex_reads), true);
@@ -9401,7 +9424,7 @@ impl State {
         kind: ResourceType,
     ) -> Option<u32> {
         let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, twin) {
+        if let (Some(resource), _) = host.make_held(index, twin) {
             self.held.push(HeldResource(resource));
         }
         readable(list, kind, view, None, Some(&mut self.tex_reads), true);

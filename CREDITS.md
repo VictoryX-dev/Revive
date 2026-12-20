@@ -175,6 +175,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     it from recompdev/tequila 49973e7 and larp-more-better v0.6.1).
   - Per-handle versions for mip handle exchanges, checked by a making under way, as a switch
     (`VICTORYX_MIP_VERSIONS`) (bc10254).
+  - A list's promoted table view that could not be made now (a null in its place) kept out of
+    the list's slot cache and stage cache, so the next bind tries again (b3fd722).
 
 ## Fixes from larp-more-better
 
