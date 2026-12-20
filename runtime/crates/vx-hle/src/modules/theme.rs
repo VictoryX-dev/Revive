@@ -109,3 +109,53 @@ mod imp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_parse_reads_one_zero_and_defaults_to_auto() {
+        assert_eq!(Mode::parse(None), Mode::Auto);
+        for text in [
+            "", "auto", "AUTO", "true", "off", "00", "10", "yes", "  ", "1 0", "0x1",
+        ] {
+            assert_eq!(Mode::parse(Some(text)), Mode::Auto, "{text:?}");
+        }
+        for text in ["1", " 1", "1 ", "\t1\n"] {
+            assert_eq!(Mode::parse(Some(text)), Mode::Dark, "{text:?}");
+        }
+        for text in ["0", " 0", "0 ", "\t0\n"] {
+            assert_eq!(Mode::parse(Some(text)), Mode::Off, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn wants_dark_matches_mode_and_system_theme() {
+        assert_eq!(wants_dark(Mode::Off, None), None);
+        assert_eq!(wants_dark(Mode::Off, Some(0)), None);
+        assert_eq!(wants_dark(Mode::Off, Some(1)), None);
+        assert_eq!(wants_dark(Mode::Dark, None), Some(true));
+        assert_eq!(wants_dark(Mode::Dark, Some(0)), Some(true));
+        assert_eq!(wants_dark(Mode::Dark, Some(1)), Some(true));
+        assert_eq!(wants_dark(Mode::Auto, Some(0)), Some(true));
+        assert_eq!(wants_dark(Mode::Auto, Some(1)), Some(false));
+        assert_eq!(wants_dark(Mode::Auto, Some(2)), Some(false));
+        assert_eq!(wants_dark(Mode::Auto, None), Some(false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_for_setting_ignores_zero_and_other_settings() {
+        fn wide(text: &str) -> Vec<u16> {
+            text.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+        apply_for_setting(std::ptr::null_mut(), 0);
+        let other = wide("OtherColorSet");
+        apply_for_setting(std::ptr::null_mut(), other.as_ptr() as isize);
+        let prefix = wide("ImmersiveColorSe");
+        apply_for_setting(std::ptr::null_mut(), prefix.as_ptr() as isize);
+        let longer = wide("ImmersiveColorSetX");
+        apply_for_setting(std::ptr::null_mut(), longer.as_ptr() as isize);
+    }
+}
