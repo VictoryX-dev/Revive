@@ -170,6 +170,14 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Level 0 of a CPU-readable streamed texture detiled once per slice, for the title's CPU
     image and the upload alike (3377e4e); VODKA adapted it from EmanuelErnesto's
     larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
+  - An XAsync completion routine read, and its queue held, before the call's status is
+    published, so a waiter freeing the block cannot pull them away (79a6612).
+  - A bound on a wait for the card that never ends, said in the stall report before the
+    runtime gives up, as a switch (`VICTORYX_CARD_WAIT_BOUND_S`) (`host/cardwait.rs`).
+  - The audio DSP's convolutions on their own workers, two commands of a stream in flight,
+    as a switch (`VICTORYX_DSP_ASYNC`) (6afd6b4, with f57e5a4's priority).
+  - Game-save updates applied off the title's thread in submission order, as a switch
+    (`VICTORYX_SAVE_BACKGROUND`) (ad61e45 `xgamesave/order.rs`).
 
 ## Fixes from larp-more-better
 
@@ -183,6 +191,13 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Where the vehicles' two-layer buffer pool's allocate and free lie in the title, from
     `vehfree.rs`'s account of a title job spinning 22 s in the free-list walk: named in the
     stall observer's title-thread samples and in crash reports (`vx-loader` `title_sample`).
+  - A count of the title's unbuffered file opens, and its read-only ones opened buffered,
+    as a switch (`VICTORYX_FILES_BUFFERED`) (`files/opens.rs`).
+  - The join wake's spill to the linked pool and its descriptor-wait wake, and the main
+    thread's priority, as switches (`VICTORYX_JOINWAKE_SPILL`, `VICTORYX_JOINWAKE_5DF640`,
+    `VICTORYX_MAIN_PRIO`) (`joinwake.rs`).
+  - The title's own thread priorities retuned by thread entry, as a switch
+    (`VICTORYX_TITLE_PRIO`) (`placement.rs`).
 
 ## Pipeline workers from VIctory Bogdy
 
@@ -204,6 +219,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
     as the `hitches` and `worst_hitch_ms` fields of `BENCH_FRAMES` (`vx-gpu` `bench_frames`).
   - Where the vehicle pool's per-object update and the title lock's acquire lie in the title
     (`vehicle_pool.rs`), named in title-thread samples and crash reports.
+  - The render thread's fence poll asleep on the fence instead of spinning `Sleep(0)`: its
+    places, registers and hash, as a switch (`VICTORYX_FENCE_POLL_SLEEP`) (`fence_polls.rs`,
+    `d3d12x/fence.rs`).
 
 ## Projects larp builds on (as larp credits them)
 
