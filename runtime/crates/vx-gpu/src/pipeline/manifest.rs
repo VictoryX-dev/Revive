@@ -224,6 +224,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // fill and when, which lock a slot's teardown takes, where a read
     // buffer's memory comes from: none reaches a pipeline description.
     "VICTORYX_UPLOAD_HOLD_S",
+    "VICTORYX_TEXEVENTS_SHOWN_BIT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

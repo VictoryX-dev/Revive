@@ -257,6 +257,7 @@ The metrics are the layer's own counts, nothing is added to a frame's work: the 
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `VICTORYX_UPLOAD_HOLD_S` | `<seconds>`, `0` | `300` | For how long the most texture upload arenas (32 MiB each) in use at once is remembered: an idle trim keeps that many parked instead of one, so the next area change or aim burst cuts from them instead of making fresh ones on the threads that read textures. At most 8 (256 MiB). `0`: the old rule (one idle arena kept after 10 s). Card memory short or over budget keeps the old rule. Only which memory is cut changes, not what is uploaded. A line with the arenas made, reused and trimmed is logged when they change (at most once a second). After PengVIn's staging pool. |
+| `VICTORYX_TEXEVENTS_SHOWN_BIT` | `0`, `1` | `0` (off) | `1`: the texture registry keeps a count per bucket of title descriptor slots it knows, and an overwrite or teardown of a slot it cannot know skips the registry's write lock. Exact by construction (the counts change in the same locked step as the registry). Off: every such call takes the lock, as before. After VODKA. |
 
 ### Measurement
 | Variable | Values | Default | Description |

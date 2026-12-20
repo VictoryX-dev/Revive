@@ -1061,13 +1061,34 @@ impl Registry {
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
+        let was = shown_slots::on() && self.has_slot(handle);
         self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
+        self.slot_moved(handle, was);
+    }
+
+    /// Whether the registry knows the title slot at `handle`: it shows a
+    /// texture of the registry, or lingers on a released one. A slot it does
+    /// not know is left alone by [`Registry::forget_slot`].
+    fn has_slot(&self, handle: u64) -> bool {
+        self.by_handle.contains_key(&handle) || self.lingering.contains_key(&handle)
+    }
+
+    /// Tells [`shown_slots`] whether `handle` came into or left
+    /// [`Registry::has_slot`] (`was`: before the change). Every change of
+    /// `by_handle` or `lingering` goes through here, under the write lock.
+    fn slot_moved(&self, handle: u64, was: bool) {
+        if shown_slots::on() {
+            shown_slots::moved(handle, was, self.has_slot(handle));
+        }
     }
 
     fn forget_slot(&mut self, handle: u64) {
+        let was = shown_slots::on() && self.has_slot(handle);
         self.lingering.remove(&handle);
-        let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
+        let shown = self.by_handle.remove(&handle);
+        self.slot_moved(handle, was);
+        let Some(Shown { address: at, .. }) = shown else { return };
         if let Some(slots) = self.by_address.get_mut(&at) {
             slots.retain(|(h, _)| *h != handle);
             if slots.is_empty() {
@@ -2576,13 +2597,93 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
 /// judged, was not made of it (the host had no memory for it, or the view
 /// does not fit it): it reads null and shows no texture of the registry.
 pub(crate) fn unshown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    if !shown_slots::unknown(handle) {
+        with_registry(|r| r.forget_slot(handle));
+    }
 }
 
 /// The title slot at `handle` shows no texture of the registry any more.
 pub(crate) fn not_shown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    if !shown_slots::unknown(handle) {
+        with_registry(|r| r.forget_slot(handle));
+    }
     not_held(handle);
+}
+
+/// `VICTORYX_TEXEVENTS_SHOWN_BIT=1`: which title slots the registry may know
+/// ([`Registry::has_slot`]), kept beside it so a slot's overwrite or teardown
+/// that names a slot it cannot know (most of them: buffer views, samplers,
+/// textures of no event) skips the registry's write lock, which every
+/// recording thread otherwise takes there and which the texture events hold
+/// across their work.
+///
+/// A count per bucket of slot addresses, of the known slots that fall in it:
+/// raised and lowered under the registry's write lock wherever `by_handle`
+/// or `lingering` gains or loses a slot ([`Registry::slot_moved`]). A count
+/// of 0 means no slot of the bucket is known, so [`Registry::forget_slot`]
+/// would do nothing; a collision only takes the lock as before. Off (the
+/// default) nothing is counted and every call takes the lock. Read once.
+///
+/// A count changes in the same locked step as the maps, and a slot's note
+/// is decided in that step too ([`hold`]), so a count read as 0 without the
+/// lock while a step runs gives the same end as that call taking the lock
+/// before the step: [`Registry::show`] forgets the slot's old note first
+/// either way.
+///
+/// After `skuza-oss/vodka` `be442fa` (GPL-3.0-or-later), whose counted
+/// filter of 32,768 buckets this follows.
+mod shown_slots {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const BUCKETS: usize = 1 << 15;
+
+    static COUNTS: [AtomicU32; BUCKETS] = [const { AtomicU32::new(0) }; BUCKETS];
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("VICTORYX_TEXEVENTS_SHOWN_BIT")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+            if on {
+                tracing::info!("texture events: slots the registry cannot know skip its lock (VICTORYX_TEXEVENTS_SHOWN_BIT)");
+            }
+            on
+        })
+    }
+
+    pub(super) fn bucket(handle: u64) -> usize {
+        // Descriptor slots are at least 16 bytes apart: neighbours spread.
+        ((handle >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 49) as usize
+    }
+
+    /// `handle` came into (`now`) or left (`was`) the registry's slots.
+    pub(super) fn moved(handle: u64, was: bool, now: bool) {
+        add(&COUNTS, handle, was, now);
+    }
+
+    pub(super) fn add(counts: &[AtomicU32], handle: u64, was: bool, now: bool) {
+        let count = &counts[bucket(handle) % counts.len()];
+        match (was, now) {
+            (false, true) => {
+                count.fetch_add(1, Ordering::Release);
+            }
+            (true, false) => {
+                let _ = count.fetch_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_sub(1));
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the registry cannot know the slot at `handle`, so forgetting
+    /// it needs no lock. Never with the switch off.
+    pub(super) fn unknown(handle: u64) -> bool {
+        on() && is_zero(&COUNTS, handle)
+    }
+
+    pub(super) fn is_zero(counts: &[AtomicU32], handle: u64) -> bool {
+        counts[bucket(handle) % counts.len()].load(Ordering::Acquire) == 0
+    }
 }
 
 /// The record at `handle` names a view that is not the registry's, or none:
@@ -3203,6 +3304,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         over.retain(|(handle, hosted)| {
             if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
                 r.lingering.remove(handle);
+                r.slot_moved(*handle, true);
             }
             // One made again since shows what the registry records for it:
             // another texture, or this one again (a slot freed and given to
@@ -3577,9 +3679,11 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         let mut unbind = Vec::new();
         for a in addresses {
             for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
+                let was = shown_slots::on() && r.has_slot(handle);
                 if let Some(shown) = r.by_handle.remove(&handle) {
                     r.lingering.insert(handle, (shown, hosted.clone()));
                 }
+                r.slot_moved(handle, was);
                 unbind.push((handle, hosted));
             }
         }
@@ -6097,6 +6201,46 @@ mod release_accounting_tests {
             }
             assert!(hits.iter().all(|&n| n > 0), "{count} readers: {hits:?}");
         }
+    }
+
+    /// `VICTORYX_TEXEVENTS_SHOWN_BIT`: a slot the registry knows keeps its
+    /// bucket above 0 from its note until it is forgotten, through a release
+    /// that moves it to `lingering`; a neighbour in another bucket skips the
+    /// lock; a slot in the same bucket takes it.
+    #[test]
+    fn shown_slots_count_known_slots_per_bucket() {
+        use super::shown_slots::{add, bucket, is_zero};
+        use std::sync::atomic::AtomicU32;
+        let counts: Vec<AtomicU32> = (0..1 << 15).map(|_| AtomicU32::new(0)).collect();
+        let slot = 0x2_0000_1240u64;
+        let neighbour = slot + 0x20;
+        assert_ne!(bucket(slot), bucket(neighbour));
+        assert!(is_zero(&counts, slot));
+        // Noted ([`Registry::show`] from nothing).
+        add(&counts, slot, false, true);
+        assert!(!is_zero(&counts, slot));
+        assert!(is_zero(&counts, neighbour));
+        // Noted again (the old note forgotten first, then the new one).
+        add(&counts, slot, true, false);
+        add(&counts, slot, false, true);
+        // Its texture released: by handle to lingering, still known.
+        add(&counts, slot, true, true);
+        assert!(!is_zero(&counts, slot));
+        // A slot of the same bucket known as well, then forgotten.
+        let twin = (1u64..)
+            .map(|i| slot + i * 0x10)
+            .find(|&h| bucket(h) % counts.len() == bucket(slot) % counts.len())
+            .unwrap();
+        add(&counts, twin, false, true);
+        add(&counts, slot, true, false);
+        assert!(!is_zero(&counts, slot), "the twin keeps the bucket");
+        add(&counts, twin, true, false);
+        assert!(is_zero(&counts, slot));
+        // A forget of an unknown slot never goes below 0.
+        add(&counts, slot, true, false);
+        assert!(is_zero(&counts, slot));
+        add(&counts, slot, false, true);
+        assert!(!is_zero(&counts, slot));
     }
 
     #[test]
