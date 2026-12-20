@@ -94,7 +94,7 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
@@ -121,12 +121,81 @@ const UPLOAD_IDLE_TRIM_MS: u64 = 10_000;
 /// Maximum parked arenas kept in [`Queue::ring`] (excluding the active arena)
 /// for the given host memory configuration and VRAM budget pressure.
 fn upload_ring_cap(uma: bool, tight: bool, over_budget: bool) -> usize {
+    ring_cap_for(uma, tight, over_budget, HELD_ARENAS.load(Relaxed))
+}
+
+/// [`upload_ring_cap`] with `held`, the most arenas in use at once lately
+/// ([`Peak`]; 0 with `VICTORYX_UPLOAD_HOLD_S=0`): room for that many when
+/// card memory is neither short nor over budget, so the next burst finds
+/// them parked instead of making them again.
+fn ring_cap_for(uma: bool, tight: bool, over_budget: bool, held: usize) -> usize {
     if over_budget {
         0
     } else if uma || tight {
         1
     } else {
-        3
+        3.max(held.min(MOST_HELD))
+    }
+}
+
+/// The most arenas [`Peak`] may keep for bursts: as many as the upload
+/// bound lets wait at once (256 MiB of 32 MiB arenas).
+const MOST_HELD: usize = (BOUND / ARENA) as usize;
+
+/// [`Peak::held`] of the queue, for [`upload_ring_cap`], which is decided
+/// before `QUEUE` is taken.
+static HELD_ARENAS: AtomicUsize = AtomicUsize::new(0);
+
+/// `VICTORYX_UPLOAD_HOLD_S`: for how long (s) the most upload arenas in use
+/// at once is remembered, so an idle trim keeps that many instead of one.
+/// An area change or an aim burst then cuts from parked arenas instead of
+/// making up to three fresh 32 MiB buffers (a driver call and the OS zeroing
+/// the pages) on the thread that reads the textures. Default 300 (after
+/// PengVIn's staging pool); `0` is the old rule (one idle arena kept after
+/// [`UPLOAD_IDLE_TRIM_MS`]). Only which memory is cut changes, never what is
+/// uploaded. Card memory short or over budget keeps the old rule. Read once.
+fn upload_hold_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let raw = std::env::var("VICTORYX_UPLOAD_HOLD_S").ok();
+        let s = hold_seconds(raw.as_deref());
+        tracing::info!("texture events: upload arenas of a burst held {s} s (VICTORYX_UPLOAD_HOLD_S)");
+        s * 1000
+    })
+}
+
+/// The seconds of `VICTORYX_UPLOAD_HOLD_S`: 300 unset or unreadable.
+fn hold_seconds(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(300).min(3600)
+}
+
+/// The most upload arenas in use at once over the current window of
+/// [`upload_hold_ms`] and the one before it, so a burst is remembered for
+/// at least one whole window.
+///
+/// Ported from PengVIn `7ae3cb1` (`staging.rs` `Most`, GPL-3.0-or-later).
+#[derive(Default)]
+struct Peak {
+    now: usize,
+    before: usize,
+    since_ms: u64,
+}
+
+impl Peak {
+    /// Notes `busy` arenas at `at_ms`, starting a new window once `hold_ms`
+    /// has passed (and forgetting the old one too after two).
+    fn note(&mut self, busy: usize, at_ms: u64, hold_ms: u64) {
+        let passed = at_ms.saturating_sub(self.since_ms);
+        if passed >= hold_ms {
+            self.before = if passed >= 2 * hold_ms { 0 } else { self.now };
+            self.now = 0;
+            self.since_ms = at_ms;
+        }
+        self.now = self.now.max(busy);
+    }
+
+    fn held(&self) -> usize {
+        self.now.max(self.before)
     }
 }
 
@@ -1493,6 +1562,9 @@ struct Queue {
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
+    /// The most arenas in use at once lately, noted at each change of the
+    /// active arena and at each trim ([`upload_hold_ms`]).
+    peak: Peak,
 }
 // SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
 // only by the thread that cut the piece.
@@ -1635,6 +1707,7 @@ impl Queue {
                     _ => return Err(Want::Arena),
                 }
             }
+            self.note_busy(now_ms, upload_hold_ms());
         } else {
             // Active arena already has room; if a racing thread created a spare
             // arena outside the lock, park it if under cap else hand back to drop.
@@ -1651,14 +1724,41 @@ impl Queue {
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spares))
     }
 
+    /// Arenas in use now: the active one and the parked ones the card still
+    /// reads.
+    fn busy_arenas(&self) -> usize {
+        usize::from(self.arena.is_some()) + self.ring.iter().filter(|a| !a.is_idle()).count()
+    }
+
+    /// Notes [`Queue::busy_arenas`] in [`Queue::peak`] with a hold of
+    /// `hold_ms` (0: nothing noted, the old rule). Returns the most held.
+    fn note_busy(&mut self, now_ms: u64, hold_ms: u64) -> usize {
+        if hold_ms == 0 {
+            return 0;
+        }
+        let busy = self.busy_arenas();
+        self.peak.note(busy, now_ms, hold_ms);
+        let held = self.peak.held().min(MOST_HELD);
+        HELD_ARENAS.store(held, Relaxed);
+        held
+    }
+
     /// Trims idle upload arenas from `self.ring` (and `self.arena` under
     /// over-budget pressure) returning evicted arenas to drop outside `QUEUE`.
-    fn trim_idle_arenas(&mut self, now_ms: u64, ring_cap: usize, over_budget: bool) -> Vec<Arena> {
+    /// `hold_ms`: [`upload_hold_ms`] when card memory is neither short nor
+    /// over budget, else 0.
+    fn trim_idle_arenas(&mut self, now_ms: u64, ring_cap: usize, over_budget: bool, hold_ms: u64) -> Vec<Arena> {
         let mut drop_list = Vec::new();
         let mut i = 0;
         // Keep at most 1 warm idle arena in normal mode after idle timeout, 0
-        // when over budget.
-        let idle_keep = usize::from(!over_budget && ring_cap > 0);
+        // when over budget. With a hold, keep idle as many as the most in use
+        // at once lately exceeds those in use now, at least 1.
+        let idle_keep = if hold_ms > 0 && !over_budget && ring_cap > 0 {
+            let held = self.note_busy(now_ms, hold_ms);
+            held.saturating_sub(self.busy_arenas()).max(1)
+        } else {
+            usize::from(!over_budget && ring_cap > 0)
+        };
         let mut idle_kept = 0usize;
         while i < self.ring.len() {
             if self.ring[i].is_idle() {
@@ -1690,14 +1790,43 @@ pub(crate) fn trim_uploads(now_ms: u64) {
     let tight = crate::cardmem::tight();
     let over_budget = crate::cardmem::figures().is_some_and(|f| f.over_budget());
     let ring_cap = upload_ring_cap(uma, tight, over_budget);
+    let hold_ms = if uma || tight || over_budget { 0 } else { upload_hold_ms() };
     let evicted = {
         let mut g = QUEUE.lock();
-        g.as_mut().map_or_else(Vec::new, |q| q.trim_idle_arenas(now_ms, ring_cap, over_budget))
+        g.as_mut().map_or_else(Vec::new, |q| q.trim_idle_arenas(now_ms, ring_cap, over_budget, hold_ms))
     };
     if !evicted.is_empty() {
         UPLOAD_RING_TRIMS.fetch_add(evicted.len() as u64, Relaxed);
         drop(evicted);
     }
+    upload_ring_line(now_ms);
+}
+
+/// At most once a second, and only when upload arenas were made or trimmed
+/// since the last one, a line with the ring's counts, so an A/B of
+/// `VICTORYX_UPLOAD_HOLD_S` sees the fresh arenas an area change makes.
+fn upload_ring_line(now_ms: u64) {
+    static LAST: Mutex<(u64, [u64; 3])> = Mutex::new((0, [0; 3]));
+    let Some(mut last) = LAST.try_lock() else { return };
+    if now_ms.saturating_sub(last.0) < 1000 {
+        return;
+    }
+    let now = [&UPLOAD_RING_ALLOCS, &UPLOAD_RING_HITS, &UPLOAD_RING_TRIMS].map(|c| c.load(Relaxed));
+    if now[0] == last.1[0] && now[2] == last.1[2] {
+        return;
+    }
+    tracing::info!(
+        "texture upload arenas: {} made, {} reused, {} trimmed since the last line (UPLOAD_RING_ALLOCS {} HITS {} \
+         TRIMS {}); held for bursts {}",
+        now[0] - last.1[0],
+        now[1] - last.1[1],
+        now[2] - last.1[2],
+        now[0],
+        now[1],
+        now[2],
+        HELD_ARENAS.load(Relaxed),
+    );
+    *last = (now_ms, now);
 }
 
 /// `len` bytes of upload memory cut under `QUEUE`, and `then` run on the
@@ -5736,7 +5865,7 @@ pub mod mips {
 mod release_accounting_tests {
     use parking_lot::{Condvar, Mutex};
 
-    use super::{BOUND, Bytes, Queue, allocator_failure_is_permanent, drop_for_release, settle_reading, upload_ring_cap};
+    use super::{BOUND, Bytes, Queue, allocator_failure_is_permanent, drop_for_release, settle_reading};
 
     /// A read released after it reserved, across a drain and a new
     /// reservation (`release -> drain -> reserve -> settle_reading`): its
@@ -5847,11 +5976,50 @@ mod release_accounting_tests {
 
     #[test]
     fn upload_ring_cap_scales_with_uma_and_vram_pressure() {
-        assert_eq!(upload_ring_cap(false, false, false), 3);
-        assert_eq!(upload_ring_cap(false, true, false), 1);
-        assert_eq!(upload_ring_cap(true, false, false), 1);
-        assert_eq!(upload_ring_cap(false, false, true), 0);
-        assert_eq!(upload_ring_cap(true, true, true), 0);
+        use super::ring_cap_for;
+        assert_eq!(ring_cap_for(false, false, false, 0), 3);
+        assert_eq!(ring_cap_for(false, true, false, 0), 1);
+        assert_eq!(ring_cap_for(true, false, false, 0), 1);
+        assert_eq!(ring_cap_for(false, false, true, 0), 0);
+        assert_eq!(ring_cap_for(true, true, true, 0), 0);
+        // A held burst widens the ring only with card memory to spare, and
+        // never past the upload bound's arenas.
+        assert_eq!(ring_cap_for(false, false, false, 2), 3);
+        assert_eq!(ring_cap_for(false, false, false, 5), 5);
+        assert_eq!(ring_cap_for(false, false, false, 100), super::MOST_HELD);
+        assert_eq!(ring_cap_for(false, true, false, 5), 1);
+        assert_eq!(ring_cap_for(true, false, false, 5), 1);
+        assert_eq!(ring_cap_for(false, false, true, 5), 0);
+    }
+
+    #[test]
+    fn upload_hold_reads_seconds_and_defaults_to_five_minutes() {
+        use super::hold_seconds;
+        assert_eq!(hold_seconds(None), 300);
+        assert_eq!(hold_seconds(Some(" 0 ")), 0);
+        assert_eq!(hold_seconds(Some("60")), 60);
+        assert_eq!(hold_seconds(Some("bogus")), 300);
+        assert_eq!(hold_seconds(Some("99999")), 3600);
+    }
+
+    #[test]
+    fn peak_remembers_a_burst_for_one_whole_window() {
+        use super::Peak;
+        const HOLD: u64 = 300_000;
+        let mut p = Peak::default();
+        p.note(5, 1_000_000, HOLD);
+        assert_eq!(p.held(), 5);
+        p.note(1, 1_000_000 + HOLD - 1, HOLD);
+        assert_eq!(p.held(), 5);
+        // A new window keeps the last one's most.
+        p.note(1, 1_000_000 + HOLD, HOLD);
+        assert_eq!(p.held(), 5);
+        // The window after forgets it.
+        p.note(2, 1_000_000 + 2 * HOLD, HOLD);
+        assert_eq!(p.held(), 2);
+        // Two windows without a note forget both.
+        p.note(1, 1_000_000 + 5 * HOLD, HOLD);
+        assert_eq!(p.held(), 1);
     }
 
     #[test]
@@ -6077,18 +6245,18 @@ mod release_accounting_tests {
             ..Queue::default()
         };
         // Before UPLOAD_IDLE_TRIM_MS elapses, all arenas within ring_cap=3 stay warm.
-        assert!(q.trim_idle_arenas(t0 + super::UPLOAD_IDLE_TRIM_MS - 1, 3, false).is_empty());
+        assert!(q.trim_idle_arenas(t0 + super::UPLOAD_IDLE_TRIM_MS - 1, 3, false, 0).is_empty());
         assert_eq!(q.ring.len(), 2);
         assert!(q.arena.is_some());
 
         // After UPLOAD_IDLE_TRIM_MS, trim drops excess idle ring arenas down to 1 warm reserve.
-        let trimmed = q.trim_idle_arenas(t0 + super::UPLOAD_IDLE_TRIM_MS, 3, false);
+        let trimmed = q.trim_idle_arenas(t0 + super::UPLOAD_IDLE_TRIM_MS, 3, false, 0);
         assert_eq!(trimmed.len(), 1);
         assert_eq!(q.ring.len(), 1);
         assert!(q.arena.is_some());
 
         // Over budget drops both remaining ring arena and idle active arena.
-        let trimmed_ob = q.trim_idle_arenas(t0 + super::UPLOAD_IDLE_TRIM_MS, 0, true);
+        let trimmed_ob = q.trim_idle_arenas(t0 + super::UPLOAD_IDLE_TRIM_MS, 0, true, 0);
         assert_eq!(trimmed_ob.len(), 2);
         assert!(q.ring.is_empty());
         assert!(q.arena.is_none());
@@ -6105,6 +6273,27 @@ mod release_accounting_tests {
         let extra = super::Made::Arena(make_arena(t0));
         let (_cut, spares) = q2.cut(512, Some(extra), t0 + 1, 0).expect("cut recycles ring");
         assert!(spares[0].is_some() && spares[1].is_some(), "both displaced arenas must return for off-lock drop");
+
+        // With a hold (`VICTORYX_UPLOAD_HOLD_S`), a burst that had four arenas
+        // in use keeps three idle after the idle timeout, not one.
+        const HOLD: u64 = 300_000;
+        let mut q3 = Queue {
+            arena: Some(make_arena(t0)),
+            ring: vec![make_arena(t0), make_arena(t0), make_arena(t0), make_arena(t0)],
+            ..Queue::default()
+        };
+        let pins: Vec<_> = q3.ring[..3].iter().map(|a| a.buffer.clone()).collect();
+        assert_eq!(q3.note_busy(t0, HOLD), 4);
+        drop(pins);
+        let later = t0 + super::UPLOAD_IDLE_TRIM_MS;
+        assert_eq!(q3.trim_idle_arenas(later, 5, false, HOLD).len(), 1);
+        assert_eq!(q3.ring.len(), 3);
+        // Without it (0), the old rule: one idle kept.
+        assert_eq!(q3.trim_idle_arenas(later, 5, false, 0).len(), 2);
+        assert_eq!(q3.ring.len(), 1);
+        // Over budget still drops everything idle, held or not.
+        assert_eq!(q3.trim_idle_arenas(later, 0, true, HOLD).len(), 2);
+        assert!(q3.ring.is_empty() && q3.arena.is_none());
     }
 
     #[test]

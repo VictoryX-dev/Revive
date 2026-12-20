@@ -251,6 +251,13 @@ The metrics are the layer's own counts, nothing is added to a frame's work: the 
 | `VICTORYX_ECOQOS` | `0`, `1` | `0` (off — EcoQoS opted out) | `1` keeps Windows EcoQoS power throttling active while retaining high-resolution mixer timer opt-out; `VICTORYX_DENORMALS=keep` disables MXCSR FTZ/DAZ on audio workers; `VICTORYX_XMA_MMCSS=0` disables `"Pro Audio"` MMCSS (`VICTORYX_XMA_PRIORITY=<-2..2>`). |
 | `VICTORYX_ZERO_GS_RECT` | `0`, `1` | `1` (on) | Replaces eligible rectangle geometry-shader expansions with zero-GS vertex expansion on tiled lighting passes. |
 
+<!-- batch B6 -->
+#### Texture streaming
+
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `VICTORYX_UPLOAD_HOLD_S` | `<seconds>`, `0` | `300` | For how long the most texture upload arenas (32 MiB each) in use at once is remembered: an idle trim keeps that many parked instead of one, so the next area change or aim burst cuts from them instead of making fresh ones on the threads that read textures. At most 8 (256 MiB). `0`: the old rule (one idle arena kept after 10 s). Card memory short or over budget keeps the old rule. Only which memory is cut changes, not what is uploaded. A line with the arenas made, reused and trimmed is logged when they change (at most once a second). After PengVIn's staging pool. |
+
 ### Measurement
 | Variable | Values | Default | Description |
 |---|---|---|---|

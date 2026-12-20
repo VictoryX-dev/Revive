@@ -220,6 +220,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // counted. Read at record time and reaches no pipeline description, so an
     // A/B of it keeps the warm manifest.
     "VICTORYX_VIEW_AGE",
+    // batch B6: texture streaming. Which upload memory is cut, who reads a
+    // fill and when, which lock a slot's teardown takes, where a read
+    // buffer's memory comes from: none reaches a pipeline description.
+    "VICTORYX_UPLOAD_HOLD_S",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

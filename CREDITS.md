@@ -206,6 +206,8 @@ which licence. Nothing listed here is presented as ReVIve's own.
     as the `hitches` and `worst_hitch_ms` fields of `BENCH_FRAMES` (`vx-gpu` `bench_frames`).
   - Where the vehicle pool's per-object update and the title lock's acquire lie in the title
     (`vehicle_pool.rs`), named in title-thread samples and crash reports.
+  - Its staging pool's memory of the most blocks in use over 300 s (7ae3cb1), for the texture
+    upload arenas (`VICTORYX_UPLOAD_HOLD_S`).
 
 ## Projects larp builds on (as larp credits them)
 
