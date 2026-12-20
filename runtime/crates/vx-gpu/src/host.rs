@@ -17225,6 +17225,9 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
+        // batch B4: the presented size bounds the split of large indirect
+        // dispatches (`VICTORYX_SMART_SPLIT`); one load once it is known.
+        crate::indirect::note_render_size(own.0, own.1);
         let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
         if vx_core::NATIVE_OUTPUT.get() == Some(&own) {
             static FIRST: std::sync::Once = std::sync::Once::new();

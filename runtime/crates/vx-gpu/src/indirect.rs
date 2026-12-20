@@ -526,27 +526,125 @@ pub(crate) enum Bound {
     Unread = 3,
 }
 
+/// How the most groups in x an [`OVER`] program's record can ask grows with
+/// the render size, for [`split_parts`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OverKind {
+    /// One group per 8x8 pixels: 57,600 at 2560x1440 (one part), 129,600
+    /// at 3840x2160 (two).
+    Tile8x8,
+    /// Four groups per 16x16 pixels (the reflection resolves' work lists
+    /// hold four quarters a tile): 57,600 at 2560x1440, 129,600 at
+    /// 3840x2160.
+    Tile16x16x4,
+    /// Eight groups per 16x16 pixels (the final gathers): 115,200 at
+    /// 2560x1440 (two parts), 259,200 at 3840x2160 (four).
+    Tile16x16x8,
+    /// Not read from the screen's size (the scene, or no bound read): always
+    /// every part.
+    ByContent,
+}
+
 /// The programs whose indirect dispatches are executed in parts
 /// ([`bound_split`]): by their writer's arithmetic the record can pass
-/// [`PART`] groups in x at a render size the layer gives.
-/// By hash, in order.
-const OVER: &[&str] = &[
-    "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
-    // The next three from skuza-oss/vodka 9eaebdc (#4224, GPL-3.0-or-later).
-    "0f303afc7d91c03a", // TrailMapBlitBlurCombineFade_indirect: 65,536 at every size
-    "1a90e86251be0059", // IndirectApplyDiffusionInScattering: about 130,000 at native 2160p
-    "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
-    "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
-    "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
-    "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
-    "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
-    "731a39171b568298", // IndirectApplyDiffusionInScattering_HeatHaze: as 1a90e86251be0059
-    "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
-    "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
-    "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
-    "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
-    "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+/// [`PART`] groups in x at a render size the layer gives. By hash, in
+/// order, with how their count grows (after larp-more-better/larp-more-better
+/// 2f3d9c9 `indirect.rs`, GPL-3.0-or-later).
+const OVER: &[(&str, OverKind)] = &[
+    ("0ea6fac38d096770", OverKind::ByContent), // DenoiseShadowMaskLDSPacked: by content
+    // The next two and 731a39171b568298 from skuza-oss/vodka 9eaebdc (#4224,
+    // GPL-3.0-or-later).
+    ("0f303afc7d91c03a", OverKind::ByContent), // TrailMapBlitBlurCombineFade_indirect: 65,536 at every size
+    ("1a90e86251be0059", OverKind::ByContent), // IndirectApplyDiffusionInScattering: about 130,000 at native 2160p
+    ("1f1fbd86759b3da2", OverKind::Tile8x8), // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
+    ("2dc364df5d3278b8", OverKind::Tile16x16x8), // FinalGather_0_1_1_0: 115,200 at 1440p
+    ("34992f2b65a789a5", OverKind::Tile16x16x4), // TemporalResolve1_Alpha: 129,600 at 2160p
+    ("559d9f0184e15fe3", OverKind::ByContent), // TraceShadowRays_Checkerboard: by content
+    ("71883e40620a567a", OverKind::Tile16x16x4), // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    ("731a39171b568298", OverKind::ByContent), // IndirectApplyDiffusionInScattering_HeatHaze: as 1a90e86251be0059
+    ("940c2635dc1312f4", OverKind::Tile16x16x8), // FinalGather_1_1_1_0: 115,200 at 1440p
+    ("b96880482a17f632", OverKind::Tile8x8), // ProjDecalReduceClassification_Vectorized
+    ("c4183d3cbee28e8e", OverKind::Tile8x8), // ProjDecalResolve_Vectorized
+    ("cad2edef5ecea3ba", OverKind::Tile8x8), // Transmission: 129,600 at 2160p
+    ("e4a9f58e3acfcf7b", OverKind::Tile8x8), // ProjDecalResolve_Scalarized
 ];
+
+/// The largest render size seen so far, each side on its own (`width << 32
+/// | height`): the title's presented picture and every size the upscaler
+/// path was asked for, input and output ([`note_render_size`]). Only grows,
+/// so a size the title left still bounds; 0 before the first.
+static LARGEST_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Notes a size the title renders or presents at, for [`split_parts`]. One
+/// load when it is not larger than what was seen.
+pub(crate) fn note_render_size(width: u32, height: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let grow = |v: u64| {
+        let (w, h) = ((v >> 32) as u32, v as u32);
+        (width > w || height > h).then(|| u64::from(width.max(w)) << 32 | u64::from(height.max(h)))
+    };
+    if grow(LARGEST_SIZE.load(Relaxed)).is_some() {
+        let _ = LARGEST_SIZE.fetch_update(Relaxed, Relaxed, grow);
+    }
+}
+
+/// The parts of [`PART`] groups a record of `kind` can need at a render size
+/// of `width` x `height`, from 1 to [`SPLIT`]; [`SPLIT`] when the size is
+/// not known.
+fn parts_for(kind: OverKind, width: u32, height: u32) -> u32 {
+    if width == 0 || height == 0 {
+        return SPLIT;
+    }
+    let tiles = |side: u32| u64::from(width.div_ceil(side)) * u64::from(height.div_ceil(side));
+    let most = match kind {
+        OverKind::ByContent => return SPLIT,
+        OverKind::Tile8x8 => tiles(8),
+        OverKind::Tile16x16x4 => tiles(16) * 4,
+        OverKind::Tile16x16x8 => tiles(16) * 8,
+    };
+    most.div_ceil(u64::from(PART)).clamp(1, u64::from(SPLIT)) as u32
+}
+
+/// `VICTORYX_SMART_SPLIT=1` (default off): an [`OVER`] program's dispatch is
+/// cut into only as many parts as its record can need at the largest render
+/// size seen, and not clamped at all when one is enough. Off, every one is
+/// clamped into [`SPLIT`] parts. Exact while the bound holds (the parts left
+/// out would be empty); a pass at a size larger than any noted, which
+/// nothing read shows, would ask more than the host runs, so it waits for
+/// a capture compare. Mainly for cards that cannot run a large dispatch in
+/// x at once (`crate::byteviews::skip_indirect_split`). After
+/// larp-more-better/larp-more-better 2f3d9c9 (GPL-3.0-or-later).
+fn smart_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on("VICTORYX_SMART_SPLIT");
+        if on {
+            tracing::info!("indirect: split dispatches cut to the parts the largest render size needs (VICTORYX_SMART_SPLIT=1)");
+        }
+        on
+    })
+}
+
+/// How many parts an indirect dispatch of [`OVER`] program `hash` is
+/// executed in: [`SPLIT`], or with [`smart_split`] as many as the largest
+/// render size seen needs; `None` when one is enough, so the record is
+/// executed as made, with no clamp.
+pub(crate) fn split_parts(hash: &str) -> Option<u32> {
+    let Ok(i) = OVER.binary_search_by(|(h, _)| (*h).cmp(hash)) else {
+        return Some(SPLIT);
+    };
+    if !smart_split() {
+        return Some(SPLIT);
+    }
+    let v = LARGEST_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+    parts_needed(OVER[i].1, ((v >> 32) as u32, v as u32))
+}
+
+/// [`split_parts`] for a known kind and size.
+fn parts_needed(kind: OverKind, (width, height): (u32, u32)) -> Option<u32> {
+    let n = parts_for(kind, width, height);
+    (n > 1).then_some(n)
+}
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
 /// order.
@@ -639,7 +737,7 @@ const BOUNDED: &[(&str, Bound)] = &[
 /// Whether an indirect dispatch of program `hash` is executed as the title
 /// made it, and why: every program but those of [`OVER`].
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search(&hash).is_ok() {
+    if OVER.binary_search_by(|(h, _)| (*h).cmp(hash)).is_ok() {
         return None;
     }
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
@@ -1204,9 +1302,9 @@ mod clamp_shader_tests {
     #[test]
     fn split_and_bound_lists_are_sorted_and_disjoint() {
         use super::{BOUNDED, OVER};
-        assert!(OVER.windows(2).all(|w| w[0] < w[1]), "OVER out of order");
+        assert!(OVER.windows(2).all(|w| w[0].0 < w[1].0), "OVER out of order");
         assert!(BOUNDED.windows(2).all(|w| w[0].0 < w[1].0), "BOUNDED out of order");
-        for hash in OVER {
+        for (hash, _) in OVER {
             assert!(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).is_err(), "{hash} in both");
         }
     }
@@ -1219,10 +1317,62 @@ mod clamp_shader_tests {
     fn trail_and_in_scattering_passes_run_in_parts() {
         use super::{OVER, bounded};
         for hash in ["0f303afc7d91c03a", "1a90e86251be0059", "731a39171b568298"] {
-            assert!(OVER.binary_search(&hash).is_ok(), "{hash}");
+            assert!(OVER.binary_search_by(|(h, _)| (*h).cmp(hash)).is_ok(), "{hash}");
             assert_eq!(bounded(hash), None, "{hash}");
         }
         // The trail map's whole dispatch fits the parts: one full, one group.
         assert!(65_536 <= super::SPLIT * super::PART);
+    }
+
+    /// `VICTORYX_SMART_SPLIT`: the parts a record can need at a size, from
+    /// the kinds' arithmetic.
+    #[test]
+    fn smart_split_parts_follow_the_render_size() {
+        use super::{OverKind, SPLIT, parts_for, parts_needed};
+        // 2560x1440: 57,600 groups of 8x8 and of 16x16x4 (one part, no
+        // clamp), 115,200 of the final gather (two).
+        assert_eq!(parts_needed(OverKind::Tile8x8, (2560, 1440)), None);
+        assert_eq!(parts_needed(OverKind::Tile16x16x4, (2560, 1440)), None);
+        assert_eq!(parts_needed(OverKind::Tile16x16x8, (2560, 1440)), Some(2));
+        // 3840x2160: 129,600 and 259,200 groups.
+        assert_eq!(parts_for(OverKind::Tile8x8, 3840, 2160), 2);
+        assert_eq!(parts_for(OverKind::Tile16x16x4, 3840, 2160), 2);
+        assert_eq!(parts_for(OverKind::Tile16x16x8, 3840, 2160), 4);
+        // 1920x1080: the final gather's 65,280 fit one part.
+        assert_eq!(parts_needed(OverKind::Tile16x16x8, (1920, 1080)), None);
+        // An unknown size, a pass by content, or one past every part keeps
+        // every part.
+        assert_eq!(parts_needed(OverKind::Tile8x8, (0, 0)), Some(SPLIT));
+        assert_eq!(parts_needed(OverKind::ByContent, (640, 360)), Some(SPLIT));
+        assert_eq!(parts_for(OverKind::Tile16x16x8, 8192, 8192), SPLIT);
+    }
+
+    /// The largest size grows each side on its own and never shrinks.
+    #[test]
+    fn largest_render_size_only_grows_per_side() {
+        use super::{LARGEST_SIZE, note_render_size};
+        use std::sync::atomic::Ordering::Relaxed;
+        let side = || {
+            let v = LARGEST_SIZE.load(Relaxed);
+            ((v >> 32) as u32, v as u32)
+        };
+        // Sizes past any other test's, so a test that runs alongside sees
+        // nothing smaller.
+        note_render_size(20_000, 10_000);
+        note_render_size(10_000, 30_000);
+        assert_eq!(side(), (20_000, 30_000));
+        note_render_size(640, 360);
+        assert_eq!(side(), (20_000, 30_000));
+    }
+
+    /// An [`OVER`] program keeps every part unless the switch is on; any
+    /// other program is not asked about.
+    #[test]
+    fn split_parts_defaults_to_every_part() {
+        use super::{SPLIT, split_parts};
+        if !vx_core::switch::on("VICTORYX_SMART_SPLIT") {
+            assert_eq!(split_parts("2dc364df5d3278b8"), Some(SPLIT));
+        }
+        assert_eq!(split_parts("0000000000000000"), Some(SPLIT));
     }
 }

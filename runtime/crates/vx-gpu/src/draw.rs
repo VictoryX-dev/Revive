@@ -10024,8 +10024,20 @@ impl State {
         let native_large_1d = based.is_some()
             && exempt.is_none()
             && crate::host::host().is_some_and(|h| crate::byteviews::skip_indirect_split(&h.device));
+        // How many parts a split record is executed in; 0, none
+        // (`VICTORYX_SMART_SPLIT`: one part is enough at the largest render
+        // size seen, so the record is executed as made, as on a card that
+        // runs it whole).
+        let split_n = match p.stages.first() {
+            Some(stage) if based.is_some() && exempt.is_none() && !native_large_1d => {
+                crate::indirect::split_parts(stage.shader.hash.as_str()).unwrap_or(0)
+            }
+            _ => 0,
+        };
+        #[cfg(feature = "diagnostics")]
+        let elided = based.is_some() && exempt.is_none() && !native_large_1d && split_n == 0;
         let parts = based
-            .filter(|_| exempt.is_none() && !native_large_1d)
+            .filter(|_| split_n > 0)
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
@@ -10060,9 +10072,10 @@ impl State {
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
             // Diagnostics: whether a record executed as made by its count's
-            // bound asks more than the host runs.
+            // bound asks more than the host runs; also one left whole by
+            // `VICTORYX_SMART_SPLIT`, whose bound is the render size.
             #[cfg(feature = "diagnostics")]
-            let checked = exempt.is_some() && {
+            let checked = (exempt.is_some() || elided) && {
                 let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
                 crate::indirect::record_check(list, (&bounded, at), tag.unwrap_or(u32::MAX))
             };
@@ -10119,7 +10132,8 @@ impl State {
         list.mark_work();
         unsafe {
             if let Some(((param, dword), signature)) = &parts {
-                for part in 0..crate::indirect::SPLIT {
+                // The clamp writes every part; past `split_n` they are empty.
+                for part in 0..split_n {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
