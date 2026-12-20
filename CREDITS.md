@@ -329,6 +329,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
     `preload_on_creation` became `vx-gpu` `pipeline/make.rs` `hold_all_asked`, as a switch
     on by default (`VICTORYX_HOLD_ALL_PIPELINES`, `0` to opt out), with its
     `LARP_LAZY_PIPELINES` as `VICTORYX_LAZY_PIPELINES`.
+  - The depth-plane twin of a depth texture with a stencil plane made when a shader view of
+    the plane first asks for it, not with the texture (its lazy plane twin), as a switch on
+    by default (`VICTORYX_TWIN_TRIM`); its looser twin versioning is not ported.
 
 ## Fixes from larp-more-better
 

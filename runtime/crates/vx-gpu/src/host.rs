@@ -3229,6 +3229,11 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
+    /// The last twin copy recorded, while only barriers were recorded
+    /// behind it ([`TwinRepeat`], `VICTORYX_TWIN_TRIM`); live while
+    /// `twin_repeat_live`, which any command of another kind clears.
+    twin_repeat: Mutex<TwinRepeat>,
+    twin_repeat_live: std::sync::atomic::AtomicBool,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -3888,6 +3893,7 @@ fn record_plane_pass(
                 list.DrawInstanced(3, 1, 0, 0);
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
+            crate::resource::TRIM_LINE[crate::resource::TRIM_PLANE_PASSES].fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -3921,6 +3927,93 @@ fn twin_copy_indices(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
         .collect()
 }
 
+/// A twin copy as a list recorded it ([`HostList::twin_in`],
+/// [`HostList::twin_out`]): the depth texture and twin (by address: the
+/// list holds both until its reset, `HostList::stated` and
+/// [`HostList::holds_twin`]), the barrier's range as the title gave it,
+/// and the direction (`colour`: into the twin).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TwinCopy {
+    depth: usize,
+    twin: usize,
+    sub: [u32; 6],
+    colour: bool,
+}
+
+impl TwinCopy {
+    fn of(
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        sub: [u32; 6],
+        colour: bool,
+    ) -> Self {
+        Self {
+            depth: std::sync::Arc::as_ptr(depth) as usize,
+            twin: std::sync::Arc::as_ptr(twin) as usize,
+            sub,
+            colour,
+        }
+    }
+}
+
+/// The last twin copy a list recorded (`VICTORYX_TWIN_TRIM`). A copy makes
+/// both sides hold the same in its range; while nothing but barriers is
+/// recorded behind it (`HostList::twin_repeat_live`, which every other
+/// command clears: [`HostList::mark_work`],
+/// [`HostList::flush_pending_barriers`]), the exact copy the other way
+/// copies those same bytes back and changes nothing. Strict on purpose:
+/// the same depth texture, twin and range as given, the other direction
+/// only; no command of another kind is judged harmless (`skuza-oss/vodka`'s
+/// twin versioning keeps its pairs across such commands, and is not
+/// ported).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TwinRepeat {
+    last: Option<TwinCopy>,
+}
+
+impl TwinRepeat {
+    /// `copy` was just recorded.
+    fn copied(&mut self, copy: TwinCopy) {
+        self.last = Some(copy);
+    }
+
+    /// Whether `next` copies back exactly what the last copy recorded
+    /// copied: the same pair and range, the other way.
+    fn repeats(&self, next: TwinCopy) -> bool {
+        self.last.is_some_and(|last| {
+            last.depth == next.depth && last.twin == next.twin && last.sub == next.sub && last.colour != next.colour
+        })
+    }
+}
+
+/// The depth twins' line (every 5 s, at info level, release builds too;
+/// nothing while no twin was copied): per frame over `frames`, the twin
+/// copies each way, the depth planes drawn from their twins, the copies
+/// back into a texture whose depth plane twin no view asked for, and the
+/// exact copies back with only barriers between ([`TwinRepeat`]), found and
+/// not recorded. What `VICTORYX_TWIN_TRIM` could save on a play.
+fn twin_trim_line(frames: f64) {
+    use crate::resource::{TRIM_LINE, twin_trim};
+    let [copies_in, copies_out, passes, unasked, repeats, skipped]: [u64; 6] =
+        std::array::from_fn(|i| TRIM_LINE[i].swap(0, Ordering::Relaxed));
+    if copies_in + copies_out + repeats == 0 || frames <= 0.0 {
+        return;
+    }
+    let per = |n: u64| n as f64 / frames;
+    tracing::info!(
+        "depth twins per frame: {:.2} copies into twins, {:.2} into depth textures, {:.2} depth planes drawn from \
+         their twins, {:.2} copies back into a depth plane no view asked a twin for, {:.2} exact copies back with only \
+         barriers since the copy the other way ({:.2} of them not recorded; VICTORYX_TWIN_TRIM {})",
+        per(copies_in),
+        per(copies_out),
+        per(passes),
+        per(unasked),
+        per(repeats),
+        per(skipped),
+        if twin_trim() { "on" } else { "off" },
+    );
+}
+
 /// Records into `list` the copy of the subresources `sub` (a barrier's
 /// range) of depth texture `depth` into its colour twin (`colour`) or of
 /// the twin's into the depth texture, each side where a copy may read or
@@ -3943,13 +4036,17 @@ fn record_twin_copy(
         (&twin.colour.texture, depth)
     };
     crate::resource::TWINS[2 + usize::from(colour)].fetch_add(1, Ordering::Relaxed);
+    {
+        use crate::resource::{TRIM_COPIES_IN, TRIM_COPIES_OUT, TRIM_LINE};
+        TRIM_LINE[if colour { TRIM_COPIES_IN } else { TRIM_COPIES_OUT }].fetch_add(1, Ordering::Relaxed);
+    }
     // shortcut: the depth plane's twin is not given the plane (that is a
     // pass the other way: the plane read by a shader, the twin as its
     // target). The twin then lacks what draws and clears wrote to the
     // plane since shaders last wrote the twin. In the title
     // nothing writes that plane but the twin's pass (its 192 draws against
     // it only test), so the twin lacks nothing. Counted.
-    if colour && twin.plane.is_some() {
+    if colour && twin.plane().is_some() {
         crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
     }
     let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
@@ -8228,6 +8325,8 @@ impl Host {
                 has_gpu_work: std::sync::atomic::AtomicBool::new(false),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                twin_repeat: Mutex::default(),
+                twin_repeat_live: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -13018,6 +13117,8 @@ impl HostList {
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
+        // A twin copy of the last recording is no copy of this one.
+        self.twin_repeat_clear();
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -13112,6 +13213,7 @@ impl HostList {
         self.indirect_epoch.store(0, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
+        self.twin_repeat_clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
@@ -13574,10 +13676,15 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
+        // Ahead of the flush, which ends what a copy recorded before holds.
+        if self.twin_repeat_skips(depth, twin, sub, true) {
+            return;
+        }
         self.flush_pending_barriers();
         if self.twin_copy(depth, twin, sub, true) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
+            self.twin_copied(TwinCopy::of(depth, twin, sub, true));
         }
     }
 
@@ -13589,12 +13696,26 @@ impl HostList {
     /// DEPTH_STENCIL_WRITE for it and back; the pass leaves the list with
     /// its own state, which the next draw or dispatch replaces with the
     /// title's before it sets anything ([`HostList::pass_state_left`]).
+    ///
+    /// With `VICTORYX_TWIN_TRIM`, neither the copy nor the pass where this
+    /// is the exact copy back of the twin copy recorded last, with only
+    /// barriers recorded between ([`TwinRepeat`]): no shader, draw, clear
+    /// or copy wrote either side since, so the depth texture holds what it
+    /// held when the twin was given it, as the console's (one texture)
+    /// does. A depth plane no unordered access view asked a twin for has
+    /// none to draw ([`crate::resource::Twin::plane`]): it keeps what it
+    /// holds, as the console's.
     pub(crate) fn twin_out(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
+        use crate::resource::{TRIM_LINE, TRIM_PLANE_UNASKED};
+        // Ahead of the flush, which ends what a copy recorded before holds.
+        if self.twin_repeat_skips(depth, twin, sub, false) {
+            return;
+        }
         self.flush_pending_barriers();
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
@@ -13603,16 +13724,23 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-        let Some(plane) = &twin.plane else { return };
-        crate::query::outside(self, || {
-            let [write, back] = crate::barriers::depth_written(depth);
-            crate::barriers::record_textures7(&self.list7, &[write]);
-            self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
-            self.own_use(plane, UNORDERED_ACCESS);
-            crate::barriers::record_textures7(&self.list7, &[back]);
-        });
-        self.pass_state.store(true, Ordering::Relaxed);
+        if twin.has_plane() && !twin.plane_asked() {
+            TRIM_LINE[TRIM_PLANE_UNASKED].fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(plane) = twin.plane() {
+            crate::query::outside(self, || {
+                let [write, back] = crate::barriers::depth_written(depth);
+                crate::barriers::record_textures7(&self.list7, &[write]);
+                self.own_use(plane, PIXEL_SHADER_RESOURCE);
+                record_plane_pass(&self.list, &depth.texture, &plane.texture);
+                self.own_use(plane, UNORDERED_ACCESS);
+                crate::barriers::record_textures7(&self.list7, &[back]);
+            });
+            self.pass_state.store(true, Ordering::Relaxed);
+        }
+        // Behind the pass, which writes the depth plane alone: the colour
+        // twin (or the stencil plane's) and what was copied from it match.
+        self.twin_copied(TwinCopy::of(depth, twin, sub, false));
     }
 
     /// Before a draw or dispatch sets anything on the list: whether the
@@ -13902,12 +14030,81 @@ impl HostList {
     /// relies on it: queued barriers go ahead of it), so the list no longer
     /// holds only title barriers ([`HostList::barriers_only`]). The close
     /// flushes with [`HostList::flush_pending_barriers_slow_if_any`].
+    ///
+    /// No twin copy recorded before it is taken as still holding behind it
+    /// ([`HostList::twin_repeat_clear`]).
     #[inline]
     pub(crate) fn flush_pending_barriers(&self) {
+        self.twin_repeat_clear();
+        self.flush_title_barriers();
+    }
+
+    /// [`HostList::flush_pending_barriers`] where only barriers or a twin
+    /// copy follow (`crate::barriers::title_groups`): a twin copy recorded
+    /// before it is still taken as holding ([`TwinRepeat`]).
+    #[inline]
+    pub(crate) fn flush_title_barriers(&self) {
         if self.work.load(Ordering::Relaxed) != LIST_COMMANDS {
             self.work.store(LIST_COMMANDS, Ordering::Relaxed);
         }
         self.flush_pending_barriers_slow_if_any();
+    }
+
+    /// No twin copy recorded so far is taken as still holding: a command of
+    /// another kind than a barrier was, or is about to be, recorded (or the
+    /// list was opened again). One atomic load while none is held.
+    #[inline]
+    pub(crate) fn twin_repeat_clear(&self) {
+        if self.twin_repeat_live.load(Ordering::Relaxed) {
+            self.twin_repeat_live.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a copy of `depth`'s subresources `sub` into its twin
+    /// (`colour`) or back is the exact copy the other way of the last twin
+    /// copy recorded, with only barriers recorded between: the two hold the
+    /// same in that range, so the copy changes nothing ([`TwinRepeat`]).
+    /// Counted; with `VICTORYX_TWIN_TRIM` the copy is not recorded (true),
+    /// and the next one is recorded again.
+    fn twin_repeat_skips(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        sub: [u32; 6],
+        colour: bool,
+    ) -> bool {
+        use crate::resource::{TRIM_LINE, TRIM_REPEATS, TRIM_SKIPPED};
+        if !self.twin_repeat_found(TwinCopy::of(depth, twin, sub, colour)) {
+            return false;
+        }
+        TRIM_LINE[TRIM_REPEATS].fetch_add(1, Ordering::Relaxed);
+        if !crate::resource::twin_trim() {
+            return false;
+        }
+        TRIM_LINE[TRIM_SKIPPED].fetch_add(1, Ordering::Relaxed);
+        // What the list is told of the copy stays as if recorded.
+        self.holds_twin(twin);
+        if !colour {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+        }
+        self.twin_repeat_clear();
+        true
+    }
+
+    /// A twin copy was just recorded ([`HostList::twin_copy`]): until a
+    /// command of another kind than a barrier, the two hold the same in its
+    /// range ([`HostList::twin_repeat_skips`]).
+    fn twin_copied(&self, copy: TwinCopy) {
+        self.twin_repeat.lock().unwrap_or_else(|e| e.into_inner()).copied(copy);
+        self.twin_repeat_live.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether `next` is the exact copy back of the last twin copy recorded
+    /// with only barriers since ([`HostList::twin_repeat_skips`]).
+    fn twin_repeat_found(&self, next: TwinCopy) -> bool {
+        self.twin_repeat_live.load(Ordering::Relaxed)
+            && self.twin_repeat.lock().unwrap_or_else(|e| e.into_inner()).repeats(next)
     }
 
     /// [`HostList::flush_pending_barriers`] without marking a command of
@@ -13970,10 +14167,19 @@ impl HostList {
 
     /// Records that this list contains at least one GPU-executing command
     /// (draw, dispatch, copy, clear, resolve, barrier, query, or RT build),
-    /// flushing any coalesced pending title barriers first.
+    /// flushing any coalesced pending title barriers first. No twin copy
+    /// recorded before it is taken as still holding ([`TwinRepeat`]).
     #[inline]
     pub(crate) fn mark_work(&self) {
         self.flush_pending_barriers();
+        self.has_gpu_work.store(true, Ordering::Relaxed);
+    }
+
+    /// [`HostList::mark_work`] for barriers only (title barriers, waits on
+    /// twins): a twin copy recorded before them still holds behind them.
+    #[inline]
+    pub(crate) fn mark_barrier_work(&self) {
+        self.flush_title_barriers();
         self.has_gpu_work.store(true, Ordering::Relaxed);
     }
 
@@ -17144,6 +17350,7 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            twin_trim_line(line_frames);
             crate::made::log(line_frames);
             crate::allocators::log(line_frames);
             {
@@ -20655,6 +20862,8 @@ pub(crate) mod pix_test_support {
             has_gpu_work: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
+            twin_repeat: Mutex::default(),
+            twin_repeat_live: std::sync::atomic::AtomicBool::new(false),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
             indirect_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -22594,5 +22803,372 @@ mod fold_list_tests {
             assert!(!list.barriers_only());
             list.deferred().ends_at_write = false;
         });
+    }
+}
+
+#[cfg(test)]
+mod twin_trim_tests {
+    use super::pix_test_support::mock_host_list;
+    use super::*;
+
+    const WHOLE: [u32; 6] = crate::barriers::WHOLE;
+
+    fn copy(depth: usize, twin: usize, sub: [u32; 6], colour: bool) -> TwinCopy {
+        TwinCopy { depth, twin, sub, colour }
+    }
+
+    #[test]
+    fn a_repeat_is_the_same_pair_and_range_the_other_way_only() {
+        let mut repeat = TwinRepeat::default();
+        assert!(!repeat.repeats(copy(1, 2, WHOLE, false)), "nothing recorded yet");
+        repeat.copied(copy(1, 2, WHOLE, true));
+        assert!(repeat.repeats(copy(1, 2, WHOLE, false)));
+        assert!(!repeat.repeats(copy(1, 2, WHOLE, true)), "the same direction again");
+        assert!(!repeat.repeats(copy(3, 2, WHOLE, false)), "another depth texture");
+        assert!(!repeat.repeats(copy(1, 3, WHOLE, false)), "another twin");
+        let range = [1, 1, 0, 1, 0, 1];
+        assert!(!repeat.repeats(copy(1, 2, range, false)), "a part of the range");
+        repeat.copied(copy(1, 2, range, false));
+        assert!(repeat.repeats(copy(1, 2, range, true)));
+        assert!(!repeat.repeats(copy(1, 2, WHOLE, true)), "more than the range");
+        assert!(!repeat.repeats(copy(1, 2, [1, 0, 0, 0, 0, 0], true)), "the same subresource named another way");
+    }
+
+    #[test]
+    fn only_barriers_keep_a_twin_copy_on_the_list() {
+        let (list, _log) = mock_host_list();
+        let into = copy(1, 2, WHOLE, true);
+        let back = copy(1, 2, WHOLE, false);
+        assert!(!list.twin_repeat_found(back));
+        list.twin_copied(into);
+        assert!(list.twin_repeat_found(back));
+        assert!(!list.twin_repeat_found(into));
+        // Title barriers (recorded, or flushed ahead of a twin copy) and
+        // waits on twins.
+        list.mark_barrier_work();
+        list.flush_title_barriers();
+        assert!(list.twin_repeat_found(back));
+        // Every command of another kind: draws, dispatches, clears, copies,
+        // queries, resolves and builds mark work or flush first.
+        list.mark_work();
+        assert!(!list.twin_repeat_found(back));
+        list.twin_copied(into);
+        list.flush_pending_barriers();
+        assert!(!list.twin_repeat_found(back));
+        list.twin_copied(into);
+        list.twin_repeat_clear();
+        assert!(!list.twin_repeat_found(back));
+        // A new copy replaces the last.
+        list.twin_copied(into);
+        list.twin_copied(back);
+        assert!(list.twin_repeat_found(into));
+        assert!(!list.twin_repeat_found(back));
+    }
+
+    /// What lies between the copy into the twin and the copy back.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Between {
+        Barriers,
+        Draw,
+        Clear,
+        Copy,
+    }
+
+    const SIDE: u32 = 64;
+
+    /// Runs on WARP: a depth texture cleared to a depth, copied into its
+    /// twin (`HostList::twin_in`'s copy), then `between`, then copied back
+    /// unless the list's record says it repeats the first copy and `trim`
+    /// (or `force_skip`): the depth texture's bytes, and whether the copy
+    /// back was left out. The list's record is driven as the real paths
+    /// drive it (barriers mark barrier work, the writes mark work).
+    fn run(between: Between, trim: bool, force_skip: bool) -> (Vec<u8>, bool) {
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.expect("factory");
+        let warp: IDXGIAdapter = unsafe { factory.EnumWarpAdapter() }.expect("WARP");
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(&warp, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0, &mut device) }
+            .expect("device");
+        let device = device.expect("device");
+        let (record, _log) = mock_host_list();
+        let into = copy(10, 20, WHOLE, true);
+        let back = copy(10, 20, WHOLE, false);
+        // SAFETY: plain D3D12 objects and commands on live resources; the
+        // list is waited for before its resources go.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            let texture = |flags, state, format| {
+                let mut r: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(SIDE),
+                            Height: SIDE,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: format,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut r,
+                    )
+                    .unwrap();
+                r.unwrap()
+            };
+            let buffer = |kind, state| {
+                let mut r: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: u64::from(SIDE * SIDE * 4),
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut r,
+                    )
+                    .unwrap();
+                r.unwrap()
+            };
+            // The depth texture and its twin as `crate::resource` makes them:
+            // one R32 typeless family, the twin with unordered access only.
+            let depth = texture(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, DXGI_FORMAT_R32_TYPELESS);
+            let twin =
+                texture(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, DXGI_FORMAT_R32_TYPELESS);
+            let upload = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let readback = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let mut mapped = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut mapped)).unwrap();
+            std::slice::from_raw_parts_mut(mapped.cast::<f32>(), (SIDE * SIDE) as usize).fill(0.125);
+            upload.Unmap(0, None);
+
+            let heap = |kind, count, flags| -> ID3D12DescriptorHeap {
+                device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: count, Flags: flags, NodeMask: 0 })
+                    .unwrap()
+            };
+            let dsv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
+            let shown = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+            let cpu = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
+            device.CreateDepthStencilView(
+                &depth,
+                Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format: DXGI_FORMAT_D32_FLOAT,
+                    ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                }),
+                dsv.GetCPUDescriptorHandleForHeapStart(),
+            );
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            for h in [&shown, &cpu] {
+                device.CreateUnorderedAccessView(&twin, None, Some(&uav), h.GetCPUDescriptorHandleForHeapStart());
+            }
+            let footprint = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(resource),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R32_TYPELESS,
+                            Width: SIDE,
+                            Height: SIDE,
+                            Depth: 1,
+                            RowPitch: SIDE * 4,
+                        },
+                    },
+                },
+            };
+            let whole = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(resource),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let (uav_state, source, dest) = (
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+
+            // The depth the title drew, then the copy into the twin.
+            list.ClearDepthStencilView(dsv.GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, 0.25, 0, None);
+            list.ResourceBarrier(&[
+                transition(&depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, source),
+                transition(&twin, uav_state, dest),
+            ]);
+            list.CopyResource(&twin, &depth);
+            list.ResourceBarrier(&[transition(&twin, dest, uav_state)]);
+            record.twin_copied(into);
+            // The title's barriers, then what lies between.
+            let wait = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::transmute_copy(&twin) }),
+                },
+                ..Default::default()
+            };
+            record.mark_barrier_work();
+            list.ResourceBarrier(std::slice::from_ref(&wait));
+            match between {
+                Between::Barriers => {
+                    record.mark_barrier_work();
+                    list.ResourceBarrier(std::slice::from_ref(&wait));
+                }
+                Between::Draw => {
+                    // Shaders write the twin where x < 32.
+                    let vs = compile(PLANE_CORNERS, windows::core::s!("corner"), windows::core::s!("vs_5_1")).unwrap();
+                    let ps = compile(
+                        "RWTexture2D<float> twin : register(u0);\n\
+                         void write(float4 p : SV_Position) { uint2 xy = uint2(p.xy); if (xy.x < 32) twin[xy] = 0.75; }",
+                        windows::core::s!("write"),
+                        windows::core::s!("ps_5_1"),
+                    )
+                    .unwrap();
+                    let range = D3D12_DESCRIPTOR_RANGE {
+                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                        NumDescriptors: 1,
+                        ..Default::default()
+                    };
+                    let root = root_signature_from_params(
+                        &device,
+                        &[D3D12_ROOT_PARAMETER {
+                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+                            },
+                            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                        }],
+                    )
+                    .unwrap();
+                    let pipeline: ID3D12PipelineState = device
+                        .CreateGraphicsPipelineState(&D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                            pRootSignature: std::mem::transmute_copy(&root),
+                            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
+                            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr().cast(), BytecodeLength: ps.len() },
+                            SampleMask: u32::MAX,
+                            RasterizerState: D3D12_RASTERIZER_DESC {
+                                FillMode: D3D12_FILL_MODE_SOLID,
+                                CullMode: D3D12_CULL_MODE_NONE,
+                                ..Default::default()
+                            },
+                            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    record.mark_work();
+                    list.SetDescriptorHeaps(&[Some(shown.clone())]);
+                    list.SetGraphicsRootSignature(&root);
+                    list.SetPipelineState(&pipeline);
+                    list.SetGraphicsRootDescriptorTable(0, shown.GetGPUDescriptorHandleForHeapStart());
+                    list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    list.RSSetViewports(&[D3D12_VIEWPORT {
+                        Width: SIDE as f32,
+                        Height: SIDE as f32,
+                        MaxDepth: 1.0,
+                        ..Default::default()
+                    }]);
+                    list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: SIDE as i32, bottom: SIDE as i32 }]);
+                    list.DrawInstanced(3, 1, 0, 0);
+                    // Kept alive until the list ran (the caller waits).
+                    std::mem::forget((root, pipeline));
+                }
+                Between::Clear => {
+                    record.mark_work();
+                    list.SetDescriptorHeaps(&[Some(shown.clone())]);
+                    list.ClearUnorderedAccessViewFloat(
+                        shown.GetGPUDescriptorHandleForHeapStart(),
+                        cpu.GetCPUDescriptorHandleForHeapStart(),
+                        &twin,
+                        &[0.5; 4],
+                        &[],
+                    );
+                }
+                Between::Copy => {
+                    record.mark_barrier_work();
+                    list.ResourceBarrier(&[transition(&twin, uav_state, dest)]);
+                    record.mark_work();
+                    list.CopyTextureRegion(&whole(&twin), 0, 0, 0, &footprint(&upload), None);
+                    record.mark_barrier_work();
+                    list.ResourceBarrier(&[transition(&twin, dest, uav_state)]);
+                }
+            }
+            record.mark_barrier_work();
+            list.ResourceBarrier(std::slice::from_ref(&wait));
+            // The copy back (`HostList::twin_out`), unless it repeats.
+            let skipped = force_skip || (trim && record.twin_repeat_found(back));
+            if !skipped {
+                list.ResourceBarrier(&[transition(&twin, uav_state, source), transition(&depth, source, dest)]);
+                list.CopyResource(&depth, &twin);
+                list.ResourceBarrier(&[transition(&twin, source, uav_state), transition(&depth, dest, source)]);
+            }
+            list.CopyTextureRegion(&footprint(&readback), 0, 0, 0, &whole(&depth), None);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            assert_eq!(WaitForSingleObject(event, INFINITE), windows::Win32::Foundation::WAIT_OBJECT_0);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            let mut read = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut read)).unwrap();
+            let bytes = std::slice::from_raw_parts(read.cast::<u8>(), (SIDE * SIDE * 4) as usize).to_vec();
+            readback.Unmap(0, None);
+            (bytes, skipped)
+        }
+    }
+
+    /// The depth texture's bytes with `VICTORYX_TWIN_TRIM` on and off are
+    /// the same when shaders (a draw), a clear or a copy wrote the twin
+    /// between the copy into it and the copy back, and with only barriers
+    /// between; the copy back is left out in that last case alone. The
+    /// writes do show (a copy back left out where they lie between would
+    /// change the bytes), so the comparison would catch a wrong skip.
+    #[test]
+    fn warp_depth_bytes_match_with_the_trim_on_and_off() {
+        let depth_of = |bytes: &[u8], x: usize, y: usize| {
+            let at = (y * SIDE as usize + x) * 4;
+            f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+        };
+        for between in [Between::Barriers, Between::Draw, Between::Clear, Between::Copy] {
+            let (old, old_skipped) = run(between, false, false);
+            let (new, new_skipped) = run(between, true, false);
+            assert!(!old_skipped, "{between:?}: switch off never leaves a copy out");
+            assert_eq!(new_skipped, between == Between::Barriers, "{between:?}");
+            assert!(old == new, "{between:?}: the depth texture differs with the trim on");
+            let (wrong, _) = run(between, true, true);
+            let expected = match between {
+                Between::Barriers => [0.25, 0.25],
+                Between::Draw => [0.75, 0.25],
+                Between::Clear => [0.5, 0.5],
+                Between::Copy => [0.125, 0.125],
+            };
+            assert_eq!([depth_of(&new, 1, 5), depth_of(&new, 40, 5)], expected, "{between:?}");
+            assert_eq!(wrong == new, between == Between::Barriers, "{between:?}: a wrong skip would show");
+        }
     }
 }
