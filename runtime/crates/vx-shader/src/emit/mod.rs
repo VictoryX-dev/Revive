@@ -2236,3 +2236,251 @@ mod no_live_quads_tests {
         super::lower::TEST_AMD_FAST_FP.set(prev_fp);
     }
 }
+
+#[cfg(test)]
+mod emit_helper_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_shader_opt_parses_decimal_and_hex_only() {
+        assert_eq!(parse_explicit_shader_opt(None), None);
+        assert_eq!(parse_explicit_shader_opt(Some("")), None);
+        assert_eq!(parse_explicit_shader_opt(Some("  ")), None);
+        assert_eq!(parse_explicit_shader_opt(Some(" 42 ")), Some(42));
+        assert_eq!(parse_explicit_shader_opt(Some("0")), Some(0));
+        assert_eq!(parse_explicit_shader_opt(Some("0x19")), Some(0x19));
+        assert_eq!(
+            parse_explicit_shader_opt(Some(" 0xdeadBEEF ")),
+            Some(0xdead_beef)
+        );
+        assert_eq!(
+            parse_explicit_shader_opt(Some("0xFFFFFFFF")),
+            Some(u32::MAX)
+        );
+        assert_eq!(
+            parse_explicit_shader_opt(Some("4294967295")),
+            Some(u32::MAX)
+        );
+        // Overflow, bad digits, an empty prefix, a sign and an upper-case prefix are refused.
+        for bad in [
+            "4294967296",
+            "0x100000000",
+            "0x",
+            "0xZZ",
+            "abc",
+            "-1",
+            "0X19",
+            "1.5",
+        ] {
+            assert_eq!(parse_explicit_shader_opt(Some(bad)), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn loop_limit_parses_positive_values_and_falls_back_to_the_default() {
+        assert_eq!(DEFAULT_LOOP_LIMIT, 1 << 20);
+        assert_eq!(super::lower::LOOP_LIMIT, DEFAULT_LOOP_LIMIT);
+        assert_eq!(parse_loop_limit(Some(" 0x10 ")), 0x10);
+        assert_eq!(parse_loop_limit(Some("1000")), 1000);
+        assert_eq!(parse_loop_limit(Some("0xFFFFFFFF")), u32::MAX);
+        assert_eq!(parse_loop_limit(Some("1")), 1);
+        // Unset, empty, zero, negative, non-numeric and overflowing values keep the default.
+        for fallback in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some(" 0 "),
+            Some("0x0"),
+            Some("-3"),
+            Some("abc"),
+            Some("0x"),
+            Some("4294967296"),
+        ] {
+            assert_eq!(
+                parse_loop_limit(fallback),
+                DEFAULT_LOOP_LIMIT,
+                "{fallback:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stage_root_cap_and_root_dwords_follow_the_host_layout() {
+        assert_eq!(ROOT_SIGNATURE_DWORDS, 64);
+        assert_eq!(stage_root_cap(HwStage::Cs), 64);
+        assert_eq!(stage_root_cap(HwStage::Ps), 36);
+        for stage in [
+            HwStage::Ls,
+            HwStage::Hs,
+            HwStage::Es,
+            HwStage::Gs,
+            HwStage::Vs,
+            HwStage::Ms,
+        ] {
+            assert_eq!(stage_root_cap(stage), 28, "{stage:?}");
+        }
+
+        assert_eq!(root_dwords_of(0, &[], &[], &[], 0), 0);
+        assert_eq!(root_dwords_of(3, &[], &[], &[], 0), 3);
+        // Each root CBV is two dwords; the tables slot is one, any other root SRV two.
+        assert_eq!(root_dwords_of(0, &[0, 1], &[], &[], 0), 4);
+        assert_eq!(root_dwords_of(0, &[], &[SLOT_TABLES], &[], 0), 1);
+        assert_eq!(root_dwords_of(0, &[], &[5], &[], 0), 2);
+        assert_eq!(root_dwords_of(0, &[], &[SLOT_TABLES, 5, 6], &[], 0), 5);
+        // Root UAVs below 64 are one dword, the rest two.
+        assert_eq!(root_dwords_of(0, &[], &[], &[0, 63], 0), 2);
+        assert_eq!(root_dwords_of(0, &[], &[], &[64, 200], 0), 4);
+        assert_eq!(root_dwords_of(0, &[], &[], &[0, 63, 64, 100], 0), 6);
+        // Tables are a dword each, and everything adds up.
+        assert_eq!(
+            root_dwords_of(2, &[0, 1], &[SLOT_TABLES, 5], &[0, 64], 3),
+            2 + 4 + 3 + 3 + 3
+        );
+    }
+
+    #[test]
+    fn bundle_len_and_promoted_tables_split_only_from_two_on() {
+        // A bundle of 0 or 1 holds no promoted SRVs; past the count it takes what is there.
+        assert_eq!(bundle_len(0, 0), 0);
+        assert_eq!(bundle_len(0, 2), 0);
+        assert_eq!(bundle_len(1, 2), 0);
+        assert_eq!(bundle_len(3, 0), 0);
+        assert_eq!(bundle_len(10, 1), 0);
+        assert_eq!(bundle_len(2, 2), 2);
+        assert_eq!(bundle_len(5, 3), 3);
+        assert_eq!(bundle_len(5, 5), 5);
+        assert_eq!(bundle_len(5, 9), 5);
+        assert_eq!(bundle_len(10, 255), 10);
+
+        // table_srvs - bundled + (bundled != 0) + samplers + (table_uavs != 0)
+        assert_eq!(promoted_tables_of(0, 0, 0, 0), 0);
+        assert_eq!(promoted_tables_of(4, 0, 0, 0), 4);
+        assert_eq!(promoted_tables_of(4, 1, 0, 0), 4);
+        assert_eq!(promoted_tables_of(4, 2, 0, 0), 3);
+        assert_eq!(promoted_tables_of(4, 2, 3, 0), 6);
+        assert_eq!(promoted_tables_of(4, 2, 3, 2), 7);
+        assert_eq!(promoted_tables_of(1, 2, 0, 1), 2);
+        assert_eq!(promoted_tables_of(5, 5, 0, 0), 1);
+        assert_eq!(promoted_tables_of(5, 4, 2, 1), 5);
+    }
+
+    #[test]
+    fn container_digest_hashes_the_body_and_ignores_the_header() {
+        // Nothing to hash: an empty body, and any container shorter than 20 bytes.
+        let empty = super::container::hash(&[]);
+        assert_eq!(container_digest(&[]), empty);
+        assert_eq!(container_digest(&[0xAA; 19]), empty);
+
+        let mut container = vec![0u8; 64];
+        for (i, b) in container.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let body = container[20..].to_vec();
+        let digest = container_digest(&container);
+        assert_eq!(digest, super::container::hash(&body));
+
+        // Bytes 0..20 are the header and do not enter the digest.
+        let mut header_changed = container.clone();
+        header_changed[..20].fill(0x55);
+        assert_eq!(container_digest(&header_changed), digest);
+        // A body byte does.
+        let mut body_changed = container.clone();
+        body_changed[20] ^= 1;
+        assert_ne!(container_digest(&body_changed), digest);
+        // The digest is the container's own body, 16 bytes long.
+        assert_eq!(digest.len(), 16);
+    }
+
+    #[test]
+    fn loop_report_entries_round_trip_and_reject_a_torn_write() {
+        use super::shader::{LOOP_REPORT_ENTRIES, loop_report_entry, loop_report_read};
+
+        assert_eq!(LOOP_REPORT_ENTRIES, 1 << 16);
+        assert!(LOOP_REPORT_ENTRIES.is_power_of_two());
+
+        for (hash, offset) in [
+            (0u64, 0u32),
+            (0x0000_0001_0000_0002, 0x10),
+            (0xdead_beef_cafe_babe, 0xFFFF_FFFF),
+            (0x0123_4567_89ab_cdef, 0x1234_5678),
+            (u64::MAX, u32::MAX),
+        ] {
+            let (entry, d) = loop_report_entry(hash, offset);
+            assert!(entry < LOOP_REPORT_ENTRIES, "{hash:016x} {offset:#x}");
+            let lo = hash as u32;
+            assert_eq!(
+                entry,
+                (lo ^ offset.wrapping_mul(0x9e37_79b1)) & (LOOP_REPORT_ENTRIES - 1)
+            );
+            assert_eq!(d[0], (hash >> 32) as u32);
+            assert_eq!(d[1], lo);
+            assert_eq!(d[2], offset);
+            assert_eq!(d[3], d[0] ^ d[1] ^ d[2] ^ 0x4c4f_4f50);
+            assert_eq!(
+                loop_report_read(d),
+                Some((hash, offset)),
+                "{hash:016x} {offset:#x}"
+            );
+            // Any one dword overwritten (a store in progress) makes the entry torn.
+            for i in 0..4 {
+                let mut torn = d;
+                torn[i] ^= 1;
+                assert_eq!(
+                    loop_report_read(torn),
+                    None,
+                    "dword {i} of {hash:016x} {offset:#x}"
+                );
+            }
+            // A zeroed entry is never whole.
+            assert_eq!(loop_report_read([0; 4]), None);
+        }
+
+        // The entry index depends on the low half of the hash and the offset
+        // only: two programs differing in their high half share an entry.
+        let (a, _) = loop_report_entry(0x1111_2222_3333_4444, 0x40);
+        let (b, _) = loop_report_entry(0xaaaa_bbbb_3333_4444, 0x40);
+        assert_eq!(a, b);
+        let (c, _) = loop_report_entry(0x1111_2222_3333_4444, 0x41);
+        assert_ne!(a, c);
+        // An entry at the very end of the buffer is the last index.
+        let (entry, d) = loop_report_entry(LOOP_REPORT_ENTRIES as u64 - 1, 0);
+        assert_eq!(entry, LOOP_REPORT_ENTRIES - 1);
+        assert_eq!(
+            loop_report_read(d),
+            Some((LOOP_REPORT_ENTRIES as u64 - 1, 0))
+        );
+    }
+
+    #[test]
+    fn view_slots_lie_past_the_title_limit_and_direct_slots_are_contiguous() {
+        // The heap view and the loop report sit just past the title's null slot.
+        let title = view_title_limit();
+        assert_eq!(heap_view_slot(), title.wrapping_add(1));
+        assert_eq!(loop_report_slot(), title.wrapping_add(2));
+
+        // Direct-constant slots are SLOT_DIRECT_BASE .. SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS.
+        assert_eq!(SLOT_DIRECT_BASE, 128);
+        assert_eq!(MAX_DIRECT_SLOTS, 16);
+        assert!(!is_direct_constant_slot(0));
+        assert!(!is_direct_constant_slot(127));
+        assert!(is_direct_constant_slot(128));
+        assert!(is_direct_constant_slot(143));
+        assert!(!is_direct_constant_slot(144));
+        assert!(!is_direct_constant_slot(255));
+
+        // The slot and bit constants do not overlap one another.
+        assert_eq!(VIEW_STRIDE_BITS, (1 << 29) - 1);
+        assert_eq!(VIEW_CONSTANT, 1 << 29);
+        assert_eq!(VIEW_SIGNED, 1 << 30);
+        assert_eq!(VIEW_INTEGER, 1 << 31);
+        assert_eq!(CONSTANTS_IN_HEAP, 1 << 31);
+        assert_eq!(BYTES_IN_HEAP, CONSTANTS_IN_HEAP);
+        assert_eq!(SHIFT_STRUCTURE, 0x80);
+        assert_eq!(SLOT_SHIFTS, 253);
+        assert_eq!(SLOT_TABLES, 252);
+        assert_eq!(CONSTANTS_REACH, 0x7fff_0000);
+        // The direct-constant range lies below SLOT_TABLES.
+        assert!(SLOT_DIRECT_BASE as u32 + MAX_DIRECT_SLOTS as u32 <= SLOT_TABLES as u32);
+    }
+}
