@@ -432,4 +432,89 @@ mod tests {
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
     }
+
+    #[test]
+    fn exposure_asks_clamp_ignore_non_finite_and_report_active() {
+        ask_exposure(0.0);
+        assert_eq!(exposure_ev(), 0.0);
+        assert!(!exposure_active());
+        assert_eq!(exposure_status(), "");
+
+        ask_exposure(5.0);
+        assert_eq!(exposure_ev(), 2.0);
+        assert!(exposure_active());
+        ask_exposure(-5.0);
+        assert_eq!(exposure_ev(), -2.0);
+        assert!(exposure_active());
+        ask_exposure(0.00005);
+        assert_eq!(exposure_ev(), 0.00005);
+        assert!(!exposure_active());
+        assert_eq!(exposure_status(), "");
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            ask_exposure(bad);
+            assert_eq!(exposure_ev(), 0.0, "{bad}");
+            assert!(!exposure_active());
+        }
+
+        ask_exposure(1.25);
+        let status = exposure_status();
+        assert!(status.contains("+1.25"), "{status}");
+        assert!(status.contains("2.38"), "{status}");
+        ask_exposure(-1.0);
+        let status = exposure_status();
+        assert!(status.contains("-1.00"), "{status}");
+        assert!(status.contains("0.50"), "{status}");
+
+        ask_exposure(0.0);
+        assert_eq!(exposure_ev(), 0.0);
+        assert_eq!(exposure_status(), "");
+    }
+
+    #[test]
+    fn aspect_viewport_for_ignores_empty_sizes_and_pillarboxes_ultrawide() {
+        assert!(aspect_viewport_for([0, 2160], [1920, 1080]).is_none());
+        assert!(aspect_viewport_for([3840, 0], [1920, 1080]).is_none());
+        assert!(aspect_viewport_for([3840, 2160], [0, 1080]).is_none());
+        assert!(aspect_viewport_for([3840, 2160], [1920, 0]).is_none());
+        // Within 1% of the buffer's aspect: nothing to do.
+        assert!(aspect_viewport_for([3840, 2160], [2000, 1120]).is_none());
+        assert!(aspect_viewport_for([3840, 2160], [1930, 1080]).is_none());
+
+        // 32:9 (5120x1440): pillarboxed to half the width, centred.
+        let vp = aspect_viewport_for([3840, 2160], [5120, 1440]).unwrap();
+        assert!((vp.TopLeftX - 960.0).abs() < 1e-2);
+        assert_eq!(vp.TopLeftY, 0.0);
+        assert!((vp.Width - 1920.0).abs() < 1e-2);
+        assert_eq!(vp.Height, 2160.0);
+        assert_eq!((vp.MinDepth, vp.MaxDepth), (0.0, 1.0));
+
+        // 21:9 (3440x1440): pillarboxed and centred; both bars equal.
+        let vp = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
+        assert!((vp.TopLeftX - 491.16).abs() < 0.5);
+        assert!((vp.Width + 2.0 * vp.TopLeftX - 3840.0).abs() < 1e-2);
+        assert_eq!(vp.Height, 2160.0);
+
+        // 16:10 (1920x1200): letterboxed and centred; both bars equal.
+        let vp = aspect_viewport_for([3840, 2160], [1920, 1200]).unwrap();
+        assert_eq!(vp.Width, 3840.0);
+        assert_eq!(vp.TopLeftX, 0.0);
+        assert!((vp.Height + 2.0 * vp.TopLeftY - 2160.0).abs() < 1e-2);
+
+        // A 4:3 buffer on a 16:9 window is pillarboxed to 1200 wide.
+        let vp = aspect_viewport_for([1600, 1200], [1920, 1080]).unwrap();
+        assert!((vp.TopLeftX - 200.0).abs() < 1e-2);
+        assert!((vp.Width - 1200.0).abs() < 1e-2);
+        assert_eq!(vp.Height, 1200.0);
+    }
+
+    #[test]
+    fn stretch_env_turns_the_aspect_viewport_off() {
+        // SAFETY: the only test in this binary that touches the environment, and
+        // `STRETCH` reads it once.
+        unsafe { std::env::set_var("VICTORYX_STRETCH", "1") };
+        assert!(aspect_viewport([3840, 2160]).is_none());
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("VICTORYX_STRETCH") };
+    }
 }
