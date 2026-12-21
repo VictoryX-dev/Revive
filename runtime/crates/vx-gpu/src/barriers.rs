@@ -2094,7 +2094,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 crate::host::uav_barriers_for(
                     &list.list,
                     read.twin_waits.iter().flat_map(|twin| {
-                        std::iter::once(&twin.colour.texture).chain(twin.plane.iter().map(|plane| &plane.texture))
+                        std::iter::once(&twin.colour.texture).chain(twin.plane_if_made().into_iter().map(|plane| &plane.texture))
                     }),
                 );
             }
