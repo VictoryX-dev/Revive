@@ -890,4 +890,200 @@ mod tests {
         let rendered = format_pix_string(&fmt, &args, 0, qwords, args.len());
         assert_eq!(rendered.chars().count(), MAX_OUTPUT_CHARS);
     }
+
+    fn words(words: &[u64]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn run(fmt: &str, args: &[u64]) -> String {
+        let data = words(args);
+        let n = data.len() / 8;
+        format_pix_string(fmt, &data, 0, n, data.len())
+    }
+
+    /// The `PIXEncodeStringInfo` header of an 8-byte-chunk string blob.
+    fn string_header(ansi: bool, alignment: u64) -> u64 {
+        (alignment << STRING_ALIGNMENT_SHIFT)
+            | (8 << STRING_CHUNK_SIZE_SHIFT)
+            | if ansi { STRING_IS_ANSI_BIT } else { 0 }
+    }
+
+    fn ansi_blob(text: &str) -> [u64; 1] {
+        let mut b = [0u8; 8];
+        b[..text.len()].copy_from_slice(text.as_bytes());
+        [u64::from_le_bytes(b)]
+    }
+
+    #[test]
+    fn integers_render_lengths_flags_width_and_precision() {
+        assert_eq!(run("%d", &[(-5i64) as u64]), "-5");
+        assert_eq!(run("%i", &[0xFFFF_FFFF]), "-1");
+        assert_eq!(run("%I64d", &[0xFFFF_FFFF]), "4294967295");
+        assert_eq!(run("%llu", &[u64::MAX]), "18446744073709551615");
+        assert_eq!(run("%hd", &[0x1_0000]), "0");
+        assert_eq!(run("%hhd", &[0xFF]), "-1");
+        assert_eq!(run("%hu", &[0x1_0002]), "2");
+        assert_eq!(run("%x", &[0xDEAD_BEEF]), "deadbeef");
+        assert_eq!(run("%X", &[0xDEAD_BEEF]), "DEADBEEF");
+        assert_eq!(run("%llx", &[0x1234_5678_9ABC_DEF0]), "123456789abcdef0");
+        assert_eq!(run("%o", &[8]), "10");
+        assert_eq!(run("%+d", &[7]), "+7");
+        assert_eq!(run("% d", &[7]), " 7");
+        assert_eq!(run("%05d", &[(-7i64) as u64]), "-0007");
+        assert_eq!(run("%-5d|", &[7]), "7    |");
+        assert_eq!(run("%5.3d", &[7]), "  007");
+        assert_eq!(run("%.0d", &[0]), "");
+        assert_eq!(run("%.0d", &[5]), "5");
+        assert_eq!(run("%#x", &[255]), "0xff");
+        assert_eq!(run("%#X", &[255]), "0XFF");
+        assert_eq!(run("%#x", &[0]), "0");
+        assert_eq!(run("%#o", &[8]), "010");
+        assert_eq!(run("%#o", &[0]), "0");
+        assert_eq!(run("%#.0o", &[0]), "0");
+        assert_eq!(run("%#o", &[64]), "0100");
+    }
+
+    #[test]
+    fn unknown_specifiers_missing_arguments_and_percents() {
+        assert_eq!(run("%y %d", &[3]), "%y 3");
+        assert_eq!(run("%d %d", &[1]), "1 <missing>");
+        assert_eq!(run("%d", &[]), "<missing>");
+        assert_eq!(run("100%% done", &[]), "100% done");
+        assert_eq!(run("abc%", &[]), "abc%");
+        assert_eq!(run("a%nb", &[0]), "ab");
+        assert_eq!(run("%s", &[0]), "(null)");
+        assert_eq!(run("%s", &[0x1234]), "<0x1234>");
+        assert_eq!(run("%s", &[1 << 53]), "<shortcut>");
+        assert_eq!(run("%S", &[0]), "(null)");
+    }
+
+    #[test]
+    fn strings_decode_ansi_and_utf16_blobs_and_advance_the_cursor() {
+        let ansi = [string_header(true, 0), ansi_blob("Sky")[0], 42];
+        assert_eq!(run("%s=%d", &ansi), "Sky=42");
+        assert_eq!(
+            run("%S", &[string_header(true, 0), ansi_blob("Sky")[0]]),
+            "Sky"
+        );
+
+        // UTF-16 with a surrogate pair across two qwords, then a scalar after it.
+        let hi = u64::from_le_bytes([0x48, 0x00, 0x69, 0x00, 0x3D, 0xD8, 0x00, 0xDE]);
+        let lo = u64::from_le_bytes([0x00, 0x00, 0, 0, 0, 0, 0, 0]);
+        let utf16 = [string_header(false, 0), hi, lo, 9];
+        assert_eq!(run("%s|%d", &utf16), "Hi😀|9");
+        assert_eq!(run("%.3s", &utf16[..3]), "Hi😀");
+        assert_eq!(run("%.1s", &utf16[..3]), "H");
+        assert_eq!(run("%5s|", &utf16[..3]), "  Hi😀|");
+
+        // The blob starts `alignment` bytes into the first qword after the header.
+        let aligned = [
+            string_header(true, 2),
+            u64::from_le_bytes([0, 0, b'A', b'B', 0, 0, 0, 0]),
+        ];
+        assert_eq!(run("%s", &aligned), "AB");
+
+        assert_eq!(
+            run(
+                "%6s|%-6s|",
+                &[
+                    string_header(true, 0),
+                    ansi_blob("ab")[0],
+                    string_header(true, 0),
+                    ansi_blob("ab")[0]
+                ]
+            ),
+            "    ab|ab    |"
+        );
+        assert_eq!(
+            run("%.2s", &[string_header(true, 0), ansi_blob("abcdef")[0]]),
+            "ab"
+        );
+    }
+
+    #[test]
+    fn chars_pointers_and_floats_render_their_forms() {
+        assert_eq!(run("%c", &[0x41]), "A");
+        assert_eq!(run("%c", &[0x141]), "Ł");
+        assert_eq!(run("%hhc", &[0x141]), "A");
+        assert_eq!(run("%C", &[0x42]), "B");
+        assert_eq!(run("%c", &[0]), "");
+        assert_eq!(run("%c", &[0xD800]), "");
+        assert_eq!(run("%3c|", &[0x41]), "  A|");
+
+        assert_eq!(run("%p", &[0x1234]), "0x0000000000001234");
+        assert_eq!(run("%p", &[0]), "0x0000000000000000");
+        assert_eq!(run("%20p", &[0x1234]), "  0x0000000000001234");
+        assert_eq!(run("%020p", &[0x1234]), "0x000000000000001234");
+
+        let f = |x: f64| x.to_bits();
+        assert_eq!(run("%f", &[f(1.5)]), "1.500000");
+        assert_eq!(run("%.2f", &[f(3.14159)]), "3.14");
+        assert_eq!(run("%#.0f", &[f(3.0)]), "3.");
+        assert_eq!(run("%08.2f", &[f(1.5)]), "00001.50");
+        assert_eq!(run("%08f", &[f(f64::INFINITY)]), "     inf");
+        assert_eq!(run("%+8.2f", &[f(-1.5)]), "   -1.50");
+        assert_eq!(run("%.1f", &[f(1e20)]), "1.0e+20");
+        assert_eq!(
+            run("%.40f", &[f(0.5)]),
+            format!("0.{}", "5".to_owned() + &"0".repeat(31))
+        );
+        assert_eq!(run("%e", &[f(12345.678)]), "1.234568e+04");
+        assert_eq!(run("%E", &[f(12345.678)]), "1.234568E+04");
+        assert_eq!(run("%e", &[f(0.000123)]), "1.230000e-04");
+        assert_eq!(run("%.0e", &[f(1000.0)]), "1e+03");
+        assert_eq!(run("%#.0e", &[f(1000.0)]), "1.e+03");
+        assert_eq!(run("%g", &[f(0.0001)]), "0.0001");
+        assert_eq!(run("%g", &[f(0.00001)]), "1e-05");
+        assert_eq!(run("%G", &[f(1234567.0)]), "1.23457E+06");
+        assert_eq!(run("%g", &[f(100.0)]), "100");
+        assert_eq!(run("%#g", &[f(100.0)]), "100.000");
+        assert_eq!(run("%.3g", &[f(1234.0)]), "1.23e+03");
+        assert_eq!(run("%g", &[f(0.0)]), "0");
+        assert_eq!(run("%f", &[f(f64::INFINITY)]), "inf");
+        assert_eq!(run("%F", &[f(f64::NEG_INFINITY)]), "-INF");
+        assert_eq!(run("%+f", &[f(f64::INFINITY)]), "+inf");
+        assert_eq!(run("% f", &[f(f64::INFINITY)]), " inf");
+        assert_eq!(run("%f", &[f(f64::NAN)]), "nan");
+        assert_eq!(run("%F", &[f(f64::NAN)]), "NAN");
+        assert_eq!(run("%+f", &[f(f64::NAN)]), "+nan");
+        assert_eq!(run("%f", &[f(-f64::NAN)]), "-nan");
+    }
+
+    #[test]
+    fn positional_slots_resolve_order_kinds_and_dynamic_counts() {
+        let slot2 = [string_header(true, 0), ansi_blob("Sky")[0]];
+        let all = [7, slot2[0], slot2[1]];
+        assert_eq!(run("%2$s %1$d", &all), "Sky 7");
+        assert_eq!(run("%2$d %d", &[10, 20]), "20 10");
+        assert_eq!(run("%2$*1$d|", &[6, 42]), "    42|");
+        assert_eq!(run("%1$d %1$d", &[5]), "5 5");
+        assert_eq!(run("%3$d", &[5]), "<missing>");
+
+        let a = [string_header(true, 0), ansi_blob("one")[0]];
+        let b = [string_header(true, 0), ansi_blob("two")[0]];
+        assert_eq!(run("%2$s %s", &[a[0], a[1], b[0], b[1]]), "two one");
+
+        assert_eq!(run("%*d|", &[0xFFFF_FFFC, 5]), "5   |");
+        assert_eq!(run("%.*f", &[0xFFFF_FFFF, 1.5f64.to_bits()]), "1.500000");
+        assert_eq!(run("%.*d", &[0, 0]), "");
+        assert_eq!(run("%*d", &[1000, 5]).len(), 256);
+    }
+
+    #[test]
+    fn output_is_bounded_in_width_chars_and_specifiers() {
+        assert_eq!(run("a\0b", &[]), "ab");
+        assert_eq!(run("%300d", &[5]), format!("{}5", " ".repeat(255)));
+        assert_eq!(run("%.300d", &[5]), format!("{}5", "0".repeat(255)));
+
+        let long = "a".repeat(2000);
+        assert_eq!(run(&format!("{long}%d"), &[1]), "a".repeat(1024));
+        assert_eq!(
+            run(&format!("%d{long}"), &[1]),
+            format!("1{}", "a".repeat(1023))
+        );
+
+        let fmt = "%d".repeat(65);
+        let args = vec![1u64; 65];
+        assert_eq!(run(&fmt, &args), format!("{}%d", "1".repeat(64)));
+    }
 }
