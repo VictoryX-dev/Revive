@@ -35,7 +35,10 @@ impl Module {
             if t == f {
                 continue;
             }
-            while let Some(inner) = self.bool_not(c) {
+            // At most 64 steps: an unreachable block can define a value by
+            // itself (`x = xor x, true`), which would loop for ever.
+            for _ in 0..64 {
+                let Some(inner) = self.bool_not(c) else { break };
                 c = inner;
                 std::mem::swap(&mut t, &mut f);
                 changed = true;

@@ -914,6 +914,13 @@ impl Module {
                 self.narrow_raw_loads();
             }
         }
+        // Diamond folding and the late merges can leave a branch on a fresh
+        // negation, which RDNA's compiler can take the wrong way (black
+        // terrain): made plain again before the dead code goes, so the xor
+        // goes with it (upstream vodka #3969).
+        if passes & FOLD != 0 && !self.blocks.is_empty() {
+            self.branch_on_plain_conditions();
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
             self.dedup_barriers();
