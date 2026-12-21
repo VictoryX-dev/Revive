@@ -890,3 +890,134 @@ mod whole_tests {
         assert!(held.pending.lock().unwrap().is_empty());
     }
 }
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod check_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use windows::core::Interface;
+
+    use super::{Case, EVER, Kept, READ_BEFORE_ANY, READ_NO_BUFFER, READS_BY, kept_mut};
+
+    fn count(i: usize) -> u64 {
+        EVER[i].load(Relaxed)
+    }
+
+    fn fake_kept(case: Case, data: usize, ran_sent: u64) -> Arc<Kept> {
+        Arc::new(Kept {
+            case,
+            buffer: unsafe {
+                windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw(std::ptr::null_mut())
+            },
+            data,
+            size: 0,
+            footprint: Default::default(),
+            in_air: Default::default(),
+            ran_sent: ran_sent.into(),
+            checked: 0.into(),
+        })
+    }
+
+    /// The check's reads, its checks and the three title read points that judge them, in one
+    /// test: they share the crate's counters.
+    #[test]
+    fn judge_read_counts_zero_unknown_and_known_buffers_once_a_frame() {
+        let before = count(READ_NO_BUFFER);
+        super::judge_read(0);
+        assert_eq!(count(READ_NO_BUFFER), before, "no address is no read");
+        super::judge_read(0x1000);
+        assert_eq!(count(READ_NO_BUFFER), before + 1, "an address of no buffer");
+
+        // A buffer whose copies have not run: counted once a frame, before any copy.
+        let (reads, before_any) = (count(READS_BY), count(READ_BEFORE_ANY));
+        kept_mut()
+            .by_data
+            .insert(0x2000, fake_kept(Case::ReadMap, 0x2000, 0));
+        super::judge_read(0x2000);
+        super::judge_read(0x2000);
+        assert_eq!(
+            count(READS_BY + Case::ReadMap as usize),
+            reads + 1,
+            "once a frame"
+        );
+        assert_eq!(
+            count(READ_BEFORE_ANY + Case::ReadMap as usize),
+            before_any + 1,
+            "no copy had run"
+        );
+
+        // A buffer a copy has run for: judged, not before any copy.
+        let (reads, before_any) = (
+            count(READS_BY + Case::RegionMap as usize),
+            count(READ_BEFORE_ANY + Case::RegionMap as usize),
+        );
+        kept_mut()
+            .by_data
+            .insert(0x3000, fake_kept(Case::RegionMap, 0x3000, 1));
+        super::judge_read(0x3000);
+        assert_eq!(count(READS_BY + Case::RegionMap as usize), reads + 1);
+        assert_eq!(
+            count(READ_BEFORE_ANY + Case::RegionMap as usize),
+            before_any,
+            "a copy had run"
+        );
+
+        // read_buffer judges one address.
+        let before = count(READ_NO_BUFFER);
+        crate::copyback::check::read_buffer(0);
+        assert_eq!(count(READ_NO_BUFFER), before, "zero");
+        crate::copyback::check::read_buffer(0x4000);
+        assert_eq!(count(READ_NO_BUFFER), before + 1);
+
+        // read_water judges each target unless the slot's written flag is not set.
+        let before = count(READ_NO_BUFFER);
+        crate::copyback::check::read_water(
+            crate::copyback::check::WaterSet::B,
+            &[0x5000, 0x5001],
+            Some(false),
+        );
+        assert_eq!(count(READ_NO_BUFFER), before, "zeros by the title's rule");
+        crate::copyback::check::read_water(
+            crate::copyback::check::WaterSet::B,
+            &[0x5000, 0, 0x5001],
+            None,
+        );
+        assert_eq!(count(READ_NO_BUFFER), before + 2, "zero is no read");
+        crate::copyback::check::read_water(
+            crate::copyback::check::WaterSet::A,
+            &[0x5002],
+            Some(true),
+        );
+        assert_eq!(count(READ_NO_BUFFER), before + 3);
+
+        // read_views: the count at query+12 (at most three views), the addresses at +24 and
+        // +120, 32 bytes apart.
+        let mut query = [0u8; 256];
+        for k in 0..6usize {
+            let at = if k < 3 {
+                24 + 32 * k
+            } else {
+                120 + 32 * (k - 3)
+            };
+            query[at..at + 8].copy_from_slice(&(0x6000u64 + k as u64).to_le_bytes());
+        }
+        let views = |query: &mut [u8; 256], n: u32| query[12..16].copy_from_slice(&n.to_le_bytes());
+        let before = count(READ_NO_BUFFER);
+        crate::copyback::check::read_views(0);
+        assert_eq!(count(READ_NO_BUFFER), before, "no query");
+        views(&mut query, 0);
+        crate::copyback::check::read_views(query.as_mut_ptr() as usize);
+        assert_eq!(count(READ_NO_BUFFER), before, "no view");
+        views(&mut query, 2);
+        crate::copyback::check::read_views(query.as_mut_ptr() as usize);
+        assert_eq!(
+            count(READ_NO_BUFFER),
+            before + 4,
+            "two views, both addresses"
+        );
+        views(&mut query, 9);
+        crate::copyback::check::read_views(query.as_mut_ptr() as usize);
+        assert_eq!(count(READ_NO_BUFFER), before + 10, "three views at most");
+    }
+}

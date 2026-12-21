@@ -387,3 +387,155 @@ pub(crate) fn report(frames: f64) {
         ever[WATER_READS],
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::This;
+
+    fn count(i: usize) -> u64 {
+        EVER[i].load(Relaxed)
+    }
+
+    #[test]
+    fn writes_reports_the_five_write_states() {
+        const WRITE: [u32; 5] = [0x4, 0x8, 0x10, 0x400, 0x1000];
+        assert!(!writes(0));
+        for bit in WRITE {
+            assert!(writes(bit), "{bit:#x}");
+            for other in WRITE {
+                if other != bit {
+                    assert!(writes(bit | other), "{bit:#x}|{other:#x}");
+                }
+            }
+        }
+        for state in 0..64u32 {
+            if !WRITE.iter().any(|&w| state & w != 0) {
+                assert!(!writes(state), "{state:#x}");
+            }
+        }
+        assert!(!writes(!0x141C), "no write state among the other bits");
+        assert!(!writes(1 << 31));
+    }
+
+    /// A 64-byte `rage_tex_lock`: the title's texture at +0x30 and the mode at +0x3C.
+    fn fake_lock(object: *const u8, mode: u8) -> [u8; 64] {
+        let mut lock = [0u8; 64];
+        lock[0x30..0x38].copy_from_slice(&(object as usize as u64).to_le_bytes());
+        lock[0x3C] = mode;
+        lock
+    }
+
+    #[test]
+    fn mapped_counts_no_lock_and_locks_that_may_write() {
+        let resource: This = std::ptr::null();
+        let (no_lock, write) = (count(MAP_NO_LOCK), count(MAP_WRITE));
+        assert!(
+            mapped(resource, std::ptr::null(), std::ptr::null_mut()).is_none(),
+            "no out pointer"
+        );
+        assert_eq!(count(MAP_NO_LOCK), no_lock + 1);
+        let mut zeroed = [0u8; 64];
+        assert!(
+            mapped(
+                resource,
+                std::ptr::null(),
+                zeroed.as_mut_ptr().cast::<*mut u8>()
+            )
+            .is_none(),
+            "no object at +0x30"
+        );
+        assert_eq!(count(MAP_NO_LOCK), no_lock + 2);
+        let mut object = [0u8; 0x28];
+        object[0x20..0x28].copy_from_slice(&1u64.to_le_bytes());
+        let mut lock = fake_lock(object.as_ptr(), 1);
+        assert!(
+            mapped(
+                resource,
+                std::ptr::null(),
+                lock.as_mut_ptr().cast::<*mut u8>()
+            )
+            .is_none(),
+            "a lock naming another texture"
+        );
+        assert_eq!(count(MAP_NO_LOCK), no_lock + 3);
+
+        // A lock of this texture whose mode may write: modes other than 1.
+        let object = [0u8; 0x28];
+        let mut lock = fake_lock(object.as_ptr(), 2);
+        assert!(
+            mapped(
+                resource,
+                std::ptr::null(),
+                lock.as_mut_ptr().cast::<*mut u8>()
+            )
+            .is_none()
+        );
+        assert_eq!(count(MAP_WRITE), write + 1, "mode 2");
+        for (k, mode) in [0u8, 3, 4, 5].into_iter().enumerate() {
+            lock[0x3C] = mode;
+            assert!(
+                mapped(
+                    resource,
+                    std::ptr::null(),
+                    lock.as_mut_ptr().cast::<*mut u8>()
+                )
+                .is_none()
+            );
+            assert_eq!(count(MAP_WRITE), write + 2 + k as u64, "mode {mode}");
+        }
+        assert_eq!(
+            count(MAP_NO_LOCK),
+            no_lock + 3,
+            "the lock is this texture's"
+        );
+    }
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn read_water_counts_each_set_and_unwritten_water() {
+        use check::{WaterSet, read_water};
+        assert_eq!(WaterSet::A as usize, 0);
+        assert_eq!(WaterSet::B as usize, 1);
+        let (a, b, unwritten) = (
+            count(WATER_READS),
+            count(WATER_READS + 1),
+            count(WATER_UNWRITTEN),
+        );
+        read_water(WaterSet::A, &[], None);
+        assert_eq!(
+            (
+                count(WATER_READS),
+                count(WATER_READS + 1),
+                count(WATER_UNWRITTEN)
+            ),
+            (a + 1, b, unwritten)
+        );
+        read_water(WaterSet::B, &[], Some(true));
+        assert_eq!(
+            (
+                count(WATER_READS),
+                count(WATER_READS + 1),
+                count(WATER_UNWRITTEN)
+            ),
+            (a + 1, b + 1, unwritten)
+        );
+        read_water(WaterSet::B, &[], Some(false));
+        assert_eq!(
+            (
+                count(WATER_READS),
+                count(WATER_READS + 1),
+                count(WATER_UNWRITTEN)
+            ),
+            (a + 1, b + 2, unwritten + 1)
+        );
+        read_water(WaterSet::A, &[], Some(false));
+        assert_eq!(
+            (
+                count(WATER_READS),
+                count(WATER_READS + 1),
+                count(WATER_UNWRITTEN)
+            ),
+            (a + 2, b + 2, unwritten + 2)
+        );
+    }
+}
