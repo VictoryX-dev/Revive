@@ -2649,10 +2649,28 @@ const SLAB_OWN: u64 = SLAB / 2;
 const REHYDRATE_COMPACT_MIN_BYTES: u64 = 4096;
 /// Minimum VRAM savings required to compact a BLAS already residing in a persistent slab.
 const REHYDRATE_COMPACT_MIN_SAVED: u64 = 2048;
-/// Per-submission compaction copy budget: at most 4 BLASes or 16 MiB per submission;
-/// any remaining queued compactions drain on subsequent submissions so none are lost.
-const COMPACT_BATCH_MAX_COUNT: usize = 4;
-const COMPACT_BATCH_MAX_BYTES: u64 = 16 << 20;
+/// Per-submission compaction copy budget: at most 32 BLASes or 32 MiB per submission
+/// (expanding to 64 / 64 MiB during queue bursts or tight VRAM); any remaining queued
+/// compactions drain on subsequent submissions so none are lost.
+const COMPACT_BATCH_MAX_COUNT: usize = 32;
+const COMPACT_BATCH_MAX_BYTES: u64 = 32 << 20;
+const COMPACT_BURST_MAX_COUNT: usize = 64;
+const COMPACT_BURST_MAX_BYTES: u64 = 64 << 20;
+const COMPACT_BURST_QUEUE_LEN: usize = 64;
+/// Ceiling on live transient `STAGING_SLABS` backing bytes before new rehydrates overflow
+/// directly into persistent `SLABS` instead of growing staging unboundedly.
+const STAGING_MAX_BYTES: u64 = 64 << 20;
+const STAGING_TIGHT_MAX_BYTES: u64 = 32 << 20;
+
+#[inline]
+fn staging_has_headroom_with(staging_bytes: u64, tight: bool) -> bool {
+    staging_bytes < if tight { STAGING_TIGHT_MAX_BYTES } else { STAGING_MAX_BYTES }
+}
+
+#[inline]
+fn staging_has_headroom() -> bool {
+    staging_has_headroom_with(STAGING_BYTES.load(Ordering::Relaxed), crate::cardmem::tight())
+}
 
 /// Whether static `rehydrated()` BLASes are transparently compacted after build using two-pool
 /// staging/persistent slabs and fence-gated publication. Defaults to `true` (saves ~33-35% BLAS
@@ -2684,6 +2702,20 @@ fn rehydrate_compaction_plan(raw_size: u64, compacted_size: u64, staging: bool) 
     }
     if staging || raw_size.saturating_sub(aligned) >= REHYDRATE_COMPACT_MIN_SAVED {
         Some(aligned)
+    } else {
+        None
+    }
+}
+
+/// Copy target size and mode (`true` = COMPACT, `false` = CLONE) for migrating a
+/// `rehydrated()` BLAS. Staging BLASes with invalid/unshrinkable compacted sizes fall back
+/// to a full-size CLONE into persistent `SLABS` so no live BLAS ever strands a staging slab.
+#[inline]
+fn rehydrate_migration_plan(raw_size: u64, compacted_size: u64, staging: bool) -> Option<(u64, bool)> {
+    if let Some(target_len) = rehydrate_compaction_plan(raw_size, compacted_size, staging) {
+        Some((target_len, true))
+    } else if staging && raw_size > 0 {
+        Some((raw_size.max(256).next_multiple_of(256), false))
     } else {
         None
     }
@@ -2723,6 +2755,8 @@ static SLABS: Mutex<Slabs> = Mutex::new(Slabs { by_id: BTreeMap::new(), next: 0,
 /// compaction copy into [`SLABS`]; separating the pools lets staging slabs empty to 0 and
 /// release back to D3D12 instead of fragmenting persistent slabs.
 static STAGING_SLABS: Mutex<Slabs> = Mutex::new(Slabs { by_id: BTreeMap::new(), next: 0, leases: 0, leased: 0 });
+/// Total backing bytes of currently live slabs in [`STAGING_SLABS`].
+static STAGING_BYTES: AtomicU64 = AtomicU64::new(0);
 
 fn slabs() -> std::sync::MutexGuard<'static, Slabs> {
     SLABS.lock().unwrap_or_else(|e| e.into_inner())
@@ -2767,6 +2801,17 @@ impl Lease {
         let mut s = if staging { staging_slabs() } else { slabs() };
         let found = if len > SLAB_OWN {
             None
+        } else if staging {
+            // Allocate staging BLASes from the newest slab only so older slabs drain
+            // monotonically to 0 and release back to D3D12 instead of staying pinned.
+            s.by_id.iter_mut().next_back().and_then(|(&id, b)| {
+                if b.max_free < len {
+                    return None;
+                }
+                let at = b.free.take(len)?;
+                b.max_free = b.free.max_free();
+                Some((id, at))
+            })
         } else {
             s.by_id.iter_mut().find_map(|(&id, b)| {
                 if b.max_free < len {
@@ -2798,6 +2843,9 @@ impl Lease {
                 let id = s.next;
                 s.next += 1;
                 s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0, max_free });
+                if staging {
+                    STAGING_BYTES.fetch_add(whole, Ordering::Relaxed);
+                }
                 C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
                 (id, at)
             }
@@ -2832,6 +2880,9 @@ impl Drop for Lease {
             }
         };
         if let Some(b) = emptied {
+            if self.staging {
+                STAGING_BYTES.fetch_sub(b.len, Ordering::Relaxed);
+            }
             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
             crate::host::retire_release(0, b.resource);
         }
@@ -2867,10 +2918,12 @@ impl CompactSubmissionBudget {
     /// Resets consumed counters when `epoch` advances to a new submission, then pops up to the
     /// remaining per-submission budget from `queue`, leaving excess items for later submissions.
     /// Guarantees forward progress if the first item in a fresh submission exceeds the byte cap.
-    fn take_batch<T>(
+    fn take_batch_capped<T>(
         &mut self,
         epoch: u64,
         queue: &mut VecDeque<T>,
+        max_count: usize,
+        max_bytes: u64,
         size_of: impl Fn(&T) -> u64,
     ) -> Vec<T> {
         if self.epoch != epoch {
@@ -2879,21 +2932,39 @@ impl CompactSubmissionBudget {
             self.bytes = 0;
         }
         let mut out = Vec::new();
-        while self.count < COMPACT_BATCH_MAX_COUNT {
+        while self.count < max_count {
             let Some(front) = queue.front() else { break };
             let sz = size_of(front);
-            if self.count > 0 && self.bytes.saturating_add(sz) > COMPACT_BATCH_MAX_BYTES {
+            if self.count > 0 && self.bytes.saturating_add(sz) > max_bytes {
                 break;
             }
             let Some(item) = queue.pop_front() else { break };
             self.count += 1;
             self.bytes = self.bytes.saturating_add(sz);
             out.push(item);
-            if self.bytes >= COMPACT_BATCH_MAX_BYTES {
+            if self.bytes >= max_bytes {
                 break;
             }
         }
         out
+    }
+
+    fn take_batch<T>(
+        &mut self,
+        epoch: u64,
+        queue: &mut VecDeque<T>,
+        size_of: impl Fn(&T) -> u64,
+    ) -> Vec<T> {
+        self.take_batch_capped(epoch, queue, COMPACT_BATCH_MAX_COUNT, COMPACT_BATCH_MAX_BYTES, size_of)
+    }
+
+    /// Returns budget consumed by already-evicted entries in `epoch` so dead queue items
+    /// never starve live staging-slab evacuations.
+    fn refund(&mut self, epoch: u64, count: usize, bytes: u64) {
+        if self.epoch == epoch {
+            self.count = self.count.saturating_sub(count);
+            self.bytes = self.bytes.saturating_sub(bytes);
+        }
     }
 }
 
@@ -3015,13 +3086,53 @@ fn drain_rehydrate_compactions(l4: &ID3D12GraphicsCommandList4, l: &HostList) {
         return;
     }
     let epoch = crate::host::started();
-    let batch = {
-        let mut guard = COMPACT_READY.lock().unwrap_or_else(|e| e.into_inner());
-        let q = &mut *guard;
-        let batch = q.budget.take_batch(epoch, &mut q.ready, |item| item.src_len);
-        COMPACT_READY_COUNT.store(q.ready.len() as u64, Ordering::Release);
-        batch
-    };
+    let mut batch: Vec<PendingCompact> = Vec::new();
+    // Prune already-evicted entries off-budget (never nesting `COMPACT_READY` and `MAP` locks)
+    // so dead entries cannot starve live staging-slab evacuations during fast streaming.
+    for _ in 0..8 {
+        let chunk = {
+            let mut guard = COMPACT_READY.lock().unwrap_or_else(|e| e.into_inner());
+            let q = &mut *guard;
+            let (max_count, max_bytes) = if q.ready.len() > COMPACT_BURST_QUEUE_LEN || crate::cardmem::tight() {
+                (COMPACT_BURST_MAX_COUNT, COMPACT_BURST_MAX_BYTES)
+            } else {
+                (COMPACT_BATCH_MAX_COUNT, COMPACT_BATCH_MAX_BYTES)
+            };
+            let chunk = q.budget.take_batch_capped(epoch, &mut q.ready, max_count, max_bytes, |item| item.src_len);
+            COMPACT_READY_COUNT.store(q.ready.len() as u64, Ordering::Release);
+            chunk
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        let (live, dead): (Vec<PendingCompact>, Vec<PendingCompact>) = {
+            let guard = map_read();
+            chunk.into_iter().partition(|entry| {
+                guard.as_ref().and_then(|m| m.get(&entry.dest)).is_some_and(|v| {
+                    v.pending.is_empty()
+                        && v.submitted
+                            .as_ref()
+                            .is_some_and(|s| !s.top && s.build == entry.src_build && s.gpu == entry.src_gpu)
+                })
+            })
+        };
+        let dead_count = dead.len();
+        let dead_bytes: u64 = dead.iter().map(|e| e.src_len).sum();
+        drop(dead);
+        batch.extend(live);
+        if dead_count == 0 {
+            break;
+        }
+        let more = {
+            let mut guard = COMPACT_READY.lock().unwrap_or_else(|e| e.into_inner());
+            let q = &mut *guard;
+            q.budget.refund(epoch, dead_count, dead_bytes);
+            !q.ready.is_empty()
+        };
+        if !more {
+            break;
+        }
+    }
     if batch.is_empty() {
         return;
     }
@@ -3029,17 +3140,9 @@ fn drain_rehydrate_compactions(l4: &ID3D12GraphicsCommandList4, l: &HostList) {
     let mut dst_resources: smallvec::SmallVec<[ID3D12Resource; 8]> = smallvec::SmallVec::new();
     let mut held_leases: Vec<Arc<Lease>> = Vec::new();
     for entry in batch {
-        let still_live = map_read().as_ref().and_then(|m| m.get(&entry.dest)).is_some_and(|v| {
-            v.pending.is_empty()
-                && v.submitted
-                    .as_ref()
-                    .is_some_and(|s| !s.top && s.build == entry.src_build && s.gpu == entry.src_gpu)
-        });
-        if !still_live {
-            continue;
-        }
         let compacted = Structure::qword(&(entry.post, entry.slot));
-        let Some(target_len) = rehydrate_compaction_plan(entry.src_len, compacted, entry.lease.staging) else {
+        let Some((target_len, use_compact)) = rehydrate_migration_plan(entry.src_len, compacted, entry.lease.staging)
+        else {
             C[C_REHYDRATE_COMPACT_SKIPPED].fetch_add(1, Ordering::Relaxed);
             continue;
         };
@@ -3049,6 +3152,11 @@ fn drain_rehydrate_compactions(l4: &ID3D12GraphicsCommandList4, l: &HostList) {
         if publish.is_empty() {
             l.flush_pending_barriers();
         }
+        let copy_mode = if use_compact {
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
+        } else {
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
+        };
         // SAFETY: `entry.src_gpu` finished building on an earlier GPU fence (guaranteed by
         // `CompactReady::drop`); `new_lease.gpu` is a brand-new disjoint range in persistent `SLABS`;
         // both resources and leases are held on `l` until list reset.
@@ -3056,7 +3164,7 @@ fn drain_rehydrate_compactions(l4: &ID3D12GraphicsCommandList4, l: &HostList) {
             l4.CopyRaytracingAccelerationStructure(
                 new_lease.gpu,
                 entry.src_gpu,
-                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+                copy_mode,
             );
         }
         l.keep(&entry.lease.resource);
@@ -5746,7 +5854,8 @@ fn record_jobs(
                 && !job.top
                 && (flags & ALLOW_COMPACTION != 0)
                 && !updatable
-                && info.ResultDataMaxSizeInBytes >= REHYDRATE_COMPACT_MIN_BYTES;
+                && info.ResultDataMaxSizeInBytes >= REHYDRATE_COMPACT_MIN_BYTES
+                && staging_has_headroom();
             // A refit can lose `ALLOW_COMPACTION` in `resolved_build_flags`. If
             // the title asks for its size, answer on the CPU without restoring
             // the flag on the GPU or allocating a query for every refit.
@@ -9027,48 +9136,63 @@ mod rt_optimization_tests {
 
     #[test]
     fn compact_submission_budget_throttles_per_submission_without_dropping_items() {
-        // 1. Count cap: 10 x 1 MiB items drain as 4 + 4 + 2 across submissions;
+        // 1. Count cap: 70 x 1 MiB items drain as 32 + 32 + 6 across submissions;
         //    repeated calls within the same submission take 0 additional items.
         let mut budget = CompactSubmissionBudget::new();
-        let mut q: VecDeque<(usize, u64)> = (0..10).map(|i| (i, 1 << 20)).collect();
+        let mut q: VecDeque<(usize, u64)> = (0..70).map(|i| (i, 1 << 20)).collect();
         let b1 = budget.take_batch(1, &mut q, |x| x.1);
-        assert_eq!(b1.len(), 4);
-        assert_eq!(q.len(), 6);
+        assert_eq!(b1.len(), 32);
+        assert_eq!(q.len(), 38);
         assert!(budget.take_batch(1, &mut q, |x| x.1).is_empty());
-        assert_eq!(q.len(), 6);
+        assert_eq!(q.len(), 38);
         let b2 = budget.take_batch(2, &mut q, |x| x.1);
-        assert_eq!(b2.len(), 4);
-        assert_eq!(q.len(), 2);
+        assert_eq!(b2.len(), 32);
+        assert_eq!(q.len(), 6);
         let b3 = budget.take_batch(3, &mut q, |x| x.1);
-        assert_eq!(b3.len(), 2);
+        assert_eq!(b3.len(), 6);
         assert!(q.is_empty());
         let drained_ids: Vec<usize> = b1.into_iter().chain(b2).chain(b3).map(|x| x.0).collect();
-        assert_eq!(drained_ids, (0..10).collect::<Vec<_>>());
+        assert_eq!(drained_ids, (0..70).collect::<Vec<_>>());
 
-        // 2. Byte cap: 3 x 6 MiB items take 2 (12 MiB <= 16 MiB) in submission 4 and
-        //    defer the 3rd (would exceed 16 MiB) to submission 5.
-        let mut q2: VecDeque<u64> = VecDeque::from([6 << 20, 6 << 20, 6 << 20]);
-        assert_eq!(budget.take_batch(4, &mut q2, |&sz| sz), vec![6 << 20, 6 << 20]);
+        // 2. Byte cap: 3 x 12 MiB items take 2 (24 MiB <= 32 MiB) in submission 4 and
+        //    defer the 3rd (would exceed 32 MiB) to submission 5.
+        let mut q2: VecDeque<u64> = VecDeque::from([12 << 20, 12 << 20, 12 << 20]);
+        assert_eq!(budget.take_batch(4, &mut q2, |&sz| sz), vec![12 << 20, 12 << 20]);
         assert!(budget.take_batch(4, &mut q2, |&sz| sz).is_empty());
-        assert_eq!(budget.take_batch(5, &mut q2, |&sz| sz), vec![6 << 20]);
+        assert_eq!(budget.take_batch(5, &mut q2, |&sz| sz), vec![12 << 20]);
         assert!(q2.is_empty());
 
-        // 3. Single oversized (> 16 MiB) item makes forward progress alone in a fresh submission,
+        // 3. Single oversized (> 32 MiB) item makes forward progress alone in a fresh submission,
         //    then defers subsequent items to the next submission.
-        let mut q3: VecDeque<u64> = VecDeque::from([20 << 20, 1 << 20]);
-        assert_eq!(budget.take_batch(6, &mut q3, |&sz| sz), vec![20 << 20]);
+        let mut q3: VecDeque<u64> = VecDeque::from([40 << 20, 1 << 20]);
+        assert_eq!(budget.take_batch(6, &mut q3, |&sz| sz), vec![40 << 20]);
         assert!(budget.take_batch(6, &mut q3, |&sz| sz).is_empty());
         assert_eq!(budget.take_batch(7, &mut q3, |&sz| sz), vec![1 << 20]);
         assert!(q3.is_empty());
 
-        // 4. Multiple calls in the same submission share the 4-BLAS budget when more arrive later.
-        let mut q4: VecDeque<u64> = VecDeque::from([1 << 20, 1 << 20]);
-        assert_eq!(budget.take_batch(8, &mut q4, |&sz| sz).len(), 2);
-        q4.extend([1 << 20, 1 << 20, 1 << 20, 1 << 20, 1 << 20]);
-        assert_eq!(budget.take_batch(8, &mut q4, |&sz| sz).len(), 2);
-        assert_eq!(q4.len(), 3);
-        assert_eq!(budget.take_batch(9, &mut q4, |&sz| sz).len(), 3);
+        // 4. Multiple calls in the same submission share the 32-BLAS budget when more arrive later.
+        let mut q4: VecDeque<u64> = (0..16).map(|_| 1 << 20).collect();
+        assert_eq!(budget.take_batch(8, &mut q4, |&sz| sz).len(), 16);
+        q4.extend((0..20).map(|_| 1 << 20));
+        assert_eq!(budget.take_batch(8, &mut q4, |&sz| sz).len(), 16);
+        assert_eq!(q4.len(), 4);
+        assert_eq!(budget.take_batch(9, &mut q4, |&sz| sz).len(), 4);
         assert!(q4.is_empty());
+    }
+
+    #[test]
+    fn compact_submission_budget_refund_reclaims_dead_items_in_same_epoch() {
+        let mut budget = CompactSubmissionBudget::new();
+        let mut q: VecDeque<u64> = (0..40).map(|_| 1 << 20).collect();
+        assert_eq!(budget.take_batch(10, &mut q, |&sz| sz).len(), 32);
+        assert_eq!(q.len(), 8);
+        // Stale epoch refund is ignored.
+        budget.refund(9, 8, 8 << 20);
+        assert!(budget.take_batch(10, &mut q, |&sz| sz).is_empty());
+        // Same-epoch refund allows the remaining 8 live items to drain immediately.
+        budget.refund(10, 8, 8 << 20);
+        assert_eq!(budget.take_batch(10, &mut q, |&sz| sz).len(), 8);
+        assert!(q.is_empty());
     }
 
     #[test]
@@ -9085,6 +9209,31 @@ mod rt_optimization_tests {
         assert_eq!(rehydrate_compaction_plan(65_536, 63_488, false), Some(63_488));
         // Tiny compacted size floors to 256 bytes.
         assert_eq!(rehydrate_compaction_plan(4096, 128, true), Some(256));
+    }
+
+    #[test]
+    fn rehydrate_migration_plan_clones_invalid_staging_entries() {
+        // Staging BLAS with invalid/oversized compacted size falls back to full-size CLONE.
+        assert_eq!(rehydrate_migration_plan(65_536, 0, true), Some((65_536, false)));
+        assert_eq!(rehydrate_migration_plan(65_536, 70_000, true), Some((65_536, false)));
+        assert_eq!(rehydrate_migration_plan(1000, 0, true), Some((1024, false)));
+        assert_eq!(rehydrate_migration_plan(0, 0, true), None);
+        // Valid staging BLAS still compacts.
+        assert_eq!(rehydrate_migration_plan(65_536, 43_001, true), Some((43_008, true)));
+        // Non-staging invalid or tiny savings returns None.
+        assert_eq!(rehydrate_migration_plan(65_536, 0, false), None);
+        assert_eq!(rehydrate_migration_plan(65_536, 70_000, false), None);
+        assert_eq!(rehydrate_migration_plan(65_536, 64_512, false), None);
+        assert_eq!(rehydrate_migration_plan(65_536, 63_488, false), Some((63_488, true)));
+    }
+
+    #[test]
+    fn staging_has_headroom_respects_normal_and_tight_caps() {
+        assert!(staging_has_headroom_with(0, false));
+        assert!(staging_has_headroom_with(STAGING_MAX_BYTES - 1, false));
+        assert!(!staging_has_headroom_with(STAGING_MAX_BYTES, false));
+        assert!(staging_has_headroom_with(STAGING_TIGHT_MAX_BYTES - 1, true));
+        assert!(!staging_has_headroom_with(STAGING_TIGHT_MAX_BYTES, true));
     }
 
     #[test]
