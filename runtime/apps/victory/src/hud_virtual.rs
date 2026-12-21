@@ -207,3 +207,110 @@ pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> 
     println!("hud            experimental virtual stage {}x{} ({} verified patches)", actual as u32, actual >> 32, applied);
     Ok(())
 }
+
+#[cfg(test)]
+mod hud_virtual_tests {
+    use super::*;
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+
+    #[test]
+    fn stage_and_pool_stay_unset_and_the_callbacks_do_nothing_without_one() {
+        assert_eq!(stage_address(), None);
+        assert_eq!(pool_address(), None);
+        frame_begins();
+        resetting();
+        assert_eq!(stage_address(), None);
+        assert_eq!(pool_address(), None);
+        assert_eq!(RECREATE_UI.load(Ordering::Acquire), 0);
+        assert_eq!(TITLE_BASE.load(Ordering::Acquire), 0);
+        assert_eq!(RESET_REQUEST.load(Ordering::Acquire), 0);
+        assert_eq!(OUTPUT.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn install_refuses_other_hashes_and_unreadable_images() {
+        let err = install(
+            0,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            &[],
+            (1280, 720),
+        )
+        .expect_err("another hash");
+        assert_eq!(
+            err.to_string(),
+            "virtual HUD supports the retail executable only"
+        );
+
+        // The retail hash lets it on to parsing the image, which fails on data that is no PE,
+        // before any memory of the title is requested.
+        for original in [&b"not a PE image"[..], &b"MZ"[..]] {
+            let err = install(0, RETAIL, original, (1280, 720)).expect_err("not a PE");
+            assert!(
+                !err.to_string().contains("retail executable only"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn recreate_ui_compare_stub_swaps_the_request_and_branches_to_the_force_return() {
+        let request = 0x1122_3344_5566_7788usize;
+        let title_flag = 0x99aa_bbcc_ddee_ff00usize;
+        let code = recreate_ui_compare_stub(request, title_flag);
+
+        let mut want = vec![0x52, 0x50, 0x48, 0xba];
+        want.extend_from_slice(&request.to_le_bytes());
+        want.extend_from_slice(&[0x31, 0xc0, 0x86, 0x02, 0x84, 0xc0, 0x58, 0x75, 0x0e]);
+        want.extend_from_slice(&[0x48, 0xba]);
+        want.extend_from_slice(&title_flag.to_le_bytes());
+        want.extend_from_slice(&[0x38, 0x02, 0x5a, 0xc3, 0x5a, 0xc3]);
+        assert_eq!(code, want);
+        assert_eq!(code.len(), 37);
+
+        let mut decoder = Decoder::with_ip(64, &code, 0x1000, DecoderOptions::NONE);
+        let mut seen = Vec::new();
+        while decoder.can_decode() {
+            let i = decoder.decode();
+            assert!(!i.is_invalid(), "decoded at {:#x}", i.ip());
+            seen.push(i);
+        }
+        let mnemonics: Vec<_> = seen.iter().map(|i| i.mnemonic()).collect();
+        assert_eq!(
+            mnemonics,
+            [
+                Mnemonic::Push,
+                Mnemonic::Push,
+                Mnemonic::Mov,
+                Mnemonic::Xor,
+                Mnemonic::Xchg,
+                Mnemonic::Test,
+                Mnemonic::Pop,
+                Mnemonic::Jne,
+                Mnemonic::Mov,
+                Mnemonic::Cmp,
+                Mnemonic::Pop,
+                Mnemonic::Ret,
+                Mnemonic::Pop,
+                Mnemonic::Ret,
+            ]
+        );
+        // The two movs carry the request and the title's flag word as 64-bit immediates.
+        assert_eq!(seen[2].op0_register(), Register::RDX);
+        assert_eq!(seen[2].immediate64() as usize, request);
+        assert_eq!(seen[8].op0_register(), Register::RDX);
+        assert_eq!(seen[8].immediate64() as usize, title_flag);
+        // The request is consumed once with `xchg [rdx], al` and tested on al.
+        assert_eq!(seen[4].op0_kind(), OpKind::Memory);
+        assert_eq!(seen[4].op1_register(), Register::AL);
+        assert_eq!(seen[5].op0_register(), Register::AL);
+        // The jump lands exactly on the force return, 0x0e bytes after the fall-through.
+        assert_eq!(seen[7].near_branch_target(), seen[12].ip());
+        assert_eq!(seen[12].ip() - seen[7].next_ip(), 0x0e);
+        // The ordinary path compares the title's flag byte and returns its ZF; both paths ret.
+        assert_eq!(seen[9].op0_kind(), OpKind::Memory);
+        assert_eq!(seen[9].op1_register(), Register::AL);
+        assert_eq!(seen[10].op0_register(), Register::RDX);
+        assert_eq!(seen[11].mnemonic(), Mnemonic::Ret);
+        assert_eq!(seen[13].mnemonic(), Mnemonic::Ret);
+    }
+}
