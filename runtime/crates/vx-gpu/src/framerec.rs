@@ -337,6 +337,9 @@ fn write_csv(path: &std::path::Path, rows: &[Row], segments: &[String]) -> std::
 mod tests {
     use super::*;
 
+    /// The two tests that read or write `VICTORYX_BENCH_CSV` take this first.
+    static BENCH_CSV_ENV: Mutex<()> = Mutex::new(());
+
     #[test]
     fn the_csv_has_one_column_per_value() {
         let dir = std::env::temp_dir().join(format!("vx-framerec-{}", std::process::id()));
@@ -358,5 +361,215 @@ mod tests {
         let delta = |now: u64, then: u64| if now >= then { now - then } else { now };
         assert_eq!(delta(150, 100), 50);
         assert_eq!(delta(20, 100), 20);
+    }
+
+    #[test]
+    fn target_reads_the_bench_csv_env_and_names_a_folder_run() {
+        let _env = BENCH_CSV_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var_os("VICTORYX_BENCH_CSV");
+        // SAFETY: held under BENCH_CSV_ENV, the only tests that touch it.
+        unsafe { std::env::remove_var("VICTORYX_BENCH_CSV") };
+        assert!(!wanted());
+        assert!(target().is_none());
+
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORYX_BENCH_CSV", "   ") };
+        assert!(target().is_none());
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORYX_BENCH_CSV", "\"\"") };
+        assert!(target().is_none());
+
+        // A file path: trimmed and unquoted as given.
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORYX_BENCH_CSV", " \"C:\\tmp\\run.csv\" ") };
+        assert!(wanted());
+        assert_eq!(target(), Some(std::path::PathBuf::from("C:\\tmp\\run.csv")));
+
+        // An existing folder gets a stamped file inside.
+        let dir = std::env::temp_dir().join(format!("vx-framerec-target-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORYX_BENCH_CSV", dir.as_os_str()) };
+        let stamped = target().unwrap();
+        assert_eq!(stamped.parent(), Some(dir.as_path()));
+        let name = stamped.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("frames-") && name.ends_with(".csv"),
+            "{name}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A path without an extension is taken as a folder too.
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORYX_BENCH_CSV", "C:\\noext\\run") };
+        let stamped = target().unwrap();
+        assert_eq!(
+            stamped.parent(),
+            Some(std::path::Path::new("C:\\noext\\run"))
+        );
+        assert!(
+            stamped
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("frames-")
+        );
+
+        match saved {
+            // SAFETY: as above.
+            Some(v) => unsafe { std::env::set_var("VICTORYX_BENCH_CSV", v) },
+            // SAFETY: as above.
+            None => unsafe { std::env::remove_var("VICTORYX_BENCH_CSV") },
+        }
+    }
+
+    #[test]
+    fn write_csv_scales_columns_and_names_them_in_counter_order() {
+        let dir = std::env::temp_dir().join(format!("vx-framerec-cols-{}", std::process::id()));
+        let path = dir.join("nested").join("frames.csv");
+        let mut row = Row {
+            at_us: 2_500_000,
+            frame_us: 33_333,
+            segment: 5,
+            title_frame: 7,
+            pso_waiting: 2,
+            vram_used_mb: 300,
+            vram_budget_mb: 700,
+            reaper_mb: 12,
+            ..Row::default()
+        };
+        row.moved[0] = 2500; // submit_cpu_ms, microseconds
+        row.moved[1] = 0; // gpu_wait_ms
+        row.moved[3] = 3_500_000; // copy_mb, bytes
+        row.moved[6] = 5; // settles, a count
+        row.moved[12] = 1; // draws, a count
+        row.moved[24] = 5000; // pager_sys_ms, microseconds at 1e-6
+        row.moved[25] = 2_000_000; // pager_refused_mb, bytes
+        write_csv(&path, &[row], &["world".into()]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut lines = text.lines();
+        let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+        assert_eq!(header[..4], ["t_ms", "frame_ms", "segment", "title_frame"]);
+        let expected: Vec<&str> = COLUMNS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(&header[4..4 + COUNTERS], &expected[..]);
+        assert_eq!(
+            &header[4 + COUNTERS..],
+            ["pso_waiting", "vram_used_mb", "vram_budget_mb", "reaper_mb"]
+        );
+
+        let first: Vec<&str> = lines.next().unwrap().split(',').collect();
+        assert_eq!(first.len(), header.len());
+        let col = |name: &str| first[header.iter().position(|h| *h == name).unwrap()];
+        assert_eq!(col("t_ms"), "2500.000");
+        assert_eq!(col("frame_ms"), "33.333");
+        // A segment index past the list is named `?`.
+        assert_eq!(col("segment"), "?");
+        assert_eq!(col("title_frame"), "7");
+        assert_eq!(col("submit_cpu_ms"), "2.500");
+        assert_eq!(col("gpu_wait_ms"), "0.000");
+        assert_eq!(col("copy_mb"), "3.500");
+        assert_eq!(col("settles"), "5");
+        assert_eq!(col("draws"), "1");
+        assert_eq!(col("pager_sys_ms"), "0.005");
+        assert_eq!(col("pager_refused_mb"), "2.000");
+        assert_eq!(col("pso_waiting"), "2");
+        assert_eq!(col("vram_used_mb"), "300");
+        assert_eq!(col("vram_budget_mb"), "700");
+        assert_eq!(col("reaper_mb"), "12");
+    }
+
+    #[test]
+    fn write_waits_writes_its_header_and_rows() {
+        let dir = std::env::temp_dir().join(format!("vx-framerec-waits-{}", std::process::id()));
+        let path = dir.join("run-waits.csv");
+        std::fs::create_dir_all(&dir).unwrap();
+        let waits = [
+            Wait {
+                at_ms: 12.34,
+                ms: 9.87,
+                thread: 42,
+                what: 7,
+                arg: 0x7ff6_1234_5678,
+            },
+            Wait {
+                at_ms: 0.0,
+                ms: 100.0,
+                thread: 1,
+                what: 4,
+                arg: 0,
+            },
+        ];
+        write_waits(&path, &waits).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "t_ms,wait_ms,thread,what,arg");
+        assert_eq!(lines[1], "12.3,9.9,42,card_wait,0x7ff612345678");
+        assert_eq!(lines[2], "0.0,100.0,1,reading_wait,0x0");
+
+        // No waits still writes the header.
+        let dir = std::env::temp_dir().join(format!("vx-framerec-waits0-{}", std::process::id()));
+        let path = dir.join("empty-waits.csv");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_waits(&path, &[]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(text, "t_ms,wait_ms,thread,what,arg\n");
+    }
+
+    #[test]
+    fn start_segment_frames_and_finish_write_the_run() {
+        let _env = BENCH_CSV_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("vx-framerec-run-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv = dir.join("run.csv");
+        // SAFETY: held under BENCH_CSV_ENV, the only tests that touch it.
+        unsafe { std::env::set_var("VICTORYX_BENCH_CSV", csv.as_os_str()) };
+
+        start("first");
+        assert!(ON.load(Relaxed));
+        // A step already named keeps its index; a new one is appended.
+        segment("second");
+        assert_eq!(SEGMENT.load(Relaxed), 1);
+        segment("first");
+        assert_eq!(SEGMENT.load(Relaxed), 0);
+        segment("second");
+        assert_eq!(SEGMENT.load(Relaxed), 1);
+
+        // The first frame only sets the baseline; the next two make rows.
+        let t1 = Instant::now();
+        frame(t1);
+        frame(t1 + std::time::Duration::from_millis(16));
+        frame(t1 + std::time::Duration::from_millis(24));
+
+        finish();
+        assert!(!ON.load(Relaxed));
+        // After finish, a segment name changes nothing.
+        segment("third");
+        assert_eq!(SEGMENT.load(Relaxed), 1);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("VICTORYX_BENCH_CSV") };
+
+        let text = std::fs::read_to_string(&csv).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        let first: Vec<&str> = lines[1].split(',').collect();
+        let second: Vec<&str> = lines[2].split(',').collect();
+        assert_eq!(first[1], "16.000");
+        assert_eq!(first[2], "second");
+        assert_eq!(first[3], crate::frame::current().to_string());
+        assert_eq!(second[1], "8.000");
+        assert_eq!(second[2], "second");
+        assert_eq!(first.len(), lines[0].split(',').count());
+
+        let waits = csv.with_file_name("run-waits.csv");
+        let waits_text = std::fs::read_to_string(&waits).unwrap();
+        assert!(
+            waits_text.starts_with("t_ms,wait_ms,thread,what,arg\n"),
+            "{waits_text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
