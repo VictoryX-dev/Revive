@@ -1200,4 +1200,134 @@ mod tests {
         assert!(crate::SWITCHES.contains(&"VICTORYX_SUN_TILE_PACK"));
         assert!(crate::SWITCHES.contains(&"VICTORYX_WATER_TAPS"));
     }
+    #[test]
+    fn code_rules_are_well_formed_and_decode() {
+        assert!(!CODE.is_empty());
+        let mut groups: std::collections::BTreeMap<(usize, u64), Vec<(usize, usize)>> =
+            Default::default();
+        for (i, r) in CODE.iter().enumerate() {
+            assert_eq!(r.len % 4, 0, "rule {i}: len {} not a multiple of 4", r.len);
+            assert_eq!(
+                (r.from, r.to),
+                (r.from / 4 * 4, r.to / 4 * 4),
+                "rule {i}: unaligned stretch {:#x}..{:#x}",
+                r.from,
+                r.to
+            );
+            assert!(
+                r.from < r.to && r.to <= r.len,
+                "rule {i}: stretch {:#x}..{:#x} outside len {}",
+                r.from,
+                r.to,
+                r.len
+            );
+            let dwords = (r.to - r.from) / 4;
+            assert!(
+                r.words.len() <= dwords,
+                "rule {i}: {} words do not fit {dwords} dwords",
+                r.words.len()
+            );
+            groups
+                .entry((r.len, r.fnv))
+                .or_default()
+                .push((r.from, r.to));
+            // The replacement, padded with s_nop to the stretch, decodes as GFX10 code.
+            let mut bytes: Vec<u8> = r
+                .words
+                .iter()
+                .copied()
+                .chain(std::iter::repeat(S_NOP))
+                .take(dwords)
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            bytes.extend_from_slice(&0xBF81_0000u32.to_le_bytes());
+            match crate::gfx10::decode(&bytes) {
+                Ok(insts) => {
+                    assert!(!insts.is_empty(), "rule {i}");
+                    let last = insts.last().unwrap();
+                    assert_eq!(
+                        last.name(),
+                        Some("s_endpgm"),
+                        "rule {i}: the padding swallowed the sentinel"
+                    );
+                }
+                // A branch may leave the replaced stretch into the code after it.
+                Err(e) if format!("{e}").contains("branch target outside the code") => {}
+                Err(e) => panic!(
+                    "rule {i} ({:#x}/{:#x} {:#x}..{:#x}): {e}",
+                    r.len, r.fnv, r.from, r.to
+                ),
+            }
+        }
+        for ((len, fnv), mut ranges) in groups {
+            ranges.sort_unstable();
+            for w in ranges.windows(2) {
+                assert!(
+                    w[0].1 <= w[1].0,
+                    "rules for {len}/{fnv:#x} overlap: {:#x}..{:#x} and {:#x}..{:#x}",
+                    w[0].0,
+                    w[0].1,
+                    w[1].0,
+                    w[1].1
+                );
+            }
+        }
+        // DEFRAG_SCAN fills the whole 0xcc..0x5dc stretch of both builds of CS_DefragHeap_ComputeRelocations.
+        let defrag: Vec<&Code> = CODE.iter().filter(|r| r.words == DEFRAG_SCAN).collect();
+        assert_eq!(defrag.len(), 2);
+        assert!(
+            !DEFRAG_SCAN.is_empty() && DEFRAG_SCAN.len() < (0x5dc - 0xcc) / 4,
+            "the scan is padded to the stretch with nops"
+        );
+        for r in defrag {
+            assert_eq!((r.from, r.to, r.len), (0xcc, 0x5dc, 2880));
+            assert!(!r.every_host);
+        }
+        assert!(DEFRAG_SCAN.len() > 64, "{} words", DEFRAG_SCAN.len());
+    }
+
+    #[test]
+    fn apply_code_rules_pads_with_nops_and_keeps_other_bytes() {
+        static SHORT: Code = Code {
+            len: 32,
+            fnv: 1,
+            from: 4,
+            to: 16,
+            every_host: true,
+            words: &[0x1111_1111, 0x2222_2222],
+        };
+        static LATER: Code = Code {
+            len: 32,
+            fnv: 1,
+            from: 24,
+            to: 28,
+            every_host: true,
+            words: &[0x3333_3333],
+        };
+        let mut code = vec![0xA5u8; 32];
+        apply_code_rules(&mut code, [&SHORT]);
+        let mut expected = vec![0xA5u8; 32];
+        expected[4..8].copy_from_slice(&0x1111_1111u32.to_le_bytes());
+        expected[8..12].copy_from_slice(&0x2222_2222u32.to_le_bytes());
+        expected[12..16].copy_from_slice(&S_NOP.to_le_bytes());
+        assert_eq!(code, expected);
+        apply_code_rules(&mut code, [&LATER]);
+        expected[24..28].copy_from_slice(&0x3333_3333u32.to_le_bytes());
+        assert_eq!(code, expected);
+
+        // A buffer no rule keys: replace_code leaves it alone.
+        let mut small = vec![0x5Au8; 7];
+        let before = small.clone();
+        replace_code(&mut small);
+        assert_eq!(small, before);
+        let mut empty: [u8; 0] = [];
+        replace_code(&mut empty);
+    }
+
+    #[test]
+    fn code_key_is_fnv1a_64() {
+        assert_eq!(code_key(&[]), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(code_key(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(code_key(b"foobar"), 0x8594_4171_f739_67e8);
+    }
 }
