@@ -634,6 +634,7 @@ impl ShareSource {
             ShareSource::Override => "VICTORYX_ALIAS_SHARE",
             ShareSource::Uma => "the card's memory is the system's",
             ShareSource::Budget { threshold: SHARE_UNDER_WINE, .. } => "the card's budget is under 16 GB",
+            ShareSource::Budget { threshold: ALIAS_SHARE_UNDER, .. } => "the card's budget is under 17 GB",
             ShareSource::Budget { .. } => "the card's budget is under 10 GB",
         }
     }
@@ -672,12 +673,15 @@ fn share_decision(
     Some(ShareDecision { share: budget < threshold, source: ShareSource::Budget { budget, threshold } })
 }
 
-/// The budget under which the alias pool's host copies share memory natively
-/// ([`share_pool`]): kept at 10 GiB so 12–16 GB discrete GPUs share only by
-/// need ([`shares_by_need`]) when a placement would consume too much VRAM.
+/// Tight-VRAM threshold kept at 10 GiB for APU `uma_opt` and copy-packing
+/// decisions (`prefer_copyheaps_first`).
 const SHARE_UNDER: u64 = 10 << 30;
 /// Under Wine/Proton, cards up to 16 GB share by budget.
 const SHARE_UNDER_WINE: u64 = 16 << 30;
+/// The budget under which the alias pool's host copies share memory natively
+/// ([`share_pool`]): cards up to 16 GB (17 GiB), matching `vodka-rdna` (RX 9070 XT
+/// / RX 9070 GRE keep full texture quality while saving ~2+ GB of render-target VRAM).
+const ALIAS_SHARE_UNDER: u64 = 17 << 30;
 /// Percentage of the budget past which a 12–16 GB discrete GPU on native
 /// Windows shares the alias pool by need ([`shares_by_need`]): kept at 85%
 /// so normal 21–24% alias pools on 16 GB cards stay unshared and
@@ -690,7 +694,7 @@ const SHARE_OVER: u64 = 85;
 const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
 
 fn share_under(wine: bool) -> u64 {
-    if wine { SHARE_UNDER_WINE } else { SHARE_UNDER }
+    if wine { SHARE_UNDER_WINE } else { ALIAS_SHARE_UNDER }
 }
 
 /// The budget under which small host copies pack into shared 256 KiB heaps on
@@ -1107,9 +1111,11 @@ mod tests {
         assert!(share_decision(Some(true), true, false, 20 * GB, None, false).unwrap().share);
         assert!(!share_decision(None, true, false, 20 * GB, None, false).unwrap().share);
         assert!(share_decision(None, true, false, 8 * GB, None, false).unwrap().share);
-        // not UMA: unchanged
+        // not UMA: discrete cards under 17 GiB share by budget; 20–24 GB cards stay unshared
         assert!(share_decision(None, false, false, 0, Some(8 * GB), false).unwrap().share);
-        assert!(!share_decision(None, false, false, 0, Some(12 * GB), false).unwrap().share);
+        assert!(share_decision(None, false, false, 0, Some(12 * GB), false).unwrap().share);
+        assert!(share_decision(None, false, false, 0, Some(15 * GB), false).unwrap().share);
+        assert!(!share_decision(None, false, false, 0, Some(20 * GB), false).unwrap().share);
         // a UMA host out of scope (Intel, APU under Wine) shares as ever
         assert!(share_decision(None, false, true, 0, None, false).unwrap().share);
     }
@@ -1147,9 +1153,10 @@ mod tests {
         };
         assert_eq!(why(Some(true), false, None, false), Some("VICTORYX_ALIAS_SHARE"));
         assert_eq!(why(None, true, None, false), Some("the card's memory is the system's"));
-        assert_eq!(why(None, false, Some(gib(8)), false), Some("the card's budget is under 10 GB"));
+        assert_eq!(why(None, false, Some(gib(8)), false), Some("the card's budget is under 17 GB"));
+        assert_eq!(why(None, false, Some(gib(12)), false), Some("the card's budget is under 17 GB"));
         assert_eq!(why(None, false, Some(gib(12)), true), Some("the card's budget is under 16 GB"));
-        assert_eq!(why(None, false, Some(gib(12)), false), None);
+        assert_eq!(why(None, false, Some(gib(20)), false), None);
         assert_eq!(why(Some(false), true, Some(gib(8)), true), None);
     }
 }

@@ -2634,16 +2634,64 @@ fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -
 
 // ---- the prebuilt structures' buffers ----
 
-/// The size of a [`Slab`]. Structures are ranges of it on 256 bytes, so a structure costs its
-/// own bytes and not the 64 KiB a buffer of its own is placed on; one slab is one piece of a heap of
-/// `crate::heaps` (made and released without the kernel's allocation). Not measured: the sizes
-/// of the prebuilt structures alive (the report gives their bytes against the slabs').
+/// The size of a [`Slab`] on a card of 10 GiB or more. Structures are ranges of it on 256 bytes,
+/// so a structure costs its own bytes and not the 64 KiB a buffer of its own is placed on; one
+/// slab is one piece of a heap of `crate::heaps` (made and released without the kernel's
+/// allocation). Not measured: the sizes of the prebuilt structures alive (the report gives their
+/// bytes against the slabs').
 const SLAB: u64 = 4 << 20;
 
-/// A structure over this many bytes has a slab of its own, of its size: one over half a slab
-/// would leave the rest of it to smaller ones only (as `crate::pieces` gives a piece over half
-/// a large buffer a buffer of its own).
-const SLAB_OWN: u64 = SLAB / 2;
+/// The slab size on a card of under 10 GiB: a half-empty slab holds 2 MiB less, and two share
+/// one fixed 4 MiB heap of `crate::heaps` (`vodka-rdna 09c65b1`).
+const TIGHT_SLAB: u64 = 2 << 20;
+
+/// Whether the card has under 10 GiB of its own memory (by its physical size, which does not
+/// move with other processes).
+fn tight_vram_for(dedicated: u64) -> bool {
+    dedicated != 0 && dedicated < 10 << 30
+}
+
+fn tight_vram() -> bool {
+    static TIGHT: OnceLock<bool> = OnceLock::new();
+    *TIGHT.get_or_init(|| host().is_some_and(|h| tight_vram_for(h.adapter_memory())))
+}
+
+fn slab_size_for(tight: bool) -> u64 {
+    if tight { TIGHT_SLAB } else { SLAB }
+}
+
+/// The size of a new shared slab: `VICTORYX_RT_SLAB_MB` (1, 2 or 4) if set, else [`TIGHT_SLAB`]
+/// on a tight card and [`SLAB`] otherwise.
+fn slab_size() -> u64 {
+    static SIZE: OnceLock<u64> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let set = std::env::var("VICTORYX_RT_SLAB_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        match set {
+            Some(mb @ (1 | 2 | 4)) => mb << 20,
+            _ => slab_size_for(tight_vram()),
+        }
+    })
+}
+
+/// A structure over half a slab has a slab of its own, of its size: one over half a slab would
+/// leave the rest of it to smaller ones only. Returns `(len, slab_bytes, own)`.
+fn slab_layout(size: u64, regular: u64) -> (u64, u64, bool) {
+    let len = size.max(1).next_multiple_of(256);
+    let own = len > regular / 2;
+    (len, if own { len } else { regular }, own)
+}
+
+fn rt_default_on(value: Option<&str>) -> bool {
+    value.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether compacted structures (long-lived) and the rest (builds and clones, which the title
+/// rebuilds and replaces) take ranges of separate slabs, each in the fullest slab of its kind
+/// with room (`vodka-rdna 09c65b1`). `VICTORYX_RT_COMPACT_SEGREGATE`: on unless `0`/`off`/`false`/`no`.
+fn segregate_slabs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| rt_default_on(std::env::var("VICTORYX_RT_COMPACT_SEGREGATE").ok().as_deref()))
+}
 
 /// Minimum raw BLAS size eligible for transparent post-build compaction of `rehydrated()` BLASes.
 const REHYDRATE_COMPACT_MIN_BYTES: u64 = 4096;
@@ -2732,6 +2780,8 @@ struct Slab {
     used: u64,
     /// Largest contiguous free run in `free` (enables O(1) skip of full/too-small slabs).
     max_free: u64,
+    /// A slab of compacted structures ([`segregate_slabs`]).
+    compacted: bool,
 }
 
 /// The slabs by the order they were made in, which is the order a range is looked for in: the
@@ -2785,6 +2835,8 @@ struct Lease {
     gpu: u64,
     /// True when allocated from [`STAGING_SLABS`] (uncompacted rehydrate build awaiting compaction).
     staging: bool,
+    /// True when allocated from a segregated compacted persistent slab ([`segregate_slabs`]).
+    compacted: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -2794,12 +2846,16 @@ unsafe impl Sync for Lease {}
 
 impl Lease {
     /// A range for a structure of `size` bytes from persistent [`SLABS`] (`staging == false`) or
-    /// transient [`STAGING_SLABS`] (`staging == true`). Over [`SLAB_OWN`] bytes gets a slab of its
-    /// own. `None` when no buffer could be made (counted).
-    fn take_in(size: u64, staging: bool) -> Option<Lease> {
-        let len = size.max(1).next_multiple_of(256);
+    /// transient [`STAGING_SLABS`] (`staging == true`). Over half a slab gets a slab of its own.
+    /// When `staging == false` and [`segregate_slabs`] is on, `compacted` keeps long-lived
+    /// compacted structures apart from short-lived builds/clones and packs fullest-first so
+    /// lightly-used slabs drain to 0 and release to D3D12.
+    fn take_in(size: u64, staging: bool, compacted: bool) -> Option<Lease> {
+        let (len, whole, own) = slab_layout(size, slab_size());
+        let segregate = !staging && segregate_slabs();
+        let kind_compacted = segregate && compacted;
         let mut s = if staging { staging_slabs() } else { slabs() };
-        let found = if len > SLAB_OWN {
+        let found = if own {
             None
         } else if staging {
             // Allocate staging BLASes from the newest slab only so older slabs drain
@@ -2808,6 +2864,19 @@ impl Lease {
                 if b.max_free < len {
                     return None;
                 }
+                let at = b.free.take(len)?;
+                b.max_free = b.free.max_free();
+                Some((id, at))
+            })
+        } else if segregate {
+            let best_id = s
+                .by_id
+                .iter()
+                .filter(|(_, b)| b.compacted == kind_compacted && b.max_free >= len)
+                .max_by_key(|(_, b)| b.used)
+                .map(|(&id, _)| id);
+            best_id.and_then(|id| {
+                let b = s.by_id.get_mut(&id)?;
                 let at = b.free.take(len)?;
                 b.max_free = b.free.max_free();
                 Some((id, at))
@@ -2825,12 +2894,19 @@ impl Lease {
         let (id, at) = match found {
             Some(f) => f,
             None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
-                let what = if staging { "ray tracing prebuilt staging" } else { "ray tracing prebuilt structures" };
+                let what = if staging {
+                    "ray tracing prebuilt staging"
+                } else if kind_compacted {
+                    "ray tracing prebuilt compacted"
+                } else {
+                    "ray tracing prebuilt structures"
+                };
                 let (resource, _) = structure_buffer(whole, what, false)?;
                 crate::host::name(&resource, || {
                     if staging {
                         "host ray tracing: prebuilt staging slab".into()
+                    } else if kind_compacted {
+                        "host ray tracing: prebuilt compacted slab".into()
                     } else {
                         "host ray tracing: prebuilt structures".into()
                     }
@@ -2842,7 +2918,10 @@ impl Lease {
                 let max_free = free.max_free();
                 let id = s.next;
                 s.next += 1;
-                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0, max_free });
+                s.by_id.insert(
+                    id,
+                    Slab { resource, gpu, len: whole, free, used: 0, max_free, compacted: kind_compacted },
+                );
                 if staging {
                     STAGING_BYTES.fetch_add(whole, Ordering::Relaxed);
                 }
@@ -2855,7 +2934,7 @@ impl Lease {
         let (resource, gpu) = (b.resource.clone(), b.gpu + at);
         s.leases += 1;
         s.leased += len;
-        Some(Lease { slab: id, at, len, resource, gpu, staging })
+        Some(Lease { slab: id, at, len, resource, gpu, staging, compacted: kind_compacted })
     }
 }
 
@@ -2949,6 +3028,7 @@ impl CompactSubmissionBudget {
         out
     }
 
+    #[cfg(test)]
     fn take_batch<T>(
         &mut self,
         epoch: u64,
@@ -3146,7 +3226,7 @@ fn drain_rehydrate_compactions(l4: &ID3D12GraphicsCommandList4, l: &HostList) {
             C[C_REHYDRATE_COMPACT_SKIPPED].fetch_add(1, Ordering::Relaxed);
             continue;
         };
-        let Some(new_lease) = Lease::take_in(target_len, false).map(Arc::new) else {
+        let Some(new_lease) = Lease::take_in(target_len, false, use_compact).map(Arc::new) else {
             continue;
         };
         if publish.is_empty() {
@@ -3204,8 +3284,9 @@ fn drain_rehydrate_compactions(l4: &ID3D12GraphicsCommandList4, l: &HostList) {
 fn slab_counts() -> (u64, u64, usize, u64, usize) {
     let s = slabs();
     let st = staging_slabs();
-    let own = s.by_id.values().filter(|b| b.len != SLAB).count()
-        + st.by_id.values().filter(|b| b.len != SLAB).count();
+    let regular = slab_size();
+    let own = s.by_id.values().filter(|b| b.len != regular).count()
+        + st.by_id.values().filter(|b| b.len != regular).count();
     let bytes: u64 = s.by_id.values().map(|b| b.len).sum::<u64>()
         + st.by_id.values().map(|b| b.len).sum::<u64>();
     (s.leases + st.leases, s.leased + st.leased, s.by_id.len() + st.by_id.len(), bytes, own)
@@ -4327,7 +4408,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let (resource, gpu, span, lease) = match placement {
         Placement::Block { resource, span, .. } => (resource, dest, span, None),
         Placement::Slab => {
-            let Some(lease) = Lease::take_in(size, false).map(Arc::new) else {
+            let Some(lease) = Lease::take_in(size, false, compact.is_some()).map(Arc::new) else {
                 discard(dest);
                 return;
             };
@@ -5883,13 +5964,14 @@ fn record_jobs(
                 Placement::Block { resource, span, capacity } => {
                     Some((resource.clone(), job.dest, None, span.clone(), *capacity))
                 }
-                Placement::Slab if do_rehydrate_compact => Lease::take_in(info.ResultDataMaxSizeInBytes, true).map(|l| {
+                Placement::Slab if do_rehydrate_compact => Lease::take_in(info.ResultDataMaxSizeInBytes, true, false).map(|l| {
                     let (resource, gpu, cap) = (l.resource.clone(), l.gpu, l.len);
                     (resource, gpu, Some(Arc::new(l)), None, cap)
                 }),
                 Placement::Slab => {
                     let reusable = old_lease.filter(|l| {
                         !l.staging
+                            && (!l.compacted || updating)
                             && previous.as_ref().is_some_and(|s| {
                                 s.top == job.top && (updating || s.size >= info.ResultDataMaxSizeInBytes)
                             })
@@ -5900,7 +5982,7 @@ fn record_jobs(
                             let cap = lease.len;
                             Some((lease.resource.clone(), lease.gpu, Some(lease), None, cap))
                         }
-                        None => Lease::take_in(info.ResultDataMaxSizeInBytes, false).map(|l| {
+                        None => Lease::take_in(info.ResultDataMaxSizeInBytes, false, false).map(|l| {
                             let (resource, gpu, cap) = (l.resource.clone(), l.gpu, l.len);
                             (resource, gpu, Some(Arc::new(l)), None, cap)
                         }),
@@ -9234,6 +9316,27 @@ mod rt_optimization_tests {
         assert!(!staging_has_headroom_with(STAGING_MAX_BYTES, false));
         assert!(staging_has_headroom_with(STAGING_TIGHT_MAX_BYTES - 1, true));
         assert!(!staging_has_headroom_with(STAGING_TIGHT_MAX_BYTES, true));
+    }
+
+    #[test]
+    fn slab_layout_and_size_helpers_match_vodka_rdna_rules() {
+        assert!(!tight_vram_for(0));
+        assert!(tight_vram_for(8 << 30));
+        assert!(!tight_vram_for(10 << 30));
+        assert!(!tight_vram_for(16 << 30));
+        assert_eq!(slab_size_for(true), TIGHT_SLAB);
+        assert_eq!(slab_size_for(false), SLAB);
+        assert_eq!(slab_layout(0, SLAB), (256, SLAB, false));
+        assert_eq!(slab_layout(2 << 20, SLAB), (2 << 20, SLAB, false));
+        assert_eq!(slab_layout((2 << 20) + 1, SLAB), ((2 << 20) + 256, (2 << 20) + 256, true));
+        assert_eq!(slab_layout(1 << 20, TIGHT_SLAB), (1 << 20, TIGHT_SLAB, false));
+        assert_eq!(slab_layout((1 << 20) + 1, TIGHT_SLAB), ((1 << 20) + 256, (1 << 20) + 256, true));
+        assert!(rt_default_on(None));
+        assert!(rt_default_on(Some("1")));
+        assert!(!rt_default_on(Some("0")));
+        assert!(!rt_default_on(Some("off")));
+        assert!(!rt_default_on(Some("FALSE")));
+        assert!(!rt_default_on(Some("no")));
     }
 
     #[test]
