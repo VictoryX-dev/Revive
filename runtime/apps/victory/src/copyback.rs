@@ -588,3 +588,92 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod copyback_tests {
+    use super::*;
+
+    const RETAIL: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const NO_TABLE: &str = "no table of the copies back's functions for this build (copies back): the textures the card \
+                            writes and the CPU reads by address are served only through their readback buffers";
+
+    #[test]
+    fn install_refuses_a_build_without_a_table() {
+        for hash in [
+            "",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "b99f876b74d4a77f",
+        ] {
+            assert_eq!(install(hash, 0).expect_err("no table"), NO_TABLE);
+        }
+        assert!(AT.get().is_none());
+    }
+
+    #[test]
+    fn install_compares_the_replacements_then_the_call_site() {
+        let table = vx_game::hooks::hooks(RETAIL)
+            .and_then(|h| h.copy_back)
+            .expect("the retail copies back table");
+        let functions = [
+            &table.query_item_create,
+            &table.view_init,
+            &table.views_setup,
+            &table.target_create,
+            &table.targets_a_clear,
+            &table.copy_from_texture,
+            &table.free_copy_dest,
+        ];
+        let end = functions
+            .iter()
+            .map(|f| f.rva + f.entry.len())
+            .max()
+            .unwrap()
+            .max(table.query_read.rva + 5);
+        let mut image = vec![0u8; end + 0x10];
+        let base = image.as_mut_ptr() as usize;
+
+        // Zeroed code: the first replacement differs and is named with its place.
+        let err = install(RETAIL, base).expect_err("zeroed code");
+        assert_eq!(
+            err,
+            format!(
+                "tex_water_query_item_create at title+{:#x} is not the code the table names (copies back): the \
+                 textures the card writes and the CPU reads by address are served only through their readback \
+                 buffers",
+                table.query_item_create.rva
+            )
+        );
+        // The hash is matched without regard to case.
+        assert_eq!(
+            install(&RETAIL.to_uppercase(), base).expect_err("zeroed code"),
+            err
+        );
+
+        // With all seven entries in place, the call site is the one named.
+        for f in functions {
+            image[f.rva..f.rva + f.entry.len()].copy_from_slice(f.entry);
+        }
+        let err = install(RETAIL, base).expect_err("zeroed call site");
+        assert_eq!(
+            err,
+            format!(
+                "the water query step's call of tex_cpu_address_of_q at title+{:#x} is not the code the table names \
+                 (copies back)",
+                table.query_read.rva
+            )
+        );
+        // Nothing was installed or published by the refused calls.
+        assert!(AT.get().is_none());
+    }
+
+    #[test]
+    fn null_is_not_a_card_written_resource_and_addresses_follow_the_base() {
+        assert!(!card_written(0));
+        let c = vx_game::hooks::hooks(RETAIL)
+            .and_then(|h| h.copy_back)
+            .expect("the retail copies back table");
+        let at = At { c, base: 0x10_0000 };
+        assert_eq!(at.f(0x2E30), 0x10_2E30);
+        assert_eq!(at.g(0x149_1356), 0x159_1356);
+    }
+}
