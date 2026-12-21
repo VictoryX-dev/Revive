@@ -1598,3 +1598,150 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
 }
+
+#[cfg(test)]
+mod heap_events_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// The setters and their mask are process-wide; the tests here take turns.
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn material_bits_ignore_the_low_nibble_and_are_one_hot() {
+        for m in 0..64usize {
+            assert_eq!(material_bit(m), material_bit(m & !0xF), "material {m}");
+            assert_eq!(material_bit(m), material_bit((m & !0xF) | 0x5));
+            let bit = material_bit(m);
+            assert_ne!(bit, 0);
+            assert_eq!(bit.count_ones(), 1, "material {m}: {bit:#x}");
+        }
+        // Pinned: material 0 hashes to bit 0, the first page (material 16) to bit 39.
+        assert_eq!(material_bit(0), 1);
+        assert_eq!(material_bit(0x10), 1u64 << 39);
+    }
+
+    #[test]
+    fn marks_remember_the_last_job_range_per_heap_and_forget_it_on_read() {
+        let marks = Marks {
+            heaps: Mutex::new([(0, 0); 3]),
+            pool: OnceLock::new(),
+        };
+        assert_eq!(marks.job_end(0, 0x1000), None);
+
+        marks.job_wrote(1, 0x1000, 0x2000);
+        marks.job_wrote(2, 0x3000, 0x4000);
+        assert_eq!(marks.job_end(1, 0x1000), Some(0x2000));
+        // Read once: the next flip of the same heap has nothing to report.
+        assert_eq!(marks.job_end(1, 0x1000), None);
+        // The other heap keeps its own range.
+        assert_eq!(marks.job_end(2, 0x3000), Some(0x4000));
+
+        // A read with another base reports nothing and still forgets the range.
+        marks.job_wrote(0, 0x5000, 0x6000);
+        assert_eq!(marks.job_end(0, 0x5008), None);
+        assert_eq!(marks.job_end(0, 0x5000), None);
+
+        // A zero base is never a write-back.
+        marks.job_wrote(0, 0, 0x7000);
+        assert_eq!(marks.job_end(0, 0), None);
+
+        // A later write replaces the earlier range of the same heap.
+        marks.job_wrote(2, 0x8000, 0x9000);
+        marks.job_wrote(2, 0xa000, 0xb000);
+        assert_eq!(marks.job_end(2, 0x8000), None);
+        marks.job_wrote(2, 0xa000, 0xb000);
+        assert_eq!(marks.job_end(2, 0xa000), Some(0xb000));
+    }
+
+    #[test]
+    fn pool_marks_only_pages_of_the_pool() {
+        let page = 0x1000;
+        let base = 0x2000_0000usize;
+        let pool = Pool {
+            base,
+            page,
+            marks: (0..4)
+                .map(|_| AtomicUsize::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        };
+        assert!(pool.mark(base).is_some());
+        assert!(pool.mark(base + 3 * page).is_some());
+        // Not page aligned.
+        assert!(pool.mark(base + 0x800).is_none());
+        assert!(pool.mark(base + page + 4).is_none());
+        // Past the last page.
+        assert!(pool.mark(base + 4 * page).is_none());
+        // Before the pool, and zero, wrap around to an index outside the marks.
+        assert!(pool.mark(base - page).is_none());
+        assert!(pool.mark(0).is_none());
+
+        // Each page has its own mark.
+        let first = pool.mark(base).unwrap();
+        let last = pool.mark(base + 3 * page).unwrap();
+        assert_eq!(first.swap(0x1111, Ordering::AcqRel), 0);
+        assert_eq!(last.swap(0x2222, Ordering::AcqRel), 0);
+        assert_eq!(first.load(Ordering::Acquire), 0x1111);
+        assert_eq!(last.load(Ordering::Acquire), 0x2222);
+        assert_eq!(pool.mark(base + page).unwrap().load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_setter_in_flight_makes_the_bind_wait_for_its_drop() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let material = 0x1234_0usize;
+        let before_mask = SETTING_MASK.0.load(Ordering::SeqCst);
+        let before_while = SEEN[BIND_WHILE_SETTING].load(Ordering::Relaxed);
+        let before_waited = SEEN[BIND_WAITED].load(Ordering::Relaxed);
+
+        // Without a setter in flight the bind only counts itself and returns.
+        setters_done(material);
+        assert_eq!(
+            SEEN[BIND_WHILE_SETTING].load(Ordering::Relaxed),
+            before_while + 1
+        );
+        assert_eq!(SEEN[BIND_WAITED].load(Ordering::Relaxed), before_waited);
+        assert_eq!(SETTING_MASK.0.load(Ordering::SeqCst), before_mask);
+
+        // A setter held on this thread: the bit is up, and a second setter of the same
+        // material keeps it up when the first one leaves.
+        let setting = Setting::new(material);
+        let bit = material_bit(material);
+        assert_eq!(SETTING_MASK.0.load(Ordering::SeqCst) & bit, bit);
+        {
+            let inner = Setting::new(material);
+            drop(inner);
+        }
+        assert_eq!(SETTING_MASK.0.load(Ordering::SeqCst) & bit, bit);
+
+        // A bind on another thread waits for the setter to leave.
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            tx.send(()).unwrap();
+            setters_done(material);
+            tx.send(()).unwrap();
+        });
+        rx.recv().unwrap();
+        // Give the bind a moment to reach the wait.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            rx.try_recv().is_err(),
+            "the bind returned while a setter was in flight"
+        );
+        assert_eq!(SEEN[BIND_WAITED].load(Ordering::Relaxed), before_waited + 1);
+        drop(setting);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the bind woke after the setter left");
+        handle.join().unwrap();
+        assert_eq!(SETTING_MASK.0.load(Ordering::SeqCst), before_mask);
+        assert_eq!(
+            SEEN[BIND_WHILE_SETTING].load(Ordering::Relaxed),
+            before_while + 2
+        );
+        assert_eq!(SEEN[BIND_WAITED].load(Ordering::Relaxed), before_waited + 1);
+        // And the list of setters in flight is empty again.
+        assert!(SETTERS.materials.lock().unwrap().is_empty());
+    }
+}
