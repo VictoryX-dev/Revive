@@ -350,4 +350,143 @@ mod tests {
             FLAG_FORWARD | FLAG_LOG
         );
     }
+
+    #[test]
+    fn utf16_scratch_strips_nuls_caps_length_and_terminates() {
+        assert_eq!(with_utf16_nul("a\0b", |s| s.to_vec()), [0x61, 0x62, 0]);
+        assert_eq!(with_utf16_nul("", |s| s.to_vec()), [0]);
+        assert_eq!(with_utf16_nul("xy", |s| s.len()), 3);
+        assert_eq!(
+            with_utf16_nul("a😀b", |s| s.to_vec()),
+            [0x61, 0xD83D, 0xDE00, 0x62, 0]
+        );
+        assert_eq!(with_utf16_nul("z", |s| s[1]), 0);
+
+        let long = "a".repeat(2000);
+        let capped = with_utf16_nul(&long, |s| s.len());
+        assert_eq!(capped, wire::MAX_OUTPUT_CHARS + 1);
+        assert_eq!(with_utf16_nul(&long, |s| s[wire::MAX_OUTPUT_CHARS]), 0);
+        assert_eq!(with_utf16_nul(&long, |s| s[0]), 0x61);
+
+        // The scratch is cleared between calls: no tail from the longer string.
+        assert_eq!(with_utf16_nul("hi", |s| s.to_vec()), [0x68, 0x69, 0]);
+    }
+
+    #[test]
+    fn gates_follow_the_attached_state_and_marker_pointers_decode_only_when_open() {
+        let mode = env_mode();
+        let saved = (
+            FLAGS.load(Ordering::Relaxed),
+            ATTACHED.load(Ordering::Relaxed),
+            CAPTURING.load(Ordering::Relaxed),
+        );
+        ATTACHED.store(false, Ordering::Relaxed);
+        CAPTURING.store(false, Ordering::Relaxed);
+        FLAGS.store(FLAG_UNINIT, Ordering::Relaxed);
+
+        let detached = compute_flags(mode, false);
+        let attached = compute_flags(mode, true);
+        assert_eq!(
+            flags(),
+            detached,
+            "the uninitialised flags refresh on first read"
+        );
+        assert!(!capturing());
+        assert_eq!(forward_enabled(), detached & FLAG_FORWARD != 0);
+
+        CAPTURING.store(true, Ordering::Relaxed);
+        assert!(capturing());
+        assert_eq!(refresh_flags(), attached);
+        assert_eq!(flags(), attached);
+        assert_eq!(forward_enabled(), attached & FLAG_FORWARD != 0);
+
+        CAPTURING.store(false, Ordering::Relaxed);
+        ATTACHED.store(false, Ordering::Relaxed);
+        mark_attached();
+        assert_eq!(flags(), attached);
+        assert!(!capturing());
+        assert_eq!(forward_enabled(), attached & FLAG_FORWARD != 0);
+
+        // FLAG_DISABLED wins over the other bits in both gates.
+        FLAGS.store(FLAG_DISABLED | FLAG_FORWARD | FLAG_LOG, Ordering::Relaxed);
+        assert!(!enabled());
+        assert!(!forward_enabled());
+
+        // Disabled: the pointers are not touched (null is safe here).
+        FLAGS.store(0, Ordering::Relaxed);
+        assert_eq!(
+            unsafe {
+                decode_marker_ptr(EventKind::BeginEvent, METADATA_UNICODE, std::ptr::null(), 0)
+            },
+            None
+        );
+        assert_eq!(
+            unsafe { decode_gpu_marker_ptr(wire::EVENT_BEGIN, std::ptr::null(), 0) },
+            None
+        );
+
+        // Open: the payload decodes and the kind comes from the API entry point.
+        FLAGS.store(FLAG_FORWARD, Ordering::Relaxed);
+        let name: Vec<u16> = "Hello".encode_utf16().chain(Some(0)).collect();
+        let bytes: Vec<u8> = name.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let ptr = bytes.as_ptr().cast();
+        let len = bytes.len() as u32;
+        let begin = unsafe { decode_marker_ptr(EventKind::BeginEvent, METADATA_UNICODE, ptr, len) }
+            .unwrap();
+        assert_eq!(begin.kind, EventKind::BeginEvent);
+        assert_eq!(begin.name, "Hello");
+        let set =
+            unsafe { decode_marker_ptr(EventKind::SetMarker, METADATA_UNICODE, ptr, len) }.unwrap();
+        assert_eq!(set.kind, EventKind::SetMarker);
+        assert_eq!(set.name, "Hello");
+        assert_eq!(
+            unsafe {
+                decode_marker_ptr(EventKind::SetMarker, METADATA_UNICODE, std::ptr::null(), 0)
+            },
+            None
+        );
+        let end = unsafe {
+            decode_marker_ptr(EventKind::EndEvent, METADATA_UNICODE, std::ptr::null(), 0)
+        }
+        .unwrap();
+        assert_eq!(end.kind, EventKind::EndEvent);
+        assert_eq!(end.name, "");
+
+        // An Xbox marker payload that does not read as a PIX3 blob (first byte 0).
+        let wide: Vec<u16> = "Ā".encode_utf16().chain(Some(0)).collect();
+        let wbytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let (wptr, wlen) = (wbytes.as_ptr().cast(), wbytes.len() as u32);
+        let gpu_begin = unsafe { decode_gpu_marker_ptr(wire::EVENT_BEGIN, wptr, wlen) }.unwrap();
+        assert_eq!(gpu_begin.kind, EventKind::BeginEvent);
+        assert_eq!(gpu_begin.name, "Ā");
+        let gpu_mark = unsafe { decode_gpu_marker_ptr(wire::EVENT_MARKER, wptr, wlen) }.unwrap();
+        assert_eq!(gpu_mark.kind, EventKind::SetMarker);
+        assert_eq!(gpu_mark.name, "Ā");
+        let gpu_end = unsafe { decode_gpu_marker_ptr(wire::EVENT_END, ptr, len) }.unwrap();
+        assert_eq!(gpu_end.kind, EventKind::EndEvent);
+        assert_eq!(gpu_end.name, "");
+        assert_eq!(unsafe { decode_gpu_marker_ptr(0x03, ptr, len) }, None);
+        assert_eq!(
+            unsafe { decode_gpu_marker_ptr(wire::EVENT_MARKER, std::ptr::null(), 0) },
+            None
+        );
+
+        // The logging paths run for each kind without changing the flags.
+        let before = flags();
+        log_marker("test", &begin);
+        log_marker("test", &set);
+        log_marker("test", &end);
+        log_timing_marker("test", wire::EVENT_MARKER);
+        assert_eq!(flags(), before);
+        FLAGS.store(FLAG_LOG, Ordering::Relaxed);
+        log_marker("test", &begin);
+        log_marker("test", &set);
+        log_marker("test", &end);
+        log_timing_marker("test", wire::EVENT_MARKER);
+        assert_eq!(flags(), FLAG_LOG);
+
+        FLAGS.store(saved.0, Ordering::Relaxed);
+        ATTACHED.store(saved.1, Ordering::Relaxed);
+        CAPTURING.store(saved.2, Ordering::Relaxed);
+    }
 }
