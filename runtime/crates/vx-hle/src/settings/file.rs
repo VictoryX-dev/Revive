@@ -239,6 +239,7 @@ pub(super) fn default_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vx_game::settings::Choice;
 
     #[test]
     fn a_byte_order_mark_does_not_hide_the_first_line() {
@@ -278,5 +279,366 @@ mod tests {
         );
         let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
         assert_eq!(entries, [("upscaler", "dlss"), ("reflex", "off"), ("sharpening", "0.2")]);
+    }
+
+    fn setting(choices: &'static [Choice]) -> Setting {
+        Setting {
+            key: "k",
+            page: Page::Picture,
+            label: "L",
+            about: "A",
+            target: vx_game::settings::Target::Reflex,
+            choices,
+            when: When::Now,
+            env: None,
+        }
+    }
+
+    #[test]
+    fn entries_skip_blank_comments_headers_and_lines_without_a_value() {
+        let file = File::parse(
+            "\n; comment = no\n# other = no\n[picture]\n  key = value  \nkey2=value2 ; note\nkey3 = a#b\nnovalue\n= blank key\nkey4 = ; empty\n",
+        );
+        let entries: Vec<(usize, &str, &str)> =
+            file.entries().map(|e| (e.line, e.key, e.value)).collect();
+        assert_eq!(
+            entries,
+            [
+                (5, "key", "value"),
+                (6, "key2", "value2"),
+                (7, "key3", "a"),
+                (9, "", "blank key"),
+                (10, "key4", ""),
+            ]
+        );
+        assert_eq!(entry("  a = b ; c"), Some(("a", "b")));
+        assert_eq!(entry("[picture]"), None);
+        assert_eq!(entry("  "), None);
+        assert_eq!(entry("a = 1 # c"), Some(("a", "1")));
+        assert_eq!(inline_comment("a = 1 ; c  "), Some("; c"));
+        assert_eq!(inline_comment("a = 1"), None);
+        assert_eq!(inline_comment("; whole line ; c"), None);
+    }
+
+    #[test]
+    fn strays_are_the_lines_that_are_not_entries_comments_blanks_or_headers() {
+        let file = File::parse(
+            "[picture]\na = 1\n; comment\n# comment\n\nnot an entry\n[unclosed\n[two] words\na = 1\nb\n",
+        );
+        let strays: Vec<usize> = file.strays().collect();
+        assert_eq!(strays, [6, 7, 8, 10]);
+        assert_eq!(File::parse("").strays().count(), 0);
+        assert_eq!(
+            File::parse("[picture]\n; only comments\n").strays().count(),
+            0
+        );
+    }
+
+    #[test]
+    fn text_normalises_line_endings_and_ends_with_one_newline() {
+        assert_eq!(File::parse("a = 1\r\nb = 2\r\n").text(), "a = 1\nb = 2\n");
+        assert_eq!(File::parse("a = 1\n\n\n").text(), "a = 1\n\n\n");
+        assert_eq!(File::parse("").text(), "\n");
+        assert_eq!(section(Page::Picture), "picture");
+        assert_eq!(section(Page::Untested), "untested");
+    }
+
+    #[test]
+    fn set_inserts_a_new_key_after_the_last_entry_of_its_section() {
+        let mut file = File::parse("[picture]\na = 1\n; trailing note\n\n[untested]\nb = 2\n");
+        file.set("c", "3", Page::Picture);
+        assert_eq!(
+            file.text(),
+            "[picture]\na = 1\nc = 3\n; trailing note\n\n[untested]\nb = 2\n"
+        );
+
+        let mut empty = File::parse("[picture]\n[untested]\nb = 2\n");
+        empty.set("c", "3", Page::Picture);
+        assert_eq!(empty.text(), "[picture]\nc = 3\n[untested]\nb = 2\n");
+
+        let mut last = File::parse("[picture]\na = 1\n\n[untested]\nb = 2\n; note\n");
+        last.set("c", "3", Page::Untested);
+        assert_eq!(
+            last.text(),
+            "[picture]\na = 1\n\n[untested]\nb = 2\nc = 3\n; note\n"
+        );
+
+        // A section header is matched without surrounding spaces.
+        let mut spaced = File::parse("[picture]\n  [untested]  \n");
+        spaced.set("c", "3", Page::Untested);
+        assert_eq!(spaced.text(), "[picture]\n  [untested]  \nc = 3\n");
+    }
+
+    #[test]
+    fn set_appends_a_missing_section_at_the_end() {
+        let mut file = File::parse("[picture]\na = 1\n");
+        file.set("x", "1", Page::Untested);
+        assert_eq!(file.text(), "[picture]\na = 1\n\n[untested]\nx = 1\n");
+
+        let mut blank = File::parse("");
+        blank.set("x", "1", Page::Picture);
+        assert_eq!(blank.text(), "\n[picture]\nx = 1\n");
+
+        // A section name inside a comment or another header is not the section.
+        let mut commented = File::parse("; [untested]\n[other]\ny = 2\n");
+        commented.set("x", "1", Page::Untested);
+        assert_eq!(
+            commented.text(),
+            "; [untested]\n[other]\ny = 2\n\n[untested]\nx = 1\n"
+        );
+    }
+
+    #[test]
+    fn set_replaces_the_last_of_duplicate_keys_and_keeps_its_comment() {
+        let mut file = File::parse("a = 1\na = 2 # second  \n");
+        file.set("a", "3", Page::Picture);
+        assert_eq!(file.text(), "a = 1\na = 3 # second\n");
+        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+        assert_eq!(entries, [("a", "1"), ("a", "3")]);
+
+        let mut bare = File::parse("a = 1 ; note\n");
+        bare.set("a", "2", Page::Picture);
+        assert_eq!(bare.text(), "a = 2 ; note\n");
+    }
+
+    #[test]
+    fn values_names_a_range_only_for_five_or_more_consecutive_numbers() {
+        static RANGE: &[Choice] = &[
+            Choice {
+                text: "10",
+                value: 10.0,
+            },
+            Choice {
+                text: "11",
+                value: 11.0,
+            },
+            Choice {
+                text: "12",
+                value: 12.0,
+            },
+            Choice {
+                text: "13",
+                value: 13.0,
+            },
+            Choice {
+                text: "14",
+                value: 14.0,
+            },
+        ];
+        static FOUR: &[Choice] = &[
+            Choice {
+                text: "1",
+                value: 1.0,
+            },
+            Choice {
+                text: "2",
+                value: 2.0,
+            },
+            Choice {
+                text: "3",
+                value: 3.0,
+            },
+            Choice {
+                text: "4",
+                value: 4.0,
+            },
+        ];
+        static GAP: &[Choice] = &[
+            Choice {
+                text: "1",
+                value: 1.0,
+            },
+            Choice {
+                text: "2",
+                value: 2.0,
+            },
+            Choice {
+                text: "3",
+                value: 3.0,
+            },
+            Choice {
+                text: "5",
+                value: 5.0,
+            },
+            Choice {
+                text: "6",
+                value: 6.0,
+            },
+        ];
+        static REVERSED: &[Choice] = &[
+            Choice {
+                text: "5",
+                value: 5.0,
+            },
+            Choice {
+                text: "4",
+                value: 4.0,
+            },
+            Choice {
+                text: "3",
+                value: 3.0,
+            },
+            Choice {
+                text: "2",
+                value: 2.0,
+            },
+            Choice {
+                text: "1",
+                value: 1.0,
+            },
+        ];
+        static MIXED: &[Choice] = &[
+            Choice {
+                text: "a",
+                value: 0.0,
+            },
+            Choice {
+                text: "1",
+                value: 1.0,
+            },
+            Choice {
+                text: "2",
+                value: 2.0,
+            },
+            Choice {
+                text: "3",
+                value: 3.0,
+            },
+            Choice {
+                text: "4",
+                value: 4.0,
+            },
+        ];
+        static WRONG_NUMBER: &[Choice] = &[
+            Choice {
+                text: "1",
+                value: 1.0,
+            },
+            Choice {
+                text: "2",
+                value: 2.0,
+            },
+            Choice {
+                text: "3",
+                value: 3.0,
+            },
+            Choice {
+                text: "4",
+                value: 4.0,
+            },
+            Choice {
+                text: "5",
+                value: 6.0,
+            },
+        ];
+        static FRACTIONAL: &[Choice] = &[
+            Choice {
+                text: "1",
+                value: 1.5,
+            },
+            Choice {
+                text: "2",
+                value: 2.5,
+            },
+            Choice {
+                text: "3",
+                value: 3.5,
+            },
+            Choice {
+                text: "4",
+                value: 4.5,
+            },
+            Choice {
+                text: "5",
+                value: 5.5,
+            },
+        ];
+        assert_eq!(values(&setting(RANGE)), "default, 10 to 14");
+        assert_eq!(values(&setting(FOUR)), "default, 1, 2, 3, 4");
+        assert_eq!(values(&setting(GAP)), "default, 1, 2, 3, 5, 6");
+        assert_eq!(values(&setting(REVERSED)), "default, 5, 4, 3, 2, 1");
+        assert_eq!(values(&setting(MIXED)), "default, a, 1, 2, 3, 4");
+        assert_eq!(values(&setting(WRONG_NUMBER)), "default, 1, 2, 3, 4, 5");
+        assert_eq!(values(&setting(FRACTIONAL)), "default, 1, 2, 3, 4, 5");
+        assert_eq!(values(&setting(&[])), "default");
+    }
+
+    #[test]
+    fn when_strings_and_the_localised_menu_forms() {
+        assert_eq!(when(When::Now), "Takes effect at once.");
+        assert_eq!(
+            when(When::Reset),
+            "Takes effect at once: the title makes its renderer's resources again."
+        );
+        assert_eq!(
+            when(When::Start("why")),
+            "Takes effect at the next start (why)."
+        );
+
+        assert_eq!(
+            when_localized(When::Now),
+            vx_core::i18n::text("menu.effect.now")
+        );
+        assert_eq!(
+            when_localized(When::Reset),
+            vx_core::i18n::text("menu.effect.reset")
+        );
+        let resolution = "the title makes its window and back buffers at this size once, at start";
+        assert_eq!(
+            localize_start_reason(resolution),
+            vx_core::i18n::text("setting.start_reason.resolution")
+        );
+        assert_eq!(
+            localize_start_reason("no hook of the condition of the settings manager's update"),
+            vx_core::i18n::text("setting.start_reason.no_update_hook")
+        );
+        assert_eq!(
+            localize_start_reason(
+                "neither DLSS nor FSR is there, or no hook of the title's frame reset"
+            ),
+            vx_core::i18n::text("setting.start_reason.no_upscaler_or_reset")
+        );
+        assert_eq!(
+            localize_start_reason("some other reason"),
+            "some other reason"
+        );
+        assert_eq!(
+            when_localized(When::Start("some other reason")),
+            vx_core::i18n::format("menu.effect.start", &[&"some other reason"])
+        );
+        assert_eq!(
+            when_localized(When::Start(resolution)),
+            vx_core::i18n::format("menu.effect.start", &[&localize_start_reason(resolution)])
+        );
+    }
+
+    #[test]
+    fn the_default_file_parses_cleanly_and_round_trips() {
+        let text = default_text();
+        let file = File::parse(&text);
+        assert_eq!(file.strays().count(), 0);
+        assert_eq!(file.text(), text);
+
+        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+        let mut expected: Vec<&str> = SETTINGS
+            .iter()
+            .filter(|s| s.page == Page::Picture)
+            .map(|s| s.key)
+            .collect();
+        expected.extend(
+            SETTINGS
+                .iter()
+                .filter(|s| s.page == Page::Untested)
+                .map(|s| s.key),
+        );
+        expected.extend(super::super::LAYER_KEYS.iter().copied());
+        let keys: Vec<&str> = entries.iter().map(|&(k, _)| k).collect();
+        assert_eq!(keys, expected);
+        assert!(entries.iter().all(|&(_, v)| v == "default"));
+        assert!(
+            text.contains("[picture]\n")
+                && text.contains("\n[untested]\n")
+                && text.contains("\n[layer]\n")
+        );
     }
 }
