@@ -371,3 +371,168 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
         // SAFETY: a module handle by name (or our exe's); no reference taken.
         && found == unsafe { GetModuleHandleA(name) }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vx_pe::TlsInfo;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    fn image(base: usize, tls: Option<TlsInfo>) -> LoadedImage {
+        LoadedImage::for_test(base, tls)
+    }
+
+    fn tls() -> TlsInfo {
+        TlsInfo {
+            directory_rva: 0x2000,
+            callbacks_va: 0,
+            callback_rvas: Vec::new(),
+        }
+    }
+
+    fn bases() -> Vec<usize> {
+        images().iter().map(|m| m.image.base()).collect()
+    }
+
+    fn clear() {
+        images().clear();
+    }
+
+    #[test]
+    fn mapped_registers_and_replaces_by_base() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        mapped(&image(0x1000, None));
+        {
+            let images = images();
+            assert_eq!(images.len(), 1);
+            assert_eq!(images[0].image.base(), 0x1000);
+            assert!(!images[0].attached);
+            assert!(!images[0].quiet);
+        }
+        // The same base again replaces the old entry instead of adding one.
+        mapped(&image(0x1000, None));
+        assert_eq!(bases(), vec![0x1000]);
+        mapped(&image(0x2000, None));
+        assert_eq!(bases(), vec![0x1000, 0x2000]);
+        clear();
+    }
+
+    #[test]
+    fn attached_moves_to_the_end_and_detached_clears() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        for base in [0x1000, 0x2000, 0x3000] {
+            mapped(&image(base, None));
+        }
+        attached(0x2000);
+        assert_eq!(bases(), vec![0x1000, 0x3000, 0x2000]);
+        assert!(
+            images()
+                .iter()
+                .find(|m| m.image.base() == 0x2000)
+                .unwrap()
+                .attached
+        );
+        assert!(
+            !images()
+                .iter()
+                .find(|m| m.image.base() == 0x1000)
+                .unwrap()
+                .attached
+        );
+        attached(0x1000);
+        assert_eq!(bases(), vec![0x3000, 0x2000, 0x1000]);
+        // An unknown base changes nothing.
+        attached(0x9000);
+        assert_eq!(bases(), vec![0x3000, 0x2000, 0x1000]);
+        detached(0x2000);
+        assert!(
+            !images()
+                .iter()
+                .find(|m| m.image.base() == 0x2000)
+                .unwrap()
+                .attached
+        );
+        assert_eq!(bases(), vec![0x3000, 0x2000, 0x1000]);
+        detached(0x9000);
+        assert_eq!(bases(), vec![0x3000, 0x2000, 0x1000]);
+        clear();
+    }
+
+    #[test]
+    fn unmapped_removes_only_that_base() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        for base in [0x1000, 0x2000, 0x3000] {
+            mapped(&image(base, None));
+        }
+        unmapped(0x2000);
+        assert_eq!(bases(), vec![0x1000, 0x3000]);
+        unmapped(0x9000);
+        assert_eq!(bases(), vec![0x1000, 0x3000]);
+        unmapped(0x1000);
+        unmapped(0x3000);
+        assert!(bases().is_empty());
+        clear();
+    }
+
+    #[test]
+    fn disable_thread_calls_answers_none_false_true() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        mapped(&image(0x1000, None));
+        mapped(&image(0x2000, Some(tls())));
+        assert_eq!(disable_thread_calls(0x9000), None);
+        // An image with static TLS refuses and stays noisy.
+        assert_eq!(disable_thread_calls(0x2000), Some(false));
+        assert!(
+            !images()
+                .iter()
+                .find(|m| m.image.base() == 0x2000)
+                .unwrap()
+                .quiet
+        );
+        // An image without TLS accepts and becomes quiet.
+        assert_eq!(disable_thread_calls(0x1000), Some(true));
+        assert!(
+            images()
+                .iter()
+                .find(|m| m.image.base() == 0x1000)
+                .unwrap()
+                .quiet
+        );
+        assert_eq!(disable_thread_calls(0x1000), Some(true));
+        clear();
+    }
+
+    #[test]
+    fn on_thread_ignores_other_reasons() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        // Process attach/detach and any other reason are not thread notices.
+        unsafe {
+            on_thread(std::ptr::null_mut(), 1, std::ptr::null_mut());
+            on_thread(std::ptr::null_mut(), 0, std::ptr::null_mut());
+            on_thread(std::ptr::null_mut(), 4, std::ptr::null_mut());
+        }
+        assert!(bases().is_empty());
+        clear();
+    }
+
+    #[test]
+    fn own_tls_save_and_restore_round_trip() {
+        let saved = OwnTls::save();
+        assert!(!saved.block.is_null());
+        assert!(!saved.saved.is_empty());
+        saved.restore();
+    }
+
+    #[test]
+    fn current_rust_thread_starts_in_this_exe() {
+        assert!(started_by_rust());
+        let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
+        assert!(!starts_in(me, c"ntdll.dll"));
+    }
+}

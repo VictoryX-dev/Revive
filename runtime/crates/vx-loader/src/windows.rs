@@ -192,6 +192,38 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+impl LoadedImage {
+    /// A synthetic image over a fake module base, for unit tests that only
+    /// look at its base, path and parsed header.
+    pub(crate) fn for_test(base: usize, tls: Option<vx_pe::TlsInfo>) -> LoadedImage {
+        LoadedImage {
+            module: base as HMODULE,
+            path: PathBuf::new(),
+            info: ImageInfo {
+                machine: 0x8664,
+                characteristics: 0x2000,
+                timestamp: 0,
+                subsystem: 3,
+                dll_characteristics: 0,
+                image_base: 0x1_4000_0000,
+                size_of_image: 0x4000,
+                entry_rva: 0,
+                stack_reserve: 0,
+                stack_commit: 0,
+                sections: Vec::new(),
+                imports: Vec::new(),
+                delay_imports: Vec::new(),
+                exports: Vec::new(),
+                tls,
+                has_relocations: false,
+                has_exception_table: false,
+                has_load_config: false,
+                codeview: None,
+            },
+        }
+    }
+}
 impl LoadedImage {
     pub fn base(&self) -> usize {
         self.module as usize
