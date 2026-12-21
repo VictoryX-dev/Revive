@@ -286,3 +286,96 @@ pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stage() -> Option<Zone> {
+        STAGE.with(|s| s.borrow_mut().take())
+    }
+
+    #[test]
+    fn host_runs_its_closure() {
+        let mut ran = false;
+        let out = host(|| {
+            ran = true;
+            7
+        });
+        assert_eq!(out, 7);
+        assert!(ran);
+    }
+
+    #[test]
+    fn places_open_and_close_without_leaving_a_stage() {
+        drop(stage());
+        {
+            let opened = enter(Place::Lock);
+            // With a profiler build the place still has a zone handle (off without a client).
+            assert_eq!(opened.zone.is_some(), vx_tracy::ON);
+            assert!(opened.outer.is_none());
+        }
+        assert!(stage().is_none());
+        {
+            let opened = submission();
+            assert_eq!(opened.zone.is_some(), vx_tracy::ON);
+            assert!(opened.outer.is_none());
+        }
+        assert!(stage().is_none());
+        to(Place::Execute);
+        assert_eq!(stage().is_some(), vx_tracy::ON);
+        drop(stage());
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn short_names_each_stage_and_other() {
+        const NAMES: [&str; 17] = [
+            "lock",
+            "plan",
+            "blocked",
+            "sweep",
+            "begin",
+            "ask_once",
+            "steps",
+            "preludes",
+            "flush",
+            "snapshots",
+            "pieces_send",
+            "texture_send",
+            "small_send",
+            "card_before",
+            "execute",
+            "after",
+            "sync",
+        ];
+        for (i, name) in NAMES.iter().enumerate() {
+            assert_eq!(short(i), *name);
+        }
+        assert_eq!(short(17), "other");
+        assert_eq!(short(usize::MAX), "other");
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn timed_submission_is_not_nested_and_ends_cleanly() {
+        timed::end();
+        assert!(timed::start());
+        // A submission inside a timed one is not timed itself.
+        assert!(!timed::start());
+        timed::to(Place::Execute);
+        timed::to(Place::Sync);
+        timed::end();
+        // The clock is gone: a new submission starts again, and ending twice is harmless.
+        assert!(timed::start());
+        timed::to(Place::Plan);
+        timed::end();
+        timed::end();
+        timed::to(Place::Plan);
+        // A whole submission guard keeps the timing to its own drop.
+        let opened = submission();
+        drop(opened);
+        assert!(timed::start());
+        timed::end();
+    }
+}
