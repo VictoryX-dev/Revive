@@ -577,3 +577,183 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     }
     there
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree,
+    };
+
+    const PAGE: usize = 4096;
+
+    /// A reserved range of address space, committed piece by piece.
+    struct Reservation {
+        base: *mut u8,
+    }
+
+    impl Reservation {
+        fn new(bytes: usize) -> Self {
+            // SAFETY: reserving address space of ours.
+            let base = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE, PAGE_NOACCESS) }
+                .cast::<u8>();
+            assert!(!base.is_null(), "VirtualAlloc reserve failed");
+            Reservation { base }
+        }
+
+        fn commit(&self, offset: usize, bytes: usize) {
+            assert_eq!(offset % PAGE, 0);
+            // SAFETY: inside the reservation above.
+            let p = unsafe {
+                VirtualAlloc(
+                    self.base.wrapping_add(offset).cast(),
+                    bytes,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            assert_eq!(p.cast::<u8>(), self.base.wrapping_add(offset));
+        }
+
+        fn at(&self, offset: usize) -> *const u8 {
+            self.base.wrapping_add(offset)
+        }
+    }
+
+    impl Drop for Reservation {
+        fn drop(&mut self) {
+            // SAFETY: the reservation above, released whole.
+            unsafe { VirtualFree(self.base.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn committed_requires_every_page_readable() {
+        assert!(
+            committed(std::ptr::null(), 0),
+            "an empty range is trivially committed"
+        );
+        let heap = vec![0u8; 3 * PAGE];
+        assert!(
+            committed(heap.as_ptr(), heap.len()),
+            "a heap buffer is committed"
+        );
+        let (first, last) = (
+            (heap.as_ptr() as usize) / PAGE,
+            (heap.as_ptr() as usize + heap.len() - 1) / PAGE,
+        );
+        let pages = last - first + 1;
+        assert_eq!(
+            readable(heap.as_ptr() as usize, heap.len(), true),
+            (pages, pages)
+        );
+        assert_eq!(
+            readable(heap.as_ptr() as usize, heap.len(), false),
+            (pages, pages)
+        );
+
+        let r = Reservation::new(3 * PAGE);
+        assert!(!committed(r.at(0), 1));
+        assert!(!committed(r.at(0), PAGE));
+        assert_eq!(readable(r.at(0) as usize, PAGE, true), (0, 1));
+        r.commit(0, PAGE);
+        assert!(committed(r.at(0), PAGE));
+        assert!(committed(r.at(0), 1));
+        assert!(
+            !committed(r.at(0), PAGE + 1),
+            "the second page is still reserved"
+        );
+        assert!(!committed(r.at(PAGE), 1));
+        r.commit(2 * PAGE, PAGE);
+        assert!(committed(r.at(2 * PAGE), PAGE));
+        assert!(!committed(r.at(0), 3 * PAGE), "the middle page is missing");
+        // `all` stops at the first missing page; without it the pages after are counted.
+        assert_eq!(readable(r.at(0) as usize, 3 * PAGE, true), (1, 3));
+        assert_eq!(readable(r.at(0) as usize, 3 * PAGE, false), (2, 3));
+        assert_eq!(readable(r.at(PAGE) as usize, PAGE, true), (0, 1));
+        assert_eq!(readable(r.at(2 * PAGE) as usize, PAGE, true), (1, 1));
+
+        // More pages than one kernel query holds (256).
+        let r = Reservation::new(300 * PAGE);
+        assert_eq!(readable(r.at(0) as usize, 300 * PAGE, false), (0, 300));
+        assert_eq!(readable(r.at(0) as usize, 300 * PAGE, true), (0, 300));
+        r.commit(0, 260 * PAGE);
+        assert_eq!(readable(r.at(0) as usize, 300 * PAGE, true), (260, 300));
+        assert_eq!(readable(r.at(0) as usize, 300 * PAGE, false), (260, 300));
+        assert_eq!(readable(r.at(0) as usize, 260 * PAGE, true), (260, 260));
+        assert!(committed(r.at(0), 260 * PAGE));
+        assert!(!committed(r.at(0), 300 * PAGE));
+        assert!(!committed(r.at(260 * PAGE), PAGE));
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn mapped_bytes_counts_by_64k_block() {
+        const BLOCK: usize = 64 << 10;
+        assert_eq!(mapped_bytes(std::ptr::null(), 0), 0);
+
+        let r = Reservation::new(2 * BLOCK);
+        assert_eq!(mapped_bytes(r.at(0), 2 * BLOCK), 0, "nothing committed");
+        r.commit(0, BLOCK);
+        assert_eq!(mapped_bytes(r.at(0), 2 * BLOCK), BLOCK as u64);
+        assert_eq!(mapped_bytes(r.at(0), BLOCK), BLOCK as u64);
+        r.commit(BLOCK, BLOCK);
+        assert_eq!(mapped_bytes(r.at(0), 2 * BLOCK), (2 * BLOCK) as u64);
+        assert_eq!(mapped_bytes(r.at(0), 1000), 1000);
+        assert_eq!(mapped_bytes(r.at(BLOCK - 100), 200), 200);
+
+        // One committed page makes its 64 KiB block count whole.
+        let r = Reservation::new(2 * BLOCK);
+        r.commit(0, PAGE);
+        assert_eq!(mapped_bytes(r.at(0), 2 * BLOCK), BLOCK as u64);
+        assert_eq!(mapped_bytes(r.at(0), PAGE), PAGE as u64);
+        assert_eq!(mapped_bytes(r.at(0), 2 * PAGE), (2 * PAGE) as u64);
+        assert_eq!(
+            mapped_bytes(r.at(PAGE), PAGE),
+            0,
+            "neither end is committed"
+        );
+
+        // With neither the first nor the last page committed the middle is not looked at.
+        let r = Reservation::new(3 * BLOCK);
+        r.commit(BLOCK, BLOCK);
+        assert_eq!(mapped_bytes(r.at(0), 3 * BLOCK), 0);
+        r.commit(2 * BLOCK, BLOCK);
+        assert_eq!(mapped_bytes(r.at(0), 3 * BLOCK), (2 * BLOCK) as u64);
+    }
+
+    #[test]
+    fn forget_drops_only_that_resources_host_written_entries() {
+        let id1 = 0xDEAD_0001usize;
+        let id2 = 0xDEAD_0002usize;
+        let key = |i: u64| 0x1000 + i * 0x1000;
+        {
+            let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, d| d.5 != id1 && d.5 != id2);
+            map.insert(key(0), (100, 1, 2, 3, 4, id1));
+            map.insert(key(1), (200, 1, 2, 3, 4, id2));
+            map.insert(key(2), (300, 1, 2, 3, 4, id1));
+        }
+        forget(id1);
+        {
+            let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!map.contains_key(&key(0)));
+            assert!(!map.contains_key(&key(2)));
+            assert_eq!(map.get(&key(1)).map(|d| d.5), Some(id2));
+        }
+        forget(id2);
+        {
+            let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!map.contains_key(&key(1)));
+        }
+        // Forgetting a resource the map does not know changes nothing.
+        forget(0xDEAD_0003);
+        let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            map.keys()
+                .all(|k| *k != key(0) && *k != key(1) && *k != key(2))
+        );
+    }
+}
