@@ -329,3 +329,289 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     // apart would share an element.
     added: &[21, 22, 23, 24, 25],
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tables_are_well_formed_and_distinct() {
+        assert_eq!(TABLES.len(), 52);
+        for (i, t) in TABLES.iter().enumerate() {
+            assert!(t.rva != 0, "table {i}");
+            assert!(t.len > 0 && t.stride > 0, "table {i}");
+            assert_eq!(
+                t.len % t.stride,
+                0,
+                "table {i}: len {} stride {}",
+                t.len,
+                t.stride
+            );
+            assert!(!t.rows.is_empty(), "table {i}");
+            assert_eq!(t.rows[0], 0, "table {i}");
+            for &row in t.rows {
+                assert!(row < t.len, "table {i}: row {row:#x} outside {:#x}", t.len);
+                assert_eq!(
+                    row % t.stride,
+                    0,
+                    "table {i}: row {row:#x} stride {}",
+                    t.stride
+                );
+            }
+            for &fix in t.fix {
+                assert!(
+                    fix < t.stride,
+                    "table {i}: fix {fix:#x} stride {}",
+                    t.stride
+                );
+            }
+            // Displacements and extra sites are listed in address order.
+            let fields: Vec<u32> = t.fields.iter().map(|f| f.0).collect();
+            assert!(fields.windows(2).all(|w| w[0] < w[1]), "table {i}: fields");
+            assert!(t.extra.windows(2).all(|w| w[0] < w[1]), "table {i}: extra");
+            // No other table starts inside this one.
+            for (j, o) in TABLES.iter().enumerate() {
+                if i != j {
+                    assert!(
+                        o.rva < t.rva || o.rva >= t.rva + t.len,
+                        "table {j} at {:#x} inside table {i} at {:#x}..{:#x}",
+                        o.rva,
+                        t.rva,
+                        t.rva + t.len
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn table_constants_name_their_tables() {
+        let staging = &TABLES[STAGING_TABLE];
+        assert_eq!(
+            (staging.len, staging.stride, staging.by, staging.fill),
+            (0x30, 8, By::Slot, Fill::Zero)
+        );
+        assert_eq!(staging.len / staging.stride, 6);
+
+        let viewports = &TABLES[VIEWPORT_POINTERS_TABLE];
+        assert_eq!(
+            (viewports.len, viewports.stride, viewports.by),
+            (0x38, 8, By::Slot)
+        );
+        assert_eq!(viewports.len / viewports.stride, 7);
+
+        let sems = &TABLES[SEMAPHORE_TABLE];
+        assert_eq!(
+            (sems.len, sems.stride, sems.by, sems.fill),
+            (0x28, 8, By::Thread, Fill::Zero)
+        );
+        assert_eq!(sems.len / sems.stride, 5);
+
+        let dirty = &TABLES[DIRTY_TABLE];
+        assert_eq!(
+            (dirty.len, dirty.stride, dirty.by, dirty.fill),
+            (0x48, 4, By::Slot, Fill::Copy)
+        );
+        assert_eq!(dirty.rows, &[0, 0x18, 0x30]);
+        assert_eq!(dirty.len / dirty.stride, 18);
+
+        let reset = &TABLES[RESET_TABLE];
+        assert_eq!(
+            (reset.len, reset.stride, reset.by, reset.fill),
+            (0x14, 4, By::Worker, Fill::Ones)
+        );
+        assert_eq!(reset.len / reset.stride, 5);
+
+        // The constant points at the row named in the table comment.
+        assert_eq!(dirty.rva, 0x8FCF880);
+        assert_eq!(reset.rva, 0x9C3B770);
+        assert_eq!(sems.rva, 0x75DEFC0);
+        assert_eq!(staging.rva, 0x75E75A0);
+        assert_eq!(viewports.rva, 0x87669C0);
+
+        assert_eq!(SUBRENDER.tables.len(), TABLES.len());
+        assert_eq!(SUBRENDER.wait_semaphores, SEMAPHORE_TABLE);
+        assert_eq!(SUBRENDER.dirty_words, DIRTY_TABLE);
+        assert_eq!(SUBRENDER.reset.1, RESET_TABLE);
+        assert_eq!(SUBRENDER.slot_viewports.table, VIEWPORT_POINTERS_TABLE);
+    }
+
+    #[test]
+    fn built_references_valid_tables_and_strides() {
+        assert!(!SUBRENDER.built.is_empty());
+        for (i, b) in SUBRENDER.built.iter().enumerate() {
+            assert!(!b.call.bytes.is_empty(), "built {i}");
+            assert!(b.stride > 0, "built {i}");
+            assert!(!b.rows.is_empty(), "built {i}");
+            for &row in b.rows {
+                assert_eq!(
+                    row % b.stride as isize,
+                    0,
+                    "built {i}: row {row:#x} stride {:#x}",
+                    b.stride
+                );
+            }
+            if let Some(into) = b.into {
+                let t = SUBRENDER.tables.get(into).expect("into in tables");
+                assert_eq!(t.by, b.by, "built {i}");
+            }
+        }
+        // Only the staging-descriptor copy writes into a table, and it is the
+        // one built by call.
+        let into: Vec<usize> = SUBRENDER.built.iter().filter_map(|b| b.into).collect();
+        assert_eq!(into, [STAGING_TABLE]);
+        let last = SUBRENDER.built.last().expect("built");
+        assert_eq!((last.act, last.by, last.stride), (Act::Call, By::Slot, 8));
+        // One built call takes three rows behind its rcx.
+        assert!(
+            SUBRENDER
+                .built
+                .iter()
+                .any(|b| b.rows == [-0x23F0, 0, 0x23F0])
+        );
+        assert!(
+            SUBRENDER
+                .built
+                .iter()
+                .all(|b| b.by == By::Worker || b.into.is_some())
+        );
+        // The slot viewports table's stride matches the viewport size.
+        assert_eq!(SUBRENDER.slot_viewports.size, 0x730);
+        assert_eq!(TABLES[VIEWPORT_POINTERS_TABLE].stride, 8);
+    }
+
+    #[test]
+    fn replay_is_ascending_and_particles_use_valid_arrays() {
+        assert!(!SUBRENDER.replay.is_empty());
+        for w in SUBRENDER.replay.windows(2) {
+            assert!(w[0].0 < w[1].0, "replay {:#x} then {:#x}", w[0].0, w[1].0);
+        }
+        // Every replay is a function address, and the dirty masks are bits
+        // that fit the slot's dirty word.
+        assert!(SUBRENDER.replay.iter().all(|r| r.0 != 0));
+        assert!(SUBRENDER.replay.iter().any(|r| r.1 != 0));
+        let masks: Vec<u32> = SUBRENDER
+            .replay
+            .iter()
+            .map(|r| r.1)
+            .filter(|&m| m != 0)
+            .collect();
+        assert!(
+            masks.iter().all(|m| *m != 0 && m & !0xFFF == 0),
+            "masks {masks:x?}"
+        );
+        assert_eq!(
+            masks,
+            [
+                0x800, 0x410, 0x100, 0x100, 0x100, 0x100, 0x618, 0x618, 0x800, 0x800, 0x800, 0x800,
+                0x20
+            ]
+        );
+
+        let p = &SUBRENDER.particles;
+        assert_eq!(p.arrays.len(), 3);
+        assert!(
+            p.arrays.windows(2).all(|w| w[0].0 < w[1].0),
+            "array offsets"
+        );
+        for (i, &(off, size, fill)) in p.arrays.iter().enumerate() {
+            assert!(off > 0 && off < p.size, "array {i}");
+            assert!(size > 0 && size <= 4, "array {i}");
+            assert!(fill == 0xFF || fill == 0, "array {i}");
+        }
+        assert!(!p.uses.is_empty());
+        for &(rva, array) in p.uses {
+            assert!(rva != 0, "use {rva:#x}");
+            assert!(array < p.arrays.len(), "use {rva:#x} array {array}");
+        }
+        // All three arrays are used, and each array's uses are in address
+        // order with no repeats.
+        for array in 0..p.arrays.len() {
+            let rvas: Vec<usize> = p
+                .uses
+                .iter()
+                .filter(|u| u.1 == array)
+                .map(|u| u.0)
+                .collect();
+            assert!(!rvas.is_empty(), "array {array} unused");
+            assert!(rvas.windows(2).all(|w| w[0] < w[1]), "array {array} order");
+        }
+        // The fill bytes match how the constructor sets each array (two -1
+        // arrays and one zero array).
+        assert_eq!(p.arrays.map(|a| a.2), [0xFF, 0xFF, 0]);
+    }
+
+    #[test]
+    fn sites_carry_their_expected_instruction_bytes() {
+        // count: `mov dword [rip+...], 5`.
+        assert_eq!(SUBRENDER.count.old.len(), 10);
+        assert_eq!(&SUBRENDER.count.old[..2], &[0xC7, 0x05]);
+        assert_eq!(&SUBRENDER.count.old[6..], &[0x05, 0x00, 0x00, 0x00]);
+        // index_store: `mov byte [rax+0x1110], 1`.
+        assert_eq!(
+            SUBRENDER.index_store.old,
+            &[0xC6, 0x80, 0x10, 0x11, 0x00, 0x00, 0x01]
+        );
+        // context_slots: `mov byte [rip+...], 0x1F`.
+        assert_eq!(SUBRENDER.context_slots.old.len(), 7);
+        assert_eq!(SUBRENDER.context_slots.old[6], 0x1F);
+        // async_compute: `mov byte [rip+...], 1`.
+        assert_eq!(SUBRENDER.async_compute.old.len(), 7);
+        assert_eq!(SUBRENDER.async_compute.old[6], 0x01);
+        // rank_bounds: three `cmp ..., 4`.
+        for s in &SUBRENDER.rank_bounds {
+            assert_eq!(s.old.len(), 4);
+            assert_eq!(s.old[3], 0x04);
+        }
+        // track_slots: three 5-byte loads/stores and three zero stores (9 and 8 bytes).
+        let lens: Vec<usize> = SUBRENDER.track_slots.iter().map(|s| s.old.len()).collect();
+        assert_eq!(lens, [5, 5, 9, 5, 5, 8]);
+        for s in SUBRENDER.track_slots.iter().skip(2).step_by(3) {
+            assert!(s.old.ends_with(&[0, 0, 0, 0]));
+        }
+        // shadow_views: two 8-byte forms.
+        assert!(SUBRENDER.shadow_views.iter().all(|s| s.old.len() == 8));
+        assert_eq!(SUBRENDER.shadow_views[0].old[0], 0x48);
+        assert_eq!(SUBRENDER.shadow_views[1].old[0], 0x48);
+        // async_queue: `mov ecx/edx, 0x860` and the size field agrees.
+        assert_eq!(
+            SUBRENDER.async_queue.alloc.old,
+            &[0xB9, 0x60, 0x08, 0x00, 0x00]
+        );
+        assert_eq!(
+            SUBRENDER.async_queue.free.old,
+            &[0xBA, 0x60, 0x08, 0x00, 0x00]
+        );
+        assert_eq!(SUBRENDER.async_queue.size, 0x860);
+        assert!(SUBRENDER.async_queue.events_at < SUBRENDER.async_queue.size);
+        // grown: pairs of `mov ecx/edx, size` and a larger grown size.
+        assert_eq!(SUBRENDER.grown.len(), 8);
+        for pair in SUBRENDER.grown.chunks(2) {
+            assert_eq!(pair[0].0.old[0], 0xB9);
+            assert_eq!(pair[1].0.old[0], 0xBA);
+            assert_eq!(pair[0].0.old[1..], pair[1].0.old[1..]);
+        }
+    }
+
+    #[test]
+    fn added_indices_are_beyond_the_build_and_apart_from_colliding_gaps() {
+        let added = SUBRENDER.added;
+        assert_eq!(added, [21, 22, 23, 24, 25]);
+        assert!(added.windows(2).all(|w| w[0] < w[1]));
+        // The build uses index bytes 0..4.
+        assert!(added.iter().all(|&a| a > 4));
+        // Rows of five and six lie back to back: gaps of 5, 6, 7, 10, 12 or
+        // 14 would share an element.
+        for (i, &a) in added.iter().enumerate() {
+            for &b in &added[i + 1..] {
+                let gap = b - a;
+                assert!(
+                    !matches!(gap, 5 | 6 | 7 | 10 | 12 | 14),
+                    "indices {a} and {b} are {gap} apart"
+                );
+            }
+        }
+        assert!(SUBRENDER.flag_at != SUBRENDER.index_at);
+        assert!(SUBRENDER.flag_at != 0 && SUBRENDER.index_at != 0);
+    }
+}
