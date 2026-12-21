@@ -467,3 +467,126 @@ impl Gdi {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn face_names_and_tabular_in() {
+        assert_eq!(Face::Plain.name(), "Verdana");
+        assert_eq!(Face::Names.name(), "Bahnschrift SemiBold Condensed");
+        assert_eq!(Face::Impact.name(), "Impact");
+        assert_eq!(Face::Segoe.name(), "Segoe UI");
+        assert_eq!(Face::SegoeSemibold.name(), "Segoe UI Semibold");
+
+        // Only Verdana at semibold (600) and nothing else on the plain face.
+        assert!(tabular_in(Face::Plain, 600));
+        for w in [0, 399, 400, 599, 601, 700, 900] {
+            assert!(!tabular_in(Face::Plain, w), "Plain at {w}");
+        }
+        // Bahnschrift's condensed face never, at any weight.
+        for w in [400, 600, 700] {
+            assert!(!tabular_in(Face::Names, w), "Names at {w}");
+        }
+        // The HUD faces always.
+        for face in [Face::Impact, Face::Segoe, Face::SegoeSemibold] {
+            for w in [400, 600, 700] {
+                assert!(tabular_in(face, w), "{face:?} at {w}");
+            }
+        }
+    }
+
+    #[test]
+    fn is_digit_only_ascii_digits() {
+        for c in '0'..='9' {
+            assert!(is_digit(c as u16), "{c}");
+        }
+        for c in ['/', ':', 'a', ' ', '-', '\0'] {
+            assert!(!is_digit(c as u16), "{c:?}");
+        }
+        // Other digit blocks are not ASCII digits.
+        assert!(!is_digit(0x0660)); // ARABIC-INDIC DIGIT ZERO
+        assert!(!is_digit(0xFF10)); // FULLWIDTH DIGIT ZERO
+    }
+
+    #[test]
+    fn tabular_needs_a_digit_and_no_surrogates() {
+        assert!(!tabular(&[]));
+        assert!(!tabular(&[b'a' as u16, b'b' as u16]));
+        assert!(tabular(&[b'0' as u16]));
+        assert!(tabular(&[b'a' as u16, b'1' as u16, b'x' as u16]));
+        // A surrogate pair, even beside a digit, is not laid out digit by digit.
+        assert!(!tabular(&[0xD800, b'1' as u16]));
+        assert!(!tabular(&[b'1' as u16, 0xDFFF]));
+        assert!(!tabular(&[0xD83D, 0xDE00]));
+        // Just outside the surrogate range counts as an ordinary unit.
+        assert!(tabular(&[0xE000, b'2' as u16]));
+        // A non-ASCII digit alone is not a digit here.
+        assert!(!tabular(&[0xFF10]));
+    }
+
+    #[test]
+    fn narrow_here_is_false_without_a_font_chosen() {
+        // Plain is never narrow; the others depend on the thread's GDI having
+        // found Bahnschrift, which this fresh test thread has not asked for.
+        for face in [
+            Face::Plain,
+            Face::Names,
+            Face::Impact,
+            Face::Segoe,
+            Face::SegoeSemibold,
+        ] {
+            assert!(!narrow_here(face), "{face:?}");
+        }
+    }
+
+    #[test]
+    fn canvas_new_starts_blank_and_put_blends_premultiplied() {
+        let mut c = Canvas::new(2, 1);
+        assert_eq!((c.w, c.h), (2, 1));
+        assert_eq!(c.px.len(), 8);
+        assert_eq!(c.face, Face::Plain);
+        assert_eq!(c.k, 1.0);
+        assert!(!c.halo);
+        assert!(c.px.iter().all(|&b| b == 0));
+        assert_eq!(FIGURES, 1.18);
+        assert_eq!(SLATE, [0x0B, 0x0F, 0x14]);
+
+        // Full alpha replaces the pixel and leaves the neighbour alone.
+        c.put(0, 0, [255, 0, 0], 1.0);
+        assert_eq!(&c.px[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&c.px[4..8], &[0, 0, 0, 0]);
+
+        // Half alpha over red: red keeps 127.5 -> 128, blue adds 127.5 -> 128.
+        c.put(0, 0, [0, 0, 255], 0.5);
+        assert_eq!(&c.px[0..4], &[128, 0, 128, 255]);
+
+        // Alpha above 1 is clamped to 1.
+        c.put(0, 0, [1, 2, 3], 2.0);
+        assert_eq!(&c.px[0..4], &[1, 2, 3, 255]);
+
+        // Zero and negative alpha leave the pixel as it is.
+        c.put(0, 0, [200, 200, 200], 0.0);
+        c.put(0, 0, [200, 200, 200], -0.5);
+        assert_eq!(&c.px[0..4], &[1, 2, 3, 255]);
+
+        // Out of bounds (either side) is ignored.
+        for (x, y) in [
+            (-1, 0),
+            (2, 0),
+            (0, -1),
+            (0, 1),
+            (i32::MIN, i32::MIN),
+            (i32::MAX, i32::MAX),
+        ] {
+            c.put(x, y, [9, 9, 9], 1.0);
+        }
+        assert_eq!(&c.px[0..4], &[1, 2, 3, 255]);
+        assert_eq!(&c.px[4..8], &[0, 0, 0, 0]);
+
+        // A quarter of white over a blank pixel: 63.75 -> 64 in colour and alpha.
+        c.put(1, 0, [255, 255, 255], 0.25);
+        assert_eq!(&c.px[4..8], &[64, 64, 64, 64]);
+    }
+}
