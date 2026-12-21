@@ -532,3 +532,84 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     vx_hle::rootsize::hooked();
     Ok(())
 }
+
+#[cfg(test)]
+mod pieces_tests {
+    use super::*;
+
+    const RETAIL: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    #[test]
+    fn install_refuses_a_build_without_a_table() {
+        for hash in [
+            "",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "b99f876b74d4a77f",
+        ] {
+            let err = install(hash, 0).expect_err("no table");
+            assert_eq!(
+                err,
+                "no table of the pieces' functions for this build (pieces): streamed buffers cannot be bound"
+            );
+        }
+        assert!(AT.get().is_none());
+    }
+
+    #[test]
+    fn install_compares_the_entries_in_order_and_names_the_first_that_differs() {
+        let table = vx_game::hooks::hooks(RETAIL)
+            .and_then(|h| h.pieces)
+            .expect("the retail pieces table");
+        // Room for the first two entries; the first is gbuf_create_resource.
+        let mut image = vec![0u8; table.lock.rva + table.lock.entry.len() + 0x10];
+        let base = image.as_mut_ptr() as usize;
+
+        // Zeroed code: the first entry differs and is named with its place.
+        let err = install(RETAIL, base).expect_err("zeroed code");
+        assert_eq!(
+            err,
+            format!(
+                "gbuf_create_resource at title+{:#x} is not the code the table names (pieces)",
+                table.create.rva
+            )
+        );
+        // The hash is matched without regard to case.
+        let err = install(&RETAIL.to_uppercase(), base).expect_err("zeroed code");
+        assert_eq!(
+            err,
+            format!(
+                "gbuf_create_resource at title+{:#x} is not the code the table names (pieces)",
+                table.create.rva
+            )
+        );
+
+        // With the first entry's bytes in place the next replacement is the one named.
+        image[table.create.rva..table.create.rva + table.create.entry.len()]
+            .copy_from_slice(table.create.entry);
+        let err = install(RETAIL, base).expect_err("zeroed lock");
+        assert_eq!(
+            err,
+            format!(
+                "tex_lock at title+{:#x} is not the code the table names (pieces)",
+                table.lock.rva
+            )
+        );
+        // Nothing was installed or published by the refused calls.
+        assert!(AT.get().is_none());
+    }
+
+    #[test]
+    fn wcheap_hooked_records_which_events_are_told() {
+        assert!(!WCHEAP_LOCKS.load(Ordering::Relaxed));
+        assert!(!WCHEAP_CREATES.load(Ordering::Relaxed));
+        wcheap_hooked(false);
+        assert!(WCHEAP_LOCKS.load(Ordering::Relaxed));
+        assert!(!WCHEAP_CREATES.load(Ordering::Relaxed));
+        wcheap_hooked(true);
+        assert!(WCHEAP_LOCKS.load(Ordering::Relaxed));
+        assert!(WCHEAP_CREATES.load(Ordering::Relaxed));
+        wcheap_hooked(false);
+        assert!(WCHEAP_LOCKS.load(Ordering::Relaxed));
+        assert!(!WCHEAP_CREATES.load(Ordering::Relaxed));
+    }
+}
