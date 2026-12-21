@@ -408,3 +408,148 @@ pub(super) const VEC1: [(u16, u8); 101] = [
     (81, 10), (43, 8), (44, 8), (24, 6), (12, 4),
 ];
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A canonical prefix code is complete when the Kraft sum of its code
+    /// lengths is exactly one. Returns the longest code length in bits.
+    fn complete(lens: impl IntoIterator<Item = u8>) -> u8 {
+        let lens: Vec<u8> = lens.into_iter().collect();
+        assert!(!lens.is_empty());
+        assert!(lens.iter().all(|&l| l >= 1), "a zero code length");
+        let max = *lens.iter().max().expect("lengths");
+        let sum: u64 = lens.iter().map(|&l| 1u64 << (max - l)).sum();
+        assert_eq!(sum, 1u64 << max, "Kraft sum is not one (max length {max})");
+        max
+    }
+
+    #[test]
+    fn code_lengths_form_complete_prefix_codes() {
+        // (longest code length, entries) per table, as FFmpeg's tables give them.
+        let max = complete(SCALE.iter().map(|p| p.1));
+        assert_eq!((max, SCALE.len()), (19, 121));
+        let max = complete(SCALE_RL.iter().map(|p| p.1));
+        assert_eq!((max, SCALE_RL.len()), (21, 120));
+        let max = complete(COEF0_LENS);
+        assert_eq!((max, COEF0_LENS.len()), (21, 272));
+        let max = complete(COEF1.iter().map(|p| p.1));
+        assert_eq!((max, COEF1.len()), (22, 244));
+        let max = complete(VEC4_LENS);
+        assert_eq!((max, VEC4_LENS.len()), (14, 127));
+        let max = complete(VEC2.iter().map(|p| p.1));
+        assert_eq!((max, VEC2.len()), (12, 137));
+        let max = complete(VEC1.iter().map(|p| p.1));
+        assert_eq!((max, VEC1.len()), (11, 101));
+    }
+
+    #[test]
+    fn table_lengths_and_symbol_columns_agree() {
+        assert_eq!(COEF0_SYMS.len(), COEF0_LENS.len());
+        assert_eq!(COEF0_RUN.len(), COEF0_SYMS.len());
+        assert_eq!(COEF0_LEVEL.len(), COEF0_SYMS.len());
+        assert_eq!(COEF1_RUN.len(), COEF1.len());
+        assert_eq!(COEF1_LEVEL.len(), COEF1.len());
+        assert_eq!(SCALE_RL_RUN.len(), SCALE_RL.len());
+        assert_eq!(SCALE_RL_LEVEL.len(), SCALE_RL.len());
+        assert_eq!(VEC4_SYMS.len(), VEC4_LENS.len());
+    }
+
+    #[test]
+    fn pair_table_symbols_are_permutations_of_their_indices() {
+        fn permutation(syms: impl IntoIterator<Item = u16>, len: usize) {
+            let mut seen = vec![false; len];
+            let mut count = 0;
+            for s in syms {
+                let s = s as usize;
+                assert!(s < len, "symbol {s} outside 0..{len}");
+                assert!(!seen[s], "symbol {s} repeated");
+                seen[s] = true;
+                count += 1;
+            }
+            assert_eq!(count, len);
+            assert!(seen.into_iter().all(|x| x));
+        }
+        permutation(SCALE.iter().map(|p| p.0), SCALE.len());
+        permutation(SCALE_RL.iter().map(|p| p.0), SCALE_RL.len());
+        permutation(COEF0_SYMS, COEF0_SYMS.len());
+        permutation(COEF1.iter().map(|p| p.0), COEF1.len());
+        permutation(VEC1.iter().map(|p| p.0), VEC1.len());
+    }
+
+    #[test]
+    fn vector_symbols_are_distinct_and_in_range() {
+        // The packed vector codes: 127 in VEC4, 137 in VEC2, all distinct.
+        for (name, syms, bits) in [
+            ("VEC4", VEC4_SYMS.to_vec(), 15u16),
+            ("VEC2", VEC2.iter().map(|p| p.0).collect::<Vec<_>>(), 8),
+        ] {
+            let mut sorted = syms.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(sorted.len(), syms.len(), "{name}: repeated symbol");
+            for s in &syms {
+                assert!(
+                    *s < 1 << bits,
+                    "{name}: symbol {s} needs more than {bits} bits"
+                );
+            }
+        }
+        assert_eq!(VEC4_SYMS.len(), 127);
+        assert_eq!(VEC2.len(), 137);
+        // VEC1's last symbol is the escape the decoder tests for.
+        assert_eq!(VEC1.iter().map(|p| p.0).max(), Some(VEC1.len() as u16 - 1));
+    }
+
+    #[test]
+    fn run_and_level_columns_are_consistent() {
+        // Each table's levels are non-decreasing and start at 0; runs stay
+        // below the table's maximum.
+        fn check(name: &str, run: Vec<u16>, level: Vec<f32>, max_run: u16, max_level: f32) {
+            assert!(
+                level.windows(2).all(|w| w[0] <= w[1]),
+                "{name}: levels decrease"
+            );
+            assert!(
+                run.iter().all(|&r| r <= max_run),
+                "{name}: run above {max_run}"
+            );
+            assert!(run.contains(&max_run), "{name}: no run {max_run}");
+            assert_eq!(level[0], 0.0, "{name}");
+            assert_eq!(*level.last().expect("level"), max_level, "{name}");
+            assert!(
+                level.iter().all(|&l| l >= 0.0 && l.fract() == 0.0),
+                "{name}"
+            );
+        }
+        check(
+            "SCALE_RL",
+            SCALE_RL_RUN.iter().map(|&r| r as u16).collect(),
+            SCALE_RL_LEVEL.iter().map(|&l| l as f32).collect(),
+            24,
+            9.0,
+        );
+        check("COEF0", COEF0_RUN.to_vec(), COEF0_LEVEL.to_vec(), 149, 28.0);
+        check("COEF1", COEF1_RUN.to_vec(), COEF1_LEVEL.to_vec(), 99, 52.0);
+        assert_eq!(SCALE_RL_LEVEL.last(), Some(&9));
+        assert_eq!(COEF0_LEVEL.last(), Some(&28.0));
+        assert_eq!(COEF1_LEVEL.last(), Some(&52.0));
+        // The first entries of the run columns, in symbol order.
+        assert_eq!(&SCALE_RL_RUN[..8], &[0, 0, 0, 0, 1, 2, 3, 4]);
+        assert_eq!(&SCALE_RL_LEVEL[..8], &[0, 0, 1, 2, 2, 2, 2, 2]);
+        assert_eq!(&COEF0_RUN[..8], &[0, 0, 0, 1, 2, 3, 4, 5]);
+        assert_eq!(&COEF0_LEVEL[..8], &[0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(&COEF1_RUN[..8], &[0, 0, 0, 1, 2, 3, 4, 5]);
+        assert_eq!(&COEF1_LEVEL[..8], &[0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn critical_frequencies_are_strictly_ascending() {
+        assert_eq!(CRITICAL_FREQ.len(), 28);
+        assert!(CRITICAL_FREQ.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(CRITICAL_FREQ[0], 100);
+        assert_eq!(*CRITICAL_FREQ.last().expect("last"), 63875);
+        // Every band edge is above the previous one by at least 50 Hz.
+        assert!(CRITICAL_FREQ.windows(2).all(|w| w[1] - w[0] >= 50));
+    }
+}
