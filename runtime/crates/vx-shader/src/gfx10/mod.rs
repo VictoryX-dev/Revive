@@ -507,3 +507,467 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+    use opcodes as t;
+
+    fn bytes(ws: &[u32]) -> Vec<u8> {
+        ws.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn op(table: &[(u16, &'static str)], name: &str) -> u32 {
+        u32::from(
+            table
+                .iter()
+                .find(|&&(_, n)| n == name)
+                .unwrap_or_else(|| panic!("{name} is not in the opcode table"))
+                .0,
+        )
+    }
+
+    fn sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
+        0xBE80_0000 | (sdst & 0x7F) << 16 | (op & 0xFF) << 8 | (ssrc0 & 0xFF)
+    }
+
+    fn sopc(op: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0xBF00_0000 | (op & 0x7F) << 16 | (ssrc1 & 0xFF) << 8 | (ssrc0 & 0xFF)
+    }
+
+    fn sopp(op: u32, simm: u32) -> u32 {
+        0xBF80_0000 | (op & 0x7F) << 16 | (simm & 0xFFFF)
+    }
+
+    fn sopk(op: u32, simm: u32) -> u32 {
+        0xB000_0000 | (op & 0x1F) << 23 | (simm & 0xFFFF)
+    }
+
+    fn sop2(op: u32, sdst: u32, ssrc1: u32, ssrc0: u32) -> u32 {
+        0x8000_0000 | (op & 0x7F) << 23 | (sdst & 0x7F) << 16 | (ssrc1 & 0xFF) << 8 | (ssrc0 & 0xFF)
+    }
+
+    fn vop1(op: u32, dst: u32, src0: u32) -> u32 {
+        (0x3F << 25) | (dst & 0xFF) << 17 | (op & 0xFF) << 9 | (src0 & 0x1FF)
+    }
+
+    fn vop2(op: u32, dst: u32, src1: u32, src0: u32) -> u32 {
+        (op & 0x3F) << 25 | (dst & 0xFF) << 17 | (src1 & 0xFF) << 9 | (src0 & 0x1FF)
+    }
+
+    fn vopc(op: u32, src0: u32, src1: u32) -> u32 {
+        (0x3E << 25) | (op & 0xFF) << 17 | (src1 & 0xFF) << 9 | (src0 & 0x1FF)
+    }
+
+    fn vop3(op: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
+        [
+            (0x35 << 26) | (op & 0x3FF) << 16,
+            (src0 & 0x1FF) | (src1 & 0x1FF) << 9 | (src2 & 0x1FF) << 18,
+        ]
+    }
+
+    /// Decodes `ws` followed by `s_endpgm` and returns the first instruction: it must consume
+    /// exactly `ws` (a shorter length leaves a word that decodes as another instruction, a
+    /// longer one eats the `s_endpgm` or runs past the end).
+    fn first(ws: &[u32]) -> Instruction {
+        let end = sopp(op(t::SOPP, "s_endpgm"), 0);
+        let mut all = ws.to_vec();
+        all.push(end);
+        let list = decode(&bytes(&all)).unwrap_or_else(|e| panic!("decode {ws:08x?}: {e}"));
+        assert_eq!(
+            list.len(),
+            2,
+            "one instruction then s_endpgm expected for {ws:08x?}, got {list:08x?}"
+        );
+        assert_eq!(
+            list[0].words.len(),
+            ws.len(),
+            "instruction length for {ws:08x?}"
+        );
+        assert_eq!(list[1].offset, 4 * ws.len(), "endpgm offset for {ws:08x?}");
+        list[0].clone()
+    }
+
+    fn isa_at(e: &ShaderError) -> (usize, &'static str) {
+        match e {
+            ShaderError::Isa { offset, reason } => (*offset, *reason),
+            other => panic!("expected an Isa error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_rejects_malformed_and_unknown_code() {
+        assert_eq!(
+            isa_at(&decode(&[0, 0, 0]).unwrap_err()),
+            (3, "code size is not a multiple of 4")
+        );
+        assert_eq!(
+            isa_at(&decode(&[]).unwrap_err()),
+            (0, "instruction runs past the end of the code")
+        );
+        let mov = sop1(op(t::SOP1, "s_mov_b32"), 0, 0xFF);
+        assert_eq!(
+            isa_at(&decode(&bytes(&[mov])).unwrap_err()),
+            (0, "instruction runs past the end of the code"),
+            "literal dword missing"
+        );
+        let [v3, _] = vop3(0x140, 0, 0, 0);
+        assert_eq!(
+            isa_at(&decode(&bytes(&[v3])).unwrap_err()),
+            (0, "instruction runs past the end of the code"),
+            "second VOP3 dword missing"
+        );
+        assert_eq!(
+            isa_at(&decode(&bytes(&[0xC000_0000])).unwrap_err()),
+            (0, "unknown encoding")
+        );
+        assert_eq!(
+            isa_at(&decode(&bytes(&[0xDC00_C000])).unwrap_err()),
+            (0, "reserved FLAT segment")
+        );
+        let nop = sopp(op(t::SOPP, "s_nop"), 0);
+        assert_eq!(
+            isa_at(&decode(&bytes(&[nop])).unwrap_err()),
+            (4, "instruction runs past the end of the code"),
+            "code that falls off the end without a stop"
+        );
+        let [v3, v3_hi] = vop3(0x140, 0, 0, 0);
+        assert_eq!(
+            isa_at(&decode(&bytes(&[v3, v3_hi])).unwrap_err()),
+            (8, "instruction runs past the end of the code"),
+            "a multi-dword instruction that falls off the end"
+        );
+        let branch = sopp(op(t::SOPP, "s_branch"), 100);
+        assert_eq!(
+            isa_at(&decode(&bytes(&[branch])).unwrap_err()),
+            (0, "branch target outside the code")
+        );
+        let back = sopp(op(t::SOPP, "s_branch"), 0xFFFE);
+        assert_eq!(
+            isa_at(&decode(&bytes(&[back])).unwrap_err()),
+            (0, "branch target outside the code"),
+            "target before the start"
+        );
+        let self_loop = sopp(op(t::SOPP, "s_branch"), 0xFFFF);
+        let list = decode(&bytes(&[self_loop])).expect("a branch to itself is legal");
+        assert_eq!(list.len(), 1);
+        assert_eq!(control(&list[0], 4, |_| None).unwrap(), Flow::Jump(0));
+    }
+
+    #[test]
+    fn decode_walks_only_what_control_flow_reaches() {
+        let end = sopp(op(t::SOPP, "s_endpgm"), 0);
+        let nop = sopp(op(t::SOPP, "s_nop"), 0);
+        let junk = 0xC000_0000;
+        let offsets = |list: &[Instruction]| list.iter().map(|i| i.offset).collect::<Vec<_>>();
+        let list = decode(&bytes(&[end, junk])).expect("dead code after s_endpgm");
+        assert_eq!(offsets(&list), vec![0]);
+        let branch = sopp(op(t::SOPP, "s_branch"), 1);
+        let list = decode(&bytes(&[branch, junk, end])).expect("unconditional branch over junk");
+        assert_eq!(offsets(&list), vec![0, 8]);
+        let cond = sopp(op(t::SOPP, "s_cbranch_scc1"), 1);
+        let list = decode(&bytes(&[cond, nop, end])).expect("conditional branch");
+        assert_eq!(offsets(&list), vec![0, 4, 8]);
+        let [v3, v3_hi] = vop3(0x140, 0, 0, 0);
+        let into = sopp(op(t::SOPP, "s_cbranch_scc1"), 1);
+        let e = decode(&bytes(&[into, v3, v3_hi, end])).unwrap_err();
+        assert_eq!(isa_at(&e), (8, "a branch lands inside an instruction"));
+    }
+
+    #[test]
+    fn decode_weighs_literals_and_extra_dwords_per_encoding() {
+        let lit = 0x3F80_0000u32;
+        let mov = op(t::SOP1, "s_mov_b32");
+        assert_eq!(first(&[sop1(mov, 0, 0)]).words.len(), 1);
+        assert_eq!(
+            first(&[sop1(mov, 0, 0xFF), lit]).words.len(),
+            2,
+            "SOP1 literal"
+        );
+        let cmp = op(t::SOPC, "s_cmp_eq_i32");
+        assert_eq!(first(&[sopc(cmp, 0, 0)]).words.len(), 1);
+        assert_eq!(
+            first(&[sopc(cmp, 0xFF, 0), lit]).words.len(),
+            2,
+            "SOPC literal in src0"
+        );
+        let add = op(t::SOP2, "s_add_u32");
+        assert_eq!(first(&[sop2(add, 0, 0, 0)]).words.len(), 1);
+        assert_eq!(
+            first(&[sop2(add, 0, 0, 0xFF), lit]).words.len(),
+            2,
+            "SOP2 literal"
+        );
+        let movk = op(t::SOPK, "s_movk_i32");
+        assert_eq!(
+            first(&[sopk(movk, 0xFF)]).words.len(),
+            1,
+            "SOPK takes no literal"
+        );
+        let setreg = op(t::SOPK, "s_setreg_imm32_b32");
+        assert_eq!(
+            first(&[sopk(setreg, 0x1234), lit]).words.len(),
+            2,
+            "s_setreg_imm32_b32"
+        );
+        let cvt = op(t::VOP1, "v_cvt_f32_u32");
+        assert_eq!(first(&[vop1(cvt, 0, 0)]).words.len(), 1);
+        for src0 in [0xFF, 0xF9, 0xFA, 0xE9, 0xEA] {
+            let i = first(&[vop1(cvt, 0, src0), lit]);
+            assert_eq!(i.words.len(), 2, "VOP1 src0 {src0:#x}");
+        }
+        for label in ["v_nop", "v_pipeflush", "v_clrexcp"] {
+            let i = first(&[vop1(op(t::VOP1, label), 0, 0xFF)]);
+            assert_eq!(
+                (i.words.len(), i.name()),
+                (1, Some(label)),
+                "{label} ignores SRC0"
+            );
+        }
+        let addf = op(t::VOP2, "v_add_f32");
+        assert_eq!(first(&[vop2(addf, 0, 0, 0)]).words.len(), 1);
+        assert_eq!(
+            first(&[vop2(addf, 0, 0, 0xFF), lit]).words.len(),
+            2,
+            "VOP2 literal"
+        );
+        for label in [
+            "v_madmk_f32",
+            "v_madak_f32",
+            "v_fmamk_f32",
+            "v_fmaak_f32",
+            "v_fmamk_f16",
+            "v_fmaak_f16",
+        ] {
+            let i = first(&[vop2(op(t::VOP2, label), 0, 0, 0), lit]);
+            assert_eq!(i.words.len(), 2, "{label} always takes a literal");
+        }
+        let cmpeq = op(t::VOPC, "v_cmp_eq_f32");
+        assert_eq!(first(&[vopc(cmpeq, 0, 0)]).words.len(), 1);
+        assert_eq!(
+            first(&[vopc(cmpeq, 0xFF, 0), lit]).words.len(),
+            2,
+            "VOPC literal"
+        );
+        let [w0, w1] = vop3(0x140, 0, 0, 0);
+        assert_eq!(first(&[w0, w1]).words.len(), 2);
+        for (s0, s1, s2) in [(0xFF, 0, 0), (0, 0xFF, 0), (0, 0, 0xFF)] {
+            let [w0, w1] = vop3(0x140, s0, s1, s2);
+            let i = first(&[w0, w1, lit]);
+            assert_eq!(
+                (i.encoding, i.words.len()),
+                (Encoding::Vop3, 3),
+                "VOP3 literal {s0:#x} {s1:#x} {s2:#x}"
+            );
+        }
+        let pk = 0x33 << 26;
+        assert_eq!(first(&[pk, w1]).encoding, Encoding::Vop3p);
+        assert_eq!(first(&[pk, w1]).words.len(), 2);
+        let [_, w1_lit] = vop3(0x140, 0, 0, 0xFF);
+        assert_eq!(first(&[pk, w1_lit, lit]).words.len(), 3, "VOP3P literal");
+        let i = first(&[(0x32 << 26) | 2 << 16]);
+        assert_eq!(
+            (i.encoding, i.opcode, i.words.len()),
+            (Encoding::Vintrp, 2, 1)
+        );
+        let i = first(&[(0x36 << 26) | (0x05 << 18), 0]);
+        assert_eq!(
+            (i.encoding, i.opcode, i.words.len()),
+            (Encoding::Ds, 0x05, 2)
+        );
+        let i = first(&[(0x3D << 26) | (0x08 << 18), 0]);
+        assert_eq!(
+            (i.encoding, i.opcode, i.words.len()),
+            (Encoding::Smem, 0x08, 2)
+        );
+        let i = first(&[0x3E << 26, 0]);
+        assert_eq!(
+            (i.encoding, i.name(), i.words.len()),
+            (Encoding::Exp, Some("exp"), 2)
+        );
+        let mubuf = first(&[(0x38 << 26) | (1 << 25) | (7 << 18), 0]);
+        assert_eq!(
+            (mubuf.encoding, mubuf.opcode, mubuf.words.len()),
+            (Encoding::Mubuf, 0x87, 2)
+        );
+        assert_eq!(mubuf.name(), name(Encoding::Mubuf, 0x87));
+        let mtbuf = first(&[(0x3A << 26) | (1 << 16), 1 << 21]);
+        assert_eq!(
+            (mtbuf.encoding, mtbuf.opcode, mtbuf.words.len()),
+            (Encoding::Mtbuf, 0x9, 2)
+        );
+        for (seg, enc) in [
+            (0u32, Encoding::Flat),
+            (1, Encoding::Scratch),
+            (2, Encoding::Global),
+        ] {
+            let i = first(&[(0x37 << 26) | seg << 14 | (0x08 << 18), 0]);
+            assert_eq!((i.encoding, i.opcode, i.words.len()), (enc, 0x08, 2));
+        }
+        for extra in 0..4u32 {
+            let mut ws = vec![(0x3C << 26) | (3 << 18) | 1 | extra << 1];
+            ws.resize(2 + extra as usize, 0);
+            let i = first(&ws);
+            assert_eq!(
+                (i.encoding, i.opcode, i.words.len()),
+                (Encoding::Mimg, 0x83, (2 + extra) as usize),
+                "MIMG extra dwords {extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_resolves_far_jumps_built_from_getpc_add_and_setpc() {
+        let getpc = sop1(op(t::SOP1, "s_getpc_b64"), 0, 0);
+        let setpc = sop1(op(t::SOP1, "s_setpc_b64"), 0, 0);
+        let add = sop2(op(t::SOP2, "s_add_u32"), 0, 0xFF, 0);
+        let sub = sop2(op(t::SOP2, "s_sub_u32"), 0, 0xFF, 0);
+        let end = sopp(op(t::SOPP, "s_endpgm"), 0);
+        let nop = sopp(op(t::SOPP, "s_nop"), 0);
+        let vadd = vop2(op(t::VOP2, "v_add_f32"), 0, 0, 0);
+        let offsets = |list: &[Instruction]| list.iter().map(|i| i.offset).collect::<Vec<_>>();
+
+        // Forward: getpc at 0, add 0x20 at 4, setpc at 12 -> target 0 + 4 + 0x20 = 36.
+        let mut words = vec![getpc, add, 0x20, setpc];
+        words.extend([nop; 5]);
+        words.extend([vadd, end]);
+        let list = decode(&bytes(&words)).expect("forward far jump");
+        assert_eq!(offsets(&list), vec![0, 4, 12, 36, 40]);
+        assert_eq!(list[3].name(), Some("v_add_f32"));
+
+        // Backward: s_branch to 8, then getpc at 8, sub 0xc at 12, setpc at 20 -> 8 + 4 - 0xc = 0.
+        let words = [
+            sopp(op(t::SOPP, "s_branch"), 1),
+            nop,
+            getpc,
+            sub,
+            0xC,
+            setpc,
+            end,
+        ];
+        let list = decode(&bytes(&words)).expect("backward far jump");
+        assert_eq!(offsets(&list), vec![0, 8, 12, 20]);
+
+        // Two adds: only the one nearest setpc counts (0 + 4 + 0x14 = 24).
+        let words = [getpc, add, 0x40, add, 0x14, setpc, vadd, end];
+        let list = decode(&bytes(&words)).expect("far jump with two adds");
+        assert_eq!(offsets(&list), vec![0, 4, 12, 20, 24, 28]);
+
+        // A far jump past the end is refused at setpc.
+        let words = [getpc, add, 0x400, setpc, end];
+        let e = decode(&bytes(&words)).unwrap_err();
+        assert_eq!(isa_at(&e), (12, "far jump target outside the code"));
+
+        // Without the add, or with the add on another register, setpc is an indirect jump
+        // and the walk stops there.
+        let list = decode(&bytes(&[getpc, setpc, vadd, end])).expect("handover");
+        assert_eq!(offsets(&list), vec![0, 4]);
+        let words = [
+            getpc,
+            sop2(op(t::SOP2, "s_add_u32"), 1, 0xFF, 0),
+            0x20,
+            setpc,
+            vadd,
+            end,
+        ];
+        let list = decode(&bytes(&words)).expect("add on another register");
+        assert_eq!(offsets(&list), vec![0, 4, 12]);
+        let list = decode(&bytes(&[setpc, vadd, end])).expect("bare setpc");
+        assert_eq!(offsets(&list), vec![0]);
+    }
+
+    #[test]
+    fn control_names_each_flow_kind() {
+        let flow_of = |w: u32| -> Flow {
+            let mut ws = vec![w];
+            ws.extend([0u32; 8]);
+            ws.push(sopp(op(t::SOPP, "s_endpgm"), 0));
+            let list = decode(&bytes(&ws)).expect("decode with padding");
+            control(&list[0], 64, |_| None).unwrap()
+        };
+        for label in [
+            "s_endpgm",
+            "s_endpgm_saved",
+            "s_endpgm_ordered_ps_done",
+            "s_code_end",
+        ] {
+            let w = sopp(op(t::SOPP, label), 0);
+            assert_eq!(flow_of(w), Flow::Stop, "{label}");
+        }
+        let branch = sopp(op(t::SOPP, "s_branch"), 2);
+        assert_eq!(flow_of(branch), Flow::Jump(12));
+        let cond = sopp(op(t::SOPP, "s_cbranch_scc1"), 2);
+        assert_eq!(flow_of(cond), Flow::Branch(12));
+        let vcc = sopp(op(t::SOPP, "s_cbranch_vccz"), 0);
+        assert_eq!(flow_of(vcc), Flow::Branch(4));
+        let call = sopk(op(t::SOPK, "s_call_b64"), 2);
+        assert_eq!(flow_of(call), Flow::Branch(12));
+        let setpc = sop1(op(t::SOP1, "s_setpc_b64"), 0, 0);
+        assert_eq!(
+            flow_of(setpc),
+            Flow::Stop,
+            "a bare s_setpc_b64 ends the walk"
+        );
+        let vadd = vop2(op(t::VOP2, "v_add_f32"), 0, 0, 0);
+        assert_eq!(flow_of(vadd), Flow::Next);
+        assert_eq!(flow_of(sopp(op(t::SOPP, "s_nop"), 0)), Flow::Next);
+    }
+
+    #[test]
+    fn opcode_tables_are_sorted_unique_and_fit_their_fields() {
+        let tables: [(Encoding, &[(u16, &'static str)], u16); 19] = [
+            (Encoding::Sop2, t::SOP2, 0x7F),
+            (Encoding::Sopk, t::SOPK, 0x1F),
+            (Encoding::Sop1, t::SOP1, 0xFF),
+            (Encoding::Sopc, t::SOPC, 0x7F),
+            (Encoding::Sopp, t::SOPP, 0x7F),
+            (Encoding::Smem, t::SMEM, 0xFF),
+            (Encoding::Vop2, t::VOP2, 0x3F),
+            (Encoding::Vop1, t::VOP1, 0xFF),
+            (Encoding::Vopc, t::VOPC, 0xFF),
+            (Encoding::Vop3, t::VOP3, 0x3FF),
+            (Encoding::Vop3p, t::VOP3P, 0x7F),
+            (Encoding::Vintrp, t::VINTRP, 0x3),
+            (Encoding::Ds, t::DS, 0xFF),
+            (Encoding::Mubuf, t::MUBUF, 0xFF),
+            (Encoding::Mtbuf, t::MTBUF, 0xF),
+            (Encoding::Mimg, t::MIMG, 0xFF),
+            (Encoding::Flat, t::FLAT, 0x7F),
+            (Encoding::Global, t::GLOBAL, 0x7F),
+            (Encoding::Scratch, t::SCRATCH, 0x7F),
+        ];
+        for (enc, table, max) in tables {
+            assert!(!table.is_empty(), "{enc:?}");
+            let mut names: Vec<&str> = Vec::with_capacity(table.len());
+            for pair in table.windows(2) {
+                assert!(
+                    pair[0].0 < pair[1].0,
+                    "{enc:?}: {:#x} then {:#x} out of order or repeated",
+                    pair[0].0,
+                    pair[1].0
+                );
+            }
+            for &(opcode, label) in table {
+                assert!(
+                    !label.is_empty() && !label.contains(' '),
+                    "{enc:?} {opcode:#x}: {label:?}"
+                );
+                assert!(
+                    opcode <= max,
+                    "{enc:?}: {label} at {opcode:#x} does not fit the field (max {max:#x})"
+                );
+                assert!(!names.contains(&label), "{enc:?}: {label} twice");
+                names.push(label);
+                assert_eq!(name(enc, opcode), Some(label), "{enc:?} {opcode:#x}");
+            }
+        }
+        // `name(Encoding::Vop3, ..)` takes VOPC, VOP2 and VOP1 opcodes at their fixed bases, so
+        // VOP3's own table must stay out of those ranges.
+        for &(opcode, label) in t::VOP3 {
+            assert!(
+                !(opcode < 0x140 || (0x180..0x200).contains(&opcode)),
+                "VOP3 {label} at {opcode:#x} is shadowed by the aliased tables"
+            );
+        }
+    }
+}
