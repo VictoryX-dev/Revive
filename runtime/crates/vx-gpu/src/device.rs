@@ -418,3 +418,422 @@ static FUNCTIONS: Table<160> = {
     f[133] = resource::create_at_address as *const (); // 0x428
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn as_this(object: &'static Object) -> This {
+        object as *const Object
+    }
+
+    fn sentinel() -> This {
+        0x1234 as This
+    }
+
+    #[test]
+    fn device_ids_layout_and_table() {
+        assert_eq!(guid_text(&IID), "189819f1-1db6-4b57-be54-1821339b85f7");
+        assert_eq!(LEVEL_IIDS.len(), 9);
+        assert_eq!(
+            guid_text(&LEVEL_IIDS[0]),
+            "77acce80-638e-4e65-8895-c1f23386863e"
+        );
+        assert_eq!(
+            guid_text(&LEVEL_IIDS[4]),
+            "8b4f173b-2fea-4b80-8f58-4307191ab95d"
+        );
+        assert_eq!(
+            guid_text(&LEVEL_IIDS[8]),
+            "5405c344-d457-444e-b4dd-2366e45aee39"
+        );
+        let mut all = vec![&IID];
+        all.extend(LEVEL_IIDS.iter());
+        for (i, a) in all.iter().enumerate() {
+            for b in all.iter().skip(i + 1) {
+                assert_ne!(a, b, "two device ids are equal: {}", guid_text(a));
+            }
+        }
+        assert!(is_device(&IID));
+        for level in &LEVEL_IIDS {
+            assert!(is_device(level));
+        }
+        assert!(!is_device(&[0xAA; 16]));
+        assert!(!is_device(std::ptr::null()));
+        // An adapter's id is not a device's.
+        assert!(!is_device(&crate::dxgi::DEVICE_IIDS[0]));
+
+        assert_eq!(size_of::<Device>(), 0x58);
+        assert_eq!(size_of::<VirtualMemory>(), 0x20);
+        assert_eq!(CHECKED_VERSION, 0x0002_0004);
+        assert_eq!(HIGHEST_FEATURE_LEVEL, 0xc200);
+        assert!(std::ptr::eq(
+            device(),
+            (&raw const DEVICE).cast::<Object>() as This
+        ));
+        assert_eq!(DEVICE.null_constant_buffer, 0);
+        assert_eq!(DEVICE.out_of_line[0], 1);
+        assert!(DEVICE.out_of_line[1..].iter().all(|&w| w == 0));
+        assert!(std::ptr::eq(DEVICE.object.table(), FUNCTIONS.0.as_ptr()));
+        assert_eq!(FUNCTIONS.0.len(), 160);
+        assert!(
+            FUNCTIONS.0.iter().all(|f| !f.is_null()),
+            "every slot has a function"
+        );
+
+        let slot = |i: usize| FUNCTIONS.0[i];
+        assert!(std::ptr::eq(slot(0), query_interface as *const ()));
+        assert!(std::ptr::eq(slot(7), node_count as *const ()));
+        assert!(std::ptr::eq(slot(8), crate::queue::create as *const ()));
+        assert!(std::ptr::eq(
+            slot(9),
+            crate::list::create_allocator as *const ()
+        ));
+        assert!(std::ptr::eq(
+            slot(10),
+            crate::pipeline::create_graphics as *const ()
+        ));
+        assert!(std::ptr::eq(
+            slot(11),
+            crate::pipeline::create_compute as *const ()
+        ));
+        assert!(std::ptr::eq(
+            slot(12),
+            crate::list::create_list as *const ()
+        ));
+        assert!(std::ptr::eq(slot(13), check_feature_support as *const ()));
+        assert!(std::ptr::eq(
+            slot(14),
+            crate::descriptor::create_heap as *const ()
+        ));
+        assert!(std::ptr::eq(
+            slot(15),
+            crate::descriptor::increment_size as *const ()
+        ));
+        assert!(std::ptr::eq(slot(16), crate::root::create as *const ()));
+        assert!(std::ptr::eq(
+            slot(27),
+            crate::resource::create_committed as *const ()
+        ));
+        assert!(std::ptr::eq(slot(36), crate::fence::create as *const ()));
+        assert!(std::ptr::eq(slot(39), crate::query::create as *const ()));
+        assert!(std::ptr::eq(
+            slot(41),
+            crate::signature::create as *const ()
+        ));
+        assert!(std::ptr::eq(slot(48), crate::queue::create_x as *const ()));
+        assert!(std::ptr::eq(
+            slot(57),
+            unknown_pipeline::<0x1c8> as *const ()
+        ));
+        assert!(std::ptr::eq(
+            slot(67),
+            unknown_pipeline::<0x218> as *const ()
+        ));
+        assert!(std::ptr::eq(slot(69), object::ignore as *const ()));
+        assert!(std::ptr::eq(
+            slot(73),
+            crate::list::create_list_x as *const ()
+        ));
+        assert!(std::ptr::eq(
+            slot(76),
+            crate::resource::create_committed as *const ()
+        ));
+        assert!(std::ptr::eq(
+            slot(78),
+            crate::frame::set_interval as *const ()
+        ));
+        assert!(std::ptr::eq(
+            slot(86),
+            crate::pipeline::create_stream as *const ()
+        ));
+        assert!(std::ptr::eq(
+            slot(108),
+            crate::resource::allocation_info2 as *const ()
+        ));
+        assert!(std::ptr::eq(
+            slot(127),
+            crate::resource::create_committed3 as *const ()
+        ));
+        assert!(std::ptr::eq(
+            slot(133),
+            crate::resource::create_at_address as *const ()
+        ));
+        assert!(
+            !std::ptr::eq(slot(57), slot(67)),
+            "the two pipeline slots are distinct"
+        );
+    }
+
+    #[test]
+    fn create_validates_parameters_and_interface() {
+        let version = CHECKED_VERSION;
+        let unknown: Iid = [0xAA; 16];
+        let mut out = sentinel();
+
+        assert_eq!(
+            create(std::ptr::null(), std::ptr::null(), &IID, &mut out),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            create(std::ptr::null(), &version, std::ptr::null(), &mut out),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            create(std::ptr::null(), &version, &unknown, &mut out),
+            E_NOINTERFACE
+        );
+        assert!(
+            std::ptr::eq(out, sentinel()),
+            "a refused creation writes nothing"
+        );
+        // An unknown interface is refused even when out is null.
+        assert_eq!(
+            create(std::ptr::null(), &version, &unknown, std::ptr::null_mut()),
+            E_NOINTERFACE
+        );
+        // A known interface with null out only asks whether creation would succeed.
+        assert_eq!(
+            create(std::ptr::null(), &version, &IID, std::ptr::null_mut()),
+            S_FALSE
+        );
+        // A version other than the checked one still creates the device.
+        let other = 0x0001_0000u32;
+        assert_eq!(create(std::ptr::null(), &other, &IID, &mut out), S_OK);
+        assert!(std::ptr::eq(out, device()));
+
+        for iid in std::iter::once(&IID).chain(&LEVEL_IIDS[..8]) {
+            let mut out = sentinel();
+            assert_eq!(
+                create(std::ptr::null(), &version, iid, &mut out),
+                S_OK,
+                "{}",
+                guid_text(iid)
+            );
+            assert!(std::ptr::eq(out, device()));
+        }
+        // The newest level (LEVEL_IIDS[8]) flips the process-wide NEWER flag, so it is left alone.
+        assert!(
+            !newer(),
+            "no test may have created the device as the newest level"
+        );
+    }
+
+    #[test]
+    fn query_interface_answers_device_and_dxgi() {
+        let this = device();
+        let mut out = sentinel();
+        assert_eq!(query_interface(this, &IID, &mut out), S_OK);
+        assert!(std::ptr::eq(out, this), "a device id answers with this");
+        assert_eq!(query_interface(this, &LEVEL_IIDS[3], &mut out), S_OK);
+        assert!(std::ptr::eq(out, this));
+        assert_eq!(
+            query_interface(this, &crate::dxgi::DEVICE_IIDS[0], &mut out),
+            S_OK
+        );
+        assert!(
+            std::ptr::eq(out, crate::dxgi::device()),
+            "a DXGI device id answers with the DXGI side"
+        );
+        assert_eq!(
+            query_interface(this, &crate::dxgi::DEVICE_IIDS[2], &mut out),
+            S_OK
+        );
+        assert!(std::ptr::eq(out, crate::dxgi::device()));
+
+        let unknown: Iid = [0xBB; 16];
+        assert_eq!(query_interface(this, &unknown, &mut out), E_NOINTERFACE);
+        assert!(out.is_null());
+        assert_eq!(
+            query_interface(this, std::ptr::null(), &mut out),
+            E_NOINTERFACE
+        );
+        assert!(out.is_null());
+        assert_eq!(
+            query_interface(this, &IID, std::ptr::null_mut()),
+            crate::object::E_POINTER
+        );
+        // The adapter's id is neither the device's nor the DXGI device's.
+        assert_eq!(
+            query_interface(this, &crate::dxgi::DEVICE_IIDS[0], &mut out),
+            S_OK
+        );
+        assert!(!std::ptr::eq(out, this));
+    }
+
+    #[test]
+    fn configure_virtual_memory_reports_user_space() {
+        assert_eq!(configure_virtual_memory(std::ptr::null_mut()), E_INVALIDARG);
+        let mut config = VirtualMemory {
+            flags: 7,
+            page_table_pages: 3,
+            preserved_bytes: 9,
+            lowest: 1,
+            highest: 2,
+        };
+        assert_eq!(configure_virtual_memory(&mut config), S_OK);
+        assert_eq!(
+            (
+                config.flags,
+                config.page_table_pages,
+                config.preserved_bytes
+            ),
+            (7, 3, 9)
+        );
+        let (low, high) = user_space();
+        assert_eq!((config.lowest, config.highest), (low, high));
+        assert!(low < high, "user space is a non-empty range");
+        assert_ne!((config.lowest, config.highest), (1, 2));
+    }
+
+    #[test]
+    fn node_count_is_one() {
+        assert_eq!(node_count(device()), 1);
+        assert_eq!(node_count(std::ptr::null()), 1);
+    }
+
+    #[test]
+    fn check_feature_support_answers_each_query() {
+        let this = device();
+        let unknown_feature = 9u32;
+        assert_eq!(
+            check_feature_support(this, unknown_feature, std::ptr::null_mut(), 0),
+            E_NOTIMPL
+        );
+
+        // Options query (0): 16 dwords, unaligned tolerated.
+        let mut options = [0xDEADu32; 16];
+        let data: *mut std::ffi::c_void = (&mut options as *mut [u32; 16]).cast();
+        assert_eq!(
+            check_feature_support(this, 0, std::ptr::null_mut(), 64),
+            E_INVALIDARG
+        );
+        assert_eq!(check_feature_support(this, 0, data, 63), E_INVALIDARG);
+        assert_eq!(check_feature_support(this, 0, data, 68), E_INVALIDARG);
+        assert_eq!(check_feature_support(this, 0, data, 64), S_OK);
+        assert_eq!(options, OPTIONS);
+        assert_eq!(OPTIONS, [1, 1, 2, 3, 3, 1, 1, 1, 3, 40, 0, 0, 0, 0, 1, 2]);
+        let mut bytes = [0u8; 68];
+        let unaligned: *mut std::ffi::c_void = unsafe { bytes.as_mut_ptr().add(1) }.cast();
+        assert_eq!(check_feature_support(this, 0, unaligned, 64), S_OK);
+        let written = unsafe { (unaligned.cast::<u32>()).read_unaligned() };
+        assert_eq!(written, OPTIONS[0], "an unaligned out buffer is written");
+
+        // Architecture (1): one node, not tile-based, unified cache-coherent memory.
+        let mut arch = [0u32, 9, 9, 9];
+        let data: *mut std::ffi::c_void = (&mut arch as *mut [u32; 4]).cast();
+        assert_eq!(check_feature_support(this, 1, data, 12), E_INVALIDARG);
+        assert_eq!(check_feature_support(this, 1, data, 16), S_OK);
+        assert_eq!(arch, [0, 0, 1, 1]);
+        let mut two_nodes = [1u32, 9, 9, 9];
+        let data: *mut std::ffi::c_void = (&mut two_nodes as *mut [u32; 4]).cast();
+        assert_eq!(check_feature_support(this, 1, data, 16), E_INVALIDARG);
+        assert_eq!(
+            two_nodes,
+            [1, 9, 9, 9],
+            "a refused architecture query writes nothing"
+        );
+
+        // Feature levels (2): the highest requested level we support, or unsupported.
+        let size = size_of::<FeatureLevels>() as u32;
+        let mut fl = FeatureLevels {
+            count: 0,
+            requested: std::ptr::null(),
+            highest: 0x5555,
+        };
+        assert_eq!(
+            check_feature_support(this, 2, std::ptr::null_mut(), size),
+            E_INVALIDARG
+        );
+        let data: *mut std::ffi::c_void = (&mut fl as *mut FeatureLevels).cast();
+        assert_eq!(check_feature_support(this, 2, data, size - 4), E_INVALIDARG);
+        assert_eq!(check_feature_support(this, 2, data, size), E_INVALIDARG);
+        assert_eq!(fl.highest, 0x5555);
+        let requested = [0xc100u32, 0xc200, 0xc300];
+        fl = FeatureLevels {
+            count: 3,
+            requested: requested.as_ptr(),
+            highest: 0,
+        };
+        let data: *mut std::ffi::c_void = (&mut fl as *mut FeatureLevels).cast();
+        assert_eq!(check_feature_support(this, 2, data, size), S_OK);
+        assert_eq!(fl.highest, 0xc200);
+        let requested = [0xc201u32, 0xc300];
+        fl = FeatureLevels {
+            count: 2,
+            requested: requested.as_ptr(),
+            highest: 0x5555,
+        };
+        assert_eq!(feature_levels(data), UNSUPPORTED);
+        assert_eq!(fl.highest, 0x5555);
+        assert_eq!(feature_levels(data), UNSUPPORTED);
+        let requested = [0xb000u32, 0xc000];
+        fl = FeatureLevels {
+            count: 2,
+            requested: requested.as_ptr(),
+            highest: 0,
+        };
+        assert_eq!(feature_levels(data), S_OK);
+        assert_eq!(fl.highest, 0xc000);
+
+        // Format support (3): every use of every format.
+        let mut fmt = [0xDEADu32, 0, 0];
+        let data: *mut std::ffi::c_void = (&mut fmt as *mut [u32; 3]).cast();
+        assert_eq!(check_feature_support(this, 3, data, 8), E_INVALIDARG);
+        assert_eq!(check_feature_support(this, 3, data, 12), S_OK);
+        assert_eq!(fmt, [0xDEAD, 0x7fff_ffff, 0xffff]);
+
+        // Multisample (4): one quality level for the counts the hardware has.
+        for (count, expected) in [
+            (0u32, 0u32),
+            (1, 1),
+            (2, 1),
+            (3, 0),
+            (4, 1),
+            (8, 1),
+            (16, 0),
+        ] {
+            let mut ms = [0xDEADu32, count, 0x55, 0x5555];
+            let data: *mut std::ffi::c_void = (&mut ms as *mut [u32; 4]).cast();
+            assert_eq!(check_feature_support(this, 4, data, 12), E_INVALIDARG);
+            assert_eq!(check_feature_support(this, 4, data, 16), S_OK);
+            assert_eq!(ms, [0xDEAD, count, 0x55, expected], "sample count {count}");
+        }
+    }
+
+    #[test]
+    fn unknown_pipeline_fails_with_not_implemented() {
+        let this = device();
+        let mut out = sentinel();
+        assert_eq!(
+            unknown_pipeline::<0x1c8>(this, std::ptr::null(), std::ptr::null(), &mut out),
+            E_NOTIMPL
+        );
+        assert!(out.is_null(), "a failed pipeline creation clears out");
+        out = sentinel();
+        assert_eq!(
+            unknown_pipeline::<0x218>(this, std::ptr::null(), std::ptr::null(), &mut out),
+            E_NOTIMPL
+        );
+        assert!(out.is_null());
+        // A null out is tolerated.
+        assert_eq!(
+            unknown_pipeline::<0x1c8>(
+                this,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut()
+            ),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            unknown_pipeline::<0x218>(
+                this,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut()
+            ),
+            E_NOTIMPL
+        );
+    }
+}
