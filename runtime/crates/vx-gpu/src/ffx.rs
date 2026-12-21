@@ -544,3 +544,282 @@ fn load(library: Library) -> Result<String, String> {
         Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    #[test]
+    fn legacy_state_maps_each_ffx_bit_to_its_d3d12_state() {
+        // Every mapped bit on its own.
+        assert_eq!(legacy_state(1 << 0), 0);
+        assert_eq!(legacy_state(STATE_UNORDERED_ACCESS), 0x8);
+        assert_eq!(legacy_state(STATE_COMPUTE_READ), 0x40);
+        assert_eq!(legacy_state(1 << 3), 0x80);
+        assert_eq!(legacy_state(1 << 4), 0x800);
+        assert_eq!(legacy_state(1 << 5), 0x400);
+        assert_eq!(legacy_state(1 << 6), 0x200);
+        assert_eq!(legacy_state(1 << 8), 0x4);
+        assert_eq!(legacy_state(1 << 9), 0x10);
+        // Nothing, and bits the runtime has no legacy state for.
+        assert_eq!(legacy_state(0), 0);
+        assert_eq!(legacy_state(1 << 7), 0);
+        assert_eq!(legacy_state(1 << 10), 0);
+        assert_eq!(legacy_state(1 << 31), 0);
+        // The pixel read state is the compute read plus the pixel bit.
+        assert_eq!(legacy_state(STATE_PIXEL_COMPUTE_READ), 0x80 | 0x40);
+        // Bits combine, and the common bit adds nothing.
+        assert_eq!(legacy_state(STATE_UNORDERED_ACCESS | (1 << 0)), 0x8);
+        assert_eq!(
+            legacy_state(STATE_UNORDERED_ACCESS | (1 << 8) | (1 << 9)),
+            0x8 | 0x4 | 0x10
+        );
+        assert_eq!(
+            legacy_state(0x3FF),
+            0x8 | 0x40 | 0x80 | 0x800 | 0x400 | 0x200 | 0x4 | 0x10
+        );
+    }
+
+    #[test]
+    fn texture_legacy_state_allows_combined_reads_and_single_writes() {
+        // Empty and unknown bits are refused, not aliased to common.
+        assert_eq!(texture_legacy_state(0), None);
+        assert_eq!(texture_legacy_state(1 << 7), None);
+        assert_eq!(texture_legacy_state(1 << 10), None);
+        assert_eq!(texture_legacy_state(1 << 6), None);
+        assert_eq!(texture_legacy_state(1 << 31), None);
+        // Single states stand alone: common, writes, attachments.
+        assert_eq!(texture_legacy_state(1 << 0), Some(0));
+        assert_eq!(texture_legacy_state(STATE_UNORDERED_ACCESS), Some(0x8));
+        assert_eq!(texture_legacy_state(1 << 5), Some(0x400));
+        assert_eq!(texture_legacy_state(1 << 8), Some(0x4));
+        assert_eq!(texture_legacy_state(1 << 9), Some(0x10));
+        // Read states combine.
+        assert_eq!(texture_legacy_state(1 << 2), Some(0x40));
+        assert_eq!(texture_legacy_state(1 << 3), Some(0x80));
+        assert_eq!(texture_legacy_state(STATE_PIXEL_COMPUTE_READ), Some(0xC0));
+        assert_eq!(texture_legacy_state(1 << 4), Some(0x800));
+        assert_eq!(
+            texture_legacy_state(STATE_PIXEL_COMPUTE_READ | (1 << 4)),
+            Some(0x8C0)
+        );
+        assert_eq!(
+            texture_legacy_state(STATE_COMPUTE_READ | (1 << 4)),
+            Some(0x840)
+        );
+        // A write bit never combines with anything.
+        assert_eq!(
+            texture_legacy_state(STATE_UNORDERED_ACCESS | STATE_COMPUTE_READ),
+            None
+        );
+        assert_eq!(
+            texture_legacy_state(STATE_UNORDERED_ACCESS | (1 << 8)),
+            None
+        );
+        assert_eq!(texture_legacy_state((1 << 5) | (1 << 4)), None);
+        assert_eq!(texture_legacy_state((1 << 8) | (1 << 9)), None);
+        assert_eq!(
+            texture_legacy_state(STATE_PIXEL_COMPUTE_READ | STATE_UNORDERED_ACCESS),
+            None
+        );
+        assert_eq!(
+            texture_legacy_state((1 << 0) | STATE_UNORDERED_ACCESS),
+            None
+        );
+        // Unknown bits mixed into a valid state refuse it.
+        assert_eq!(texture_legacy_state(STATE_COMPUTE_READ | (1 << 7)), None);
+    }
+
+    #[test]
+    fn surface_format_maps_the_sdk_formats_and_leaves_others_unknown() {
+        let cases = [
+            (DXGI_FORMAT_R32G32B32A32_TYPELESS, 1),
+            (DXGI_FORMAT_R32G32B32A32_UINT, 2),
+            (DXGI_FORMAT_R32G32B32A32_FLOAT, 3),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, 4),
+            (DXGI_FORMAT_R32G32_FLOAT, 6),
+            (DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, 7),
+            (DXGI_FORMAT_X24_TYPELESS_G8_UINT, 7),
+            (DXGI_FORMAT_R8_UINT, 7),
+            (DXGI_FORMAT_R24G8_TYPELESS, 8),
+            (DXGI_FORMAT_D24_UNORM_S8_UINT, 8),
+            (DXGI_FORMAT_R24_UNORM_X8_TYPELESS, 8),
+            (DXGI_FORMAT_R32_UINT, 8),
+            (DXGI_FORMAT_R8G8B8A8_TYPELESS, 9),
+            (DXGI_FORMAT_R8G8B8A8_UNORM, 10),
+            (DXGI_FORMAT_R8G8B8A8_SNORM, 11),
+            (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 12),
+            (DXGI_FORMAT_B8G8R8A8_TYPELESS, 13),
+            (DXGI_FORMAT_B8G8R8A8_UNORM, 14),
+            (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, 15),
+            (DXGI_FORMAT_R11G11B10_FLOAT, 16),
+            (DXGI_FORMAT_R10G10B10A2_UNORM, 17),
+            (DXGI_FORMAT_R16G16_FLOAT, 18),
+            (DXGI_FORMAT_R16G16_UINT, 19),
+            (DXGI_FORMAT_R16_FLOAT, 21),
+            (DXGI_FORMAT_R16_UINT, 22),
+            (DXGI_FORMAT_D16_UNORM, 23),
+            (DXGI_FORMAT_R16_UNORM, 23),
+            (DXGI_FORMAT_R16_SNORM, 24),
+            (DXGI_FORMAT_R8_UNORM, 25),
+            (DXGI_FORMAT_A8_UNORM, 25),
+            (DXGI_FORMAT_R8G8_UNORM, 26),
+            (DXGI_FORMAT_R8G8_UINT, 27),
+            (DXGI_FORMAT_R32G8X24_TYPELESS, 28),
+            (DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 28),
+            (DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, 28),
+            (DXGI_FORMAT_D32_FLOAT, 28),
+            (DXGI_FORMAT_R32_FLOAT, 28),
+            (DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 29),
+            (DXGI_FORMAT_R16G16B16A16_TYPELESS, 30),
+            (DXGI_FORMAT_R32G32_TYPELESS, 31),
+            (DXGI_FORMAT_R10G10B10A2_TYPELESS, 32),
+            (DXGI_FORMAT_R16G16_TYPELESS, 33),
+            (DXGI_FORMAT_R16_TYPELESS, 34),
+            (DXGI_FORMAT_R8_TYPELESS, 35),
+            (DXGI_FORMAT_R8G8_TYPELESS, 36),
+            (DXGI_FORMAT_R32_TYPELESS, 37),
+            (DXGI_FORMAT_R8_SNORM, 39),
+        ];
+        for (format, want) in cases {
+            assert_eq!(surface_format(format), want, "{format:?}");
+        }
+        // Formats the runtime has no name for answer 0.
+        for format in [
+            DXGI_FORMAT_UNKNOWN,
+            DXGI_FORMAT_R32G32B32_FLOAT,
+            DXGI_FORMAT_R8G8B8A8_UINT,
+            DXGI_FORMAT_R16G16B16A16_UNORM,
+            DXGI_FORMAT_R8G8_SNORM,
+            DXGI_FORMAT_R32_SINT,
+            DXGI_FORMAT_BC1_UNORM,
+            DXGI_FORMAT_B5G6R5_UNORM,
+        ] {
+            assert_eq!(surface_format(format), 0, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn header_and_resource_none_start_empty() {
+        let h = Header::new(CREATE_UPSCALE);
+        assert_eq!(h.kind, CREATE_UPSCALE);
+        assert!(h.next.is_null());
+        let n = Resource::NONE;
+        assert!(n.resource.is_null());
+        assert_eq!(n.state, 0);
+        let d = n.description;
+        assert_eq!((d.kind, d.format, d.width, d.height), (0, 0, 0, 0));
+        assert_eq!((d.depth, d.mip_count, d.flags, d.usage), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn c_struct_layout_matches_the_sdk_headers() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<Header>(), 16);
+        assert_eq!(offset_of!(Header, kind), 0);
+        assert_eq!(offset_of!(Header, next), 8);
+        assert_eq!(size_of::<BackendDx12>(), 24);
+        assert_eq!(offset_of!(BackendDx12, device), 16);
+        assert_eq!(size_of::<GetVersions>(), 56);
+        assert_eq!(offset_of!(GetVersions, create_desc_type), 16);
+        assert_eq!(offset_of!(GetVersions, device), 24);
+        assert_eq!(offset_of!(GetVersions, count), 32);
+        assert_eq!(offset_of!(GetVersions, ids), 40);
+        assert_eq!(offset_of!(GetVersions, names), 48);
+        assert_eq!(size_of::<ProviderVersion>(), 32);
+        assert_eq!(offset_of!(ProviderVersion, id), 16);
+        assert_eq!(offset_of!(ProviderVersion, name), 24);
+        assert_eq!(size_of::<ResourceDescription>(), 32);
+        assert_eq!(offset_of!(ResourceDescription, format), 4);
+        assert_eq!(offset_of!(ResourceDescription, width), 8);
+        assert_eq!(offset_of!(ResourceDescription, height), 12);
+        assert_eq!(offset_of!(ResourceDescription, depth), 16);
+        assert_eq!(offset_of!(ResourceDescription, mip_count), 20);
+        assert_eq!(offset_of!(ResourceDescription, flags), 24);
+        assert_eq!(offset_of!(ResourceDescription, usage), 28);
+        assert_eq!(size_of::<Resource>(), 48);
+        assert_eq!(offset_of!(Resource, description), 8);
+        assert_eq!(offset_of!(Resource, state), 40);
+        assert_eq!(size_of::<ConfigureUpscaleKeyValue>(), 40);
+        assert_eq!(offset_of!(ConfigureUpscaleKeyValue, key), 16);
+        assert_eq!(offset_of!(ConfigureUpscaleKeyValue, u64_val), 24);
+        assert_eq!(offset_of!(ConfigureUpscaleKeyValue, ptr), 32);
+        assert_eq!(size_of::<UpscaleResourceRequirements>(), 32);
+        assert_eq!(
+            offset_of!(UpscaleResourceRequirements, required_resources),
+            16
+        );
+        assert_eq!(
+            offset_of!(UpscaleResourceRequirements, optional_resources),
+            24
+        );
+        assert_eq!(size_of::<OverrideVersion>(), 24);
+        assert_eq!(offset_of!(OverrideVersion, version_id), 16);
+    }
+
+    #[test]
+    fn library_names_and_wide_paths() {
+        assert_eq!(Library::Amd.name(), "FSR");
+        assert_eq!(Library::Ditto.name(), "DittoSR");
+        assert_eq!(Library::Amd, Library::Amd);
+        assert_ne!(Library::Amd, Library::Ditto);
+        assert_eq!(wide(""), vec![0]);
+        assert_eq!(wide("ab"), vec![u16::from(b'a'), u16::from(b'b'), 0]);
+        assert_eq!(wide("\u{e9}"), vec![0xE9, 0]);
+        assert_eq!(wide("\u{1F600}"), vec![0xD83D, 0xDE00, 0]);
+        // The terminating NUL is not counted twice.
+        assert_eq!(wide("x").iter().filter(|&&c| c == 0).count(), 1);
+    }
+
+    #[test]
+    fn return_codes_and_chain_types_match_the_sdk_values() {
+        assert_eq!(
+            [
+                OK,
+                ERROR,
+                UNKNOWN_DESCTYPE,
+                RUNTIME_ERROR,
+                NO_PROVIDER,
+                MEMORY,
+                PARAMETER,
+                PROVIDER_NO_SUPPORT_NEW_DESCTYPE,
+            ],
+            [0, 1, 2, 3, 4, 5, 6, 7]
+        );
+        assert_eq!(QUERY_GET_VERSIONS, 4);
+        assert_eq!(OVERRIDE_VERSION, 5);
+        assert_eq!(QUERY_GET_PROVIDER_VERSION, 6);
+        assert_eq!(CREATE_BACKEND_DX12, 0x0000_0002);
+        assert_eq!(CREATE_UPSCALE, 0x0001_0000);
+        assert_eq!(DISPATCH_UPSCALE, 0x0001_0001);
+        assert_eq!(QUERY_UPSCALE_JITTER_PHASE_COUNT, 0x0001_0004);
+        assert_eq!(QUERY_UPSCALE_JITTER_OFFSET, 0x0001_0005);
+        assert_eq!(DISPATCH_UPSCALE_GENERATEREACTIVEMASK, 0x0001_0006);
+        assert_eq!(CONFIGURE_UPSCALE_KEYVALUE, 0x0001_0007);
+        assert_eq!(QUERY_UPSCALE_GPU_MEMORY, 0x0001_0008);
+        assert_eq!(QUERY_UPSCALE_RESOURCE_REQUIREMENTS, 0x0001_000A);
+        assert_eq!(CREATE_UPSCALE_VERSION, 0x0001_000B);
+        assert_eq!(CREATE_FRAMEGENERATION, 0x0002_0001);
+        assert_eq!(CONFIGURE_FRAMEGENERATION, 0x0002_0002);
+        assert_eq!(DISPATCH_FRAMEGENERATION, 0x0002_0003);
+        assert_eq!(DISPATCH_FRAMEGENERATION_PREPARE, 0x0002_0004);
+        assert_eq!(DISPATCH_FRAMEGENERATION_PREPARE_CAMERAINFO, 0x0002_000A);
+        assert_eq!(QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE, 0x0002_0007);
+        assert_eq!(DISPATCH_FRAMEGENERATION_PREPARE_V2, 0x0002_000C);
+        assert_eq!(CREATE_FRAMEGENERATION_VERSION, 0x0002_000E);
+        assert_eq!(
+            [
+                CONFIGURE_UPSCALE_KEY_FVELOCITYFACTOR,
+                CONFIGURE_UPSCALE_KEY_FREACTIVENESSSCALE,
+                CONFIGURE_UPSCALE_KEY_FSHADINGCHANGESCALE,
+                CONFIGURE_UPSCALE_KEY_FACCUMULATIONADDEDPERFRAME,
+                CONFIGURE_UPSCALE_KEY_FMINDISOCCLUSIONACCUMULATION,
+            ],
+            [0, 1, 2, 3, 4]
+        );
+        assert_eq!(STATE_UNORDERED_ACCESS, 1 << 1);
+        assert_eq!(STATE_COMPUTE_READ, 1 << 2);
+        assert_eq!(STATE_PIXEL_COMPUTE_READ, STATE_COMPUTE_READ | (1 << 3));
+    }
+}
