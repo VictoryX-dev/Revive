@@ -3108,4 +3108,531 @@ fn loops_kept(native: &crate::NativeProgram, p: &Program, q: &Program) -> bool {
 pub(crate) fn note(hash: u64, what: &str) {
     eprintln!("RT-HOST {hash:016x}: {what}");
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    fn blank() -> Site {
+        Site {
+            entry: 0x10,
+            exit: 0x40,
+            test: 0x20,
+            bottom: None,
+            ray: [1, 2, 3, 4, 5, 6, 7],
+            view: 0x5c,
+            roots: &[],
+            flags: 0,
+            mask: 0,
+            tmin: Tmin::Const(0.0),
+            outputs: &[],
+            loads: &[],
+            body: None,
+            pair: None,
+        }
+    }
+
+    fn body(candidates: &'static [(u8, Meaning)], decision: u8) -> Body {
+        Body {
+            c: 0x80,
+            j: 0xc0,
+            decision,
+            commit: Commit::Eq(0),
+            candidates,
+            loads: &[],
+        }
+    }
+
+    #[test]
+    fn field_and_meaning_tables_and_slot_constants() {
+        assert_eq!(Field::InstanceId.slot(), Some(0));
+        assert_eq!(Field::Contribution.slot(), Some(1));
+        assert_eq!(Field::InstanceIndex.slot(), Some(2));
+        assert_eq!(Field::Geometry.slot(), Some(3));
+        assert_eq!(Field::Primitive.slot(), Some(4));
+        assert_eq!(Field::Base.slot(), None);
+        for f in [
+            Field::InstanceId,
+            Field::Contribution,
+            Field::InstanceIndex,
+            Field::Geometry,
+            Field::Primitive,
+        ] {
+            assert!(f.slot().unwrap() < FIELD_REGS);
+        }
+        assert_eq!(FIELD_REGS, 5);
+        assert_eq!(Field::InstanceId.unknown(), 0xFF00_0000);
+        assert_eq!(Field::Contribution.unknown(), 0xFF00_0000);
+        assert_eq!(Field::Geometry.unknown(), 1);
+        assert_eq!(Field::Base.unknown(), 0);
+        assert_eq!(Field::InstanceIndex.unknown(), 0);
+        assert_eq!(Field::Primitive.unknown(), 0);
+
+        for m in [
+            Meaning::CommittedTOrEntry,
+            Meaning::HitKind,
+            Meaning::BaryI,
+            Meaning::BaryJ,
+        ] {
+            assert!(m.reads_entry(), "{m:?}");
+        }
+        for m in [Meaning::Hit, Meaning::Instance, Meaning::Zero, Meaning::T] {
+            assert!(!m.reads_entry(), "{m:?}");
+        }
+        for m in [Meaning::Hit, Meaning::Instance] {
+            assert!(m.pointer(), "{m:?}");
+        }
+        for m in [
+            Meaning::Zero,
+            Meaning::CommittedTOrEntry,
+            Meaning::T,
+            Meaning::HitKind,
+            Meaning::BaryI,
+            Meaning::BaryJ,
+        ] {
+            assert!(!m.pointer(), "{m:?}");
+        }
+
+        // Slot and buffer layout constants.
+        assert_eq!(RTAS_VIEWS, 4);
+        assert_eq!(SLOT_RTAS, 248);
+        assert_eq!(SLOT_RT_COUNTS, 252);
+        assert_eq!(SLOT_RT_COUNTS, SLOT_RTAS + RTAS_VIEWS);
+        assert_eq!(RT_COUNTS, 4 * 64);
+        assert_eq!(SAMPLES_AT, RT_COUNTS + 4);
+        assert_eq!(SAMPLE_SITES, 16);
+        assert_eq!(SAMPLE_DWORDS, 16);
+        assert_eq!(SAMPLES_KEPT, 16);
+        assert_eq!(SITE_SAMPLES, 1 + SAMPLES_KEPT * SAMPLE_DWORDS);
+        assert_eq!(SAMPLES, SAMPLE_SITES * SITE_SAMPLES);
+        assert_eq!(USER_RTAS, 0x105);
+        assert_eq!(SPARES, 16);
+        assert_eq!(counted(), cfg!(feature = "diagnostics"));
+
+        assert!(is_rtas_slot(248));
+        assert!(is_rtas_slot(251));
+        assert!(!is_rtas_slot(247));
+        assert!(!is_rtas_slot(252));
+        assert!(!is_rtas_slot(0));
+        assert!(!is_rtas_slot(255));
+    }
+
+    #[test]
+    fn site_register_lists_dedup_and_filter_by_meaning() {
+        // dedup keeps the first occurrence, in order.
+        assert_eq!(dedup(Vec::new()), Vec::new());
+        assert_eq!(
+            dedup(vec![
+                Reg::V(1),
+                Reg::V(1),
+                Reg::V(2),
+                Reg::V(1),
+                Reg::S(3),
+                Reg::V(2)
+            ]),
+            vec![Reg::V(1), Reg::V(2), Reg::S(3)]
+        );
+
+        // A site without a body: the ray's repeat is dropped, and entry outputs are
+        // the meanings that read the value at E.
+        let mut s = blank();
+        s.ray = [1, 2, 3, 4, 5, 6, 1];
+        s.outputs = &[
+            (1, Meaning::BaryJ),
+            (9, Meaning::HitKind),
+            (7, Meaning::Zero),
+            (8, Meaning::Hit),
+        ];
+        s.tmin = Tmin::Reg {
+            reg: 10,
+            test: 0x30,
+        };
+        assert_eq!(
+            s.ray_inputs(),
+            vec![
+                Reg::V(1),
+                Reg::V(2),
+                Reg::V(3),
+                Reg::V(4),
+                Reg::V(5),
+                Reg::V(6),
+                Reg::V(10)
+            ]
+        );
+        assert_eq!(s.entry_outputs(), vec![Reg::V(1), Reg::V(9)]);
+        assert!(!s.needs_t());
+        // V1 and V2 come from the ray already; V9 is appended once.
+        assert_eq!(
+            s.inputs(),
+            vec![
+                Reg::V(1),
+                Reg::V(2),
+                Reg::V(3),
+                Reg::V(4),
+                Reg::V(5),
+                Reg::V(6),
+                Reg::V(10),
+                Reg::V(9)
+            ]
+        );
+        assert!(s.output(Reg::V(8)));
+        assert!(!s.output(Reg::V(99)));
+        assert!(!s.output(Reg::S(1)));
+        assert_eq!(s.meaning(Reg::V(8)), Some(Meaning::Hit));
+        assert_eq!(s.meaning(Reg::V(9)), Some(Meaning::HitKind));
+        assert_eq!(s.meaning(Reg::S(0)), None);
+        assert!(!s.candidate(Reg::V(1)));
+
+        // A site with t min in a register that is not part of the ray, and needs_t set.
+        let mut t = blank();
+        t.ray = [1, 2, 3, 4, 5, 6, 7];
+        t.outputs = &[(3, Meaning::CommittedTOrEntry), (4, Meaning::BaryI)];
+        t.tmin = Tmin::Reg { reg: 3, test: 0x30 };
+        assert_eq!(t.ray_inputs(), (1..=7).map(Reg::V).collect::<Vec<_>>());
+        assert!(t.needs_t());
+        assert_eq!(t.entry_outputs(), vec![Reg::V(3), Reg::V(4)]);
+        assert_eq!(t.inputs(), (1..=7).map(Reg::V).collect::<Vec<_>>());
+
+        // Candidate registers exist only with a body, and only VGPRs.
+        let mut b = blank();
+        b.body = Some(body(&[(2, Meaning::T), (5, Meaning::Hit)], 6));
+        assert!(b.candidate(Reg::V(2)));
+        assert!(b.candidate(Reg::V(5)));
+        assert!(!b.candidate(Reg::V(6)));
+        assert!(!b.candidate(Reg::S(2)));
+        assert!(!s.candidate(Reg::V(2)));
+    }
+
+    #[test]
+    fn listed_loads_collect_roots_committed_and_candidate_loads() {
+        static CAND: &[(usize, Field)] = &[(0x40, Field::Base), (0x44, Field::Primitive)];
+        let mut a = blank();
+        a.roots = &[0x10, 0x20];
+        a.loads = &[(0x30, Field::Geometry)];
+        a.body = Some(Body {
+            c: 0x80,
+            j: 0xc0,
+            decision: 6,
+            commit: Commit::Eq(0),
+            candidates: &[(1, Meaning::Hit)],
+            loads: CAND,
+        });
+        let mut b = blank();
+        b.roots = &[0x50];
+        let out = listed_loads(&[a, b]);
+        assert_eq!(
+            out,
+            vec![
+                (0x10, 0, Listed::Root),
+                (0x20, 0, Listed::Root),
+                (0x30, 0, Listed::Committed(Field::Geometry)),
+                (0x40, 0, Listed::Candidate(Field::Base)),
+                (0x44, 0, Listed::Candidate(Field::Primitive)),
+                (0x50, 1, Listed::Root),
+            ]
+        );
+        assert_eq!(Listed::Root.field(), None);
+        assert_eq!(
+            Listed::Committed(Field::Geometry).field(),
+            Some(Field::Geometry)
+        );
+        assert_eq!(
+            Listed::Candidate(Field::Primitive).field(),
+            Some(Field::Primitive)
+        );
+    }
+
+    #[test]
+    fn constant_reads_inline_constants_and_literals() {
+        assert_eq!(constant(&Operand::Const(128)), Some(0));
+        assert_eq!(constant(&Operand::Const(129)), Some(1));
+        assert_eq!(constant(&Operand::Const(192)), Some(64));
+        // 193..=208 are -1 .. -16, as two's complement.
+        assert_eq!(constant(&Operand::Const(193)), Some(u32::MAX));
+        assert_eq!(constant(&Operand::Const(194)), Some(u32::MAX - 1));
+        assert_eq!(constant(&Operand::Const(208)), Some(0xFFFF_FFF0));
+        assert_eq!(constant(&Operand::Literal(0x1234_5678)), Some(0x1234_5678));
+        for op in [
+            Operand::Const(0),
+            Operand::Const(127),
+            Operand::Const(209),
+            Operand::Const(239),
+            Operand::Const(240),
+            Operand::Const(255),
+            Operand::Scalar { code: 0, dwords: 1 },
+            Operand::Vector { reg: 1, dwords: 1 },
+            Operand::Attr {
+                index: 0,
+                chan: 0,
+                high: false,
+            },
+        ] {
+            assert_eq!(constant(&op), None, "{op:?}");
+        }
+    }
+
+    #[test]
+    fn table_has_unique_hashes_and_lookup_helpers_agree() {
+        assert!(!TABLE.is_empty());
+        assert_eq!(PROGRAMS, TABLE.len());
+        assert_eq!(PROGRAMS, 7);
+        let mut hashes: Vec<u64> = TABLE.iter().map(|e| e.hash).collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), TABLE.len(), "a program hash is listed twice");
+
+        let total: usize = TABLE.iter().map(|e| e.sites.len()).sum();
+        assert_eq!(sites_listed(), total);
+        assert_eq!(total, 31);
+        let with_body = TABLE
+            .iter()
+            .flat_map(|e| e.sites.iter())
+            .filter(|s| s.body.is_some())
+            .count();
+        assert_eq!(with_body, 25);
+        assert!(with_body < total, "at least one site has no body");
+        let mut first = 0usize;
+        for (k, e) in TABLE.iter().enumerate() {
+            assert!(!e.sites.is_empty(), "program {k} has no sites");
+            assert_eq!(program(e.hash), Some(k));
+            assert_eq!(program_hash(k), Some(e.hash));
+            assert_eq!(first_ordinal(e.hash), first as u32);
+            assert!(listed(e.hash));
+            let bodies = e.sites.iter().any(|s| s.body.is_some());
+            assert_eq!(has_bodies(e.hash), bodies, "program {k}");
+            for (j, s) in e.sites.iter().enumerate() {
+                let n = first + j;
+                assert_eq!(
+                    counter_site(n),
+                    Some((e.hash, j, e.sites.len(), s.entry)),
+                    "site {n}"
+                );
+                let looked = super::site(n as u32).unwrap();
+                assert_eq!(
+                    (
+                        looked.entry,
+                        looked.exit,
+                        looked.test,
+                        looked.view,
+                        looked.ray
+                    ),
+                    (s.entry, s.exit, s.test, s.view, s.ray),
+                    "site {n}"
+                );
+                let views = program_views(e.sites);
+                assert!(!views.is_empty());
+                assert!(views.len() <= RTAS_VIEWS as usize);
+                assert_eq!(
+                    view_slot(n as u32),
+                    Some(views.iter().position(|&v| v == s.view).unwrap() as u32),
+                    "site {n}"
+                );
+                assert_eq!(has_body(n), s.body.is_some());
+            }
+            first += e.sites.len();
+        }
+        assert_eq!(counter_site(total), None);
+        assert!(super::site(total as u32).is_none());
+        assert_eq!(view_slot(total as u32), None);
+        assert_eq!(program_hash(PROGRAMS), None);
+        assert_eq!(program(0x1111_2222_3333_4444), None);
+        assert!(!listed(0x1111_2222_3333_4444));
+        assert!(!has_bodies(0x1111_2222_3333_4444));
+        assert_eq!(first_ordinal(0x1111_2222_3333_4444), total as u32);
+    }
+
+    #[test]
+    fn every_listed_site_passes_meanings_check_and_has_aligned_offsets() {
+        let mut pairs = 0;
+        for e in TABLE {
+            for (k, s) in e.sites.iter().enumerate() {
+                let at = format!("{:#018x} site {k}", e.hash);
+                meanings_check(s).unwrap_or_else(|err| panic!("{at}: {err}"));
+                for (what, off) in [
+                    ("entry", s.entry),
+                    ("exit", s.exit),
+                    ("test", s.test),
+                    ("view", s.view),
+                ] {
+                    assert_eq!(off % 4, 0, "{at}: {what} {off:#x}");
+                }
+                if let Some(b) = s.bottom {
+                    assert_eq!(b % 4, 0, "{at}: bottom");
+                }
+                if let Tmin::Reg { test, .. } = s.tmin {
+                    assert_eq!(test % 4, 0, "{at}: tmin test");
+                }
+                for &r in s.roots {
+                    assert_eq!(r % 4, 0, "{at}: root load {r:#x}");
+                }
+                for &(o, _) in s.loads {
+                    assert_eq!(o % 4, 0, "{at}: committed load {o:#x}");
+                }
+                // Only the known ray flags, and never opaque and non-opaque together.
+                assert_eq!(s.flags & !0x37, 0, "{at}: flags {:#x}", s.flags);
+                assert_ne!(s.flags & 0x3, 0x3, "{at}: opaque and non-opaque");
+                // The seven ray registers are distinct VGPRs.
+                let mut ray = s.ray.to_vec();
+                ray.sort_unstable();
+                ray.dedup();
+                assert_eq!(ray.len(), 7, "{at}: repeated ray register");
+                // No output register is listed twice.
+                let mut outs: Vec<u8> = s.outputs.iter().map(|o| o.0).collect();
+                outs.sort_unstable();
+                outs.dedup();
+                assert_eq!(outs.len(), s.outputs.len(), "{at}: repeated output");
+                if let Some(b) = &s.body {
+                    assert_eq!(b.c % 4, 0, "{at}: body c");
+                    assert_eq!(b.j % 4, 0, "{at}: body j");
+                    assert!(b.c < b.j, "{at}: body c {:#x} not before j {:#x}", b.c, b.j);
+                    for &(o, _) in b.loads {
+                        assert_eq!(o % 4, 0, "{at}: candidate load {o:#x}");
+                    }
+                    let mut cand: Vec<u8> = b.candidates.iter().map(|c| c.0).collect();
+                    cand.sort_unstable();
+                    cand.dedup();
+                    assert_eq!(cand.len(), b.candidates.len(), "{at}: repeated candidate");
+                    assert!(!s.output(Reg::V(b.decision)), "{at}: decision is an output");
+                }
+                if let Some(p) = s.pair {
+                    pairs += 1;
+                    assert!(p < e.sites.len(), "{at}: pair {p} out of range");
+                    assert_ne!(p, k, "{at}: pairs with itself");
+                    assert_eq!(e.sites[p].pair, Some(k), "{at}: pair not mutual");
+                }
+            }
+        }
+        assert!(pairs > 0 && pairs % 2 == 0, "{pairs} paired sites");
+    }
+
+    #[test]
+    fn meanings_check_refuses_inconsistent_sites() {
+        let check = |s: &Site| meanings_check(s).err();
+
+        // Bodyless: only Hit, Zero and CommittedTOrEntry may be outputs.
+        static SINGLES: [[(u8, Meaning); 1]; 8] = [
+            [(1, Meaning::Hit)],
+            [(1, Meaning::Zero)],
+            [(1, Meaning::CommittedTOrEntry)],
+            [(1, Meaning::Instance)],
+            [(1, Meaning::T)],
+            [(1, Meaning::HitKind)],
+            [(1, Meaning::BaryI)],
+            [(1, Meaning::BaryJ)],
+        ];
+        for (i, (m, allowed)) in [
+            (Meaning::Hit, true),
+            (Meaning::Zero, true),
+            (Meaning::CommittedTOrEntry, true),
+            (Meaning::Instance, false),
+            (Meaning::T, false),
+            (Meaning::HitKind, false),
+            (Meaning::BaryI, false),
+            (Meaning::BaryJ, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut s = blank();
+            s.outputs = &SINGLES[i];
+            let err = check(&s);
+            if allowed {
+                assert_eq!(err, None, "{m:?}");
+            } else {
+                assert_eq!(
+                    err.as_deref(),
+                    Some(format!("meanings: {m:?} where this site cannot give it").as_str()),
+                    "{m:?}"
+                );
+            }
+        }
+        let mut s = blank();
+        s.loads = &[(0x30, Field::Geometry)];
+        assert_eq!(
+            check(&s).as_deref(),
+            Some("meanings: field loads at a site without a candidate body")
+        );
+        let mut s = blank();
+        s.outputs = &[(1, Meaning::Hit), (1, Meaning::Zero)];
+        assert_eq!(
+            check(&s).as_deref(),
+            Some("meanings: an output listed twice")
+        );
+
+        // With a body: no T output, no CommittedTOrEntry candidate.
+        let mut s = blank();
+        s.body = Some(body(&[(1, Meaning::Hit)], 2));
+        s.outputs = &[(3, Meaning::T)];
+        assert_eq!(
+            check(&s).as_deref(),
+            Some("meanings: T where this site cannot give it")
+        );
+        let mut s = blank();
+        s.body = Some(body(
+            &[(1, Meaning::Hit), (2, Meaning::CommittedTOrEntry)],
+            3,
+        ));
+        assert_eq!(
+            check(&s).as_deref(),
+            Some("meanings: CommittedTOrEntry where this site cannot give it")
+        );
+        // A body needs exactly one Hit candidate.
+        let mut s = blank();
+        s.body = Some(body(&[(1, Meaning::T), (2, Meaning::Zero)], 3));
+        assert_eq!(
+            check(&s).as_deref(),
+            Some("meanings: not exactly one candidate triangle pointer")
+        );
+        let mut s = blank();
+        s.body = Some(body(&[(1, Meaning::Hit), (2, Meaning::Hit)], 3));
+        assert_eq!(
+            check(&s).as_deref(),
+            Some("meanings: not exactly one candidate triangle pointer")
+        );
+        let mut s = blank();
+        s.body = Some(body(&[(1, Meaning::Hit), (1, Meaning::Instance)], 2));
+        assert_eq!(
+            check(&s).as_deref(),
+            Some("meanings: a candidate register listed twice")
+        );
+        // A register cannot be both an output and a candidate.
+        let mut s = blank();
+        s.body = Some(body(&[(1, Meaning::Hit), (2, Meaning::Instance)], 3));
+        s.outputs = &[(2, Meaning::Hit)];
+        assert_eq!(
+            check(&s).as_deref(),
+            Some("meanings: v2 is both an output and a candidate register")
+        );
+        // The decision register may be a candidate but not an output.
+        let mut s = blank();
+        s.body = Some(body(&[(1, Meaning::Hit)], 1));
+        assert_eq!(check(&s), None);
+        let mut s = blank();
+        s.body = Some(body(&[(1, Meaning::Hit)], 1));
+        s.outputs = &[(1, Meaning::Hit)];
+        assert_eq!(
+            check(&s).as_deref(),
+            Some("meanings: v1 is both an output and a candidate register")
+        );
+        let mut s = blank();
+        s.body = Some(body(&[(1, Meaning::Hit)], 5));
+        s.outputs = &[(5, Meaning::Zero)];
+        assert_eq!(
+            check(&s).as_deref(),
+            Some("meanings: the decision register is an output")
+        );
+    }
+
+    #[test]
+    fn program_views_keeps_the_first_occurrence_order() {
+        let mut a = blank();
+        a.view = 0x80;
+        let mut b = blank();
+        b.view = 0x5c;
+        let mut c = blank();
+        c.view = 0x80;
+        let mut d = blank();
+        d.view = 0x100;
+        assert_eq!(program_views(&[a, b, c, d]), vec![0x80, 0x5c, 0x100]);
+        assert_eq!(program_views(&[]), Vec::<usize>::new());
+    }
+}
