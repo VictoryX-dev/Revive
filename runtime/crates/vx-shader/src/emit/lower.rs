@@ -3217,12 +3217,6 @@ fn array_kind(name: &str, offset: usize) -> u8 {
     }
 }
 
-/// Whether a console sampler's words 0 and 2 make a rounding point sample: its truncation
-/// bit (word 0, bit 27) clear, with the filter fields of word 2 as upstream vodka tests them.
-fn point_rounds(word0: u32, word2: u32) -> bool {
-    word0 & (1 << 27) == 0 && word2 >> 20 & 0xF == 0 && word2 >> 26 & 3 <= 1
-}
-
 /// Runs `f` with [`host_point_loads`] as `on`, whatever the host said.
 #[cfg(test)]
 pub(super) fn with_host_point_loads<R>(on: bool, f: impl FnOnce() -> R) -> R {
@@ -17036,61 +17030,6 @@ impl<'a> Lower<'a> {
                         let k26 = self.s.m.i32(26);
                         os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
                     }
-                }
-            }
-            // A console point sampler with its truncation bit clear (word 0, bit 27) rounds
-            // scaled coordinates on a 1/256 texel grid; a host sampler that truncates reads
-            // texel n - 1 at u = n / w on atlases whose size is not a power of two (the sun
-            // shadow's min/max pyramid: lit 16x16 tiles called shadowed). For the programs of
-            // `by_hash::ROUNDED_POINT_SAMPLES`, the spatial coordinates are nudged by 1/512 of
-            // the sampled level's texel, well inside the texel either way (upstream vodka;
-            // larp-more-better #4426).
-            if op == 62
-                && super::by_hash::current_lowering().rounded_points
-                && !*unorm
-                && !cube
-                && let Source::Constant(w) = ss
-                && let [w0, w1, w2, w3, ..] = w[..]
-                && point_rounds(w0, w2)
-            {
-                let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
-                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-                let zero = self.s.m.i32(0);
-                let sampler = super::StaticSampler::from_words([w0, w1, w2, w3]);
-                let named_level = name == "image_sample_l";
-                let mip = if sampler.max_lod == 0.0 && sampler.min_lod == 0.0
-                    || !named_level && sampler.mip_lod_bias <= 0.0 && sampler.min_lod == 0.0
-                {
-                    zero
-                } else {
-                    let bias = self.s.m.f32(sampler.mip_lod_bias.to_bits());
-                    let biased = if named_level {
-                        let lod = addr_packed(self, coord_base, coords)?;
-                        let lod = to_float(self, lod);
-                        self.s.m.bin(c, Bin::Add, lod, bias)
-                    } else {
-                        bias
-                    };
-                    let hi = self.s.m.f32(sampler.max_lod.to_bits());
-                    let lo = self.s.m.f32(sampler.min_lod.to_bits());
-                    let lod = self.binary(36, biased, hi); // min
-                    let lod = self.binary(35, lod, lo); // max
-                    let half = self.s.m.f32(0.5f32.to_bits());
-                    let lod = self.s.m.bin(c, Bin::Add, lod, half);
-                    let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
-                    let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
-                    let levels = self.s.m.extract(c, base, 3);
-                    let one = self.s.m.i32(1);
-                    let last = self.s.m.bin(c, Bin::Sub, levels, one);
-                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last]) // UMin
-                };
-                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
-                let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
-                for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
-                    let n = self.s.m.extract(c, d, k as u32);
-                    let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
-                    let by = self.s.m.bin(c, Bin::SDiv, step, n);
-                    *slot = self.s.m.bin(c, Bin::Add, *slot, by);
                 }
             }
             let mut args = vec![h, sh];

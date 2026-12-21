@@ -651,16 +651,6 @@ const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs")
 /// `VICTORYX_CUBE_ARRAYS=0`.
 const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
 
-/// Programs whose rounding point samples are nudged into their texel (`lower`,
-/// `point_rounds`). What each reads: with the entries. On unless
-/// `VICTORYX_ROUNDED_POINT_SAMPLES=0`.
-const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
-
-fn rounded_point_samples_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORYX_ROUNDED_POINT_SAMPLES").ok().as_deref().map(str::trim) != Some("0"))
-}
-
 fn cube_arrays_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORYX_CUBE_ARRAYS").ok().as_deref().map(str::trim) != Some("0"))
@@ -689,8 +679,6 @@ pub(super) struct Lowering {
     pub bounded_scalar_reads: bool,
     /// [`CUBE_ARRAYS`]: the byte offset of the program's cube array sample.
     pub cube_array_sample: Option<usize>,
-    /// [`ROUNDED_POINT_SAMPLES`].
-    pub rounded_points: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -735,7 +723,6 @@ fn lowering_of_with_uint(h: u64, uint_enabled: bool) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h && cube_arrays_on()).map(|e| e.1),
-        rounded_points: ROUNDED_POINT_SAMPLES.contains(&h) && rounded_point_samples_on(),
         // The shadow and raster classifiers access packed tile flags through R32_UINT on AMD
         // hosts; NVIDIA breaks tiled shadows under R32_UINT (vodka #1159 / MiniXS #691).
         uint_buffer: (uint_enabled
@@ -758,7 +745,6 @@ thread_local! {
             exchanged_adds: false,
             bounded_scalar_reads: false,
             cube_array_sample: None,
-            rounded_points: false,
             uint_buffer: None,
         }) };
 }
@@ -936,7 +922,6 @@ fn feed_static_rules(c: &Container, f: &mut Feed) -> bool {
             exchanged_adds,
             bounded_scalar_reads,
             cube_array_sample,
-            rounded_points,
             uint_buffer,
         } = l;
         f.u64(4);
@@ -964,9 +949,6 @@ fn feed_static_rules(c: &Container, f: &mut Feed) -> bool {
         if let Some(offset) = cube_array_sample {
             f.u64(13);
             f.usize(offset);
-        }
-        if rounded_points {
-            f.u64(15);
         }
         any = true;
     }
@@ -1078,7 +1060,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 15] = [
+        let tables: [(&str, Vec<u64>); 14] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("PROFILES", PROFILES.iter().map(|e| e.0).collect()),
@@ -1092,7 +1074,6 @@ mod tests {
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
-            ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
         ];
         for (name, table) in tables {
@@ -1242,7 +1223,6 @@ mod tests {
         assert!(crate::SWITCHES.contains(&"VICTORYX_SUN_TILE_PACK"));
         assert!(crate::SWITCHES.contains(&"VICTORYX_WATER_TAPS"));
         assert!(crate::SWITCHES.contains(&"VICTORYX_CUBE_ARRAYS"));
-        assert!(crate::SWITCHES.contains(&"VICTORYX_ROUNDED_POINT_SAMPLES"));
     }
 }
 
