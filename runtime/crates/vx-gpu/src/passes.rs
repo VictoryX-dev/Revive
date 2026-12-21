@@ -698,3 +698,518 @@ pub(crate) fn report(frames: f64) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    fn addr(n: usize) -> *mut c_void {
+        (0x10000 + n * 0x40) as *mut c_void
+    }
+
+    fn by_draws() -> [u64; 5] {
+        std::array::from_fn(|i| BY_DRAWS[i].load(Relaxed))
+    }
+
+    #[test]
+    fn cause_and_suspension_tables_are_well_formed() {
+        assert_eq!(CAUSE.len(), CAUSES);
+        assert_eq!(CAUSES, 18);
+        assert_eq!(SUSPENSION.len(), SUSPENSIONS);
+        assert_eq!(SUSPENSIONS, 6);
+        for (i, name) in CAUSE.iter().enumerate() {
+            assert!(!name.is_empty(), "cause {i}");
+            assert!(
+                CAUSE.iter().skip(i + 1).all(|other| other != name),
+                "cause {i} repeats {name:?}"
+            );
+        }
+        for (i, name) in SUSPENSION.iter().enumerate() {
+            assert!(!name.is_empty(), "suspension {i}");
+            assert!(
+                SUSPENSION.iter().skip(i + 1).all(|other| other != name),
+                "suspension {i} repeats {name:?}"
+            );
+        }
+        // The cause indexes the tables are built around.
+        assert_eq!(
+            [
+                TITLE,
+                SYNC,
+                WAIT_CLAMP_AFTER,
+                WAIT_COPY_BEFORE,
+                WAIT_COPY_BETWEEN,
+                WAIT_COPY_AFTER,
+                WAIT_DUMP,
+                BARRIER_OTHER,
+                RESOURCE_BARRIER,
+                TARGETS,
+                DISPATCH,
+                DISPATCH_INDIRECT,
+                RAYS,
+                COPY_RESOURCE,
+                RESOLVE,
+                CLEAR_BOUND,
+                CLEAR_UAV,
+                CLOSE,
+            ],
+            std::array::from_fn(|i| i)
+        );
+        assert_eq!(
+            [
+                COPY_BUFFER,
+                COPY_TEXTURE,
+                QUERY,
+                RESOLVE_QUERY,
+                WRITE_IMMEDIATE,
+                BUILD
+            ],
+            std::array::from_fn(|i| i)
+        );
+        assert_eq!(BY_DRAWS.len(), 5);
+    }
+
+    #[test]
+    fn pass_state_machine_opens_suspends_resumes_and_ends() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let l = addr(0);
+        forget(l);
+        let (d0, o0, r0) = (
+            DRAWS.load(Relaxed),
+            OPENED.load(Relaxed),
+            RESUMED.load(Relaxed),
+        );
+        assert!(with(l, |p| !p.open
+            && p.draws == 0
+            && p.said == [0, 0, 0]
+            && !p.suspended));
+
+        // The first draw opens the pass; a second one does not open it again.
+        draw(l);
+        assert_eq!(
+            (
+                DRAWS.load(Relaxed),
+                OPENED.load(Relaxed),
+                RESUMED.load(Relaxed)
+            ),
+            (d0 + 1, o0 + 1, r0)
+        );
+        assert!(with(l, |p| p.open
+            && !p.suspended
+            && p.draws == 1
+            && p.said == [1, 0, 0]));
+        draw(l);
+        assert_eq!(OPENED.load(Relaxed), o0 + 1);
+        assert!(with(l, |p| p.open && p.draws == 2 && p.said == [2, 0, 0]));
+
+        // A suspend counts once while the pass stays suspended, and is recorded as another counted call.
+        let q0 = SUSPENDED[QUERY].load(Relaxed);
+        suspend(l, QUERY);
+        assert_eq!(SUSPENDED[QUERY].load(Relaxed), q0 + 1);
+        assert!(with(l, |p| p.open && p.suspended && p.said == [2, 0, 1]));
+        suspend(l, QUERY);
+        assert_eq!(SUSPENDED[QUERY].load(Relaxed), q0 + 1);
+        assert!(with(l, |p| p.said == [2, 0, 2]));
+
+        // The next draw resumes it.
+        draw(l);
+        assert_eq!(RESUMED.load(Relaxed), r0 + 1);
+        assert!(with(l, |p| p.open
+            && !p.suspended
+            && p.draws == 3
+            && p.said == [3, 0, 2]));
+
+        // Ending a pass of 3 draws: cause counter, bucket 1, open cleared.
+        let e0 = ENDED[DISPATCH].load(Relaxed);
+        let b1 = BY_DRAWS[1].load(Relaxed);
+        end(l, DISPATCH);
+        assert_eq!(ENDED[DISPATCH].load(Relaxed), e0 + 1);
+        assert_eq!(BY_DRAWS[1].load(Relaxed), b1 + 1);
+        assert!(with(l, |p| !p.open && !p.suspended && p.said == [3, 1, 2]));
+
+        // A call with no pass open is idle: no ended count, no bucket.
+        let i0 = IDLE[DISPATCH].load(Relaxed);
+        end(l, DISPATCH);
+        assert_eq!(IDLE[DISPATCH].load(Relaxed), i0 + 1);
+        assert_eq!(ENDED[DISPATCH].load(Relaxed), e0 + 1);
+        assert_eq!(BY_DRAWS[1].load(Relaxed), b1 + 1);
+        assert!(with(l, |p| p.said == [3, 2, 2]));
+
+        // Close is never a "other counted call"; a pass of one draw lands in bucket 0.
+        draw(l);
+        let (c0, b0) = (ENDED[CLOSE].load(Relaxed), BY_DRAWS[0].load(Relaxed));
+        end(l, CLOSE);
+        assert_eq!(ENDED[CLOSE].load(Relaxed), c0 + 1);
+        assert_eq!(BY_DRAWS[0].load(Relaxed), b0 + 1);
+        assert!(with(l, |p| !p.open && p.said == [4, 2, 2]));
+        end(l, RESOURCE_BARRIER);
+        assert!(with(l, |p| p.said == [4, 2, 3]));
+
+        // forget resets everything about the list.
+        with(l, |p| p.targets[0] = 0xABC);
+        forget(l);
+        assert!(with(l, |p| !p.open
+            && p.draws == 0
+            && p.said == [0, 0, 0]
+            && p.targets == [0; 9]));
+
+        // Each list address has its own pass.
+        let m = addr(1);
+        forget(m);
+        draw(l);
+        assert!(with(m, |p| !p.open && p.said == [0, 0, 0]));
+        assert!(with(l, |p| p.open && p.said == [1, 0, 0]));
+        forget(l);
+        forget(m);
+    }
+
+    #[test]
+    fn end_of_buckets_draws_by_count_and_resets_the_pass() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = by_draws();
+        let (e0, i0) = (ENDED[TARGETS].load(Relaxed), IDLE[TARGETS].load(Relaxed));
+        let cases = [
+            (0u32, 0usize),
+            (1, 0),
+            (2, 1),
+            (3, 1),
+            (4, 2),
+            (15, 2),
+            (16, 3),
+            (63, 3),
+            (64, 4),
+            (1000, 4),
+        ];
+        let mut expect = [0u64; 5];
+        for (draws, bucket) in cases {
+            let mut p = Pass {
+                open: true,
+                suspended: true,
+                draws,
+                ..Default::default()
+            };
+            end_of(&mut p, TARGETS);
+            assert!(!p.open && !p.suspended, "{draws} draws");
+            expect[bucket] += 1;
+        }
+        let after = by_draws();
+        for i in 0..5 {
+            assert_eq!(after[i] - before[i], expect[i], "bucket {i}");
+        }
+        assert_eq!(ENDED[TARGETS].load(Relaxed), e0 + cases.len() as u64);
+
+        // With no pass open the call is idle and touches neither ended nor the buckets.
+        let mut p = Pass {
+            open: false,
+            suspended: true,
+            draws: 5,
+            ..Default::default()
+        };
+        end_of(&mut p, TARGETS);
+        assert_eq!(IDLE[TARGETS].load(Relaxed), i0 + 1);
+        assert_eq!(ENDED[TARGETS].load(Relaxed), e0 + cases.len() as u64);
+        assert_eq!(by_draws(), after);
+        assert!(p.suspended, "an idle call leaves the pass as it was");
+    }
+
+    #[test]
+    fn end_classifies_dispatch_and_other_causes() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let l = addr(2);
+        forget(l);
+        for cause in [DISPATCH, DISPATCH_INDIRECT, RAYS] {
+            let before = with(l, |p| p.said);
+            end(l, cause);
+            let after = with(l, |p| p.said);
+            assert_eq!(
+                after,
+                [before[0], before[1] + 1, before[2]],
+                "cause {cause}"
+            );
+        }
+        for cause in [
+            TITLE,
+            SYNC,
+            WAIT_CLAMP_AFTER,
+            WAIT_COPY_BEFORE,
+            WAIT_COPY_BETWEEN,
+            WAIT_COPY_AFTER,
+            WAIT_DUMP,
+            BARRIER_OTHER,
+            RESOURCE_BARRIER,
+            TARGETS,
+            COPY_RESOURCE,
+            RESOLVE,
+            CLEAR_BOUND,
+            CLEAR_UAV,
+        ] {
+            let before = with(l, |p| p.said);
+            end(l, cause);
+            let after = with(l, |p| p.said);
+            assert_eq!(
+                after,
+                [before[0], before[1], before[2] + 1],
+                "cause {cause}"
+            );
+        }
+        let before = with(l, |p| p.said);
+        end(l, CLOSE);
+        assert_eq!(with(l, |p| p.said), before);
+        forget(l);
+    }
+
+    #[test]
+    fn suspend_counts_each_kind_once_per_open_pass() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for kind in 0..SUSPENSIONS {
+            let l = addr(4 + kind);
+            forget(l);
+            let before: Vec<u64> = SUSPENDED.iter().map(|c| c.load(Relaxed)).collect();
+            // With no pass open the call is counted as a call but no pass is suspended.
+            suspend(l, kind);
+            assert_eq!(SUSPENDED[kind].load(Relaxed), before[kind], "kind {kind}");
+            assert!(with(l, |p| !p.suspended && p.said == [0, 0, 1]));
+            // With a pass open the first call suspends it; a second one changes nothing.
+            draw(l);
+            suspend(l, kind);
+            assert_eq!(
+                SUSPENDED[kind].load(Relaxed),
+                before[kind] + 1,
+                "kind {kind}"
+            );
+            suspend(l, kind);
+            assert_eq!(
+                SUSPENDED[kind].load(Relaxed),
+                before[kind] + 1,
+                "kind {kind}"
+            );
+            for other in 0..SUSPENSIONS {
+                if other != kind {
+                    assert_eq!(
+                        SUSPENDED[other].load(Relaxed),
+                        before[other],
+                        "kind {other} from {kind}"
+                    );
+                }
+            }
+            assert!(with(l, |p| p.open && p.suspended && p.said == [1, 0, 3]));
+            forget(l);
+        }
+    }
+
+    #[test]
+    fn clear_ends_only_a_pass_with_the_view_bound() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let l = addr(12);
+        forget(l);
+        with(l, |p| {
+            p.open = true;
+            p.targets[0] = 0xABC;
+        });
+        let c0 = ENDED[CLEAR_BOUND].load(Relaxed);
+        clear(l, 0xDEF);
+        assert_eq!(ENDED[CLEAR_BOUND].load(Relaxed), c0);
+        assert!(with(l, |p| p.open && p.said == [0, 0, 1]));
+        clear(l, 0xABC);
+        assert_eq!(ENDED[CLEAR_BOUND].load(Relaxed), c0 + 1);
+        assert!(with(l, |p| !p.open && p.said == [0, 0, 2]));
+        let i0 = IDLE[CLEAR_BOUND].load(Relaxed);
+        clear(l, 0xABC);
+        assert_eq!(IDLE[CLEAR_BOUND].load(Relaxed), i0 + 1);
+        assert!(with(l, |p| p.said == [0, 0, 3]));
+        forget(l);
+    }
+
+    #[test]
+    fn by_maps_barrier_sites_to_their_causes() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let table = [
+            (sites::SITE_TITLE, TITLE),
+            (sites::SITE_SYNC, SYNC),
+            (sites::SITE_CLAMP_AFTER, WAIT_CLAMP_AFTER),
+            (sites::SITE_COPY_BEFORE, WAIT_COPY_BEFORE),
+            (sites::SITE_COPY_BETWEEN, WAIT_COPY_BETWEEN),
+            (sites::SITE_COPY_AFTER, WAIT_COPY_AFTER),
+            (sites::SITE_DUMP, WAIT_DUMP),
+        ];
+        for (site, cause) in table {
+            BY.with(|c| c.set(0));
+            by(site);
+            assert_eq!(BY.with(|c| c.get()), cause + 1, "site {site}");
+        }
+        for site in [0usize, 1, 14, 21, 23, 25, 100, usize::MAX] {
+            BY.with(|c| c.set(0));
+            by(site);
+            assert_eq!(BY.with(|c| c.get()), BARRIER_OTHER + 1, "site {site}");
+        }
+        BY.with(|c| c.set(0));
+    }
+
+    #[test]
+    fn submitted_counts_lists_by_what_they_recorded() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, b, c) = (addr(13), addr(14), addr(15));
+        for l in [a, b, c] {
+            forget(l);
+        }
+        // a: nothing counted recorded; b: two draws and a dispatch; c: untouched.
+        suspend(a, QUERY);
+        draw(b);
+        draw(b);
+        end(b, DISPATCH);
+        submitted(0x1000, 0, [a, b, c].map(|l| l as usize).into_iter());
+        {
+            let all = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = all
+                .iter()
+                .find(|(k, _)| *k == (0x1000, 0))
+                .expect("queue 0x1000 kind 0");
+            // submissions, lists, nothing recorded, no draw or dispatch, draws, dispatches
+            assert_eq!(entry.1, [1, 3, 1, 1, 2, 1]);
+        }
+        // Same queue and kind accumulate; another kind adds an entry of its own.
+        submitted(0x1000, 0, [c as usize].into_iter());
+        submitted(0x2000, 3, [c as usize].into_iter());
+        submitted(0x2000, u32::MAX, [b as usize].into_iter());
+        {
+            let all = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+            let get = |k: (usize, u32)| all.iter().find(|(key, _)| *key == k).map(|(_, v)| *v);
+            assert_eq!(get((0x1000, 0)), Some([2, 4, 2, 1, 2, 1]));
+            assert_eq!(get((0x2000, 3)), Some([1, 1, 1, 0, 0, 0]));
+            assert_eq!(get((0x2000, u32::MAX)), Some([1, 1, 0, 0, 2, 1]));
+            assert_eq!(all.len(), 3);
+        }
+        SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        for l in [a, b, c] {
+            forget(l);
+        }
+    }
+
+    #[test]
+    fn no_op_reads_only_sync_before_and_never_a_texture_group() {
+        let group = |barrier: &D3D12_GLOBAL_BARRIER, n: u32| D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: n,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pGlobalBarriers: barrier,
+            },
+        };
+        unsafe {
+            assert!(no_op(0, std::ptr::null()));
+            assert!(no_op(1, std::ptr::null()));
+
+            // An empty group waits on nothing, whatever its type says.
+            let mut gb = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_DRAW,
+                ..Default::default()
+            };
+            let g = group(&gb, 0);
+            assert!(no_op(1, &g));
+            // Global: only SyncBefore matters.
+            gb.SyncBefore = D3D12_BARRIER_SYNC_NONE;
+            let g = group(&gb, 1);
+            assert!(no_op(1, &g));
+            gb.SyncBefore = D3D12_BARRIER_SYNC_ALL;
+            let g = group(&gb, 1);
+            assert!(!no_op(1, &g));
+            gb.SyncBefore = D3D12_BARRIER_SYNC_DRAW;
+            let g = group(&gb, 1);
+            assert!(!no_op(1, &g));
+
+            // Buffer: the same rule.
+            let mut bb = D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_NONE,
+                ..Default::default()
+            };
+            let g = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: &bb,
+                },
+            };
+            assert!(no_op(1, &g));
+            bb.SyncBefore = D3D12_BARRIER_SYNC_DRAW;
+            let g = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: &bb,
+                },
+            };
+            assert!(!no_op(1, &g));
+
+            // A texture group is never a no-op, even empty.
+            let g = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: 0,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pTextureBarriers: std::ptr::null(),
+                },
+            };
+            assert!(!no_op(1, &g));
+
+            // Any other type is read as having no waits.
+            let g = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE(99),
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: std::ptr::null(),
+                },
+            };
+            assert!(no_op(1, &g));
+
+            // Two groups: one waiting global group is enough to make it not a no-op.
+            let quiet = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_NONE,
+                ..Default::default()
+            };
+            let waiting = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_DRAW,
+                ..Default::default()
+            };
+            let qg = group(&quiet, 1);
+            let wg = group(&waiting, 1);
+            let groups = [qg, wg];
+            assert!(!no_op(2, groups.as_ptr()));
+            let groups = [qg, qg];
+            assert!(no_op(2, groups.as_ptr()));
+        }
+    }
+    #[test]
+    fn report_drains_the_counters_and_survives_no_frames() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let l = addr(16);
+        forget(l);
+        draw(l);
+        suspend(l, COPY_BUFFER);
+        draw(l);
+        end(l, TARGETS);
+        submitted(0x3000, 0, [l as usize].into_iter());
+
+        report(2.0);
+        assert_eq!(DRAWS.load(Relaxed), 0);
+        assert_eq!(OPENED.load(Relaxed), 0);
+        assert_eq!(RESUMED.load(Relaxed), 0);
+        assert_eq!(by_draws(), [0; 5]);
+        for cause in 0..CAUSES {
+            assert_eq!(ENDED[cause].load(Relaxed), 0, "ended {cause}");
+            assert_eq!(IDLE[cause].load(Relaxed), 0, "idle {cause}");
+        }
+        for kind in 0..SUSPENSIONS {
+            assert_eq!(SUSPENDED[kind].load(Relaxed), 0, "suspended {kind}");
+        }
+        assert!(
+            SUBMITTED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+        // With nothing counted (and no frames to divide by) it still finishes and drains again.
+        report(1.0);
+        assert_eq!(DRAWS.load(Relaxed), 0);
+        forget(l);
+    }
+}
