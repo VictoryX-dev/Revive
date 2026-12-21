@@ -1577,3 +1577,431 @@ fn log_threads(frames: f64) {
         100.0 * fence[6] as f64 / fence[4].max(1) as f64,
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Serialises the tests that read or reset this module's statics.
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    fn clear_counters() {
+        for c in &COUNT {
+            c.store(0, Relaxed);
+        }
+    }
+
+    fn clear_big() {
+        for (place, bytes) in BIG_AT.iter().zip(&BIG_BYTES) {
+            place.store(0, Relaxed);
+            bytes.store(0, Relaxed);
+        }
+    }
+
+    fn clear_fences() {
+        FENCE_ASKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        for f in &FENCE_STATS {
+            f.store(0, Relaxed);
+        }
+        FENCE_ASKERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *FENCE_LAST_SET.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
+        OWN_THREAD.with(|o| o.set(false));
+    }
+
+    #[test]
+    fn command_key_keeps_the_pipeline_and_two_words() {
+        assert_eq!(
+            command_key("dispatch 12x16 [compute main] bind x"),
+            "dispatch [compute main]"
+        );
+        assert_eq!(
+            command_key("draw [mesh a, pixel b] bind"),
+            "draw [mesh a, pixel b]"
+        );
+        assert_eq!(command_key("barrier 12 extra words"), "barrier 12");
+        assert_eq!(command_key("barrier"), "barrier");
+        assert_eq!(command_key(""), "");
+        // The bracket pair must be complete and in order; otherwise the first
+        // two words stand.
+        assert_eq!(command_key("dispatch [compute main"), "dispatch [compute");
+        assert_eq!(command_key("a ] b [ c"), "a ]");
+        assert_eq!(command_key("dispatch [] x"), "dispatch []");
+        // The pipeline is looked for in the part before the first ` | `.
+        assert_eq!(
+            command_key("dispatch 12x16 | [compute main]"),
+            "dispatch 12x16"
+        );
+        assert_eq!(command_key("copy [a] | [b]"), "copy [a]");
+    }
+
+    #[test]
+    fn block_class_bounds() {
+        assert_eq!(block_class(0), 0);
+        assert_eq!(block_class(0xFFF), 0);
+        assert_eq!(block_class(0x1000), 1);
+        assert_eq!(block_class(0xFFFF), 1);
+        assert_eq!(block_class(0x1_0000), 2);
+        assert_eq!(block_class(0xF_FFFF), 2);
+        assert_eq!(block_class(0x10_0000), 3);
+        assert_eq!(block_class(usize::MAX), 3);
+    }
+
+    #[test]
+    fn counters_add_and_count() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_counters();
+        add(C::Submissions, 3);
+        add(C::Submissions, 4);
+        add(C::Copies, 2);
+        assert_eq!(count(C::Submissions), 7);
+        assert_eq!(count(C::Copies), 2);
+        assert_eq!(count(C::Skipped), 0);
+        clear_counters();
+    }
+
+    #[test]
+    fn where_wanted_matches_keys_and_notes_last_text() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        WHERE_WANTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *WHERE_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        assert_eq!(where_wanted("dispatch 1 [compute main]"), None);
+
+        WHERE_WANTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend([
+                "dispatch [compute main]".to_owned(),
+                "draw [mesh a]".to_owned(),
+            ]);
+        assert_eq!(
+            where_wanted("dispatch 99 [compute main] binds x"),
+            Some("dispatch [compute main]".to_owned())
+        );
+        assert_eq!(
+            where_wanted("draw 1 [mesh a]"),
+            Some("draw [mesh a]".to_owned())
+        );
+        assert_eq!(where_wanted("dispatch 1 [compute other]"), None);
+        assert_eq!(where_wanted("barrier 5"), None);
+
+        where_note("dispatch [compute main]".into(), "t1".into());
+        where_note("dispatch [compute main]".into(), "t2".into());
+        {
+            let seen = WHERE_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let map = seen.as_ref().expect("seen map");
+            assert_eq!(map.len(), 1);
+            assert_eq!(
+                map.get("dispatch [compute main]"),
+                Some(&("t2".to_owned(), 2u64))
+            );
+        }
+        WHERE_WANTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *WHERE_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    #[test]
+    fn card_waited_buckets_and_longest() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_counters();
+        *WAITS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LONGEST.lock().unwrap_or_else(|e| e.into_inner()) = (0, String::new());
+
+        let mut calls = 0u32;
+        let mut wait = |us: u64, what: &str| {
+            calls += 1;
+            card_waited(us, || what.to_owned());
+        };
+        wait(0, "a");
+        wait(1_999, "a");
+        wait(2_000, "b");
+        wait(7_999, "b");
+        wait(8_000, "c");
+        wait(31_999, "c");
+        wait(32_000, "d");
+        wait(100_000, "e");
+        wait(100_000, "f"); // equal to the longest: does not replace it
+        assert_eq!(calls, 9);
+
+        assert_eq!(count(C::CardUnder2), 2);
+        assert_eq!(count(C::CardUnder2Us), 1_999);
+        assert_eq!(count(C::Card2To8), 2);
+        assert_eq!(count(C::Card2To8Us), 9_999);
+        assert_eq!(count(C::Card8To32), 2);
+        assert_eq!(count(C::Card8To32Us), 39_999);
+        assert_eq!(count(C::CardOver32), 3);
+        assert_eq!(count(C::CardOver32Us), 232_000);
+
+        {
+            let by = WAITS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
+            let map = by.as_ref().expect("waits map");
+            assert_eq!(map.get("a"), Some(&(2u64, 1_999u64)));
+            assert_eq!(map.get("b"), Some(&(2u64, 9_999u64)));
+            assert_eq!(map.get("c"), Some(&(2u64, 39_999u64)));
+            assert_eq!(map.get("d"), Some(&(1u64, 32_000u64)));
+            assert_eq!(map.get("e"), Some(&(1u64, 100_000u64)));
+            assert_eq!(map.get("f"), Some(&(1u64, 100_000u64)));
+        }
+        assert_eq!(
+            LONGEST.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            (100_000, "e".to_owned())
+        );
+        clear_counters();
+        *WAITS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LONGEST.lock().unwrap_or_else(|e| e.into_inner()) = (0, String::new());
+    }
+
+    #[test]
+    fn command_took_buckets_by_memory_placements() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *MEM_TIMED.lock().unwrap_or_else(|e| e.into_inner()) = [(0, 0); 4 + MEM_WORDS.len()];
+        *COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        command_took("dispatch 12x16 [compute main] bind {mem pcw,card}", 1.5);
+        command_took("draw [mesh a] {mem up,mapped}", 0.25);
+        command_took("dispatch 4x4 [compute main] {mem pcb,dir-pc}", 2.5);
+        command_took("barrier 5 x", 2.0);
+
+        let by = MEM_TIMED.lock().unwrap_or_else(|e| e.into_inner());
+        // 0: pc (pcw), 1: not pc, 2: any PC word, 3: no PC word, then each MEM_WORDS.
+        let expected: [(u64, u64); 4 + 9] = [
+            (2, 4_000), // pc (pcw, pcb)
+            (1, 250),   // not pc (up, mapped)
+            (2, 4_000), // any pc word (pcw; pcb, dir-pc)
+            (1, 250),   // no pc word (up, mapped)
+            (1, 1_500), // pcw
+            (1, 2_500), // pcb
+            (1, 250),   // mapped
+            (1, 1_500), // card
+            (1, 250),   // up
+            (1, 2_500), // dir-pc
+            (0, 0),     // dir-card
+            (0, 0),     // faults-pc
+            (0, 0),     // strides-pc
+        ];
+        // Note pcb is a PC word too: commands reading it count as pc and any-pc.
+        assert_eq!(*by, expected);
+        drop(by);
+
+        let by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let map = by.as_ref().expect("commands map");
+        assert_eq!(
+            map.get("dispatch [compute main]"),
+            Some(&(2u64, 4_000u64, 2_500u64))
+        );
+        assert_eq!(map.get("draw [mesh a]"), Some(&(1u64, 250u64, 250u64)));
+        assert_eq!(map.get("barrier 5"), Some(&(1u64, 2_000u64, 2_000u64)));
+        drop(by);
+        *MEM_TIMED.lock().unwrap_or_else(|e| e.into_inner()) = [(0, 0); 4 + MEM_WORDS.len()];
+        *COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    #[test]
+    fn own_and_big_track_blocks_by_class() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for o in &OWN {
+            o.store(0, Relaxed);
+        }
+        clear_big();
+        assert_eq!(big_blocks(), "none");
+
+        own(100, true);
+        own(0x1000, true);
+        own(0x1_0000, true);
+        own(0x10_0000, true);
+        let now = |i: usize| OWN[i].load(Relaxed);
+        assert_eq!(now(0), 100);
+        assert_eq!(now(1), 0x1000);
+        assert_eq!(now(2), 0x1_0000);
+        assert_eq!(now(3), 0x10_0000);
+        assert_eq!((now(4), now(5), now(6), now(7)), (1, 1, 1, 1));
+        own(100, false);
+        assert_eq!((now(0), now(4)), (0, 0));
+        for o in &OWN {
+            o.store(0, Relaxed);
+        }
+
+        let (a, b, c, d) = (
+            0x1000usize as *mut u8,
+            0x2000usize as *mut u8,
+            0x3000usize as *mut u8,
+            0x4000usize as *mut u8,
+        );
+        big(a, BIG - 1, true); // below the threshold: ignored
+        assert_eq!(big_blocks(), "none");
+        big(a, 64 << 20, true);
+        big(b, 33 << 20, true);
+        big(c, 40 << 20, true);
+        assert_eq!(big_blocks(), "64.00, 40.00, 33.00");
+        // A second make at the same address takes another slot.
+        big(a, 64 << 20, true);
+        assert_eq!(big_blocks(), "64.00, 64.00, 40.00, 33.00");
+        big(b, 33 << 20, false);
+        assert_eq!(big_blocks(), "64.00, 64.00, 40.00");
+        big(d, 40 << 20, false); // not recorded: nothing changes
+        assert_eq!(big_blocks(), "64.00, 64.00, 40.00");
+        clear_big();
+        assert_eq!(big_blocks(), "none");
+    }
+
+    #[test]
+    fn range_whole_compared_record_their_maps() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_counters();
+        *RANGES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *WHOLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *COMPARED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        range(0x1000, 64, 10, 2);
+        range(0x1000, 64, 10, 7);
+        range(0x2000, 32, 5, 1);
+        {
+            let map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+            let map = map.as_ref().expect("ranges map");
+            assert_eq!(map.len(), 2);
+            // The first kind sticks; counts, bytes and time add up.
+            assert_eq!(map.get(&(0x1000, 64)), Some(&(2u64, 128u64, 20u64, 2u32)));
+            assert_eq!(map.get(&(0x2000, 32)), Some(&(1u64, 32u64, 5u64, 1u32)));
+        }
+
+        whole(0x3000, 128, 7);
+        whole(0x3000, 128, 7);
+        {
+            let map = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+            let map = map.as_ref().expect("whole map");
+            assert_eq!(map.len(), 1);
+            assert_eq!(map.get(&(0x3000, 128)), Some(&(2u64, 14u64)));
+        }
+        assert_eq!(count(C::WholeUs), 14);
+
+        compared(0x4000, 256, 100);
+        compared(0x4000, 256, 28);
+        {
+            let map = COMPARED.lock().unwrap_or_else(|e| e.into_inner());
+            let map = map.as_ref().expect("compared map");
+            assert_eq!(map.len(), 1);
+            assert_eq!(map.get(&(0x4000, 256)), Some(&(2u64, 128u64)));
+        }
+        clear_counters();
+        *RANGES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *WHOLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *COMPARED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    #[test]
+    fn fence_asked_and_set_update_stats_and_askers() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_fences();
+
+        // Setting an event nobody asked for records nothing.
+        fence_set(1);
+        assert!(FENCE_STATS.iter().all(|f| f.load(Relaxed) == 0));
+        assert!(
+            FENCE_ASKERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+
+        // A second ask for the same event replaces the first.
+        fence_asked(7);
+        fence_asked(7);
+        {
+            let asks = FENCE_ASKS.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(asks.len(), 1);
+            assert_eq!(asks[0].0, 7);
+            assert_eq!(asks[0].2, thread_id());
+        }
+        fence_set(7);
+        assert_eq!(FENCE_STATS[0].load(Relaxed), 1);
+        assert_eq!(FENCE_STATS[3].load(Relaxed), 0);
+        {
+            let asks = FENCE_ASKS.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(asks.is_empty());
+        }
+        {
+            let askers = FENCE_ASKERS.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(askers.len(), 1);
+            assert_eq!(askers[0].0, thread_id());
+            assert_eq!(askers[0].1, 1);
+            assert_eq!(askers[0].2, FENCE_STATS[1].load(Relaxed));
+        }
+        {
+            let last = FENCE_LAST_SET.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(last.0 > 0);
+            assert_eq!(last.1, thread_id());
+        }
+
+        // A thread of ours setting an event lands the "behind flights" count.
+        own_thread();
+        fence_asked(9);
+        fence_set(9);
+        assert_eq!(FENCE_STATS[0].load(Relaxed), 2);
+        assert_eq!(FENCE_STATS[3].load(Relaxed), 1);
+        {
+            let askers = FENCE_ASKERS.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(askers.len(), 1);
+            assert_eq!((askers[0].0, askers[0].1), (thread_id(), 2));
+        }
+
+        // An ask recorded by another thread adds its own row.
+        FENCE_ASKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((11, 0, 4242));
+        fence_set(11);
+        assert_eq!(FENCE_STATS[0].load(Relaxed), 3);
+        {
+            let askers = FENCE_ASKERS.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(askers.len(), 2);
+            let other = askers.iter().find(|a| a.0 == 4242).expect("other asker");
+            assert_eq!(other.1, 1);
+            assert!(other.2 > 0);
+        }
+        clear_fences();
+    }
+
+    #[test]
+    fn first_call_after_present_counts_only_after_present() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_fences();
+        PRESENTED_AT.store(1_000, Relaxed);
+
+        // Set after the present and before the call, by the calling thread.
+        *FENCE_LAST_SET.lock().unwrap_or_else(|e| e.into_inner()) = (1_500, thread_id());
+        first_call_after_present(1_600);
+        assert_eq!(FENCE_STATS[4].load(Relaxed), 1);
+        assert_eq!(FENCE_STATS[5].load(Relaxed), 100);
+        assert_eq!(FENCE_STATS[6].load(Relaxed), 1);
+
+        // Set before the present: not counted.
+        PRESENTED_AT.store(2_000, Relaxed);
+        *FENCE_LAST_SET.lock().unwrap_or_else(|e| e.into_inner()) = (1_500, 999);
+        first_call_after_present(3_000);
+        assert_eq!(FENCE_STATS[4].load(Relaxed), 1);
+        assert_eq!(FENCE_STATS[5].load(Relaxed), 100);
+        assert_eq!(FENCE_STATS[6].load(Relaxed), 1);
+
+        // Set after the call began: not counted.
+        PRESENTED_AT.store(0, Relaxed);
+        *FENCE_LAST_SET.lock().unwrap_or_else(|e| e.into_inner()) = (500, 999);
+        first_call_after_present(400);
+        assert_eq!(FENCE_STATS[4].load(Relaxed), 1);
+
+        // Set in range by another thread: counted, not on the asking thread.
+        first_call_after_present(600);
+        assert_eq!(FENCE_STATS[4].load(Relaxed), 2);
+        assert_eq!(FENCE_STATS[5].load(Relaxed), 200);
+        assert_eq!(FENCE_STATS[6].load(Relaxed), 1);
+        clear_fences();
+        PRESENTED_AT.store(0, Relaxed);
+    }
+}
