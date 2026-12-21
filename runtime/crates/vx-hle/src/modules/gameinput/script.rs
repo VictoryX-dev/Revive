@@ -170,7 +170,10 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
 
 #[cfg(test)]
 mod parse_tests {
-    use super::{What, When, X, parse};
+    use super::{
+        A, B, LEFT_SHOULDER, LEFT_STICK, MENU, PRESS, RIGHT_SHOULDER, Step, What, When, X, Y,
+        button, button_name, level, parse, side, side_name, what, when,
+    };
     use std::time::Duration;
 
     /// PowerShell 5's `-Encoding UTF8` and Notepad's "UTF-8 with BOM" start the file
@@ -184,6 +187,176 @@ mod parse_tests {
         assert_eq!(steps[1].when, When::Frame(10));
         // A bad line is still named by its number.
         assert_eq!(parse("\u{FEFF}1s press X\nnope\n").unwrap_err().0, 2);
+    }
+
+    #[test]
+    fn times_and_frames_parse_and_report_what_is_wrong() {
+        assert_eq!(when("0s"), Ok(When::Seconds(Duration::ZERO)));
+        assert_eq!(when("1s"), Ok(When::Seconds(Duration::from_secs(1))));
+        assert_eq!(when("0.25s"), Ok(When::Seconds(Duration::from_millis(250))));
+        assert_eq!(when("f0"), Ok(When::Frame(0)));
+        assert_eq!(when("f10"), Ok(When::Frame(10)));
+        assert_eq!(when("fs"), Err("bad frame `fs`".to_owned()));
+        assert_eq!(when("f-1"), Err("bad frame `f-1`".to_owned()));
+        assert_eq!(when("-1s"), Err("bad time `-1s`".to_owned()));
+        assert_eq!(when("s"), Err("bad time `s`".to_owned()));
+        assert_eq!(when("NaNs"), Err("bad time `NaNs`".to_owned()));
+        assert_eq!(when("infs"), Err("bad time `infs`".to_owned()));
+        assert_eq!(when("1e300s"), Err("bad time `1e300s`".to_owned()));
+        assert_eq!(
+            when("1"),
+            Err("`1` is no time (`<seconds>s` or `f<frame>`)".to_owned())
+        );
+        assert_eq!(
+            when("1m"),
+            Err("`1m` is no time (`<seconds>s` or `f<frame>`)".to_owned())
+        );
+    }
+
+    #[test]
+    fn buttons_sides_and_levels_are_case_insensitive_and_bounded() {
+        assert_eq!(button("a"), Ok(A));
+        assert_eq!(button("A"), Ok(A));
+        assert_eq!(button("Left_Shoulder"), Ok(LEFT_SHOULDER));
+        assert_eq!(button("menu"), Ok(MENU));
+        assert_eq!(button("Q"), Err("unknown button `Q`".to_owned()));
+        assert_eq!(side("l"), Ok(0));
+        assert_eq!(side("L"), Ok(0));
+        assert_eq!(side("r"), Ok(1));
+        assert_eq!(side("R"), Ok(1));
+        assert_eq!(side("x"), Err("`x` is neither l nor r".to_owned()));
+        assert_eq!(level("-1", -1.0), Ok(-1.0));
+        assert_eq!(level("1", -1.0), Ok(1.0));
+        assert_eq!(level("0.5", 0.0), Ok(0.5));
+        assert_eq!(level("0", 0.0), Ok(0.0));
+        assert_eq!(
+            level("-0.01", 0.0),
+            Err("`-0.01` is not a number from 0 to 1".to_owned())
+        );
+        assert_eq!(
+            level("1.01", -1.0),
+            Err("`1.01` is not a number from -1 to 1".to_owned())
+        );
+        assert_eq!(
+            level("x", -1.0),
+            Err("`x` is not a number from -1 to 1".to_owned())
+        );
+        assert_eq!(
+            level("NaN", -1.0),
+            Err("`NaN` is not a number from -1 to 1".to_owned())
+        );
+    }
+
+    #[test]
+    fn what_parses_every_step_form_and_refuses_the_rest() {
+        assert_eq!(what(&["press", "A"]), Ok(What::Press(A, PRESS)));
+        assert_eq!(
+            what(&["press", "b", "200"]),
+            Ok(What::Press(B, Duration::from_millis(200)))
+        );
+        assert_eq!(what(&["down", "X"]), Ok(What::Down(X)));
+        assert_eq!(what(&["up", "X"]), Ok(What::Up(X)));
+        assert_eq!(
+            what(&["stick", "l", "0.5", "-1"]),
+            Ok(What::Stick(0, 0.5, -1.0))
+        );
+        assert_eq!(
+            what(&["stick", "R", "0", "0"]),
+            Ok(What::Stick(1, 0.0, 0.0))
+        );
+        assert_eq!(what(&["trigger", "l", "1"]), Ok(What::Trigger(0, 1.0)));
+        assert_eq!(what(&["trigger", "r", "0"]), Ok(What::Trigger(1, 0.0)));
+        assert_eq!(
+            what(&["press", "A", "0"]),
+            Err("`0` is no hold in milliseconds".to_owned())
+        );
+        assert_eq!(
+            what(&["press", "A", "x"]),
+            Err("`x` is no hold in milliseconds".to_owned())
+        );
+        assert_eq!(what(&["press", "Q"]), Err("unknown button `Q`".to_owned()));
+        let not_a_step = "not a step (press, down, up, stick, trigger)".to_owned();
+        assert_eq!(what(&["press"]), Err(not_a_step.clone()));
+        assert_eq!(what(&["press", "A", "1", "2"]), Err(not_a_step.clone()));
+        assert_eq!(what(&["jump", "A"]), Err(not_a_step.clone()));
+        assert_eq!(what(&["stick", "l", "0.5"]), Err(not_a_step.clone()));
+        assert_eq!(what(&["trigger", "l"]), Err(not_a_step));
+    }
+
+    #[test]
+    fn parse_skips_comments_and_names_the_bad_line() {
+        let steps = parse("# head\n\n1s press A # note\n   \nf2 stick r 0.5 0.5\n").unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(
+            steps[0],
+            Step {
+                when: When::Seconds(Duration::from_secs(1)),
+                what: What::Press(A, PRESS),
+            }
+        );
+        assert_eq!(
+            steps[1],
+            Step {
+                when: When::Frame(2),
+                what: What::Stick(1, 0.5, 0.5)
+            }
+        );
+        assert!(parse("").unwrap().is_empty());
+        assert!(parse("# only a comment\n\n").unwrap().is_empty());
+        assert!(parse("#\n").unwrap().is_empty());
+        assert_eq!(
+            parse("1s press A\n2s jump A\n"),
+            Err((2, "not a step (press, down, up, stick, trigger)".to_owned()))
+        );
+        assert_eq!(
+            parse("nope press A\n"),
+            Err((
+                1,
+                "`nope` is no time (`<seconds>s` or `f<frame>`)".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse("1s press A\n2s press Q\n"),
+            Err((2, "unknown button `Q`".to_owned()))
+        );
+        // A bad time is reported before a bad step on the same line.
+        assert_eq!(
+            parse("x jump A\n"),
+            Err((1, "`x` is no time (`<seconds>s` or `f<frame>`)".to_owned()))
+        );
+        // A comment after a bare time leaves no step.
+        assert_eq!(
+            parse("1s # just a time\n"),
+            Err((1, "not a step (press, down, up, stick, trigger)".to_owned()))
+        );
+    }
+
+    #[test]
+    fn steps_display_back_as_the_script_spells_them() {
+        assert_eq!(
+            What::Press(X, Duration::from_millis(150)).to_string(),
+            "press X 150 ms"
+        );
+        assert_eq!(
+            What::Press(A, Duration::from_millis(1000)).to_string(),
+            "press A 1000 ms"
+        );
+        assert_eq!(
+            What::Down(RIGHT_SHOULDER).to_string(),
+            "down RIGHT_SHOULDER"
+        );
+        assert_eq!(What::Up(LEFT_STICK).to_string(), "up LEFT_STICK");
+        assert_eq!(What::Stick(0, 0.5, -1.0).to_string(), "stick l 0.5 -1");
+        assert_eq!(What::Stick(1, 0.25, 0.75).to_string(), "stick r 0.25 0.75");
+        assert_eq!(What::Trigger(0, 1.0).to_string(), "trigger l 1");
+        assert_eq!(What::Trigger(1, 0.5).to_string(), "trigger r 0.5");
+        assert_eq!(What::Down(0x4000).to_string(), "down ?");
+        assert_eq!(What::Press(0x4000, PRESS).to_string(), "press ? 150 ms");
+        assert_eq!(button_name(MENU), "MENU");
+        assert_eq!(button_name(0), "?");
+        assert_eq!(side_name(0), "l");
+        assert_eq!(side_name(1), "r");
+        assert_eq!(side_name(2), "r");
     }
 }
 
@@ -415,5 +588,95 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         s.advance();
         assert_eq!(s.buttons & B, B);
+    }
+
+    #[test]
+    fn over_lays_the_script_state_on_the_host_pad() {
+        let mut s = scripted("0s down A\n0s stick l 0.5 -0.25\n0s trigger r 0.8\n");
+        s.advance();
+        let host = PadState {
+            buttons: B,
+            left_trigger: 0.1,
+            right_trigger: 0.2,
+            left_x: 0.9,
+            left_y: 0.9,
+            right_x: 0.3,
+            right_y: 0.4,
+        };
+        let merged = s.over(host);
+        assert_eq!(merged.buttons, A | B);
+        assert_eq!((merged.left_x, merged.left_y), (0.5, -0.25));
+        assert_eq!((merged.right_x, merged.right_y), (0.3, 0.4));
+        assert_eq!(merged.left_trigger, 0.1);
+        assert_eq!(merged.right_trigger, 0.8);
+
+        // `0 0` and `0` hand a stick and a trigger back to the host.
+        let mut s =
+            scripted("0s stick l 0.5 0.5\n0s stick l 0 0\n0s trigger r 1\n0s trigger r 0\n");
+        s.advance();
+        assert_eq!(s.over(host), host);
+    }
+
+    #[test]
+    fn only_slot_zero_carries_the_script_and_an_empty_host_pad_still_answers() {
+        let mut s = scripted("0s down A\n9999s down B\n");
+        assert_eq!(s.pad(1), None);
+        assert_eq!(
+            s.pending.len(),
+            2,
+            "another slot does not advance the script"
+        );
+        let zero = s.pad(0).expect("slot 0 is always connected");
+        assert_eq!(
+            zero,
+            PadState {
+                buttons: A,
+                ..PadState::default()
+            }
+        );
+        assert_eq!(s.pending.len(), 1);
+        assert!(s.keys().is_empty());
+        let _ = s.rumbler();
+    }
+
+    #[test]
+    fn due_steps_apply_in_file_order_and_undue_ones_wait() {
+        let mut s = scripted("0s down A\n0s up A\n0s down B\n9999s down X\n");
+        s.advance();
+        assert_eq!(s.buttons, B);
+        assert_eq!(s.pending.len(), 1);
+        assert_eq!(s.pending[0].what, What::Down(X));
+
+        // Frames: f0 is due at once, a frame far ahead waits.
+        let mut s = scripted("f0 down Y\nf999999999 down X\n");
+        s.advance();
+        assert_eq!(s.buttons, Y);
+        assert_eq!(s.pending.len(), 1);
+
+        // A press releases when its hold is over.
+        let mut s = scripted("0s press A 1\n");
+        s.advance();
+        assert_eq!(s.buttons, A);
+        std::thread::sleep(Duration::from_millis(20));
+        s.advance();
+        assert_eq!(s.buttons, 0);
+
+        // `up` clears the button and drops the release a press left pending.
+        let mut s = scripted("0s press A 5\n0s up A\n");
+        s.advance();
+        std::thread::sleep(Duration::from_millis(20));
+        s.advance();
+        assert_eq!(s.buttons, 0);
+        assert!(s.releases.is_empty());
+
+        // Sticks and triggers set and clear.
+        let mut s = scripted("0s stick l 0.5 -0.5\n0s trigger r 1\n");
+        s.advance();
+        assert_eq!(s.sticks[0], Some((0.5, -0.5)));
+        assert_eq!(s.triggers[1], Some(1.0));
+        let mut s = scripted("0s stick l 0 0\n0s trigger r 0\n");
+        s.advance();
+        assert_eq!(s.sticks[0], None);
+        assert_eq!(s.triggers[1], None);
     }
 }
