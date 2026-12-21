@@ -70,6 +70,9 @@ const SMALL_CARD: u64 = 10 << 30;
 /// 64 KiB and `POOL_CHUNK` 1 MiB), keeping them out of the 128 MiB general
 /// buffer heaps (LarpCity PR #5692).
 const FIXED_TILE_HEAP: u64 = 4 << 20;
+/// Size of a card heap dedicated to ray-tracing BLAS slabs (`2 MiB` / `4 MiB`),
+/// preventing car-spawning bursts from pinning 128 MiB general buffer heaps.
+const RT_SLAB_HEAP: u64 = 16 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -112,6 +115,7 @@ fn heap_size_of_with(kind: Kind, card_size: impl FnOnce() -> u64, geometry: impl
             let (chunk, tight) = geometry();
             geometry_heap_size(chunk, tight)
         }
+        Kind::CardRtSlabs => RT_SLAB_HEAP,
         Kind::Card => card_size(),
         Kind::Upload | Kind::ReadBack | Kind::Shared => HEAP,
     }
@@ -156,17 +160,22 @@ pub(crate) enum Kind {
     /// Card memory for [`Tiles`] of streamed geometry's chunks
     /// (`crate::pieces`), in heaps of a few chunks of their own (`vodka-rdna 802c39c0`).
     CardGeometryTiles = 5,
+    /// Card memory for ray-tracing BLAS slab buffers (`crate::rt`), segregated
+    /// in [`RT_SLAB_HEAP`] heaps so short-lived vehicle/prop BLASes never pin
+    /// 128 MiB general frame heaps.
+    CardRtSlabs = 6,
 }
 
 /// How many [`Kind`]s there are.
-const KINDS: usize = 6;
+const KINDS: usize = 7;
 /// The kinds whose heaps live in the card's own memory.
-const CARD_KINDS: [Kind; 3] = [Kind::Card, Kind::CardTilesFixed, Kind::CardGeometryTiles];
+const CARD_KINDS: [Kind; 4] = [Kind::Card, Kind::CardTilesFixed, Kind::CardGeometryTiles, Kind::CardRtSlabs];
 
 fn is_card_kind(kind: usize) -> bool {
     kind == Kind::Card as usize
         || kind == Kind::CardTilesFixed as usize
         || kind == Kind::CardGeometryTiles as usize
+        || kind == Kind::CardRtSlabs as usize
 }
 
 impl Kind {
@@ -252,6 +261,7 @@ unsafe impl Send for Pool {}
 /// each pool locks independently so upload or tile churn never blocks general
 /// card-heap placement.
 static POOLS: [Mutex<Pool>; KINDS] = [
+    Mutex::new(Pool { heaps: Vec::new(), refused: false }),
     Mutex::new(Pool { heaps: Vec::new(), refused: false }),
     Mutex::new(Pool { heaps: Vec::new(), refused: false }),
     Mutex::new(Pool { heaps: Vec::new(), refused: false }),
@@ -480,7 +490,7 @@ fn take_aligned(device: &ID3D12Device, kind: Kind, len: u64, align: u64) -> Opti
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
-            Kind::Card | Kind::CardTilesFixed | Kind::CardGeometryTiles => {
+            Kind::Card | Kind::CardTilesFixed | Kind::CardGeometryTiles | Kind::CardRtSlabs => {
                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
             }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -508,11 +518,16 @@ fn take_aligned(device: &ID3D12Device, kind: Kind, len: u64, align: u64) -> Opti
     };
     crate::made::at("heap of placed buffers", size);
     crate::hostmem::heap_of_pieces(kind.place(), size);
-    crate::residency::set_heap(
-        device,
-        &heap,
-        if is_card_kind(kind as usize) { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
-    );
+    // Keep sparse tile heaps at WDDM default NORMAL so hot render targets and
+    // general card heaps are never paged out before cold tiles (VODKA #4997).
+    match kind {
+        Kind::Card => crate::residency::set_heap(device, &heap, crate::residency::Priority::Critical),
+        Kind::CardRtSlabs => crate::residency::set_heap(device, &heap, crate::residency::Priority::Elevated),
+        Kind::CardTilesFixed | Kind::CardGeometryTiles => {}
+        Kind::Upload | Kind::ReadBack | Kind::Shared => {
+            crate::residency::set_heap(device, &heap, crate::residency::Priority::Low);
+        }
+    }
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
     if size > len {
@@ -983,9 +998,11 @@ mod uma_size_tests {
         assert_eq!(heap_size_of_with(Kind::CardTilesFixed, || HEAP, || (4 << 20, false)), FIXED_TILE_HEAP);
         assert_eq!(heap_size_of_with(Kind::CardGeometryTiles, || HEAP, || (2 << 20, true)), 8 << 20);
         assert_eq!(heap_size_of_with(Kind::CardGeometryTiles, || HEAP, || (4 << 20, false)), 32 << 20);
+        assert_eq!(heap_size_of_with(Kind::CardRtSlabs, || HEAP, || (4 << 20, false)), RT_SLAB_HEAP);
         assert_eq!(heap_size_of_with(Kind::Card, || SMALL_CARD_HEAP, || (2 << 20, true)), SMALL_CARD_HEAP);
         assert_eq!(heap_size_of_with(Kind::Card, || HEAP, || (4 << 20, false)), HEAP);
         assert_eq!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card);
         assert_eq!(Kind::CardGeometryTiles.place(), crate::hostmem::Place::Card);
+        assert_eq!(Kind::CardRtSlabs.place(), crate::hostmem::Place::Card);
     }
 }

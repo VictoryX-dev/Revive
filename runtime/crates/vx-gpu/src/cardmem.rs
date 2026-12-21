@@ -168,7 +168,7 @@ pub(crate) struct Sample {
 }
 
 pub(crate) const MOST_PRESSURE: u32 = 4;
-const CARD_OVER_MOST: u32 = 2;
+const CARD_OVER_MOST: u32 = 1;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
@@ -673,8 +673,9 @@ fn share_decision(
 }
 
 /// The budget under which tight-card heuristics (smaller tile heaps,
-/// `copyheaps` priority) apply.
-const SHARE_UNDER: u64 = 10 << 30;
+/// `copyheaps` priority) apply (12 GiB covers 12 GB cards like RX 9070 GRE;
+/// VODKA #4835).
+const SHARE_UNDER: u64 = 12 << 30;
 /// The budget under which the alias pool's host copies share memory by
 /// default (`<= 512 MiB` split heaps in `crate::poolheap` prevent WDDM spills
 /// on 12–16 GB cards while saving ~1 GiB VRAM; `vodka-rdna` PR #442).
@@ -972,22 +973,18 @@ mod tests {
             assert_eq!(p.step(over_target), None);
         }
         assert_eq!(p.step(over_target), Some(1));
-        for _ in 0..RAISE_FRAMES - 1 {
-            assert_eq!(p.step(over_target), None);
-        }
-        assert_eq!(p.step(over_target), Some(2));
-        // Over target caps at CARD_OVER_MOST (2) without over-budget or refusals.
+        // Over target caps at CARD_OVER_MOST (1) without over-budget or refusals (VODKA #4835).
         for _ in 0..RAISE_FRAMES * 2 {
             assert_eq!(p.step(over_target), None);
         }
         // Going over budget escalates up to MOST_PRESSURE (4).
         let mut escalated = Vec::new();
-        for _ in 0..RAISE_FRAMES * 3 {
+        for _ in 0..RAISE_FRAMES * 4 {
             if let Some(level) = p.step(over_budget) {
                 escalated.push(level);
             }
         }
-        assert_eq!(escalated, vec![3, 4]);
+        assert_eq!(escalated, vec![2, 3, 4]);
         // Calm unwinds one level after LOWER_FRAMES.
         for _ in 0..LOWER_FRAMES - 1 {
             assert_eq!(p.step(calm), None);

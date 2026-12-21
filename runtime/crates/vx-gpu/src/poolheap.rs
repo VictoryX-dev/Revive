@@ -318,13 +318,31 @@ impl Ended {
         let Replaced { placement, heaps, slots, looks, .. } = self.layout;
         // SAFETY: plain queries of live heaps.
         let bytes: u64 = heaps.iter().map(|heap| unsafe { heap.GetDesc() }.SizeInBytes).sum();
+        let demoted = if self.left > 0 && old_heaps_low() && !crate::host::on_wine() {
+            if let Some(host) = crate::host::host() {
+                for heap in &heaps {
+                    crate::residency::set_heap(&host.device, heap, crate::residency::Priority::Low);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         drop(heaps);
         tracing::info!(
             "alias pool: the title replaced its placement {placement}, {} MB shared: {slots} view slots let go of what they \
              showed there in {looks} look(s), {} resources are still placed in it: {}",
             bytes >> 20,
             self.left,
-            if self.left == 0 { "freed" } else { "not freed, they hold it; not looked at again" },
+            if self.left == 0 {
+                "freed"
+            } else if demoted {
+                "not freed, they hold it; demoted to low residency priority, not looked at again"
+            } else {
+                "not freed, they hold it; not looked at again"
+            },
         );
     }
 }
@@ -773,13 +791,50 @@ fn pack_with_room(
     }
 }
 
-/// Whether the alias pool should pack all resource kinds into one Tier-2 heap.
-/// On AMD RDNA GPUs we keep RT/DS targets, non-RT textures, and buffers in
-/// three separate typed heaps (Tier-1 separation) so hardware DCC/HTILE
-/// render-target metadata never aliases buffers or sampled textures.
+fn parse_tier1_split(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Opt-in rollback (`VICTORYX_ALIAS_TIER1_SPLIT=1`) restoring 3-heap Tier-1
+/// separation (`RT_DS`, `NON_RT_DS`, `BUFFERS`) instead of Tier-2 single-kind
+/// packing. Default `false` matches `vodka-rdna` (~800-1000 MiB lower alias
+/// pool VRAM on AMD RDNA with `<= 512 MiB` split heaps and `R11G11B10_FLOAT`
+/// kept apart).
+fn alias_tier1_split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_tier1_split(std::env::var("VICTORYX_ALIAS_TIER1_SPLIT").ok().as_deref());
+        if on {
+            tracing::info!("alias pool: 3-heap Tier-1 separation enabled (VICTORYX_ALIAS_TIER1_SPLIT=1)");
+        }
+        on
+    })
+}
+
+fn parse_old_heaps_low(raw: Option<&str>) -> bool {
+    parse_on_unless_zero(raw)
+}
+
+/// Demotes unfreed heaps from replaced alias-pool placements to WDDM
+/// `Priority::Low` so live render targets stay in VRAM (`Vilocity 8561a18f`).
+/// `VICTORYX_ALIAS_OLD_HEAPS_LOW=0` disables; always skipped under Wine.
+fn old_heaps_low() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_old_heaps_low(std::env::var("VICTORYX_ALIAS_OLD_HEAPS_LOW").ok().as_deref());
+        if !on {
+            tracing::info!("alias pool: old replaced heaps keep their residency priority (VICTORYX_ALIAS_OLD_HEAPS_LOW=0)");
+        }
+        on
+    })
+}
+
+/// Whether the alias pool should pack all resource kinds into one Tier-2 heap
+/// class (`vodka-rdna` default; `VICTORYX_ALIAS_TIER1_SPLIT=1` restores 3-heap
+/// Tier-1 separation for rollback).
 #[inline]
-fn use_single_heap(is_amd: bool, tier2: bool) -> bool {
-    !is_amd && tier2
+fn use_single_heap(tier1_split: bool, tier2: bool) -> bool {
+    !tier1_split && tier2
 }
 
 /// The layout of reservation `range`, the pool's `placement`th, for
@@ -811,7 +866,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
-    let one_heap = use_single_heap(host.is_amd(), tier2);
+    let one_heap = use_single_heap(alias_tier1_split(), tier2);
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: FxHashMap<[usize; 2], Vec<usize>> = FxHashMap::default();
     for (&address, m) in members.range(range.0..range.1) {
@@ -1101,10 +1156,18 @@ mod shoreline_alias_tests {
             assert_eq!((members, extra, refused), (1, 2 * MIB, true));
         }
 
-        // AMD keeps typed Tier-1 heap separation even on Tier-2 hardware.
+        // Tier-2 single-kind packing is default (matches vodka-rdna); VICTORYX_ALIAS_TIER1_SPLIT=1 restores 3-heap separation.
         assert!(!super::use_single_heap(true, true));
         assert!(super::use_single_heap(false, true));
         assert!(!super::use_single_heap(false, false));
+        assert!(!super::parse_tier1_split(None));
+        assert!(!super::parse_tier1_split(Some("0")));
+        assert!(super::parse_tier1_split(Some("1")));
+        assert!(super::parse_tier1_split(Some("ON")));
+        assert!(super::parse_old_heaps_low(None));
+        assert!(super::parse_old_heaps_low(Some("1")));
+        assert!(!super::parse_old_heaps_low(Some("0")));
+        assert!(!super::parse_old_heaps_low(Some("off")));
     }
 
     #[test]

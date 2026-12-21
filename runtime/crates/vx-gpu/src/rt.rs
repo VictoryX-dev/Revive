@@ -580,13 +580,23 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
 /// caller is.
 #[track_caller]
 fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
+    buffer_in(crate::heaps::Kind::Card, size, state, what)
+}
+
+#[track_caller]
+fn buffer_in(
+    kind: crate::heaps::Kind,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    what: &'static str,
+) -> Option<ID3D12Resource> {
     let host = host()?;
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
     // instance arrays are written before the build reads them.
     if let Some(made) = crate::heaps::buffer(
         &host.device,
-        crate::heaps::Kind::Card,
+        kind,
         crate::hostmem::Pool::RayTracing,
         size.max(256).next_multiple_of(256),
         state,
@@ -2645,10 +2655,11 @@ const SLAB: u64 = 4 << 20;
 /// one fixed 4 MiB heap of `crate::heaps` (`vodka-rdna 09c65b1`).
 const TIGHT_SLAB: u64 = 2 << 20;
 
-/// Whether the card has under 10 GiB of its own memory (by its physical size, which does not
-/// move with other processes).
+/// Whether the card has under 17 GiB of its own memory (by its physical size, which does not
+/// move with other processes), covering 8-16 GB discrete GPUs (RX 9070 XT / 9070 GRE) so
+/// half-empty RT slabs hold 2 MiB instead of 4 MiB and release faster after car-spawning bursts.
 fn tight_vram_for(dedicated: u64) -> bool {
-    dedicated != 0 && dedicated < 10 << 30
+    dedicated != 0 && dedicated < 17 << 30
 }
 
 fn tight_vram() -> bool {
@@ -3371,7 +3382,8 @@ fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID
                 if reserved {
                     crate::sparse::whole(Class::Structures);
                 }
-                (buffer(size, STATE, what)?, None)
+                let heap_kind = if reserved { crate::heaps::Kind::Card } else { crate::heaps::Kind::CardRtSlabs };
+                (buffer_in(heap_kind, size, STATE, what)?, None)
             }
         };
         // SAFETY: a live buffer.
@@ -9273,8 +9285,10 @@ mod rt_optimization_tests {
     fn slab_layout_and_size_helpers_match_vodka_rdna_rules() {
         assert!(!tight_vram_for(0));
         assert!(tight_vram_for(8 << 30));
-        assert!(!tight_vram_for(10 << 30));
-        assert!(!tight_vram_for(16 << 30));
+        assert!(tight_vram_for(10 << 30));
+        assert!(tight_vram_for(16 << 30));
+        assert!(!tight_vram_for(17 << 30));
+        assert!(!tight_vram_for(24 << 30));
         assert_eq!(slab_size_for(true), TIGHT_SLAB);
         assert_eq!(slab_size_for(false), SLAB);
         assert_eq!(slab_layout(0, SLAB), (256, SLAB, false));
