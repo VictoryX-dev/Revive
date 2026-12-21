@@ -2083,3 +2083,216 @@ pub(crate) fn line(frames: f64) {
         f(at::LOST),
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(crop: Option<[f32; 4]>) -> Config {
+        Config {
+            watch: Vec::new(),
+            first: 1,
+            copies: 0,
+            consts: 0,
+            ring: 0,
+            flash: false,
+            crop,
+            depth: false,
+            pool: 0,
+            chunk: 0,
+            backlog: 0,
+            session_cap: 0,
+        }
+    }
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-5
+    }
+
+    #[test]
+    fn file_word_and_compressed() {
+        assert_eq!(file_word(""), "");
+        assert_eq!(file_word("abcXYZ019"), "abcXYZ019");
+        assert_eq!(
+            file_word("dispatch [compute main]"),
+            "dispatch--compute-main-"
+        );
+        assert_eq!(file_word("a/b\\c:d.e"), "a-b-c-d-e");
+        // Non-ASCII is not an ASCII alphanumeric.
+        assert_eq!(file_word("caf\u{e9}"), "caf-");
+
+        for f in 70..=84 {
+            assert!(compressed(f), "{f}");
+        }
+        for f in 94..=99 {
+            assert!(compressed(f), "{f}");
+        }
+        for f in [0, 1, 10, 24, 69, 85, 86, 93, 100, 1000, u32::MAX] {
+            assert!(!compressed(f), "{f}");
+        }
+    }
+
+    #[test]
+    fn crop_box_keeps_the_whole_texture_when_not_asked() {
+        let full = cfg(None);
+        assert_eq!(crop_box(&full, 100, 80, false, false), [0, 0, 100, 80]);
+        assert_eq!(crop_box(&full, 100, 80, true, false), [0, 0, 100, 80]);
+        assert_eq!(crop_box(&full, 10, 5, false, true), [0, 0, 10, 5]);
+
+        let crop = cfg(Some([0.25, 0.25, 0.5, 0.5]));
+        // Depth-stencil textures and anything under CROP_MIN a side are whole.
+        assert_eq!(crop_box(&crop, 100, 80, false, true), [0, 0, 100, 80]);
+        assert_eq!(crop_box(&crop, 63, 80, false, false), [0, 0, 63, 80]);
+        assert_eq!(crop_box(&crop, 80, 63, false, false), [0, 0, 80, 63]);
+        assert_eq!(crop_box(&crop, 64, 64, false, false), [16, 16, 32, 32]);
+    }
+
+    #[test]
+    fn crop_box_fractions_and_clamps() {
+        let half = cfg(Some([0.0, 0.0, 0.5, 0.5]));
+        assert_eq!(crop_box(&half, 100, 100, false, false), [0, 0, 50, 50]);
+
+        let quarter = cfg(Some([0.25, 0.5, 0.5, 0.25]));
+        assert_eq!(crop_box(&quarter, 100, 100, false, false), [25, 50, 50, 25]);
+
+        // A crop that runs off the right and bottom is clamped to the edge.
+        let edge = cfg(Some([0.875, 0.875, 0.5, 0.5]));
+        assert_eq!(crop_box(&edge, 100, 100, false, false), [87, 87, 13, 13]);
+
+        // An origin of 1.0 is pulled back to the last texel, leaving 1 wide.
+        let end = cfg(Some([1.0, 0.0, 0.5, 0.5]));
+        assert_eq!(crop_box(&end, 100, 100, false, false), [99, 0, 1, 50]);
+
+        // A tiny fraction still takes at least one texel.
+        let tiny = cfg(Some([0.0, 0.0, 0.001, 0.001]));
+        assert_eq!(crop_box(&tiny, 100, 100, false, false), [0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn crop_box_block_crops_align_to_four() {
+        let half = cfg(Some([0.0, 0.0, 0.5, 0.5]));
+        assert_eq!(crop_box(&half, 100, 100, true, false), [0, 0, 52, 52]);
+        assert_eq!(crop_box(&half, 64, 64, true, false), [0, 0, 32, 32]);
+
+        let edge = cfg(Some([0.875, 0.875, 0.5, 0.5]));
+        // x, y round down to 84; the 13-texel crop rounds up to 16 and fits.
+        assert_eq!(crop_box(&edge, 100, 100, true, false), [84, 84, 16, 16]);
+        // With a 98-texel width the 16-texel block cannot fit: clamped to the edge (14).
+        assert_eq!(crop_box(&edge, 98, 100, true, false), [84, 84, 14, 16]);
+
+        let end = cfg(Some([1.0, 0.0, 0.5, 0.5]));
+        assert_eq!(crop_box(&end, 100, 100, true, false), [96, 0, 4, 52]);
+    }
+
+    #[test]
+    fn bytes_per_texel_and_half() {
+        for f in [24, 28, 29, 87, 91] {
+            assert_eq!(bytes_per_texel(f), Some(4), "{f}");
+        }
+        assert_eq!(bytes_per_texel(10), Some(8));
+        for f in [0, 1, 2, 9, 11, 25, 30, 86, 92, 99] {
+            assert_eq!(bytes_per_texel(f), None, "{f}");
+        }
+
+        assert_eq!(half(0x0000), 0.0);
+        assert_eq!(half(0x8000).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(half(0x3C00), 1.0);
+        assert_eq!(half(0xBC00), -1.0);
+        assert_eq!(half(0x4000), 2.0);
+        assert_eq!(half(0x3800), 0.5);
+        assert_eq!(half(0x7BFF), 65504.0);
+        assert_eq!(half(0x0400), 2.0f32.powi(-14));
+        assert_eq!(half(0x0001), 1.0 / 1024.0 / 16384.0);
+        assert_eq!(half(0x03FF), 1023.0 / 1024.0 / 16384.0);
+        assert_eq!(half(0x7C00), f32::INFINITY);
+        assert_eq!(half(0xFC00), f32::NEG_INFINITY);
+        // Any non-zero mantissa with the top exponent is still read as infinity.
+        assert_eq!(half(0x7C01), f32::INFINITY);
+    }
+
+    #[test]
+    fn luma_reads_each_format() {
+        // 28, 29: R G B in the first three bytes.
+        for f in [28, 29] {
+            assert!(near(luma(f, &[255, 0, 0]), 0.2126));
+            assert!(near(luma(f, &[0, 255, 0]), 0.7152));
+            assert!(near(luma(f, &[0, 0, 255]), 0.0722));
+            assert!(near(luma(f, &[255, 255, 255]), 1.0));
+            assert!(near(luma(f, &[0, 0, 0]), 0.0));
+        }
+        // 87, 91: B G R (the red byte carries the blue weight).
+        for f in [87, 91] {
+            assert!(near(luma(f, &[255, 0, 0]), 0.0722));
+            assert!(near(luma(f, &[0, 0, 255]), 0.2126));
+            assert!(near(luma(f, &[255, 255, 255]), 1.0));
+        }
+        // 24: 10-bit R G B in a little-endian u32.
+        assert!(near(luma(24, &[0xFF, 0x03, 0x00, 0x00]), 0.2126));
+        assert!(near(luma(24, &[0x00, 0xFC, 0x0F, 0x00]), 0.7152));
+        assert!(near(luma(24, &[0x00, 0x00, 0xF0, 0x3F]), 0.0722));
+        assert!(near(luma(24, &[0xFF, 0xFF, 0xFF, 0x3F]), 1.0));
+        // 10: three half floats.
+        assert!(near(luma(10, &[0x00, 0x3C, 0, 0, 0, 0]), 0.2126));
+        assert!(near(luma(10, &[0, 0, 0x00, 0x3C, 0, 0]), 0.7152));
+        assert!(near(luma(10, &[0, 0, 0, 0, 0x00, 0x3C]), 0.0722));
+        assert!(near(luma(10, &[0x00, 0x3C, 0x00, 0x3C, 0x00, 0x3C]), 1.0));
+        assert!(near(luma(10, &[0x00, 0x40, 0, 0, 0, 0]), 2.0 * 0.2126));
+        // Any other format is black.
+        assert_eq!(luma(99, &[255, 255, 255, 255]), 0.0);
+        assert_eq!(luma(0, &[255, 255, 255, 255]), 0.0);
+    }
+
+    #[test]
+    fn frame_in_inserts_in_order_and_finds_existing() {
+        let mut frames: VecDeque<Frame> = VecDeque::new();
+        assert_eq!(frame_in(&mut frames, 4).frame, 4);
+        assert_eq!(frames.iter().map(|f| f.frame).collect::<Vec<_>>(), [4]);
+
+        // Existing frame is returned, not duplicated.
+        frame_in(&mut frames, 4).flips.push(9);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].flips, [9]);
+
+        for f in [8u64, 2, 6, 0, 10] {
+            frame_in(&mut frames, f);
+        }
+        assert_eq!(
+            frames.iter().map(|f| f.frame).collect::<Vec<_>>(),
+            [0, 2, 4, 6, 8, 10]
+        );
+        // A frame below the first goes to the front, above the last to the back.
+        frame_in(&mut frames, 0).present = Some(77);
+        assert_eq!(frames[0].present, Some(77));
+        frame_in(&mut frames, 6).counted.push(("p".into(), 1, 2, 3));
+        assert_eq!(frames[3].frame, 6);
+        assert_eq!(frames[3].counted.len(), 1);
+        assert_eq!(frames.len(), 6);
+    }
+
+    #[test]
+    fn tex_copy_tail_and_header() {
+        let c = TexCopy {
+            role: "in",
+            place: "dispatch [compute main]".into(),
+            resource: 0x1000,
+            host: 0x2000,
+            format: 28,
+            footprint: 29,
+            size: [64, 32, 1],
+            boxed: [1, 2, 3, 4],
+            pitch: 256,
+            rows: 8,
+            state: 0x8,
+            outcome: Outcome::Refused("no room"),
+        };
+        assert_eq!(c.tail(7), "e7-in-dispatch--compute-main-.prb");
+        assert_eq!(c.header(), [3, 4, 29, 256, 8]);
+        let out = TexCopy {
+            role: "out",
+            place: "copy".into(),
+            ..c
+        };
+        assert_eq!(out.tail(12), "e12-out-copy.prb");
+        assert_eq!(out.header(), [3, 4, 29, 256, 8]);
+    }
+}
