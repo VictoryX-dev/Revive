@@ -1563,3 +1563,873 @@ fn draw_bar(
         at += bw + 8.0 * k;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::config::Accent;
+    use super::super::snapshot::{Pool, Rates, Snapshot};
+    use super::*;
+
+    fn l(key: &'static str) -> &'static str {
+        vx_core::i18n::lookup(key).unwrap_or(key)
+    }
+
+    fn rows(s: &Snapshot, c: &Config, p: &Palette, bar: bool) -> Vec<Item> {
+        items(s, c, p, bar)
+    }
+
+    fn sample() -> Snapshot {
+        Snapshot {
+            rates: Rates {
+                fps: Some(62.0),
+                frame_ms: Some(16.1),
+                low1: Some(48.0),
+                low01: Some(27.0),
+                min: Some(26.0),
+                avg: Some(60.5),
+                max: Some(71.0),
+                longest_ms: Some(38.5),
+                median_ms: Some(16.9),
+                hitches_per_min: Some(3.0),
+                even_share: Some(0.94),
+                spread_ms: Some(1.8),
+            },
+            shown_fps: Some(124.0),
+            graph: vec![16.0; 180],
+            gpu_busy: Some(86.0),
+            gpu_ms: Some(13.9),
+            cpu_load: Some(34.0),
+            cpu_ms: Some(3.1),
+            vram: Some((7_400 << 20, 11_800 << 20)),
+            vram_target: Some(11_200 << 20),
+            vram_delta: Some(300 << 20),
+            pools: [
+                ("streamed textures", 3_200u64 << 20, Some(320i64 << 20)),
+                ("texture objects", 2_100 << 20, None),
+                ("geometry pieces", 900 << 20, Some(-40 << 20)),
+                ("title memory copies", 400 << 20, None),
+                ("ray tracing", 285 << 20, None),
+                ("bind scratch, tables", 40 << 20, None),
+                ("sharpening", 12 << 20, None),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(rank, (name, bytes, delta))| Pool {
+                name: name.into(),
+                bytes,
+                colour: super::super::snapshot::pool_colour(rank),
+                delta,
+            })
+            .collect(),
+            commit: Some(9_800 << 20),
+            commit_delta: Some(40 << 20),
+            ram: Some((21_300 << 20, 32_000 << 20)),
+            upscaler: Some(("DLSS", 2.0 / 3.0)),
+            generation: (2, "DLSS"),
+            render: Some(((1712, 960), (2560, 1440))),
+            output: (2560, 1440),
+            pipelines: Some((89_215, 2, 5)),
+            copied_mb: Some(0.3),
+            clock: Some((21, 47)),
+        }
+    }
+
+    fn empty() -> Snapshot {
+        Snapshot {
+            rates: Rates::default(),
+            shown_fps: None,
+            graph: Vec::new(),
+            gpu_busy: None,
+            gpu_ms: None,
+            cpu_load: None,
+            cpu_ms: None,
+            vram: None,
+            vram_target: None,
+            vram_delta: None,
+            pools: Vec::new(),
+            commit: None,
+            commit_delta: None,
+            ram: None,
+            upscaler: None,
+            generation: (0, ""),
+            render: None,
+            output: (0, 0),
+            pipelines: None,
+            copied_mb: None,
+            clock: None,
+        }
+    }
+
+    fn custom(widgets: &[Widget]) -> Config {
+        Config {
+            preset: Preset::Custom,
+            widgets: widgets.to_vec(),
+            ..Config::default()
+        }
+    }
+
+    fn cell(text: &str, font: Font, colour: [u8; 3]) -> (String, Font, [u8; 3]) {
+        (text.to_owned(), font, colour)
+    }
+
+    fn row_parts<'a>(items: &'a [Item], label: &str) -> &'a Item {
+        items
+            .iter()
+            .find(|i| matches!(i, Item::Row { label: l, .. } if l == label))
+            .unwrap_or_else(|| panic!("no row {label}"))
+    }
+
+    #[test]
+    fn items_standard_panel_builds_the_rows_in_order() {
+        let s = sample();
+        let c = Config::default();
+        let p = Theme::Revive.palette();
+        let items = rows(&s, &c, &p, false);
+        // Hero, Graph, Rule, Low1, Low01, Longest, Gpu, Cpu, Vram, Commit, Ram, Upscaler, FrameGen.
+        assert_eq!(items.len(), 13, "{items:#?}");
+        let Item::Hero {
+            fps,
+            colour,
+            ms,
+            shown,
+        } = &items[0]
+        else {
+            panic!("no hero");
+        };
+        assert_eq!(fps, "62");
+        assert_eq!(*colour, p.value);
+        assert_eq!(
+            ms,
+            &Some(vec![
+                cell("16.1", semi(15.0), p.value),
+                cell("ms", UNIT, p.label),
+            ])
+        );
+        assert_eq!(
+            shown,
+            &Some(vec![
+                cell("124", VALUE, p.value),
+                cell("fps", UNIT, p.label),
+            ])
+        );
+        assert_eq!(items[1], Item::Graph);
+        assert_eq!(items[2], Item::Rule);
+        let Item::Row {
+            label, a, b, group, ..
+        } = &items[3]
+        else {
+            panic!("no Low1 row");
+        };
+        assert_eq!(label.as_str(), l("hud.label.low1"));
+        assert_eq!(*group, 1);
+        assert_eq!(
+            a,
+            &Some(vec![cell("48", VALUE, p.warn), cell("fps", UNIT, p.label),])
+        );
+        assert_eq!(
+            b,
+            &vec![cell("20.8", VALUE, p.warn), cell("ms", UNIT, p.label),]
+        );
+        let Item::Row {
+            label, a, b, group, ..
+        } = &items[4]
+        else {
+            panic!("no Low01 row");
+        };
+        assert_eq!(label.as_str(), l("hud.label.low01"));
+        assert_eq!(*group, 1);
+        assert_eq!(
+            a,
+            &Some(vec![cell("27", VALUE, p.bad), cell("fps", UNIT, p.label),])
+        );
+        assert_eq!(
+            b,
+            &vec![cell("37.0", VALUE, p.bad), cell("ms", UNIT, p.label),]
+        );
+        let Item::Row { label, a, b, .. } = &items[5] else {
+            panic!("no longest row");
+        };
+        assert_eq!(label.as_str(), l("hud.label.longest"));
+        assert_eq!(
+            a,
+            &Some(vec![cell("26", VALUE, p.label), cell("fps", UNIT, p.label),])
+        );
+        assert_eq!(
+            b,
+            &vec![cell("38.5", VALUE, p.label), cell("ms", UNIT, p.label),]
+        );
+        let Item::Row {
+            label, a, b, group, ..
+        } = &items[6]
+        else {
+            panic!("no Gpu row");
+        };
+        assert_eq!(label.as_str(), l("hud.label.gpu"));
+        assert_eq!(*group, 2);
+        assert_eq!(
+            a,
+            &Some(vec![cell("86", VALUE, p.value), cell("%", UNIT, p.label)])
+        );
+        assert_eq!(
+            b,
+            &vec![cell("13.9", VALUE, p.value), cell("ms", UNIT, p.label)]
+        );
+        let Item::Row {
+            label, a, b, group, ..
+        } = &items[7]
+        else {
+            panic!("no Cpu row");
+        };
+        assert_eq!(label.as_str(), l("hud.label.cpu"));
+        assert_eq!(*group, 2);
+        assert_eq!(
+            a,
+            &Some(vec![cell("34", VALUE, p.value), cell("%", UNIT, p.label)])
+        );
+        assert_eq!(
+            b,
+            &vec![cell("3.1", VALUE, p.value), cell("ms", UNIT, p.label)]
+        );
+        let Item::Row {
+            label,
+            a,
+            b,
+            meter,
+            group,
+        } = &items[8]
+        else {
+            panic!("no Vram row");
+        };
+        assert_eq!(label.as_str(), l("hud.label.vram"));
+        assert_eq!(*a, None);
+        assert_eq!(*group, 3);
+        assert_eq!(
+            b,
+            &vec![
+                cell("+300 MB  ", SMALL, p.bad),
+                cell("7.2", VALUE, p.value),
+                cell("/ 10.9 / 11.5 GB", UNIT, p.label),
+            ]
+        );
+        let meter = meter.as_ref().expect("vram meter");
+        assert_eq!(meter.parts.len(), 8);
+        assert_eq!(meter.parts[0], (3_200.0 / 11_800.0, s.pools[0].colour));
+        let rest = ((7_400 - 6_937) << 20) as f32 / (11_800u64 << 20) as f32;
+        assert_eq!(meter.parts[7], (rest, [0x3A, 0x46, 0x57]));
+        assert_eq!(meter.mark, Some(1.0));
+        let Item::Row {
+            label, a, b, group, ..
+        } = &items[9]
+        else {
+            panic!("no commit row");
+        };
+        assert_eq!(label.as_str(), l("hud.label.commit"));
+        assert_eq!(*a, None);
+        assert_eq!(*group, 3);
+        assert_eq!(
+            b,
+            &vec![
+                cell("+40 MB  ", SMALL, p.label),
+                cell("9.6", VALUE, p.value),
+                cell("GB", UNIT, p.label),
+            ]
+        );
+        let Item::Row {
+            label, a, b, meter, ..
+        } = &items[10]
+        else {
+            panic!("no ram row");
+        };
+        assert_eq!(label.as_str(), l("hud.label.ram"));
+        assert_eq!(*a, None);
+        assert_eq!(
+            b,
+            &vec![cell("20.8", VALUE, p.value), cell("/ 31 GB", UNIT, p.label),]
+        );
+        let meter = meter.as_ref().expect("ram meter");
+        assert_eq!(meter.parts, vec![(21_300.0 / 32_000.0, SECONDARY)]);
+        assert_eq!(meter.mark, None);
+        let Item::Row { label, a, b, .. } = &items[11] else {
+            panic!("no Upscaler row");
+        };
+        assert_eq!(label.as_str(), l("hud.label.upscaler"));
+        assert_eq!(*a, None);
+        assert_eq!(
+            b,
+            &vec![
+                cell("DLSS", VALUE, p.value),
+                cell(l("hud.mode.quality"), UNIT, p.label),
+            ]
+        );
+        let Item::Row { label, a, b, .. } = &items[12] else {
+            panic!("no FrameGen row");
+        };
+        assert_eq!(label.as_str(), l("hud.label.fg"));
+        assert_eq!(
+            a,
+            &Some(vec![
+                cell("2\u{d7}", VALUE, p.value),
+                cell("DLSS", UNIT, p.label),
+            ])
+        );
+        assert_eq!(
+            b,
+            &vec![cell("124", VALUE, p.value), cell("fps", UNIT, p.label),]
+        );
+    }
+
+    #[test]
+    fn items_standard_bar_keeps_frame_time_and_drops_panel_only_rows() {
+        let s = sample();
+        let c = Config::default();
+        let p = Theme::Revive.palette();
+        let items = rows(&s, &c, &p, true);
+        // Hero, FrameTime, Graph, Low1, Low01, Gpu, Cpu, Vram, Commit, Upscaler, FrameGen.
+        assert_eq!(items.len(), 11, "{items:#?}");
+        let Item::Hero { ms, shown, .. } = &items[0] else {
+            panic!("no hero");
+        };
+        assert_eq!(*ms, None);
+        assert!(shown.is_some());
+        let Item::Row { label, a, b, .. } = &items[1] else {
+            panic!("no FrameTime row");
+        };
+        assert_eq!(label.as_str(), l("hud.label.frametime"));
+        assert_eq!(*a, None);
+        assert_eq!(
+            b,
+            &vec![cell("16.1", VALUE, p.value), cell("ms", UNIT, p.label),]
+        );
+        assert_eq!(items[2], Item::Graph);
+        // In the bar the lows show the rate only.
+        let Item::Row { label, a, b, .. } = &items[3] else {
+            panic!("no Low1 row");
+        };
+        assert_eq!(label.as_str(), l("hud.label.low1"));
+        assert_eq!(*a, None);
+        assert_eq!(
+            b,
+            &vec![cell("48", VALUE, p.warn), cell("fps", UNIT, p.label),]
+        );
+        let Item::Row { label, a, b, .. } = &items[4] else {
+            panic!("no Low01 row");
+        };
+        assert_eq!(label.as_str(), l("hud.label.low01"));
+        assert_eq!(*a, None);
+        assert_eq!(
+            b,
+            &vec![cell("27", VALUE, p.bad), cell("fps", UNIT, p.label),]
+        );
+        assert!(!items.iter().any(
+            |i| matches!(i, Item::Row { label, .. } if label.as_str() == l("hud.label.longest"))
+        ));
+        let Item::Row {
+            label, b, meter, ..
+        } = &items[7]
+        else {
+            panic!("no Vram row");
+        };
+        assert_eq!(label.as_str(), l("hud.label.vram"));
+        assert_eq!(
+            b,
+            &vec![
+                cell("7.2", VALUE, p.value),
+                cell("/ 11.5 GB", UNIT, p.label),
+            ]
+        );
+        assert_eq!(*meter, None);
+        assert!(
+            !items.iter().any(
+                |i| matches!(i, Item::Row { label, .. } if label.as_str() == l("hud.label.ram"))
+            )
+        );
+        assert!(!items.iter().any(|i| matches!(i, Item::Rule)));
+    }
+
+    #[test]
+    fn items_compact_bar_appends_a_graph_and_minimal_bar_does_not() {
+        let s = sample();
+        let p = Theme::Revive.palette();
+        let c = Config {
+            preset: Preset::Compact,
+            ..Config::default()
+        };
+        let items = rows(&s, &c, &p, true);
+        // Hero, FrameTime, Low1, and the bar's own graph at the end.
+        assert_eq!(items.len(), 4, "{items:#?}");
+        assert!(matches!(items[0], Item::Hero { .. }));
+        assert!(matches!(items[1], Item::Row { .. }));
+        assert!(matches!(items[2], Item::Row { .. }));
+        assert_eq!(items[3], Item::Graph);
+        let c = Config {
+            preset: Preset::Minimal,
+            ..Config::default()
+        };
+        let items = rows(&s, &c, &p, true);
+        assert_eq!(items.len(), 1);
+        assert!(matches!(items[0], Item::Hero { .. }));
+        // A compact panel already has the graph in its widgets.
+        let items = rows(&s, &c, &p, false);
+        assert_eq!(items.len(), 1);
+        let c = Config {
+            preset: Preset::Compact,
+            ..Config::default()
+        };
+        // A compact panel has no graph of its own.
+        let items = rows(&s, &c, &p, false);
+        assert_eq!(items.len(), 3);
+        assert!(!items.contains(&Item::Graph));
+    }
+
+    #[test]
+    fn items_missing_values_show_dashes() {
+        let s = empty();
+        let p = Theme::Revive.palette();
+        let c = custom(&[
+            Widget::Fps,
+            Widget::Low1,
+            Widget::Low01,
+            Widget::MinMaxAvg,
+            Widget::Graph,
+            Widget::Gpu,
+            Widget::Cpu,
+            Widget::Vram,
+            Widget::VramPools,
+            Widget::Ram,
+            Widget::Upscaler,
+            Widget::FrameGen,
+            Widget::Resolution,
+            Widget::Pipelines,
+            Widget::Copied,
+            Widget::Clock,
+            Widget::Hitches,
+            Widget::Pacing,
+        ]);
+        let items = rows(&s, &c, &p, false);
+        // Hero, Low1, Low01, Longest, MinMaxAvg, Graph, Rule, Gpu, Cpu, Vram, Commit,
+        // Pipelines, Copied, Clock, Hitches, Pacing. No VramPools, Ram, Upscaler, FrameGen
+        // or Resolution rows without data.
+        assert_eq!(items.len(), 16, "{items:#?}");
+        let Item::Hero {
+            fps,
+            colour,
+            ms,
+            shown,
+        } = &items[0]
+        else {
+            panic!("no hero");
+        };
+        assert_eq!(fps, DASH);
+        assert_eq!(*colour, p.label);
+        assert_eq!(*ms, None);
+        assert_eq!(*shown, None);
+        let dash = vec![cell(DASH, VALUE, p.label)];
+        for label in [
+            "hud.label.low1",
+            "hud.label.low01",
+            "hud.label.longest",
+            "hud.label.minmaxavg",
+            "hud.label.gpu",
+            "hud.label.cpu",
+            "hud.label.vram",
+            "hud.label.commit",
+            "hud.label.pipelines",
+            "hud.label.copied",
+            "hud.label.clock",
+            "hud.label.hitches",
+            "hud.label.pacing",
+        ] {
+            let Item::Row { b, .. } = row_parts(&items, l(label)) else {
+                panic!("{label} is not a row");
+            };
+            assert_eq!(b, &dash, "{label}");
+        }
+        let Item::Row { a, .. } = row_parts(&items, l("hud.label.minmaxavg")) else {
+            panic!()
+        };
+        assert_eq!(*a, None);
+        let Item::Row { meter, .. } = row_parts(&items, l("hud.label.vram")) else {
+            panic!()
+        };
+        assert_eq!(*meter, None);
+    }
+
+    #[test]
+    fn items_vram_colours_and_meter_follow_budget_and_pools() {
+        let p = Theme::Revive.palette();
+        let c = custom(&[Widget::Vram]);
+        // Under 90 %: value colour; the target mark is inside the budget.
+        let mut s = empty();
+        s.vram = Some((5_000 << 20, 10_000 << 20));
+        s.vram_target = Some(8_000 << 20);
+        let items = rows(&s, &c, &p, false);
+        let Item::Row { b, meter, .. } = &items[0] else {
+            panic!("no Vram row");
+        };
+        assert_eq!(b[0], cell("4.9", VALUE, p.value));
+        assert_eq!(b[1], cell("/ 7.8 / 9.8 GB", UNIT, p.label));
+        let meter = meter.as_ref().unwrap();
+        // No pools: in use up to the target, then the part over it.
+        assert_eq!(meter.parts, vec![(0.5, p.value), (0.0, p.bad)]);
+        assert_eq!(meter.mark, Some(1.0));
+        // 95 %: warn.
+        s.vram = Some((9_500 << 20, 10_000 << 20));
+        let items = rows(&s, &c, &p, false);
+        let Item::Row { b, .. } = &items[0] else {
+            panic!()
+        };
+        assert_eq!(b[0].2, p.warn);
+        // Exactly the budget: warn (not over), and over it: bad.
+        s.vram = Some((10_000 << 20, 10_000 << 20));
+        let items = rows(&s, &c, &p, false);
+        let Item::Row { b, .. } = &items[0] else {
+            panic!()
+        };
+        assert_eq!(b[0].2, p.warn);
+        s.vram = Some((11_000 << 20, 10_000 << 20));
+        let items = rows(&s, &c, &p, false);
+        let Item::Row { b, .. } = &items[0] else {
+            panic!()
+        };
+        assert_eq!(b[0].2, p.bad);
+        // Without a target, the budget is the mark.
+        s.vram = Some((5_000 << 20, 10_000 << 20));
+        s.vram_target = None;
+        let items = rows(&s, &c, &p, false);
+        let Item::Row { b, meter, .. } = &items[0] else {
+            panic!()
+        };
+        assert_eq!(b[1], cell("/ 9.8 / 9.8 GB", UNIT, p.label));
+        assert_eq!(meter.as_ref().unwrap().mark, Some(1.0));
+    }
+
+    #[test]
+    fn items_pool_rows_split_big_and_small_pools() {
+        let s = sample();
+        let p = Theme::Revive.palette();
+        let c = custom(&[Widget::VramPools]);
+        let items = rows(&s, &c, &p, false);
+        // Five pools of 64 MiB or more, then the rest (52 MiB) as one row.
+        assert_eq!(items.len(), 6, "{items:#?}");
+        let scale = 11_800.0f32;
+        let Item::Pool {
+            name,
+            colour,
+            size,
+            share,
+        } = &items[0]
+        else {
+            panic!("no pool");
+        };
+        assert_eq!(name, "streamed textures");
+        assert_eq!(*colour, s.pools[0].colour);
+        assert_eq!(
+            size,
+            &vec![
+                cell("+320 MB  ", SMALL, p.bad),
+                cell("3.1", VALUE, p.value),
+                cell("GB", UNIT, p.label),
+            ]
+        );
+        assert!((*share - 3_200.0 / scale).abs() < 1e-6);
+        let Item::Pool { size, .. } = &items[2] else {
+            panic!()
+        };
+        assert_eq!(
+            size,
+            &vec![
+                cell("\u{2212}40 MB  ", SMALL, p.label),
+                cell("900", VALUE, p.value),
+                cell("MB", UNIT, p.label),
+            ]
+        );
+        // 400 MiB and 285 MiB are still big pools; their deltas show where they have one.
+        let Item::Pool { name, size, .. } = &items[3] else {
+            panic!()
+        };
+        assert_eq!(name, "title memory copies");
+        assert_eq!(
+            size,
+            &vec![cell("400", VALUE, p.value), cell("MB", UNIT, p.label),]
+        );
+        let Item::Pool { name, size, .. } = &items[4] else {
+            panic!()
+        };
+        assert_eq!(name, "ray tracing");
+        assert_eq!(
+            size,
+            &vec![cell("285", VALUE, p.value), cell("MB", UNIT, p.label),]
+        );
+        let Item::Pool {
+            name, colour, size, ..
+        } = &items[5]
+        else {
+            panic!()
+        };
+        assert_eq!(name.as_str(), l("hud.label.other"));
+        assert_eq!(*colour, [0x4A, 0x56, 0x68]);
+        assert_eq!(
+            size,
+            &vec![cell("52", VALUE, p.value), cell("MB", UNIT, p.label),]
+        );
+        // A single big pool has no rest row; no pools at all give no rows.
+        let mut s = empty();
+        s.vram = Some((1_000 << 20, 2_000 << 20));
+        s.pools = vec![Pool {
+            name: "big".into(),
+            bytes: 1_000 << 20,
+            colour: [1, 2, 3],
+            delta: None,
+        }];
+        let items = rows(&s, &c, &p, false);
+        assert_eq!(items.len(), 1);
+        let mut s = empty();
+        s.vram = Some((1_000 << 20, 2_000 << 20));
+        let items = rows(&s, &c, &p, false);
+        assert!(items.is_empty());
+        // In the bar the pool rows are left out.
+        let items = rows(&sample(), &c, &p, true);
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn items_hitches_and_pacing_colours_follow_thresholds() {
+        let p = Theme::Revive.palette();
+        let c = custom(&[Widget::Hitches, Widget::Pacing]);
+        let cases = [(6.0, p.bad), (5.9, p.warn), (1.0, p.warn), (0.9, p.good)];
+        for (hitches, want) in cases {
+            let mut s = empty();
+            s.rates.hitches_per_min = Some(hitches);
+            let items = rows(&s, &c, &p, false);
+            let Item::Row { b, .. } = &items[0] else {
+                panic!("no Hitches row");
+            };
+            assert_eq!(b[0].0, format!("{hitches:.0}"), "{hitches}");
+            assert_eq!(b[0].2, want, "{hitches}");
+            assert_eq!(b[1].0, l("hud.unit.per_min"));
+        }
+        for (even, want) in [
+            (0.59, p.bad),
+            (0.6, p.warn),
+            (0.79, p.warn),
+            (0.8, p.good),
+            (0.94, p.good),
+        ] {
+            let mut s = empty();
+            s.rates.even_share = Some(even);
+            s.rates.spread_ms = Some(1.8);
+            let items = rows(&s, &c, &p, false);
+            let Item::Row { a, b, .. } = &items[1] else {
+                panic!("no Pacing row");
+            };
+            let a = a.as_ref().expect("even share");
+            assert_eq!(a[0].0, format!("{:.0}", even * 100.0));
+            assert_eq!(a[0].2, want, "{even}");
+            assert_eq!(a[1].0, l("hud.unit.even"));
+            assert_eq!(
+                b,
+                &vec![
+                    cell("\u{3c3} ", UNIT, p.label),
+                    cell("1.8", VALUE, p.value),
+                    cell("ms", UNIT, p.label),
+                ]
+            );
+        }
+        // A pacing row needs both figures.
+        let mut s = empty();
+        s.rates.even_share = Some(0.9);
+        let items = rows(&s, &c, &p, false);
+        let Item::Row { a, b, .. } = &items[1] else {
+            panic!()
+        };
+        assert_eq!(*a, None);
+        assert_eq!(b, &vec![cell(DASH, VALUE, p.label)]);
+    }
+
+    #[test]
+    fn items_pipelines_resolution_clock_and_copied() {
+        let p = Theme::Revive.palette();
+        let c = custom(&[
+            Widget::Pipelines,
+            Widget::Resolution,
+            Widget::Clock,
+            Widget::Copied,
+        ]);
+        let s = sample();
+        let items = rows(&s, &c, &p, false);
+        assert_eq!(items.len(), 4, "{items:#?}");
+        let Item::Row { b, .. } = &items[0] else {
+            panic!("no Pipelines row");
+        };
+        assert_eq!(
+            b,
+            &vec![cell("+7  ", VALUE, p.accent), cell("89215", VALUE, p.value),]
+        );
+        let Item::Row { b, .. } = &items[1] else {
+            panic!("no Resolution row");
+        };
+        assert_eq!(
+            b,
+            &vec![
+                cell("1712\u{d7}960", VALUE, p.value),
+                cell("\u{2192} 2560\u{d7}1440", UNIT, p.label),
+            ]
+        );
+        let Item::Row { b, .. } = &items[2] else {
+            panic!("no Clock row");
+        };
+        assert_eq!(b, &vec![cell("21:47", VALUE, p.value)]);
+        let Item::Row { b, .. } = &items[3] else {
+            panic!("no Copied row");
+        };
+        assert_eq!(
+            b,
+            &vec![cell("0.3", VALUE, p.value), cell("MB/frame", UNIT, p.label),]
+        );
+        // Pipelines with nothing being made or queued show the made count alone.
+        let mut s = empty();
+        s.pipelines = Some((120, 0, 0));
+        s.render = None;
+        s.output = (1920, 1080);
+        s.clock = Some((3, 5));
+        s.copied_mb = Some(2.0);
+        let items = rows(&s, &c, &p, false);
+        let Item::Row { b, .. } = &items[0] else {
+            panic!()
+        };
+        assert_eq!(b, &vec![cell("120", VALUE, p.value)]);
+        let Item::Row { b, .. } = &items[1] else {
+            panic!()
+        };
+        assert_eq!(b, &vec![cell("1920\u{d7}1080", VALUE, p.value)]);
+        let Item::Row { b, .. } = &items[2] else {
+            panic!()
+        };
+        assert_eq!(b, &vec![cell("03:05", VALUE, p.value)]);
+    }
+
+    #[test]
+    fn badges_report_vram_pipelines_and_a_low_rate() {
+        let p = Theme::Revive.palette();
+        let c = Config::default();
+        // The sample: 62.7 % VRAM (no badge), 7 pipelines being made (accent chip), low1 48
+        // is above the warning rate (30).
+        let b = badges(&sample(), &c, &p);
+        assert_eq!(
+            b,
+            vec![(format!("{} +7", l("hud.badge.compiling")), p.accent, false)]
+        );
+        // VRAM at 95 %: amber warning.
+        let mut s = sample();
+        s.vram = Some((950 << 20, 1_000 << 20));
+        s.pipelines = None;
+        s.rates.low1 = Some(48.0);
+        let b = badges(&s, &c, &p);
+        assert_eq!(
+            b,
+            vec![(format!("{} 95%", l("hud.badge.vram")), p.warn, true)]
+        );
+        // VRAM over the budget: red, and rounded to the whole percent.
+        s.vram = Some((1_100 << 20, 1_000 << 20));
+        let b = badges(&s, &c, &p);
+        assert_eq!(
+            b,
+            vec![(format!("{} 110%", l("hud.badge.vram")), p.bad, true)]
+        );
+        // A zero budget says nothing.
+        s.vram = Some((100 << 20, 0));
+        assert!(badges(&s, &c, &p).is_empty());
+        // Exactly at the budget counts as over.
+        s.vram = Some((1_000 << 20, 1_000 << 20));
+        let b = badges(&s, &c, &p);
+        assert_eq!(
+            b,
+            vec![(format!("{} 100%", l("hud.badge.vram")), p.bad, true)]
+        );
+        // A light accent turns the compiling chip amber.
+        let mut s = sample();
+        s.vram = None;
+        let light = Config {
+            accent: Accent::Rgb([255, 255, 255]),
+            ..Config::default()
+        };
+        let light_p = light.palette();
+        let b = badges(&s, &light, &light_p);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].1, light_p.warn);
+        // Nothing being compiled or queued: no chip.
+        s.pipelines = Some((10, 0, 0));
+        assert!(badges(&s, &c, &p).is_empty());
+        // A 1 % low under half the target is a red warning; colours off hides it.
+        s.pipelines = None;
+        s.rates.low1 = Some(29.0);
+        let b = badges(&s, &c, &p);
+        assert_eq!(
+            b,
+            vec![(
+                format!("{} 29 {}", l("hud.badge.low"), l("hud.label.fps")),
+                p.bad,
+                true
+            )]
+        );
+        s.rates.low1 = Some(30.0);
+        assert!(badges(&s, &c, &p).is_empty());
+        s.rates.low1 = Some(10.0);
+        let no_colors = Config {
+            colors: false,
+            ..Config::default()
+        };
+        assert!(badges(&s, &no_colors, &p).is_empty());
+        // The warnings' own limit follows fps_warn when set.
+        let warn = Config {
+            fps_warn: Some(40),
+            ..Config::default()
+        };
+        s.rates.low1 = Some(35.0);
+        let b = badges(&s, &warn, &p);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].2, true);
+    }
+
+    #[test]
+    fn items_upscaler_frames_and_generation_need_their_data() {
+        let p = Theme::Revive.palette();
+        let c = custom(&[Widget::Upscaler, Widget::FrameGen]);
+        let mut s = empty();
+        assert!(items(&s, &c, &p, false).is_empty());
+        // Frame generation off (1 or 0 frames per title frame) shows no row; the upscaler
+        // alone does.
+        s.generation = (1, "DLSS");
+        s.upscaler = Some(("FSR", 0.77));
+        let items = rows(&s, &c, &p, false);
+        assert_eq!(items.len(), 1);
+        let Item::Row { label, b, .. } = &items[0] else {
+            panic!()
+        };
+        assert_eq!(label.as_str(), l("hud.label.upscaler"));
+        assert_eq!(
+            b,
+            &vec![
+                cell("FSR", VALUE, p.value),
+                cell(l("hud.mode.ultra_quality"), UNIT, p.label),
+            ]
+        );
+        // Generation on without a shown rate: the shown side is a dash.
+        s.generation = (3, "XeFG");
+        s.upscaler = None;
+        let items = rows(&s, &c, &p, false);
+        assert_eq!(items.len(), 1);
+        let Item::Row { label, a, b, .. } = &items[0] else {
+            panic!()
+        };
+        assert_eq!(label.as_str(), l("hud.label.fg"));
+        assert_eq!(
+            a,
+            &Some(vec![
+                cell("3\u{d7}", VALUE, p.value),
+                cell("XeFG", UNIT, p.label),
+            ])
+        );
+        assert_eq!(b, &vec![cell(DASH, VALUE, p.label)]);
+    }
+}
