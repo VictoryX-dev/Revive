@@ -319,10 +319,13 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, opted_value, push, wait_all};
+    use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
+
+    /// The tests that share the worker's line and STATS take this first.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn opt_in_parsing_accepts_expected_values() {
@@ -341,6 +344,7 @@ mod tests {
     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.
     #[test]
     fn calls_run_in_order_and_a_drain_waits_for_them() {
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let seen = Arc::new(Mutex::new(Vec::new()));
         for i in 0..200u32 {
             let seen = Arc::clone(&seen);
@@ -384,5 +388,112 @@ mod tests {
         eprintln!(
             "BENCH submitahead 16calls/frame: {us_per_frame:.2} us/frame ({us_per_call:.2} us/call, {frames} frames)"
         );
+    }
+
+    /// The switch, the worker's line and the telemetry counters, end to end on the
+    /// real `vx-submit-ahead` worker: `on()` with the switch and late submission on,
+    /// `busy()` around a queued call, a late run, `drain` on the title's thread and
+    /// on the worker, and `line()` swapping the counters out.
+    #[test]
+    fn switch_busy_drain_counters_and_line() {
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = || -> [u64; N] { std::array::from_fn(|i| STATS[i].load(Ordering::Relaxed)) };
+
+        let saved = std::env::var_os("VICTORYX_SUBMIT_AHEAD");
+        // SAFETY: serialized under TEST_LOCK; no other test in this binary reads these variables.
+        unsafe {
+            std::env::set_var("VICTORYX_SUBMIT_AHEAD", "1");
+            std::env::remove_var("VICTORYX_GPU_TIMING");
+        }
+        assert!(on());
+        assert!(on());
+        assert!(!busy());
+        assert!(!WORKER.with(|w| w.get()));
+
+        // Two calls: the first blocks the worker, the second waits more than LATE_US behind it.
+        let before = snap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        push_call(move || {
+            rx.recv().unwrap();
+        });
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        push_call(move || flag.store(true, Ordering::Relaxed));
+        // Release the blocked call from another thread so the wait below is inside wait_all first.
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let _ = tx.send(());
+        });
+        wait_all(Drain::Release);
+        assert!(ran.load(Ordering::Relaxed));
+        assert!(!busy());
+        let after = snap();
+        assert_eq!(after[OTHER] - before[OTHER], 2);
+        assert_eq!(after[RUNS] - before[RUNS], 2);
+        assert_eq!(after[CALLS], before[CALLS]);
+        assert_eq!(after[LISTS], before[LISTS]);
+        assert_eq!(
+            after[DRAINS + 2 * Drain::Release as usize]
+                - before[DRAINS + 2 * Drain::Release as usize],
+            1
+        );
+        assert!(
+            after[LATE] - before[LATE] >= 1,
+            "the second call waited more than 8 ms to run"
+        );
+        assert!(after[DELAY_MOST_US] >= LATE_US);
+
+        // Busy around a queued call; `drain` on the title's thread waits for it.
+        let before = snap();
+        push_call(|| std::thread::sleep(std::time::Duration::from_millis(25)));
+        assert!(busy());
+        drain(Drain::Present);
+        assert!(!busy());
+        let after = snap();
+        assert_eq!(after[RUNS] - before[RUNS], 1);
+        assert_eq!(
+            after[DRAINS + 2 * Drain::Present as usize]
+                - before[DRAINS + 2 * Drain::Present as usize],
+            1
+        );
+        assert_eq!(
+            after[DRAINS + 2 * Drain::Fence as usize],
+            before[DRAINS + 2 * Drain::Fence as usize]
+        );
+
+        // On the worker thread `drain` returns at once, even with work still queued.
+        let before = snap();
+        push_call(|| {
+            assert!(WORKER.with(|w| w.get()));
+            drain(Drain::Other);
+        });
+        wait_all(Drain::Fence);
+        let after = snap();
+        assert_eq!(after[RUNS] - before[RUNS], 1);
+        assert_eq!(
+            after[DRAINS + 2 * Drain::Fence as usize] - before[DRAINS + 2 * Drain::Fence as usize],
+            1
+        );
+        assert_eq!(
+            after[DRAINS + 2 * Drain::Other as usize],
+            before[DRAINS + 2 * Drain::Other as usize]
+        );
+
+        // `line` with no frames leaves the counters; with frames it swaps them all out.
+        let before = snap();
+        line(0.0);
+        line(-3.0);
+        assert_eq!(snap(), before);
+        line(4.0);
+        assert_eq!(snap(), [0; N]);
+        line(1.0);
+        assert_eq!(snap(), [0; N]);
+
+        match saved {
+            // SAFETY: as above.
+            Some(v) => unsafe { std::env::set_var("VICTORYX_SUBMIT_AHEAD", v) },
+            // SAFETY: as above.
+            None => unsafe { std::env::remove_var("VICTORYX_SUBMIT_AHEAD") },
+        }
     }
 }
