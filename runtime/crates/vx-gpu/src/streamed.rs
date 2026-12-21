@@ -293,3 +293,92 @@ pub(crate) fn report(frames: f64) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_windows(w: Windows) {
+        WINDOWS[0].store(w.cpu, Relaxed);
+        WINDOWS[1].store(w.size, Relaxed);
+        WINDOWS[2].store(w.gpu, Relaxed);
+    }
+
+    #[test]
+    fn windows_bound_maps_only_addresses_inside_window_a() {
+        let w = Windows {
+            cpu: 0x1000,
+            size: 0x100,
+            gpu: 0x8000,
+        };
+        assert_eq!(w.bound(0x1000), 0x8000);
+        assert_eq!(w.bound(0x1010), 0x8010);
+        assert_eq!(w.bound(0x10ff), 0x80ff);
+        // The end of the window is outside it.
+        assert_eq!(w.bound(0x1100), 0x1100);
+        assert_eq!(w.bound(0x0fff), 0x0fff);
+        assert_eq!(w.bound(0), 0);
+        assert_eq!(w.bound(usize::MAX), usize::MAX);
+        // A zero-sized window maps nothing; equal bases leave the address as it is.
+        let empty = Windows {
+            cpu: 0x1000,
+            size: 0,
+            gpu: 0x8000,
+        };
+        assert_eq!(empty.bound(0x1000), 0x1000);
+        let same = Windows {
+            cpu: 0x1000,
+            size: 0x100,
+            gpu: 0x1000,
+        };
+        assert_eq!(same.bound(0x1010), 0x1010);
+    }
+
+    #[test]
+    fn windows_are_recorded_and_alias_maps_only_window_a() {
+        set_windows(Windows {
+            cpu: 0,
+            size: 0,
+            gpu: 0,
+        });
+        assert_eq!(windows(), None);
+        assert_eq!(alias(0x1000), None);
+        let w = Windows {
+            cpu: 0x1000,
+            size: 0x100,
+            gpu: 0x8000,
+        };
+        note_windows(w);
+        assert_eq!(windows(), Some(w));
+        assert_eq!(alias(0x1000), Some(0x8000));
+        assert_eq!(alias(0x10ff), Some(0x80ff));
+        // Outside window A, and already at a window-B address, nothing is aliased.
+        assert_eq!(alias(0x1100), None);
+        assert_eq!(alias(0x8000), None);
+        // Repeating the same windows changes nothing; new windows replace them.
+        note_windows(w);
+        assert_eq!(windows(), Some(w));
+        let moved = Windows {
+            cpu: 0x2000,
+            size: 0x200,
+            gpu: 0x9000,
+        };
+        note_windows(moved);
+        assert_eq!(windows(), Some(moved));
+        assert_eq!(alias(0x1000), None);
+        assert_eq!(alias(0x2010), Some(0x9010));
+        // A window size of zero reads as no windows at all.
+        set_windows(Windows {
+            cpu: 0x2000,
+            size: 0,
+            gpu: 0x9000,
+        });
+        assert_eq!(windows(), None);
+        assert_eq!(alias(0x2010), None);
+        set_windows(Windows {
+            cpu: 0,
+            size: 0,
+            gpu: 0,
+        });
+    }
+}
