@@ -272,7 +272,8 @@ pub fn tick_start() {
 
 #[cfg(test)]
 mod tests {
-    use super::{set, should_run, wanted};
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn antilag2_starts_off_is_asked_and_yields_to_framegen() {
@@ -287,5 +288,128 @@ mod tests {
         assert!(!should_run(false, true));
         assert!(should_run(true, false));
         assert!(!should_run(true, true));
+    }
+
+    #[test]
+    fn api_data_v1_carries_the_sdk_layout_and_modes() {
+        assert_eq!(std::mem::size_of::<ApiDataV1>(), 32);
+        assert_eq!((MODE_ON, MODE_OFF), (1, 2));
+        assert_ne!(NONE, MODE_ON);
+        assert_ne!(NONE, MODE_OFF);
+
+        let on = ApiDataV1::mode(MODE_ON);
+        assert_eq!(on.size, 32);
+        assert_eq!(on.version, 1);
+        assert_eq!(on.mode, MODE_ON);
+        assert!(on.control.is_null());
+        assert_eq!(on.control_len, 0);
+        assert_eq!(on.max_fps, 0);
+
+        let off = ApiDataV1::mode(MODE_OFF);
+        assert_eq!((off.size, off.version, off.mode), (32, 1, MODE_OFF));
+    }
+
+    #[repr(C)]
+    struct FakeObject {
+        vtbl: *const Vtbl,
+        updates: AtomicU32,
+        releases: AtomicU32,
+        size: AtomicU32,
+        version: AtomicU32,
+        mode: AtomicU32,
+        control: AtomicUsize,
+        control_len: AtomicU32,
+        max_fps: AtomicU32,
+    }
+
+    static FAKE_VTBL: Vtbl = Vtbl {
+        _query: 0,
+        _add_ref: 0,
+        release: fake_release,
+        update: fake_update,
+    };
+
+    unsafe extern "system" fn fake_update(this: *mut c_void, data: *mut c_void) -> HRESULT {
+        let o = unsafe { &*(this as *const FakeObject) };
+        let d = unsafe { &*(data as *const ApiDataV1) };
+        o.updates.fetch_add(1, Ordering::Relaxed);
+        o.size.store(d.size, Ordering::Relaxed);
+        o.version.store(d.version, Ordering::Relaxed);
+        o.mode.store(d.mode, Ordering::Relaxed);
+        o.control.store(d.control as usize, Ordering::Relaxed);
+        o.control_len.store(d.control_len, Ordering::Relaxed);
+        o.max_fps.store(d.max_fps, Ordering::Relaxed);
+        HRESULT(if d.mode == MODE_OFF {
+            0x8000_4005u32 as i32
+        } else {
+            0
+        })
+    }
+
+    unsafe extern "system" fn fake_release(this: *mut c_void) -> u32 {
+        let o = unsafe { &*(this as *const FakeObject) };
+        o.releases.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    #[test]
+    fn api_update_and_drop_call_through_the_vtable() {
+        let mut obj = FakeObject {
+            vtbl: &FAKE_VTBL,
+            updates: AtomicU32::new(0),
+            releases: AtomicU32::new(0),
+            size: AtomicU32::new(0),
+            version: AtomicU32::new(0),
+            mode: AtomicU32::new(0),
+            control: AtomicUsize::new(1),
+            control_len: AtomicU32::new(9),
+            max_fps: AtomicU32::new(9),
+        };
+        let api = Api((&mut obj as *mut FakeObject).cast());
+        let hr = api.update(MODE_ON);
+        assert!(hr.is_ok(), "{hr:?}");
+        assert_eq!(obj.updates.load(Ordering::Relaxed), 1);
+        assert_eq!(obj.size.load(Ordering::Relaxed), 32);
+        assert_eq!(obj.version.load(Ordering::Relaxed), 1);
+        assert_eq!(obj.mode.load(Ordering::Relaxed), MODE_ON);
+        assert_eq!(obj.control.load(Ordering::Relaxed), 0);
+        assert_eq!(obj.control_len.load(Ordering::Relaxed), 0);
+        assert_eq!(obj.max_fps.load(Ordering::Relaxed), 0);
+        assert_eq!(obj.releases.load(Ordering::Relaxed), 0);
+
+        // A refused update comes back as the driver's error, with the mode sent.
+        let hr = api.update(MODE_OFF);
+        assert!(hr.is_err());
+        assert_eq!(obj.mode.load(Ordering::Relaxed), MODE_OFF);
+        assert_eq!(obj.updates.load(Ordering::Relaxed), 2);
+        assert_eq!(obj.releases.load(Ordering::Relaxed), 0);
+
+        drop(api);
+        assert_eq!(obj.releases.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn status_is_empty_while_off_and_waits_for_the_next_tick_once_asked() {
+        set(false);
+        assert!(!wanted());
+        assert!(!fg_enabled());
+        assert_eq!(status(), "");
+
+        // Off: a tick start touches neither the driver nor the mode it was given.
+        let given_before = GIVEN.load(Relaxed);
+        let asked_before = ASKED.load(Relaxed);
+        tick_start();
+        assert_eq!(GIVEN.load(Relaxed), given_before);
+        assert_eq!(ASKED.load(Relaxed), asked_before);
+        assert_eq!(status(), "");
+
+        // Asked for, no interface made yet, no frame generation: the next tick is named.
+        assert!(API.get().is_none(), "another test made the interface");
+        set(true);
+        assert!(wanted());
+        assert_eq!(status(), vx_core::i18n::text("status.antilag2_next_tick"));
+
+        set(false);
+        assert_eq!(status(), "");
     }
 }
