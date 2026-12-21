@@ -406,3 +406,73 @@ unsafe extern "C" fn on_description(add: AddDescription, _user: *mut c_void) {
     // callback returns, as it asks.
     unsafe { add(KEY_APPLICATION, c"victory".as_ptr()) };
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ok_rejects_the_failure_range_only() {
+        assert!(ok(0));
+        assert!(ok(1));
+        assert!(ok(0x000F_FFFF));
+        assert!(ok(0x1BAD_0000));
+        assert!(!ok(0xBAD0_0000));
+        assert!(!ok(0xBAD0_0001));
+        assert!(!ok(0xBAD0_FFFF));
+    }
+
+    #[test]
+    fn said_names_known_failures_and_prints_others_in_hex() {
+        assert_eq!(
+            said(0xBAD0_0001),
+            "the library is of another API version (result 0xbad00001)"
+        );
+        assert_eq!(said(0xBAD0_0003), "not an NVIDIA card (result 0xbad00003)");
+        assert_eq!(
+            said(0xBAD0_0007),
+            "the driver's NvAPI is too old (result 0xbad00007)"
+        );
+        assert_eq!(said(0xBAD0_0009), "already initialised (result 0xbad00009)");
+        assert_eq!(
+            said(0xBAD0_000B),
+            "the driver failed to initialise it (result 0xbad0000b)"
+        );
+        assert_eq!(
+            said(0xBAD0_000C),
+            "the driver is too old (result 0xbad0000c)"
+        );
+        assert_eq!(
+            said(0xBAD0_0014),
+            "this D3D12 runtime is not supported (result 0xbad00014)"
+        );
+        assert_eq!(
+            said(0xBAD0_0015),
+            "a tool that intercepts D3D12 is in the process (PIX) (result 0xbad00015)"
+        );
+        assert_eq!(
+            said(0xBAD0_0016),
+            "forced off for this user (registry, NVIDIA Corporation\\Nsight Aftermath\\ForceOff) (result 0xbad00016)"
+        );
+        assert_eq!(said(0), "result 0x0");
+        assert_eq!(said(0xBAD0_0002), "result 0xbad00002");
+        assert_eq!(said(0x8007_0001), "result 0x80070001");
+    }
+
+    #[test]
+    fn sdk_constants_match_the_declared_header_values() {
+        assert_eq!(API, 0x21B);
+        assert_eq!(DLL, "GFSDK_Aftermath_Lib.x64.dll");
+        assert_eq!(WATCH_DX, 0x1);
+        assert_eq!(DEFER_DEBUG_INFO, 0x1);
+        assert_eq!(FEATURES, 0xA);
+        assert_eq!(DECODE, 0x3EFF);
+        assert_eq!(DECODE & 0x100, 0);
+        assert_eq!(KEY_APPLICATION, 0x1);
+        assert_eq!(
+            (NOT_STARTED, COLLECTING_FAILED, FINISHED, UNKNOWN),
+            (0, 2, 4, 5)
+        );
+        assert_eq!(END_S, 15);
+    }
+}
