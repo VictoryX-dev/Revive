@@ -514,3 +514,59 @@ impl CardRow {
         let _ = at;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn the_feature_flag_and_connection_state_match_the_build() {
+        assert_eq!(ON, cfg!(feature = "tracy"));
+        assert!(!connected());
+        #[cfg(not(feature = "tracy"))]
+        assert!(!fine());
+    }
+
+    #[test]
+    fn zones_are_off_without_a_profiler() {
+        assert!(!Zone::off().on());
+        assert!(!Zone::at(location!("test zone")).on());
+        assert!(!Zone::named("a name made at run time").on());
+        assert!(!Zone::fine_at(location!("a fine zone")).on());
+        assert!(!zone!("a zone").on());
+        assert!(!zone!("a zone", "text {}", 1).on());
+        assert!(!zone_fine!("a fine zone").on());
+        assert!(!zone_fine!("a fine zone", "text {}", 1).on());
+    }
+
+    #[test]
+    fn text_plot_and_message_arguments_are_not_evaluated() {
+        let hits = Cell::new(0);
+        let bump = || {
+            hits.set(hits.get() + 1);
+            7
+        };
+        let _ = zone!("zone", "value {}", bump());
+        let h0 = hits.get();
+        let _ = zone_fine!("fine", "value {}", bump());
+        let h1 = hits.get();
+        plot!("a plot", bump());
+        let h2 = hits.get();
+        message!("a message {}", bump());
+        let h3 = hits.get();
+        frame_mark_named!("a frame set");
+        let h4 = hits.get();
+        assert_eq!((h0, h1, h2, h3, h4), (0, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn the_bookkeeping_calls_do_nothing_and_do_not_panic() {
+        frame_mark();
+        thread_name("a thread");
+        title_thread_name("a title thread");
+        title_thread_name("again");
+        wait_for_profiler();
+        assert!(CardRow::new("card row", 0, 1.0).is_none());
+    }
+}
