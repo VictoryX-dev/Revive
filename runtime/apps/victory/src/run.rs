@@ -268,6 +268,9 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Hair in the sun's hair tile shadows (VICTORYX_HAIR_TILE_SHADOWS=off leaves it out); the
+    // title's bytes are compared first. No title thread runs yet.
+    crate::hair::install(image.base(), image.info().size_of_image as usize);
     // Direct 1:1 mouse camera (`VICTORYX_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vx_hle::mousehook::install(image.base()) };

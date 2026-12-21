@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod hair;
 mod heap_events;
 mod hooks;
 mod host_name;
