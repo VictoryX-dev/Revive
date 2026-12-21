@@ -365,4 +365,319 @@ mod tests {
         assert_eq!(s.px[(7 * 8 + 7) * 4 + 3], 255);
         assert_eq!(s.px[3], 0);
     }
+
+    fn surface<'a>(px: &'a mut [u8], w: u32, h: u32) -> Surface<'a> {
+        Surface {
+            px,
+            w,
+            h,
+            o: (0.0, 0.0),
+            halo: false,
+        }
+    }
+
+    fn alpha_at(px: &[u8], w: u32, x: u32, y: u32) -> u8 {
+        px[((y * w + x) * 4 + 3) as usize]
+    }
+
+    #[test]
+    fn put_clips_to_the_picture_and_clamps_alpha() {
+        let mut px = vec![0u8; 2 * 2 * 4];
+        let mut s = surface(&mut px, 2, 2);
+        s.put(0, 0, [255, 255, 255], 0.5);
+        assert_eq!(&s.px[0..4], &[128, 128, 128, 128]);
+        // Off the picture, or nothing to lay down.
+        s.put(2, 0, [255, 0, 0], 1.0);
+        s.put(0, 2, [255, 0, 0], 1.0);
+        s.put(0, 0, [255, 0, 0], 0.0);
+        s.put(0, 0, [255, 0, 0], -1.0);
+        assert_eq!(&s.px[0..4], &[128, 128, 128, 128]);
+        // Alpha above one is one.
+        s.put(1, 1, [10, 20, 30], 5.0);
+        assert_eq!(&s.px[12..16], &[10, 20, 30, 255]);
+        // Straight alpha: nothing for a clear pixel, the colour back for a laid one.
+        let out = s.straight();
+        assert_eq!(out[0], [255, 255, 255, 128]);
+        assert_eq!(out[1], [0, 0, 0, 0]);
+        assert_eq!(out[3], [10, 20, 30, 255]);
+        // Premultiplied colour is clamped when straightened.
+        let mut px = vec![255, 255, 255, 128];
+        let s = surface(&mut px, 1, 1);
+        assert_eq!(s.straight(), vec![[255, 255, 255, 128]]);
+    }
+
+    #[test]
+    fn distance_and_cover_measure_a_rounded_box() {
+        let r = Rect::new(0.0, 0.0, 40.0, 20.0, 8.0);
+        // At the middle, the nearest edge is half the height away.
+        assert_eq!(r.distance(20.0, 10.0), -10.0);
+        assert_eq!(r.distance(20.0, 0.0), 0.0);
+        assert_eq!(r.distance(20.0, -3.0), 3.0);
+        // The radius is held to half the shorter side.
+        let r = Rect::new(0.0, 0.0, 10.0, 4.0, 100.0);
+        assert_eq!(r.distance(5.0, 2.0), -2.0);
+        assert_eq!(r.distance(5.0, 0.0), 0.0);
+        // A box moved moves its distance with it.
+        let moved = Rect::new(0.0, 0.0, 40.0, 20.0, 8.0).moved((5.0, -2.0));
+        assert_eq!(moved, Rect::new(5.0, -2.0, 45.0, 18.0, 8.0));
+        assert_eq!(moved.distance(25.0, 8.0), -10.0);
+        // An empty or inverted box is far from everything.
+        assert_eq!(
+            Rect::new(10.0, 0.0, 0.0, 20.0, 0.0).distance(5.0, 10.0),
+            f32::MAX
+        );
+        assert_eq!(Rect::new(0.0, 0.0, 10.0, 20.0, 0.0).cover(5.0, 10.0), 1.0);
+    }
+
+    #[test]
+    fn fill_grades_from_top_to_bottom_and_respects_offset_and_clip() {
+        let mut px = vec![0u8; 4 * 4 * 4];
+        let mut s = surface(&mut px, 4, 4);
+        s.fill(
+            Rect::new(0.0, 0.0, 4.0, 4.0, 0.0),
+            [0, 0, 0],
+            [200, 200, 200],
+            1.0,
+            None,
+        );
+        for y in 0..4u32 {
+            assert_eq!(s.px[((y * 4) * 4) as usize], 25 + 50 * y as u8);
+            assert_eq!(alpha_at(s.px, 4, 3, y), 255);
+        }
+
+        // The offset moves the shape inside the picture.
+        let mut px = vec![0u8; 4 * 2 * 4];
+        let mut s = surface(&mut px, 4, 2);
+        s.o = (1.0, 0.0);
+        s.fill(
+            Rect::new(0.0, 0.0, 2.0, 2.0, 0.0),
+            [255, 255, 255],
+            [255, 255, 255],
+            1.0,
+            None,
+        );
+        assert_eq!(alpha_at(s.px, 4, 0, 0), 0);
+        assert_eq!(alpha_at(s.px, 4, 1, 0), 255);
+        assert_eq!(alpha_at(s.px, 4, 2, 0), 255);
+        assert_eq!(alpha_at(s.px, 4, 3, 0), 0);
+
+        // A clip keeps only where it covers too.
+        let mut px = vec![0u8; 4 * 4 * 4];
+        let mut s = surface(&mut px, 4, 4);
+        s.fill(
+            Rect::new(0.0, 0.0, 4.0, 4.0, 0.0),
+            [255, 255, 255],
+            [255, 255, 255],
+            1.0,
+            Some(Rect::new(0.0, 0.0, 2.0, 4.0, 0.0)),
+        );
+        assert_eq!(alpha_at(s.px, 4, 1, 0), 255);
+        assert_eq!(alpha_at(s.px, 4, 2, 0), 0);
+        assert_eq!(alpha_at(s.px, 4, 3, 0), 0);
+
+        // Half alpha lands premultiplied.
+        let mut px = vec![0u8; 2 * 2 * 4];
+        let mut s = surface(&mut px, 2, 2);
+        s.fill(
+            Rect::new(0.0, 0.0, 2.0, 2.0, 0.0),
+            [200, 100, 50],
+            [200, 100, 50],
+            0.5,
+            None,
+        );
+        assert_eq!(&s.px[0..4], &[100, 50, 25, 128]);
+    }
+
+    #[test]
+    fn outline_draws_only_the_ring_inside_the_rect() {
+        let mut px = vec![0u8; 10 * 10 * 4];
+        let mut s = surface(&mut px, 10, 10);
+        s.outline(
+            Rect::new(2.0, 2.0, 8.0, 8.0, 0.0),
+            1.0,
+            [255, 255, 255],
+            1.0,
+        );
+        // The ring: the edge pixels and the corners are drawn, the middle is left alone.
+        assert_eq!(alpha_at(s.px, 10, 2, 4), 255);
+        assert_eq!(alpha_at(s.px, 10, 2, 2), 255);
+        assert_eq!(alpha_at(s.px, 10, 7, 7), 255);
+        assert_eq!(alpha_at(s.px, 10, 4, 4), 0);
+        assert_eq!(alpha_at(s.px, 10, 0, 0), 0);
+        assert_eq!(alpha_at(s.px, 10, 9, 9), 0);
+
+        // A rounded outline leaves its cut corners clear.
+        let mut px = vec![0u8; 10 * 10 * 4];
+        let mut s = surface(&mut px, 10, 10);
+        s.outline(
+            Rect::new(0.0, 0.0, 10.0, 10.0, 4.0),
+            2.0,
+            [255, 255, 255],
+            1.0,
+        );
+        assert_eq!(alpha_at(s.px, 10, 0, 0), 0);
+        assert_eq!(alpha_at(s.px, 10, 5, 0), 255);
+        assert_eq!(alpha_at(s.px, 10, 5, 5), 0);
+    }
+
+    #[test]
+    fn line_covers_its_stroke_and_round_ends() {
+        let mut px = vec![0u8; 12 * 5 * 4];
+        let mut s = surface(&mut px, 12, 5);
+        s.line((2.0, 2.5), (10.0, 2.5), 2.0, [255, 255, 255], 1.0);
+        assert_eq!(alpha_at(s.px, 12, 5, 2), 255);
+        assert_eq!(alpha_at(s.px, 12, 5, 1), 128);
+        assert_eq!(alpha_at(s.px, 12, 5, 0), 0);
+        assert_eq!(alpha_at(s.px, 12, 5, 3), 128);
+        assert_eq!(alpha_at(s.px, 12, 5, 4), 0);
+        // The round end reaches half a pixel past the endpoint and no further.
+        assert_eq!(alpha_at(s.px, 12, 1, 2), 255);
+        assert_eq!(alpha_at(s.px, 12, 0, 2), 0);
+        assert_eq!(alpha_at(s.px, 12, 10, 2), 255);
+        assert_eq!(alpha_at(s.px, 12, 11, 2), 0);
+
+        // A line from a point to itself is a dot at that point.
+        let mut px = vec![0u8; 8 * 8 * 4];
+        let mut s = surface(&mut px, 8, 8);
+        s.line((4.5, 4.5), (4.5, 4.5), 2.0, [255, 255, 255], 1.0);
+        assert_eq!(alpha_at(s.px, 8, 4, 4), 255);
+        assert_eq!(alpha_at(s.px, 8, 0, 0), 0);
+
+        // The offset moves the line.
+        let mut px = vec![0u8; 12 * 5 * 4];
+        let mut s = surface(&mut px, 12, 5);
+        s.o = (1.0, 1.0);
+        s.line((2.0, 2.5), (10.0, 2.5), 2.0, [255, 255, 255], 1.0);
+        assert_eq!(alpha_at(s.px, 12, 0, 0), 0);
+        assert_eq!(alpha_at(s.px, 12, 5, 2), 128);
+        assert_eq!(alpha_at(s.px, 12, 5, 3), 255);
+    }
+
+    #[test]
+    fn under_fades_from_the_line_to_the_base() {
+        let mut px = vec![0u8; 4 * 6 * 4];
+        let mut s = surface(&mut px, 4, 6);
+        s.under(&[(0.0, 1.0), (3.0, 1.0)], 5.0, [255, 255, 255], 1.0, 0.25);
+        // Full at the line, fading toward the base; nothing above the line or at the base's row.
+        assert_eq!(alpha_at(s.px, 4, 0, 0), 0);
+        assert_eq!(alpha_at(s.px, 4, 0, 1), 231);
+        assert_eq!(alpha_at(s.px, 4, 0, 4), 88);
+        assert_eq!(alpha_at(s.px, 4, 0, 5), 0);
+        // The span ends at the last point's column.
+        assert_eq!(alpha_at(s.px, 4, 2, 2), alpha_at(s.px, 4, 0, 2));
+        assert_eq!(alpha_at(s.px, 4, 3, 2), 0);
+
+        // Nothing for no points, and a single point has no span to fill.
+        let mut px = vec![0u8; 4 * 6 * 4];
+        let mut s = surface(&mut px, 4, 6);
+        s.under(&[], 5.0, [255, 255, 255], 1.0, 0.25);
+        s.under(&[(1.0, 1.0)], 5.0, [255, 255, 255], 1.0, 0.25);
+        assert!(s.px.iter().all(|&b| b == 0));
+
+        // A sloped line follows its points.
+        let mut px = vec![0u8; 6 * 6 * 4];
+        let mut s = surface(&mut px, 6, 6);
+        s.under(&[(0.0, 1.0), (5.5, 3.0)], 5.0, [255, 255, 255], 1.0, 1.0);
+        assert_eq!(alpha_at(s.px, 6, 0, 0), 0);
+        assert_eq!(alpha_at(s.px, 6, 0, 1), 209);
+        assert_eq!(alpha_at(s.px, 6, 0, 2), 255);
+        assert_eq!(alpha_at(s.px, 6, 5, 1), 0);
+        assert_eq!(alpha_at(s.px, 6, 5, 3), 255);
+    }
+
+    #[test]
+    fn dashes_leave_gaps_between_their_dashes() {
+        let mut px = vec![0u8; 20 * 3 * 4];
+        let mut s = surface(&mut px, 20, 3);
+        s.dashes(0.0, 12.0, 1.5, 1.0, (4.0, 2.0), [255, 255, 255], 1.0);
+        for x in [0u32, 1, 2, 3, 6, 7, 8, 9] {
+            assert_eq!(alpha_at(s.px, 20, x, 1), 255, "x {x}");
+        }
+        for x in [4u32, 5, 10, 11, 12, 19] {
+            assert_eq!(alpha_at(s.px, 20, x, 1), 0, "x {x}");
+        }
+        assert_eq!(alpha_at(s.px, 20, 0, 0), 0);
+        assert_eq!(alpha_at(s.px, 20, 0, 2), 0);
+
+        // A thick dash has soft top and bottom rows.
+        let mut px = vec![0u8; 6 * 3 * 4];
+        let mut s = surface(&mut px, 6, 3);
+        s.dashes(0.0, 4.0, 1.5, 2.0, (10.0, 0.0), [255, 255, 255], 1.0);
+        assert_eq!(alpha_at(s.px, 6, 1, 0), 128);
+        assert_eq!(alpha_at(s.px, 6, 1, 1), 255);
+        assert_eq!(alpha_at(s.px, 6, 1, 2), 128);
+        assert_eq!(alpha_at(s.px, 6, 4, 1), 0);
+    }
+
+    #[test]
+    fn polygon_fills_convex_shapes_in_either_winding_and_ignores_short_input() {
+        let mut px = vec![0u8; 8 * 8 * 4];
+        let mut s = surface(&mut px, 8, 8);
+        s.polygon(
+            &[(2.5, 2.5), (6.5, 2.5), (6.5, 6.5), (2.5, 6.5)],
+            [255, 255, 255],
+            1.0,
+        );
+        // Inside is full, a pixel centred on the edge is half, outside is clear.
+        assert_eq!(alpha_at(s.px, 8, 3, 3), 255);
+        assert_eq!(alpha_at(s.px, 8, 2, 2), 128);
+        assert_eq!(alpha_at(s.px, 8, 1, 1), 0);
+        assert_eq!(alpha_at(s.px, 8, 7, 7), 0);
+
+        // The opposite winding fills the same.
+        let mut px = vec![0u8; 8 * 8 * 4];
+        let mut s = surface(&mut px, 8, 8);
+        s.polygon(
+            &[(2.5, 2.5), (2.5, 6.5), (6.5, 6.5), (6.5, 2.5)],
+            [255, 255, 255],
+            1.0,
+        );
+        assert_eq!(alpha_at(s.px, 8, 3, 3), 255);
+        assert_eq!(alpha_at(s.px, 8, 2, 2), 128);
+        assert_eq!(alpha_at(s.px, 8, 1, 1), 0);
+
+        // Fewer than three points draw nothing; the offset moves the shape.
+        let mut px = vec![0u8; 8 * 8 * 4];
+        let mut s = surface(&mut px, 8, 8);
+        s.polygon(&[(0.0, 0.0), (8.0, 8.0)], [255, 255, 255], 1.0);
+        assert!(s.px.iter().all(|&b| b == 0));
+        s.o = (2.0, 2.0);
+        s.polygon(
+            &[(0.5, 0.5), (4.5, 0.5), (4.5, 4.5), (0.5, 4.5)],
+            [255, 255, 255],
+            1.0,
+        );
+        assert_eq!(alpha_at(s.px, 8, 1, 1), 0);
+        assert_eq!(alpha_at(s.px, 8, 3, 3), 255);
+    }
+
+    #[test]
+    fn logo_draws_the_emblem_and_a_halo_when_asked() {
+        let mut plain = vec![0u8; 64 * 48 * 4];
+        let mut s = surface(&mut plain, 64, 48);
+        let w = s.logo(10.0, 24.0, 16.0);
+        assert!(w > 0.0);
+        let drawn = s.px.chunks_exact(4).filter(|p| p[3] > 0).count();
+        assert!(drawn > 0);
+        let colour = s.straight();
+        assert!(colour.iter().any(|p| p[3] == 255));
+
+        let mut haloed = vec![0u8; 64 * 48 * 4];
+        let mut s = surface(&mut haloed, 64, 48);
+        s.halo = true;
+        assert_eq!(s.logo(10.0, 24.0, 16.0), w);
+        let with_halo = s.px.chunks_exact(4).filter(|p| p[3] > 0).count();
+        assert!(with_halo > drawn, "halo {with_halo} drawn {drawn}");
+        // The halo is a dark blue-grey under the emblem.
+        assert!(
+            s.px.chunks_exact(4)
+                .any(|p| p[3] > 0 && p[0] < 60 && p[1] < 60 && p[2] < 60)
+        );
+
+        // A height too small for a pixel draws nothing.
+        let mut px = vec![0u8; 16 * 16 * 4];
+        let mut s = surface(&mut px, 16, 16);
+        assert_eq!(s.logo(2.0, 8.0, 0.0), 0.0);
+        assert!(s.px.iter().all(|&b| b == 0));
+    }
 }
