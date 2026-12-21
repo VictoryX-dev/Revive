@@ -458,3 +458,247 @@ pub(crate) fn report(frames: f64) {
         longest as f64 / 1e3
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timed_returns_the_closure_value() {
+        let out = timed(|| 41 + 1, |r| if *r == 42 { Vm::Query } else { Vm::Write });
+        assert_eq!(out, 42);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    mod counted {
+        use super::super::*;
+        use std::sync::Mutex;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        static LOCK: Mutex<()> = Mutex::new(());
+
+        fn reset() {
+            for p in 0..PHASES {
+                stats::WALL[p].store(0, Relaxed);
+                stats::SPARED[p].store(0, Relaxed);
+                for k in 0..KINDS {
+                    for i in 0..4 {
+                        stats::CALLS[p][k][i].store(0, Relaxed);
+                    }
+                }
+            }
+            for i in 0..3 {
+                stats::REMAPPED[i].store(0, Relaxed);
+            }
+            for i in 0..6 {
+                stats::MAPPINGS[i].store(0, Relaxed);
+            }
+            for c in stats::CALLERS.iter() {
+                c.store(0, Relaxed);
+            }
+            stats::IMAGE.store(0, Relaxed);
+            for o in stats::ORIGINS.iter() {
+                for i in 0..4 {
+                    o[i].store(0, Relaxed);
+                }
+            }
+            for i in 0..2 {
+                stats::ALIASES[i].store(0, Relaxed);
+                stats::LONGEST[i].store(0, Relaxed);
+            }
+            stats::NOW.with(|n| n.set((0, None)));
+        }
+
+        fn phase() -> u8 {
+            stats::NOW.with(|n| n.get().0)
+        }
+
+        #[test]
+        fn timed_counts_the_call_in_the_current_phase_and_kind() {
+            let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            reset();
+            let out = timed(|| 7u32, |r| if *r == 7 { Vm::Query } else { Vm::Write });
+            assert_eq!(out, 7);
+            assert_eq!(stats::CALLS[0][Vm::Query as usize][0].load(Relaxed), 1);
+            assert_eq!(stats::CALLS[0][Vm::Write as usize][0].load(Relaxed), 0);
+            {
+                let _card = enter(Phase::Card);
+                timed(|| "x", |_| Vm::Protect);
+            }
+            let card = Phase::Card as usize;
+            assert_eq!(stats::CALLS[card][Vm::Protect as usize][0].load(Relaxed), 1);
+            assert_eq!(stats::CALLS[0][Vm::Protect as usize][0].load(Relaxed), 0);
+        }
+
+        #[test]
+        fn enter_set_and_drop_walk_the_phases() {
+            let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            reset();
+            assert_eq!(phase(), Phase::Outside as u8);
+            {
+                let _begin = enter(Phase::Begin);
+                assert_eq!(phase(), Phase::Begin as u8);
+                assert!(stats::NOW.with(|n| n.get().1.is_some()));
+                set(Phase::Snapshot);
+                assert_eq!(phase(), Phase::Snapshot as u8);
+                {
+                    let _back = enter(Phase::Back);
+                    assert_eq!(phase(), Phase::Back as u8);
+                }
+                // The place entered inside a stage gives the stage back.
+                assert_eq!(phase(), Phase::Snapshot as u8);
+                set(Phase::Card);
+                assert_eq!(phase(), Phase::Card as u8);
+            }
+            // Leaving the outermost place returns to no phase.
+            assert_eq!(phase(), Phase::Outside as u8);
+            let nested = enter(Phase::Begin);
+            let inner = enter(Phase::Refresh);
+            drop(inner);
+            assert_eq!(phase(), Phase::Begin as u8);
+            drop(nested);
+            assert_eq!(phase(), Phase::Outside as u8);
+        }
+
+        #[test]
+        fn spared_remapped_aliases_and_mapping_notes_count() {
+            let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            reset();
+            spared();
+            spared();
+            {
+                let _card = enter(Phase::Card);
+                spared();
+            }
+            assert_eq!(stats::SPARED[0].load(Relaxed), 2);
+            assert_eq!(stats::SPARED[Phase::Card as usize].load(Relaxed), 1);
+            drop(remapped(4096));
+            assert_eq!(stats::REMAPPED[0].load(Relaxed), 1);
+            assert_eq!(stats::REMAPPED[1].load(Relaxed), 4096);
+            aliases_released(3);
+            assert_eq!(stats::ALIASES[0].load(Relaxed), 1);
+            assert_eq!(stats::ALIASES[1].load(Relaxed), 3);
+            mapping_note(0, 5);
+            mapping_note(5, 7);
+            mapping_note(6, 9);
+            mapping_note(usize::MAX, 1);
+            assert_eq!(stats::MAPPINGS[0].load(Relaxed), 5);
+            assert_eq!(stats::MAPPINGS[5].load(Relaxed), 7);
+            assert_eq!(stats::MAPPINGS[1].load(Relaxed), 0);
+        }
+
+        #[test]
+        fn mapping_change_tracks_origins_and_title_callers() {
+            let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            reset();
+            mapping_change(crate::MappingOrigin::Scatter, true, 10);
+            mapping_change(crate::MappingOrigin::Scatter, false, 4);
+            assert_eq!(
+                [0, 1, 2, 3].map(|i| stats::ORIGINS[0][i].load(Relaxed)),
+                [1, 10, 1, 4]
+            );
+            // The first caller address keeps a slot; the same address reuses it.
+            mapping_change(
+                crate::MappingOrigin::Title {
+                    at: 0x1000,
+                    image: 0x1_0000,
+                },
+                true,
+                2,
+            );
+            assert_eq!(stats::IMAGE.load(Relaxed), 0x1_0000);
+            assert_eq!(stats::CALLERS[0].load(Relaxed), 0x1000);
+            assert_eq!(
+                [0, 1, 2, 3].map(|i| stats::ORIGINS[1][i].load(Relaxed)),
+                [1, 2, 0, 0]
+            );
+            mapping_change(
+                crate::MappingOrigin::Title {
+                    at: 0x1000,
+                    image: 0x1_0000,
+                },
+                false,
+                3,
+            );
+            assert_eq!(
+                [0, 1, 2, 3].map(|i| stats::ORIGINS[1][i].load(Relaxed)),
+                [1, 2, 1, 3]
+            );
+            // Further distinct addresses take the next slots; past them all share one origin.
+            mapping_change(
+                crate::MappingOrigin::Title {
+                    at: 0x2000,
+                    image: 0x1_0000,
+                },
+                true,
+                1,
+            );
+            mapping_change(
+                crate::MappingOrigin::Title {
+                    at: 0x3000,
+                    image: 0x1_0000,
+                },
+                true,
+                1,
+            );
+            mapping_change(
+                crate::MappingOrigin::Title {
+                    at: 0x4000,
+                    image: 0x1_0000,
+                },
+                true,
+                1,
+            );
+            mapping_change(
+                crate::MappingOrigin::Title {
+                    at: 0x5000,
+                    image: 0x1_0000,
+                },
+                true,
+                1,
+            );
+            mapping_change(
+                crate::MappingOrigin::Title {
+                    at: 0,
+                    image: 0x1_0000,
+                },
+                true,
+                1,
+            );
+            for o in 2..=4 {
+                assert_eq!(stats::ORIGINS[o][0].load(Relaxed), 1);
+                assert_eq!(stats::ORIGINS[o][1].load(Relaxed), 1);
+            }
+            assert_eq!(stats::ORIGINS[5][0].load(Relaxed), 2);
+            assert_eq!(stats::ORIGINS[5][1].load(Relaxed), 2);
+        }
+
+        #[test]
+        fn report_drains_the_counters() {
+            let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            reset();
+            {
+                let _begin = enter(Phase::Begin);
+                timed(|| (), |_| Vm::Watch);
+            }
+            spared();
+            drop(remapped(10));
+            aliases_released(1);
+            mapping_note(1, 1);
+            mapping_change(crate::MappingOrigin::Scatter, true, 1);
+            report(1.0);
+            for p in 0..PHASES {
+                assert_eq!(stats::WALL[p].load(Relaxed), 0);
+                assert_eq!(stats::SPARED[p].load(Relaxed), 0);
+                for k in 0..KINDS {
+                    assert_eq!(stats::CALLS[p][k][0].load(Relaxed), 0);
+                }
+            }
+            assert_eq!(stats::REMAPPED[0].load(Relaxed), 0);
+            assert_eq!(stats::MAPPINGS[1].load(Relaxed), 0);
+            assert_eq!(stats::ORIGINS[0][0].load(Relaxed), 0);
+            assert_eq!(stats::ALIASES[0].load(Relaxed), 0);
+            assert_eq!(stats::LONGEST[0].load(Relaxed), 0);
+        }
+    }
+}
