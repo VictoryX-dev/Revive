@@ -547,3 +547,232 @@ unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), Slo
     unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vx_pe::SectionInfo;
+
+    const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+
+    fn section(name: &str, rva: u32, virtual_size: u32, characteristics: u32) -> SectionInfo {
+        SectionInfo {
+            name: name.to_owned(),
+            rva,
+            virtual_size,
+            file_offset: 0,
+            file_size: 0,
+            characteristics,
+        }
+    }
+
+    fn info(
+        characteristics: u16,
+        entry_rva: u32,
+        size_of_image: u32,
+        sections: Vec<SectionInfo>,
+    ) -> ImageInfo {
+        ImageInfo {
+            machine: 0x8664,
+            characteristics,
+            timestamp: 0,
+            subsystem: 3,
+            dll_characteristics: 0,
+            image_base: 0x1_4000_0000,
+            size_of_image,
+            entry_rva,
+            stack_reserve: 0,
+            stack_commit: 0,
+            sections,
+            imports: Vec::new(),
+            delay_imports: Vec::new(),
+            exports: Vec::new(),
+            tls: None,
+            has_relocations: false,
+            has_exception_table: false,
+            has_load_config: false,
+            codeview: None,
+        }
+    }
+
+    fn image(base: usize, info: ImageInfo) -> LoadedImage {
+        LoadedImage {
+            module: base as HMODULE,
+            path: PathBuf::new(),
+            info,
+        }
+    }
+
+    fn sample(base: usize, characteristics: u16, entry_rva: u32) -> LoadedImage {
+        image(
+            base,
+            info(
+                characteristics,
+                entry_rva,
+                0x4000,
+                vec![
+                    section(".text", 0x1000, 0x200, 0x6000_0020),
+                    section(".rdata", 0x2000, 0x100, 0x4000_0040),
+                    section(".data", 0x3000, 0x80, 0xC000_0040),
+                ],
+            ),
+        )
+    }
+
+    #[test]
+    fn code_address_maps_code_sections_and_rejects_others() {
+        let img = sample(0x1000_0000, 0, 0);
+        assert_eq!(img.code_address(0x1000).unwrap(), 0x1000_1000);
+        assert_eq!(img.code_address(0x11FF).unwrap(), 0x1000_11FF);
+        // One past the code section is in no section.
+        assert!(matches!(
+            img.code_address(0x1200),
+            Err(SlotError::NotCode { rva: 0x1200 })
+        ));
+        // Data sections are not code.
+        assert!(matches!(
+            img.code_address(0x2000),
+            Err(SlotError::NotCode { rva: 0x2000 })
+        ));
+        assert!(matches!(
+            img.code_address(0x3000),
+            Err(SlotError::NotCode { rva: 0x3000 })
+        ));
+        // Outside the image, including the very end and the top of the range.
+        assert!(matches!(
+            img.code_address(0x4000),
+            Err(SlotError::OutsideImage { rva: 0x4000 })
+        ));
+        assert!(matches!(
+            img.code_address(u32::MAX),
+            Err(SlotError::OutsideImage { rva: u32::MAX })
+        ));
+        // A section whose end overflows the RVA range is never matched.
+        let overflow = image(
+            0x1000_0000,
+            info(
+                0,
+                0,
+                0x4000,
+                vec![section(".ovf", 0x3FF0, 0xFFFF_FFF0, SCN_MEM_EXECUTE)],
+            ),
+        );
+        assert!(matches!(
+            overflow.code_address(0x3FF8),
+            Err(SlotError::NotCode { rva: 0x3FF8 })
+        ));
+    }
+
+    #[test]
+    fn pointer_slot_checks_bounds_alignment_and_data_sections() {
+        let img = sample(0x1000_0000, 0, 0);
+        assert!(matches!(
+            img.pointer_slot(0x3FFC),
+            Err(SlotError::OutsideImage { rva: 0x3FFC })
+        ));
+        assert!(matches!(
+            img.pointer_slot(u32::MAX),
+            Err(SlotError::OutsideImage { rva: u32::MAX })
+        ));
+        assert!(matches!(
+            img.pointer_slot(0x2004),
+            Err(SlotError::Misaligned { rva: 0x2004 })
+        ));
+        assert!(matches!(
+            img.pointer_slot(0x1000),
+            Err(SlotError::NotData { rva: 0x1000 })
+        ));
+        assert!(matches!(
+            img.pointer_slot(0x2F00),
+            Err(SlotError::NotData { rva: 0x2F00 })
+        ));
+        let slot = img.pointer_slot(0x2008).unwrap();
+        assert_eq!(slot as usize, 0x1000_2008);
+        let slot = img.pointer_slot(0x3000).unwrap();
+        assert_eq!(slot as usize, 0x1000_3000);
+        // Bounds are checked before alignment.
+        assert!(matches!(
+            img.pointer_slot(0x4004),
+            Err(SlotError::OutsideImage { rva: 0x4004 })
+        ));
+    }
+
+    #[test]
+    fn slot_error_display_names_each_reason() {
+        assert_eq!(
+            SlotError::OutsideImage { rva: 0x1234 }.to_string(),
+            "0x1234 is outside the image"
+        );
+        assert_eq!(
+            SlotError::Misaligned { rva: 0x2004 }.to_string(),
+            "the pointer slot at 0x2004 is not 8-byte aligned"
+        );
+        assert_eq!(
+            SlotError::NotData { rva: 0x1000 }.to_string(),
+            "the pointer slot at 0x1000 is not in a data section"
+        );
+        assert_eq!(
+            SlotError::NotCode { rva: 0x2000 }.to_string(),
+            "0x2000 is not in a code section"
+        );
+        let unwritable = SlotError::Unwritable {
+            rva: 0x2000,
+            error: std::io::Error::from_raw_os_error(5),
+        };
+        assert!(
+            unwritable
+                .to_string()
+                .starts_with("the page of the slot at 0x2000 could not be made writable: ")
+        );
+    }
+
+    #[test]
+    fn notify_runs_nothing_when_not_a_dll_or_no_entry_point() {
+        let exe = sample(0x1000_0000, 0, 0x1000);
+        assert!(unsafe { exe.notify(DLL_PROCESS_ATTACH, true, std::ptr::null_mut()) }.is_none());
+        let dll_no_entry = sample(0x1000_0000, 0x2000, 0);
+        assert!(
+            unsafe { dll_no_entry.notify(DLL_PROCESS_ATTACH, true, std::ptr::null_mut()) }
+                .is_none()
+        );
+        let dll = sample(0x1000_0000, 0x2000, 0x1000);
+        assert!(unsafe { dll.notify(DLL_PROCESS_ATTACH, false, std::ptr::null_mut()) }.is_none());
+    }
+
+    #[test]
+    fn spawn_main_refuses_an_image_without_entry_point() {
+        let img = Arc::new(sample(0x1000_0000, 0x2000, 0));
+        let err = unsafe { img.spawn_main(Vec::new(), || {}) }
+            .err()
+            .expect("no entry point must fail");
+        assert!(
+            err.to_string().contains("image has no entry point"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn write_if_changed_writes_replaces_and_skips_identical_content() {
+        let dir = std::env::temp_dir().join(format!(
+            "vx-loader-windows-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("image.bin");
+        write_if_changed(&path, &[1, 2, 3]).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), vec![1, 2, 3]);
+        // Same bytes: left as is, and no temporary left beside it.
+        write_if_changed(&path, &[1, 2, 3]).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), vec![1, 2, 3]);
+        assert!(!path.with_extension("tmp").exists());
+        // Different bytes: replaced.
+        write_if_changed(&path, &[4, 5]).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), vec![4, 5]);
+        assert!(!path.with_extension("tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
