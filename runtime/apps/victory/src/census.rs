@@ -122,3 +122,167 @@ fn looks_like_pe(path: &Path) -> bool {
         .is_ok()
         && &magic == b"MZ"
 }
+
+#[cfg(test)]
+mod census_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("victory-census-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A PE32+ image whose one `.idata` section imports three kernel32.dll
+    /// symbols: one HLE, one host and one that does not exist.
+    fn pe_with_imports() -> Vec<u8> {
+        let mut buf = vec![0u8; 0x400];
+        buf[..2].copy_from_slice(b"MZ");
+        buf[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        buf[0x40..0x44].copy_from_slice(b"PE\0\0");
+        // COFF file header.
+        buf[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+        buf[0x46..0x48].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x54..0x56].copy_from_slice(&240u16.to_le_bytes());
+        buf[0x56..0x58].copy_from_slice(&0x0022u16.to_le_bytes());
+        // Optional header (PE32+).
+        let opt = 0x58;
+        buf[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        buf[opt + 0x18..opt + 0x20].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+        buf[opt + 0x20..opt + 0x24].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[opt + 0x24..opt + 0x28].copy_from_slice(&0x200u32.to_le_bytes());
+        buf[opt + 0x38..opt + 0x3C].copy_from_slice(&0x2000u32.to_le_bytes());
+        buf[opt + 0x3C..opt + 0x40].copy_from_slice(&0x200u32.to_le_bytes());
+        buf[opt + 0x44..opt + 0x46].copy_from_slice(&3u16.to_le_bytes());
+        buf[opt + 0x6C..opt + 0x70].copy_from_slice(&16u32.to_le_bytes());
+        // Data directory 1: the import table at rva 0x1000, two descriptors.
+        let import = opt + 0x70 + 8;
+        buf[import..import + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[import + 4..import + 8].copy_from_slice(&40u32.to_le_bytes());
+        // One section header at 0x58 + 240: .idata at rva 0x1000, file 0x200.
+        let sec = 0x148;
+        buf[sec..sec + 6].copy_from_slice(b".idata");
+        buf[sec + 8..sec + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        buf[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        buf[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        buf[sec + 36..sec + 40].copy_from_slice(&0xC000_0040u32.to_le_bytes());
+
+        let at = |rva: usize| 0x200 + (rva - 0x1000);
+        // Descriptor: OriginalFirstThunk, stamp, chain, Name, FirstThunk.
+        let desc = at(0x1000);
+        buf[desc..desc + 4].copy_from_slice(&0x1030u32.to_le_bytes());
+        buf[desc + 12..desc + 16].copy_from_slice(&0x1060u32.to_le_bytes());
+        buf[desc + 16..desc + 20].copy_from_slice(&0x1080u32.to_le_bytes());
+        // The thunk arrays (INT and IAT): three hint/name rvas and a null.
+        for thunks in [0x1030usize, 0x1080] {
+            let p = at(thunks);
+            for (i, rva) in [0x10A0u32, 0x10B0, 0x10C0, 0].into_iter().enumerate() {
+                buf[p + i * 8..p + i * 8 + 4].copy_from_slice(&rva.to_le_bytes());
+            }
+        }
+        buf[at(0x1060)..at(0x1060) + 13].copy_from_slice(b"kernel32.dll\0");
+        for (rva, name) in [
+            (0x10A0usize, "VirtualFree"),
+            (0x10B0, "GetTickCount64"),
+            (0x10C0, "NoSuchSymbolXYZ"),
+        ] {
+            let p = at(rva);
+            buf[p..p + 2].copy_from_slice(&0u16.to_le_bytes());
+            buf[p + 2..p + 2 + name.len()].copy_from_slice(name.as_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn looks_like_pe_accepts_only_a_leading_mz() {
+        let dir = scratch("mz");
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        assert!(looks_like_pe(&write("mz.exe", b"MZ")));
+        assert!(looks_like_pe(&write("mz-data.bin", b"MZ\x90\x00\x03")));
+        assert!(!looks_like_pe(&write("zm.exe", b"ZM")));
+        assert!(!looks_like_pe(&write("one.exe", b"M")));
+        assert!(!looks_like_pe(&write("empty.exe", b"")));
+        assert!(!looks_like_pe(&write("text.txt", b"hello")));
+        // A directory and a missing file read as no image.
+        assert!(!looks_like_pe(&dir));
+        assert!(!looks_like_pe(&dir.join("absent.exe")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_refuses_a_missing_root_and_scans_an_empty_one() {
+        let dir = scratch("roots");
+        let err = format!(
+            "{:#}",
+            run(vec![dir.join("absent")], false, false).expect_err("missing root")
+        );
+        assert!(err.contains("opening scan root"), "{err}");
+        run(vec![dir.clone()], false, false).expect("an empty root scans to nothing");
+        run(vec![dir.clone()], true, true)
+            .expect("strict and listing change nothing about success");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_scans_a_tree_of_pe_and_non_pe_files_under_both_policies() {
+        let dir = scratch("scan");
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("text.txt"), b"not an image").unwrap();
+        std::fs::write(dir.join("broken.dll"), b"MZ but not a PE").unwrap();
+        let image = dir.join("nested").join("noext");
+        std::fs::write(&image, pe_with_imports()).unwrap();
+
+        // The synthetic image carries the three kernel32.dll symbols the scan classifies.
+        let info =
+            ImageInfo::parse(&std::fs::read(&image).unwrap()).expect("the synthetic PE parses");
+        assert_eq!(info.imports.len(), 1);
+        assert_eq!(info.imports[0].dll, "kernel32.dll");
+        let symbols: Vec<String> = info.imports[0]
+            .entries
+            .iter()
+            .map(|e| e.symbol.to_string())
+            .collect();
+        assert_eq!(
+            symbols,
+            ["VirtualFree", "GetTickCount64", "NoSuchSymbolXYZ"]
+        );
+        let symbol = |name: &str| ImportSymbol::Name {
+            hint: 0,
+            name: name.to_string(),
+        };
+        let default = HleResolver::new(HostPolicy::default());
+        assert_eq!(
+            default.classify("kernel32.dll", &symbol("VirtualFree")),
+            Some(Provenance::Hle)
+        );
+        assert_eq!(
+            default.classify("kernel32.dll", &symbol("GetTickCount64")),
+            Some(Provenance::Host)
+        );
+        assert_eq!(
+            default.classify("kernel32.dll", &symbol("NoSuchSymbolXYZ")),
+            None
+        );
+        let strict = HleResolver::new(HostPolicy::none());
+        assert_eq!(
+            strict.classify("kernel32.dll", &symbol("VirtualFree")),
+            Some(Provenance::Hle)
+        );
+        assert_eq!(
+            strict.classify("kernel32.dll", &symbol("GetTickCount64")),
+            None
+        );
+
+        // Both policies walk the tree: the broken MZ file is skipped as unreadable, the image scanned.
+        run(vec![dir.clone()], false, true).expect("default policy");
+        run(vec![dir.clone()], true, true).expect("strict policy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
