@@ -634,7 +634,7 @@ impl ShareSource {
             ShareSource::Override => "VICTORYX_ALIAS_SHARE",
             ShareSource::Uma => "the card's memory is the system's",
             ShareSource::Budget { threshold: SHARE_UNDER_WINE, .. } => "the card's budget is under 16 GB",
-            ShareSource::Budget { .. } => "the card's budget is under 10 GB",
+            ShareSource::Budget { .. } => "the card's budget is under 17 GB",
         }
     }
 }
@@ -672,25 +672,34 @@ fn share_decision(
     Some(ShareDecision { share: budget < threshold, source: ShareSource::Budget { budget, threshold } })
 }
 
-/// The budget under which the alias pool's host copies share memory natively
-/// ([`share_pool`]): kept at 10 GiB so 12–16 GB discrete GPUs share only by
-/// need ([`shares_by_need`]) when a placement would consume too much VRAM.
+/// The budget under which tight-card heuristics (smaller tile heaps,
+/// `copyheaps` priority) apply.
 const SHARE_UNDER: u64 = 10 << 30;
+/// The budget under which the alias pool's host copies share memory by
+/// default (`<= 512 MiB` split heaps in `crate::poolheap` prevent WDDM spills
+/// on 12–16 GB cards while saving ~1 GiB VRAM; `vodka-rdna` PR #442).
+const ALIAS_SHARE_UNDER: u64 = 17 << 30;
 /// Under Wine/Proton, cards up to 16 GB share by budget.
 const SHARE_UNDER_WINE: u64 = 16 << 30;
-/// Percentage of the budget past which a 12–16 GB discrete GPU on native
-/// Windows shares the alias pool by need ([`shares_by_need`]): kept at 85%
-/// so normal 21–24% alias pools on 16 GB cards stay unshared and
-/// lazy-committed (avoiding upfront pre-commit, texture zeroing clears, and
-/// `SYNC_ALL` barriers), while still protecting under true >= 85% VRAM
-/// budget pressure.
+/// Percentage of the budget past which a discrete GPU >= 17 GiB on native
+/// Windows would share the alias pool by need (bounded by `SHARE_BY_NEED_UNDER`).
 const SHARE_OVER: u64 = 85;
 /// Upper budget bound for share-by-need: stops at 16 GiB so 20–24 GB cards
 /// keep dedicated memory per target.
 const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
 
 fn share_under(wine: bool) -> u64 {
-    if wine { SHARE_UNDER_WINE } else { SHARE_UNDER }
+    if wine { SHARE_UNDER_WINE } else { ALIAS_SHARE_UNDER }
+}
+
+/// Whether the card's live budget is under [`SHARE_UNDER`] (10 GiB), used to
+/// size streamed-geometry tile chunks and heaps (`vodka-rdna 802c39c0`).
+pub(crate) fn tight_budget() -> bool {
+    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match TIGHT.get() {
+        Some(&tight) => tight,
+        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+    }
 }
 
 /// The budget under which small host copies pack into shared 256 KiB heaps on
@@ -1107,9 +1116,11 @@ mod tests {
         assert!(share_decision(Some(true), true, false, 20 * GB, None, false).unwrap().share);
         assert!(!share_decision(None, true, false, 20 * GB, None, false).unwrap().share);
         assert!(share_decision(None, true, false, 8 * GB, None, false).unwrap().share);
-        // not UMA: unchanged
+        // discrete GPUs share under 17 GiB (with <= 512 MiB split heaps in poolheap.rs)
         assert!(share_decision(None, false, false, 0, Some(8 * GB), false).unwrap().share);
-        assert!(!share_decision(None, false, false, 0, Some(12 * GB), false).unwrap().share);
+        assert!(share_decision(None, false, false, 0, Some(12 * GB), false).unwrap().share);
+        assert!(share_decision(None, false, false, 0, Some(16 * GB), false).unwrap().share);
+        assert!(!share_decision(None, false, false, 0, Some(17 * GB), false).unwrap().share);
         // a UMA host out of scope (Intel, APU under Wine) shares as ever
         assert!(share_decision(None, false, true, 0, None, false).unwrap().share);
     }
@@ -1147,9 +1158,10 @@ mod tests {
         };
         assert_eq!(why(Some(true), false, None, false), Some("VICTORYX_ALIAS_SHARE"));
         assert_eq!(why(None, true, None, false), Some("the card's memory is the system's"));
-        assert_eq!(why(None, false, Some(gib(8)), false), Some("the card's budget is under 10 GB"));
+        assert_eq!(why(None, false, Some(gib(8)), false), Some("the card's budget is under 17 GB"));
+        assert_eq!(why(None, false, Some(gib(12)), false), Some("the card's budget is under 17 GB"));
         assert_eq!(why(None, false, Some(gib(12)), true), Some("the card's budget is under 16 GB"));
-        assert_eq!(why(None, false, Some(gib(12)), false), None);
+        assert_eq!(why(None, false, Some(gib(17)), false), None);
         assert_eq!(why(Some(false), true, Some(gib(8)), true), None);
     }
 }

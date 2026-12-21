@@ -205,7 +205,9 @@ fn apply_mode(
 
     let filter = desc.Filter.0 as u32;
     let reduction = (filter >> 7) & 3;
-    let verdict = if reduction == 1 || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER {
+    // D3D12 selects comparison sampling through Filter. Ordinary filters can carry
+    // an unused ComparisonFunc, including ALWAYS from CreateSamplerX (VODKA #4160).
+    let verdict = if reduction == 1 {
         Verdict::Comparison
     } else if reduction != 0 {
         Verdict::Reduction
@@ -494,6 +496,42 @@ mod tests {
             w[13] = 8;
         });
         assert_eq!(apply_mode(aniso, Mode::Auto, Some(0.5), Some(native)).1, Verdict::Changed);
+    }
+
+    #[test]
+    fn normal_filters_ignore_unused_comparison_functions() {
+        for (min, mag) in [(1, 1), (3, 3)] {
+            let (plain, native) = console_desc(|w| {
+                w[1] = mag;
+                w[2] = min;
+                w[16] = 8;
+            });
+            for func in 1..=8 {
+                let mut input = plain;
+                input.ComparisonFunc = D3D12_COMPARISON_FUNC(func);
+                let (out, verdict) = apply_mode(input, Mode::Offset(-0.5), None, Some(native));
+                assert_eq!(verdict, Verdict::Changed, "min={min} mag={mag} func={func}");
+                assert_eq!(out.MipLODBias, -0.5);
+                assert_eq!(apply_mode(input, Mode::Offset(0.0), None, Some(native)).1, Verdict::Same);
+            }
+        }
+    }
+
+    #[test]
+    fn comparison_and_reduction_filters_always_keep_their_bias() {
+        for mode in 0..=2 {
+            let (base, native) = console_desc(|w| {
+                w[5] = mode;
+                w[11] = 0.25f32.to_bits();
+                w[16] = 4;
+            });
+            let expected = if mode == 0 { Verdict::Comparison } else { Verdict::Reduction };
+            for func in 1..=8 {
+                let mut input = base;
+                input.ComparisonFunc = D3D12_COMPARISON_FUNC(func);
+                assert_eq!(apply_mode(input, Mode::Offset(-1.0), None, Some(native)), (input, expected));
+            }
+        }
     }
 
     #[test]

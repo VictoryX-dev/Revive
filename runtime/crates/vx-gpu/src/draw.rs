@@ -7944,17 +7944,36 @@ impl State {
             return Some(first);
         }
         let (first, taken) = host.dynamic_batch(n, BUNDLE_SLOTS_AT_ONCE)?;
-        // Return any unused tail from the old bundle batch to `self.singles`
-        // so single descriptors can consume it rather than stranding slots.
+        self.hold_bundle_batch(heap_key, first, n, taken);
+        Some(first)
+    }
+
+    fn hold_bundle_batch(&mut self, heap_key: usize, first: u32, n: u32, taken: u32) {
+        self.dynamic.push((heap_key, first, taken));
+        // An exact allocation (e.g. a 48-view SRV bundle) has no tail to
+        // cache. Replacing `bundle_slots` would strand its existing slots.
+        if taken == n {
+            return;
+        }
+        let remaining = first + n..first + taken;
+        // Preserve the larger tail in `bundle_slots` for future bundles and
+        // push the shorter tail to `self.singles` so nothing is stranded (VODKA #4007).
+        if self.bundle_slots.heap == heap_key && self.bundle_slots.remaining.len() > remaining.len() {
+            if !remaining.is_empty() {
+                if self.singles.0 != heap_key {
+                    self.singles = (heap_key, Vec::new());
+                }
+                self.singles.1.extend(remaining.rev());
+            }
+            return;
+        }
         if self.bundle_slots.heap == heap_key && !self.bundle_slots.remaining.is_empty() {
             if self.singles.0 != heap_key {
                 self.singles = (heap_key, Vec::new());
             }
             self.singles.1.extend(self.bundle_slots.remaining.clone().rev());
         }
-        self.dynamic.push((heap_key, first, taken));
-        self.bundle_slots = SingleSlots { heap: heap_key, remaining: first + n..first + taken };
-        Some(first)
+        self.bundle_slots = SingleSlots { heap: heap_key, remaining };
     }
 
     /// The first of the consecutive slots that hold the views of `bundle`
@@ -12912,5 +12931,22 @@ mod promoted_stage_cache_tests {
             let wait = needs_window_mask_wait(stages.iter().copied(), || panic!("switch asked for {stages:?}"));
             assert!(!wait, "{stages:?}");
         }
+    }
+
+    #[test]
+    fn exact_bundle_refill_preserves_unused_descriptor_range() {
+        let mut state = State::default();
+        // Seed a batch with 39 unused slots (25..64).
+        state.hold_bundle_batch(1, 0, 25, 64);
+        assert_eq!(state.bundle_slots.remaining, 25..64);
+        // An exact 48-view allocation must keep 25..64 intact in bundle_slots.
+        state.hold_bundle_batch(1, 64, 48, 48);
+        assert_eq!(state.bundle_slots.remaining, 25..64);
+        assert!(state.singles.1.is_empty());
+        // A smaller new tail (112+25..112+32 = 7 slots) keeps the larger 25..64 run
+        // in bundle_slots and hands the 7-slot tail to singles.
+        state.hold_bundle_batch(1, 112, 25, 32);
+        assert_eq!(state.bundle_slots.remaining, 25..64);
+        assert_eq!(state.singles.1.len(), 7);
     }
 }
