@@ -772,3 +772,418 @@ pub(super) fn find(p: &Program, st: &Structured) -> OwnBits {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gfx10::decode;
+    use crate::ir::{VCC, build};
+    use crate::structure::structure;
+
+    fn bytes(ws: &[u32]) -> Vec<u8> {
+        ws.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn sop2(op: u16, sdst: u8, src0: u8, src1: u8) -> u32 {
+        (0x2 << 30)
+            | (u32::from(op) << 23)
+            | (u32::from(sdst) << 16)
+            | (u32::from(src1) << 8)
+            | u32::from(src0)
+    }
+
+    fn sop1(op: u16, sdst: u8, src0: u8) -> u32 {
+        (0x17D << 23) | (u32::from(sdst) << 16) | (u32::from(op) << 8) | u32::from(src0)
+    }
+
+    fn sopc(op: u16, src0: u8, src1: u8) -> u32 {
+        (0x17E << 23) | (u32::from(op) << 16) | (u32::from(src1) << 8) | u32::from(src0)
+    }
+
+    fn sopp(op: u16, imm: u16) -> u32 {
+        (0x17F << 23) | (u32::from(op) << 16) | u32::from(imm)
+    }
+
+    fn smem(op: u16, sdst: u8, sbase: u8, soffset: u8, offset: i32) -> [u32; 2] {
+        let w0 =
+            (0x3D << 26) | (u32::from(op) << 18) | (u32::from(sdst) << 6) | u32::from(sbase >> 1);
+        let w1 = (offset as u32 & 0x1F_FFFF) | (u32::from(soffset) << 25);
+        [w0, w1]
+    }
+
+    fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        (0x3F << 25) | (u32::from(vdst) << 17) | (u32::from(op) << 9) | u32::from(src0)
+    }
+
+    fn vop2(op: u16, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+        (u32::from(op) << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | u32::from(src0)
+    }
+
+    fn vopc(op: u16, src0: u16, vsrc1: u8) -> u32 {
+        (0x3E << 25) | (u32::from(op) << 17) | (u32::from(vsrc1) << 9) | u32::from(src0)
+    }
+
+    fn ds(op: u16) -> [u32; 2] {
+        [(0x36 << 26) | (u32::from(op) << 18), 0]
+    }
+
+    /// `segment`: 0 FLAT, 1 SCRATCH, 2 GLOBAL.
+    fn flat(segment: u32, op: u16) -> [u32; 2] {
+        [(0x37 << 26) | (u32::from(op) << 18) | (segment << 14), 0]
+    }
+
+    fn mubuf(op: u16) -> [u32; 2] {
+        [(0x38 << 26) | (u32::from(op) << 18), 0]
+    }
+
+    fn mimg(op: u16) -> [u32; 2] {
+        [(0x3C << 26) | (u32::from(op) << 18), 0]
+    }
+
+    fn exp() -> [u32; 2] {
+        [0x3E << 26, 0]
+    }
+
+    /// One instruction with no register effects, for the predicates that only read its name and fields.
+    fn bare(w: &[u32]) -> Inst {
+        let mut all = w.to_vec();
+        all.push(sopp(0x001, 0));
+        let list = decode(&bytes(&all)).unwrap_or_else(|e| panic!("decode {w:08x?}: {e}"));
+        assert!(list.len() >= 1, "decoded: {w:08x?}");
+        let machine = list[0].clone();
+        let fields = machine.fields(false);
+        Inst {
+            machine,
+            fields,
+            reads: Vec::new(),
+            writes: Vec::new(),
+        }
+    }
+
+    /// A wave32 program of `ws` followed by `s_endpgm`, built and structured.
+    fn program(ws: &[u32]) -> (Program, Structured) {
+        let mut all = ws.to_vec();
+        all.push(sopp(0x001, 0));
+        let p = build(&bytes(&all), false, 64).expect("ir::build");
+        let st = structure(&p).expect("structure");
+        (p, st)
+    }
+
+    fn valu(inst: &Inst) -> &crate::gfx10::Valu {
+        match &inst.fields {
+            Fields::Valu(v) => v,
+            other => panic!("not a VALU instruction: {other:?}"),
+        }
+    }
+
+    /// The value of `reg` as read by `inst`.
+    fn read(inst: &Inst, reg: Reg) -> Value {
+        inst.read(reg).expect("register read")
+    }
+
+    #[test]
+    fn effect_names_every_kind_of_side_effect() {
+        let cases: Vec<(&str, Vec<u32>, bool)> = vec![
+            ("s_barrier", vec![sopp(0x00a, 0)], true),
+            ("s_sendmsg", vec![sopp(0x010, 0)], true),
+            ("s_sendmsghalt", vec![sopp(0x011, 0)], true),
+            ("s_nop", vec![sopp(0x000, 0)], false),
+            ("s_endpgm", vec![sopp(0x001, 0)], false),
+            ("ds_write_b32", ds(0x00d).to_vec(), true),
+            ("ds_add_u32", ds(0x000).to_vec(), true),
+            ("ds_read_b32", ds(0x036).to_vec(), false),
+            ("ds_swizzle_b32", ds(0x035).to_vec(), false),
+            ("ds_bpermute_b32", ds(0x0b3).to_vec(), false),
+            ("ds_permute_b32", ds(0x0b2).to_vec(), false),
+            ("flat_load_dword", flat(0, 0x00c).to_vec(), true),
+            ("flat_store_dword", flat(0, 0x01c).to_vec(), true),
+            ("scratch_load_dword", flat(1, 0x00c).to_vec(), true),
+            ("global_load_dword", flat(2, 0x00c).to_vec(), false),
+            ("global_store_dword", flat(2, 0x01c).to_vec(), true),
+            ("global_atomic_add", flat(2, 0x032).to_vec(), true),
+            ("buffer_load_dword", mubuf(0x00c).to_vec(), false),
+            ("buffer_store_dword", mubuf(0x01c).to_vec(), true),
+            ("buffer_atomic_add", mubuf(0x032).to_vec(), true),
+            ("image_load", mimg(0x000).to_vec(), false),
+            ("image_store", mimg(0x008).to_vec(), true),
+            ("image_sample", mimg(0x020).to_vec(), false),
+            ("exp", exp().to_vec(), true),
+            ("s_load_dword", smem(0x000, 0, 0, NULL, 0).to_vec(), false),
+            (
+                "s_buffer_load_dword",
+                smem(0x008, 0, 0, NULL, 0).to_vec(),
+                false,
+            ),
+            ("v_add_f32", vec![vop2(0x03, 0, 256 + 1, 2)], false),
+            ("v_mov_b32", vec![vop1(0x001, 0, 256 + 1)], false),
+            ("s_mov_b32", vec![sop1(0x003, 0, 1)], false),
+            ("s_add_u32", vec![sop2(0x000, 0, 1, 2)], false),
+            ("s_cmp_eq_i32", vec![sopc(0x000, 0, 1)], false),
+            ("v_cmp_eq_f32", vec![vopc(0x002, 256 + 1, 2)], false),
+        ];
+        for (name, w, want) in cases {
+            let inst = bare(&w);
+            assert_eq!(inst.name(), name, "decoded {name}");
+            assert_eq!(effect(&inst), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn args_reads_operands_constants_and_literals() {
+        let one = 0x3F80_0000u32;
+        let mut ws = vec![
+            vop2(0x03, 0, 256 + 1, 2),
+            vop2(0x03, 3, 0xFF, 4),
+            one,
+            vop2(0x03, 5, 0x85, 6),
+            vop2(0x03, 7, 125, 8),
+            vop2(0x03, 9, 0xC1, 10),
+            vop2(0x03, 11, 0xF2, 12),
+            vop1(0x001, 13, 0xF9),
+            0,
+            vop1(0x001, 14, 0xFA),
+            0,
+            vop1(0x001, 15, 0xE9),
+            0,
+            sop2(0x000, 0, 1, 2),
+            sop2(0x000, 0, 1, 0xFF),
+            0x10,
+            sop2(0x000, 0, 0x85, 2),
+            sop1(0x003, 0, 125),
+            sop1(0x003, 0, 0x85),
+            sopc(0x000, 0, 1),
+        ];
+        ws.extend(smem(0x000, 0, 0, NULL, 0));
+        ws.push(vop2(0x01, 16, 256 + 17, 18));
+        let (p, _) = program(&ws);
+        let insts = &p.blocks[0].insts;
+        let names: Vec<&str> = insts.iter().map(|i| i.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "v_add_f32",
+                "v_add_f32",
+                "v_add_f32",
+                "v_add_f32",
+                "v_add_f32",
+                "v_add_f32",
+                "v_mov_b32",
+                "v_mov_b32",
+                "v_mov_b32",
+                "s_add_u32",
+                "s_add_u32",
+                "s_add_u32",
+                "s_mov_b32",
+                "s_mov_b32",
+                "s_cmp_eq_i32",
+                "s_load_dword",
+                "v_cndmask_b32",
+                "s_endpgm",
+            ]
+        );
+
+        let plain = &insts[0];
+        assert_eq!(
+            args(plain),
+            [
+                Arg::Val(read(plain, Reg::V(1))),
+                Arg::Val(read(plain, Reg::V(2)))
+            ]
+        );
+
+        let literal = &insts[1];
+        assert_eq!(
+            args(literal),
+            [Arg::K(one), Arg::Val(read(literal, Reg::V(4)))]
+        );
+
+        // Inline constants: 0x85 is 133, the integer 5; 0xC1 is 193, -1; 0xF2 is 242, 1.0f32.
+        assert_eq!(
+            args(&insts[2]),
+            [Arg::K(5), Arg::Val(read(&insts[2], Reg::V(6)))]
+        );
+        assert_eq!(
+            args(&insts[3]),
+            [Arg::Other, Arg::Val(read(&insts[3], Reg::V(8)))]
+        );
+        assert_eq!(
+            args(&insts[4]),
+            [Arg::K(u32::MAX), Arg::Val(read(&insts[4], Reg::V(10)))]
+        );
+        assert_eq!(
+            args(&insts[5]),
+            [Arg::K(one), Arg::Val(read(&insts[5], Reg::V(12)))]
+        );
+
+        // SDWA, DPP16 and DPP8 take no plain arguments.
+        assert!(valu(&insts[6]).sdwa.is_some());
+        assert!(valu(&insts[7]).dpp.is_some());
+        assert!(valu(&insts[8]).dpp.is_some());
+        for i in 6..=8 {
+            assert_eq!(args(&insts[i]), [], "{}", insts[i].name());
+        }
+
+        let add = &insts[9];
+        assert_eq!(
+            args(add),
+            [
+                Arg::Val(read(add, Reg::S(1))),
+                Arg::Val(read(add, Reg::S(2)))
+            ]
+        );
+        let lit = &insts[10];
+        assert_eq!(args(lit), [Arg::Val(read(lit, Reg::S(1))), Arg::K(0x10)]);
+        assert_eq!(
+            args(&insts[11]),
+            [Arg::K(5), Arg::Val(read(&insts[11], Reg::S(2)))]
+        );
+        assert_eq!(args(&insts[12]), [Arg::Other]);
+        assert_eq!(args(&insts[13]), [Arg::K(5)]);
+        let cmp = &insts[14];
+        assert_eq!(
+            args(cmp),
+            [
+                Arg::Val(read(cmp, Reg::S(0))),
+                Arg::Val(read(cmp, Reg::S(1)))
+            ]
+        );
+        assert_eq!(
+            args(&insts[15]),
+            [],
+            "a buffer load takes no plain arguments"
+        );
+
+        // v_cndmask_b32 reads its implicit VCC as a third source.
+        let sel = &insts[16];
+        assert_eq!(
+            args(sel),
+            [
+                Arg::Val(read(sel, Reg::V(17))),
+                Arg::Val(read(sel, Reg::V(18))),
+                Arg::Val(read(sel, Reg::S(VCC))),
+            ]
+        );
+
+        // other: the second source when `a` is the first, and nothing for three sources.
+        assert_eq!(
+            other(plain, read(plain, Reg::V(1))),
+            Some(Arg::Val(read(plain, Reg::V(2))))
+        );
+        assert_eq!(
+            other(plain, read(plain, Reg::V(2))),
+            Some(Arg::Val(read(plain, Reg::V(1))))
+        );
+        assert_eq!(other(plain, read(plain, Reg::V(0))), None);
+        assert_eq!(other(literal, read(literal, Reg::V(4))), Some(Arg::K(one)));
+        assert_eq!(
+            other(add, read(add, Reg::S(1))),
+            Some(Arg::Val(read(add, Reg::S(2))))
+        );
+        assert_eq!(other(lit, read(lit, Reg::S(1))), Some(Arg::K(0x10)));
+        assert_eq!(other(sel, read(sel, Reg::V(17))), None);
+        assert_eq!(other(&insts[6], read(&insts[6], Reg::V(0))), None);
+        assert_eq!(
+            other(&insts[3], read(&insts[3], Reg::V(8))),
+            Some(Arg::Other)
+        );
+    }
+
+    #[test]
+    fn result_is_the_single_non_scc_write() {
+        let mut ws = vec![
+            vop2(0x03, 0, 256 + 1, 2),
+            sop2(0x000, 0, 1, 2),
+            sopc(0x000, 0, 1),
+            sop2(0x00f, 0, 1, 2),
+            sop1(0x003, 0, 1),
+            sopp(0x00a, 0),
+        ];
+        ws.extend(smem(0x000, 0, 0, NULL, 0));
+        ws.extend(smem(0x001, 0, 0, NULL, 0));
+        let (p, _) = program(&ws);
+        let insts = &p.blocks[0].insts;
+        assert_eq!(
+            insts.iter().map(|i| i.name()).collect::<Vec<_>>(),
+            [
+                "v_add_f32",
+                "s_add_u32",
+                "s_cmp_eq_i32",
+                "s_and_b64",
+                "s_mov_b32",
+                "s_barrier",
+                "s_load_dword",
+                "s_load_dwordx2",
+                "s_endpgm",
+            ]
+        );
+        let v = &insts[0];
+        assert_eq!(result(v), v.write(Reg::V(0)));
+        // s_add_u32 writes its destination and SCC: the destination alone.
+        let add = &insts[1];
+        assert!(add.writes.iter().any(|w| w.0 == Reg::Scc));
+        assert_eq!(result(add), add.write(Reg::S(0)));
+        // A compare writes only SCC.
+        assert!(insts[2].writes.iter().all(|w| w.0 == Reg::Scc));
+        assert_eq!(result(&insts[2]), None);
+        // A 64-bit destination writes two dwords.
+        assert_eq!(result(&insts[3]), None);
+        assert_eq!(result(&insts[4]), insts[4].write(Reg::S(0)));
+        // No destination at all.
+        assert_eq!(result(&insts[5]), None);
+        assert_eq!(result(&insts[6]), insts[6].write(Reg::S(0)));
+        assert_eq!(result(&insts[7]), None);
+    }
+
+    #[test]
+    fn used_drops_exec_and_the_old_destination() {
+        let ws = vec![
+            vop1(0x001, 0, 256 + 1),
+            sop2(0x000, 0, 1, 2),
+            sop1(0x004, 0, EXEC as u8),
+            sop2(0x00f, 0, EXEC as u8, 1),
+        ];
+        let (p, st) = program(&ws);
+        let insts = &p.blocks[0].insts;
+        assert_eq!(
+            insts.iter().map(|i| i.name()).collect::<Vec<_>>(),
+            [
+                "v_mov_b32",
+                "s_add_u32",
+                "s_mov_b64",
+                "s_and_b64",
+                "s_endpgm"
+            ]
+        );
+        // The old value of v0 (kept for lanes outside EXEC) is not one of its operands.
+        let mov = &insts[0];
+        assert!(
+            mov.reads.iter().any(|r| r.0 == Reg::V(0)),
+            "the old destination: {:?}",
+            mov.reads
+        );
+        assert_eq!(used(&p, &st, 0, 0), [read(mov, Reg::V(1))]);
+        let add = &insts[1];
+        assert_eq!(
+            used(&p, &st, 0, 1),
+            [read(add, Reg::S(1)), read(add, Reg::S(2))]
+        );
+        // Reading EXEC, alone or beside other sources, contributes no value.
+        let to_exec = &insts[2];
+        assert!(to_exec.reads.iter().any(|r| r.0 == Reg::S(EXEC)));
+        assert_eq!(used(&p, &st, 0, 2), []);
+        let and = &insts[3];
+        assert_eq!(
+            used(&p, &st, 0, 3),
+            [read(and, Reg::S(1)), read(and, Reg::S(2))]
+        );
+    }
+
+    #[test]
+    fn find_finds_nothing_in_a_program_without_a_wave_or_loop() {
+        let ws = vec![vop2(0x03, 0, 256 + 1, 2), sop2(0x000, 0, 1, 2)];
+        let (p, st) = program(&ws);
+        let own = find(&p, &st);
+        assert!(own.totals.is_empty(), "{:?}", own.totals);
+        assert!(own.alike.is_empty(), "{:?}", own.alike);
+    }
+}
