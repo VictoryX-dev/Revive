@@ -133,3 +133,117 @@ impl ImportResolver for HleResolver {
         }
     }
 }
+
+#[cfg(test)]
+mod resolver_tests {
+    use super::*;
+    use vx_pe::ImportSymbol;
+
+    fn name(name: &str) -> ImportSymbol {
+        ImportSymbol::Name {
+            hint: 0,
+            name: name.to_owned(),
+        }
+    }
+
+    fn only(dlls: &[&str]) -> HleResolver {
+        HleResolver::new(HostPolicy {
+            allow: dlls.iter().map(|s| (*s).to_owned()).collect(),
+        })
+    }
+
+    #[test]
+    fn hle_exports_win_over_the_host_policy() {
+        let resolver = HleResolver::new(HostPolicy::default());
+        let want =
+            registry::lookup("kernel32.dll", "VirtualFree").expect("VirtualFree is an HLE export");
+        for dll in [
+            "kernel32.dll",
+            "KERNEL32.DLL",
+            "kernelbase.dll",
+            "api-ms-win-core-memory-l1-1-0.dll",
+            "API-MS-WIN-CORE-MEMORY-L1-2-0.DLL",
+        ] {
+            let found = Resolution::Found {
+                address: want,
+                provenance: Provenance::Hle,
+            };
+            assert_eq!(resolver.resolve(dll, &name("VirtualFree")), found, "{dll}");
+            assert_eq!(
+                resolver.classify(dll, &name("VirtualFree")),
+                Some(Provenance::Hle),
+                "{dll}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_imports_are_missing_without_a_host_policy() {
+        let resolver = HleResolver::new(HostPolicy::none());
+        assert_eq!(
+            resolver.resolve("kernel32.dll", &name("VxNoSuchExport")),
+            Resolution::Missing
+        );
+        // The module serves kernel32, kernelbase and the memory API set only.
+        assert_eq!(
+            resolver.resolve("user32.dll", &name("VirtualFree")),
+            Resolution::Missing
+        );
+        // Ordinal imports look up `#n`; HLE exports are named.
+        assert_eq!(
+            resolver.resolve("kernel32.dll", &ImportSymbol::Ordinal(1)),
+            Resolution::Missing
+        );
+        assert_eq!(
+            resolver.classify("kernel32.dll", &name("VxNoSuchExport")),
+            None
+        );
+    }
+
+    #[test]
+    fn host_policy_decides_what_passes_through() {
+        let sym = name("GetTickCount64");
+        assert_eq!(registry::lookup("kernel32.dll", "GetTickCount64"), None);
+        let resolver = only(&["kernel32.dll"]);
+        let Resolution::Found {
+            address,
+            provenance,
+        } = resolver.resolve("kernel32.dll", &sym)
+        else {
+            panic!("GetTickCount64 should come from the host");
+        };
+        assert_eq!(provenance, Provenance::Host);
+        assert_ne!(address, 0);
+        assert_eq!(
+            resolver.resolve("KERNEL32.DLL", &sym),
+            Resolution::Found {
+                address,
+                provenance: Provenance::Host
+            }
+        );
+        assert_eq!(
+            resolver.classify("kernel32.dll", &sym),
+            Some(Provenance::Host)
+        );
+        // A DLL the policy does not allow is never asked of the host, even for a real export.
+        assert_eq!(
+            resolver.resolve("user32.dll", &name("GetDesktopWindow")),
+            Resolution::Missing
+        );
+        // An allowed DLL whose symbol the host does not export is missing too.
+        assert_eq!(
+            resolver.resolve("kernel32.dll", &name("VxNoSuchExport")),
+            Resolution::Missing
+        );
+        // The default policy allows kernel32, and HLE still wins for a symbol both could answer.
+        let default = HleResolver::new(HostPolicy::default());
+        assert_eq!(
+            default.classify("kernel32.dll", &sym),
+            Some(Provenance::Host)
+        );
+        assert_eq!(
+            default.classify("kernel32.dll", &name("VirtualFree")),
+            Some(Provenance::Hle)
+        );
+    }
+}
