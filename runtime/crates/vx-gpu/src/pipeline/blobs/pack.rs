@@ -617,3 +617,308 @@ fn read_exact_at_overlapped(file: &File, mut dst: &mut [u8], mut offset: u64) ->
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A fresh directory under the system temp folder, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "vx-pack-unit-{}-{}-{tag}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn key(bytes: [u8; 16]) -> Key {
+        Key(bytes)
+    }
+
+    fn hashed(name: &str) -> Key {
+        let h = blake3::hash(name.as_bytes());
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&h.as_bytes()[..16]);
+        Key(out)
+    }
+
+    fn record(k: Key, offset: u64, len: u32) -> [u8; INDEX_RECORD] {
+        encode_index_record(k, Loc { offset, len })
+    }
+
+    #[test]
+    fn key_from_name_parses_hex_and_hashes_everything_else() {
+        let parsed = key([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45,
+            0x67, 0x89,
+        ]);
+        assert_eq!(Key::from_name("0123456789abcdefABCDEF0123456789"), parsed);
+        assert_eq!(Key::from_name("0123456789ABCDEFabcdef0123456789"), parsed);
+        assert_eq!(Key::from_name(&"0".repeat(32)), key([0u8; 16]));
+        assert_eq!(Key::from_name(&"f".repeat(32)), key([0xffu8; 16]));
+        // Anything that is not 32 hex digits is hashed instead.
+        for name in [
+            "",
+            "0",
+            "a".repeat(31).as_str(),
+            "a".repeat(33).as_str(),
+            "0123456789abcdefABCDEF012345678g",
+            "0123456789abcdefABCDEF01234567 8",
+            "CS_AlphTransmissionPrefilterMip",
+        ] {
+            assert_eq!(Key::from_name(name), hashed(name), "{name:?}");
+        }
+        // Distinct non-hex names do not collide here.
+        assert_ne!(Key::from_name("a"), Key::from_name("b"));
+    }
+
+    #[test]
+    fn decode_hex_16_and_hex_nibble_accept_only_ascii_hex() {
+        assert_eq!(
+            decode_hex_16("0123456789abcdefABCDEF0123456789"),
+            Some([
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45,
+                0x67, 0x89,
+            ])
+        );
+        assert_eq!(decode_hex_16(&"0".repeat(32)), Some([0u8; 16]));
+        for bad in [
+            "",
+            "0",
+            "0".repeat(31).as_str(),
+            "0".repeat(33).as_str(),
+            "g0000000000000000000000000000000",
+            "0000000000000000000000000000000g",
+            "0000000000000000000000000000000 ",
+            " 0000000000000000000000000000000",
+        ] {
+            assert_eq!(decode_hex_16(bad), None, "{bad:?}");
+        }
+        for c in b'0'..=b'9' {
+            assert_eq!(hex_nibble(c), Some(c - b'0'));
+        }
+        for c in b'a'..=b'f' {
+            assert_eq!(hex_nibble(c), Some(c - b'a' + 10));
+        }
+        for c in b'A'..=b'F' {
+            assert_eq!(hex_nibble(c), Some(c - b'A' + 10));
+        }
+        for c in [0u8, b'/', b':', b'@', b'G', b'g', b'`', b' ', 0x80, 0xff] {
+            assert_eq!(hex_nibble(c), None, "{c:#x}");
+        }
+    }
+
+    #[test]
+    fn encode_index_record_lays_out_key_offset_len_and_crc() {
+        let k = key([0xAB; 16]);
+        let rec = record(k, 0x1122_3344_5566_7788, 0x99AA_BBCC);
+        assert_eq!(&rec[..16], &[0xAB; 16]);
+        assert_eq!(&rec[16..24], &0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(&rec[24..28], &0x99AA_BBCCu32.to_le_bytes());
+        let crc = vx_formats::deflate::crc32(0, &rec[..28]).to_le_bytes();
+        assert_eq!(&rec[28..32], &crc);
+        // Deterministic, and every field feeds the CRC.
+        assert_eq!(record(k, 0x1122_3344_5566_7788, 0x99AA_BBCC), rec);
+        let other_key = record(key([0xAC; 16]), 0x1122_3344_5566_7788, 0x99AA_BBCC);
+        let other_offset = record(k, 0x1122_3344_5566_7789, 0x99AA_BBCC);
+        let other_len = record(k, 0x1122_3344_5566_7788, 0x99AA_BBCD);
+        assert_eq!(&other_key[..16], &[0xAC; 16]);
+        assert_ne!(&other_key[28..32], &rec[28..32]);
+        assert_ne!(&other_offset[28..32], &rec[28..32]);
+        assert_ne!(&other_len[28..32], &rec[28..32]);
+    }
+
+    #[test]
+    fn scan_index_skips_invalid_records_and_lets_later_ones_win() {
+        let scratch = Scratch::new("scan");
+        let path = scratch.0.join("index");
+        let a = key([0x11; 16]);
+        let b = key([0x22; 16]);
+        let c = key([0x33; 16]);
+        let d = key([0x44; 16]);
+        let e = key([0x55; 16]);
+        let f = key([0x66; 16]);
+
+        let mut bad_crc = record(b, 16, 100);
+        bad_crc[31] ^= 1;
+        let mut bytes = vec![0u8; FILE_HEADER as usize];
+        bytes.extend_from_slice(&record(a, 16, 100));
+        bytes.extend_from_slice(&bad_crc);
+        bytes.extend_from_slice(&record(c, 8, 100)); // offset below the header
+        bytes.extend_from_slice(&record(d, 16, HEADER as u32)); // no room for a payload
+        bytes.extend_from_slice(&record(e, 150, 100)); // runs past data_len
+        bytes.extend_from_slice(&record(f, 32, 40));
+        bytes.extend_from_slice(&record(a, 64, 50)); // later record for the same key
+        bytes.extend_from_slice(&[0xAD; 7]); // torn tail
+        std::fs::write(&path, &bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let len = bytes.len() as u64;
+
+        let (map, data_end, index_end) = scan_index(&file, len, 200).unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(
+            map.get(&a),
+            Some(&Loc {
+                offset: 64,
+                len: 50
+            })
+        );
+        assert_eq!(
+            map.get(&f),
+            Some(&Loc {
+                offset: 32,
+                len: 40
+            })
+        );
+        assert_eq!(data_end, 116);
+        assert_eq!(index_end, FILE_HEADER + 7 * INDEX_RECORD as u64);
+
+        // A too-short index or data file maps nothing.
+        for (index_len, data_len) in [(0u64, 200u64), (15, 200), (100, 0), (100, 15)] {
+            let (map, data_end, index_end) = scan_index(&file, index_len, data_len).unwrap();
+            assert!(map.is_empty());
+            assert_eq!((data_end, index_end), (FILE_HEADER, FILE_HEADER));
+        }
+        // A header-only index has no records.
+        let (map, data_end, index_end) = scan_index(&file, FILE_HEADER, 200).unwrap();
+        assert!(map.is_empty());
+        assert_eq!((data_end, index_end), (FILE_HEADER, FILE_HEADER));
+    }
+
+    #[test]
+    fn load_index_readonly_requires_both_magic_headers() {
+        let scratch = Scratch::new("load");
+        let data_path = scratch.0.join(DATA_FILE);
+        let index_path = scratch.0.join(INDEX_FILE);
+        let a = key([0x01; 16]);
+        let b = key([0x02; 16]);
+
+        // Missing files.
+        assert!(load_index_readonly(&data_path, &index_path).is_none());
+        std::fs::write(&data_path, [0u8; 16]).unwrap();
+        assert!(load_index_readonly(&data_path, &index_path).is_none());
+
+        let mut data = Vec::from(*DATA_MAGIC);
+        data.extend_from_slice(&[0u8; 300]);
+        let mut index = Vec::from(*INDEX_MAGIC);
+        index.extend_from_slice(&record(a, 16, 100));
+        index.extend_from_slice(&record(b, 32, 40));
+        std::fs::write(&data_path, &data).unwrap();
+        std::fs::write(&index_path, &index).unwrap();
+
+        let (map, data_end, index_end) = load_index_readonly(&data_path, &index_path).unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(
+            map.get(&a),
+            Some(&Loc {
+                offset: 16,
+                len: 100
+            })
+        );
+        assert_eq!(
+            map.get(&b),
+            Some(&Loc {
+                offset: 32,
+                len: 40
+            })
+        );
+        assert_eq!(data_end, 116);
+        assert_eq!(index_end, FILE_HEADER + 2 * INDEX_RECORD as u64);
+
+        // A wrong magic on either file refuses the whole index.
+        let mut wrong_data = data.clone();
+        wrong_data[0] ^= 1;
+        std::fs::write(&data_path, &wrong_data).unwrap();
+        assert!(load_index_readonly(&data_path, &index_path).is_none());
+        std::fs::write(&data_path, &data).unwrap();
+        let mut wrong_index = index.clone();
+        wrong_index[15] ^= 1;
+        std::fs::write(&index_path, &wrong_index).unwrap();
+        assert!(load_index_readonly(&data_path, &index_path).is_none());
+        std::fs::write(&index_path, &index).unwrap();
+
+        // A file shorter than its header is refused.
+        std::fs::write(&data_path, &data[..15]).unwrap();
+        assert!(load_index_readonly(&data_path, &index_path).is_none());
+        std::fs::write(&data_path, &data).unwrap();
+        std::fs::write(&index_path, &index[..FILE_HEADER as usize - 1]).unwrap();
+        assert!(load_index_readonly(&data_path, &index_path).is_none());
+    }
+
+    #[test]
+    fn read_and_write_all_at_loop_until_done() {
+        let scratch = Scratch::new("io");
+        let path = scratch.0.join("file");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        write_all_at(&file, b"hello", 4).unwrap();
+        write_all_at(&file, b"ab", 0).unwrap();
+        write_all_at(&file, b"", 100).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 9);
+
+        let mut all = [0u8; 9];
+        read_all_at(&file, &mut all, 0).unwrap();
+        assert_eq!(&all, b"ab\0\0hello");
+        let mut tail = [0u8; 5];
+        read_all_at(&file, &mut tail, 4).unwrap();
+        assert_eq!(&tail, b"hello");
+        // Zero-length reads succeed anywhere, including past the end.
+        read_all_at(&file, &mut [], 1000).unwrap();
+        // A short read at or across the end is an unexpected EOF.
+        let mut past = [0u8; 1];
+        assert_eq!(
+            read_all_at(&file, &mut past, 9).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let mut across = [0u8; 5];
+        assert_eq!(
+            read_all_at(&file, &mut across, 5).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn detect_legacy_dirs_needs_a_two_hex_digit_folder() {
+        let scratch = Scratch::new("legacy");
+        // Missing directory and an empty one.
+        assert!(!detect_legacy_dirs(&scratch.0.join("missing")));
+        assert!(!detect_legacy_dirs(&scratch.0));
+
+        // A two-hex-digit folder (either case) is the old layout.
+        std::fs::create_dir(scratch.0.join("A0")).unwrap();
+        assert!(detect_legacy_dirs(&scratch.0));
+
+        // A two-hex-digit file, a three-character name and a non-hex folder are not.
+        let plain = Scratch::new("legacy-plain");
+        std::fs::write(plain.0.join("ab"), b"x").unwrap();
+        std::fs::create_dir(plain.0.join("abc")).unwrap();
+        std::fs::create_dir(plain.0.join("zz")).unwrap();
+        std::fs::create_dir(plain.0.join("a")).unwrap();
+        assert!(!detect_legacy_dirs(&plain.0));
+
+        // A lone non-hex folder with a hex-digit file beside it stays false.
+        let mixed = Scratch::new("legacy-mixed");
+        std::fs::write(mixed.0.join("00"), b"x").unwrap();
+        assert!(!detect_legacy_dirs(&mixed.0));
+    }
+}
