@@ -752,3 +752,219 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         packed_shifts: false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn element(name: &str, kind: u8, comp: u8, row: Option<u32>, cols: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp,
+            interp: 0,
+            row,
+            col: 0,
+            cols,
+            usage: 0,
+            half: false,
+        }
+    }
+
+    fn target() -> SigElement {
+        element("SV_Target", 16, 9, Some(0), 4)
+    }
+
+    /// A pixel shader container whose ISG1 part declares `inputs`.
+    fn ps_with_inputs(inputs: Vec<SigElement>) -> HostShader {
+        let mut s = super::super::shader::Shader::new(true);
+        s.inputs = inputs;
+        s.outputs = vec![target()];
+        s.m.terminate(s.entry, super::super::bitcode::Term::Ret);
+        let mut ps = stub_ps();
+        ps.dxil = s.finish();
+        ps
+    }
+
+    #[test]
+    fn format_maps_component_type_and_column_count() {
+        let f = |comp, cols| format(&element("X", 0, comp, Some(0), cols));
+        // f32 (comp 9).
+        assert_eq!(f(9, 0), DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(f(9, 1), DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(f(9, 2), DXGI_FORMAT_R32G32_FLOAT);
+        assert_eq!(f(9, 3), DXGI_FORMAT_R32G32B32_FLOAT);
+        assert_eq!(f(9, 4), DXGI_FORMAT_R32G32B32A32_FLOAT);
+        // Columns are clamped to 1..=4.
+        assert_eq!(f(9, 5), DXGI_FORMAT_R32G32B32A32_FLOAT);
+        assert_eq!(f(9, 255), DXGI_FORMAT_R32G32B32A32_FLOAT);
+        // i32 (comp 4).
+        assert_eq!(f(4, 1), DXGI_FORMAT_R32_SINT);
+        assert_eq!(f(4, 2), DXGI_FORMAT_R32G32_SINT);
+        assert_eq!(f(4, 3), DXGI_FORMAT_R32G32B32_SINT);
+        assert_eq!(f(4, 4), DXGI_FORMAT_R32G32B32A32_SINT);
+        assert_eq!(f(4, 0), DXGI_FORMAT_R32_SINT);
+        assert_eq!(f(4, 9), DXGI_FORMAT_R32G32B32A32_SINT);
+        // Anything else is unsigned (u32 comp 5, bool comp 1, unknown).
+        for comp in [0u8, 1, 5, 255] {
+            assert_eq!(f(comp, 1), DXGI_FORMAT_R32_UINT);
+            assert_eq!(f(comp, 2), DXGI_FORMAT_R32G32_UINT);
+            assert_eq!(f(comp, 3), DXGI_FORMAT_R32G32B32_UINT);
+            assert_eq!(f(comp, 4), DXGI_FORMAT_R32G32B32A32_UINT);
+            assert_eq!(f(comp, 6), DXGI_FORMAT_R32G32B32A32_UINT);
+        }
+    }
+
+    #[test]
+    fn target_format_is_rgba32_by_component_type() {
+        for cols in [0u8, 1, 2, 3, 4, 9] {
+            assert_eq!(
+                target_format(&element("T", 16, 9, Some(0), cols)),
+                DXGI_FORMAT_R32G32B32A32_FLOAT
+            );
+            assert_eq!(
+                target_format(&element("T", 16, 4, Some(0), cols)),
+                DXGI_FORMAT_R32G32B32A32_SINT
+            );
+            for comp in [0u8, 1, 5, 255] {
+                assert_eq!(
+                    target_format(&element("T", 16, comp, Some(0), cols)),
+                    DXGI_FORMAT_R32G32B32A32_UINT
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stub_ps_declares_no_inputs_and_one_sv_target() {
+        let ps = stub_ps();
+        assert_eq!(ps.stage, crate::native::HwStage::Ps);
+        assert_eq!(&ps.dxil[..4], b"DXBC");
+        assert!(Container::parse(&ps.dxil).is_ok());
+        // A pixel shader has no input signature part.
+        assert_eq!(sig(&ps.dxil, FourCC::ISG1).unwrap(), Vec::new());
+        let outputs = sig(&ps.dxil, FourCC::OSG1).unwrap();
+        assert_eq!(outputs.len(), 1);
+        let e = &outputs[0];
+        assert_eq!(e.name, "SV_Target");
+        assert_eq!(e.index, 0);
+        assert_eq!(e.kind, 16);
+        assert_eq!(e.comp, 9);
+        assert_eq!(e.interp, 0);
+        assert_eq!(e.row, Some(0));
+        assert_eq!(e.col, 0);
+        assert_eq!(e.cols, 4);
+        assert_eq!(e.usage, 0);
+        assert!(!e.half);
+        // Everything else starts empty.
+        assert!(ps.user_data.is_empty());
+        assert!(ps.samplers.is_empty());
+        assert!(ps.static_samplers.is_empty());
+        assert!(ps.root_cbvs.is_empty());
+        assert!(ps.root_srvs.is_empty());
+        assert!(ps.root_uavs.is_empty());
+        assert!(ps.root_indexed_views.is_empty());
+        assert!(ps.half_views.is_empty());
+        assert_eq!(ps.half_accesses, 0);
+        assert_eq!(ps.lds_meetings, [0; 2]);
+        assert!(ps.constant_reads.is_empty());
+        assert!(ps.slot_views.is_empty());
+        assert!(ps.direct_constants.is_empty());
+        assert!(ps.promoted_cbvs.is_empty());
+        assert!(ps.promoted_srvs.is_empty());
+        assert!(ps.promoted_table_srvs.is_empty());
+        assert_eq!(ps.promoted_bundle, 0);
+        assert!(ps.promoted_samplers.is_empty());
+        assert!(ps.promoted_table_uavs.is_empty());
+        assert_eq!(ps.raw_uav_shift_base, 0);
+        assert!(!ps.packed_shifts);
+    }
+
+    #[test]
+    fn stub_vs_keeps_ps_inputs_and_adds_position_when_missing() {
+        // Kinds 0, 3, 6 and 7 are kept; the others are dropped. Position is
+        // already there, so none is added.
+        let ps = ps_with_inputs(vec![
+            element("UNUSED", 5, 5, Some(2), 1),
+            element("TEXCOORD", 0, 9, Some(1), 2),
+            element("VERTEXID", 1, 5, Some(5), 1),
+            element("SV_Position", 3, 9, Some(0), 4),
+            element("PRIM", 6, 5, Some(3), 1),
+            element("PRIM2", 7, 4, Some(4), 3),
+            element("TARGET", 16, 9, Some(6), 4),
+        ]);
+        let vs = stub_vs(&ps).unwrap();
+        assert_eq!(vs.stage, crate::native::HwStage::Vs);
+        assert_eq!(&vs.dxil[..4], b"DXBC");
+        let out = sig(&vs.dxil, FourCC::OSG1).unwrap();
+        let summary: Vec<(&str, u8, u8, u8, Option<u32>, u8)> = out
+            .iter()
+            .map(|e| (e.name.as_str(), e.kind, e.comp, e.cols, e.row, e.usage))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("SV_Position", 3, 9, 4, Some(0), 0),
+                ("TEXCOORD", 0, 9, 2, Some(1), 0),
+                ("PRIM", 6, 5, 1, Some(3), 0),
+                ("PRIM2", 7, 4, 3, Some(4), 0),
+            ]
+        );
+        // No input signature is made on the vertex shader.
+        assert_eq!(sig(&vs.dxil, FourCC::ISG1).unwrap(), Vec::new());
+
+        // Without a position, one is added after the highest kept row.
+        let ps = ps_with_inputs(vec![
+            element("A", 0, 9, Some(2), 1),
+            element("B", 6, 5, Some(5), 3),
+            element("DROPPED", 4, 5, Some(9), 1),
+        ]);
+        let vs = stub_vs(&ps).unwrap();
+        let out = sig(&vs.dxil, FourCC::OSG1).unwrap();
+        let summary: Vec<(&str, u8, u8, Option<u32>, u8, u8)> = out
+            .iter()
+            .map(|e| (e.name.as_str(), e.kind, e.comp, e.row, e.cols, e.interp))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("A", 0, 9, Some(2), 1, 0),
+                ("B", 6, 5, Some(5), 3, 0),
+                ("SV_Position", 3, 9, Some(6), 4, 0),
+            ]
+        );
+
+        // A kept input with no row puts the new position at row 0.
+        let ps = ps_with_inputs(vec![element("X", 0, 9, None, 1)]);
+        let vs = stub_vs(&ps).unwrap();
+        let out = sig(&vs.dxil, FourCC::OSG1).unwrap();
+        assert_eq!(
+            out.iter()
+                .map(|e| (e.name.as_str(), e.row))
+                .collect::<Vec<_>>(),
+            vec![("SV_Position", Some(0)), ("X", None)]
+        );
+
+        // Empty inputs give the position alone.
+        let vs = stub_vs(&stub_ps()).unwrap();
+        let out = sig(&vs.dxil, FourCC::OSG1).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "SV_Position");
+        assert_eq!(out[0].kind, 3);
+        assert_eq!(out[0].comp, 9);
+        assert_eq!(out[0].cols, 4);
+        assert_eq!(out[0].row, Some(0));
+    }
+
+    #[test]
+    fn sig_errors_on_a_bad_container_and_reads_absent_parts_as_empty() {
+        assert!(sig(&[], FourCC::ISG1).is_err());
+        assert!(sig(b"DXBC", FourCC::OSG1).is_err());
+        assert!(sig(b"not a shader at all", FourCC::ISG1).is_err());
+        let ps = stub_ps();
+        assert_eq!(sig(&ps.dxil, FourCC::ISG1).unwrap(), Vec::new());
+        assert_eq!(sig(&ps.dxil, FourCC::PSG1).unwrap(), Vec::new());
+        assert!(sig(&ps.dxil, FourCC::OSG1).unwrap().len() == 1);
+    }
+}
