@@ -224,3 +224,118 @@ fn name_of(thread: HANDLE) -> String {
         text
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::mpsc::{Sender, channel};
+    use std::thread::JoinHandle;
+
+    /// A named thread blocked on a channel, and its Win32 thread id.
+    struct Probe {
+        tx: Sender<()>,
+        join: JoinHandle<()>,
+        id: u32,
+    }
+
+    impl Probe {
+        fn new(name: &str) -> Self {
+            let (tx, rx) = channel::<()>();
+            let (id_tx, id_rx) = channel::<u32>();
+            let join = std::thread::Builder::new()
+                .name(name.to_string())
+                .spawn(move || {
+                    // SAFETY: plain query of the calling thread.
+                    let _ = id_tx.send(unsafe { GetCurrentThreadId() });
+                    let _ = rx.recv();
+                })
+                .unwrap();
+            let id = id_rx.recv().unwrap();
+            Probe { tx, join, id }
+        }
+
+        fn open(&self) -> HANDLE {
+            // SAFETY: opens a thread of our own process by id.
+            let handle = unsafe {
+                OpenThread(
+                    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                    0,
+                    self.id,
+                )
+            };
+            assert!(!handle.is_null(), "OpenThread failed for {}", self.id);
+            handle
+        }
+
+        fn finish(self) {
+            let _ = self.tx.send(());
+            self.join.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn thread_queries_report_name_start_priority_and_frames() {
+        let probe = Probe::new("revive-probe-stacks");
+        let thread = probe.open();
+        assert_eq!(name_of(thread), "revive-probe-stacks");
+
+        let start = start_of(thread);
+        assert_ne!(start, 0, "a live thread has a start address");
+        let located = locate(start);
+        assert!(
+            located.contains(".exe+0x"),
+            "start {start:#x} located at {located}"
+        );
+        assert!(start_of(std::ptr::null_mut()) == 0);
+
+        let (frames, (priority, base)) = frames_of(thread);
+        assert!(
+            frames.len() >= 2,
+            "a blocked thread has a stack, got {}",
+            frames.len()
+        );
+        assert!(
+            frames.iter().all(|&pc| locate(pc as usize).contains("+0x")),
+            "unlocated frame in {frames:x?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|&pc| locate(pc as usize).contains(".exe+0x")),
+            "the thread's own frames are missing from {frames:x?}"
+        );
+        // Windows 10/11 leaves the base field at 0 and answers the current priority in the first.
+        assert!(
+            (1..=31).contains(&priority) && base <= 31,
+            "priority {priority} base {base}"
+        );
+
+        // SAFETY: we opened it.
+        unsafe { CloseHandle(thread) };
+        probe.finish();
+    }
+
+    #[test]
+    fn null_handles_are_answered_without_asking_the_system() {
+        let (frames, (priority, base)) = frames_of(std::ptr::null_mut());
+        assert!(frames.is_empty());
+        assert_eq!((priority, base), (0, 0));
+        assert_eq!(start_of(std::ptr::null_mut()), 0);
+        assert_eq!(name_of(std::ptr::null_mut()), "");
+    }
+
+    #[test]
+    fn dump_stacks_leaves_other_threads_running() {
+        let probe = Probe::new("revive-probe-dump");
+        dump_stacks();
+        // The dump suspended and resumed the probe; it still takes its message.
+        let Probe { tx, join, id } = probe;
+        tx.send(())
+            .unwrap_or_else(|_| panic!("probe thread {id} is gone after dump_stacks"));
+        join.join().unwrap();
+        if std::env::var_os("VICTORYX_STACKS").is_none() {
+            dump_stacks_on_schedule();
+        }
+    }
+}
