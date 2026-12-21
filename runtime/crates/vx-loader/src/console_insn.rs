@@ -819,3 +819,290 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     REPLACING.store(false, std::sync::atomic::Ordering::Release);
     replaced
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decoded(op: Option<Op>, next: u64, short: bool) -> Decoded {
+        Decoded { op, next, short }
+    }
+
+    #[test]
+    fn regions_remember_and_spend_uses() {
+        let mut regions = Regions::EMPTY;
+        assert_eq!(regions.find(0x1000), None);
+        regions.remember(0x1000, 0x2000);
+        assert_eq!(regions.find(0x1000), Some(0x2000));
+        assert_eq!(regions.find(0x1FFF), Some(0x2000));
+        assert_eq!(regions.find(0x2000), None);
+        assert_eq!(regions.find(0x0FFF), None);
+        // Uses run out: after REGION_USES answers the slot is empty.
+        let mut regions = Regions::EMPTY;
+        regions.remember(0x1000, 0x2000);
+        for _ in 0..REGION_USES {
+            assert_eq!(regions.find(0x1500), Some(0x2000));
+        }
+        assert_eq!(regions.find(0x1500), None);
+        // Five regions: the fifth replaces the first slot, then the ring moves on.
+        let mut regions = Regions::EMPTY;
+        for i in 0..4u64 {
+            regions.remember(0x1000 + i * 0x100, 0x1100 + i * 0x100);
+        }
+        regions.remember(0x5000, 0x5100);
+        assert_eq!(regions.find(0x1000), None);
+        assert_eq!(regions.find(0x5000), Some(0x5100));
+        assert_eq!(regions.find(0x1200), Some(0x1300));
+    }
+
+    #[test]
+    fn answers_ring_replaces_oldest() {
+        let mut answers = Answers::EMPTY;
+        assert_eq!(answers.get(0x1000), None);
+        answers.put(0x1000, true);
+        assert_eq!(answers.get(0x1000), Some(true));
+        answers.put(0x2000, false);
+        assert_eq!(answers.get(0x2000), Some(false));
+        answers.put(0x3000, true);
+        answers.put(0x4000, false);
+        answers.put(0x5000, true);
+        assert_eq!(answers.get(0x1000), None);
+        assert_eq!(answers.get(0x2000), Some(false));
+        assert_eq!(answers.get(0x5000), Some(true));
+    }
+
+    #[test]
+    fn gpr_and_xmm_numbers() {
+        assert_eq!(gpr_number(Register::RAX), Some(0));
+        assert_eq!(gpr_number(Register::R15), Some(15));
+        assert_eq!(gpr_number(Register::EAX), None);
+        assert_eq!(gpr_number(Register::RIP), None);
+        assert_eq!(xmm_number(Register::XMM0), Some(0));
+        assert_eq!(xmm_number(Register::XMM15), Some(15));
+        assert_eq!(xmm_number(Register::XMM16), None);
+        assert_eq!(xmm_number(Register::YMM0), None);
+        assert_eq!(xmm_number(Register::RAX), None);
+    }
+
+    #[test]
+    fn classify_decodes_emulated_instructions() {
+        let at = 0x1000;
+        // A clzero with no byte after it: the bytes end before a loop could follow.
+        assert_eq!(
+            classify(&[0x0F, 0x01, 0xFC], at),
+            decoded(Some(Op::Clzero { addr32: false }), at + 3, true)
+        );
+        assert_eq!(
+            classify(&[0x0F, 0x01, 0xFC, 0x90], at),
+            decoded(Some(Op::Clzero { addr32: false }), at + 3, false)
+        );
+        assert_eq!(
+            classify(&[0x67, 0x0F, 0x01, 0xFC], at),
+            decoded(Some(Op::Clzero { addr32: true }), at + 4, false)
+        );
+        assert_eq!(
+            classify(&[0x0F, 0x01, 0xFD], at),
+            decoded(Some(Op::Rdpru), at + 3, false)
+        );
+        assert_eq!(
+            classify(&[0x0F, 0x01, 0xFA], at),
+            decoded(Some(Op::Monitorx), at + 3, false)
+        );
+        assert_eq!(
+            classify(&[0x0F, 0x01, 0xFB], at),
+            decoded(Some(Op::Mwaitx), at + 3, false)
+        );
+        assert_eq!(
+            classify(&[0xF3, 0x0F, 0xC7, 0xF8], at),
+            decoded(Some(Op::Rdpid { reg: 0 }), at + 4, false)
+        );
+        assert_eq!(
+            classify(&[0xF3, 0x41, 0x0F, 0xC7, 0xFB], at),
+            decoded(Some(Op::Rdpid { reg: 11 }), at + 5, false)
+        );
+        // clwb [rax]: 66 0F AE /6; a REX.B after 66 is still the caller's plain form.
+        assert_eq!(
+            classify(&[0x66, 0x0F, 0xAE, 0x30], at),
+            decoded(Some(Op::Clwb { plain: true }), at + 4, false)
+        );
+        assert_eq!(
+            classify(&[0x66, 0x40, 0x0F, 0xAE, 0x30], at),
+            decoded(Some(Op::Clwb { plain: true }), at + 5, false)
+        );
+        assert_eq!(
+            classify(&[0x66, 0x41, 0x0F, 0xAE, 0x30], at),
+            decoded(Some(Op::Clwb { plain: true }), at + 5, false)
+        );
+        // An address-size prefix before the 66 is not the caller's plain form.
+        assert_eq!(
+            classify(&[0x67, 0x66, 0x0F, 0xAE, 0x30], at),
+            decoded(Some(Op::Clwb { plain: false }), at + 5, false)
+        );
+        assert_eq!(
+            classify(&[0x66, 0x0F, 0x78, 0xC1, 0x05, 0x03], at),
+            decoded(
+                Some(Op::Extrq {
+                    dst: 1,
+                    field: Field::Immediate { len: 5, index: 3 }
+                }),
+                at + 6,
+                false
+            )
+        );
+        assert_eq!(
+            classify(&[0x66, 0x0F, 0x79, 0xC1], at),
+            decoded(
+                Some(Op::Extrq {
+                    dst: 0,
+                    field: Field::Register(1)
+                }),
+                at + 4,
+                false
+            )
+        );
+        assert_eq!(
+            classify(&[0x66, 0x45, 0x0F, 0x79, 0xCA], at),
+            decoded(
+                Some(Op::Extrq {
+                    dst: 9,
+                    field: Field::Register(10)
+                }),
+                at + 5,
+                false
+            )
+        );
+        assert_eq!(
+            classify(&[0xF2, 0x0F, 0x78, 0xC1, 0x05, 0x03], at),
+            decoded(
+                Some(Op::Insertq {
+                    dst: 0,
+                    src: 1,
+                    field: Field::Immediate { len: 5, index: 3 }
+                }),
+                at + 6,
+                false
+            )
+        );
+        assert_eq!(
+            classify(&[0xF2, 0x0F, 0x79, 0xC1], at),
+            decoded(
+                Some(Op::Insertq {
+                    dst: 0,
+                    src: 1,
+                    field: Field::Register(1)
+                }),
+                at + 4,
+                false
+            )
+        );
+        // Short jumps to the end of an instruction a clwb can be (4..=15 bytes on).
+        assert_eq!(
+            classify(&[0xEB, 0x02], at),
+            decoded(Some(Op::Replaced), at + 2, false)
+        );
+        assert_eq!(
+            classify(&[0xEB, 0x0D], at),
+            decoded(Some(Op::Replaced), at + 2, false)
+        );
+        assert_eq!(classify(&[0xEB, 0x01], at), decoded(None, at + 2, false));
+        assert_eq!(classify(&[0xEB, 0x0E], at), decoded(None, at + 2, false));
+        // Anything else is left to the caller.
+        assert_eq!(classify(&[0x90], at), decoded(None, at + 1, false));
+        assert_eq!(classify(&[0x0F, 0x0B], at), decoded(None, at + 2, false));
+        let partial = classify(&[0x0F, 0x01], at);
+        assert_eq!(partial.op, None);
+        assert!(partial.short);
+    }
+
+    #[test]
+    fn classify_recognises_the_zero_loop_and_short_tails() {
+        let at = 0x1000;
+        // clzero; add rax, 0x40; cmp rax, rbx; jb -12 (back to the clzero).
+        let loop_rbx = [
+            0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD8, 0x72, 0xF4,
+        ];
+        assert_eq!(
+            classify(&loop_rbx, at),
+            decoded(Some(Op::ZeroLoop { limit: 3 }), at + 12, false)
+        );
+        // The same with cmp rax, r15 and the imm32 form of add rax, 0x40.
+        let loop_r15 = [
+            0x0F, 0x01, 0xFC, 0x48, 0x05, 0x40, 0x00, 0x00, 0x00, 0x49, 0x3B, 0xC7, 0x72, 0xF2,
+        ];
+        assert_eq!(
+            classify(&loop_r15, at),
+            decoded(Some(Op::ZeroLoop { limit: 15 }), at + 14, false)
+        );
+        // Bytes ending before the loop can be told: short, with the clzero's next.
+        for prefix in [
+            &[0x0F, 0x01, 0xFC][..],
+            &[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0][..],
+            &[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD8][..],
+            &[
+                0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD8, 0x72,
+            ][..],
+        ] {
+            assert_eq!(
+                classify(prefix, at),
+                decoded(Some(Op::Clzero { addr32: false }), at + 3, true),
+                "prefix {prefix:02x?}"
+            );
+        }
+        // A clzero followed by something else is just a clzero.
+        for other in [
+            &[0x0F, 0x01, 0xFC, 0x90][..],
+            // add rax, 0x20 (not 0x40)
+            &[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x20][..],
+            // cmp rax, rax (the limit cannot be RAX)
+            &[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xC0][..],
+            // jb to somewhere other than the clzero
+            &[
+                0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD8, 0x72, 0x00,
+            ][..],
+        ] {
+            assert_eq!(
+                classify(other, at),
+                decoded(Some(Op::Clzero { addr32: false }), at + 3, false),
+                "bytes {other:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn op_kind_names_and_bits_are_distinct() {
+        let ops = [
+            (Op::Clzero { addr32: false }, "clzero", 1 << 0),
+            (Op::ZeroLoop { limit: 0 }, "clzero loop", 1 << 1),
+            (Op::Rdpru, "rdpru", 1 << 2),
+            (Op::Rdpid { reg: 0 }, "rdpid", 1 << 3),
+            (Op::Monitorx, "monitorx", 1 << 4),
+            (Op::Mwaitx, "mwaitx", 1 << 5),
+            (Op::Clwb { plain: false }, "clwb", 1 << 6),
+            (
+                Op::Extrq {
+                    dst: 0,
+                    field: Field::Register(0),
+                },
+                "extrq",
+                1 << 7,
+            ),
+            (
+                Op::Insertq {
+                    dst: 0,
+                    src: 0,
+                    field: Field::Register(0),
+                },
+                "insertq",
+                1 << 8,
+            ),
+            (Op::Replaced, "replaced clwb", 1 << 9),
+        ];
+        let mut seen = 0u32;
+        for (op, name, bit) in ops {
+            assert_eq!(op.kind(), (name, bit));
+            assert_eq!(seen & bit, 0);
+            seen |= bit;
+        }
+        assert_eq!(seen, (1 << 10) - 1);
+    }
+}
