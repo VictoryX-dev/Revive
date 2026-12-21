@@ -228,3 +228,117 @@ pub(crate) fn line(frames: f64) {
         if long.is_empty() { "none".to_owned() } else { long.join("; ") }
     );
 }
+
+#[cfg(test)]
+mod tableslots_tests {
+    use super::*;
+
+    /// The counters and the seen table are process-wide; the tests here take turns.
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    fn seen_len() -> usize {
+        SEEN.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |s| s.len())
+    }
+
+    #[test]
+    fn handles_outside_the_view_heap_name_nothing() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // No view heap exists in this process, so every handle is outside one.
+        assert_eq!(kind(0), (OUTSIDE, String::new()));
+        assert_eq!(kind(0x7ff6_0000_1000), (OUTSIDE, String::new()));
+    }
+
+    #[test]
+    fn tables_count_entries_and_seen_stops_at_the_cap() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Start from drained counters, whatever ran before.
+        line(1.0);
+        for place in [BIND, HIT] {
+            assert_eq!(TABLES[place].load(Relaxed), 0);
+            for k in 0..KINDS.len() {
+                assert_eq!(ENTRIES[place][k].load(Relaxed), 0);
+            }
+        }
+
+        let frame = crate::frame::current();
+        let base = 0x1000_0000u64;
+        let slots = [0u32, 1, 2];
+        let said_before = SAID_OF[OUTSIDE].load(Relaxed);
+
+        table(BIND, 0x1000, 0x2000, base, &slots);
+        assert_eq!(TABLES[BIND].load(Relaxed), 1);
+        assert_eq!(ENTRIES[BIND][OUTSIDE].load(Relaxed), 3);
+        for k in 0..KINDS.len() {
+            if k != OUTSIDE {
+                assert_eq!(ENTRIES[BIND][k].load(Relaxed), 0, "kind {k}");
+            }
+        }
+        assert_eq!(SAID_OF[OUTSIDE].load(Relaxed), said_before + 3);
+        {
+            let guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let seen = guard.as_ref().expect("seen table");
+            for (entry, &slot) in slots.iter().enumerate() {
+                let key: Key = (BIND as u8, 0x2000, entry as u16, slot, OUTSIDE as u8);
+                let s = seen.get(&key).expect("entry seen");
+                assert_eq!(s.frames, [frame, frame]);
+                assert_eq!(s.times, 1);
+                assert_eq!(s.material, 0x1000);
+            }
+        }
+
+        // A second sight of the same entries counts them again but says nothing new.
+        table(BIND, 0x1000, 0x2000, base, &slots);
+        assert_eq!(TABLES[BIND].load(Relaxed), 2);
+        assert_eq!(ENTRIES[BIND][OUTSIDE].load(Relaxed), 6);
+        assert_eq!(SAID_OF[OUTSIDE].load(Relaxed), said_before + 3);
+        {
+            let guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let seen = guard.as_ref().expect("seen table");
+            let key: Key = (BIND as u8, 0x2000, 0, 0, OUTSIDE as u8);
+            assert_eq!(seen[&key].times, 2);
+        }
+
+        // The other place has its own counters and its own keys.
+        table(HIT, 0x2000, 0x3000, 0, &[5]);
+        assert_eq!(TABLES[HIT].load(Relaxed), 1);
+        assert_eq!(ENTRIES[HIT][OUTSIDE].load(Relaxed), 1);
+        assert_eq!(TABLES[BIND].load(Relaxed), 2);
+        assert_eq!(seen_len(), 4);
+
+        // The report drains the counters and keeps what was seen.
+        line(1.0);
+        for place in [BIND, HIT] {
+            assert_eq!(TABLES[place].load(Relaxed), 0);
+            for k in 0..KINDS.len() {
+                assert_eq!(ENTRIES[place][k].load(Relaxed), 0);
+            }
+        }
+        assert_eq!(seen_len(), 4);
+
+        // Past the cap a new entry is counted but not kept, and says nothing.
+        let mut slot = 0u32;
+        while seen_len() < KEPT {
+            table(BIND, 0x3000, 0x4000, 0, &[slot]);
+            slot += 1;
+        }
+        assert_eq!(seen_len(), KEPT);
+        let not_kept = NOT_KEPT.load(Relaxed);
+        let said = SAID_OF[OUTSIDE].load(Relaxed);
+        table(BIND, 0x3000, 0x4000, 0, &[slot]);
+        assert_eq!(seen_len(), KEPT);
+        assert_eq!(NOT_KEPT.load(Relaxed), not_kept + 1);
+        assert_eq!(SAID_OF[OUTSIDE].load(Relaxed), said);
+        {
+            let guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let seen = guard.as_ref().expect("seen table");
+            let key: Key = (BIND as u8, 0x4000, 0, slot, OUTSIDE as u8);
+            assert!(!seen.contains_key(&key));
+        }
+        line(1.0);
+        assert_eq!(TABLES[BIND].load(Relaxed), 0);
+        assert_eq!(ENTRIES[BIND][OUTSIDE].load(Relaxed), 0);
+    }
+}
