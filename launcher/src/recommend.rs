@@ -88,9 +88,10 @@ pub fn ps5_pro(hw: &HardwareInfo) -> Vec<(&'static str, &'static str)> {
     let mut out = vec![
         ("upscaler", if nvidia { "dlss" } else { "fsr" }),
         ("upscaler_mode", "quality"),
+        ("upscaler_sharpening", "0.2"),
         ("motion_blur", "off"),
         ("bvh_quality", "ultra"),
-        ("rt_directional_shadows", "low"),
+        ("rt_directional_shadows", "default"),
         ("rt_lod_light_shadows", "on"),
         ("rt_dynamic_shadows", "on"),
         ("global_illumination_quality", "high"),
