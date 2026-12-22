@@ -80,6 +80,31 @@ pub(crate) fn window_draw(hash: &str) -> bool {
     )
 }
 
+/// Whether a program draws the title's shadows, by its name (`CS_`/`MS_`/`VS_`/`PS_`
+/// programs of cascaded, cached, local and tiled shadows): its pipeline is waited for,
+/// never skipped while it is made ([`shadow_wait`]).
+/// Ported from Bandaid / VODKA (GPL-3.0-or-later).
+pub(crate) fn shadow_container(container: &[u8]) -> bool {
+    program_name(container).is_some_and(|n| n.contains("Shadow"))
+}
+
+/// `VICTORYX_SHADOW_WAIT` (on by default; `0`/`off`/`false`/`no` disables): a draw of
+/// the title's shadows whose pipeline is still being made waits for it instead of being
+/// skipped. Cached far cascades keep a skipped caster missing until redrawn.
+pub(crate) fn shadow_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("VICTORYX_SHADOW_WAIT").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+        });
+        tracing::info!(
+            on,
+            "pipelines: shadow draws wait for their pipeline, never skipped while it is made (VICTORYX_SHADOW_WAIT)"
+        );
+        on
+    })
+}
+
 /// `VICTORYX_CULL_FIRST` (on by default).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -118,6 +143,16 @@ mod tests {
         assert!(window_draw("81749e9de9a48b7b"));
         assert!(window_draw("5661fc67ffeefd94"));
         assert!(!window_draw("7bdefdfde461f6e4"));
+    }
+
+    #[test]
+    fn shadow_programs_are_detected_by_name() {
+        assert!(shadow_container(b"g:CS_CascadedShadows_0123abcd_Wrapped"));
+        assert!(shadow_container(b"g:VS_LocalShadow_deadbeef_Wrapped"));
+        assert!(shadow_container(b"g:MS_TiledShadowMap_0123abcd_Wrapped"));
+        assert!(shadow_container(b"g:PS_ShadowMask_0123abcd_Wrapped"));
+        assert!(!shadow_container(b"g:CS_Tonemap_0123abcd_Wrapped"));
+        assert!(!shadow_container(b"nothing here"));
     }
 
     #[test]

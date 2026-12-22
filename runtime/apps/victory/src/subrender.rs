@@ -2736,15 +2736,17 @@ enum ThreeWaySync {
 
 fn lighting_3way_sync() -> ThreeWaySync {
     static MODE: OnceLock<ThreeWaySync> = OnceLock::new();
+    // Default to `Past46` (matching VODKA v0.9.0-rc.4 and Bandaid): before
+    // marker 0x47, Part A/A2 reads lighting globals written by Part C.
     *MODE.get_or_init(|| match std::env::var("VICTORYX_LIGHTING_3WAY_SYNC") {
         Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
             "none" | "0" | "off" => ThreeWaySync::None,
             "past46" | "46" => ThreeWaySync::Past46,
             "past47" | "47" => ThreeWaySync::Past47,
             "full" | "all" => ThreeWaySync::Full,
-            _ => ThreeWaySync::None,
+            _ => ThreeWaySync::Past46,
         },
-        Err(_) => ThreeWaySync::None,
+        Err(_) => ThreeWaySync::Past46,
     })
 }
 
@@ -3712,7 +3714,7 @@ extern "system" fn light_at_49b(a: usize, b: usize, c: usize, d: usize) -> u64 {
 
 /// Replaces `0x15b644a: call 0x369a50` (`Marker 0x4e`). In 2-way mode, Part B
 /// waits for `PART_A_DONE`; in 3/4-way mode, Part C syncs at `0x15b63b4` via
-/// `VICTORYX_LIGHTING_3WAY_SYNC` (default `none`).
+/// `VICTORYX_LIGHTING_3WAY_SYNC` (default `past46`).
 extern "system" fn light_at_4e(ctx: usize, marker_id: u32) -> u64 {
     let role = TLS_LIGHT_ROLE.with(Cell::get);
     if role == 2 || role == 3 {

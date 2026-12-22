@@ -66,6 +66,8 @@ pub(crate) struct Shader {
     pub(crate) full_hash: [u8; 32],
     /// Builds or consumes data in the title's culling chain (`crate::cullfirst`).
     pub(crate) cull: bool,
+    /// Draws the title's shadows (`crate::cullfirst::shadow_container`).
+    pub(crate) shadow: bool,
     container: Arc<[u8]>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
@@ -124,6 +126,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 hash,
                 full_hash: full_bytes,
                 cull,
+                shadow: crate::cullfirst::shadow_container(bytes),
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
@@ -425,6 +428,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         hash: format!("{}-quad-mask", first.hash),
         full_hash: [0; 32],
         cull: false,
+        shadow: first.shadow,
         container: Arc::from([]),
         translated,
         quad: OnceLock::new(),
@@ -747,7 +751,7 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         let value = std::env::var("VICTORYX_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
-    if hashes.is_empty() || shaders.iter().any(|shader| shader.cull) {
+    if hashes.is_empty() || shaders.iter().any(|shader| shader.cull || shader.shadow) {
         return None;
     }
     shaders
