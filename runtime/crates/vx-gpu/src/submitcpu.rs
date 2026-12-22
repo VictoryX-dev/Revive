@@ -502,3 +502,149 @@ pub(crate) mod tests {
         assert!(!zero_at_begin(true, true));
     }
 }
+
+#[cfg(test)]
+mod counters_more_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn submitcpu_more_submission_and_thin_counts() {
+        let lists = LISTS.each_ref().map(|c| c.load(Relaxed));
+        submission(5, 2, 1);
+        submission(0, 0, 0);
+        assert_eq!(
+            LISTS.each_ref().map(|c| c.load(Relaxed)),
+            [
+                lists[SUBMISSIONS] + 2,
+                lists[SENT] + 5,
+                lists[PRELUDES] + 2,
+                lists[BEHIND] + 1
+            ]
+        );
+        for (c, b) in LISTS.each_ref().iter().zip(lists) {
+            c.store(b, Relaxed);
+        }
+        let thin = THIN.each_ref().map(|c| c.load(Relaxed));
+        pure_state_closed();
+        pure_state_closed();
+        empty_elided();
+        cut_in_flight();
+        cut_in_flight();
+        cut_in_flight();
+        assert_eq!(
+            THIN.each_ref().map(|c| c.load(Relaxed)),
+            [
+                thin[PURE_STATE] + 2,
+                thin[CUT_IN_FLIGHT] + 3,
+                thin[ELIDED] + 1
+            ]
+        );
+        for (c, b) in THIN.each_ref().iter().zip(thin) {
+            c.store(b, Relaxed);
+        }
+    }
+
+    #[test]
+    fn submitcpu_more_folded_skips_zero_and_mark_reuse_counts() {
+        let fold = FOLD.each_ref().map(|c| c.load(Relaxed));
+        folded(3, 2);
+        folded(0, 0);
+        folded(0, 4);
+        mark_reused();
+        mark_reused();
+        assert_eq!(
+            FOLD.each_ref().map(|c| c.load(Relaxed)),
+            [fold[FOLDED] + 3, fold[SHARED] + 6, fold[MARKS_REUSED] + 2]
+        );
+        for (c, b) in FOLD.each_ref().iter().zip(fold) {
+            c.store(b, Relaxed);
+        }
+    }
+
+    #[test]
+    fn submitcpu_more_prefix_keeps_the_longest_gate_wait_and_sums_the_rest() {
+        assert_eq!(
+            [
+                Prefix::Sent as usize,
+                Prefix::Rewriting as usize,
+                Prefix::QueueBusy as usize,
+                Prefix::QueueHeld as usize,
+                Prefix::GateWaits as usize,
+                Prefix::GateWaitUs as usize,
+                Prefix::PipelinePending as usize,
+                Prefix::GateWaitMaxUs as usize,
+            ],
+            [0, 1, 2, 3, 4, 5, 6, 7]
+        );
+        let before = PREFIX.each_ref().map(|c| c.load(Relaxed));
+        prefix(Prefix::Sent, 3);
+        prefix(Prefix::Sent, 4);
+        prefix(Prefix::Rewriting, 9);
+        prefix(Prefix::QueueBusy, 2);
+        prefix(Prefix::QueueHeld, 1);
+        prefix(Prefix::GateWaits, 2);
+        prefix(Prefix::GateWaitUs, 500);
+        prefix(Prefix::PipelinePending, 4);
+        prefix(Prefix::GateWaitMaxUs, 100);
+        prefix(Prefix::GateWaitMaxUs, 40);
+        assert_eq!(
+            PREFIX[Prefix::GateWaitMaxUs as usize].load(Relaxed),
+            before[7] + 100
+        );
+        prefix(Prefix::GateWaitMaxUs, 250);
+        prefix(Prefix::GateWaitMaxUs, 0);
+        let added: Vec<u64> = PREFIX
+            .each_ref()
+            .iter()
+            .zip(before)
+            .map(|(c, b)| c.load(Relaxed) - b)
+            .collect();
+        assert_eq!(added, [7, 9, 2, 1, 2, 500, 4, 250]);
+        for (c, b) in PREFIX.each_ref().iter().zip(before) {
+            c.store(b, Relaxed);
+        }
+    }
+
+    #[test]
+    fn submitcpu_more_zeroed_mb_splits_clears_from_copies() {
+        let before = ZEROED.each_ref().map(|c| c.load(Relaxed));
+        zeroed(10, false);
+        zeroed(5, false);
+        zeroed(7, true);
+        assert_eq!(
+            ZEROED.each_ref().map(|c| c.load(Relaxed)),
+            [before[0] + 15, before[1] + 7]
+        );
+        for (c, b) in ZEROED.each_ref().iter().zip(before) {
+            c.store(b, Relaxed);
+        }
+    }
+
+    #[test]
+    fn submitcpu_more_test_overrides_are_nested_and_restored() {
+        super::tests::with_fold_preludes(false, || {
+            assert!(!fold_preludes());
+            super::tests::with_fold_preludes(true, || assert!(fold_preludes()));
+            assert!(!fold_preludes());
+        });
+        assert_eq!(super::tests::FOLD.with(std::cell::Cell::get), None);
+
+        super::tests::with_empty_elide(false, || {
+            assert!(!thin_empty_elide());
+            super::tests::with_empty_elide(true, || assert!(thin_empty_elide()));
+            assert!(!thin_empty_elide());
+        });
+        assert_eq!(super::tests::EMPTY_ELIDE.with(std::cell::Cell::get), None);
+
+        super::tests::with_budget_zero_at_close(true, || {
+            assert!(budget_zero_at_close());
+            super::tests::with_budget_zero_at_close(false, || assert!(!budget_zero_at_close()));
+            assert!(budget_zero_at_close());
+        });
+        assert_eq!(
+            super::tests::BUDGET_AT_CLOSE.with(std::cell::Cell::get),
+            None
+        );
+    }
+}
