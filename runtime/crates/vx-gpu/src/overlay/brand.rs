@@ -272,3 +272,144 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod brand_more_tests {
+    use super::*;
+
+    static RAW: [u8; 24] = [
+        2, 0, 0, 0, 2, 0, 0, 0, // 2 x 2
+        200, 100, 50, 128, // (0, 0) translucent
+        10, 20, 30, 255, // (1, 0) opaque
+        255, 255, 255, 0, // (0, 1) transparent white
+        0, 0, 0, 64, // (1, 1) translucent black
+    ];
+
+    fn close(left: [f32; 4], right: [f32; 4]) {
+        for c in 0..4 {
+            assert!(
+                (left[c] - right[c]).abs() < 1e-6,
+                "channel {c}: {left:?} != {right:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn brand_more_bitmap_of_and_premultiplied_pixels() {
+        let b = Bitmap::of(&RAW);
+        assert_eq!((b.w, b.h), (2, 2));
+        assert_eq!(b.px, &RAW[8..]);
+
+        let a = 128.0 / 255.0;
+        close(
+            b.premultiplied(0, 0),
+            [200.0 / 255.0 * a, 100.0 / 255.0 * a, 50.0 / 255.0 * a, a],
+        );
+        close(
+            b.premultiplied(1, 0),
+            [10.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0, 1.0],
+        );
+        close(b.premultiplied(0, 1), [0.0; 4]);
+        close(b.premultiplied(1, 1), [0.0, 0.0, 0.0, 64.0 / 255.0]);
+
+        for (x, y) in [
+            (-1, 0),
+            (0, -1),
+            (2, 0),
+            (0, 2),
+            (i32::MIN, i32::MAX),
+            (i32::MAX, i32::MIN),
+        ] {
+            close(b.premultiplied(x, y), [0.0; 4]);
+        }
+    }
+
+    #[test]
+    fn brand_more_bilinear_samples_centers_edges_and_outside() {
+        let b = Bitmap::of(&RAW);
+        let p00 = b.premultiplied(0, 0);
+        let p10 = b.premultiplied(1, 0);
+        let p01 = b.premultiplied(0, 1);
+        let p11 = b.premultiplied(1, 1);
+
+        close(b.bilinear(0.5, 0.5), p00);
+        close(b.bilinear(1.5, 0.5), p10);
+        close(b.bilinear(0.5, 1.5), p01);
+        close(b.bilinear(1.5, 1.5), p11);
+
+        close(
+            b.bilinear(1.0, 0.5),
+            std::array::from_fn(|c| (p00[c] + p10[c]) / 2.0),
+        );
+        close(
+            b.bilinear(0.5, 1.0),
+            std::array::from_fn(|c| (p00[c] + p01[c]) / 2.0),
+        );
+        close(
+            b.bilinear(1.0, 1.0),
+            std::array::from_fn(|c| (p00[c] + p10[c] + p01[c] + p11[c]) / 4.0),
+        );
+
+        close(b.bilinear(0.0, 0.5), std::array::from_fn(|c| p00[c] / 2.0));
+        close(b.bilinear(2.0, 0.5), std::array::from_fn(|c| p10[c] / 2.0));
+        close(b.bilinear(-1.0, 0.5), [0.0; 4]);
+        close(b.bilinear(3.0, 0.5), [0.0; 4]);
+        close(b.bilinear(0.5, -1.0), [0.0; 4]);
+        close(b.bilinear(0.5, 3.0), [0.0; 4]);
+    }
+
+    #[test]
+    fn brand_more_spans_colors_and_wordmark_prefix() {
+        let spans = spans(7);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|s| (s.column, s.text.as_str(), s.tone))
+                .collect::<Vec<_>>(),
+            vec![
+                (7, "RE", super::super::Tone::Rgb(WHITE)),
+                (9, "VI", super::super::Tone::Rgb(RED)),
+                (11, "VE", super::super::Tone::Rgb(WHITE)),
+            ]
+        );
+        assert_eq!(
+            spans.iter().map(|s| s.text.as_str()).collect::<String>(),
+            WORD
+        );
+        assert!(starts_with_wordmark(&spans));
+
+        let mut extra = spans.clone();
+        extra.push(super::super::Span {
+            column: 13,
+            text: "!".into(),
+            tone: super::super::Tone::Text,
+        });
+        assert!(starts_with_wordmark(&extra));
+
+        let mut shifted = spans.clone();
+        shifted[0].tone = super::super::Tone::Text;
+        shifted[1].column = 99;
+        assert!(starts_with_wordmark(&shifted), "only the text is compared");
+        assert!(starts_with_wordmark(&spans[0..3]));
+        assert!(!starts_with_wordmark(&spans[0..2]));
+        assert!(!starts_with_wordmark(&[]));
+
+        let mut wrong = spans.clone();
+        wrong[2].text = "VX".into();
+        assert!(!starts_with_wordmark(&wrong));
+        wrong = spans.clone();
+        wrong[0].text = "re".into();
+        assert!(!starts_with_wordmark(&wrong));
+    }
+
+    #[test]
+    fn brand_more_logo_width_and_negative_height() {
+        assert!((logo_width(30.0) - 30.0 * aspect()).abs() < 1e-6);
+        assert_eq!(logo_width(0.0), 0.0);
+        assert!((logo_width(-10.0) + 10.0 * aspect()).abs() < 1e-6);
+        assert_eq!(
+            paint_logo(5.0, 5.0, -3.0, |_, _, _, _| panic!("drawn")),
+            0.0
+        );
+    }
+}
