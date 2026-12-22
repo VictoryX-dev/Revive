@@ -197,3 +197,193 @@ mod tests {
         assert_eq!(unknown.as_deref(), Some("yes"));
     }
 }
+
+#[cfg(test)]
+mod interp_high_more_tests {
+    use super::*;
+    use crate::gfx10::{Encoding, Instruction, Operand, Valu};
+    use crate::ir::{Block, Exit, Inst};
+
+    fn p2() -> Instruction {
+        Instruction {
+            offset: 0,
+            encoding: Encoding::Vop3,
+            opcode: 0x35a,
+            words: vec![0; 4],
+        }
+    }
+
+    fn other() -> Instruction {
+        Instruction {
+            offset: 0,
+            encoding: Encoding::Vop3,
+            opcode: 0x344,
+            words: vec![0; 4],
+        }
+    }
+
+    fn attr(high: bool) -> Operand {
+        Operand::Attr {
+            index: 2,
+            chan: 1,
+            high,
+        }
+    }
+
+    fn inst(machine: Instruction, fields: Fields) -> Inst {
+        Inst {
+            machine,
+            fields,
+            reads: Vec::new(),
+            writes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn interp_high_more_parse_and_names_cover_every_mode() {
+        assert_eq!(InterpHigh::Off.name(), "0");
+        assert_eq!(InterpHigh::Report.name(), "report");
+        assert_eq!(InterpHigh::Live.name(), "1");
+        assert_eq!(parse(Some("")), (InterpHigh::Live, None));
+        assert_eq!(parse(Some("ON")), (InterpHigh::Live, None));
+        assert_eq!(parse(Some(" Off ")), (InterpHigh::Off, None));
+        assert_eq!(parse(Some("REPORT")), (InterpHigh::Report, None));
+        assert_eq!(parse(Some("  Yes ")), (InterpHigh::Off, Some("yes".into())));
+        assert_eq!(parse(Some("2")), (InterpHigh::Off, Some("2".into())));
+    }
+
+    #[test]
+    fn interp_high_more_scan_counts_once_per_hash_and_summary_formats_stages() {
+        let mode = interp_high_half();
+        let settings = interp_high_half_setting();
+        assert_eq!(settings.0, mode);
+        if mode == InterpHigh::Off {
+            assert!(summary().is_none());
+            return;
+        }
+        assert!(settings.1.is_none());
+
+        let program = Program {
+            wave64: false,
+            vgprs: 2,
+            blocks: vec![Block {
+                offset: 0,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: vec![
+                    inst(
+                        p2(),
+                        Fields::Valu(Valu {
+                            src: vec![attr(true)],
+                            opsel: 0b1000,
+                            clamp: true,
+                            omod: 1,
+                            ..Valu::default()
+                        }),
+                    ),
+                    inst(
+                        p2(),
+                        Fields::Valu(Valu {
+                            src: vec![attr(false)],
+                            ..Valu::default()
+                        }),
+                    ),
+                    inst(
+                        p2(),
+                        Fields::Vintrp {
+                            dst: Operand::Vector { reg: 0, dwords: 1 },
+                            src: Operand::Const(0),
+                            attr: Operand::Const(0),
+                        },
+                    ),
+                    inst(
+                        other(),
+                        Fields::Valu(Valu {
+                            src: vec![attr(true)],
+                            opsel: 0b1000,
+                            ..Valu::default()
+                        }),
+                    ),
+                    inst(
+                        p2(),
+                        Fields::Valu(Valu {
+                            src: vec![Operand::Const(0), attr(true)],
+                            opsel: 0b1000,
+                            ..Valu::default()
+                        }),
+                    ),
+                ],
+                exit: Exit::End,
+            }],
+            inputs: Vec::new(),
+        };
+        let one = Program {
+            wave64: false,
+            vgprs: 1,
+            blocks: vec![Block {
+                offset: 0,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: vec![inst(p2(), Fields::Valu(Valu::default()))],
+                exit: Exit::End,
+            }],
+            inputs: Vec::new(),
+        };
+        let (h1, h2) = (0x696e_7465_7270_6831, 0x696e_7465_7270_6832);
+        let before = {
+            let mut g = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = g.as_mut() {
+                t.seen.remove(&h1);
+                t.seen.remove(&h2);
+            }
+            g.as_ref()
+                .and_then(|t| t.by_stage.get(&HwStage::Hs).copied())
+                .unwrap_or_default()
+        };
+
+        scan(h1, HwStage::Hs, &program);
+        scan(h1, HwStage::Hs, &program);
+        scan(h2, HwStage::Hs, &one);
+        let after = {
+            let mut g = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+            let t = g.as_mut().expect("tally");
+            assert!(t.seen.contains(&h1) && t.seen.contains(&h2));
+            assert!(!t.seen.insert(h1), "the program hash is kept as seen");
+            *t.by_stage.get(&HwStage::Hs).unwrap()
+        };
+        assert_eq!(
+            after.p2_f16 - before.p2_f16,
+            4,
+            "three Valu p2 in the first program plus the one in the second"
+        );
+        assert_eq!(after.dst_high - before.dst_high, 2);
+        assert_eq!(after.clamp - before.clamp, 1);
+        assert_eq!(after.omod - before.omod, 1);
+        assert_eq!(after.attr_high - before.attr_high, 1);
+        assert_eq!(after.programs - before.programs, 2);
+        assert_eq!(after.programs_high - before.programs_high, 1);
+
+        let stage = format!(
+            "Hs: programs {} (with a high-half write {}), v_interp_p2_f16 {}: op_sel[3] high half {}, clamp {}, omod {}, attribute high half read {}",
+            after.programs,
+            after.programs_high,
+            after.p2_f16,
+            after.dst_high,
+            after.clamp,
+            after.omod,
+            after.attr_high
+        );
+        let text = summary().expect("summary with the switch on");
+        assert!(
+            text.starts_with("interp high half (VICTORYX_INTERP_HIGH_HALF="),
+            "{text}"
+        );
+        assert!(text.contains(&stage), "{text}");
+        let how = if mode == InterpHigh::Live {
+            "lowered into the op_sel half"
+        } else {
+            "count only, output unchanged"
+        };
+        assert!(text.contains(how), "{text}");
+    }
+}
