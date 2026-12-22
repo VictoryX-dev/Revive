@@ -249,3 +249,263 @@ fn present_count_handles_wrap_and_source_switch() {
     assert_eq!(PresentCount::Proxy(5).since(PresentCount::Layer(5)), None);
     assert_eq!(PresentCount::Layer(5).since(PresentCount::Proxy(5)), None);
 }
+#[cfg(test)]
+mod perf_tests {
+    use super::super::hud;
+    use super::*;
+
+    /// The tests that show or hide the HUD share its shown state and preset.
+    static UI: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The tests that read and write the module's counters share them.
+    static COUNTERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Puts the module's counters back however the test ends.
+    struct Restored {
+        busy: u32,
+        copied: u32,
+        submit: u32,
+        presents: u64,
+        proxy: u64,
+    }
+
+    impl Restored {
+        fn save() -> Self {
+            Restored {
+                busy: BUSY.load(Ordering::Relaxed),
+                copied: COPIED.load(Ordering::Relaxed),
+                submit: SUBMIT.load(Ordering::Relaxed),
+                presents: PRESENTS.load(Ordering::Relaxed),
+                proxy: PROXY_PRESENTS.load(Ordering::Relaxed),
+            }
+        }
+    }
+
+    impl Drop for Restored {
+        fn drop(&mut self) {
+            BUSY.store(self.busy, Ordering::Relaxed);
+            COPIED.store(self.copied, Ordering::Relaxed);
+            SUBMIT.store(self.submit, Ordering::Relaxed);
+            PRESENTS.store(self.presents, Ordering::Relaxed);
+            PROXY_PRESENTS.store(self.proxy, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn size_of_takes_three_remainders_and_the_values_stay() {
+        assert_eq!(
+            (Size::Off as u32, Size::Small as u32, Size::Medium as u32),
+            (0, 1, 2)
+        );
+        for (n, want) in [
+            (0, Size::Off),
+            (1, Size::Small),
+            (2, Size::Medium),
+            (3, Size::Off),
+            (4, Size::Small),
+            (5, Size::Medium),
+        ] {
+            assert_eq!(Size::of(n), want, "{n}");
+        }
+        assert_eq!(Size::of(u32::MAX), Size::Off);
+        assert_eq!(Size::of(u32::MAX - 1), Size::Medium);
+        assert_eq!(Size::of(u32::MAX - 2), Size::Small);
+    }
+
+    #[test]
+    fn set_size_shows_compacts_hides_and_toggle_flips() {
+        let _ui = UI.lock().unwrap_or_else(|e| e.into_inner());
+        let before = hud::shown();
+        let preset_before = hud::config().preset;
+        set_size(Size::Off);
+        assert!(!hud::shown());
+        assert_eq!(size(), Size::Off);
+        set_size(Size::Small);
+        assert!(hud::shown());
+        assert_eq!(hud::config().preset.key(), "compact");
+        // Small is only the preset it picks: shown always reads as medium.
+        assert_eq!(size(), Size::Medium);
+        set_size(Size::Medium);
+        assert!(hud::shown());
+        assert_eq!(hud::config().preset.key(), "compact");
+        toggle();
+        assert!(!hud::shown());
+        assert_eq!(size(), Size::Off);
+        toggle();
+        assert!(hud::shown());
+        assert_eq!(size(), Size::Medium);
+        set_size(Size::Off);
+        assert!(!hud::shown());
+        assert_eq!(hud::config().preset.key(), "compact");
+        let _ = hud::set("preset", preset_before.key());
+        hud::set_shown(before);
+    }
+
+    #[test]
+    fn key_acts_at_the_press_edge_only() {
+        let _ui = UI.lock().unwrap_or_else(|e| e.into_inner());
+        let before = hud::shown();
+        let preset_before = hud::config().preset;
+        set_size(Size::Off);
+        key(false);
+        assert!(!hud::shown(), "a release while off does nothing");
+        key(true);
+        // A press either toggles the HUD on or, with Shift held, goes to the next preset.
+        assert!(hud::shown(), "the press shows the HUD");
+        let after = hud::config().preset;
+        assert!(
+            after == preset_before || after == preset_before.next(),
+            "{} -> {}",
+            preset_before.key(),
+            after.key()
+        );
+        key(true);
+        assert!(hud::shown(), "held is not pressed again");
+        assert_eq!(hud::config().preset, after);
+        key(false);
+        assert!(hud::shown(), "the release keeps it shown");
+        assert_eq!(hud::config().preset, after);
+        key(false);
+        assert_eq!(hud::config().preset, after);
+        let _ = hud::set("preset", preset_before.key());
+        hud::set_shown(before);
+    }
+
+    #[test]
+    fn second_submit_and_seconds_store_f32_bits_and_drop_non_finite() {
+        let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = Restored::save();
+        BUSY.store(u32::MAX, Ordering::Relaxed);
+        COPIED.store(f32::NAN.to_bits(), Ordering::Relaxed);
+        SUBMIT.store(f32::INFINITY.to_bits(), Ordering::Relaxed);
+        assert_eq!(seconds(), (None, None, None));
+        second(Some(42.5), 2.25);
+        assert_eq!(seconds(), (Some(42.5), Some(2.25), None));
+        submit_ms(1.5);
+        assert_eq!(seconds(), (Some(42.5), Some(2.25), Some(1.5)));
+        second(None, 4.0);
+        assert_eq!(seconds(), (None, Some(4.0), Some(1.5)));
+        second(Some(f64::NAN), f64::INFINITY);
+        assert_eq!(seconds(), (None, None, Some(1.5)));
+        second(Some(f64::NEG_INFINITY), -0.5);
+        assert_eq!(seconds(), (None, Some(-0.5), Some(1.5)));
+        // Too large for an f32: it becomes an infinity and reads as unknown.
+        second(Some(1e40), 1e39);
+        assert_eq!(seconds(), (None, None, Some(1.5)));
+        submit_ms(f64::NAN);
+        assert_eq!(seconds().2, None);
+        submit_ms(0.0);
+        assert_eq!(seconds().2, Some(0.0));
+        second(Some(33.333333), 0.1);
+        assert_eq!(
+            seconds(),
+            (Some(33.333333_f64 as f32), Some(0.1_f64 as f32), Some(0.0))
+        );
+    }
+
+    #[test]
+    fn presents_counts_layer_presents_and_decodes_the_proxy_tag() {
+        let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = Restored::save();
+        PRESENTS.store(0, Ordering::Relaxed);
+        PROXY_PRESENTS.store(0, Ordering::Relaxed);
+        assert_eq!(presents(), PresentCount::Layer(0));
+        presented();
+        presented();
+        presented();
+        assert_eq!(presents(), PresentCount::Layer(3));
+        // The proxy swap chain's count is tagged in the top bit and read as a u32.
+        PROXY_PRESENTS.store(PROXY_PRESENT_TAG | 41, Ordering::Relaxed);
+        assert_eq!(presents(), PresentCount::Proxy(41));
+        presented();
+        assert_eq!(
+            presents(),
+            PresentCount::Proxy(41),
+            "the layer's own count does not show while the proxy's does"
+        );
+        assert_eq!(PRESENTS.load(Ordering::Relaxed), 4);
+        PROXY_PRESENTS.store(PROXY_PRESENT_TAG, Ordering::Relaxed);
+        assert_eq!(presents(), PresentCount::Proxy(0));
+        PROXY_PRESENTS.store(PROXY_PRESENT_TAG | u64::from(u32::MAX), Ordering::Relaxed);
+        assert_eq!(presents(), PresentCount::Proxy(u32::MAX));
+        PROXY_PRESENTS.store(0, Ordering::Relaxed);
+        assert_eq!(presents(), PresentCount::Layer(4));
+        // The proxy's delta wraps and counts only a forward step of at most i32::MAX.
+        assert_eq!(
+            PresentCount::Proxy(0x7fff_ffff).since(PresentCount::Proxy(0)),
+            Some(0x7fff_ffff)
+        );
+        assert_eq!(
+            PresentCount::Proxy(0x8000_0000).since(PresentCount::Proxy(0)),
+            None
+        );
+        assert_eq!(
+            PresentCount::Proxy(0).since(PresentCount::Proxy(0x7fff_ffff)),
+            None
+        );
+        assert_eq!(
+            PresentCount::Proxy(0).since(PresentCount::Proxy(u32::MAX)),
+            Some(1)
+        );
+        assert_eq!(
+            PresentCount::Layer(u64::MAX).since(PresentCount::Layer(0)),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            PresentCount::Layer(0).since(PresentCount::Layer(u64::MAX)),
+            None
+        );
+        assert_eq!(PresentCount::Proxy(1).since(PresentCount::Layer(1)), None);
+        assert_eq!(PresentCount::Layer(1).since(PresentCount::Proxy(1)), None);
+    }
+
+    #[test]
+    fn frame_without_a_proxy_chain_clears_the_proxy_count() {
+        let _ui = UI.lock().unwrap_or_else(|e| e.into_inner());
+        let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = Restored::save();
+        let before = hud::shown();
+        set_size(Size::Off);
+        assert!(!hud::shown());
+        PRESENTS.store(9, Ordering::Relaxed);
+        PROXY_PRESENTS.store(PROXY_PRESENT_TAG | 3, Ordering::Relaxed);
+        assert_eq!(presents(), PresentCount::Proxy(3));
+        frame(None);
+        assert_eq!(PRESENTS.load(Ordering::Relaxed), 9);
+        assert_eq!(PROXY_PRESENTS.load(Ordering::Relaxed), 0);
+        assert_eq!(presents(), PresentCount::Layer(9));
+        frame(None);
+        assert_eq!(presents(), PresentCount::Layer(9));
+        hud::set_shown(before);
+    }
+
+    #[test]
+    fn frame_lows_orders_nan_and_infinities_and_reads_a_plain_list() {
+        let all = vec![16.0f32; 100];
+        assert_eq!(frame_lows(all.into_iter()), Some([16.0, 16.0, 16.0]));
+        let nan = frame_lows(std::iter::repeat_n(f32::NAN, 100)).expect("100 samples");
+        assert!(nan.iter().all(|v| v.is_nan()), "{nan:?}");
+        let mixed: Vec<f32> = (0..100)
+            .map(|i| {
+                if i < 50 {
+                    f32::INFINITY
+                } else {
+                    f32::NEG_INFINITY
+                }
+            })
+            .collect();
+        let mixed = frame_lows(mixed.into_iter()).expect("100 samples");
+        assert_eq!(mixed, [f32::INFINITY; 3]);
+        // NaN sorts above an infinity: both in the tail make every figure NaN.
+        let one_nan: Vec<f32> = (0..100)
+            .map(|i| if i == 99 { f32::NAN } else { f32::INFINITY })
+            .collect();
+        let one_nan = frame_lows(one_nan.into_iter()).expect("100 samples");
+        assert!(one_nan.iter().all(|v| v.is_nan()), "{one_nan:?}");
+    }
+
+    #[test]
+    fn generation_is_off_without_a_frame_generator() {
+        assert_eq!(generation(), (0, "", false, false));
+    }
+}
