@@ -9648,3 +9648,391 @@ mod exact_const_fold_tests {
         assert_eq!(m.int_k(sink_args[4]), Some((32, 0)));
     }
 }
+
+#[cfg(test)]
+mod opt_extra_tests {
+    use super::super::Rmw;
+    use super::*;
+
+    fn kit() -> (Module, usize) {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        (m, b)
+    }
+
+    fn inst(v: V) -> u32 {
+        match v {
+            V::Inst(i) => i,
+            other => panic!("not an instruction: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_follows_chains_and_map_operands_rewrites_every_operand() {
+        let repl = [Some(V::Inst(1)), Some(V::Const(9)), None];
+        assert_eq!(resolve(&repl, V::Inst(0)), V::Const(9));
+        assert_eq!(resolve(&repl, V::Inst(1)), V::Const(9));
+        assert_eq!(resolve(&repl, V::Inst(2)), V::Inst(2), "None stops");
+        assert_eq!(resolve(&repl, V::Const(4)), V::Const(4));
+        assert_eq!(resolve(&[None], V::Inst(0)), V::Inst(0));
+
+        let ty = {
+            let mut d = Module::default();
+            d.int(32)
+        };
+        let t = V::Inst(3);
+        let r = V::Const(77);
+        let o = V::Const(5);
+        let f = |v: V| if v == t { r } else { v };
+        let mut op = Op::Bin(Bin::Add, t, o, 0);
+        map_operands(&mut op, f);
+        assert!(matches!(op, Op::Bin(Bin::Add, a, b, 0) if a == r && b == o));
+        let mut op = Op::Cmp(pred::OEQ, o, t);
+        map_operands(&mut op, f);
+        assert!(matches!(op, Op::Cmp(pred::OEQ, a, b) if a == o && b == r));
+        let mut op = Op::Store(t, o);
+        map_operands(&mut op, f);
+        assert!(matches!(op, Op::Store(a, b) if a == r && b == o));
+        let mut op = Op::AtomicRmw(Rmw::Add, o, t);
+        map_operands(&mut op, f);
+        assert!(matches!(op, Op::AtomicRmw(Rmw::Add, a, b) if a == o && b == r));
+        let mut op = Op::Cast(Cast::Trunc, t);
+        map_operands(&mut op, f);
+        assert!(matches!(op, Op::Cast(Cast::Trunc, v) if v == r));
+        let mut op = Op::Extract(t, 2);
+        map_operands(&mut op, f);
+        assert!(matches!(op, Op::Extract(v, 2) if v == r));
+        let mut op = Op::Load(t);
+        map_operands(&mut op, f);
+        assert!(matches!(op, Op::Load(v) if v == r));
+        let mut op = Op::Select(t, o, o);
+        map_operands(&mut op, f);
+        assert!(matches!(op, Op::Select(a, b, c) if a == r && b == o && c == o));
+        let mut op = Op::CmpXchg(o, t, o);
+        map_operands(&mut op, f);
+        assert!(matches!(op, Op::CmpXchg(a, b, c) if a == o && b == r && c == o));
+        let mut op = Op::Call(1, vec![t, o, t]);
+        map_operands(&mut op, f);
+        assert!(matches!(op, Op::Call(1, ref args) if *args == vec![r, o, r]));
+        let mut op = Op::Phi(vec![(o, 0), (t, 1)]);
+        map_operands(&mut op, f);
+        assert!(matches!(op, Op::Phi(ref inc) if *inc == vec![(o, 0), (r, 1)]));
+        let mut op = Op::Gep(ty, t, vec![o, t]);
+        map_operands(&mut op, f);
+        assert!(matches!(op, Op::Gep(_, p, ref idx) if p == r && *idx == vec![o, r]));
+    }
+
+    #[test]
+    fn lookup_helpers_answer_only_for_their_shapes() {
+        let (mut m, b) = kit();
+        let i32t = m.int(32);
+        let c1 = m.i32(1);
+        let c2 = m.i32(2);
+        let c37 = m.i32(37);
+        let u = m.undef(i32t);
+        let sig = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(sig);
+        let bin = m.function("dx.op.binary.i32", sig, Some(Attr::ReadNone), false);
+        let other = m.function("other", sig, Some(Attr::ReadNone), false);
+        let noarg = m.func_ty(i32t, vec![]);
+        m.ptr(noarg);
+        let nodx = m.function("dx.op.none", noarg, Some(Attr::ReadNone), false);
+        let add = m.bin(b, Bin::Add, c1, c2);
+        let call = m.call(b, bin, vec![c37, add, c2]);
+        let other_call = m.call(b, other, vec![c37, add, c2]);
+        let short_call = m.call(b, bin, vec![c37, add]);
+        let empty_call = m.call(b, nodx, vec![]);
+        let non_const_code = m.call(b, bin, vec![add, c2, c2]);
+        let c8 = m.i8(37);
+        let narrow_code = m.call(b, bin, vec![c8, add, c2]);
+        let opc = m.insts[inst(call) as usize].op.clone();
+
+        assert!(m.op_of(c1).is_none());
+        assert!(matches!(m.op_of(add), Some(Op::Bin(Bin::Add, ..))));
+        assert!(m.call_args(add, "dx.op.binary.i32").is_none());
+        assert_eq!(
+            m.call_args(call, "dx.op.binary.i32"),
+            Some(&[c37, add, c2][..])
+        );
+        assert!(m.call_args(call, "other").is_none());
+        assert!(m.call_args(other_call, "dx.op.binary.i32").is_none());
+        assert!(m.call_args(c1, "dx.op.binary.i32").is_none());
+
+        assert!(m.undef_value(u));
+        assert!(!m.undef_value(c1));
+        assert!(!m.undef_value(add));
+
+        let phi = m.phi(b, i32t);
+        assert_eq!(m.phi_incoming(phi), Some(vec![]));
+        m.set_phi(phi, vec![(c1, 0), (add, 1)]);
+        assert_eq!(m.phi_incoming(phi), Some(vec![(c1, 0), (add, 1)]));
+        assert_eq!(m.phi_incoming(add), None);
+        assert_eq!(m.phi_incoming(c1), None);
+
+        assert_eq!(m.binary_i32_operands(&opc, 37), Some((add, c2)));
+        assert_eq!(m.binary_i32_operands(&opc, 38), None);
+        let short_op = m.insts[inst(short_call) as usize].op.clone();
+        assert_eq!(m.binary_i32_operands(&short_op, 37), None, "two args");
+        let other_op = m.insts[inst(other_call) as usize].op.clone();
+        assert_eq!(
+            m.binary_i32_operands(&other_op, 37),
+            None,
+            "another function"
+        );
+        let narrow_op = m.insts[inst(narrow_code) as usize].op.clone();
+        assert_eq!(m.binary_i32_operands(&narrow_op, 37), None, "i8 opcode");
+        assert_eq!(
+            m.binary_i32_operands(&Op::Bin(Bin::Add, c1, c2, 0), 37),
+            None
+        );
+
+        assert_eq!(m.dx_opcode(call), Some(37));
+        assert_eq!(m.dx_opcode(other_call), None);
+        assert_eq!(m.dx_opcode(empty_call), None, "no arguments");
+        assert_eq!(m.dx_opcode(non_const_code), None);
+        assert_eq!(m.dx_opcode(add), None);
+        assert_eq!(m.dx_opcode(c37), None);
+    }
+
+    fn handle_slot(m: &mut Module, b: usize, fields: &[V]) -> Option<u8> {
+        let i32t = m.int(32);
+        let sig = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(sig);
+        let create = m.function(
+            "dx.op.createHandleFromBinding",
+            sig,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let annotate = m.function("dx.op.annotateHandle", sig, Some(Attr::ReadNone), false);
+        let c0 = m.i32(0);
+        let bind = m.aggregate(i32t, fields);
+        let made = m.call(b, create, vec![c0, bind]);
+        let ann = m.call(b, annotate, vec![c0, made]);
+        m.host_table_slot(ann)
+    }
+
+    #[test]
+    fn host_table_slot_reads_annotated_binding_aggregates() {
+        for (slot, want) in [
+            (SLOT_TABLES, Some(SLOT_TABLES)),
+            (SLOT_SHIFTS, Some(SLOT_SHIFTS)),
+            (SLOT_STRIDES, Some(SLOT_STRIDES)),
+            (0, None),
+            (251, None),
+            (254, None),
+        ] {
+            let (mut m, b) = kit();
+            let lo = m.i32(u32::from(slot));
+            let hi = m.i32(u32::from(slot));
+            let sp = m.i32(ROOT_CBV_SPACE);
+            let kd = m.i8(0);
+            assert_eq!(
+                handle_slot(&mut m, b, &[lo, hi, sp, kd]),
+                want,
+                "slot {slot}"
+            );
+        }
+        // Wrong space, wrong kind, missing kind and non-int fields are refused.
+        for (space, kind) in [
+            (0, 0),
+            (u32::from(ROOT_CBV_SPACE) + 1, 0),
+            (ROOT_CBV_SPACE, 1),
+        ] {
+            let (mut m, b) = kit();
+            let lo = m.i32(u32::from(SLOT_TABLES));
+            let hi = m.i32(u32::from(SLOT_TABLES));
+            let sp = m.i32(space);
+            let kd = m.i8(kind);
+            assert_eq!(
+                handle_slot(&mut m, b, &[lo, hi, sp, kd]),
+                None,
+                "{space}/{kind}"
+            );
+        }
+        let (mut m, b) = kit();
+        let lo = m.i32(u32::from(SLOT_TABLES));
+        let hi = m.i32(u32::from(SLOT_TABLES));
+        let sp = m.i32(ROOT_CBV_SPACE);
+        let kf = m.f32(0);
+        assert_eq!(handle_slot(&mut m, b, &[lo, hi, sp]), None, "three fields");
+        assert_eq!(
+            handle_slot(&mut m, b, &[lo, hi, sp, kf]),
+            None,
+            "float kind"
+        );
+        // A handle not made by annotateHandle, an annotate with no handle, a binding
+        // that is not a constant aggregate and one that is a plain integer constant.
+        let (mut m, b) = kit();
+        let i32t = m.int(32);
+        let sig = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(sig);
+        let create = m.function(
+            "dx.op.createHandleFromBinding",
+            sig,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let annotate = m.function("dx.op.annotateHandle", sig, Some(Attr::ReadNone), false);
+        let c0 = m.i32(0);
+        let made = m.call(b, create, vec![c0, c0]);
+        let ann = m.call(b, annotate, vec![c0, made]);
+        assert_eq!(m.host_table_slot(ann), None);
+        assert_eq!(m.host_table_slot(made), None, "not annotated");
+        let ann_short = m.call(b, annotate, vec![c0]);
+        assert_eq!(m.host_table_slot(ann_short), None, "no handle argument");
+        assert_eq!(m.host_table_slot(c0), None);
+    }
+
+    #[test]
+    fn bounds_helpers_prove_alignment_and_maxima() {
+        let (mut m, b) = kit();
+        let i32t = m.int(32);
+        let sig = m.func_ty(i32t, vec![i32t]);
+        m.ptr(sig);
+        let tid = m.function(
+            "dx.op.flattenedThreadIdInGroup.i32",
+            sig,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let k96 = m.i32(96);
+        let x = m.call(b, tid, vec![k96]);
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c2 = m.i32(2);
+        let c4 = m.i32(4);
+        let c7 = m.i32(7);
+        let c8 = m.i32(8);
+        let c32 = m.i32(32);
+
+        // low_bits_zero
+        assert!(m.low_bits_zero(x, 0, 0), "nothing asked");
+        assert!(m.low_bits_zero(c0, 40, 0));
+        assert!(m.low_bits_zero(c4, 2, 8));
+        assert!(!m.low_bits_zero(c4, 3, 8));
+        assert!(!m.low_bits_zero(x, 1, 8), "a call proves nothing");
+        let shl2 = m.bin(b, Bin::Shl, x, c2);
+        assert!(m.low_bits_zero(shl2, 2, 2));
+        assert!(!m.low_bits_zero(shl2, 3, 2));
+        let shl32 = m.bin(b, Bin::Shl, x, c32);
+        assert!(!m.low_bits_zero(shl32, 1, 2), "shift by the width");
+        let shl4 = m.bin(b, Bin::Shl, x, c4);
+        assert!(m.low_bits_zero(shl4, 4, 2));
+        assert!(!m.low_bits_zero(shl4, 5, 2));
+        let mul8 = m.bin(b, Bin::Mul, x, c8);
+        assert!(m.low_bits_zero(mul8, 3, 2));
+        assert!(!m.low_bits_zero(mul8, 4, 2));
+        let mul0 = m.bin(b, Bin::Mul, x, c0);
+        assert!(m.low_bits_zero(mul0, 9, 2));
+        let mul_nc = m.bin(b, Bin::Mul, shl4, x);
+        assert!(m.low_bits_zero(mul_nc, 4, 3));
+        assert!(!m.low_bits_zero(mul_nc, 5, 3));
+        let add_ok = m.bin(b, Bin::Add, shl4, c4);
+        assert!(m.low_bits_zero(add_ok, 2, 3));
+        let add_bad = m.bin(b, Bin::Add, shl4, c1);
+        assert!(!m.low_bits_zero(add_bad, 2, 3));
+        let sel_ok = m.select(b, x, shl4, c4);
+        let sel_bad = m.select(b, x, shl4, c1);
+        assert!(m.low_bits_zero(sel_ok, 2, 3));
+        assert!(!m.low_bits_zero(sel_bad, 2, 3));
+        let and_ok = m.bin(b, Bin::And, c1, shl4);
+        assert!(m.low_bits_zero(and_ok, 2, 3));
+        let phi = m.phi(b, i32t);
+        let step = m.bin(b, Bin::Add, phi, c4);
+        m.set_phi(phi, vec![(shl2, 0), (phi, 1), (step, 1)]);
+        assert!(m.low_bits_zero(phi, 2, 3), "self and self + aligned accept");
+        let empty_phi = m.phi(b, i32t);
+        assert!(!m.low_bits_zero(empty_phi, 1, 3));
+        let bad_phi = m.phi(b, i32t);
+        m.set_phi(bad_phi, vec![(c1, 0)]);
+        assert!(!m.low_bits_zero(bad_phi, 1, 3));
+
+        // max_u32
+        assert_eq!(m.max_u32(c4, 0), 4);
+        assert_eq!(m.max_u32(x, 0), u32::MAX);
+        let and7 = m.bin(b, Bin::And, x, c7);
+        assert_eq!(m.max_u32(and7, 2), 7);
+
+        // umin_limit and nonwrapping_max_sum
+        let bin_sig = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(bin_sig);
+        let bin = m.function("dx.op.binary.i32", bin_sig, Some(Attr::ReadNone), false);
+        let c39 = m.i32(39);
+        let c40 = m.i32(40);
+        let c41 = m.i32(41);
+        let umin = m.call(b, bin, vec![c40, x, c4]);
+        let umin_swapped = m.call(b, bin, vec![c40, c4, x]);
+        let no_const = m.call(b, bin, vec![c40, x, and7]);
+        let umin_41 = m.call(b, bin, vec![c41, x, c4]);
+        assert_eq!(m.umin_limit(&opc(&m, umin)), Some((x, 4)));
+        assert_eq!(m.umin_limit(&opc(&m, umin_swapped)), Some((x, 4)));
+        assert_eq!(m.umin_limit(&opc(&m, no_const)), None);
+        assert_eq!(m.umin_limit(&opc(&m, umin_41)), None);
+        assert_eq!(m.umin_limit(&Op::Bin(Bin::Add, c1, c2, 0)), None);
+
+        let bounded_sum = m.bin(b, Bin::Add, and7, c4);
+        let wrap_sum = m.bin(b, Bin::Add, x, c4);
+        let sum_a = m.call(b, bin, vec![c39, bounded_sum, and7]);
+        let sum_b = m.call(b, bin, vec![c39, and7, bounded_sum]);
+        let sum_const = m.call(b, bin, vec![c39, bounded_sum, c4]);
+        let sum_stranger = m.call(b, bin, vec![c39, bounded_sum, x]);
+        let sum_wrap = m.call(b, bin, vec![c39, wrap_sum, x]);
+        let c38 = m.i32(38);
+        let sum_38 = m.call(b, bin, vec![c38, bounded_sum, and7]);
+        assert_eq!(m.nonwrapping_max_sum(&opc(&m, sum_a)), Some(bounded_sum));
+        assert_eq!(m.nonwrapping_max_sum(&opc(&m, sum_b)), Some(bounded_sum));
+        assert_eq!(
+            m.nonwrapping_max_sum(&opc(&m, sum_const)),
+            Some(bounded_sum)
+        );
+        assert_eq!(m.nonwrapping_max_sum(&opc(&m, sum_stranger)), None);
+        assert_eq!(m.nonwrapping_max_sum(&opc(&m, sum_wrap)), None, "may wrap");
+        assert_eq!(m.nonwrapping_max_sum(&opc(&m, sum_38)), None, "opcode 38");
+        assert_eq!(m.nonwrapping_max_sum(&Op::Bin(Bin::Add, c1, c2, 0)), None);
+    }
+
+    fn opc(m: &Module, v: V) -> Op {
+        m.insts[inst(v) as usize].op.clone()
+    }
+
+    #[test]
+    fn dominates_walks_idom_and_reached_follows_terminators() {
+        let idom = [usize::MAX, 0, 0, 1, 3];
+        assert!(Module::dominates(&idom, 0, 4));
+        assert!(Module::dominates(&idom, 1, 3));
+        assert!(Module::dominates(&idom, 3, 3));
+        assert!(!Module::dominates(&idom, 2, 3));
+        assert!(!Module::dominates(&idom, 1, 2));
+        assert!(!Module::dominates(&idom, 1, 0), "block 0 stops the walk");
+        assert!(Module::dominates(&[usize::MAX], 0, 0));
+        assert!(!Module::dominates(&[usize::MAX, usize::MAX], 0, 1));
+
+        assert_eq!(Module::default().reached(), Vec::<bool>::new());
+        let (mut m, b0) = kit();
+        let c1 = m.i32(1);
+        let c2 = m.i32(2);
+        let cond = m.cmp(b0, pred::OEQ, c1, c2);
+        let t = m.new_block();
+        let f = m.new_block();
+        let dead = m.new_block();
+        m.terminate(b0, Term::CondBr(cond, t, f));
+        m.terminate(t, Term::Ret);
+        m.terminate(f, Term::Ret);
+        m.terminate(dead, Term::Ret);
+        assert_eq!(m.reached(), vec![true, true, true, false]);
+
+        let mut seq = Module::default();
+        let s0 = seq.new_block();
+        let s1 = seq.new_block();
+        let s2 = seq.new_block();
+        seq.terminate(s0, Term::Br(s1));
+        seq.terminate(s1, Term::Br(s2));
+        seq.terminate(s2, Term::Ret);
+        assert_eq!(seq.reached(), vec![true, true, true]);
+    }
+}
