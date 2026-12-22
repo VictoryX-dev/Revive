@@ -470,6 +470,29 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Not taken: `BOGDY_COPY_SLAB_REUSE` (tied to an unexplained GPU hang there) and the changes
     that alter the picture (anisotropy, night shadow levels).
 
+## Graphics test build, 2026-12-22
+
+The following work was adapted for this build under GPL-3.0-or-later.
+
+- Water pass ordering and loader support come from
+  [HombaGay420’s VODKA port](https://github.com/skuza-oss/vodka/pull/2671)
+  of [aptenstudio’s change](https://github.com/larpcity/larp/pull/6825),
+  following [PixelFoundry2932’s investigation](https://github.com/larpcity/larp/issues/6799).
+  This test build enables the change for the verified image by default.
+- The volume texture layout follows [oVolkra’s VODKA port](https://github.com/skuza-oss/vodka/pull/991)
+  of [LARP #4123](https://github.com/larpcity/larp/pull/4123).
+  The BC5 and RGBA8 address regressions draw on
+  [Exxxy’s tests](https://github.com/skuza-oss/vodka/pull/1628).
+- The RDNA 4 foliage translation and offline comparison test follow
+  [lalatarkas’s work](https://github.com/VGLALALA/vodka-rdna/pull/11),
+  [LARP #3535](https://github.com/larpcity/larp/pull/3535) and
+  [the five exclusions in vodka-rdna](https://github.com/VGLALALA/vodka-rdna/pull/63).
+  The texture view tracking revises the earlier vodka-rdna copy check (`098203d`).
+
+This combined runtime is distributed under GPL version 3, including the
+GPL-3.0-only contributions listed above. ReVIve’s own contributions remain
+GPL-3.0-or-later. Bundled libraries retain their respective terms.
+
 ## AI-assisted engineering
 
 ReVIve is developed with substantial AI assistance. AI coding assistants wrote

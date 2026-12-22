@@ -246,22 +246,24 @@ fn alias_copy_barriers() -> bool {
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
-/// layer are copied as they are, through a buffer (the host copies between
-/// two formats of one texel width in no other way). Recorded the first time
-/// the list reads the view
-/// and again whenever the list used `source` in another way since (wrote
-/// it).
+/// layer are copied as they are, through a buffer or directly. Recorded
+/// the first time the list reads the view and again after a write to either
+/// texture, even if a different view read the same source in the meantime.
 /// False if the copy cannot be made: the view shows what `placed`'s own
 /// host copy holds.
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+    let (Some(placed_copy), Some(source_copy)) = (
+        crate::resource::host_copy(placed),
+        crate::resource::host_copy(source),
     ) else {
         return false;
     };
+    if list.alias_current(&placed_copy, &source_copy) {
+        return true;
+    }
+    let (to, from) = (&placed_copy.texture, &source_copy.texture);
     let Some(host) = host() else { return false };
     let plan = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
@@ -362,45 +364,27 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
     };
     let keep_srv = crate::barriers::keep_srv_layout();
-    let source_copy = crate::resource::host_side(source).map(|(copy, _)| copy);
-    // Fast path: when `placed` was already copied in this list and `source`
-    // has not been written since, return without taking the `entries` or `named` lock.
-    if !list.needs_alias_copy(placed as usize, source_copy.as_ref()) {
-        return true;
-    }
     // Bracket `source` to `LAYOUT_COPY_SOURCE` around the read when
-    // `VICTORYX_KEEP_SRV_LAYOUT=1` preserves `LAYOUT_SHADER_RESOURCE`. Check this
-    // before mutating `first_use` / `uses` so a skipped copy is never treated
-    // as up to date by later draws in the same list.
-    let (to_copy, back_from_copy, source_is_dsr) = if let Some(copy) = &source_copy {
-        match crate::barriers::bracket_in_list(list, copy, crate::barriers::ACCESS_COPY_SOURCE) {
-            Some(triple) => triple,
-            None => return false,
-        }
-    } else {
-        (Vec::new(), Vec::new(), false)
+    // `VICTORYX_KEEP_SRV_LAYOUT=1` preserves `LAYOUT_SHADER_RESOURCE`. A failed
+    // bracket leaves the view stale so the next draw can retry.
+    let Some((to_copy, back_from_copy, source_is_dsr)) =
+        crate::barriers::bracket_in_list(list, &source_copy, crate::barriers::ACCESS_COPY_SOURCE)
+    else {
+        return false;
     };
-    let first = list.first_use(placed as usize);
-    // Copied at the list's first use of the view and again after a write
-    // of the source in the list (its last use is then another than this
-    // read). The copy stands where the title reads the view: the source in
+    // The copy stands where the title reads the view: the source in
     // a layout shaders read it in, which holds a copy's read
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
-    let written = source_copy.as_ref().is_some_and(|copy| {
-        const DEPTH_READ: u32 = 0x20;
-        const SHADER_READ: u32 = 0x40 | 0x80;
-        let state = if keep_srv && copy.rest().is_none() {
-            if source_is_dsr { DEPTH_READ } else { SHADER_READ }
-        } else {
-            COPY_SOURCE
-        };
-        list.uses(source, copy, state)
-    });
-    if !first && !written {
-        return true;
-    }
-    crate::list::uses(list, placed, COPY_DEST);
+    const DEPTH_READ: u32 = 0x20;
+    const SHADER_READ: u32 = 0x40 | 0x80;
+    let state = if keep_srv && source_copy.rest().is_none() {
+        if source_is_dsr { DEPTH_READ } else { SHADER_READ }
+    } else {
+        COPY_SOURCE
+    };
+    list.uses(source, &source_copy, state);
+    list.uses(placed, &placed_copy, COPY_DEST);
     crate::formatviews::add(crate::formatviews::N::Copies, 1);
     #[cfg(feature = "diagnostics")]
     alias_counted(&plan);
@@ -435,6 +419,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             copy();
         }
         crate::barriers::record_textures7(&list.list7, &back_from_copy);
+        list.alias_copied(&placed_copy, &source_copy);
         return true;
     };
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
@@ -484,12 +469,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             key,
             format!(
                 "from {source:?} ({}) through a buffer of {bytes:#x} bytes ({}) into {placed:?} ({}): two texture copies \
-                 of {} parts, {}",
+                 of {} parts",
                 side(from),
                 crate::host::heap_kind(&through.buffer),
                 side(to),
                 through.parts.len(),
-                if first { "the list's first read of the view" } else { "the source was used another way since the last copy" }
             ),
         );
     }
@@ -529,6 +513,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);
+    list.alias_copied(&placed_copy, &source_copy);
     true
 }
 

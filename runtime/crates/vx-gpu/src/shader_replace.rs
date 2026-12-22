@@ -625,14 +625,14 @@ fn bundled_dir(dir: &Path) -> bool {
     dir.canonicalize().is_ok_and(|path| path == default)
 }
 
-/// Replacements that VODKA retired, `<hash>.<stage>`: with
+/// Retired replacements, `<hash>.<stage>`: with
 /// `VICTORYX_RETIRED_REPLACEMENTS` on (the default) [`read`] leaves out every
 /// file of the folder named after one (the container, its declarations and its
 /// variants with it), so the program runs as the console's code translated, even
 /// when an older build's file is still in `shader-replace`. Each was written for
 /// speed, not as a fix on this tree. (The translation of `43fc2af1f70920f1` is on the
 /// AMD device-removal list, `vx_shader::emit::amd_unsafe_kills_go_on`, which keeps it
-/// safe there, as in VODKA.) VODKA took them out for wrong pictures, and LMB measured
+/// safe there, as in VODKA.) VODKA took the original set out for wrong pictures, and LMB measured
 /// the rectangle vertex and mesh ones slower. Take a name out when a fixed replacement
 /// comes back.
 /// Ported from skuza-oss/vodka (GPL-3.0-or-later), `crates/larp-gpu/src/retired_shaders.rs`.
@@ -661,6 +661,10 @@ const RETIRED: &[&str] = &[
     "5bd95fdec765c0d6.mesh",
     // VODKA #663, #675: the local light march leaves bright blocks in nightclub fog.
     "6697dff15287e544.compute",
+    // ReVIve: use the translation for the 24-stride variant too. It shares the
+    // entire volumetric_froxel_march.hlsli implementation with the 16-stride
+    // variant above. Only the offset into the classified tile list changes.
+    "e71c92f2a86c8760.compute",
 ];
 
 /// Whether `name` (`<hash>.<stage>.<extension>`, or a deeper extension) belongs to a
@@ -2408,14 +2412,17 @@ mod env_tests {
     fn retired_replacements_match_whole_names_and_every_file_of_one() {
         assert!(retired("adc5c689b0552cc2.mesh.dxil"));
         assert!(retired("25ebc92075b62822.vertex.dxil"));
-        assert!(retired("6697dff15287e544.compute.dxil"));
+        for hash in ["6697dff15287e544", "e71c92f2a86c8760"] {
+            assert!(retired(&format!("{hash}.compute.dxil")));
+            assert!(retired(&format!("{hash}.compute.views")));
+            assert!(!retired(&format!("{hash}.pixel.dxil")));
+        }
         // Its declarations and sidecars go with it.
         assert!(retired("43e24028d4a1faef.pixel.cbvs"));
         assert!(retired("b7a81f5b96f4ca93.mesh.views"));
         // Another stage of the hash, a longer stage name, or another program are kept.
-        assert!(!retired("6697dff15287e544.pixel.dxil"));
         assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
-        assert!(!retired("e71c92f2a86c8760.compute.dxil"));
+        assert!(!retired("6871d6e4b3ac9a10.compute.dxil")); // Water transmission.
         assert!(!retired("191ecaed66eea3b1.compute.dxil"));
         assert!(!retired("6697dff15287e544.compute"));
     }

@@ -59,6 +59,9 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `VICTORYX_PIPELINE_ASK_AHEAD` | On by default: a pipeline not made yet is asked for when the title binds it, ahead of its draw; `0` asks at the draw only |
 | `VICTORYX_FRAME_RATE` | Frame-rate cap, `<1..1000>`; `1000` for uncapped measurements |
 | `VICTORYX_PERF_OVERLAY` | `1` shows the F9 performance HUD from the start (`benchmark` with the benchmark preset) |
+| `VICTORYX_WATER_DISTURBER_ORDER` | Graphics test build only. Orders foam and ripple updates on the verified 1.0.2.1 image. `0` disables the change, `probe` records counters only |
+| `VICTORYX_NO_LIVE_QUADS` | In this build `all` restores early pixel discard on native RDNA 4 if the foliage change causes problems |
+| `VICTORYX_MIP_BIAS` | In this build `off` restores the original texture detail bias at 1:1 FSR on RDNA 4 |
 | `VICTORYX_RT` | `0` turns host ray tracing off |
 | `VICTORYX_PRESENT_QUEUE` | `0` puts swap-chain presents back on the graphics queue instead of the dedicated high-priority present queue (on by default) |
 | `VICTORYX_NIGHT_WINDOW_BARRIER` | On by default: one barrier after each dispatch of the window visibility culling program, so the lit windows' visibility list is written before it is read (against building windows and lights flickering at night; ordering only, exact); `0` leaves it out. After victory-bogdy V2.7.0 |
