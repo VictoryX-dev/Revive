@@ -298,3 +298,141 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod halves_more_tests {
+    use super::*;
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const V_MOV_B32: u32 = 0x01;
+    const V_CVT_F32_F16: u32 = 0x0B;
+    const V_FMA_MIX_F32: u32 = 0x020;
+    const V_FMA_MIXLO_F16: u32 = 0x021;
+    const V_FMA_MIXHI_F16: u32 = 0x022;
+
+    /// VOP1 `op vdst, src0` (`src0` code 0 for s0, `256 + n` for v[n]).
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | vdst << 17 | op << 9 | src0
+    }
+
+    /// VOP3P `op vdst, srcs[0], srcs[1], srcs[2]`; `opsel_hi` bits 0-1 go in
+    /// the second word (27-28) and bit 2 in the first (14).
+    const fn vop3p(op: u32, vdst: u32, srcs: [u32; 3], opsel_hi: u32) -> [u32; 2] {
+        let w0 = 0x33 << 26 | op << 16 | (opsel_hi & 4) << 12 | vdst;
+        let w1 = (srcs[0] & 0x1FF)
+            | (srcs[1] & 0x1FF) << 9
+            | (srcs[2] & 0x1FF) << 18
+            | (opsel_hi & 3) << 27;
+        [w0, w1]
+    }
+
+    fn build(words: &[u32]) -> Program {
+        let mut all = words.to_vec();
+        all.push(S_ENDPGM);
+        let code: Vec<u8> = all.iter().flat_map(|w| w.to_le_bytes()).collect();
+        crate::ir::build(&code, false, 64).expect("build synthetic IR")
+    }
+
+    fn value_written(p: &Program, block: usize, inst: usize, reg: u8) -> Value {
+        p.blocks[block].insts[inst]
+            .writes
+            .iter()
+            .find(|w| w.0 == Reg::V(reg))
+            .map(|w| w.1)
+            .expect("value written to v reg")
+    }
+
+    #[test]
+    fn fma_mix_sources_are_halves_only_where_their_opsel_hi_bit_is_set() {
+        for (op, name) in [
+            (V_FMA_MIX_F32, "v_fma_mix_f32"),
+            (V_FMA_MIXLO_F16, "v_fma_mixlo_f16"),
+            (V_FMA_MIXHI_F16, "v_fma_mixhi_f16"),
+        ] {
+            for k in 0..3usize {
+                let mut srcs = [1u32, 2, 3];
+                srcs[k] = 256 + 1;
+                for (opsel_hi, want) in [(1u32 << k, true), (0b111u32 & !(1 << k), false)] {
+                    let fma = vop3p(op, 2, srcs, opsel_hi);
+                    let p = build(&[vop1(V_MOV_B32, 1, 0), fma[0], fma[1]]);
+                    assert_eq!(p.blocks[0].insts[1].name(), name);
+                    let readers = Readers::from_program(&p);
+                    let v = value_written(&p, 0, 0, 1);
+                    assert_eq!(
+                        read_only_as_halves_with(&p, &readers, v),
+                        want,
+                        "{name} opsel_hi {opsel_hi:#b} position {k}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_use_must_read_a_half_and_unused_or_non_valu_uses_do_not_count() {
+        let cvt = |v: u32| vop1(V_CVT_F32_F16, 2, v);
+        let mov = |d: u32, s: u32| vop1(V_MOV_B32, d, s);
+        let check = |words: &[u32], want: bool| {
+            let p = build(words);
+            let readers = Readers::from_program(&p);
+            let v = value_written(&p, 0, 0, 1);
+            assert_eq!(
+                read_only_as_halves_with(&p, &readers, v),
+                want,
+                "{words:x?}"
+            );
+        };
+
+        check(&[mov(1, 0), cvt(256 + 1)], true);
+        let mut half = vec![mov(1, 0), cvt(256 + 1)];
+        half.extend(vop3p(V_FMA_MIX_F32, 3, [256 + 1, 1, 2], 0b111));
+        check(&half, true);
+        let mut whole = vec![mov(1, 0), cvt(256 + 1)];
+        whole.extend(vop3p(V_FMA_MIX_F32, 3, [256 + 1, 1, 2], 0b110));
+        check(&whole, false);
+        check(&[mov(1, 0)], false);
+        check(&[mov(1, 0), mov(2, 256 + 1)], false);
+
+        // A buffer store reads the value as data (Fields::Buffer), not as halves.
+        check(
+            &[mov(1, 0), 0x38 << 26 | 0x1C << 18, 0x80 << 24 | 1 << 8],
+            false,
+        );
+    }
+
+    #[test]
+    fn a_phi_carries_the_value_to_its_use_in_the_join_block() {
+        // b0: v1 = s0; s_cbranch_execz -> b2
+        // b1: v1 = s1 (falls through to b2)
+        // b2: v2 = op v1; s_endpgm
+        let cbranch = 0xBF80_0000 | 0x08 << 16 | ((12 - 4 - 4) / 4);
+        let cvt_words = [
+            vop1(V_MOV_B32, 1, 0),
+            cbranch,
+            vop1(V_MOV_B32, 1, 1),
+            vop1(V_CVT_F32_F16, 2, 256 + 1),
+        ];
+        let p = build(&cvt_words);
+        assert_eq!(p.blocks.len(), 3);
+        assert_eq!(p.blocks[0].insts.last().unwrap().name(), "s_cbranch_execz");
+        assert_eq!(p.blocks[2].insts[0].name(), "v_cvt_f32_f16");
+        let v0 = value_written(&p, 0, 0, 1);
+        assert!(p.blocks[2].phis.iter().any(|phi| phi.args.contains(&v0)));
+        let readers = Readers::from_program(&p);
+        assert!(read_only_as_halves_with(&p, &readers, v0));
+
+        let mov_words = [
+            vop1(V_MOV_B32, 1, 0),
+            cbranch,
+            vop1(V_MOV_B32, 1, 1),
+            vop1(V_MOV_B32, 2, 256 + 1),
+        ];
+        let q = build(&mov_words);
+        let readers = Readers::from_program(&q);
+        assert!(!read_only_as_halves_with(
+            &q,
+            &readers,
+            value_written(&q, 0, 0, 1)
+        ));
+    }
+}
