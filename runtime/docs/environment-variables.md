@@ -212,7 +212,7 @@ The metrics are the layer's own counts, nothing is added to a frame's work: the 
 | `VICTORYX_FSR_AUTO_EXPOSURE` | `0`, `off`, `false`, `no` to disable | title / FSR default | Experimental AMD FSR-only override: clears `FFX_UPSCALE_ENABLE_AUTO_EXPOSURE` when creating the FSR context. Unset preserves the title's flags. Ignored by DLSS and DittoSR. |
 | `VICTORYX_FSR_PRE_EXPOSURE` | positive finite float (e.g. `0.25`) | title default | Experimental AMD FSR-only override for `DispatchUpscale::pre_exposure`. Invalid, zero, negative, NaN and infinite values are ignored. Ignored by DLSS and DittoSR. |
 | `VICTORYX_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in bounded per-thread cache (up to 16,384 entries/thread) for canonicalized `(address, desc)` lookups in `resource::texture_at`, avoiding `PLACED_TEXTURES` mutex contention on repeated draws (`PLACED_TEXTURES` is append-only for process lifetime). Trades small per-thread RAM (~1 MiB worst case per recording thread) for lower lock contention; tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090 (not yet measured in isolation on native Windows D3D12, AMD, or Intel). |
-| `VICTORYX_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). Tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090; native Windows D3D12, AMD, and Intel are not yet validated. |
+| `VICTORYX_COPY_MEMO` | `0`/`off`/`false`/`no` to disable | `1` (on) | Per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). |
 | `VICTORYX_POOL_OVERLAP_LIMIT` | `0`, `off`, `false`, `no` to disable | on | Caps how far two alias-pool members may overlap in a shared host heap to their common physical bytes scaled to host size (ported from `iamsandakelum/ravana` `354cb4b2`). Prevents partial-overlap overwrites on reused targets on tight-VRAM GPUs. |
 | `VICTORYX_POOL_PACKED_APART` | `0`, `off`, `false`, `no` to disable | on | Keeps `R11G11B10_FLOAT` packed float alias-pool textures apart from all other members in shared heaps whenever VRAM budget has room for the extra bytes (ported from `iamsandakelum/ravana` `74e3ae83`). |
 | `VICTORYX_WHOLE_LEVELS_STAY` | `0`, `off`, `false`, `no` to disable | on | Never replaces a complete streamed mip texture with a partial growth whose read missed slices or levels; the complete texture stays shown until a full change arrives (ported from `iamsandakelum/ravana` `9606f6d8`). |
@@ -233,6 +233,29 @@ The metrics are the layer's own counts, nothing is added to a frame's work: the 
 | `VICTORYX_PAGER_WARM_MB` | `<MiB>`, `0` | hardware-scaled | Configures the warm geometry/resource pool and async mip detile workers (`VICTORYX_ASYNC_LOADED_DETILE=0` disables). |
 | `VICTORYX_ECOQOS` | `0`, `1` | `0` (off — EcoQoS opted out) | `1` keeps Windows EcoQoS power throttling active while retaining high-resolution mixer timer opt-out; `VICTORYX_DENORMALS=keep` disables MXCSR FTZ/DAZ on audio workers; `VICTORYX_XMA_MMCSS=0` disables `"Pro Audio"` MMCSS (`VICTORYX_XMA_PRIORITY=<-2..2>`). |
 | `VICTORYX_ZERO_GS_RECT` | `0`, `1` | `1` (on) | Replaces eligible rectangle geometry-shader expansions with zero-GS vertex expansion on tiled lighting passes. |
+| `VICTORYX_ALIAS_HEAP_MAX_MB` | `<MiB>`, `0` | `512` (native Windows) | Caps each placed alias-pool `ID3D12Heap` size to prevent large monolithic heaps from spilling to system RAM under fragmented WDDM memory (`vodka-rdna` #442). `0` disables splitting. |
+| `VICTORYX_ALIAS_OLD_HEAPS_LOW` | `0`, `1` | `1` (on; skipped under Wine) | Lowers WDDM residency priority on retired alias-pool heaps during transitions so current frame heaps stay resident. |
+| `VICTORYX_ALIAS_TIER1_SPLIT` | `0`, `1` | `0` (off) | Opt-in rollback restoring 3-heap Tier-1 alias-pool splitting instead of Tier-2 unified single-kind packing on AMD. |
+| `VICTORYX_CACHE_PURGE_AFTER_TDR` | `0`, `1` | `1` (on) | Purges recently written pipeline blobs (<= 180 s) and `pack-v1.bin` after a GPU device removal / TDR so corrupt driver blobs are not reloaded. |
+| `VICTORYX_CUBE_ARRAYS` | `0`, `1` | `1` (on) | Restores distant lamp cube arrays during shader translation. Part of the shader cache key. |
+| `VICTORYX_D16_BIAS` | `0`, `1` | `1` (on) | Scales raster `DepthBias` 256× when mapping `D16_S8` shadow maps to `D24_UNORM_S8_UINT` to eliminate shadow acne. |
+| `VICTORYX_DEPTH_PLANE_LEASE` | `0`, `1` | `1` (on) | Leases depth-plane view slots per recording with an overflow heap instead of reusing a fixed ring. |
+| `VICTORYX_FRAME_PACING` | `0`, `1` | `1` (on) | Adaptive blocking-flip frame pacing (VODKA v0.9.0 `framepace.rs`) to smooth 1% lows and eliminate CPU-bound frame-time sawtooths. |
+| `VICTORYX_GEOMETRY_CHUNK_MB` | `1`, `2`, `4` | `2` on tight VRAM cards, else `4` | Overrides streamed geometry tile chunk allocation size in MiB. |
+| `VICTORYX_INSN_CACHE` | `0`, `1` | `1` (on) | Caches decoded console-instruction patch sites in `vx-loader`. |
+| `VICTORYX_INTEL_SIMD` | `0`, `1` | `1` (on when AVX2 is available) | Enables AVX2 texture detiling and audio DSP convolution fast paths on x86-64-v3 / Intel CPUs. |
+| `VICTORYX_LIGHTING_3WAY_SYNC` | `none`, `past46`, `past47`, `full` | `past46` | Selects the synchronization barrier between split lighting phase parts (`A`/`A2`/`B`/`C`) in `subrender.rs`. |
+| `VICTORYX_NIGHT_LIGHTING` | `0`, `1` | `1` (on) | Enables the retail `1.0.2.1` night-window occupancy hook and near-range globe model adjustment (`crsN/crsn-nightlight-fix`). |
+| `VICTORYX_PARALLEL_HEAP_PASS` | `0`, `1` | `1` (on) | Parallelizes the descriptor heap pass off EcoQoS in 32-slot chunks (`tequila`). |
+| `VICTORYX_PATCH_INSERTQ` | `0`, `1` | `1` (on) | Patches SSE4a `insertq` instructions to native SSE2 thunks on CPUs without SSE4a (Intel). |
+| `VICTORYX_PLACED_DROP_EVICT` | `0`, `1` | `1` (on) | Evicts placed textures when their last owner drops. |
+| `VICTORYX_PLACED_UNMAP_EVICT` | `0`, `1` | `1` (on) | Evicts placed textures when the pager unmaps their backing memory range. |
+| `VICTORYX_RT_COMPACT_SEGREGATE` | `0`, `1` | `1` (on) | Segregates compacted static RT BLAS slabs from transient/dynamic RT allocations using fullest-first placement (`vodka-rdna`). |
+| `VICTORYX_RT_SLAB_MB` | `1`, `2`, `4` | `2` on tight VRAM cards (< 17 GiB budget), else `4` | Overrides shared ray-tracing slab allocation size in MiB. |
+| `VICTORYX_SECONDARY_BIAS` | `0`, `1` | `0` (off, opt-in) | Applies secondary sampler negative mip bias; off by default to eliminate moiré and shimmer (VODKA #3853). |
+| `VICTORYX_SHADOW_WAIT` | `0`, `1` | `1` (on) | Waits for shadow-drawing pipelines (`shadow_container`) instead of skipping shadow draws while compiling. |
+| `VICTORYX_SHARDED_TEX_TABLES` | `0`, `1` | `1` (on) | Uses 64-way cache-line-aligned sharded texture lookup tables (`Sauce`). |
+| `VICTORYX_WINDOW_FENCE` | `0`, `1` | `1` (on) | Inserts an explicit barrier before indirect distant-window emissive draws (`PS_DistantWindowEmissivesDeferred`, VODKA #4360 / `crsn-nightlight-fix`). |
 
 ### Measurement
 | Variable | Values | Default | Description |

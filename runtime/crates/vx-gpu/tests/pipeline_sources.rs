@@ -83,6 +83,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("residency", "MakeResident / Evict paging manager"),
     ("safecopy", "safe buffer copy helpers"),
     ("shadow", "title address shadow table bookkeeping"),
+    ("sharded_map", "64-way cache-line-aligned lock-sharding container for texture lookup tables"),
     ("sharpen", "post-process sharpening pass"),
     ("shows", "diagnostics-only descriptor inspection formatting"),
     ("skinstat", "diagnostics-only skinned mesh draw counters"),
@@ -106,6 +107,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("watch", "diagnostics-only resource watchpoints"),
     ("wcdemand", "write-combined demand-upload buffer"),
     ("wcheap", "write-combined GPU upload heap"),
+    ("WINDOW_NIGHT", "runtime-only night-window occupancy atomic read at draw time"),
     ("writers", "diagnostics-only writer tracking"),
 ];
 

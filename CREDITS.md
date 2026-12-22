@@ -124,6 +124,51 @@ which licence. Nothing listed here is presented as ReVIve's own.
     (`retype_float_phis`; a join that takes a signalling-NaN constant or is read as an
     integer stays `i32`).
 
+## Community rollup fixes (VODKA, vodka-rdna, tequila, larp-more-better, crsn-nightlight-fix, Sauce, Bogdy)
+
+The following GPL-3.0-or-later community forks contributed targeted fixes and
+optimisations cherry-picked onto this tree (each ported file retains its
+attribution comment):
+
+- **VODKA (`skuza-oss/vodka`, v0.9.0-rc.4):** adaptive blocking-flip frame
+  pacing (`framepace.rs`, `VICTORYX_FRAME_PACING`), sun-tile unpromoted compute
+  guard across all GPU vendors (#2571), night-window barrier (#4360), moiré
+  secondary bias default-off (#3853), road headlight speckles (#1566), mirror
+  filter weight preservation across split lighting passes (`7fc1ea0`), `Past46`
+  lighting split sync default, shadow-pipeline wait (`shadow_container`),
+  water transmission replacement (`6f225b641c5b0708`), hybrid-CPU worker
+  topology (#4905), VRAM pressure backoff decay & `wcdemand` commit guards,
+  DirectStorage `inflate_cache` reuse, `PRECISE_WAKE` FG spin tail, DXIL
+  derivative lane-dependency fixes, and diagnostics-only `texevents::left`
+  elision.
+- **vodka-rdna (`VGLALALA/vodka-rdna`):** Tier-2 AMD alias-pool packing, 512 MiB
+  heap split cap (#442), retired-heap low residency, segregated fullest-first
+  2 MiB RT slabs, `VICTORYX_GEOMETRY_CHUNK_MB`, placed-texture eviction on
+  pager unmap / last-owner drop, hair sun-tile shadow enablement, comparison
+  sampler reduction bit replacement, far-lamp cube arrays, and foreign mod
+  window filtering.
+- **tequila (`recompdev/tequila`):** parallel 32-slot descriptor heap pass off
+  EcoQoS (`VICTORYX_PARALLEL_HEAP_PASS`), `VICTORYX_COPY_MEMO` default-on,
+  SSE4a `insertq` -> SSE2 thunk patching on Intel CPUs
+  (`VICTORYX_PATCH_INSERTQ`), phone photo readback pitch fix, and PS5 Pro preset
+  baseline.
+- **larp-more-better (`larp-more-better/larp-more-better`):** temporal water
+  reflection resolve (`draw/water.rs`) and `D16_S8` -> `D24_UNORM_S8_UINT`
+  `256×` `DepthBias` scaling (`VICTORYX_D16_BIAS`).
+- **crsn-nightlight-fix (`crsN/crsn-nightlight-fix`):** retail `1.0.2.1`
+  night-window occupancy hook (`nightlight.rs`), near-range globe model fix
+  (`globes.rs`), and `window_rooms.rs` shader lowering
+  (`VICTORYX_NIGHT_LIGHTING`).
+- **Sauce:** 64-way cache-line-aligned sharded texture tables
+  (`VICTORYX_SHARDED_TEX_TABLES`), copy-queue / `texture_send` overlap,
+  resident-before-tiles copy ordering, coalesced `mips_send` / `texture_drain`,
+  per-recording depth-plane view slot leasing (`VICTORYX_DEPTH_PLANE_LEASE`),
+  enhanced `SYNC_BUILD_RTAS` barriers, and RDNA 4 hit-guarded ray-query
+  triangle getters.
+- **Bogdy (v3.1.0 picks):** post-TDR recent-blob & `pack-v1.bin` purge
+  (`VICTORYX_CACHE_PURGE_AFTER_TDR`), `CARGO_PKG_VERSION` removal from
+  `shader_cache::build()`, and DualSense `Weak` `0x26` trigger vibration clamp.
+
 ## Projects larp builds on (as larp credits them)
 
 | Project | Licence | What |
