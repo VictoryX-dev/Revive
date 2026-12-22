@@ -280,3 +280,141 @@ mod tests {
         assert!(!flights().lock().unwrap().contains_key(&path));
     }
 }
+
+#[cfg(test)]
+mod cache_more_tests {
+    use super::*;
+
+    struct Keyed(&'static str, u32);
+
+    impl Converter for Keyed {
+        fn id(&self) -> &'static str {
+            self.0
+        }
+
+        fn version(&self) -> u32 {
+            self.1
+        }
+
+        fn convert(&self, _input: &[u8]) -> Result<Vec<u8>> {
+            unreachable!("only the key is asked")
+        }
+    }
+
+    #[test]
+    fn cache_key_hashes_id_separator_version_and_input() {
+        let key = CacheKey::new(&Keyed("test.key", 7), b"input");
+        let mut h = blake3::Hasher::new();
+        h.update(b"test.key");
+        h.update(&[0]);
+        h.update(&7u32.to_le_bytes());
+        h.update(b"input");
+        let hex = key.to_hex();
+        assert_eq!(hex, h.finalize().to_hex().to_string());
+        assert_eq!(hex.len(), 64);
+        assert!(
+            hex.bytes()
+                .all(|b| b.is_ascii_digit() || b'a' <= b && b <= b'f')
+        );
+        assert_eq!(key, CacheKey::new(&Keyed("test.key", 7), b"input"));
+        assert_ne!(key, CacheKey::new(&Keyed("test.key", 8), b"input"));
+        assert_ne!(key, CacheKey::new(&Keyed("test.kez", 7), b"input"));
+        assert_ne!(key, CacheKey::new(&Keyed("test.key", 7), b"input "));
+    }
+
+    #[test]
+    fn cache_key_keeps_the_converter_id_and_version_apart() {
+        assert_ne!(
+            CacheKey::new(&Keyed("ab", 1), b"c"),
+            CacheKey::new(&Keyed("a", 1), b"bc")
+        );
+        assert_ne!(
+            CacheKey::new(&Keyed("", 0), b" "),
+            CacheKey::new(&Keyed("", 0), b"")
+        );
+        assert_ne!(
+            CacheKey::new(&Keyed("\0", 0), b""),
+            CacheKey::new(&Keyed("", 0), b"")
+        );
+        assert_ne!(
+            CacheKey::new(&Keyed("x", 0x0102_0304), b""),
+            CacheKey::new(&Keyed("x", 0x0403_0201), b"")
+        );
+    }
+
+    #[test]
+    fn cache_paths_split_the_hex_prefix_under_the_root() {
+        let cache = Cache {
+            root: PathBuf::from("cache-root"),
+        };
+        let key = CacheKey::new(&Keyed("path", 3), b"data");
+        let hex = key.to_hex();
+        let path = cache.path_for(&key);
+        assert_eq!(
+            path,
+            PathBuf::from("cache-root").join(&hex[..2]).join(&hex[2..])
+        );
+        assert_eq!(path.file_name().unwrap().to_str().unwrap().len(), 62);
+        assert_eq!(
+            path.parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            &hex[..2]
+        );
+        let dir = std::env::temp_dir();
+        let a = tempfile_in(&dir);
+        let b = tempfile_in(&dir);
+        assert_ne!(a, b);
+        let name = a.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.starts_with(&format!(".tmp-{}-", std::process::id())),
+            "{name}"
+        );
+        assert_eq!(a.parent(), Some(dir.as_path()));
+    }
+
+    #[test]
+    fn flight_entry_lives_until_the_last_holder_drops() {
+        let path = tempfile_in(&std::env::temp_dir()).join("flight");
+        assert!(!flights().lock().unwrap().contains_key(&path));
+        let one = Flight::new(&path);
+        let two = Flight::new(&path);
+        assert!(Arc::ptr_eq(
+            one.lock.as_ref().unwrap(),
+            two.lock.as_ref().unwrap()
+        ));
+        assert_eq!(
+            flights().lock().unwrap().get(&path).map(Arc::strong_count),
+            Some(3)
+        );
+        let held = Arc::clone(one.lock.as_ref().unwrap());
+        drop(one);
+        assert!(
+            flights().lock().unwrap().contains_key(&path),
+            "two still holds it"
+        );
+        drop(held);
+        assert!(
+            flights().lock().unwrap().contains_key(&path),
+            "two still holds it"
+        );
+        drop(two);
+        assert!(
+            !flights().lock().unwrap().contains_key(&path),
+            "last holder cleared it"
+        );
+    }
+
+    #[test]
+    fn cache_open_creates_the_root_directory() {
+        let root = tempfile_in(&std::env::temp_dir()).join("open-root");
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = Cache::open(&root).expect("temp dir is outside the repo");
+        assert!(root.is_dir());
+        assert_eq!(cache.root, root);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
