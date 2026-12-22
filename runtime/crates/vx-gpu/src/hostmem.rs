@@ -512,3 +512,188 @@ mod uma_place_tests {
         assert_eq!(place_for(&upload, true), Place::Pc);
     }
 }
+
+#[cfg(test)]
+mod hostmem_more_tests {
+    use super::*;
+    use crate::hostmem::Place::{Card, Pc};
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, S_OK};
+
+    #[test]
+    fn pools_names_come_from_their_locale_keys_and_place_for_maps_every_heap_kind() {
+        let keys = [
+            ("pool.streamed", "streamed textures"),
+            ("pool.textures", "texture objects"),
+            ("pool.copies", "title memory copies"),
+            ("pool.fed_heap", "fed graphics heap"),
+            ("pool.geometry", "geometry pieces"),
+            ("pool.ray_tracing", "ray tracing"),
+            ("pool.bind", "bind scratch, tables"),
+            ("pool.frame_gen", "frame generation"),
+            ("pool.sharpen", "sharpening"),
+            ("pool.upload", "upload, staging"),
+            ("pool.read_back", "read-backs"),
+            ("pool.diagnostics", "diagnostics"),
+            ("pool.alias_pool", "alias pool, shared"),
+        ];
+        assert_eq!(POOLS.len(), keys.len());
+        for (i, (&pool, &(key, fallback))) in POOLS.iter().zip(keys.iter()).enumerate() {
+            assert_eq!(pool as usize, i);
+            assert_eq!(
+                pool.name(),
+                vx_core::i18n::lookup(key).unwrap_or(fallback),
+                "pool {i}"
+            );
+        }
+        assert_eq!(Place::Card as usize, 0);
+        assert_eq!(Place::Pc as usize, 1);
+
+        let heap = |ty: D3D12_HEAP_TYPE, page, mem: D3D12_MEMORY_POOL| D3D12_HEAP_PROPERTIES {
+            Type: ty,
+            CPUPageProperty: page,
+            MemoryPoolPreference: mem,
+            ..Default::default()
+        };
+        let na = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+        let wb = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+        let wc = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+        for uma in [false, true] {
+            assert_eq!(
+                place_for(
+                    &heap(D3D12_HEAP_TYPE_DEFAULT, na, D3D12_MEMORY_POOL_L0),
+                    uma
+                ),
+                Card
+            );
+            assert_eq!(
+                place_for(
+                    &heap(D3D12_HEAP_TYPE_GPU_UPLOAD, na, D3D12_MEMORY_POOL_L0),
+                    uma
+                ),
+                Card
+            );
+            assert_eq!(
+                place_for(&heap(D3D12_HEAP_TYPE_UPLOAD, na, D3D12_MEMORY_POOL_L0), uma),
+                Pc
+            );
+            assert_eq!(
+                place_for(
+                    &heap(D3D12_HEAP_TYPE_READBACK, na, D3D12_MEMORY_POOL_L0),
+                    uma
+                ),
+                Pc
+            );
+            assert_eq!(
+                place_for(&heap(D3D12_HEAP_TYPE_CUSTOM, na, D3D12_MEMORY_POOL_L1), uma),
+                Card
+            );
+            assert_eq!(
+                place_for(&heap(D3D12_HEAP_TYPE_CUSTOM, wb, D3D12_MEMORY_POOL_L1), uma),
+                Card
+            );
+            assert_eq!(
+                place_for(&heap(D3D12_HEAP_TYPE_CUSTOM, wb, D3D12_MEMORY_POOL_L0), uma),
+                if uma { Card } else { Pc }
+            );
+            assert_eq!(
+                place_for(&heap(D3D12_HEAP_TYPE_CUSTOM, wc, D3D12_MEMORY_POOL_L0), uma),
+                Pc
+            );
+            assert_eq!(
+                place_for(&heap(D3D12_HEAP_TYPE_CUSTOM, na, D3D12_MEMORY_POOL_L0), uma),
+                Pc
+            );
+        }
+    }
+
+    #[test]
+    fn account_total_counts_free_space_and_largest_keeps_only_non_empty_pools_largest_first() {
+        let mut a = Account {
+            pools: [[0; 2]; N],
+            free: [0; 2],
+            streamed_free: 0,
+        };
+        assert_eq!(a.total(Card), 0);
+        assert!(a.largest(Card).is_empty());
+        a.pools[Pool::Streamed as usize] = [100, 7];
+        a.pools[Pool::Textures as usize] = [50, 0];
+        a.pools[Pool::Bind as usize] = [50, 0];
+        a.pools[Pool::Upload as usize] = [0, 30];
+        a.free = [200, 40];
+        a.streamed_free = 900;
+        assert_eq!(a.total(Card), 100 + 50 + 50 + 200);
+        assert_eq!(a.total(Pc), 7 + 30 + 40);
+        assert_eq!(a.streamed_free, 900);
+        assert_eq!(
+            a.largest(Card),
+            vec![
+                (Pool::Streamed, 100),
+                (Pool::Textures, 50),
+                (Pool::Bind, 50)
+            ]
+        );
+        assert_eq!(a.largest(Pc), vec![(Pool::Upload, 30), (Pool::Streamed, 7)]);
+    }
+
+    #[test]
+    fn tag_com_object_answers_queries_counts_references_and_takes_its_bytes_out_once() {
+        let (pool, place) = (Pool::Diagnostics, Pc);
+        let base = BYTES[pool as usize][place as usize].load(Relaxed);
+        let tag = Box::into_raw(Box::new(Tag {
+            methods: &METHODS,
+            refs: AtomicU32::new(1),
+            pool,
+            place,
+            bytes: 4096,
+        })) as *mut c_void;
+        add(pool, place, 4096);
+        assert_eq!(
+            BYTES[pool as usize][place as usize].load(Relaxed),
+            base + 4096
+        );
+
+        let mut out = 0x1234usize as *mut c_void;
+        let mut result = unsafe { (METHODS.query)(tag, &IUnknown::IID, std::ptr::null_mut()) };
+        assert_eq!(result, E_POINTER);
+        assert_eq!(out as usize, 0x1234);
+
+        let unknown = GUID::from_u128(0x1111);
+        result = unsafe { (METHODS.query)(tag, &unknown, &mut out) };
+        assert_eq!(result, E_NOINTERFACE);
+        assert!(out.is_null());
+        result = unsafe { (METHODS.query)(tag, std::ptr::null(), &mut out) };
+        assert_eq!(result, E_NOINTERFACE);
+        assert!(out.is_null());
+
+        result = unsafe { (METHODS.query)(tag, &IUnknown::IID, &mut out) };
+        assert_eq!(result, S_OK);
+        assert_eq!(out, tag);
+        assert_eq!(unsafe { (METHODS.add_ref)(tag) }, 3);
+        assert_eq!(unsafe { (METHODS.release)(tag) }, 2);
+        assert_eq!(unsafe { (METHODS.release)(tag) }, 1);
+        assert_eq!(
+            BYTES[pool as usize][place as usize].load(Relaxed),
+            base + 4096
+        );
+        assert_eq!(unsafe { (METHODS.release)(tag) }, 0);
+        assert_eq!(BYTES[pool as usize][place as usize].load(Relaxed), base);
+    }
+
+    #[test]
+    fn title_wc_heap_use_reads_the_three_fields_at_the_told_allocator_and_zero_is_none() {
+        title_wc_heap(0);
+        assert_eq!(title_wc_heap_use(), None);
+        let words = Box::leak(Box::new([0u64; 40]));
+        words[6] = 222;
+        words[11] = 111;
+        words[16] = 333;
+        let allocator = words.as_mut_ptr() as usize;
+        title_wc_heap(allocator);
+        assert_eq!(title_wc_heap_use(), Some([111, 222, 333]));
+        words[11] = 444;
+        assert_eq!(title_wc_heap_use(), Some([444, 222, 333]));
+        title_wc_heap(0);
+        assert_eq!(title_wc_heap_use(), None);
+    }
+}
