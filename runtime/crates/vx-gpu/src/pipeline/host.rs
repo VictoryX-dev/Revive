@@ -806,11 +806,12 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 /// The sun-tile depth pass and classifier can misclassify whole 16x16 tiles
-/// with promoted bindings on NVIDIA Ada. Select the unpromoted translation
-/// before building both the binding plan and the PSO.
-fn nvidia_lean_compute_guard(shaders: &[Arc<Shader>], host_nvidia: bool) -> bool {
+/// with promoted bindings across GPU vendors (VODKA #2206, #2436, #2516, #2571).
+/// Select the unpromoted translation before building both the binding plan and
+/// the PSO.
+fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>]) -> bool {
     const SUN_TILE_HASHES: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
-    host_nvidia && matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
+    matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
 }
 
 /// Retry only an invalid layout that still has promotions to remove.
@@ -824,11 +825,11 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        let lean = nvidia_lean_compute_guard(shaders, vx_shader::emit::host_nvidia());
+        let lean = sun_tile_lean_compute_guard(shaders);
         if lean {
             static LOGGED: std::sync::Once = std::sync::Once::new();
             LOGGED.call_once(|| {
-                tracing::info!(?shaders, "NVIDIA sun-tile guard active: using unpromoted bindings");
+                tracing::info!(?shaders, "sun-tile guard active: using unpromoted bindings");
             });
         }
         Self::build(shaders, g, quad, lean)
@@ -2185,13 +2186,13 @@ mod cache_tests {
         };
         for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
             let shaders = [guard_shader("compute", hash)];
-            assert!(nvidia_lean_compute_guard(&shaders, true));
-            assert!(!nvidia_lean_compute_guard(&shaders, false));
+            assert!(sun_tile_lean_compute_guard(&shaders));
             for stage in ["vertex", "pixel", "mesh"] {
-                assert!(!nvidia_lean_compute_guard(&[guard_shader(stage, hash)], true));
+                assert!(!sun_tile_lean_compute_guard(&[guard_shader(stage, hash)]));
             }
         }
-        assert!(!nvidia_lean_compute_guard(&[guard_shader("compute", "2f03a2df10503cee")], true));
+        assert!(!sun_tile_lean_compute_guard(&[]));
+        assert!(!sun_tile_lean_compute_guard(&[guard_shader("compute", "2f03a2df10503cee")]));
         assert!(retry_lean(true, &E_INVALIDARG.into()));
         assert!(!retry_lean(false, &E_INVALIDARG.into()));
         assert!(!retry_lean(true, &E_OUTOFMEMORY.into()));
