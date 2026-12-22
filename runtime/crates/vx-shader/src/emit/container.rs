@@ -560,4 +560,465 @@ mod tests {
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
     }
+    fn el(
+        name: &str,
+        index: u32,
+        kind: u8,
+        comp: u8,
+        interp: u8,
+        row: Option<u32>,
+        col: u8,
+        cols: u8,
+        usage: u8,
+    ) -> SigElement {
+        SigElement {
+            name: name.to_owned(),
+            index,
+            kind,
+            comp,
+            interp,
+            row,
+            col,
+            cols,
+            usage,
+            half: false,
+        }
+    }
+
+    fn rd32(b: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+    }
+
+    struct Cur<'a> {
+        b: &'a [u8],
+        at: usize,
+    }
+
+    impl<'a> Cur<'a> {
+        fn u32(&mut self) -> u32 {
+            let v = rd32(self.b, self.at);
+            self.at += 4;
+            v
+        }
+
+        fn bytes(&mut self, n: usize) -> &'a [u8] {
+            let s = &self.b[self.at..self.at + n];
+            self.at += n;
+            s
+        }
+    }
+
+    #[test]
+    fn signature_elements_map_system_values_components_and_masks() {
+        let sv = |kind: u8| el("", 0, kind, 9, 0, Some(0), 0, 1, 1).system_value();
+        for (kind, expected) in [
+            (1, 6),
+            (2, 8),
+            (3, 1),
+            (4, 4),
+            (5, 5),
+            (6, 2),
+            (7, 3),
+            (10, 7),
+            (12, 10),
+            (13, 9),
+            (14, 66),
+            (15, 70),
+            (16, 64),
+            (17, 65),
+            (18, 68),
+            (19, 67),
+            (20, 69),
+            (28, 23),
+            (30, 25),
+        ] {
+            assert_eq!(sv(kind), expected, "system value of kind {kind}");
+        }
+        for kind in [0u8, 8, 9, 11, 21, 27, 29, 31, 255] {
+            assert_eq!(sv(kind), 0, "kind {kind} is not a system value");
+        }
+
+        let comp = |c: u8| el("", 0, 0, c, 0, Some(0), 0, 1, 1).sig_comp();
+        for (c, expected) in [
+            (1, 1),
+            (5, 1),
+            (4, 2),
+            (9, 3),
+            (0, 0),
+            (2, 0),
+            (3, 0),
+            (6, 0),
+            (8, 0),
+            (255, 0),
+        ] {
+            assert_eq!(comp(c), expected, "component type {c}");
+        }
+
+        let mask = |col: u8, cols: u8| el("", 0, 0, 9, 0, Some(0), col, cols, 0).mask();
+        for ((col, cols), expected) in [
+            ((0, 0), 0x00),
+            ((0, 1), 0x01),
+            ((0, 4), 0x0f),
+            ((2, 2), 0x0c),
+            ((4, 3), 0x70),
+            ((7, 1), 0x80),
+            ((1, 3), 0x0e),
+        ] {
+            assert_eq!(mask(col, cols), expected, "mask col {col} cols {cols}");
+        }
+    }
+
+    #[test]
+    fn signature_lays_out_sorted_rows_shared_names_and_read_write_masks() {
+        let pos = el("SV_Position", 3, 3, 9, 0, Some(0), 0, 4, 0xf);
+        let uv = el("TEXCOORD", 0, 0, 9, 0, Some(1), 0, 2, 0x3);
+        let pos2 = el("SV_Position", 3, 3, 9, 0, Some(0), 2, 1, 0x4);
+        let vid = el("SV_VertexID", 0, 1, 5, 0, None, 0, 1, 0x1);
+        let els = [pos.clone(), uv.clone(), pos2.clone(), vid.clone()];
+
+        for input in [true, false] {
+            let out = signature(&els, input);
+            let names_len = 12 + 9 + 12;
+            assert_eq!(out.len(), 8 + 32 * 4 + names_len);
+            assert_eq!(rd32(&out, 0), 4);
+            assert_eq!(rd32(&out, 4), 8);
+            // Rows sorted by register then column, unallocated last.
+            let order = [0usize, 2, 1, 3];
+            let offsets = [136u32, 148, 136, 157];
+            let expected_rw = if input {
+                [0x0f, 0x10, 0x03, 0x01]
+            } else {
+                [0x00, 0x0f, 0x0c, 0x0e]
+            };
+            let masks = [0x0fu32, 0x04, 0x03, 0x01];
+            let rows = [0u32, 0, 1, u32::MAX];
+            let svs = [1u32, 1, 0, 6];
+            let comps = [3u32, 3, 3, 1];
+            for (row, &i) in order.iter().enumerate() {
+                let e = &els[i];
+                let at = 8 + 32 * row;
+                assert_eq!(rd32(&out, at), 0, "row {row} first word");
+                assert_eq!(rd32(&out, at + 4), offsets[i], "row {row} name offset");
+                assert_eq!(rd32(&out, at + 8), e.index, "row {row} index");
+                assert_eq!(rd32(&out, at + 12), svs[row], "row {row} system value");
+                assert_eq!(rd32(&out, at + 16), comps[row], "row {row} component");
+                assert_eq!(rd32(&out, at + 20), rows[row], "row {row} register");
+                assert_eq!(out[at + 24], masks[row] as u8, "row {row} mask");
+                assert_eq!(out[at + 25], expected_rw[row], "row {row} read/write");
+                assert_eq!(
+                    &out[at + 26..at + 32],
+                    &[0, 0, 0, 0, 0, 0],
+                    "row {row} tail"
+                );
+            }
+            // Names: the shared system value once, each arbitrary name once, in element order.
+            assert_eq!(&out[8 + 32 * 4..], b"SV_Position\0TEXCOORD\0SV_VertexID\0");
+        }
+    }
+
+    #[test]
+    fn mesh_output_bytes_align_maxima_to_multiples_of_32() {
+        assert_eq!(MESH_OUTPUT_LIMIT, 32 * 1024);
+        let v = [
+            el("A", 0, 0, 9, 0, Some(0), 0, 4, 0xf),
+            el("B", 0, 0, 9, 0, Some(1), 0, 2, 0x3),
+        ];
+        let p = [el("C", 0, 0, 9, 0, Some(0), 0, 1, 0x1)];
+        // 6 vertex scalars, 1 primitive scalar; 17 -> 32, 0 -> 0.
+        assert_eq!(mesh_output_bytes(&v, &p, 17, 0), 4 * 6 * 32);
+        // 32 stays 32; 33 rounds to 64.
+        assert_eq!(mesh_output_bytes(&v, &p, 32, 32), 4 * (6 * 32 + 1 * 32));
+        assert_eq!(mesh_output_bytes(&v, &p, 33, 33), 4 * (6 * 64 + 1 * 64));
+        assert_eq!(mesh_output_bytes(&[], &[], 1024, 1024), 0);
+        // Exactly at the D3D12 limit, then one vertex past it.
+        let eight = [
+            el("A", 0, 0, 9, 0, Some(0), 0, 4, 0xf),
+            el("B", 0, 0, 9, 0, Some(1), 0, 4, 0xf),
+        ];
+        assert_eq!(mesh_output_bytes(&eight, &[], 1024, 0), MESH_OUTPUT_LIMIT);
+        assert_eq!(mesh_output_bytes(&eight, &[], 1025, 0), 4 * 8 * 1056);
+        assert!(mesh_output_bytes(&eight, &[], 1025, 0) > MESH_OUTPUT_LIMIT);
+    }
+
+    #[test]
+    fn psv_lays_out_a_pixel_shader_info_bindings_strings_elements_and_dependencies() {
+        let inputs = [
+            el("SV_Position", 0, 3, 9, 0, Some(0), 0, 4, 0xf),
+            el("TEXCOORD", 0, 0, 9, 6, Some(1), 0, 2, 0x3),
+        ];
+        let outputs = [el("SV_Target", 0, 16, 9, 0, Some(0), 0, 4, 0xf)];
+        let bindings = [
+            Binding {
+                kind: 2,
+                space: 0,
+                register: 0,
+                dxil_kind: 13,
+            },
+            Binding {
+                kind: 1,
+                space: 1,
+                register: 2,
+                dxil_kind: 14,
+            },
+        ];
+        let out = psv(&Psv {
+            stage: 0,
+            flag: true,
+            inputs: &inputs,
+            outputs: &outputs,
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &bindings,
+            threads: [0; 3],
+            wave_size: None,
+            deps: None,
+        });
+        let mut c = Cur { b: &out, at: 0 };
+        assert_eq!(c.u32(), 48);
+        let info = c.bytes(48);
+        assert_eq!(info[0], 1, "flag");
+        assert_eq!(info[1], 1, "a per-sample input (interp 6)");
+        assert_eq!(&info[16..20], &0u32.to_le_bytes(), "no wave size: min 0");
+        assert_eq!(&info[20..24], &u32::MAX.to_le_bytes(), "no wave size: max");
+        assert_eq!(info[24], 0, "stage pixel");
+        assert_eq!(info[28], 2, "inputs");
+        assert_eq!(info[29], 1, "outputs");
+        assert_eq!(info[31], 2, "input vectors (rows 0 and 1)");
+        assert_eq!(info[32], 1, "output vectors");
+        assert_eq!(&info[36..48], &[0u8; 12], "threads");
+
+        assert_eq!(c.u32(), 2, "bindings");
+        assert_eq!(c.u32(), 24, "binding stride");
+        let mut entries = Vec::new();
+        for _ in 0..2 {
+            entries.push((0..6).map(|_| c.u32()).collect::<Vec<_>>());
+        }
+        assert_eq!(entries[0], [2, 0, 0, 0, 13, 0]);
+        assert_eq!(entries[1], [1, 1, 2, 2, 14, 0]);
+
+        assert_eq!(c.u32(), 12, "strings size (SV_Target is a system value)");
+        assert_eq!(c.bytes(12), b"\0TEXCOORD\0\0\0");
+        assert_eq!(c.u32(), 1, "indices");
+        assert_eq!(c.u32(), 0);
+        assert_eq!(c.u32(), 16, "element stride");
+        let mut elements = Vec::new();
+        for _ in 0..3 {
+            let name = c.u32();
+            let index = c.u32();
+            let rest = c.bytes(8);
+            elements.push((name, index, rest.to_vec()));
+        }
+        assert_eq!(elements[0], (0, 0, vec![1, 0, 0x44, 3, 3, 0, 0, 0]));
+        assert_eq!(elements[1], (1, 0, vec![1, 1, 0x42, 0, 3, 6, 0, 0]));
+        assert_eq!(elements[2], (0, 0, vec![1, 0, 0x44, 16, 3, 0, 0, 0]));
+
+        assert_eq!(c.at, 184, "end of the elements");
+        // 6 input scalars -> rows 0..6 all-ones low 4 bits, rows 6 and 7 zero).
+        let mut words = Vec::new();
+        while c.at < out.len() {
+            words.push(c.u32());
+        }
+        assert_eq!(words, [0xf, 0xf, 0xf, 0xf, 0xf, 0xf, 0, 0]);
+
+        // With exact deps: one u128 per input scalar, low 32 bits per word, missing rows zero.
+        let deps = [0b1010u128, u128::MAX, 0];
+        let out = psv(&Psv {
+            stage: 0,
+            flag: true,
+            inputs: &inputs,
+            outputs: &outputs,
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &bindings,
+            threads: [0; 3],
+            wave_size: None,
+            deps: Some(&deps),
+        });
+        let tail = &out[184..];
+        let words: Vec<u32> = tail
+            .chunks(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        assert_eq!(words, [0xa, u32::MAX, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(out.len(), 184 + 32);
+    }
+
+    #[test]
+    fn psv_mesh_and_geometry_fields_and_missing_dependency_sections() {
+        let pos = [el("SV_Position", 0, 3, 9, 0, Some(0), 0, 4, 0xf)];
+        let prims = [el("SV_Target", 0, 16, 9, 0, Some(0), 0, 1, 0x1)];
+        let out = psv(&Psv {
+            stage: 3,
+            flag: false,
+            inputs: &pos,
+            outputs: &pos,
+            prims: &prims,
+            mesh: Some((
+                super::super::shader::Mesh {
+                    max_vertices: 32,
+                    max_primitives: 16,
+                    topology: 2,
+                },
+                128,
+            )),
+            geometry: None,
+            bindings: &[],
+            threads: [32, 1, 1],
+            wave_size: Some(32),
+            deps: None,
+        });
+        let mut c = Cur { b: &out, at: 0 };
+        assert_eq!(c.u32(), 48);
+        let info = c.bytes(48);
+        assert_eq!(&info[0..4], &128u32.to_le_bytes(), "group-shared bytes");
+        assert_eq!(info[1], 0, "no sample frequency outside pixel shaders");
+        assert_eq!(&info[12..14], &32u16.to_le_bytes(), "max vertices");
+        assert_eq!(&info[14..16], &16u16.to_le_bytes(), "max primitives");
+        assert_eq!(&info[16..20], &32u32.to_le_bytes(), "wave min");
+        assert_eq!(&info[20..24], &32u32.to_le_bytes(), "wave max");
+        assert_eq!(info[24], 3, "stage");
+        assert_eq!(info[26], 1, "primitive vectors");
+        assert_eq!(info[27], 2, "topology triangles");
+        assert_eq!(info[28], 1, "inputs");
+        assert_eq!(info[29], 1, "outputs");
+        assert_eq!(info[30], 1, "prims");
+        assert_eq!(info[31], 1, "input vectors");
+        assert_eq!(info[32], 1, "output vectors");
+        assert_eq!(&info[36..40], &32u32.to_le_bytes(), "threads x");
+        assert_eq!(&info[40..44], &1u32.to_le_bytes(), "threads y");
+        assert_eq!(&info[44..48], &1u32.to_le_bytes(), "threads z");
+        assert_eq!(c.u32(), 0, "no bindings");
+        assert_eq!(c.u32(), 4, "strings size (the empty string only, padded)");
+        assert_eq!(c.bytes(4), &[0, 0, 0, 0]);
+        assert_eq!(c.u32(), 1, "indices");
+        assert_eq!(c.u32(), 0);
+        assert_eq!(c.u32(), 16, "element stride");
+        assert_eq!(
+            c.bytes(16),
+            &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0x44, 3, 3, 0, 0, 0]
+        );
+        assert_eq!(
+            c.bytes(16),
+            &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0x44, 3, 3, 0, 0, 0]
+        );
+        assert_eq!(
+            c.bytes(16),
+            &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0x41, 16, 3, 0, 0, 0]
+        );
+        let mut words = Vec::new();
+        while c.at < out.len() {
+            words.push(c.u32());
+        }
+        assert_eq!(words, [0xf, 0xf, 0xf, 0xf]);
+        assert_eq!(c.at, out.len());
+
+        // Geometry: triangles in, triangle strips on stream 0, position written, max vertices.
+        let out = psv(&Psv {
+            stage: 2,
+            flag: true,
+            inputs: &pos,
+            outputs: &pos,
+            prims: &[],
+            mesh: None,
+            geometry: Some(64),
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+            deps: None,
+        });
+        let mut c = Cur { b: &out, at: 0 };
+        assert_eq!(c.u32(), 48);
+        let info = c.bytes(48);
+        assert_eq!(
+            &info[0..4],
+            &3u32.to_le_bytes(),
+            "input primitive triangles"
+        );
+        assert_eq!(
+            &info[4..8],
+            &5u32.to_le_bytes(),
+            "output topology triangle strips"
+        );
+        assert_eq!(&info[8..12], &1u32.to_le_bytes(), "stream mask");
+        assert_eq!(info[12], 1, "position written");
+        assert_eq!(&info[16..20], &0u32.to_le_bytes());
+        assert_eq!(&info[20..24], &u32::MAX.to_le_bytes());
+        assert_eq!(info[24], 2, "stage geometry");
+        assert_eq!(&info[26..28], &64u16.to_le_bytes(), "max vertices");
+        assert_eq!((info[28], info[29], info[30]), (1, 1, 0));
+        assert_eq!((info[31], info[32]), (1, 1));
+        assert_eq!(&info[36..48], &[0u8; 12]);
+        assert_eq!(c.u32(), 0, "no bindings");
+        assert_eq!(c.u32(), 4, "strings");
+        assert_eq!(c.bytes(4), &[0, 0, 0, 0]);
+        assert_eq!(c.u32(), 1, "indices");
+        assert_eq!(c.u32(), 0);
+        assert_eq!(c.u32(), 16, "element stride");
+        assert_eq!(
+            c.bytes(32),
+            &[
+                0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0x44, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0,
+                0x44, 3, 3, 0, 0, 0
+            ]
+        );
+        let words: Vec<u32> = out[c.at..]
+            .chunks(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        assert_eq!(words, [0xf, 0xf, 0xf, 0xf]);
+
+        // Vertex: no inputs -> no dependency section at all.
+        let out = psv(&Psv {
+            stage: 1,
+            flag: true,
+            inputs: &[],
+            outputs: &pos,
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+            deps: None,
+        });
+        assert_eq!(out.len(), 52 + 4 + 4 + 4 + 4 + 4 + 4 + 16);
+        assert_eq!(out[52], 0, "no bindings");
+        let info = &out[4..52];
+        assert_eq!(
+            (info[0], info[24], info[28], info[29], info[31], info[32]),
+            (1, 1, 0, 1, 0, 1)
+        );
+    }
+
+    #[test]
+    fn build_lays_out_a_dxbc_container_with_its_hash() {
+        let empty = build(&[]);
+        assert_eq!(empty.len(), 32);
+        assert_eq!(&empty[0..4], b"DXBC");
+        assert_eq!(&empty[4..20], &hash(&empty[20..]));
+        assert_eq!(&empty[4..20], &hash_reference(&empty[20..]));
+        assert_eq!(&empty[20..32], &[1, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0]);
+
+        let a = [0x11u8, 0x22, 0x33, 0x44];
+        let b = [1u8, 2, 3];
+        let out = build(&[(b"SFI0", &a), (b"DXIL", &b)]);
+        // 32-byte header + 2 offsets + 8+4 + 8+3.
+        assert_eq!(out.len(), 32 + 8 + 12 + 11);
+        assert_eq!(&out[0..4], b"DXBC");
+        assert_eq!(&out[4..20], &hash(&out[20..]));
+        assert_eq!(&out[4..20], &hash_reference(&out[20..]));
+        assert_eq!(rd32(&out, 20), 1, "version");
+        assert_eq!(rd32(&out, 24), out.len() as u32, "total size");
+        assert_eq!(rd32(&out, 28), 2, "part count");
+        assert_eq!(rd32(&out, 32), 40, "first part offset");
+        assert_eq!(rd32(&out, 36), 52, "second part offset");
+        assert_eq!(&out[40..44], b"SFI0");
+        assert_eq!(rd32(&out, 44), 4);
+        assert_eq!(&out[48..52], &a);
+        assert_eq!(&out[52..56], b"DXIL");
+        assert_eq!(rd32(&out, 56), 3);
+        assert_eq!(&out[60..63], &b);
+    }
 }
