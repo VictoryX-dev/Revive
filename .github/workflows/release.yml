@@ -87,7 +87,7 @@ jobs:
           "channel=$channel" >> $env:GITHUB_OUTPUT
           "sha=$sha" >> $env:GITHUB_OUTPUT
           "version=$version" >> $env:GITHUB_OUTPUT
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ steps.what.outputs.sha }}
           fetch-depth: 0
@@ -104,7 +104,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "$env:SHA is not on main" }
           $runs = gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=$($env:SHA)&status=success&event=push" --jq '.total_count'
           if ([int]$runs -lt 1) { throw "CI has not passed for $env:SHA on a push" }
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.rustup/toolchains/*-x86_64-pc-windows-msvc
@@ -122,13 +122,13 @@ jobs:
           cache-on-failure: true
           save-if: true
       - name: Cache NuGet packages (WiX MSI SDK)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.nuget/packages
           key: nuget-msi-v1-${{ runner.os }}-${{ hashFiles('packaging/msi/VictoryX.wixproj') }}
       - name: Cache pinned third-party binaries and DXC
         id: third-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}\third-party-bins
           key: third-party-v1-${{ hashFiles('packaging/third-party.txt') }}-${{ vars.FIDELITYFX_SDK_URL }}-${{ vars.AGILITY_SDK_VERSION }}-${{ vars.SDL3_VERSION }}-${{ vars.DXC_URL }}
@@ -154,7 +154,7 @@ jobs:
           }
       - name: Cache compiled replacement shaders (dxc 1.8.2502)
         id: shaders-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: runtime/target/shader-replace
           key: shader-replace-dxc-v1-${{ runner.os }}-${{ hashFiles('runtime/shaders/**') }}-${{ hashFiles('packaging/third-party.txt') }}
@@ -200,7 +200,7 @@ jobs:
           if ('${{ steps.what.outputs.version }}') { $a.Version = '${{ steps.what.outputs.version }}' }
           ./scripts/build-release.ps1 @a
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-packages
           path: |
@@ -213,7 +213,7 @@ jobs:
           retention-days: 30
       - name: Upload the summary on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-build-logs
           path: out/release/build-summary.txt
@@ -228,12 +228,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.build.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-packages
           path: out/release
@@ -276,12 +276,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.build.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-packages
           path: out/release
