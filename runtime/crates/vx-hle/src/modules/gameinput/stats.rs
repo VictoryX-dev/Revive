@@ -775,4 +775,451 @@ mod tests {
             lines[1]
         );
     }
+    fn reset() {
+        *stats() = Stats::default();
+        POLLED.store(0, Ordering::Relaxed);
+        for c in &super::super::HOST_PACKETS {
+            c.store(0, Ordering::Relaxed);
+        }
+        for c in &super::super::HOST_PACKET_STEPS {
+            c.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn debug_lines(f: impl FnOnce()) -> Vec<String> {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::DEBUG), || f());
+        std::mem::take(&mut *lines.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    #[test]
+    fn samples_median_cap_saturation_and_formats() {
+        let mut s = Samples::default();
+        assert_eq!(s.take(), (0, 0, 0));
+        assert_eq!(s.ms(), "-");
+        assert_eq!(s.plain(), "-");
+
+        s.add(1_000);
+        s.add(3_000);
+        s.add(2_000);
+        assert_eq!(s.count, 3);
+        assert_eq!(s.ms(), "2.0/3.0");
+        assert_eq!((s.count, s.worst, s.values.len()), (0, 0, 0));
+        s.add(500);
+        s.add(1_000);
+        s.add(2_000);
+        s.add(3_000);
+        s.add(4_000);
+        assert_eq!(s.take(), (5, 2_000, 4_000));
+        assert_eq!((s.count, s.worst, s.values.len()), (0, 0, 0));
+        s.add(7);
+        s.add(9);
+        s.add(8);
+        assert_eq!(s.plain(), "8/9");
+        s.add(10);
+        s.add(20);
+        s.add(30);
+        s.add(40);
+        assert_eq!(s.take(), (4, 30, 40));
+
+        // Worst is kept whole; the stored sample saturates to u32::MAX.
+        s.add(u64::MAX);
+        assert_eq!(s.take(), (1, u32::MAX as u64, u64::MAX));
+
+        s.add_duration(Duration::from_micros(1_500));
+        assert_eq!(s.ms(), "1.5/1.5");
+
+        // Past CAP samples are counted and worst-ed, not stored.
+        for v in 1..=CAP as u64 + 5 {
+            s.add(v);
+        }
+        assert_eq!(s.count, CAP as u64 + 5);
+        assert_eq!(s.values.len(), CAP);
+        let (count, median, worst) = s.take();
+        assert_eq!((count, worst), (CAP as u64 + 5, CAP as u64 + 5));
+        // values are 1..=CAP; the upper median is CAP / 2 + 1.
+        assert_eq!(median, CAP as u64 / 2 + 1);
+    }
+
+    #[test]
+    fn calls_count_per_frame_and_keep_the_most_in_one() {
+        let mut c = Calls::default();
+        c.count(Call::Current, 7);
+        c.count(Call::Current, 7);
+        c.count(Call::Next, 7);
+        assert_eq!(
+            (c.total, c.frame, c.in_frame, c.most),
+            ([2, 1, 0, 0], 7, [2, 1, 0, 0], [2, 1, 0, 0])
+        );
+        // A new frame resets the in-frame counts but keeps the most and the totals.
+        c.count(Call::Current, 8);
+        assert_eq!(
+            (c.total, c.frame, c.in_frame, c.most),
+            ([3, 1, 0, 0], 8, [1, 0, 0, 0], [2, 1, 0, 0])
+        );
+        c.count(Call::Temporal, 8);
+        c.count(Call::Temporal, 8);
+        c.count(Call::Temporal, 8);
+        assert_eq!((c.total, c.most), ([3, 1, 0, 3], [2, 1, 0, 3]));
+    }
+
+    fn axis_state(v: f32, which: usize) -> PadState {
+        let mut p = PadState::default();
+        match which {
+            0 => p.left_trigger = v,
+            1 => p.right_trigger = v,
+            2 => p.left_x = v,
+            3 => p.left_y = v,
+            4 => p.right_x = v,
+            _ => p.right_y = v,
+        }
+        p
+    }
+
+    #[test]
+    fn active_uses_a_quarter_and_same_a_thirty_milli_tolerance() {
+        let idle = PadState::default();
+        assert!(!active(&idle));
+        assert!(active(&PadState { buttons: 1, ..idle }));
+        for which in 0..6 {
+            assert!(
+                !active(&axis_state(0.25, which)),
+                "0.25 is not past a quarter"
+            );
+            assert!(active(&axis_state(0.26, which)));
+            assert!(!active(&axis_state(-0.25, which)));
+            assert!(active(&axis_state(-0.26, which)));
+        }
+        assert!(same(&idle, &idle));
+        assert!(!same(&idle, &PadState { buttons: 1, ..idle }));
+        let near = PadState {
+            left_x: 0.02,
+            ..idle
+        };
+        assert!(same(&idle, &near));
+        let off = PadState {
+            left_x: 0.03,
+            ..idle
+        };
+        assert!(!same(&idle, &off));
+        let both = PadState {
+            buttons: 4,
+            right_y: 0.9,
+            ..idle
+        };
+        let both2 = PadState {
+            buttons: 4,
+            right_y: 0.88,
+            ..idle
+        };
+        assert!(same(&both, &both2));
+    }
+
+    #[test]
+    fn changed_follows_trails_keeps_128_and_drops_the_oldest_unread() {
+        let _serial = serial();
+        reset();
+        let active = PadState {
+            buttons: 1,
+            ..Default::default()
+        };
+        let two = PadState {
+            buttons: 2,
+            ..Default::default()
+        };
+        let idle = PadState::default();
+
+        debug_lines(|| {
+            // A state reached by another device within the window records how much later.
+            changed(0, 1, 1_000, &active);
+            assert_eq!(stats().made[0], 1);
+            assert_eq!(stats().recent[0].len(), 1);
+            changed(1, 1, 5_000, &active);
+            {
+                let s = stats();
+                assert_eq!(
+                    (s.trails[1][0].count, s.trails[1][0].values.clone()),
+                    (1, vec![4_000])
+                );
+                assert_eq!(
+                    s.trails[0][1].count, 0,
+                    "device 0's state came before device 1's"
+                );
+                assert_eq!(s.followed.len(), 2);
+                let c = s.followed.back().unwrap();
+                assert_eq!(
+                    (c.device, c.sequence, c.at, c.frame, c.presents),
+                    (1, 1, 5_000, 0, 0)
+                );
+                assert!(c.picked.is_none());
+            }
+            // Exactly TRAIL_WINDOW_US later still matches; one microsecond past does not.
+            changed(0, 2, 10_005_000, &active);
+            {
+                let s = stats();
+                assert_eq!(
+                    (s.trails[0][1].count, s.trails[0][1].values.clone()),
+                    (1, vec![10_000_000])
+                );
+            }
+            changed(0, 3, 20_005_001, &active);
+            assert_eq!(stats().trails[0][1].count, 1);
+            // An idle state is made but not kept for matching.
+            let kept_before = stats().recent[0].len();
+            changed(0, 4, 20_005_002, &idle);
+            assert_eq!(stats().recent[0].len(), kept_before);
+            assert_eq!(stats().made[0], 4);
+        });
+
+        // KEPT: 130 active states on device 2 keep the last 128.
+        reset();
+        debug_lines(|| {
+            for i in 0..130u64 {
+                changed(2, i + 1, 1_000 + i, &two);
+            }
+            let s = stats();
+            assert_eq!(s.made[2], 130);
+            assert_eq!(s.recent[2].len(), KEPT);
+            assert_eq!(
+                (
+                    s.recent[2].front().unwrap().1,
+                    s.recent[2].back().unwrap().1
+                ),
+                (1_002, 1_129)
+            );
+            // UNREAD: the 129th and 130th unread changes of device 2 drop its oldest two.
+            assert_eq!(s.dropped[2], 2);
+            let unread: Vec<u64> = s
+                .followed
+                .iter()
+                .filter(|c| c.device == 2)
+                .map(|c| c.sequence)
+                .collect();
+            assert_eq!(unread.len(), UNREAD);
+            assert_eq!((unread[0], unread[unread.len() - 1]), (3, 130));
+            // Device 2's states never matched device 0 or 1 (different buttons).
+            assert_eq!((s.trails[2][0].count, s.trails[2][1].count), (0, 0));
+        });
+
+        // Another device's unread change is not dropped by device 2's overflow, and a device
+        // past the pad devices is ignored.
+        reset();
+        debug_lines(|| {
+            changed(4, 7, 5_000, &idle);
+            for i in 0..UNREAD as u64 {
+                changed(2, i + 1, 1_000 + i, &two);
+            }
+            assert_eq!(stats().dropped[2], 0);
+            changed(2, 999, 9_000, &two);
+            {
+                let s = stats();
+                assert_eq!(s.dropped[2], 1);
+                let of4: Vec<u64> = s
+                    .followed
+                    .iter()
+                    .filter(|c| c.device == 4)
+                    .map(|c| c.sequence)
+                    .collect();
+                assert_eq!(of4, vec![7]);
+                assert_eq!(s.dropped[4], 0);
+            }
+            let (made, followed) = {
+                let s = stats();
+                (s.made, s.followed.len())
+            };
+            changed(PAD_DEVICES, 1, 0, &active);
+            {
+                let s = stats();
+                assert_eq!((s.made, s.followed.len()), (made, followed));
+            }
+        });
+        reset();
+    }
+
+    #[test]
+    fn pad_reading_pickup_presents_and_report_reset() {
+        let _serial = serial();
+        reset();
+        let active = PadState {
+            buttons: 1,
+            ..Default::default()
+        };
+        let _ = now();
+        std::thread::sleep(Duration::from_millis(10));
+        let lines = debug_lines(|| {
+            polled();
+            // Two unpicked changes on device 0; a reading older than the first picks neither.
+            changed(0, 10, now().saturating_sub(5_000), &active);
+            changed(0, 12, now().saturating_sub(4_000), &active);
+            pad_reading(0, 10, now().saturating_sub(7_000), 13, false);
+            {
+                let s = stats();
+                assert_eq!((s.age.count, s.age.worst >= 7_000), (1, true));
+                assert_eq!((s.behind.count, s.behind.worst), (1, 3));
+                assert_eq!((s.since_poll.count, s.threads.len()), (0, 0));
+                assert!(s.followed.iter().all(|c| c.picked.is_none()));
+                assert_eq!((s.to_pickup.count, s.to_pickup_frames.count), (0, 0));
+            }
+            // A current reading of sequence 11 picks the change at 10 only; a wrong device or
+            // an older sequence picks nothing.
+            pad_reading(1, 11, now(), 11, true);
+            pad_reading(0, 9, now(), 12, true);
+            assert!(stats().followed.iter().all(|c| c.picked.is_none()));
+            pad_reading(0, 11, now().saturating_sub(1_000), 13, true);
+            {
+                let s = stats();
+                assert_eq!(
+                    s.since_poll.count, 3,
+                    "every current reading adds since_poll"
+                );
+                assert_eq!(s.threads.len(), 1, "one thread, counted once");
+                assert!(s.followed[0].picked.is_some());
+                assert!(s.followed[1].picked.is_none());
+                assert_eq!((s.to_pickup.count, s.to_pickup_frames.count), (1, 1));
+                assert!(s.to_pickup.worst >= 5_000, "{:?}", s.to_pickup.worst);
+                let picked = s.followed[0].picked.unwrap();
+                assert_eq!(picked.2, 0);
+            }
+            // The next current reading of 12 picks the second change; the first present then
+            // counts the first pickup and a later present counts the second and retires it.
+            pad_reading(0, 12, now(), 13, true);
+            assert_eq!(stats().to_pickup.count, 2);
+            presented();
+            {
+                let s = stats();
+                assert_eq!((s.to_present.count, s.to_present_frames.count), (2, 2));
+                assert_eq!(s.to_present.worst >= 4_000, true);
+                assert_eq!((s.pickup_to_first.count, s.pickup_to_second.count), (2, 0));
+                assert_eq!(s.to_present.count, 2, "both changes' first present timed");
+                assert_eq!(s.followed.len(), 2, "picked once, not yet retired");
+                assert_eq!((s.followed[0].presents, s.followed[1].presents), (1, 1));
+            }
+            presented();
+            {
+                let s = stats();
+                assert_eq!((s.pickup_to_first.count, s.pickup_to_second.count), (2, 2));
+                assert!(
+                    s.followed.is_empty(),
+                    "both changes read and seen by two presents"
+                );
+                assert_eq!(s.to_present.count, 2, "only the first present is timed");
+            }
+            // An unread change stays followed across presents and is reported as unread.
+            changed(2, 1, 0, &PadState::default());
+            presented();
+            presented();
+            presented();
+            {
+                let s = stats();
+                assert_eq!((s.followed.len(), s.followed[0].presents), (1, 3));
+            }
+
+            // The report: calls, failures (a device past the last names no device), poll thread
+            // and rumble figures, host packets, the trail and the unread change.
+            call(Call::Current, Some(0));
+            call(Call::Next, Some(99));
+            failed(Some(0), true);
+            failed(None, false);
+            timestamp();
+            poll_begins();
+            poll_begins();
+            poll_host(Duration::from_micros(1_500), Duration::from_micros(2_500));
+            get_state(Duration::from_micros(1_000), true);
+            get_state(Duration::from_micros(2_000), false);
+            set_state(Duration::from_micros(3_000));
+            rumble(Duration::from_micros(4_000));
+            host_packet(1, 3);
+            changed(0, 20, 1_000, &active);
+            changed(1, 1, 4_000, &active);
+            report();
+            {
+                let s = stats();
+                assert_eq!(s.calls[0].total, [0; CALLS]);
+                assert_eq!((s.calls[0].not_found, s.calls[0].too_old), (0, 0));
+                assert_eq!(s.calls[DEVICES].total, [0; CALLS]);
+                assert_eq!(
+                    (s.calls[DEVICES].not_found, s.calls[DEVICES].too_old),
+                    (0, 0)
+                );
+                assert_eq!((s.timestamps, s.rumbles, s.threads.len()), (0, 0, 0));
+                assert_eq!((s.age.count, s.behind.count, s.since_poll.count), (0, 0, 0));
+                assert_eq!(
+                    (s.interval.count, s.poll_wait.count, s.keys.count),
+                    (0, 0, 0)
+                );
+                assert_eq!(
+                    (
+                        s.get_state.count,
+                        s.get_state_empty.count,
+                        s.set_state.count
+                    ),
+                    (0, 0, 0)
+                );
+                assert_eq!(
+                    (s.rumble_wait.count, s.made, s.dropped),
+                    (0, [0; PAD_DEVICES], [0; PAD_DEVICES])
+                );
+                assert_eq!(
+                    (
+                        s.to_pickup.count,
+                        s.to_present.count,
+                        s.pickup_to_first.count
+                    ),
+                    (0, 0, 0)
+                );
+                assert_eq!(
+                    (s.to_pickup_frames.count, s.to_present_frames.count),
+                    (0, 0)
+                );
+                assert_eq!(s.trails[1][0].count, 0);
+                assert_eq!(s.last_frame, 0);
+                assert_eq!(s.followed.len(), 3, "three unread changes stay followed");
+            }
+            // A second report has nothing to say: none for calls, changes and trails.
+            report();
+        });
+        let first = lines
+            .iter()
+            .find(|l| l.starts_with("host pads since the last line: "))
+            .unwrap();
+        assert!(
+            first.contains("packet number changes per slot [0, 1,"),
+            "{first}"
+        );
+        assert!(first.contains("its rise per slot [0, 3,"), "{first}");
+        let input: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.starts_with("input over "))
+            .collect();
+        assert_eq!(input.len(), 2, "{lines:#?}");
+        let l = input[0];
+        assert!(l.starts_with("input over 1 frames: reading calls; device 0: current 1.00/frame (most 1), not found 0, reference too old 1"), "{l}");
+        assert!(
+            l.contains(
+                "; none named: next 1.00/frame (most 1), not found 1, reference too old 0; "
+            ),
+            "{l}"
+        );
+        assert!(l.contains("GetCurrentTimestamp 1; "), "{l}");
+        assert!(
+            l.contains("(median/worst; current readings from 1 threads)"),
+            "{l}"
+        );
+        assert!(
+            l.contains("its wait for the host lock 1.5/1.5 ms, keyboard query 2.5/2.5 ms"),
+            "{l}"
+        );
+        assert!(l.contains("XInputGetState 1.0/1.0 ms on a pad, 2.0/2.0 on an empty slot on a thread of its own (1 calls)"), "{l}");
+        assert!(l.contains("rumble: 1.00 calls/frame, XInputSetState 3.0/3.0 ms on the rumble thread, the call itself 4.0/4.0 ms"), "{l}");
+        assert!(l.contains("pad changes by device: device 0 3 (1 not read by the title yet, 0 no longer followed), device 1 1 (1 not read by the title yet, 0 no longer followed), device 2 1 (1 not read by the title yet, 0 no longer followed)"), "{l}");
+        assert!(l.contains("the same active state reached by another pad later: device 1 after device 0 3.0/3.0 ms (1); "), "{l}");
+        assert!(
+            l.contains("from a change: to the title's first read "),
+            "{l}"
+        );
+        let l = input[1];
+        assert!(l.contains("reading calls: none; "), "{l}");
+        assert!(l.contains("pad changes by device: none; the same active state reached by another pad later: none; "), "{l}");
+        reset();
+    }
 }
