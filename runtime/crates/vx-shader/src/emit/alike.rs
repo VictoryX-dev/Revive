@@ -820,3 +820,459 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod alike_more_tests {
+    use super::*;
+    use crate::ir::{NONE, inst_of};
+
+    const VCC: u32 = 106;
+    const EXEC_LO: u32 = 126;
+    const S_AND_B64: u32 = 0x0f;
+    const S_OR_B64: u32 = 0x11;
+    const S_MOV_B32: u32 = 0x03;
+    const V_MOV_B32: u32 = 0x01;
+    const V_READFIRSTLANE_B32: u32 = 0x02;
+    const V_CMP_EQ_U32: u32 = 0xc2;
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
+        0xBE80_0000 | sdst << 16 | op << 8 | ssrc0
+    }
+    const fn sop2(op: u32, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0x8000_0000 | op << 23 | sdst << 16 | ssrc1 << 8 | ssrc0
+    }
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | vdst << 17 | op << 9 | src0
+    }
+    const fn vopc(op: u32, src0: u32, vsrc1: u32) -> u32 {
+        0x7C00_0000 | op << 17 | vsrc1 << 9 | src0
+    }
+    const fn vop3(op: u32, vdst: u32, src0: u32, src1: u32) -> [u32; 2] {
+        [
+            0x35 << 26 | (op & 0x3FF) << 16 | vdst,
+            (src1 & 0x1FF) << 9 | (src0 & 0x1FF),
+        ]
+    }
+    const fn int(n: u32) -> u32 {
+        128 + n
+    }
+    const fn v(n: u32) -> u32 {
+        256 + n
+    }
+
+    fn words_bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn inst(words: &[u32]) -> Inst {
+        let mut ended = words.to_vec();
+        ended.push(S_ENDPGM);
+        let code = words_bytes(&ended);
+        let decoded =
+            crate::gfx10::decode(&code).unwrap_or_else(|e| panic!("decode {words:#x?}: {e:?}"));
+        assert_eq!(decoded.len(), 2, "one instruction and s_endpgm");
+        inst_of(decoded.into_iter().next().unwrap(), true, 8)
+            .unwrap_or_else(|e| panic!("inst_of {words:#x?}: {e:?}"))
+            .unwrap_or_else(|| panic!("dropped by the IR: {words:#x?}"))
+    }
+
+    fn skeleton() -> (Program, Structured) {
+        let p = crate::ir::build(
+            &words_bytes(&[sop1(S_MOV_B32, 4, int(0)), S_ENDPGM]),
+            true,
+            8,
+        )
+        .unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        assert!(!st.guards[0].is_empty());
+        (p, st)
+    }
+
+    fn alike(same_none: bool, all: bool) -> Alike {
+        let mut same = HashSet::default();
+        if same_none {
+            same.insert(NONE);
+        }
+        Alike {
+            same,
+            def: HashMap::default(),
+            loops: vec![],
+            inside: vec![vec![]],
+            left_together: vec![],
+            together: vec![all],
+            regions: vec![],
+            all: vec![all],
+            own: vec![],
+        }
+    }
+
+    fn judged(p: &Program, st: &Structured, a: &Alike, i: &Inst, own: &[Value]) -> (bool, bool) {
+        rule(p, st, a, 0, 0, i, own, &|_: &Alike, _: Bool, _: usize| {
+            false
+        })
+    }
+
+    /// `holds` needs both `same` and one round of every loop around the value's
+    /// writer: a block inside the loop reads the value only once per round whatever
+    /// the exit; a block after the loop does only when the wave leaves together;
+    /// nested loops are checked one by one; an input (no def) is in one round.
+    #[test]
+    fn holds_requires_same_and_one_round_of_every_loop_around_the_writer() {
+        let (v_in, v_loop, v_inner) = (Value(0), Value(1), Value(2));
+        let outer = Loop {
+            header: 0,
+            blocks: vec![true, true, true, false, false],
+            exits: vec![1],
+        };
+        let inner = Loop {
+            header: 0,
+            blocks: vec![true, true, false, false, false],
+            exits: vec![1],
+        };
+        let mut same = HashSet::default();
+        same.extend([v_in, v_loop, v_inner]);
+        let mut def = HashMap::default();
+        def.insert(v_loop, 2);
+        def.insert(v_inner, 1);
+        let mut a = Alike {
+            same,
+            def,
+            loops: vec![outer, inner],
+            inside: vec![vec![], vec![0, 1], vec![0], vec![0], vec![]],
+            left_together: vec![true, true],
+            together: vec![true; 5],
+            regions: vec![],
+            all: vec![true; 5],
+            own: vec![],
+        };
+        assert!(a.holds(v_in, 4), "an input is alike everywhere");
+        assert!(a.holds(v_loop, 2), "inside the loop");
+        assert!(a.holds(v_loop, 1));
+        assert!(a.holds(v_loop, 3), "after the loop, left together");
+        assert!(a.holds(v_loop, 4));
+
+        a.left_together[0] = false;
+        assert!(
+            !a.holds(v_loop, 3),
+            "the lanes may leave the loop in different rounds"
+        );
+        assert!(!a.holds(v_loop, 4));
+        assert!(a.holds(v_loop, 2), "still inside the loop");
+
+        a.left_together[0] = true;
+        a.left_together[1] = false;
+        assert!(a.holds(v_inner, 1), "inside both loops");
+        assert!(
+            !a.holds(v_inner, 2),
+            "outside the inner loop, inside the outer one"
+        );
+        assert!(!a.holds(v_inner, 3));
+        assert!(!a.holds(v_inner, 4));
+        a.left_together[1] = true;
+        assert!(a.holds(v_inner, 2));
+        assert!(a.holds(v_inner, 3), "outside both, both left together");
+        assert!(a.holds(v_inner, 4));
+
+        a.same.remove(&v_in);
+        assert!(!a.holds(v_in, 4), "not same is never alike");
+        a.same.remove(&v_loop);
+        assert!(!a.holds(v_loop, 2));
+    }
+
+    #[test]
+    fn alike_nowhere_names_lane_ops_dpp_sdwa_exec_and_memory_kinds() {
+        let image = |op: u32, vdata: u32, vaddr: u32| {
+            [
+                0x3C << 26 | op << 18 | 1 << 8 | 1 << 3,
+                3 << 21 | 4 << 16 | vdata << 8 | vaddr,
+            ]
+        };
+        let cases: Vec<(Vec<u32>, &str, bool)> = vec![
+            (vec![vop1(V_MOV_B32, 2, v(0))], "v_mov_b32", false),
+            (
+                vec![vop1(V_READFIRSTLANE_B32, 5, v(0))],
+                "v_readfirstlane_b32",
+                false,
+            ),
+            (
+                vop3(0x360, 5, v(0), int(1)).to_vec(),
+                "v_readlane_b32",
+                false,
+            ),
+            (
+                vop3(0x361, 5, v(0), int(1)).to_vec(),
+                "v_writelane_b32",
+                true,
+            ),
+            (
+                vop3(0x365, 1, int(0), v(0)).to_vec(),
+                "v_mbcnt_lo_u32_b32",
+                true,
+            ),
+            (vec![vopc(0xd4, int(0), 0)], "v_cmpx_gt_u32", true),
+            (vec![vopc(0xc4, int(0), 0)], "v_cmp_gt_u32", false),
+            (vec![vop1(V_MOV_B32, 2, EXEC_LO)], "v_mov_b32", true),
+            (
+                vec![vop1(V_MOV_B32, 2, 0xFA), 0xFF01_1103],
+                "v_mov_b32",
+                true,
+            ),
+            (
+                vec![vop1(V_MOV_B32, 2, 0xF9), 0x0000_0001],
+                "v_mov_b32",
+                true,
+            ),
+            (
+                vec![0x38 << 26 | 0x00c << 18, 1 << 16 | 1 << 8],
+                "buffer_load_dword",
+                false,
+            ),
+            (
+                vec![0x38 << 26 | 0x003 << 18, 1 << 16 | 1 << 8],
+                "buffer_load_format_xyzw",
+                false,
+            ),
+            (
+                vec![0x38 << 26 | 0x01c << 18, 0x80 << 24 | 1 << 16 | 1 << 8],
+                "buffer_store_dword",
+                true,
+            ),
+            (
+                vec![0x3A << 26 | 0x03 << 16, 0x0400_0000],
+                "tbuffer_load_format_xyzw",
+                true,
+            ),
+            (image(0x000, 1, 0).to_vec(), "image_load", false),
+            (image(0x020, 1, 0).to_vec(), "image_sample", false),
+            (image(0x047, 1, 0).to_vec(), "image_gather4_lz", false),
+            (image(0x008, 1, 0).to_vec(), "image_store", true),
+            (image(0x011, 1, 0).to_vec(), "image_atomic_add", true),
+            (
+                vec![0x3D << 26 | 0x02 << 18 | 4 << 6 | 2, 125 << 25],
+                "s_load_dwordx4",
+                false,
+            ),
+            (vec![sop1(S_MOV_B32, 4, int(0))], "s_mov_b32", false),
+        ];
+        for (words, name, expected) in cases {
+            let i = inst(&words);
+            assert_eq!(i.name(), name, "{words:#x?}");
+            assert_eq!(alike_nowhere(&i), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn rule_valu_sources_guards_first_lane_and_compare_lane_bits() {
+        let (p, st) = skeleton();
+        let same = alike(true, true);
+        let none = alike(false, true);
+        let all_off = alike(true, false);
+        let outer_off = alike(false, false);
+
+        let mov = inst(&[vop1(V_MOV_B32, 1, v(0))]);
+        assert_eq!(judged(&p, &st, &same, &mov, &[]), (true, true));
+        assert_eq!(judged(&p, &st, &none, &mov, &[]), (false, false));
+        assert_eq!(
+            judged(&p, &st, &all_off, &mov, &[]),
+            (true, true),
+            "all does not matter here"
+        );
+
+        let exec_src = inst(&[vop1(V_MOV_B32, 2, EXEC_LO)]);
+        assert_eq!(judged(&p, &st, &same, &exec_src, &[]), (false, false));
+        let dpp = inst(&[vop1(V_MOV_B32, 2, 0xFA), 0xFF01_1103]);
+        assert_eq!(judged(&p, &st, &same, &dpp, &[]), (false, false));
+        let sdwa = inst(&[vop1(V_MOV_B32, 2, 0xF9), 0x0000_0001]);
+        assert_eq!(judged(&p, &st, &same, &sdwa, &[]), (false, false));
+
+        let first = inst(&[vop1(V_READFIRSTLANE_B32, 5, v(0))]);
+        assert_eq!(first.name(), "v_readfirstlane_b32");
+        assert_eq!(judged(&p, &st, &same, &first, &[]), (true, false));
+        assert_eq!(
+            judged(&p, &st, &none, &first, &[]),
+            (true, false),
+            "halves exchange where both stand"
+        );
+        assert_eq!(judged(&p, &st, &outer_off, &first, &[]), (false, false));
+        assert_eq!(
+            judged(&p, &st, &same, &first, &[NONE]),
+            (false, false),
+            "own read"
+        );
+
+        let readlane = inst(&vop3(0x360, 5, v(0), int(1)));
+        assert_eq!(readlane.name(), "v_readlane_b32");
+        assert_eq!(
+            judged(&p, &st, &none, &readlane, &[]),
+            (true, false),
+            "all, whatever it reads"
+        );
+        assert_eq!(judged(&p, &st, &outer_off, &readlane, &[]), (false, false));
+
+        let cmp = inst(&[vopc(V_CMP_EQ_U32, v(0), 0)]);
+        assert_eq!(cmp.name(), "v_cmp_eq_u32");
+        assert_eq!(judged(&p, &st, &same, &cmp, &[]), (true, true));
+        assert_eq!(judged(&p, &st, &none, &cmp, &[]), (false, false));
+        assert_eq!(judged(&p, &st, &all_off, &cmp, &[]), (true, true));
+    }
+
+    #[test]
+    fn rule_guards_select_on_the_branch_condition_and_vec_loads_need_operands() {
+        let (p, mut st) = skeleton();
+        let same = alike(true, true);
+        let mov = inst(&[vop1(V_MOV_B32, 1, v(0))]);
+        let load = inst(&[0x38 << 26 | 0x00c << 18, 1 << 16 | 1 << 8]);
+        assert_eq!(load.name(), "buffer_load_dword");
+        let sample = inst(&[
+            0x3C << 26 | 0x20 << 18 | 1 << 8 | 1 << 3,
+            3 << 21 | 4 << 16 | 1 << 8,
+        ]);
+        assert_eq!(sample.name(), "image_sample");
+        let store = inst(&[
+            0x3C << 26 | 0x08 << 18 | 1 << 8 | 1 << 3,
+            3 << 21 | 4 << 16 | 1 << 8,
+        ]);
+        assert_eq!(store.name(), "image_store");
+
+        st.guards[0][0] = Some(Bool::TRUE);
+        let guard_false = |_: &Alike, _: Bool, _: usize| false;
+        let guard_true = |_: &Alike, _: Bool, _: usize| true;
+        assert_eq!(
+            rule(&p, &st, &same, 0, 0, &mov, &[], &guard_false),
+            (false, true),
+            "the guard gates numbers, not lane bits"
+        );
+        assert_eq!(
+            rule(&p, &st, &same, 0, 0, &mov, &[], &guard_true),
+            (true, true)
+        );
+        assert_eq!(
+            rule(&p, &st, &same, 0, 0, &load, &[], &guard_false),
+            (false, false)
+        );
+        assert_eq!(
+            rule(&p, &st, &same, 0, 0, &load, &[], &guard_true),
+            (true, false)
+        );
+        assert_eq!(
+            rule(&p, &st, &same, 0, 0, &sample, &[], &guard_false),
+            (false, false)
+        );
+        assert_eq!(
+            rule(&p, &st, &same, 0, 0, &sample, &[], &guard_true),
+            (true, false)
+        );
+
+        st.guards[0][0] = None;
+        let none = alike(false, true);
+        assert_eq!(judged(&p, &st, &same, &load, &[]), (true, false));
+        assert_eq!(
+            judged(&p, &st, &none, &load, &[]),
+            (false, false),
+            "the address and table are operands"
+        );
+        assert_eq!(judged(&p, &st, &same, &sample, &[]), (true, false));
+        assert_eq!(judged(&p, &st, &none, &sample, &[]), (false, false));
+        assert_eq!(
+            judged(&p, &st, &same, &store, &[]),
+            (false, false),
+            "a store is alike nowhere"
+        );
+        let store_buf = inst(&[0x38 << 26 | 0x01c << 18, 0x80 << 24 | 1 << 16 | 1 << 8]);
+        assert_eq!(judged(&p, &st, &same, &store_buf, &[]), (false, false));
+    }
+
+    #[test]
+    fn rule_scalar_ops_masks_and_smem_follow_reads_and_all() {
+        let (p, st) = skeleton();
+        let same = alike(true, true);
+        let none = alike(false, true);
+        let all_off = alike(true, false);
+
+        let mov = inst(&[sop1(S_MOV_B32, 4, 0)]);
+        assert_eq!(mov.name(), "s_mov_b32");
+        assert_eq!(judged(&p, &st, &same, &mov, &[]), (true, false));
+        assert_eq!(judged(&p, &st, &none, &mov, &[]), (false, false));
+
+        let and_mask = inst(&[sop2(S_AND_B64, 4, VCC, EXEC_LO)]);
+        assert_eq!(and_mask.name(), "s_and_b64");
+
+        let exec_write = inst(&[sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0)]);
+        assert_eq!(exec_write.name(), "s_or_b64");
+        assert_eq!(
+            judged(&p, &st, &same, &exec_write, &[]),
+            (true, false),
+            "mask operation: all"
+        );
+        assert_eq!(judged(&p, &st, &all_off, &exec_write, &[]), (false, false));
+        assert_eq!(
+            judged(&p, &st, &none, &exec_write, &[]),
+            (true, false),
+            "all is true here"
+        );
+
+        let load = inst(&[0x3D << 26 | 0x02 << 18 | 4 << 6 | 2, 125 << 25]);
+        assert_eq!(load.name(), "s_load_dwordx4");
+        assert_eq!(judged(&p, &st, &same, &load, &[]), (true, false));
+        assert_eq!(judged(&p, &st, &none, &load, &[]), (false, false));
+
+        let others = inst(&[0xBF80_0000 | 0x04 << 16]);
+        assert_eq!(others.name(), "s_cbranch_scc0");
+        assert_eq!(judged(&p, &st, &same, &others, &[]), (false, false));
+    }
+
+    #[test]
+    fn branches_around_skips_regions_without_a_needed_block_or_left_together() {
+        let words = [
+            vopc(0xc4, int(0), 0),
+            sop1(0x24, 0, VCC),
+            0xBF80_0000 | 0x08 << 16 | 1,
+            vop1(V_MOV_B32, 1, int(1)),
+            S_ENDPGM,
+        ];
+        let p = crate::ir::build(&words_bytes(&words), true, 8).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let n = p.blocks.len();
+        let mut a = Alike {
+            same: HashSet::default(),
+            def: HashMap::default(),
+            loops: vec![],
+            inside: (0..n).map(|_| vec![]).collect(),
+            left_together: vec![],
+            together: vec![false; n],
+            regions: vec![
+                (0, (0..n).map(|b| b == 0).collect()),
+                (1, (0..n).map(|b| b == 1).collect()),
+            ],
+            all: vec![false; n],
+            own: vec![],
+        };
+        assert_eq!(
+            a.branches_around(&p, &st, &[]),
+            Some(vec![]),
+            "nothing needed"
+        );
+        assert_eq!(
+            a.branches_around(&p, &st, &[n - 1]),
+            Some(vec![]),
+            "no region holds it"
+        );
+        a.together[0] = true;
+        let mut wave = vec![None; n];
+        wave[0] = Some(true);
+        wave[1] = Some(true);
+        let mut st2 = st;
+        st2.wave_any = wave;
+        assert_eq!(
+            a.branches_around(&p, &st2, &[0]),
+            Some(vec![]),
+            "a region together is skipped"
+        );
+        assert_eq!(
+            a.branches_around(&p, &st2, &[1]),
+            Some(vec![1]),
+            "a wide branch whose region holds the block"
+        );
+    }
+}
