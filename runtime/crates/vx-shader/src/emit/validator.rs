@@ -460,4 +460,218 @@ mod tests {
         };
         assert_eq!(run(case, drops).unwrap_err(), "bad shader");
     }
+
+    #[derive(Default)]
+    struct Seen {
+        blob_this: usize,
+        flags: u32,
+        ptr: usize,
+        len: usize,
+        qi_unknown: Hresult,
+        qi_blob: Hresult,
+        qi_bad: Hresult,
+        qi_unknown_out: usize,
+        qi_blob_out: usize,
+        qi_bad_out: usize,
+        add_ref: u32,
+        release: u32,
+        this_non_null: bool,
+    }
+
+    thread_local! {
+        static SEEN: RefCell<Seen> = RefCell::new(Seen::default());
+    }
+
+    unsafe extern "system" fn validate_inspect(
+        this: Object,
+        blob: *mut Blob,
+        flags: u32,
+        out: *mut Object,
+    ) -> Hresult {
+        // SAFETY: `blob` is the stack `Blob` `Validator::validate` built.
+        let vt = unsafe { &*(*blob).vtable };
+        let bad = [0xAAu8; 16];
+        let mut a: *mut c_void = std::ptr::null_mut();
+        let mut b: *mut c_void = std::ptr::null_mut();
+        let mut c: *mut c_void = std::ptr::null_mut();
+        // SAFETY: our own blob vtable, with valid out slots.
+        let (qi_unknown, qi_blob, qi_bad) = unsafe {
+            (
+                (vt.qi)(blob, &IUNKNOWN, &mut a),
+                (vt.qi)(blob, &IDXC_BLOB, &mut b),
+                (vt.qi)(blob, &bad, &mut c),
+            )
+        };
+        // SAFETY: as above.
+        let (add_ref, release, ptr, len) = unsafe {
+            (
+                (vt.add_ref)(blob),
+                (vt.release)(blob),
+                (vt.ptr)(blob),
+                (vt.len)(blob),
+            )
+        };
+        SEEN.with_borrow_mut(|s| {
+            *s = Seen {
+                blob_this: blob as usize,
+                flags,
+                ptr: ptr as usize,
+                len,
+                qi_unknown,
+                qi_blob,
+                qi_bad,
+                qi_unknown_out: a as usize,
+                qi_blob_out: b as usize,
+                qi_bad_out: c as usize,
+                add_ref,
+                release,
+                this_non_null: !this.is_null(),
+            };
+        });
+        let methods = [
+            get_status as *const () as usize,
+            0,
+            get_errors as *const () as usize,
+        ];
+        // SAFETY: the caller supplies the operation result output slot.
+        unsafe { *out = object("result", methods) };
+        0
+    }
+
+    unsafe extern "system" fn create_inspect(
+        _: *const Guid,
+        _: *const Guid,
+        out: *mut *mut c_void,
+    ) -> Hresult {
+        // SAFETY: the caller supplies the validator output slot.
+        unsafe {
+            *out = object("validator", [validate_inspect as *const () as usize, 0, 0]).cast()
+        };
+        CASE.with_borrow(|case| case.create)
+    }
+
+    unsafe extern "system" fn create_null_out(
+        _: *const Guid,
+        _: *const Guid,
+        _: *mut *mut c_void,
+    ) -> Hresult {
+        0
+    }
+
+    #[test]
+    fn blob_vtable_answers_queries_and_describes_the_container() {
+        CASE.set(Case::default());
+        let mut container = *b"DXBC-test";
+        let ptr = container.as_mut_ptr();
+        let len = container.len();
+        // SAFETY: our test vtables implement the slots used by Validator.
+        let result = unsafe { Validator::create(module(), Some(create_inspect)) }
+            .and_then(|mut validator| validator.validate(&mut container));
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(container, *b"DXBC-test");
+        CASE.with_borrow(|case| assert_eq!(case.released, ["result", "validator", "module"]));
+        SEEN.with_borrow(|s| {
+            assert_eq!(s.flags, IN_PLACE_EDIT);
+            assert!(s.this_non_null);
+            assert_eq!((s.ptr, s.len), (ptr as usize, len));
+            // IUnknown and IDxcBlob answer with the blob itself; anything else is refused.
+            assert_eq!((s.qi_unknown, s.qi_unknown_out), (0, s.blob_this));
+            assert_eq!((s.qi_blob, s.qi_blob_out), (0, s.blob_this));
+            assert_eq!(s.qi_bad, 0x8000_4002_u32 as i32);
+            assert_eq!(s.qi_bad_out, 0);
+            // The blob is borrowed for the call: refcount stays 1.
+            assert_eq!((s.add_ref, s.release), (1, 1));
+        });
+    }
+
+    #[test]
+    fn create_with_a_null_output_is_an_error() {
+        CASE.set(Case::default());
+        // SAFETY: the fake create writes no object and returns S_OK.
+        let err = unsafe { Validator::create(module(), Some(create_null_out)) }
+            .err()
+            .unwrap();
+        assert_eq!(err, "DxcCreateInstance(validator) failed: 0x0");
+        CASE.with_borrow(|case| assert_eq!(case.released, ["module"]));
+    }
+
+    #[test]
+    fn diagnostics_that_are_blank_fall_back_and_invalid_utf8_is_lossy() {
+        let drops = &["blob", "result", "validator", "module"];
+        let fallback = run(
+            Case {
+                status: -1,
+                ..Case::default()
+            },
+            drops,
+        )
+        .unwrap_err();
+        assert_eq!(fallback, "rejected (0xffffffff)");
+        let blank = b"  \0\0";
+        let case = Case {
+            status: -1,
+            data: blank.as_ptr(),
+            len: blank.len(),
+            ..Case::default()
+        };
+        assert_eq!(run(case, drops).unwrap_err(), fallback);
+        let bad = b"\xff\xfe bad";
+        let case = Case {
+            status: -1,
+            data: bad.as_ptr(),
+            len: bad.len(),
+            ..Case::default()
+        };
+        assert_eq!(run(case, drops).unwrap_err(), "\u{FFFD}\u{FFFD} bad");
+    }
+
+    #[test]
+    fn load_reports_missing_and_exportless_libraries() {
+        let missing = std::path::Path::new("Z:\\revive-no-such-dir\\dxil.dll");
+        let err = Validator::load(Some(missing)).err().unwrap();
+        assert!(err.starts_with("cannot load "), "{err}");
+        assert!(err.contains("dxil.dll"), "{err}");
+
+        // A file that exists but is not a loadable image fails the same way.
+        let dir = std::env::temp_dir().join(format!("vx-validator-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = dir.join("dxil.dll");
+        std::fs::write(&text, b"not a dll").unwrap();
+        let err = Validator::load(Some(&text)).err().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.starts_with("cannot load "), "{err}");
+
+        // A real DLL without the DxcCreateInstance export is named as lacking it.
+        let err = Validator::load(Some(std::path::Path::new(
+            r"C:\Windows\System32\version.dll",
+        )))
+        .err()
+        .unwrap();
+        assert_eq!(err, "dxil.dll lacks DxcCreateInstance");
+    }
+
+    #[test]
+    fn default_path_reads_the_env_then_the_windows_sdk() {
+        let saved = std::env::var_os("VICTORYX_DXIL");
+        // SAFETY: no other test in this binary reads this variable.
+        unsafe { std::env::set_var("VICTORYX_DXIL", r"C:\x\dxil.dll") };
+        assert_eq!(
+            Validator::default_path(),
+            Some(PathBuf::from(r"C:\x\dxil.dll"))
+        );
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("VICTORYX_DXIL") };
+        // Without the variable: the newest SDK's x64\dxil.dll if a Windows SDK is installed.
+        if let Some(p) = Validator::default_path() {
+            assert_eq!(p.file_name().unwrap(), "dxil.dll");
+            assert!(p.parent().unwrap().ends_with("x64"), "{}", p.display());
+            assert!(p.exists(), "{}", p.display());
+        }
+        match saved {
+            // SAFETY: as above.
+            Some(v) => unsafe { std::env::set_var("VICTORYX_DXIL", v) },
+            // SAFETY: as above.
+            None => unsafe { std::env::remove_var("VICTORYX_DXIL") },
+        }
+    }
 }
