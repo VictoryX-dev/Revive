@@ -730,3 +730,244 @@ mod tests {
         assert_eq!(s.m.blocks.len(), before, "derivative opcodes 83..=86 must never move into a gate");
     }
 }
+
+#[cfg(test)]
+mod guarded_extra_tests {
+    use super::super::super::{Cast, Rmw, Ty, pred};
+    use super::*;
+
+    fn start() -> (Module, usize, Ty, V, V) {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        (m, b, i32t, k0, k1)
+    }
+
+    fn inst_id(v: V) -> u32 {
+        match v {
+            V::Inst(i) => i,
+            other => panic!("expected an instruction, got {other:?}"),
+        }
+    }
+
+    fn call_id(m: &mut Module, b: usize, name: &str, attr: Option<Attr>, args: &[V]) -> u32 {
+        let i32t = m.int(32);
+        let sig = m.func_ty(i32t, vec![i32t; args.len()]);
+        m.ptr(sig);
+        let f = m.function(name, sig, attr, false);
+        inst_id(m.call(b, f, args.to_vec()))
+    }
+
+    #[test]
+    fn safe_speculative_op_prices_alu_and_read_only_calls() {
+        let (mut m, b, i32t, k0, k1) = start();
+        let one = Some((1, false, false));
+        let two = Some((2, false, false));
+        let mut cases: Vec<(u32, Option<(u32, bool, bool)>, &str)> = Vec::new();
+
+        let add = inst_id(m.bin(b, Bin::Add, k0, k1));
+        cases.push((add, one, "add"));
+        let mul = inst_id(m.bin(b, Bin::Mul, k0, k1));
+        cases.push((mul, one, "mul"));
+        for (op, what) in [
+            (Bin::SDiv, "sdiv"),
+            (Bin::UDiv, "udiv"),
+            (Bin::URem, "urem"),
+        ] {
+            let v = inst_id(m.bin(b, op, k0, k1));
+            cases.push((v, two, what));
+        }
+        let z = inst_id(m.cast(b, Cast::ZExt, k0, i32t));
+        cases.push((z, one, "cast"));
+        let c = inst_id(m.cmp(b, pred::EQ, k0, k1));
+        cases.push((c, one, "cmp"));
+        let sel = inst_id(m.select(b, k1, k0, k1));
+        cases.push((sel, one, "select"));
+        let arr_ty = m.array(2, i32t);
+        let arr = m.aggregate(arr_ty, &[k0, k1]);
+        let ex = inst_id(m.extract(b, arr, 0));
+        cases.push((ex, one, "extract"));
+
+        let texture_reads = [
+            "dx.op.textureLoad.i32",
+            "dx.op.sampleLevel.i32",
+            "dx.op.sampleCmpLevelZero.i32",
+            "dx.op.textureGather.i32",
+            "dx.op.textureGatherCmp.i32",
+        ];
+        for name in texture_reads {
+            let id = call_id(&mut m, b, name, Some(Attr::ReadOnly), &[k0]);
+            cases.push((id, Some((10, true, true)), name));
+        }
+        for name in ["dx.op.rawBufferLoad.i32", "dx.op.bufferLoad.i32"] {
+            let id = call_id(&mut m, b, name, Some(Attr::ReadOnly), &[k0]);
+            cases.push((id, Some((4, false, true)), name));
+        }
+        for name in ["dx.op.cbufferLoadLegacy.i32", "dx.op.cbufferLoad.i32"] {
+            let id = call_id(&mut m, b, name, Some(Attr::ReadNone), &[k0]);
+            cases.push((id, Some((2, false, true)), name));
+        }
+        let cheap_calls = [
+            "dx.op.createHandleFromBinding",
+            "dx.op.createHandleFromHeap",
+            "dx.op.annotateHandle",
+            "dx.op.getDimensions",
+            "dx.op.binary.f32",
+            "dx.op.unary.i32",
+            "dx.op.binary.i32",
+            "dx.op.tertiary.i32",
+            "dx.op.unaryBits.i32",
+            "dx.op.isSpecialFloat.f32",
+            "dx.op.legacyF16ToF32",
+            "dx.op.legacyF32ToF16",
+            "dx.op.makeDouble",
+            "dx.op.splitDouble",
+        ];
+        for name in cheap_calls {
+            let id = call_id(&mut m, b, name, Some(Attr::ReadNone), &[k0]);
+            cases.push((id, one, name));
+        }
+        for name in [
+            "dx.op.dot2.f32",
+            "dx.op.dot3.f32",
+            "dx.op.dot4.f32",
+            "dx.op.tertiary.f32",
+        ] {
+            let id = call_id(&mut m, b, name, Some(Attr::ReadNone), &[k0]);
+            cases.push((id, two, name));
+        }
+        let unary_ty = m.func_ty(i32t, vec![i32t]);
+        let unary = m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+        for code in [0u32, 11, 12, 18, 25, 26, 82, 83, 84, 85, 86, 87, 200] {
+            let k = m.i32(code);
+            let id = inst_id(m.call(b, unary, vec![k]));
+            let want = match code {
+                83..=86 => None,
+                12..=25 => two,
+                _ => one,
+            };
+            cases.push((id, want, "unary.f32 code"));
+        }
+        let no_arg = call_id(
+            &mut m,
+            b,
+            "dx.op.unary.f32.noarg",
+            Some(Attr::ReadNone),
+            &[],
+        );
+        cases.push((no_arg, None, "another unary name"));
+        let tid_ty = m.func_ty(i32t, vec![i32t]);
+        m.ptr(tid_ty);
+        let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let x = inst_id(m.call(b, tid, vec![k0]));
+        let dynamic = inst_id(m.call(b, unary, vec![V::Inst(x)]));
+        cases.push((dynamic, one, "unary.f32 with a dynamic code"));
+
+        for (name, attr) in [
+            ("dx.op.fdot.f32", Some(Attr::ReadNone)),
+            ("dx.op.bufferStore.i32", Some(Attr::ReadNone)),
+            ("dx.op.textureStore.i32", None),
+            ("dx.op.traceRay", None),
+            ("waveUnmatched", Some(Attr::ReadNone)),
+            ("user.op", Some(Attr::ReadOnly)),
+        ] {
+            let id = call_id(&mut m, b, name, attr, &[k0]);
+            cases.push((id, None, name));
+        }
+        let lanes = call_id(&mut m, b, "dx.op.waveReadLaneFirst.i32", None, &[k0, k1]);
+        cases.push((lanes, None, "wave op declared with effects"));
+
+        let ptr = m.global("scratch", i32t, 0);
+        m.store(b, ptr, k1);
+        let after = inst_id(m.bin(b, Bin::Add, k0, k1));
+        cases.push((after - 1, None, "store"));
+        let atomic = inst_id(m.atomic(b, Rmw::Add, ptr, k1));
+        cases.push((atomic, None, "atomic"));
+        let phi = inst_id(m.phi(b, i32t));
+        cases.push((phi, None, "phi"));
+        let load = inst_id(m.load(b, ptr));
+        cases.push((load, None, "load"));
+
+        let effects = m.effects();
+        for (id, want, what) in &cases {
+            assert_eq!(m.safe_speculative_op(*id, &effects), *want, "{what}");
+        }
+    }
+
+    #[test]
+    fn material_read_accepts_only_annotated_srv_loads() {
+        let (mut m, b, i32t, k0, k1) = start();
+        let sig3 = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(sig3);
+        let ann_fn = m.function("dx.op.annotateHandle", sig3, Some(Attr::ReadNone), false);
+        let tl_fn = m.function("dx.op.textureLoad.i32", sig3, Some(Attr::ReadOnly), false);
+        let bs_fn = m.function("dx.op.bufferStore.i32", sig3, Some(Attr::ReadNone), false);
+        let raw_fn = m.function("dx.op.rawBufferLoad.i32", sig3, Some(Attr::ReadOnly), false);
+        let other_fn = m.function("other", sig3, Some(Attr::ReadNone), false);
+        let sig2 = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(sig2);
+        let bf_bare = m.function("dx.op.bufferLoad", sig2, Some(Attr::ReadOnly), false);
+        let bl_fn = m.function("dx.op.bufferLoad.i32", sig2, Some(Attr::ReadOnly), false);
+
+        for v in 0u32..=12 {
+            let f1 = m.i32(v);
+            let f0 = m.i32(0);
+            let agg = m.aggregate(i32t, &[f1, f0]);
+            let ann = m.call(b, ann_fn, vec![k0, k0, agg]);
+            let tl = inst_id(m.call(b, tl_fn, vec![k0, ann, k0]));
+            let want = matches!(v, 1..=7 | 9 | 10);
+            assert_eq!(m.material_read(tl).is_some(), want, "kind {v}");
+            if let Some((_, args)) = m.material_read(tl) {
+                assert_eq!(args.len(), 3);
+                assert_eq!(args[0], k0);
+                assert_eq!(args[1], ann);
+            }
+        }
+
+        let f1 = m.i32(1);
+        let f0 = m.i32(0);
+        let good = m.aggregate(i32t, &[f1, f0]);
+        let good_ann = m.call(b, ann_fn, vec![k0, k0, good]);
+        let bare = inst_id(m.call(b, bf_bare, vec![k0, good_ann]));
+        assert!(
+            m.material_read(bare).is_some(),
+            "dx.op.bufferLoad with no suffix"
+        );
+        let bl = inst_id(m.call(b, bl_fn, vec![k0, good_ann]));
+        assert!(m.material_read(bl).is_some());
+        let raw = inst_id(m.call(b, raw_fn, vec![k0, good_ann, k0]));
+        assert!(m.material_read(raw).is_none(), "raw buffer");
+        let bs = inst_id(m.call(b, bs_fn, vec![k0, good_ann, k0]));
+        assert!(m.material_read(bs).is_none(), "buffer store");
+        let other_ann = m.call(b, other_fn, vec![k0, k0, good]);
+        let tl_other = inst_id(m.call(b, tl_fn, vec![k0, other_ann, k0]));
+        assert!(
+            m.material_read(tl_other).is_none(),
+            "annotation from another call"
+        );
+        let plain = inst_id(m.call(b, tl_fn, vec![k0, k1, k0]));
+        assert!(m.material_read(plain).is_none(), "constant second argument");
+        let short_ann = m.call(b, ann_fn, vec![k0, k1]);
+        let tl_short = inst_id(m.call(b, tl_fn, vec![k0, short_ann, k0]));
+        assert!(
+            m.material_read(tl_short).is_none(),
+            "two annotate arguments"
+        );
+        let scalar_ann = m.call(b, ann_fn, vec![k0, k1, k0]);
+        let tl_scalar = inst_id(m.call(b, tl_fn, vec![k0, scalar_ann, k0]));
+        assert!(
+            m.material_read(tl_scalar).is_none(),
+            "props are not an aggregate"
+        );
+        let tl_no_arg = inst_id(m.call(b, tl_fn, vec![k0]));
+        assert!(m.material_read(tl_no_arg).is_none(), "no handle argument");
+        let not_call = inst_id(m.bin(b, Bin::Add, k0, k1));
+        assert!(m.material_read(not_call).is_none(), "not a call");
+    }
+}
