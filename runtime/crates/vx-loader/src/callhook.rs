@@ -342,3 +342,123 @@ mod tests {
         assert_eq!(back[0].1, seen[0].ret);
     }
 }
+
+#[cfg(test)]
+mod callhook_more_tests {
+    use super::*;
+
+    #[test]
+    fn callhook_more_before_thunk_layout_and_after_stub_bytes() {
+        let before = 0x1122_3344_5566_7788u64;
+        let resume = 0x8877_6655_4433_2211u64;
+        let replaced = [0x90, 0xCC];
+        let mut want = vec![
+            0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, 0x48, 0x81,
+            0xEC, 0x88, 0, 0, 0, 0xF3, 0x0F, 0x7F, 0x44, 0x24, 0x20, 0xF3, 0x0F, 0x7F, 0x4C, 0x24,
+            0x30, 0xF3, 0x0F, 0x7F, 0x54, 0x24, 0x40, 0xF3, 0x0F, 0x7F, 0x5C, 0x24, 0x50, 0xF3,
+            0x0F, 0x7F, 0x64, 0x24, 0x60, 0xF3, 0x0F, 0x7F, 0x6C, 0x24, 0x70, 0x48, 0x8D, 0x8C,
+            0x24, 0x88, 0, 0, 0, 0x48, 0xB8,
+        ];
+        want.extend(before.to_le_bytes());
+        want.extend([0xFF, 0xD0]);
+        want.extend([
+            0xF3, 0x0F, 0x6F, 0x44, 0x24, 0x20, 0xF3, 0x0F, 0x6F, 0x4C, 0x24, 0x30, 0xF3, 0x0F,
+            0x6F, 0x54, 0x24, 0x40, 0xF3, 0x0F, 0x6F, 0x5C, 0x24, 0x50, 0xF3, 0x0F, 0x6F, 0x64,
+            0x24, 0x60, 0xF3, 0x0F, 0x6F, 0x6C, 0x24, 0x70, 0x48, 0x81, 0xC4, 0x88, 0, 0, 0, 0x41,
+            0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D,
+        ]);
+        want.extend(replaced);
+        want.extend([0xFF, 0x25, 0, 0, 0, 0]);
+        want.extend(resume.to_le_bytes());
+        assert_eq!(want.len(), 146);
+        assert_eq!(
+            before_thunk(before as usize, &replaced, resume as usize),
+            want
+        );
+        assert_eq!(before_thunk(0, &[], 0).len(), 144);
+
+        let after = 0x1020_3040_5060_7080u64;
+        let mut want = vec![
+            0x48, 0x83, 0xEC, 0x08, 0x50, 0x48, 0x83, 0xEC, 0x30, 0xF3, 0x0F, 0x7F, 0x44, 0x24,
+            0x20, 0x48, 0x89, 0xC1, 0x48, 0x8D, 0x54, 0x24, 0x38, 0x48, 0xB8,
+        ];
+        want.extend(after.to_le_bytes());
+        want.extend([
+            0xFF, 0xD0, 0xF3, 0x0F, 0x6F, 0x44, 0x24, 0x20, 0x48, 0x83, 0xC4, 0x30, 0x58, 0xC3,
+        ]);
+        assert_eq!(want.len(), 47);
+        assert_eq!(after_code(after as usize), want);
+    }
+
+    #[test]
+    fn callhook_more_regs_layout_matches_the_saved_stack_order() {
+        assert_eq!(std::mem::size_of::<Regs>(), 72);
+        for (field, offset) in [
+            ("r11", 0),
+            ("r10", 8),
+            ("r9", 16),
+            ("r8", 24),
+            ("rdx", 32),
+            ("rcx", 40),
+            ("rax", 48),
+            ("flags", 56),
+            ("ret", 64),
+        ] {
+            let actual = match field {
+                "r11" => std::mem::offset_of!(Regs, r11),
+                "r10" => std::mem::offset_of!(Regs, r10),
+                "r9" => std::mem::offset_of!(Regs, r9),
+                "r8" => std::mem::offset_of!(Regs, r8),
+                "rdx" => std::mem::offset_of!(Regs, rdx),
+                "rcx" => std::mem::offset_of!(Regs, rcx),
+                "rax" => std::mem::offset_of!(Regs, rax),
+                "flags" => std::mem::offset_of!(Regs, flags),
+                "ret" => std::mem::offset_of!(Regs, ret),
+                other => panic!("unexpected field {other}"),
+            };
+            assert_eq!(actual, offset, "{field}");
+        }
+    }
+
+    #[test]
+    fn callhook_more_rel32_accepts_both_ends_and_rejects_one_past_each() {
+        assert_eq!(rel32(0x1000, 0x1000).unwrap(), [0, 0, 0, 0]);
+        assert_eq!(rel32(0x1000, 0x0FFF).unwrap(), [0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(
+            rel32(0x1000, 0x1000 + i32::MAX as usize).unwrap(),
+            [0xFF, 0xFF, 0xFF, 0x7F]
+        );
+        let high = 0x1_0000_0000usize;
+        assert_eq!(
+            rel32(high, high - 0x8000_0000).unwrap(),
+            [0x00, 0x00, 0x00, 0x80]
+        );
+        for (from_end, to) in [
+            (high, high + i32::MAX as usize + 1),
+            (high, high - 0x8000_0001),
+        ] {
+            let err = rel32(from_end, to).unwrap_err().to_string();
+            assert!(err.contains("hook thunk out of rel32 reach"), "{err}");
+        }
+    }
+
+    #[test]
+    fn callhook_more_is_call_to_handles_backward_zero_and_trailing_bytes() {
+        let site = 0x1_4000_1000usize;
+        assert!(is_call_to(
+            &[0xE8, 0xEB, 0xFF, 0xFF, 0xFF],
+            site,
+            site - 0x10
+        ));
+        assert!(!is_call_to(
+            &[0xE8, 0xEB, 0xFF, 0xFF, 0xFF],
+            site,
+            site - 0x11
+        ));
+        assert!(is_call_to(&[0xE8, 0, 0, 0, 0], site, site + 5));
+        assert!(is_call_to(&[0xE8, 0, 0, 0, 0, 0xCC], site, site + 5));
+        assert!(!is_call_to(&[0xE8, 0, 0, 0, 1], site, site + 5));
+        assert!(!is_call_to(&[], site, site + 5));
+        assert!(!is_call_to(&[0xE9, 0, 0, 0, 0], site, site + 5));
+    }
+}
