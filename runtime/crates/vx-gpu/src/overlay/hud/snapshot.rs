@@ -434,4 +434,258 @@ mod tests {
         assert_eq!(t.delta(|m| m.vram), Some(60));
         assert_eq!(t.delta(|m| m.commit), None);
     }
+    #[test]
+    fn pool_colour_ranks_pools_by_size() {
+        let brand = crate::overlay::hud::config::BRAND;
+        assert_eq!(pool_colour(0), brand);
+        assert_eq!(pool_colour(1), brand);
+        assert_eq!(pool_colour(2), [0xF0, 0xF4, 0xFA]);
+        assert_eq!(pool_colour(3), [0xF0, 0xF4, 0xFA]);
+        assert_eq!(pool_colour(4), [0x7E, 0x8D, 0xA3]);
+        assert_eq!(pool_colour(usize::MAX), [0x7E, 0x8D, 0xA3]);
+    }
+
+    #[test]
+    fn rates_handle_short_windows_zeros_and_thresholds() {
+        // Under 20 frames: no median, hitches, even share or spread; under 100: no lows.
+        let r = rates(&[10.0; 19]);
+        assert_eq!(
+            (r.fps, r.frame_ms, r.avg, r.min, r.max),
+            (
+                Some(100.0),
+                Some(10.0),
+                Some(100.0),
+                Some(100.0),
+                Some(100.0)
+            )
+        );
+        assert_eq!(
+            (r.median_ms, r.hitches_per_min, r.even_share, r.spread_ms),
+            (None, None, None, None)
+        );
+        assert_eq!((r.low1, r.low01, r.longest_ms), (None, None, None));
+        // At 20 the spread and evenness appear.
+        let r = rates(&[10.0; 20]);
+        assert_eq!(
+            (r.median_ms, r.hitches_per_min, r.even_share, r.spread_ms),
+            (Some(10.0), Some(0.0), Some(1.0), Some(0.0))
+        );
+        // All-zero times: no rate, but the median and evenness still exist.
+        let r = rates(&[0.0; 20]);
+        assert_eq!(
+            (r.fps, r.frame_ms, r.avg, r.min, r.max),
+            (None, None, None, None, None)
+        );
+        assert_eq!(
+            (r.median_ms, r.hitches_per_min, r.even_share, r.spread_ms),
+            (Some(0.0), Some(0.0), Some(1.0), Some(0.0))
+        );
+        let r = rates(&[0.0; 100]);
+        // 1000 / 0.001 in f32 (0.001 is not exact there): the 0.001 ms floor.
+        assert!((r.low1.unwrap() - 1_000_000.0).abs() < 1.0, "{:?}", r.low1);
+        assert!(
+            (r.low01.unwrap() - 1_000_000.0).abs() < 1.0,
+            "{:?}",
+            r.low01
+        );
+        assert_eq!(r.longest_ms, Some(0.0));
+
+        // A frame exactly twice the median is not a hitch; just over is.
+        let mut at = vec![10.0f32; 20];
+        at[0] = 20.0;
+        assert_eq!(rates(&at).hitches_per_min, Some(0.0));
+        at[0] = 20.01;
+        let r = rates(&at);
+        let hitches = r.hitches_per_min.unwrap();
+        assert!(
+            (hitches - 60_000.0 / (190.0 + 20.01)).abs() < 1e-2,
+            "{hitches}"
+        );
+        // Exactly EVEN_MS from the median is even; just over is not.
+        let mut even = vec![10.0f32; 20];
+        even[0] = 12.0;
+        assert_eq!(rates(&even).even_share, Some(1.0));
+        even[0] = 12.01;
+        assert_eq!(rates(&even).even_share, Some(0.95));
+
+        // Half 10 ms and half 20 ms: the upper median (20), mean 15, spread 5.
+        let mut split = vec![10.0f32; 10];
+        split.extend([20.0f32; 10]);
+        let r = rates(&split);
+        assert_eq!(
+            (r.median_ms, r.spread_ms, r.even_share, r.hitches_per_min),
+            (Some(20.0), Some(5.0), Some(0.5), Some(0.0))
+        );
+        assert!((r.avg.unwrap() - 1000.0 / 15.0).abs() < 0.01);
+
+        // The last second takes frames until the sum reaches 1000 ms, including the frame that does.
+        let r = rates(&[5.0; 300]);
+        assert_eq!((r.fps, r.frame_ms), (Some(200.0), Some(5.0)));
+        let r = rates(&[10.0; 101]);
+        assert_eq!((r.fps, r.frame_ms), (Some(100.0), Some(10.0)));
+        let mut mixed = vec![100.0f32; 50];
+        mixed.extend([10.0f32; 100]);
+        let r = rates(&mixed);
+        assert_eq!((r.fps, r.frame_ms), (Some(100.0), Some(10.0)));
+        assert_eq!((r.min, r.max), (Some(10.0), Some(100.0)));
+        assert!((r.avg.unwrap() - 25.0).abs() < 0.01);
+
+        // 200 frames: the slowest hundredth is the mean of the two slowest, the thousandth the slowest.
+        let mut slow = vec![10.0f32; 198];
+        slow[0] = 50.0;
+        slow[1] = 30.0;
+        let r = rates(&slow);
+        assert!((r.low1.unwrap() - 25.0).abs() < 0.01);
+        assert!((r.low01.unwrap() - 20.0).abs() < 0.01);
+        assert_eq!(r.longest_ms, Some(50.0));
+        assert!((r.min.unwrap() - 20.0).abs() < 0.01);
+        assert!((r.max.unwrap() - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn smoothing_jumps_past_a_non_finite_reading() {
+        let mut slot = Some(f32::NAN);
+        assert_eq!(ease(&mut slot, Some(50.0)), Some(50.0));
+        let mut slot = Some(100.0);
+        assert!(ease(&mut slot, Some(f32::NAN)).unwrap().is_nan());
+        assert_eq!(ease(&mut slot, Some(40.0)), Some(40.0));
+    }
+
+    #[test]
+    fn memory_history_keeps_one_reading_before_the_minute() {
+        let mut t = Taker::default();
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        // Under DELTA_FROM (10 s) there is no change yet; at exactly 10 s there is.
+        t.remember(at(0), Some(100), Some(10), vec![("a".into(), 1)]);
+        t.remember(at(9), Some(150), Some(15), vec![("a".into(), 2)]);
+        assert_eq!((t.delta(|m| m.vram), t.delta(|m| m.commit)), (None, None));
+        t.remember(at(10), Some(200), Some(20), vec![("a".into(), 4)]);
+        assert_eq!(
+            (t.delta(|m| m.vram), t.delta(|m| m.commit)),
+            (Some(100), Some(10))
+        );
+        // A figure missing at either end has no change.
+        assert_eq!(
+            t.delta(|m| m.pools.iter().find(|p| p.0 == "b").map(|p| p.1)),
+            None
+        );
+        t.remember(at(20), None, None, vec![("b".into(), 7)]);
+        assert_eq!((t.delta(|m| m.vram), t.delta(|m| m.commit)), (None, None));
+
+        // At 60 s after the 10 s reading, readings before it are dropped and the change is from it.
+        t.remember(at(70), Some(500), Some(70), Vec::new());
+        assert_eq!(
+            (t.memory.len(), t.memory[0].at, t.memory[1].at),
+            (3, at(10), at(20))
+        );
+        assert_eq!(
+            (t.delta(|m| m.vram), t.delta(|m| m.commit)),
+            (Some(300), Some(50))
+        );
+        // A minute after the 20 s reading it is dropped too; the base is the 70 s reading.
+        t.remember(at(130), Some(900), Some(90), Vec::new());
+        assert_eq!((t.memory[0].at, t.memory.len()), (at(70), 2));
+        assert_eq!(
+            (t.delta(|m| m.vram), t.delta(|m| m.commit)),
+            (Some(400), Some(20))
+        );
+    }
+
+    #[test]
+    fn take_reads_the_wanted_widgets_and_eases_the_rates() {
+        let mut t = Taker::default();
+        let times = [10.0f32; 150];
+        let s = t.take(&times, &[], 60, (1920, 1080));
+        assert_eq!(s.output, (1920, 1080));
+        assert_eq!((s.rates.fps, s.rates.frame_ms), (Some(100.0), Some(10.0)));
+        assert_eq!(
+            (s.rates.median_ms, s.rates.spread_ms),
+            (Some(10.0), Some(0.0))
+        );
+        assert!(s.graph.is_empty());
+        assert_eq!(s.shown_fps, None);
+        assert_eq!(
+            (s.gpu_busy, s.gpu_ms, s.cpu_load, s.cpu_ms),
+            (None, None, None, None)
+        );
+        assert_eq!(s.copied_mb, None);
+        assert_eq!(
+            (s.commit, s.ram, s.vram_delta, s.commit_delta),
+            (None, None, None, None)
+        );
+        assert!(s.pools.is_empty());
+        assert_eq!((s.upscaler, s.render, s.clock), (None, None, None));
+        assert_eq!(s.vram.is_some(), s.vram_target.is_some());
+        let (each, name, _, _) = crate::overlay::perf::generation();
+        assert_eq!(s.generation, (if each > 1 { each } else { 0 }, name));
+        let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+        assert_eq!(
+            s.pipelines,
+            Some((made + loaded, making, waiting.saturating_sub(making)))
+        );
+
+        // Graph and clock: the graph is the tail of the frames, the clock a valid time of day.
+        let s = t.take(
+            &[1.0, 2.0, 3.0, 4.0, 5.0],
+            &[Widget::Graph, Widget::Clock],
+            3,
+            (1280, 720),
+        );
+        assert_eq!(s.graph, vec![3.0, 4.0, 5.0]);
+        let (h, m) = s.clock.unwrap();
+        assert!(h < 24 && m < 60, "{h}:{m}");
+        // 5 frames in 15 ms: 333.33 fps, eased from 100 at 0.45; mean 3 ms eased from 10.
+        assert!(
+            (s.rates.fps.unwrap() - 205.0).abs() < 0.01,
+            "{:?}",
+            s.rates.fps
+        );
+        assert!(
+            (s.rates.frame_ms.unwrap() - 6.85).abs() < 0.01,
+            "{:?}",
+            s.rates.frame_ms
+        );
+        // Fps also asks for the graph; a graph longer than the frames takes them all; zero none.
+        let s = t.take(&[1.0, 2.0, 3.0], &[Widget::Fps], 10, (1280, 720));
+        assert_eq!(s.graph, vec![1.0, 2.0, 3.0]);
+        let s = t.take(&[1.0, 2.0, 3.0], &[Widget::Graph], 0, (1280, 720));
+        assert!(s.graph.is_empty());
+        // No rate at all: the smoothed rate is cleared, not kept.
+        let s = t.take(&[0.0; 30], &[], 60, (1280, 720));
+        assert_eq!((s.rates.fps, s.rates.frame_ms), (None, None));
+
+        // Memory: the process's commit and the PC's memory only with the RAM widget.
+        let s = t.take(&times, &[Widget::Ram], 60, (1280, 720));
+        assert!(s.commit.is_some());
+        let (used, total) = s.ram.unwrap();
+        assert!(total > 0 && used <= total, "{used} of {total}");
+
+        // CPU load: no reading on the first call, a percentage on the next, none once not asked.
+        let s = t.take(&times, &[Widget::Cpu], 60, (1280, 720));
+        assert_eq!(s.cpu_load, None);
+        let mut load = None;
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(50));
+            let s = t.take(&times, &[Widget::Cpu], 60, (1280, 720));
+            if let Some(v) = s.cpu_load {
+                load = Some(v);
+                break;
+            }
+        }
+        let load = load.expect("a CPU load reading after waiting");
+        assert!((0.0..=100.0).contains(&load), "{load}");
+        let s = t.take(&times, &[], 60, (1280, 720));
+        assert_eq!(s.cpu_load, None);
+
+        // The upscaler and pool widgets ask the layer, which has nothing to report here.
+        let s = t.take(
+            &times,
+            &[Widget::Upscaler, Widget::Resolution, Widget::VramPools],
+            60,
+            (1280, 720),
+        );
+        assert_eq!((s.upscaler, s.render), (None, None));
+        assert!(s.pools.is_empty());
+    }
 }
