@@ -1536,6 +1536,37 @@ impl Wait {
     }
 }
 
+/// The first lane of a visible wave atomically reserves slots in the
+/// draw arguments. Order the counter reset and depth pyramid before it
+/// (from `crsN/crsn-nightlight-fix`, GPL-3.0-or-later).
+pub(crate) fn prepare_window_cull(list: &HostList) {
+    list.flush_pending_barriers();
+    list.mark_work();
+    let g = Global {
+        sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_COMMON, ACCESS_COMMON],
+    };
+    let g = if list.is_compute() { sanitize_compute_global(g) } else { g };
+    record(&list.list7, &[g], &[]);
+}
+
+/// Window culling publishes both the visible-instance list and indirect draw
+/// counts. Finish the UAV stores before either graphics consumer can read them
+/// (from `crsN/crsn-nightlight-fix`, GPL-3.0-or-later).
+pub(crate) fn finish_window_cull(list: &HostList) {
+    list.flush_pending_barriers();
+    list.mark_work();
+    let g = Global {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+    };
+    let g = if list.is_compute() { sanitize_compute_global(g) } else { g };
+    if g.orders_indirect() {
+        list.bump_indirect_epoch();
+    }
+    record(&list.list7, &[g], &[]);
+}
+
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {

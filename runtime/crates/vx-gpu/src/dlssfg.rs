@@ -3582,6 +3582,36 @@ fn pace_apart(p: &mut Presenting, host: &Host) -> Option<Duration> {
     Some(Duration::ZERO)
 }
 
+/// Wakes slightly early and spins the tail so Windows timer overshoot does
+/// not jitter Frame Generation pacing (ported from Bogdy v3.1.0, GPL-3.0-or-later).
+const PRECISE_WAKE: Duration = Duration::from_micros(1500);
+
+fn wait_until<'a>(
+    mut presenting: MutexGuard<'a, Option<Presenting>>,
+    target: Instant,
+) -> MutexGuard<'a, Option<Presenting>> {
+    loop {
+        let now = Instant::now();
+        if now >= target {
+            return presenting;
+        }
+        let remaining = target - now;
+        if remaining > PRECISE_WAKE {
+            presenting = WAITING
+                .wait_timeout(presenting, remaining - PRECISE_WAKE)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        } else {
+            // Release PRESENTING while spinning <= 1.5 ms so submissions never stall.
+            drop(presenting);
+            while Instant::now() < target {
+                std::hint::spin_loop();
+            }
+            return held(&PRESENTING);
+        }
+    }
+}
+
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
@@ -3596,7 +3626,7 @@ fn pacer() {
             presenting = match pace_apart(p, host) {
                 None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
                 Some(wait) if wait.is_zero() => presenting,
-                Some(wait) => WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0,
+                Some(wait) => wait_until(presenting, Instant::now() + wait),
             };
             continue;
         }
@@ -3636,7 +3666,7 @@ fn pacer() {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    wait_until(presenting, at)
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)

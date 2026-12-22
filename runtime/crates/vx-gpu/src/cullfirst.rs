@@ -56,12 +56,28 @@ pub(crate) fn in_chain(name: &str) -> bool {
         || has("BatchNoCull")
         || has("CullMaskPass")
         || n == "CS_Visibility"
+        || n == "CS_DistanceWindowEmissivesCulling"
 }
 
 /// Whether a `stage` shader with `container` is part of the culling chain
 /// (compute and pixel programs only).
 pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
+}
+
+/// Protect the matching window draws from asynchronous pipeline skips too
+/// (from `crsN/crsn-nightlight-fix`, GPL-3.0-or-later). The detailed programs
+/// share names with unrelated surface materials; only these exact Series X
+/// programs participate in the handoff.
+pub(crate) fn window_draw(hash: &str) -> bool {
+    matches!(
+        hash,
+        "81749e9de9a48b7b"
+            | "5661fc67ffeefd94"
+            | "2deec721a63fe8a5"
+            | "7bdefdfde461f6e3"
+            | "ee41ebc3eb3fbbdc"
+    )
 }
 
 /// `VICTORYX_CULL_FIRST` (on by default).
@@ -93,6 +109,18 @@ mod tests {
     }
 
     #[test]
+    fn keeps_both_window_models_without_matching_generic_materials() {
+        assert!(of_container("compute", b"CS_DistanceWindowEmissivesCulling_8ff56a6e_Wrapped"));
+        assert!(!of_container("pixel", b"PS_DeferredTextured_4dbafe93_Wrapped"));
+        assert!(window_draw("2deec721a63fe8a5"));
+        assert!(window_draw("7bdefdfde461f6e3"));
+        assert!(window_draw("ee41ebc3eb3fbbdc"));
+        assert!(window_draw("81749e9de9a48b7b"));
+        assert!(window_draw("5661fc67ffeefd94"));
+        assert!(!window_draw("7bdefdfde461f6e4"));
+    }
+
+    #[test]
     fn the_chain_is_known_by_name() {
         for n in [
             "g:CS_InitDepthPyramid3x3_0123abcd",
@@ -106,11 +134,18 @@ mod tests {
             "x:CS_BatchCullMeshlets_Prev_deadbeef",
             "CS_Tree_BatchCull",
             "CS_Visibility",
+            "group:CS_DistanceWindowEmissivesCulling_8ff56a6e",
             "CS_CullMaskPass",
         ] {
             assert!(in_chain(n), "{n}");
         }
-        for n in ["CS_LodBlend", "CS_RaytracingResolve", "PS_Visibility2", "CS_Tonemap_0123abcd"] {
+        for n in [
+            "CS_LodBlend",
+            "CS_RaytracingResolve",
+            "PS_Visibility2",
+            "PS_DistantWindowEmissives",
+            "CS_Tonemap_0123abcd",
+        ] {
             assert!(!in_chain(n), "{n}");
         }
         assert!(of_container("compute", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));

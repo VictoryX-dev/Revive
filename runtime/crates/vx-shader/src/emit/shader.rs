@@ -270,6 +270,10 @@ pub const USER_ZERO: u32 = 0x10a;
 /// promoted static table root SRVs (`t<PROMOTED_SRV_BASE + k>`), raw table
 /// SRVs (`t0..`), and raw table UAVs (`u0..`).
 pub const USER_PROMOTED_SRV_SHIFTS: u32 = 0x10b;
+/// `RootType::Other` code of night window lighting (from `crsn-nightlight-fix`,
+/// GPL-3.0-or-later). Bits 0..16 hold the night index, 17..23 the occupancy
+/// percentage, and 24..31 the distant blend.
+pub const USER_WINDOW_NIGHT: u32 = 0x10d;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

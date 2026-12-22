@@ -13,6 +13,7 @@ mod host_name;
 mod hud_virtual;
 mod inspect;
 mod mips;
+mod nightlight;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;

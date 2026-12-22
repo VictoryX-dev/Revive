@@ -25,6 +25,8 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+mod water;
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -4626,7 +4628,7 @@ impl State {
     ) -> u32 {
         use vx_shader::emit::{
             USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-            USER_ZERO,
+            USER_WINDOW_NIGHT, USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
@@ -4635,6 +4637,10 @@ impl State {
         // Host zero dword added to NVIDIA graphics user-data rows (`USER_ZERO`, larpcity/larp #2811).
         if kind == USER_ZERO {
             return 0;
+        }
+        // Night-window room lighting state (`crsN/crsn-nightlight-fix`, GPL-3.0-or-later).
+        if kind == USER_WINDOW_NIGHT {
+            return crate::WINDOW_NIGHT.load(std::sync::atomic::Ordering::Relaxed);
         }
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
         if kind == USER_QUAD_MASK {
@@ -6516,6 +6522,10 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        let window_cull = p.stages.first().is_some_and(|s| s.shader.hash == WINDOW_CULL);
+        if window_cull {
+            crate::barriers::prepare_window_cull(list);
+        }
         list.mark_work();
         if x > crate::indirect::PART
             && let Some((param, dword)) = group_base(p)
@@ -6536,6 +6546,9 @@ impl State {
         } else {
             // SAFETY: an open list with everything set.
             unsafe { list.list.Dispatch(x, y, z) };
+        }
+        if window_cull {
+            crate::barriers::finish_window_cull(list);
         }
         list.bump_indirect_epoch();
         #[cfg(feature = "diagnostics")]
@@ -10361,6 +10374,15 @@ impl State {
             why("no host signature");
             return false;
         };
+        let water = if kind == DISPATCH && max == 1 && count.is_none() {
+            let records = water::Records { address: arguments, bytes: len, buffer_start: args.span().0 };
+            self.water_arguments(p, &records, args.span())
+                .filter(|r| !r.needs_split || group_base(p).is_some())
+        } else {
+            None
+        };
+        let water_split = Self::water_split(water.as_ref(), p);
+        let arguments = water.as_ref().map_or(arguments, |r| r.address);
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -10373,12 +10395,14 @@ impl State {
         };
         let exempt = based
             .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let native_large_1d = based.is_some()
+            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()))
+            .filter(|_| water_split.is_none());
+        let native_large_1d = water_split.is_none()
+            && based.is_some()
             && exempt.is_none()
             && crate::host::host().is_some_and(|h| crate::byteviews::skip_indirect_split(&h.device));
-        let parts = based
-            .filter(|_| exempt.is_none() && !native_large_1d)
+        let parts = water_split
+            .or_else(|| based.filter(|_| exempt.is_none() && !native_large_1d))
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         // Ahead of the refresh, any rectangle expansion and the fetch. It
         // advances `indirect_epoch`, so nothing cached of these arguments or
@@ -10478,6 +10502,11 @@ impl State {
         });
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
+        let window_cull =
+            kind == DISPATCH && p.stages.first().is_some_and(|s| s.shader.hash == WINDOW_CULL);
+        if window_cull {
+            crate::barriers::prepare_window_cull(list);
+        }
         list.mark_work();
         unsafe {
             if let Some(((param, dword), signature)) = &parts {
@@ -10499,6 +10528,9 @@ impl State {
                 )
             }
         };
+        if window_cull {
+            crate::barriers::finish_window_cull(list);
+        }
         list.bump_indirect_epoch();
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -10590,6 +10622,9 @@ fn split_report(frames: f64) {
         if over == 0 { "none".to_owned() } else { format!("{tag:08x}") },
     );
 }
+
+/// `CS_DistanceWindowEmissivesCulling` (`crsN/crsn-nightlight-fix`, GPL-3.0-or-later).
+const WINDOW_CULL: &str = "a1f6cdf8874960a9";
 
 /// `PS_DistantWindowEmissivesDeferred`: its indirect draws read arguments
 /// and instances the distant window culling dispatch wrote (VODKA #4360 / #3340).

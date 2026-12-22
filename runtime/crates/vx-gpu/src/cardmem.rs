@@ -113,11 +113,34 @@ pub(crate) struct Figures {
     pub(crate) used: u64,
 }
 
+// Leave room for a map load and the first generated frames on resume
+// (ported from `skuza/vodka` `f994df72`, GPL-3.0-or-later).
+fn fg_headroom(generated: u32) -> u64 {
+    match generated {
+        0 => 0,
+        n => (384 + 64 * u64::from(n - 1)) << 20,
+    }
+}
+
+fn target_for(budget: u64, headroom: u64) -> u64 {
+    budget.saturating_sub((budget / 16).max(MARGIN_LEAST)).saturating_sub(headroom)
+}
+
+fn configured_fg_headroom() -> u64 {
+    fg_headroom(crate::dlssfg::generated_each().max(crate::xefg::generated_each()))
+}
+
 impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// it, at least [`MARGIN_LEAST`], plus any active frame-generation burst
+    /// reserve.
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        target_for(self.budget, configured_fg_headroom())
+    }
+
+    /// The target without the FG burst reserve (the ordinary budget margin).
+    fn margin_target(&self) -> u64 {
+        target_for(self.budget, 0)
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -136,15 +159,65 @@ impl Figures {
 
     /// VRAM pressure floor (`0` under target, `CARD_OVER_MOST` between target
     /// and budget, `MOST_PRESSURE` once over budget; adapted from
-    /// `skuza-oss/vodka` `60e4ffd`, GPL-3.0-or-later).
+    /// `skuza-oss/vodka` `60e4ffd` / `#4835`, GPL-3.0-or-later).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn pressure_floor(&self) -> u32 {
         if self.over_budget() {
             MOST_PRESSURE
-        } else if self.budget != 0 && self.used > self.target() {
+        } else if self.budget != 0 && self.used > self.margin_target() {
             CARD_OVER_MOST
         } else {
             0
         }
+    }
+
+    /// Classifies VRAM pressure separating FG burst reserve from the ordinary
+    /// budget margin (`skuza/vodka` `f994df72`, GPL-3.0-or-later).
+    fn card_pressure(&self, headroom: u64, margin_frames: u64) -> CardPressure {
+        if self.budget == 0 {
+            return CardPressure::Unknown;
+        }
+        if self.used > self.budget {
+            return CardPressure::OverBudget;
+        }
+        if self.used > target_for(self.budget, 0) {
+            return if margin_frames >= SUSTAINED_FRAMES {
+                CardPressure::Sustained
+            } else {
+                CardPressure::Margin
+            };
+        }
+        if self.used > target_for(self.budget, headroom) {
+            return CardPressure::FgReserve;
+        }
+        CardPressure::Clear
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardPressure {
+    Unknown,
+    Clear,
+    FgReserve,
+    Margin,
+    Sustained,
+    OverBudget,
+}
+
+impl CardPressure {
+    fn floor(self) -> u32 {
+        match self {
+            Self::Unknown | Self::Clear => 0,
+            // Far thinning keeps near mips intact inside FG burst headroom
+            // and short excursions into the margin.
+            Self::FgReserve | Self::Margin => CARD_OVER_MOST,
+            Self::Sustained => EMERGENCY,
+            Self::OverBudget => MOST_PRESSURE,
+        }
+    }
+
+    fn has_recovery_room(self) -> bool {
+        matches!(self, Self::Clear | Self::FgReserve)
     }
 }
 
@@ -169,6 +242,8 @@ pub(crate) struct Sample {
 
 pub(crate) const MOST_PRESSURE: u32 = 4;
 const CARD_OVER_MOST: u32 = 1;
+const EMERGENCY: u32 = 3;
+const SUSTAINED_FRAMES: u64 = 300;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
@@ -327,6 +402,7 @@ struct Look {
     heaps: u64,
     window: BudgetWindow,
     pressure: Pressure,
+    margin_since: Option<u64>,
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look {
@@ -336,6 +412,7 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     heaps: 0,
     window: BudgetWindow::EMPTY,
     pressure: Pressure::NEW,
+    margin_since: None,
 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
@@ -360,20 +437,37 @@ fn look() -> (Option<Figures>, u64) {
         let (system, used) = uma_figures(uma, own_budget, own_used, shared_budget, shared_used, cap);
         Figures { budget: if asked == 0 { system } else { system.min(asked) }, system, used }
     });
-    let new_frame = l.at.is_none() || l.frame != frame;
+    let prev_frame = l.frame;
+    let new_frame = l.at.is_none() || prev_frame != frame;
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     let figs = l.figures;
+    let headroom = configured_fg_headroom();
+    let consecutive = frame == prev_frame || frame == prev_frame.saturating_add(1);
+    let in_margin = figs.is_some_and(|f| f.budget != 0 && f.used > target_for(f.budget, 0));
+    l.margin_since = in_margin.then_some(if consecutive {
+        l.margin_since.unwrap_or(frame)
+    } else {
+        frame
+    });
+    let margin_frames = l.margin_since.map_or(0, |s| frame.saturating_sub(s).saturating_add(1));
     l.window.observe(figs);
     if new_frame
         && let Some(f) = figs
-        && let Some(level) = l.pressure.step(Sample { refused: 0, pool_milli: 0, card_floor: f.pressure_floor() })
     {
-        PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+        let card = f.card_pressure(headroom, margin_frames);
+        let floor = if l.pressure.level >= EMERGENCY && card.has_recovery_room() {
+            CARD_OVER_MOST
+        } else {
+            card.floor()
+        };
+        if let Some(level) = l.pressure.step(Sample { refused: 0, pool_milli: 0, card_floor: floor }) {
+            PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+        }
     }
-    if l.figures.is_some_and(|f| f.used > f.target()) {
+    if l.figures.is_some_and(|f| f.used > target_for(f.budget, headroom)) {
         add(LOOKS_OVER, 1);
     }
     (l.figures, l.heaps)
@@ -952,6 +1046,27 @@ mod tests {
         assert_eq!(report.min_headroom_mb, Some(-1));
         assert_eq!((report.samples, report.over_target, report.at_budget), (3, 3, 2));
         assert_eq!(window, BudgetWindow::EMPTY);
+    }
+
+    #[test]
+    fn fg_headroom_separates_burst_reserve_from_sustained_margin() {
+        use super::{CARD_OVER_MOST, CardPressure, Figures, MOST_PRESSURE, SUSTAINED_FRAMES, fg_headroom, target_for};
+        assert_eq!(fg_headroom(0), 0);
+        assert_eq!(fg_headroom(1), 384 << 20);
+        assert_eq!(fg_headroom(2), 448 << 20);
+        let f = Figures { budget: 12 * GB, system: 12 * GB, used: 0 };
+        let margin = target_for(f.budget, 0);
+        let fg_room = fg_headroom(1);
+        let fg_target = target_for(f.budget, fg_room);
+        assert!(fg_target < margin);
+        assert_eq!(Figures { used: fg_target, ..f }.card_pressure(fg_room, 0), CardPressure::Clear);
+        let burst = Figures { used: fg_target + 1, ..f }.card_pressure(fg_room, SUSTAINED_FRAMES + 10);
+        assert_eq!(burst, CardPressure::FgReserve);
+        assert_eq!(burst.floor(), CARD_OVER_MOST);
+        assert!(burst.has_recovery_room());
+        assert_eq!(Figures { used: margin + 1, ..f }.card_pressure(fg_room, 10), CardPressure::Margin);
+        assert_eq!(Figures { used: margin + 1, ..f }.card_pressure(fg_room, SUSTAINED_FRAMES), CardPressure::Sustained);
+        assert_eq!(Figures { used: f.budget + 1, ..f }.card_pressure(fg_room, 0).floor(), MOST_PRESSURE);
     }
 
     #[test]

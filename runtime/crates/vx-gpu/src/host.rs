@@ -2076,6 +2076,41 @@ pub fn on_clear_background_thread_handle(clear: fn(*mut std::ffi::c_void)) {
 /// falls back to `std::thread::available_parallelism()`).
 static FRAME_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Physical frame cores and logical background processors reported by placement.
+static STREAM_TOPOLOGY: OnceLock<(usize, usize)> = OnceLock::new();
+
+/// Records the frame core count and background logical processor count on
+/// hybrid CPUs (ported from `skuza/vodka` #4905 / `6c649490`, GPL-3.0-or-later).
+pub fn set_stream_topology(frame: usize, background: usize) {
+    let _ = STREAM_TOPOLOGY.set((frame, background));
+}
+
+/// Only expand a worker pool when placement found a separate background mask.
+/// In particular, preserve primary-core placement on homogeneous SMT machines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkerCpus {
+    pub(crate) frame: usize,
+    pub(crate) unbound: usize,
+}
+
+impl WorkerCpus {
+    pub(crate) fn current() -> Self {
+        let frame = effective_frame_threads();
+        let background = STREAM_TOPOLOGY.get().map_or(0, |t| t.1);
+        let available = std::thread::available_parallelism().map_or(frame, |n| n.get());
+        Self::new(frame, background, available)
+    }
+
+    pub(crate) fn new(frame: usize, background: usize, available: usize) -> Self {
+        let unbound = if background == 0 {
+            frame
+        } else {
+            frame.saturating_add(background).min(available)
+        };
+        Self { frame, unbound }
+    }
+}
+
 /// Records the number of logical processors bound to title/frame threads
 /// (`vx_hle::modules::placement`), so adaptive thresholds such as
 /// `VICTORYX_SEND_AS_PREPARED` scale to the actual frame CPU set.
@@ -2231,6 +2266,9 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         }
     }
     tracing::error!("{text}");
+    if removed {
+        crate::pipeline::purge_recent_after_tdr();
+    }
     // The card driver's dump of the fault, if Aftermath is on: written by
     // a thread of the driver's, which the end of the process would cut off.
     #[cfg(feature = "aftermath")]

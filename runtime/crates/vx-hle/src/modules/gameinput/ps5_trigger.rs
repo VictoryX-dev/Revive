@@ -71,7 +71,7 @@ pub(super) fn scale_encoded(mut effect: [u8; 11], intensity: Intensity) -> [u8; 
         return [0u8; 11];
     }
     match effect[0] {
-        0x21 | 0x26 => {
+        0x21 => {
             let active = u16::from_le_bytes([effect[1], effect[2]]);
             let packed = u32::from_le_bytes([effect[3], effect[4], effect[5], effect[6]]);
             let mut scaled = 0u32;
@@ -79,6 +79,24 @@ pub(super) fn scale_encoded(mut effect: [u8; 11], intensity: Intensity) -> [u8; 
                 if active & (1u16 << zone) != 0 {
                     let s = (((packed >> (3 * zone)) & 7) as u8) + 1;
                     let next = intensity.scale_strength(s);
+                    scaled |= u32::from(next.saturating_sub(1) & 7) << (3 * zone);
+                }
+            }
+            effect[3..7].copy_from_slice(&scaled.to_le_bytes());
+        }
+        0x26 => {
+            let active = u16::from_le_bytes([effect[1], effect[2]]);
+            let packed = u32::from_le_bytes([effect[3], effect[4], effect[5], effect[6]]);
+            let mut scaled = 0u32;
+            for zone in 0..10 {
+                if active & (1u16 << zone) != 0 {
+                    let s = (((packed >> (3 * zone)) & 7) as u8) + 1;
+                    // Clamp Weak vibration amplitude <= 2 so DualSense triggers do not latch stiff
+                    // (from Bogdy v3.1.0, GPL-3.0-or-later).
+                    let next = match intensity {
+                        Intensity::Weak => intensity.scale_strength(s).min(2),
+                        _ => intensity.scale_strength(s),
+                    };
                     scaled |= u32::from(next.saturating_sub(1) & 7) << (3 * zone);
                 }
             }
@@ -391,6 +409,6 @@ mod tests {
         let weak = scale_encoded(vib, Intensity::Weak);
         let weak_packed = u32::from_le_bytes(weak[3..7].try_into().unwrap());
         assert_eq!((weak_packed >> 21) & 7, 0); // active zone stays >= 1
-        assert_eq!((weak_packed >> 24) & 7, 2); // strength 8 -> 3 (encoded 2)
+        assert_eq!((weak_packed >> 24) & 7, 1); // strength 8 -> clamped <= 2 (encoded 1) to avoid stiff latch
     }
 }
