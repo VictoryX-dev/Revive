@@ -683,3 +683,145 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod mvfg_more_tests {
+    use super::*;
+    use std::mem::offset_of;
+
+    #[test]
+    fn texture_desc_clamps_zero_dims_and_fills_the_2d_defaults() {
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let zero = texture_desc([0, 0], DXGI_FORMAT_R8G8B8A8_UNORM, uav);
+        assert_eq!(zero.Dimension, D3D12_RESOURCE_DIMENSION_TEXTURE2D);
+        assert_eq!((zero.Width, zero.Height), (1, 1));
+        assert_eq!((zero.DepthOrArraySize, zero.MipLevels), (1, 1));
+        assert_eq!(zero.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!((zero.SampleDesc.Count, zero.SampleDesc.Quality), (1, 0));
+        assert_eq!(zero.Flags, uav);
+        assert_eq!(zero.Alignment, 0);
+        assert_eq!(zero.Layout, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+
+        let full = texture_desc(
+            [1920, 1080],
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        assert_eq!((full.Width, full.Height), (1920, 1080));
+        assert_eq!(full.Format, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert_eq!(full.Flags, D3D12_RESOURCE_FLAG_NONE);
+
+        let one = texture_desc([7, 0], DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+        assert_eq!((one.Width, one.Height), (7, 1));
+    }
+
+    #[test]
+    fn read_format_keeps_only_the_data_dwords_a_shader_can_interpret() {
+        let cases = [
+            (DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT),
+            (DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT),
+            (
+                DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+            ),
+            (
+                DXGI_FORMAT_R32G8X24_TYPELESS,
+                DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+            ),
+            (
+                DXGI_FORMAT_D24_UNORM_S8_UINT,
+                DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+            ),
+            (
+                DXGI_FORMAT_R24G8_TYPELESS,
+                DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+            ),
+            (DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R16_UNORM),
+            (DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UNORM),
+            (DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_FLOAT),
+            (DXGI_FORMAT_R32G32_TYPELESS, DXGI_FORMAT_R32G32_FLOAT),
+            (
+                DXGI_FORMAT_R16G16B16A16_TYPELESS,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ),
+            (DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM),
+            (DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM),
+            (
+                DXGI_FORMAT_R10G10B10A2_TYPELESS,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+            ),
+            (
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            ),
+            (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM),
+            (DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT),
+            (
+                DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+                DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+            ),
+            (DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN),
+        ];
+        for (from, to) in cases {
+            assert_eq!(read_format(from), to, "read_format({from:?})");
+        }
+    }
+
+    #[test]
+    fn write_format_refuses_srgb_storage_after_translating_the_input() {
+        let cases = [
+            (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM),
+            (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM),
+            (DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM),
+            (DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM),
+            (
+                DXGI_FORMAT_R10G10B10A2_TYPELESS,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+            ),
+            (DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT),
+            (
+                DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+            ),
+            (
+                DXGI_FORMAT_D24_UNORM_S8_UINT,
+                DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+            ),
+            (DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R16_UNORM),
+            (
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ),
+            (DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM),
+            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM),
+            (DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN),
+        ];
+        for (from, to) in cases {
+            assert_eq!(write_format(from), to, "write_format({from:?})");
+        }
+    }
+
+    #[test]
+    fn constants_layout_matches_the_shader_offsets_and_zeros() {
+        assert_eq!(offset_of!(Constants, rsz), 0);
+        assert_eq!(offset_of!(Constants, rsz_a), 8);
+        assert_eq!(offset_of!(Constants, osz), 16);
+        assert_eq!(offset_of!(Constants, vscale), 24);
+        assert_eq!(offset_of!(Constants, vscale_a), 32);
+        assert_eq!(offset_of!(Constants, t), 40);
+        assert_eq!(offset_of!(Constants, level), 44);
+        assert_eq!(offset_of!(Constants, flags), 48);
+        assert_eq!(offset_of!(Constants, near), 52);
+        assert_eq!(offset_of!(Constants, far), 56);
+        assert_eq!(offset_of!(Constants, pad), 60);
+        assert_eq!(size_of::<Constants>(), CONSTANTS as usize * 4);
+
+        let c = Constants::default();
+        assert_eq!((c.rsz, c.rsz_a, c.osz), ([0; 2], [0; 2], [0; 2]));
+        assert_eq!((c.vscale, c.vscale_a), ([0.0; 2], [0.0; 2]));
+        assert_eq!(
+            (c.t, c.level, c.flags, c.near, c.far, c.pad),
+            (0.0, 0, 0, 0.0, 0.0, 0)
+        );
+    }
+}
