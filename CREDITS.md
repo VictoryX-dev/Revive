@@ -474,6 +474,9 @@ which licence. Nothing listed here is presented as ReVIve's own.
 
 The following work was adapted for this build under GPL-3.0-or-later.
 
+- The tiled local-light water pass follows [Elijah-J’s contribution](https://github.com/skuza-oss/vodka/pull/2585)
+  as integrated in [VODKA b487da3](https://github.com/skuza-oss/vodka/commit/b487da39f130d5f50d24be1eafbdd304084c4671).
+  ReVIve retains its 32-lane waves and both descriptor heap sizes.
 - Water pass ordering and loader support come from
   [HombaGay420’s VODKA port](https://github.com/skuza-oss/vodka/pull/2671)
   of [aptenstudio’s change](https://github.com/larpcity/larp/pull/6825),
