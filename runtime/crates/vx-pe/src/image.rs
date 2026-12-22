@@ -483,4 +483,274 @@ mod tests {
         let tls = info.tls.expect("TLS directory present");
         assert_eq!(tls.callback_rvas, vec![0x1200]);
     }
+
+    #[test]
+    fn image_more_import_symbol_and_codeview_key() {
+        assert_eq!(
+            ImportSymbol::Name {
+                hint: 7,
+                name: "CreateFileW".into()
+            }
+            .to_string(),
+            "CreateFileW"
+        );
+        assert_eq!(ImportSymbol::Ordinal(0).to_string(), "#0");
+        assert_eq!(ImportSymbol::Ordinal(65_535).to_string(), "#65535");
+
+        let cv = CodeViewInfo {
+            pdb_path: "game.pdb".into(),
+            guid: [
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+                0x70, 0x80,
+            ],
+            age: 0x1A2B,
+        };
+        assert_eq!(cv.symbol_key(), "67452301AB89EFCD10203040506070801A2B");
+        let mut zero = CodeViewInfo {
+            pdb_path: "other.pdb".into(),
+            guid: [0; 16],
+            age: 0,
+        };
+        assert_eq!(zero.symbol_key(), format!("{}0", "0".repeat(32)));
+        zero.age = 0xABCD_EF01;
+        assert_eq!(zero.symbol_key(), format!("{}ABCDEF01", "0".repeat(32)));
+    }
+
+    #[test]
+    fn image_more_info_helpers_sections_imports_subsystems() {
+        let info = ImageInfo {
+            machine: MACHINE_AMD64,
+            characteristics: layout::file_flags::DLL | 0x0002,
+            timestamp: 0x1234_5678,
+            subsystem: layout::subsystem::WINDOWS_GUI,
+            dll_characteristics: 0,
+            image_base: IMAGE_BASE,
+            size_of_image: 0x5000,
+            entry_rva: 0x1000,
+            stack_reserve: 0x10_0000,
+            stack_commit: 0x1000,
+            sections: vec![
+                SectionInfo {
+                    name: ".text".into(),
+                    rva: 0x1000,
+                    virtual_size: 0x100,
+                    file_offset: 0x200,
+                    file_size: 0x200,
+                    characteristics: 0x6000_0020,
+                },
+                SectionInfo {
+                    name: ".data".into(),
+                    rva: 0x2000,
+                    virtual_size: 0,
+                    file_offset: 0x400,
+                    file_size: 0x80,
+                    characteristics: 0,
+                },
+                SectionInfo {
+                    name: ".bss".into(),
+                    rva: 0x3000,
+                    virtual_size: 0x50,
+                    file_offset: 0xFFFF_FFE0,
+                    file_size: 0x50,
+                    characteristics: 0,
+                },
+            ],
+            imports: vec![
+                ImportModule {
+                    dll: "KERNEL32.dll".into(),
+                    entries: vec![
+                        ImportEntry {
+                            symbol: ImportSymbol::Name {
+                                hint: 0,
+                                name: "ExitProcess".into(),
+                            },
+                            iat_slot_rva: 0x5000,
+                        },
+                        ImportEntry {
+                            symbol: ImportSymbol::Ordinal(7),
+                            iat_slot_rva: 0x5008,
+                        },
+                    ],
+                },
+                ImportModule {
+                    dll: "USER32.dll".into(),
+                    entries: vec![ImportEntry {
+                        symbol: ImportSymbol::Ordinal(1),
+                        iat_slot_rva: 0x5010,
+                    }],
+                },
+            ],
+            delay_imports: vec![],
+            exports: vec![],
+            tls: None,
+            has_relocations: false,
+            has_exception_table: false,
+            has_load_config: false,
+            codeview: None,
+        };
+        assert!(info.is_dll());
+        assert_eq!(info.import_count(), 3);
+        let mut plain = info.clone();
+        plain.characteristics = 0x0002;
+        assert!(!plain.is_dll());
+        assert!(has_flag(layout::file_flags::DLL, layout::file_flags::DLL));
+        assert!(!has_flag(0, layout::file_flags::DLL));
+        assert!(has_flag(1, 1));
+        assert!(!has_flag(0, 0));
+
+        assert_eq!(info.rva_to_file_offset(0x0F00), None);
+        assert_eq!(info.rva_to_file_offset(0x1000), Some(0x200));
+        assert_eq!(info.rva_to_file_offset(0x10FF), Some(0x2FF));
+        assert_eq!(
+            info.rva_to_file_offset(0x1100),
+            None,
+            "virtual size ends the section"
+        );
+        assert_eq!(info.rva_to_file_offset(0x1500), None);
+        assert_eq!(info.rva_to_file_offset(0x2000), Some(0x400));
+        assert_eq!(info.rva_to_file_offset(0x207F), Some(0x47F));
+        assert_eq!(
+            info.rva_to_file_offset(0x2080),
+            None,
+            "zero virtual size uses file size"
+        );
+        assert_eq!(info.rva_to_file_offset(0x3000), Some(0xFFFF_FFE0));
+        assert_eq!(info.rva_to_file_offset(0x3010), Some(0xFFFF_FFF0));
+        assert_eq!(
+            info.rva_to_file_offset(0x3020),
+            None,
+            "offset overflow is not backed"
+        );
+        assert_eq!(info.rva_to_file_offset(u32::MAX), None);
+
+        for (value, name) in [
+            (layout::subsystem::WINDOWS_GUI, "windows-gui"),
+            (layout::subsystem::WINDOWS_CUI, "windows-cui"),
+            (layout::subsystem::XBOX, "xbox"),
+            (layout::subsystem::XBOX_CODE_CATALOG, "xbox-code-catalog"),
+            (0, "other"),
+            (999, "other"),
+        ] {
+            let mut x = info.clone();
+            x.subsystem = value;
+            assert_eq!(x.subsystem_name(), name, "{value}");
+        }
+    }
+
+    #[test]
+    fn image_more_va_utf8_and_import_conversion() {
+        assert_eq!(va_to_rva(IMAGE_BASE, IMAGE_BASE).ok(), Some(0));
+        assert_eq!(
+            va_to_rva(IMAGE_BASE + 0x1234, IMAGE_BASE).ok(),
+            Some(0x1234)
+        );
+        assert_eq!(
+            va_to_rva(IMAGE_BASE + u64::from(u32::MAX), IMAGE_BASE).ok(),
+            Some(u32::MAX)
+        );
+        assert!(matches!(
+            va_to_rva(IMAGE_BASE + u64::from(u32::MAX) + 1, IMAGE_BASE),
+            Err(PeError::Malformed(_))
+        ));
+        assert!(matches!(
+            va_to_rva(IMAGE_BASE - 1, IMAGE_BASE),
+            Err(PeError::Malformed(_))
+        ));
+        assert!(va_to_rva(0, IMAGE_BASE).is_err());
+
+        assert_eq!(utf8(b""), "");
+        assert_eq!(utf8(b"abc"), "abc");
+        assert_eq!(utf8(&[0x66, 0x6F, 0xFF]), "fo\u{FFFD}");
+        assert_eq!(utf8(&[0xE2, 0x28, 0xA1]), "\u{FFFD}(\u{FFFD}");
+
+        assert_eq!(
+            convert_import(Import::Ordinal(123)),
+            ImportSymbol::Ordinal(123)
+        );
+        assert_eq!(
+            convert_import(Import::Name(42, b"HeapAlloc")),
+            ImportSymbol::Name {
+                hint: 42,
+                name: "HeapAlloc".into()
+            }
+        );
+        assert_eq!(
+            convert_import(Import::Name(0, &[0xFF])),
+            ImportSymbol::Name {
+                hint: 0,
+                name: "\u{FFFD}".into()
+            }
+        );
+    }
+
+    #[test]
+    fn image_more_parse_reports_fields_and_tls_variants() {
+        let data = build_pe_with_tls_callback(IMAGE_BASE + 0x1200);
+        let info = ImageInfo::parse(&data).expect("minimal PE parses");
+        assert_eq!(info.machine, MACHINE_AMD64);
+        assert_eq!(info.characteristics, 0);
+        assert!(!info.is_dll());
+        assert_eq!(info.subsystem, layout::subsystem::WINDOWS_CUI);
+        assert_eq!(info.subsystem_name(), "windows-cui");
+        assert_eq!(info.entry_rva, 0x1000);
+        assert_eq!(info.image_base, IMAGE_BASE);
+        assert_eq!(info.size_of_image, SIZE_OF_IMAGE);
+        assert!(info.imports.is_empty());
+        assert!(info.delay_imports.is_empty());
+        assert!(info.exports.is_empty());
+        assert_eq!(info.import_count(), 0);
+        assert!(!info.has_relocations);
+        assert!(!info.has_exception_table);
+        assert!(!info.has_load_config);
+        assert!(info.codeview.is_none());
+        assert_eq!(info.sections.len(), 1);
+        let section = &info.sections[0];
+        assert_eq!(section.name, ".tls");
+        assert_eq!(section.rva, 0x1000);
+        assert_eq!(section.virtual_size, 0x2000);
+        assert_eq!(section.file_offset, 0x200);
+        assert_eq!(section.file_size, 0x200);
+        assert_eq!(section.characteristics, 0);
+        let tls = info.tls.as_ref().expect("TLS directory");
+        assert_eq!(tls.directory_rva, 0x1000);
+        assert_eq!(tls.callbacks_va, IMAGE_BASE + 0x1100);
+        assert_eq!(tls.callback_rvas, vec![0x1200]);
+        assert_eq!(info.rva_to_file_offset(0x1000), Some(0x200));
+        assert_eq!(info.rva_to_file_offset(0x11FF), Some(0x3FF));
+        assert_eq!(info.rva_to_file_offset(0x1200), None);
+
+        let callbacks = 0x200 + layout::TLS64_ADDRESS_OF_CALLBACKS;
+        let mut two = data.clone();
+        two[0x308..0x310].copy_from_slice(&(IMAGE_BASE + 0x1300).to_le_bytes());
+        let tls = ImageInfo::parse(&two).unwrap().tls.unwrap();
+        assert_eq!(tls.callback_rvas, vec![0x1200, 0x1300]);
+        let mut bad_second = two.clone();
+        bad_second[0x308..0x310]
+            .copy_from_slice(&(IMAGE_BASE + SIZE_OF_IMAGE as u64).to_le_bytes());
+        let err = ImageInfo::parse(&bad_second).expect_err("second callback past image");
+        assert!(matches!(err, PeError::Malformed(_)), "{err:?}");
+
+        let mut no_callbacks = data.clone();
+        no_callbacks[callbacks..callbacks + 8].copy_from_slice(&0u64.to_le_bytes());
+        let tls = ImageInfo::parse(&no_callbacks).unwrap().tls.unwrap();
+        assert_eq!((tls.directory_rva, tls.callbacks_va), (0x1000, 0));
+        assert!(tls.callback_rvas.is_empty());
+
+        let mut outside = data.clone();
+        outside[callbacks..callbacks + 8].copy_from_slice(&(IMAGE_BASE + 0x5000).to_le_bytes());
+        let err = ImageInfo::parse(&outside).expect_err("callback array outside sections");
+        assert!(matches!(err, PeError::Malformed(_)), "{err:?}");
+
+        let mut no_directory = data.clone();
+        let tls_dir = 0x98 + 112 + 9 * 8;
+        no_directory[tls_dir..tls_dir + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(ImageInfo::parse(&no_directory).unwrap().tls.is_none());
+
+        let mut arm = data.clone();
+        arm[0x84..0x86].copy_from_slice(&0xAA64u16.to_le_bytes());
+        let err = ImageInfo::parse(&arm).expect_err("non-AMD64 rejected");
+        assert!(matches!(err, PeError::Unsupported(_)), "{err:?}");
+        assert!(ImageInfo::parse(b"MZ").is_err());
+        assert!(ImageInfo::parse(&[]).is_err());
+    }
 }
