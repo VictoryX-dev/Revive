@@ -554,4 +554,103 @@ mod tests {
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
     }
+    static PUSHED_SLOTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+    extern "system" fn record_push(slot: u64) -> u64 {
+        PUSHED_SLOTS.lock().unwrap().push(slot);
+        0
+    }
+
+    #[test]
+    fn defer_queues_zeroes_the_record_and_the_limit_pushes_the_oldest_early() {
+        // Only this test touches the module's globals; reset what it sets and leave them clean.
+        placed(0);
+        assert!(!active());
+        HAS_WAITING.store(false, Release);
+        MOST.store(0, Relaxed);
+        EARLY_SAID.store(0, Relaxed);
+        for c in &FRAME {
+            c.store(0, Relaxed);
+        }
+        let mut record: u32 = 0xDEAD_BEEF;
+        let slot = std::ptr::from_mut(&mut record) as u64;
+
+        // No detour placed: the record is cleared and the slot queued, but nothing is sent.
+        defer(slot);
+        assert_eq!(
+            record, 0,
+            "the record's first word is cleared for the pool's link"
+        );
+        assert!(HAS_WAITING.load(Acquire));
+        assert_eq!(FRAME[DEFERRED].load(Relaxed), 1);
+        assert_eq!(QUEUE.lock().unwrap().entries.len(), 1);
+        assert_eq!(MOST.load(Relaxed), 1);
+        send();
+        assert_eq!(QUEUE.lock().unwrap().entries.len(), 1);
+        assert_eq!(FRAME[PUSHED].load(Relaxed), 0);
+
+        // Placed: active, but a slot from this frame has not waited FRAMES and is not ready.
+        placed(record_push as *const () as usize);
+        assert!(active());
+        send();
+        assert_eq!(QUEUE.lock().unwrap().entries.len(), 1);
+        assert!(HAS_WAITING.load(Acquire));
+        assert_eq!(FRAME[EARLY].load(Relaxed), 0);
+        assert!(PUSHED_SLOTS.lock().unwrap().is_empty());
+
+        // Filling to LIMIT keeps every slot; each defer past it sends the oldest early.
+        for _ in 0..LIMIT {
+            defer(slot);
+        }
+        {
+            let q = QUEUE.lock().unwrap();
+            assert_eq!(q.entries.len(), LIMIT);
+            assert_eq!(q.stamped, 0);
+            assert_eq!(q.entries.front().unwrap().stamp, 0);
+        }
+        assert_eq!(FRAME[DEFERRED].load(Relaxed), LIMIT as u64 + 1);
+        assert_eq!(FRAME[EARLY].load(Relaxed), 1);
+        assert_eq!(FRAME[PUSHED].load(Relaxed), 1);
+        assert_eq!(FRAME[WAITED_FRAMES].load(Relaxed), 0);
+        assert_eq!(EARLY_SAID.load(Relaxed), 1);
+        assert_eq!(MOST.load(Relaxed), LIMIT as u64 + 1);
+        assert_eq!(*PUSHED_SLOTS.lock().unwrap(), vec![slot]);
+        defer(slot);
+        assert_eq!(QUEUE.lock().unwrap().entries.len(), LIMIT);
+        assert_eq!(FRAME[EARLY].load(Relaxed), 2);
+        assert_eq!(FRAME[PUSHED].load(Relaxed), 2);
+        assert_eq!(EARLY_SAID.load(Relaxed), 1);
+        assert_eq!(*PUSHED_SLOTS.lock().unwrap(), vec![slot, slot]);
+        // At exactly LIMIT waiting nothing more is sent.
+        send();
+        assert_eq!(QUEUE.lock().unwrap().entries.len(), LIMIT);
+        assert_eq!(FRAME[PUSHED].load(Relaxed), 2);
+
+        // Not placed any more; nulled reports nothing outside diagnostics; the line is quiet.
+        placed(0);
+        assert!(!active());
+        assert_eq!(
+            nulled(slot, true, || "a texture".into(), || "test".into()),
+            None
+        );
+        assert_eq!(
+            nulled(slot, false, || "a texture".into(), || "test".into()),
+            None
+        );
+        line(60.0);
+
+        // Leave the shared queue as it was found.
+        {
+            let mut q = QUEUE.lock().unwrap();
+            q.entries.clear();
+            q.stamped = 0;
+        }
+        HAS_WAITING.store(false, Release);
+        MOST.store(0, Relaxed);
+        EARLY_SAID.store(0, Relaxed);
+        for c in &FRAME {
+            c.store(0, Relaxed);
+        }
+        PUSHED_SLOTS.lock().unwrap().clear();
+    }
 }
