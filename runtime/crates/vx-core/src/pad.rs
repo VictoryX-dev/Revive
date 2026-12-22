@@ -180,3 +180,121 @@ mod tests {
         assert_eq!(keys.len(), 24);
     }
 }
+
+#[cfg(test)]
+mod pad_more_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn pad_more_every_control_has_its_documented_key_and_order() {
+        assert_eq!(
+            PadControl::ALL,
+            &[
+                PadControl::Menu,
+                PadControl::View,
+                PadControl::A,
+                PadControl::B,
+                PadControl::X,
+                PadControl::Y,
+                PadControl::Up,
+                PadControl::Down,
+                PadControl::Left,
+                PadControl::Right,
+                PadControl::LeftShoulder,
+                PadControl::RightShoulder,
+                PadControl::LeftStick,
+                PadControl::RightStick,
+                PadControl::LeftTrigger,
+                PadControl::RightTrigger,
+                PadControl::LeftStickUp,
+                PadControl::LeftStickDown,
+                PadControl::LeftStickLeft,
+                PadControl::LeftStickRight,
+                PadControl::RightStickUp,
+                PadControl::RightStickDown,
+                PadControl::RightStickLeft,
+                PadControl::RightStickRight,
+            ]
+        );
+        let want = [
+            (PadControl::Menu, VK_ESCAPE),
+            (PadControl::View, VK_TAB),
+            (PadControl::A, VK_RETURN),
+            (PadControl::B, VK_BACK),
+            (PadControl::X, b'X'),
+            (PadControl::Y, b'Y'),
+            (PadControl::Up, VK_UP),
+            (PadControl::Down, VK_DOWN),
+            (PadControl::Left, VK_LEFT),
+            (PadControl::Right, VK_RIGHT),
+            (PadControl::LeftShoulder, b'Q'),
+            (PadControl::RightShoulder, b'E'),
+            (PadControl::LeftStick, b'F'),
+            (PadControl::RightStick, b'H'),
+            (PadControl::LeftTrigger, b'Z'),
+            (PadControl::RightTrigger, b'C'),
+            (PadControl::LeftStickUp, b'W'),
+            (PadControl::LeftStickDown, b'S'),
+            (PadControl::LeftStickLeft, b'A'),
+            (PadControl::LeftStickRight, b'D'),
+            (PadControl::RightStickUp, b'I'),
+            (PadControl::RightStickDown, b'K'),
+            (PadControl::RightStickLeft, b'J'),
+            (PadControl::RightStickRight, b'L'),
+        ];
+        assert_eq!(want.len(), PadControl::ALL.len());
+        for (control, key) in want {
+            assert_eq!(fallback_key(control), key, "{control:?}");
+        }
+    }
+
+    #[test]
+    fn pad_more_letter_positions_are_unique_and_look_up_only_listed_letters() {
+        let mut scans: Vec<u32> = LETTER_POSITIONS.iter().map(|&(scan, _)| scan).collect();
+        let mut letters: Vec<u8> = LETTER_POSITIONS.iter().map(|&(_, letter)| letter).collect();
+        assert_eq!(LETTER_POSITIONS.len(), 17);
+        scans.sort_unstable();
+        letters.sort_unstable();
+        let (scan_count, letter_count) = (scans.len(), letters.len());
+        scans.dedup();
+        letters.dedup();
+        assert_eq!((scans.len(), letters.len()), (scan_count, letter_count));
+        for &(scan, letter) in &LETTER_POSITIONS {
+            assert_eq!(letter_position(letter), Some(scan), "{letter}");
+            assert!((b'A'..=b'Z').contains(&letter));
+            assert!(!(b'0'..=b'9').contains(&letter));
+        }
+        for missing in [0, 1, b'0', b'M', b'N', b'O', b'P', b'V', b'B', 0xFF] {
+            assert_eq!(letter_position(missing), None, "{missing}");
+        }
+    }
+
+    #[test]
+    fn pad_more_layout_swap_accepts_only_ascii_upper_and_passes_the_us_scan_code() {
+        let seen = Cell::new(0);
+        let letter = letter_in_layout(b'Q', |scan| {
+            seen.set(scan);
+            u32::from(b'A')
+        });
+        assert_eq!((seen.get(), letter), (0x10, b'A'));
+
+        for (mapped, want) in [
+            (0x40, b'Q'),
+            (0x41, b'A'),
+            (0x5A, b'Z'),
+            (0x5B, b'Q'),
+            (0x61, b'Q'),
+            (0x100, b'Q'),
+            (0, b'Q'),
+        ] {
+            assert_eq!(letter_in_layout(b'Q', |_| mapped), want, "{mapped:#x}");
+        }
+        let scanned = Cell::new(0);
+        let untouched = letter_in_layout(b'M', |_| {
+            scanned.set(scanned.get() + 1);
+            u32::from(b'Z')
+        });
+        assert_eq!((untouched, scanned.get()), (b'M', 0));
+    }
+}
