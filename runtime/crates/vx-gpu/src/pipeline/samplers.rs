@@ -346,3 +346,115 @@ mod tests {
         assert_eq!(identity(), b"title places");
     }
 }
+
+#[cfg(test)]
+mod samplers_more_tests {
+    use super::*;
+
+    fn sampler(w: &Words) -> StaticSampler {
+        StaticSampler {
+            filter: w[0],
+            address: [w[1], w[2], w[3]],
+            mip_lod_bias: f32::from_bits(w[4]),
+            max_anisotropy: w[5],
+            comparison: w[6],
+            border: w[7],
+            min_lod: f32::from_bits(w[8]),
+            max_lod: f32::from_bits(w[9]),
+        }
+    }
+
+    fn state(d: &D3D12_STATIC_SAMPLER_DESC) -> Words {
+        [
+            d.Filter.0 as u32,
+            d.AddressU.0 as u32,
+            d.AddressV.0 as u32,
+            d.AddressW.0 as u32,
+            d.MipLODBias.to_bits(),
+            d.MaxAnisotropy,
+            d.ComparisonFunc.0 as u32,
+            d.BorderColor.0 as u32,
+            d.MinLOD.to_bits(),
+            d.MaxLOD.to_bits(),
+        ]
+    }
+
+    #[test]
+    fn words_round_trips_every_title_sampler_and_unusual_bits() {
+        for (at, w) in TITLE.iter().enumerate() {
+            assert_eq!(words(&sampler(w)), *w, "TITLE[{at}]");
+        }
+        let special: Words = [
+            0xFFFF_FFFF,
+            0x8000_0000,
+            0x7FC0_0001,
+            0x0000_0001,
+            f32::NAN.to_bits(),
+            0,
+            0xFFFF_FFFF,
+            0x8000_0000,
+            (-0.0f32).to_bits(),
+            f32::INFINITY.to_bits(),
+        ];
+        assert_eq!(words(&sampler(&special)), special);
+        let zero = [0u32; 10];
+        assert_eq!(words(&sampler(&zero)), zero);
+    }
+
+    #[test]
+    fn static_sampler_desc_carries_the_words_register_space_and_visibility() {
+        let w: Words = [
+            0x15,
+            4,
+            3,
+            2,
+            (-1.5f32).to_bits(),
+            16,
+            7,
+            2,
+            f32::MIN_POSITIVE.to_bits(),
+            100.0f32.to_bits(),
+        ];
+        for (register, space, visibility) in [
+            (0, 0, D3D12_SHADER_VISIBILITY_ALL),
+            (1, 0x4000_1234, D3D12_SHADER_VISIBILITY_PIXEL),
+            (u32::MAX, u32::MAX, D3D12_SHADER_VISIBILITY_VERTEX),
+        ] {
+            let d = static_sampler_desc(&w, register, space, visibility);
+            assert_eq!(state(&d), w);
+            assert_eq!(d.ShaderRegister, register);
+            assert_eq!(d.RegisterSpace, space);
+            assert_eq!(d.ShaderVisibility, visibility);
+        }
+        for (at, w) in TITLE.iter().enumerate() {
+            let d = static_sampler_desc(w, 2, 3, D3D12_SHADER_VISIBILITY_GEOMETRY);
+            assert_eq!(state(&d), *w, "TITLE[{at}]");
+            assert_eq!((d.ShaderRegister, d.RegisterSpace), (2, 3));
+            assert_eq!(d.ShaderVisibility, D3D12_SHADER_VISIBILITY_GEOMETRY);
+        }
+    }
+
+    #[test]
+    fn sentinel_space_is_the_hash_tag_over_the_reserved_base() {
+        for places in [b"a".as_slice(), b"sampler places", &[0u8, 1, 2, 3, 255]] {
+            let d = sentinel(places).expect("a sentinel");
+            let hash = blake3::hash(places);
+            let tag =
+                u32::from_le_bytes(hash.as_bytes()[..4].try_into().unwrap()) & SENTINEL_SPACE_MASK;
+            assert_eq!(d.RegisterSpace, SENTINEL_SPACE_BASE | tag);
+            assert_eq!(d.RegisterSpace >> 28, 4);
+            assert_eq!(d.ShaderRegister, GENERATION);
+            assert_eq!(d.ShaderVisibility, D3D12_SHADER_VISIBILITY_ALL);
+            assert_eq!(state(&d), TITLE[0]);
+        }
+        assert!(sentinel(&[]).is_none());
+    }
+
+    #[test]
+    fn run_own_flag_is_read_and_cleared_once() {
+        assert!(!take_run_own());
+        RUN_OWN.set(true);
+        assert!(take_run_own());
+        assert!(!take_run_own());
+    }
+}
