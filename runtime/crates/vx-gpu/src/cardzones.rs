@@ -388,6 +388,8 @@ pub(crate) struct Layer {
     /// the order they run (their number: behind all of them). Set by
     /// [`layers_before`].
     at: Option<usize>,
+    /// Among them, and ahead of every other ([`layer_with`]).
+    first: bool,
     /// Sent ahead: how it was sent, a submission of its own. Among the
     /// submission's lists, it is sent as they are.
     sent: Sending,
@@ -428,11 +430,12 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
             };
             let zones = OnList::default();
             zones.marks().stamps = Some(stamps);
-            Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
+            Layer { list: 0, zones, queue: 0, ahead: false, at: None, first: false, sent: Sending::default() }
         }
     };
     layer.zones.reset();
     (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
+    layer.first = false;
     layer.sent = Sending::default();
     marked(list, &layer.zones, key(name), None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
@@ -653,6 +656,20 @@ pub(crate) fn layers_before(run: usize, queue: usize) {
     });
 }
 
+/// `list`, one of the layer's own begun with `ahead` off, goes to `queue` in the call of its
+/// submission's lists, ahead of them all (`crate::host`'s `SentWith`).
+pub(crate) fn layer_with(list: &ID3D12GraphicsCommandList, queue: usize) {
+    if !on() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && !x.ahead) {
+            (layer.at, layer.queue, layer.first) = (Some(0), queue, true);
+        }
+    });
+}
+
 /// At the end of a submission's preparing on host queue `queue`, with
 /// `runs` title lists: the lists of the layer's own it recorded, those not
 /// placed yet behind every title list, in the order the queues run them
@@ -664,7 +681,7 @@ pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
     }
     layers_before(runs, queue);
     let mut layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
-    layers.sort_by_key(|l| (l.at.unwrap_or(0), !l.ahead));
+    layers.sort_by_key(|l| (l.at.unwrap_or(0), !l.ahead, !l.first));
     layers
 }
 
@@ -1026,6 +1043,7 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    write_whole(frames, &all);
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
@@ -1055,6 +1073,42 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
+}
+
+/// With `VICTORYX_CARD_TIMES_FILE=<path>`: every row of a report, not its heaviest forty alone, added to that
+/// file. A line `# report <n>, <frames> frames`, then a row a line: milliseconds a frame, stretches a frame, the
+/// longest stretch in ms and the name, with tabs between.
+fn write_whole(frames: f64, rows: &[(f64, f64, f64, String)]) {
+    static FILE: OnceLock<Option<Mutex<(std::fs::File, u64)>>> = OnceLock::new();
+    let file = FILE.get_or_init(|| {
+        let path = std::env::var_os("VICTORYX_CARD_TIMES_FILE").filter(|p| !p.is_empty())?;
+        match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(file) => Some(Mutex::new((file, 0))),
+            Err(e) => {
+                tracing::warn!("VICTORYX_CARD_TIMES_FILE: {} does not open: {e}", path.display());
+                None
+            }
+        }
+    });
+    let Some(file) = file else {
+        return;
+    };
+    let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+    file.1 += 1;
+    let text = whole(file.1, frames, rows);
+    if let Err(e) = std::io::Write::write_all(&mut file.0, text.as_bytes()) {
+        tracing::warn!("VICTORYX_CARD_TIMES_FILE: a report was not written: {e}");
+    }
+}
+
+/// The text of report `n` in [`write_whole`]'s file.
+fn whole(n: u64, frames: f64, rows: &[(f64, f64, f64, String)]) -> String {
+    use std::fmt::Write;
+    let mut text = format!("# report {n}, {frames:.0} frames\n");
+    for (ms, stretches, longest, name) in rows {
+        let _ = writeln!(text, "{ms:.5}\t{stretches:.3}\t{longest:.4}\t{name}");
+    }
+    text
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
@@ -1097,6 +1151,19 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod whole_tests {
+    /// A row the log's forty leave out is in the file, and its name may hold spaces.
+    #[test]
+    fn every_row_of_a_report_is_written() {
+        let rows: Vec<_> = (0..60).map(|k| (f64::from(60 - k), 1.5, 0.25, format!("draws: pixel {k}"))).collect();
+        let text = super::whole(3, 100.0, &rows);
+        assert_eq!(text.lines().count(), 61);
+        assert_eq!(text.lines().next(), Some("# report 3, 100 frames"));
+        assert_eq!(text.lines().last(), Some("1.00000\t1.500\t0.2500\tdraws: pixel 59"));
     }
 }
 

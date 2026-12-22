@@ -74,6 +74,11 @@ unsafe extern "C" {
 /// Set once the process is ending: no more thread notices.
 static EXITING: AtomicBool = AtomicBool::new(false);
 
+/// Whether the process is ending.
+pub(crate) fn exiting() -> bool {
+    EXITING.load(Ordering::SeqCst)
+}
+
 /// How long title images may take to detach before the process ends anyway
 /// (a thread ended while holding a lock their detach code wants).
 const DETACH_DEADLINE: Duration = Duration::from_secs(5);
@@ -99,6 +104,9 @@ extern "C" fn detach_all() {
         "process exit: ending other threads, detaching title images"
     );
     EXITING.store(true, Ordering::SeqCst);
+    // A thread that walks stacks may have stopped this one, or be about to:
+    // ended in between, it would leave it stopped. It looks at the above first.
+    drop(crate::stacks::WALK.lock());
     // As on Windows, a lock a thread held when it ended stays taken; detach
     // code that waits for one would hang the exit. The watchdog runs before
     // the other threads end: a thread that ends can hold the heap lock or

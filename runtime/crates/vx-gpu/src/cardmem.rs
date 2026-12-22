@@ -41,7 +41,7 @@
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -445,24 +445,187 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
+/// under four fifths of the budget (`VICTORYX_PLACE_LIMIT` may say another
+/// share, [`place_limit`]). Copies are made as the world loads, before its
+/// textures and targets are on the card: the rest is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= place_limit(&f, crate::host::uma_opt());
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
+    // With VICTORYX_PLACE_AT_RESET=1, for [`RESET_GRACE`] after a frame
+    // reset other than the first (the upscaler or its quality changed
+    // mid-game; [`frame_reset`]) the line is the target, by
+    // the use at the reset: the title makes its render-size set again while
+    // the old one is still being released, so the use is past the budget
+    // for seconds. Without this every copy made then went to PC memory and
+    // stayed there for the rest of the run (31-33 fps before the change, 19
+    // after). Ported from MrEikka/jaxe 22318a8 (GPL-3.0-or-later).
+    if let Some(at_reset) = after_reset() {
+        let may = reserve_placement(&PLACED_SINCE_RESET, f.used.min(at_reset), f.target(), bytes);
+        if may {
+            PLACED_SINCE.fetch_add(bytes, Relaxed);
+        }
+        return may;
     }
-    may
+    reserve_placement(&PLACED_SINCE, f.used, place_limit(&f, crate::host::uma_opt(), place_percent()), bytes)
+}
+
+/// Takes `bytes` of the room under `limit` past `used` and what `placed`
+/// holds, in one step: two threads that test and then add apart can both
+/// take the last of it. Ported from MrEikka/jaxe 22318a8 (GPL-3.0-or-later).
+fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
+    placed
+        .fetch_update(Relaxed, Relaxed, |current| {
+            let next = current.checked_add(bytes)?;
+            (next <= limit.checked_sub(used)?).then_some(next)
+        })
+        .is_ok()
 }
 
 /// What the use may come to by placing copies in the card's memory: on an
-/// AMD APU the target, elsewhere four fifths of the budget. The UMA arm is
-/// ported from neon-agi/tequila 3b383a4 (GPL-3.0-or-later).
-fn place_limit(f: &Figures, uma: bool) -> u64 {
-    if uma { f.target() } else { f.budget / 10 * 8 }
+/// AMD APU the target; elsewhere four fifths of the budget, or `percent` of
+/// it (`VICTORYX_PLACE_LIMIT`) held to the target. The UMA arm is ported
+/// from neon-agi/tequila 3b383a4 (GPL-3.0-or-later); the share and the hold
+/// to the target from MrEikka/jaxe 22318a8 (GPL-3.0-or-later), which places
+/// up to nine tenths on budgets of 9 GiB or more.
+fn place_limit(f: &Figures, uma: bool, percent: Option<u64>) -> u64 {
+    match percent {
+        _ if uma => f.target(),
+        // Unset: exactly the limit as it was, in whole tenths.
+        None => f.budget / 10 * 8,
+        Some(percent) => f.target().min((u128::from(f.budget) * u128::from(percent) / 100) as u64),
+    }
+}
+
+/// `VICTORYX_PLACE_LIMIT`: the percent of the budget copies of title
+/// memory may fill the card to, 1 to 100 (held to the target); unset or
+/// any other value, four fifths. More keeps more copies on the card, where
+/// it reads them without crossing the bus, but leaves less room for the
+/// textures and targets made later: past the budget the system moves memory
+/// out, a stall of many frames (jaxe keeps four fifths under 9 GiB for
+/// that). Read once.
+fn place_percent() -> Option<u64> {
+    static PERCENT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        let raw = std::env::var_os("VICTORYX_PLACE_LIMIT");
+        let percent = parse_place_percent(raw.as_deref());
+        match (percent, raw) {
+            (Some(p), _) => tracing::info!(
+                "card memory: copies of title memory placed up to {p}% of the budget (VICTORYX_PLACE_LIMIT)"
+            ),
+            (None, Some(raw)) if !raw.to_string_lossy().trim().is_empty() => {
+                tracing::warn!("VICTORYX_PLACE_LIMIT: {raw:?} is not a percent from 1 to 100; four fifths");
+            }
+            (None, _) => {}
+        }
+        percent
+    })
+}
+
+/// A percent from 1 to 100, a trailing `%` allowed; `None` for anything else.
+fn parse_place_percent(value: Option<&std::ffi::OsStr>) -> Option<u64> {
+    let percent = value?.to_str()?.trim().trim_end_matches('%').trim().parse::<u64>().ok()?;
+    (1..=100).contains(&percent).then_some(percent)
+}
+
+/// How long after a frame reset copies are placed by the use before it
+/// ([`frame_reset`]). Long enough for the title to release the old
+/// render-size set and make the new one, then the usual limit holds again.
+const RESET_GRACE: Duration = Duration::from_secs(20);
+/// The title's frame resets so far; the first is the start's.
+static RESETS: AtomicU64 = AtomicU64::new(0);
+/// When the grace of the last frame reset past the first ends, in
+/// `crate::host::now_ms`; 0 when there is none, or once it has ended. Plain
+/// atomics, not a lock: [`may_place`] asks for every copy placed, for the
+/// rest of the run, so outside a grace it must cost one load.
+static GRACE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// The use at that reset. Stored before [`GRACE_UNTIL_MS`] (release) and
+/// read after it (acquire), so a reader that sees the end sees this use.
+static GRACE_USED: AtomicU64 = AtomicU64::new(0);
+/// The bytes [`may_place`] allowed since the last frame reset, in its grace.
+static PLACED_SINCE_RESET: AtomicU64 = AtomicU64::new(0);
+
+/// The title's frame reset (`crate::dlss::resetting`). The first is taken
+/// for the start's and changes nothing. With `VICTORYX_PLACE_AT_RESET=1`
+/// ([`place_at_reset`]), after a later one copies are placed up to the
+/// target by the use before it for [`RESET_GRACE`] ([`may_place`]), and
+/// then by the usual limit again. Every reset is logged with its frame,
+/// switch on or off: whether the title resets more than once before the
+/// world is up decides whether this may become the default. Ported from
+/// MrEikka/jaxe 22318a8 (GPL-3.0-or-later).
+pub(crate) fn frame_reset() {
+    let n = RESETS.fetch_add(1, Relaxed) + 1;
+    let on = place_at_reset();
+    let figures = figures();
+    if n < 2 || !on {
+        tracing::info!(
+            "card memory: frame reset {n} at frame {}, use {} MB{}",
+            crate::frame::current(),
+            figures.map_or(0, |f| f.used >> 20),
+            if n < 2 { " (taken for the start's)" } else { "" }
+        );
+        return;
+    }
+    let Some(f) = figures else { return };
+    PLACED_SINCE_RESET.store(0, Relaxed);
+    GRACE_USED.store(f.used, Relaxed);
+    // Never 0 (that is "none"): now_ms() counts from its first call.
+    GRACE_UNTIL_MS.store(crate::host::now_ms() + RESET_GRACE.as_millis() as u64, Release);
+    tracing::info!(
+        "card memory: frame reset {n} at frame {}, use {} MB of a target of {} MB: for {} s copies of title memory \
+         are placed on the card up to the target (VICTORYX_PLACE_AT_RESET)",
+        crate::frame::current(),
+        f.used >> 20,
+        f.target() >> 20,
+        RESET_GRACE.as_secs()
+    );
+}
+
+/// `VICTORYX_PLACE_AT_RESET`: `1` (also `on`/`true`/`yes`) turns the
+/// placement after a frame reset on; unset or anything else, off. Off by
+/// default because the first reset is only taken for the start's: if the
+/// title also resets on its way from the menu into the world, the grace
+/// would place copies up to the target by the menu's low use during the
+/// world load, and the textures and targets made after could push the card
+/// past its budget (a stall of many frames). Not yet checked on this title.
+/// Read once, logged once.
+fn place_at_reset() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_place_at_reset(std::env::var_os("VICTORYX_PLACE_AT_RESET").as_deref());
+        tracing::info!(on, "card memory: copies placed by the use before a frame reset (VICTORYX_PLACE_AT_RESET)");
+        on
+    })
+}
+
+/// Whether a `VICTORYX_PLACE_AT_RESET` value turns the switch on: `1`,
+/// `on`, `true` or `yes`, case and surrounding whitespace ignored.
+fn parse_place_at_reset(value: Option<&std::ffi::OsStr>) -> bool {
+    value.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| {
+        ["1", "on", "true", "yes"].iter().any(|word| v.eq_ignore_ascii_case(word))
+    })
+}
+
+/// The use at the last frame reset, while within [`RESET_GRACE`] of it.
+/// Outside a grace (before a second reset, and again once it has ended) one
+/// atomic load and no clock read: the first call past the end clears
+/// [`GRACE_UNTIL_MS`], so later ones stop at the load.
+fn after_reset() -> Option<u64> {
+    let until = GRACE_UNTIL_MS.load(Acquire);
+    if until == 0 {
+        return None;
+    }
+    if in_grace(until, crate::host::now_ms()) {
+        return Some(GRACE_USED.load(Relaxed));
+    }
+    // Only this grace's end: a reset in between has stored a later one.
+    let _ = GRACE_UNTIL_MS.compare_exchange(until, 0, Relaxed, Relaxed);
+    None
+}
+
+/// Whether `now_ms` is before the grace's end `until_ms` (0: no grace).
+fn in_grace(until_ms: u64, now_ms: u64) -> bool {
+    now_ms < until_ms
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -862,9 +1025,11 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 mod tests {
     use super::{
         BudgetWindow, CARD_OVER_MOST, COPY_PACK_UNDER, Figures, LOWER_FRAMES, MOST_PRESSURE, Pressure, RAISE_FRAMES,
-        Sample, format_host_memory, host_memory_mb, packs_on, place_limit, reserve_for, share_decision,
-        shares_by_need, uma_budget_cap, uma_figures,
+        RESET_GRACE, Sample, format_host_memory, host_memory_mb, in_grace, packs_on, parse_place_at_reset,
+        parse_place_percent, place_limit,
+        reserve_for, reserve_placement, share_decision, shares_by_need, uma_budget_cap, uma_figures,
     };
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;
@@ -1015,12 +1180,115 @@ mod tests {
     #[test]
     fn the_placement_limit_is_the_target_on_an_apu_and_four_fifths_elsewhere() {
         let f = Figures { budget: 16 * GB, system: 16 * GB, used: 0 };
-        assert_eq!(place_limit(&f, true), 15 * GB);
+        assert_eq!(place_limit(&f, true, None), 15 * GB);
         // not UMA: today's limit, four fifths of the budget in whole tenths
-        assert_eq!(place_limit(&f, false), 16 * GB / 10 * 8);
+        assert_eq!(place_limit(&f, false, None), 16 * GB / 10 * 8);
         let small = Figures { budget: 3 * GB + 7, system: 4 * GB, used: GB };
-        assert_eq!(place_limit(&small, true), small.target());
-        assert_eq!(place_limit(&small, false), (3 * GB + 7) / 10 * 8);
+        assert_eq!(place_limit(&small, true, None), small.target());
+        assert_eq!(place_limit(&small, false, None), (3 * GB + 7) / 10 * 8);
+    }
+
+    #[test]
+    fn an_asked_placement_share_is_held_to_the_target_and_leaves_an_apu_alone() {
+        let f = Figures { budget: 16 * GB, system: 16 * GB, used: 0 };
+        // jaxe's nine tenths
+        assert_eq!(place_limit(&f, false, Some(90)), 16 * GB * 9 / 10);
+        assert_eq!(place_limit(&f, false, Some(50)), 8 * GB);
+        // past the target (15 of 16 GB) it is the target
+        assert_eq!(place_limit(&f, false, Some(100)), f.target());
+        assert_eq!(place_limit(&f, false, Some(95)), f.target());
+        assert_eq!(place_limit(&f, true, Some(50)), f.target());
+        // no figure overflows
+        let huge = Figures { budget: u64::MAX, system: u64::MAX, used: 0 };
+        assert_eq!(place_limit(&huge, false, Some(100)), huge.target());
+    }
+
+    #[test]
+    fn the_placement_share_reads_a_percent_from_1_to_100() {
+        use std::ffi::OsStr;
+        let read = |s: &str| parse_place_percent(Some(OsStr::new(s)));
+        assert_eq!(parse_place_percent(None), None);
+        assert_eq!(read("90"), Some(90));
+        assert_eq!(read(" 85% "), Some(85));
+        assert_eq!(read("1"), Some(1));
+        assert_eq!(read("100"), Some(100));
+        for bad in ["", "0", "101", "-5", "0.9", "ninety"] {
+            assert_eq!(read(bad), None, "{bad:?}");
+        }
+    }
+
+    /// Ported from MrEikka/jaxe 22318a8 (GPL-3.0-or-later).
+    #[test]
+    fn only_one_racing_request_can_take_the_last_bytes() {
+        let placed = AtomicU64::new(0);
+        let barrier = std::sync::Barrier::new(8);
+        let winners = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        reserve_placement(&placed, 16, 24, 8)
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| usize::from(w.join().unwrap())).sum::<usize>()
+        });
+        assert_eq!(winners, 1);
+        assert_eq!(placed.load(Relaxed), 8);
+        assert!(!reserve_placement(&placed, 25, 24, 0));
+        assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn the_grace_after_a_frame_reset_ends_after_twenty_seconds() {
+        let at = 5_000;
+        let until = at + RESET_GRACE.as_millis() as u64;
+        // 0 is no grace, whatever the clock
+        assert!(!in_grace(0, 0));
+        assert!(!in_grace(0, at));
+        assert!(in_grace(until, at));
+        assert!(in_grace(until, until - 1));
+        assert!(!in_grace(until, until));
+        // a clock read before the reset is still in it
+        assert!(in_grace(until, at - 1_000));
+    }
+
+    #[test]
+    fn the_placement_after_a_reset_is_off_unless_asked() {
+        use std::ffi::OsStr;
+        assert!(!parse_place_at_reset(None));
+        for off in ["", " ", "0", "off", "false", "no", "2", "maybe"] {
+            assert!(!parse_place_at_reset(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "Yes"] {
+            assert!(parse_place_at_reset(Some(OsStr::new(on))), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn in_the_grace_copies_fill_to_the_target_by_the_use_at_the_reset() {
+        // 16 GB card: target 15 GB, usual line 12.8 GB. At the reset 11 GB
+        // were in use; the old render-size set pushes the use to 15.5 GB.
+        let f = Figures { budget: 16 * GB, system: 16 * GB, used: 31 * GB / 2 };
+        let at_reset = 11 * GB;
+        let placed = AtomicU64::new(0);
+        // the usual line refuses everything
+        assert!(!reserve_placement(&placed, f.used, place_limit(&f, false, None), MB));
+        // the grace line takes up to 4 GB past the use at the reset
+        assert!(reserve_placement(&placed, f.used.min(at_reset), f.target(), 4 * GB - MB));
+        assert!(reserve_placement(&placed, f.used.min(at_reset), f.target(), MB));
+        assert!(!reserve_placement(&placed, f.used.min(at_reset), f.target(), 1));
+    }
+
+    #[test]
+    fn a_placement_is_taken_exactly_up_to_the_limit() {
+        // the same line as the test-then-add it replaced: used + placed + bytes <= limit
+        let placed = AtomicU64::new(0);
+        assert!(reserve_placement(&placed, 10, 30, 12));
+        assert!(reserve_placement(&placed, 10, 30, 8));
+        assert!(!reserve_placement(&placed, 10, 30, 1));
+        assert_eq!(placed.load(Relaxed), 20);
+        assert!(reserve_placement(&placed, 10, 30, 0));
     }
 
     #[test]

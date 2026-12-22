@@ -134,7 +134,13 @@ struct List {
 struct Recorded {
     uploads: Vec<Vec<u8>>,
     host: Option<Arc<HostLease>>,
-    state: crate::draw::State,
+    /// Boxed: a submission takes it and gives the list a spare one, and the
+    /// state is over a kilobyte, copied at each hand-over when held inline.
+    state: Box<crate::draw::State>,
+    /// `state` is a spare cleared when its last submission was recycled
+    /// ([`spare_state`]), and nothing has used it since: the next reset only
+    /// has to bind its pipeline. Every use of the state takes the mark.
+    pristine: bool,
     earlier: Vec<Part>,
     gate: Vec<ValueWait>,
     taken: bool,
@@ -198,6 +204,7 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 #[inline]
 fn with_back_state(back: &mut Recorded, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = back.host.as_ref() else { return };
+    back.pristine = false;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     f(list, &mut back.state);
@@ -227,6 +234,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         }
         let mut list = locked_recording(this);
         if !waits_in(&list) {
+            list.pristine = false;
             list.state.tables_done();
         }
     }
@@ -341,6 +349,7 @@ pub(crate) fn with_recording<R>(
     }
     // SAFETY: one of our lists, by its table; exclusively recorded on this thread.
     let list = unsafe { recording(this) };
+    list.pristine = false;
     let host = list.host.as_ref()?;
     Some(f(host, &mut list.state))
 }
@@ -354,7 +363,7 @@ pub(crate) struct Detached {
     _uploads: Vec<Vec<u8>>,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
-    _state: Option<crate::draw::State>,
+    _state: Option<Box<crate::draw::State>>,
 }
 
 impl Detached {
@@ -365,7 +374,9 @@ impl Detached {
 
 /// A host list that has run and waits to be used again, and the bytes of
 /// upload memory it keeps.
-struct Idle(crate::host::HostList, u64);
+/// Boxed: a host list is kilobytes, and a hundred or more a frame go from
+/// this pool to a lease and back.
+struct Idle(Box<crate::host::HostList>, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -408,11 +419,15 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
 /// recording. At most [`IDLE_MOST`]'s count of them.
-static SPARE_STATES: parking_lot::Mutex<Vec<crate::draw::State>> = parking_lot::Mutex::new(Vec::new());
+static SPARE_STATES: parking_lot::Mutex<Vec<Box<crate::draw::State>>> = parking_lot::Mutex::new(Vec::new());
 
-/// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> crate::draw::State {
-    SPARE_STATES.lock().pop().unwrap_or_default()
+/// A cleared draw state ([`SPARE_STATES`]), or a new one, and whether it
+/// came cleared from the pool (a new one is cleared at its first reset).
+fn spare_state() -> (Box<crate::draw::State>, bool) {
+    match SPARE_STATES.lock().pop() {
+        Some(state) => (state, true),
+        None => (Box::default(), false),
+    }
 }
 
 /// Host allocator kind for a title command list of type `kind` (`2` = compute).
@@ -431,7 +446,7 @@ fn idle_bucket(alloc_kind: usize) -> usize {
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one of `alloc_kind` is kept.
-fn idle_list(alloc_kind: usize) -> Option<crate::host::HostList> {
+fn idle_list(alloc_kind: usize) -> Option<Box<crate::host::HostList>> {
     let mut idle = IDLE.lock();
     let Idle(list, bytes) = idle.0[idle_bucket(alloc_kind)].pop()?;
     idle.1 -= bytes;
@@ -441,13 +456,13 @@ fn idle_list(alloc_kind: usize) -> Option<crate::host::HostList> {
 
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list(alloc_kind: usize) -> Option<crate::host::HostList> {
+fn fresh_list(alloc_kind: usize) -> Option<Box<crate::host::HostList>> {
     match idle_list(alloc_kind) {
         Some(list) => {
             list.open();
             Some(list)
         }
-        None => crate::host::host().and_then(|h| h.new_list_kind(alloc_kind).ok()),
+        None => crate::host::host().and_then(|h| h.new_list_kind(alloc_kind).ok()).map(Box::new),
     }
 }
 
@@ -455,20 +470,22 @@ fn fresh_list(alloc_kind: usize) -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list(alloc_kind: usize) -> Option<crate::host::HostList> {
-    idle_list(alloc_kind).or_else(|| crate::host::host().and_then(|h| h.new_closed_list_kind(alloc_kind).ok()))
+fn spare_list(alloc_kind: usize) -> Option<Box<crate::host::HostList>> {
+    idle_list(alloc_kind)
+        .or_else(|| crate::host::host().and_then(|h| h.new_closed_list_kind(alloc_kind).ok()).map(Box::new))
 }
 
 /// Recycle only after both the queue and any borrowers of this closed list
 /// have finished. The final `Arc` may go away on either side of a reset.
 struct HostLease {
-    host: Option<crate::host::HostList>,
+    /// Boxed for its whole life, as in the idle pool ([`Idle`]).
+    host: Option<Box<crate::host::HostList>>,
     ran: std::sync::atomic::AtomicBool,
 }
 
 impl HostLease {
     #[allow(clippy::arc_with_non_send_sync)]
-    fn new(host: crate::host::HostList) -> Arc<Self> {
+    fn new(host: Box<crate::host::HostList>) -> Arc<Self> {
         Arc::new(Self {
             host: Some(host),
             ran: std::sync::atomic::AtomicBool::new(false),
@@ -480,7 +497,7 @@ impl std::ops::Deref for HostLease {
     type Target = crate::host::HostList;
 
     fn deref(&self) -> &Self::Target {
-        self.host.as_ref().expect("host taken only at drop")
+        self.host.as_deref().expect("host taken only at drop")
     }
 }
 
@@ -593,7 +610,7 @@ fn cut_with(
     this: This,
     wait: ValueWait,
     forward_pix: bool,
-    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+    make_fresh: impl FnOnce() -> Option<Box<crate::host::HostList>>,
 ) {
     waited_at(&wait);
     if this.is_null() {
@@ -709,7 +726,7 @@ fn end_at_write_with(
     what: Written,
     bytes: usize,
     forward_pix: bool,
-    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+    make_fresh: impl FnOnce() -> Option<Box<crate::host::HostList>>,
 ) {
     use crate::queues::{WRITE_ENDED, WRITE_JOINED, WRITE_NO_LIST, write};
     // SAFETY: the title passes one of our lists; a list is recorded by one
@@ -864,12 +881,14 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 }
 
 impl Recorded {
-    fn take_payload(&mut self) -> (Vec<Vec<u8>>, crate::draw::State) {
-        (std::mem::take(&mut self.uploads), std::mem::replace(&mut self.state, spare_state()))
+    fn take_payload(&mut self) -> (Vec<Vec<u8>>, Box<crate::draw::State>) {
+        let (spare, cleared) = spare_state();
+        self.pristine = cleared;
+        (std::mem::take(&mut self.uploads), std::mem::replace(&mut self.state, spare))
     }
 }
 
-type TakenRecording = (Arc<HostLease>, Vec<Part>, Vec<ValueWait>, Vec<Vec<u8>>, crate::draw::State);
+type TakenRecording = (Arc<HostLease>, Vec<Part>, Vec<ValueWait>, Vec<Vec<u8>>, Box<crate::draw::State>);
 
 /// Both detach paths replace the entire recording under the same guard as
 /// `tables_done`. A repeated submission takes the spare and repeats only syncs.
@@ -1040,7 +1059,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
     let mut recorded = Recorded {
         host: match made {
             Made::Title => crate::host::host().and_then(|h| match h.new_list_kind(host_kind(kind)) {
-                Ok(list) => Some(list),
+                Ok(list) => Some(Box::new(list)),
                 Err(e) => {
                     tracing::warn!(error = %e, "command lists: no host command list");
                     None
@@ -1101,6 +1120,7 @@ extern "system" fn close(this: This) -> HRESULT {
     if !this.is_null() {
         // SAFETY: the title passes one of our lists; closed on its recording thread.
         let list = unsafe { recording(this) };
+        list.pristine = false;
         if let Some(host) = list.host.as_ref() {
             list.state.flush_counts();
             crate::descriptor::host::clear_list_memo(std::ptr::from_ref(&**host) as usize);
@@ -1119,7 +1139,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // Every submission of the list has run (submissions are waited for).
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
-    {
+    let pristine = {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { recording(this) };
@@ -1133,12 +1153,20 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.syncs = 0;
         // SAFETY: exclusive reset on `this`; `open_events` is disjoint from `recorded`.
         unsafe { (*this.cast_mut().cast::<List>()).open_events.get_mut() }.clear();
-    }
+        std::mem::take(&mut list.pristine)
+    };
     with_state(this, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
-        state.reset(pipeline);
+        if pristine {
+            // Cleared when its last submission was recycled and untouched since:
+            // clearing it again would only walk its empty tables. Ported from
+            // skuza-oss/vodka 823ce57 (GPL-3.0-or-later).
+            state.reset_cleared(pipeline);
+        } else {
+            state.reset(pipeline);
+        }
     });
     S_OK
 }
@@ -1161,15 +1189,6 @@ pub(crate) struct Barrier {
 /// recorded here as the texture barrier it stands for
 /// (`crate::barriers::title_transition`).
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
-    use windows::core::Interface;
-    // A title texture's host texture is named by enhanced barriers alone
-    // (`crate::barriers`): a legacy barrier that names one names no
-    // resource on the host, which is every resource. A texture of the
-    // layer's own (an object at a loaded handle) is named as it is.
-    let host = |r: This| -> Option<This> {
-        let (copy, _) = crate::resource::host_side(r)?;
-        Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
-    };
     match b.kind {
         0 => {
             // A split barrier's first half: its second half transitions.
@@ -1183,33 +1202,80 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             }
             None
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
-            } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                // A depth texture's unordered access is its colour twin's
-                // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write, one of the layer's own.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
-                }
-            },
-            ..*b
-        }),
+        _ => legacy_barrier(b, LegacyOperand::resolve, |operand| operand.hold(list)),
+    }
+}
+
+/// What an operand of a legacy aliasing or unordered access barrier names
+/// on the host ([`LegacyOperand::resolve`]), before the list holds it.
+enum LegacyOperand {
+    /// Every resource: a null operand, or a title texture, whose host
+    /// texture enhanced barriers alone name (`crate::barriers`).
+    Every,
+    /// A texture of the layer's own (an object at a loaded handle), named
+    /// as it is.
+    Own(Arc<crate::resource::HostTexture>),
+    /// A depth texture's colour twin: its unordered access is the twin's
+    /// (the host gives the depth texture none), so the barrier is on the
+    /// texture shaders write (ported from MrEikka/jaxe c3a9cd2,
+    /// GPL-3.0-or-later).
+    Twin(Arc<crate::resource::Twin>),
+}
+
+impl LegacyOperand {
+    /// The host side of `resource`; `uav`: for an unordered access barrier,
+    /// which prefers the twin. `None` for a resource the host has no texture
+    /// of (a buffer).
+    fn resolve(resource: This, uav: bool) -> Option<Self> {
+        if resource.is_null() {
+            return Some(Self::Every);
+        }
+        if uav && let Some(twin) = crate::resource::uav_barrier_twin(resource) {
+            return Some(Self::Twin(twin));
+        }
+        let (copy, _) = crate::resource::host_side(resource)?;
+        Some(if copy.rest().is_some() { Self::Own(copy) } else { Self::Every })
+    }
+
+    /// The raw resource the host barrier names, held by `list` until its
+    /// reset, as a view of it would be: the barrier only borrows the
+    /// pointer, and a release of the title's object before the list runs
+    /// would free what it names.
+    fn hold(self, list: &crate::host::HostList) -> This {
+        use windows::core::Interface;
+        match self {
+            Self::Every => std::ptr::null(),
+            Self::Own(copy) => {
+                let raw = copy.texture.as_raw().cast_const().cast();
+                list.hold(Box::new(copy));
+                raw
+            }
+            Self::Twin(twin) => {
+                list.holds_twin(&twin);
+                twin.colour.texture.as_raw().cast_const().cast()
+            }
+        }
+    }
+}
+
+/// A legacy aliasing (kind 1) or unordered access (kind 2) barrier `b` on
+/// the host: each operand `resolve`d, then `hold`ed. An aliasing barrier
+/// resolves both before it holds either, so one the host cannot name keeps
+/// nothing alive for nothing. `None` if an operand has no host side.
+/// After skuza-oss/vodka 0baee1c (GPL-3.0-or-later), which took the holds
+/// from mynzjerko's larp f93a07e9 by way of ByBogdy.
+fn legacy_barrier<T>(
+    b: &Barrier,
+    resolve: impl Fn(This, bool) -> Option<T>,
+    mut hold: impl FnMut(T) -> This,
+) -> Option<Barrier> {
+    match b.kind {
+        1 => {
+            let before = resolve(b.first, false)?;
+            let after = resolve(b.second as This, false)?;
+            Some(Barrier { first: hold(before), second: hold(after) as u64, ..*b })
+        }
+        2 => Some(Barrier { first: hold(resolve(b.first, true)?), ..*b }),
         _ => None,
     }
 }
@@ -2318,6 +2384,9 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = vx_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
+    // Asked for now, not at the first draw: one list's missing pipelines
+    // are made together (`VICTORYX_PIPELINE_ASK_AHEAD`; never waits).
+    crate::pipeline::ask_ahead(pipeline);
     with_state(this, |_, state| state.set_pipeline(pipeline));
 }
 
@@ -3423,6 +3492,22 @@ pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
     thin::submitted(lists)
 }
 
+/// [`thin_submitted`], giving `send` the lists ahead of the first cut at a
+/// memory wait as soon as they are translated (`VICTORYX_THIN_PREFIX_SEND`).
+pub(crate) fn thin_submitted_prefix(lists: &[This], send: impl FnOnce(&[This])) -> Vec<This> {
+    thin::submitted_prefix(lists, send)
+}
+
+/// `VICTORYX_THIN_PREFIX_SEND` (off by default; `1` on).
+pub(crate) fn thin_prefix_send() -> bool {
+    thin::prefix_send()
+}
+
+/// The time a submission took after [`thin_submitted`].
+pub(crate) fn thin_sent(time: std::time::Duration) {
+    thin::sent(time);
+}
+
 /// Held around the title's rewrite of a global block's table: excludes draws
 /// from reading persistent tables written during the rewrite.
 pub fn thin_drain() -> Option<impl Sized> {
@@ -3440,6 +3525,17 @@ pub(crate) fn tables_rewriting() -> bool {
     thin::rewriting()
 }
 
+/// A submission whose prefix may go to the card now
+/// (`VICTORYX_THIN_PREFIX_SEND`): none while a global table rewrite is under
+/// way. Held until its rest is translated.
+pub(crate) fn thin_prefix_open() -> Option<ThinOpen> {
+    thin::try_open()
+}
+
+/// A submission whose prefix went, until its rest is translated
+/// ([`thin_prefix_open`]).
+pub(crate) use thin::Open as ThinOpen;
+
 /// Persistent table `i` is about to be written (`crate::tablefill`).
 pub(crate) fn table_writing(i: u32) {
     thin::table_writing(i);
@@ -3454,6 +3550,76 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+/// Legacy barriers: an aliasing barrier holds both operands or neither, only
+/// an unordered access barrier asks for the twin, and null operands stay
+/// every resource. After skuza-oss/vodka 0baee1c (GPL-3.0-or-later).
+#[cfg(test)]
+mod legacy_barrier_tests {
+    use super::{Barrier, LegacyOperand, UAV_BARRIER, legacy_barrier};
+    use std::sync::Arc;
+
+    #[test]
+    fn aliasing_holds_both_operands_or_neither() {
+        let (a, b) = (Arc::new(1u8), Arc::new(2u8));
+        let weak = [Arc::downgrade(&a), Arc::downgrade(&b)];
+        let alias = Barrier { kind: 1, flags: 3, first: Arc::as_ptr(&a).cast(), second: Arc::as_ptr(&b) as u64, last: 7 };
+        let mut held: Vec<Arc<u8>> = Vec::new();
+        // The second operand has no host side: nothing is held.
+        let only_first = |r, _| (r == alias.first).then(|| a.clone());
+        assert!(legacy_barrier(&alias, only_first, |o: Arc<u8>| {
+            held.push(o);
+            std::ptr::null()
+        })
+        .is_none());
+        assert!(held.is_empty());
+        assert_eq!(Arc::strong_count(&a), 1);
+        let both = |r, uav: bool| {
+            assert!(!uav);
+            Some(if r == alias.first { a.clone() } else { b.clone() })
+        };
+        let mapped = legacy_barrier(&alias, both, |o: Arc<u8>| {
+            let raw = Arc::as_ptr(&o).cast();
+            held.push(o);
+            raw
+        })
+        .unwrap();
+        assert_eq!((mapped.first, mapped.second, mapped.flags, mapped.last), (alias.first, alias.second, 3, 7));
+        // The list's holds keep both alive after the title lets go.
+        drop((a, b));
+        assert!(weak.iter().all(|w| w.strong_count() == 1));
+        drop(held);
+        assert!(weak.iter().all(|w| w.upgrade().is_none()));
+    }
+
+    #[test]
+    fn only_unordered_access_asks_for_the_twin_and_null_stays_every_resource() {
+        let twin = Arc::new(1u8);
+        let uav = Barrier { first: Arc::as_ptr(&twin).cast(), ..UAV_BARRIER };
+        let mut held = None;
+        let mapped = legacy_barrier(&uav, |_, uav| uav.then(|| twin.clone()), |o: Arc<u8>| {
+            let raw = Arc::as_ptr(&o).cast();
+            held = Some(o);
+            raw
+        })
+        .unwrap();
+        assert_eq!(mapped.first, uav.first);
+        assert!(held.is_some());
+        for kind in [1, 2] {
+            let every = Barrier { kind, ..UAV_BARRIER };
+            let mapped = legacy_barrier(&every, LegacyOperand::resolve, |o| {
+                assert!(matches!(o, LegacyOperand::Every));
+                std::ptr::null()
+            })
+            .unwrap();
+            assert!(mapped.first.is_null() && mapped.second == 0);
+        }
+        // An operand with no host side drops the barrier.
+        assert!(legacy_barrier::<()>(&uav, |_, _| None, |_| unreachable!()).is_none());
+        // Transitions are not legacy barriers here.
+        assert!(legacy_barrier::<()>(&Barrier { kind: 0, ..UAV_BARRIER }, |_, _| Some(()), |_| std::ptr::null()).is_none());
+    }
+}
 
 /// A copy of a subresource past the texture's last must not be recorded:
 /// the layout lookup finds none, which is not the no-bracket path
@@ -3503,7 +3669,7 @@ mod pix_table_tests {
 
     fn test_list(host: crate::host::HostList) -> Box<List> {
         let recorded = Recorded {
-            host: Some(HostLease::new(host)),
+            host: Some(HostLease::new(Box::new(host))),
             ..Recorded::default()
         };
         Box::new(List {
@@ -3579,7 +3745,7 @@ mod pix_table_tests {
             reference: 0,
             mask: None,
         };
-        cut_with(this, zero_wait, true, || Some(part1));
+        cut_with(this, zero_wait, true, || Some(Box::new(part1)));
 
         // Part 0 closed with 2 balanced EndEvents; Part 1 immediately replayed
         // both open BeginEvent scopes in stack order.
@@ -3610,7 +3776,7 @@ mod pix_table_tests {
         apply_pix_marker_if(this, marker(EventKind::BeginEvent, "Lighting"), true);
         let (part2, log2) = mock_host_list();
         end_at_write_with(this, scratch_addr, Written::Value(2), 4, true, || {
-            Some(part2)
+            Some(Box::new(part2))
         });
 
         log1.assert_no_failures();
@@ -3852,5 +4018,40 @@ mod spec_guard_tests {
         assert_eq!(indirect_buffer_address(0x1000, 64, 48, 32), None);
         assert_eq!(indirect_buffer_address(u64::MAX - 8, 64, 16, 16), None);
         assert_eq!(indirect_buffer_address(0x1000, 64, u64::MAX, 4), None);
+    }
+}
+
+#[cfg(test)]
+mod pristine_tests {
+    use super::*;
+
+    /// A submission takes a list's state and leaves it a spare: one cleared
+    /// from the pool is pristine (its reset only binds the pipeline), a new
+    /// one is not (its first reset clears it as before).
+    #[test]
+    fn only_a_pooled_spare_leaves_the_list_pristine() {
+        let mut recorded = Recorded::default();
+        assert!(!recorded.pristine);
+        SPARE_STATES.lock().push(Box::default());
+        let (_, taken) = recorded.take_payload();
+        assert!(recorded.pristine, "the spare came cleared from the pool");
+        drop(taken);
+        SPARE_STATES.lock().clear();
+        let (_, _) = recorded.take_payload();
+        assert!(!recorded.pristine, "a new state is cleared at its first reset");
+    }
+
+    /// Whatever touches the state of a list with a host takes the mark.
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn a_use_of_the_state_takes_the_mark() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skip: no D3D12 host");
+            return;
+        };
+        let Ok(list) = host.new_closed_list_kind(crate::allocators::DIRECT) else { return };
+        let mut recorded = Recorded { host: Some(HostLease::new(Box::new(list))), pristine: true, ..Recorded::default() };
+        with_back_state(&mut recorded, |_, s| s.upload_block(0x1000, 16));
+        assert!(!recorded.pristine);
     }
 }

@@ -22,6 +22,7 @@
 
 #include "D3D12MemAlloc.h"
 
+#include <atomic>
 #include <combaseapi.h>
 #include <mutex>
 #include <algorithm>
@@ -4842,6 +4843,10 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
     outInfo.pPrivateData = block->PrivateData();
 }
 
+// vx-gpu: whether the last search of `CreateAllocationRequest` below leaves out the lists that cannot
+// hold the allocation (`vx_d3d12ma_create`, VICTORYX_TEXHEAP_FAST_SEARCH); false: every list, as released.
+std::atomic<bool> g_VxNarrowSearch{true};
+
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
     UINT64 allocAlignment,
@@ -4985,7 +4990,22 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     }
 
     // Worst case, full search has to be done
-    while (++nextListIndex < m_ListsCount)
+    // vx-gpu, after ByBogdy/victory-bogdy V2.4 (GPL-3.0-or-later): a list's blocks are all smaller than those of
+    // the lists after it, so a list before allocSize's has none that holds the allocation; and where
+    // FindFreeBlock finds nothing from sizeForNextList's list on, those lists are empty. Only the lists between
+    // are searched, with the same result: a heap that cannot take a texture no longer has every free block it
+    // has walked.
+    UINT32 searchEnd = m_ListsCount;
+    if (g_VxNarrowSearch.load(std::memory_order_relaxed))
+    {
+        const UINT32 lowest = GetListIndex(allocSize);
+        if (nextListIndex + 1 < lowest)
+            nextListIndex = lowest - 1;
+        UINT32 upperIndex = 0;
+        if (FindFreeBlock(sizeForNextList, upperIndex) == NULL)
+            searchEnd = D3D12MA_MIN(m_ListsCount, GetListIndex(sizeForNextList));
+    }
+    while (++nextListIndex < searchEnd)
     {
         nextListBlock = m_FreeList[nextListIndex];
         while (nextListBlock)

@@ -24,6 +24,8 @@ use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 use crate::{HleExport, HleModule, hle_export};
 
+mod opens;
+
 /// The host's own function: what the import would have been bound to.
 macro_rules! host {
     ($dll:literal, $name:literal: $ty:ty) => {{
@@ -294,6 +296,23 @@ pub extern "system" fn CreateFileW(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    let given = opens::flags_for(access, flags, opens::buffered());
+    opens::count(access, flags, given);
+    create_file_w_as_given(path, access, share, security, disposition, given, template)
+}
+
+/// [`CreateFileW`] with `flags` passed through as they are: for our own
+/// opens (DirectStorage's archive handles), which choose their flags
+/// themselves and must not get the title's ([`opens`]).
+pub(crate) fn create_file_w_as_given(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+) -> Handle {
     let p = wide(path);
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
@@ -315,6 +334,9 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    let given = opens::flags_for(access, flags, opens::buffered());
+    opens::count(access, flags, given);
+    let flags = given;
     match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -349,6 +371,11 @@ pub extern "system" fn CreateFile2(
     disposition: u32,
     params: *const c_void,
 ) -> Handle {
+    // The flags are in the params; a changed copy is passed, never the
+    // title's own params written.
+    // SAFETY: the title's params, or null.
+    let own = unsafe { opens::params_for(access, params, opens::buffered()) };
+    let params = own.as_ref().map_or(params, |c| std::ptr::from_ref(c).cast());
     let p = wide(path);
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),

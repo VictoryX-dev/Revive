@@ -275,6 +275,58 @@ pub fn live() -> bool {
     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
 }
 
+/// The switch of [`defer_reset`].
+pub const DEFER_RESET_SWITCH: &str = "VICTORYX_DEFER_UPSCALER_RESET";
+
+/// The words [`DEFER_RESET_SWITCH`] takes.
+const DEFER_RESET_WORDS: [&str; 9] = ["auto", "1", "on", "true", "yes", "0", "off", "false", "no"];
+
+/// Whether a change of the upscaler or its mode made in the settings menu
+/// (F10) waits for the next start instead of being taken at the title's
+/// frame reset while it runs (the menu still saves it and says so). A hang
+/// guard: of nine device removals (`0x887A0006`) in users' logs, five came
+/// one to three seconds after such a change was taken at the frame reset,
+/// which makes the upscaler's context and the render-size targets again
+/// while frames are in flight.
+///
+/// `VICTORYX_DEFER_UPSCALER_RESET`: `auto` (the default: unset, empty, or a
+/// value that is none of its words) defers on AMD hosts only; `1` (or another
+/// on word) on every host; `0` (or another off word) never defers, so F10
+/// changes are taken live as before. Read once; the host is asked at each
+/// call (the menu asks after the device is made). Before the device is made,
+/// `auto` does not defer.
+///
+/// Ported from skuza-oss/vodka (`LARP_DEFER_UPSCALER_RESET`) via
+/// VGLALALA/vodka-rdna (GPL-3.0-or-later).
+pub fn defer_reset() -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        defer_reset_asked(vx_core::switch::word_in(
+            DEFER_RESET_SWITCH,
+            std::env::var_os(DEFER_RESET_SWITCH).as_deref(),
+            &DEFER_RESET_WORDS,
+        ))
+    });
+    defer_reset_for(crate::host::host().is_some_and(|h| h.is_amd()), asked)
+}
+
+/// What a word of [`DEFER_RESET_WORDS`] asks for: `None` (`auto`) leaves it
+/// to the host, and so does no word (unset, empty, or a value that is none of
+/// them): `auto` is the default.
+fn defer_reset_asked(word: Option<&str>) -> Option<bool> {
+    let word = word?;
+    match word.to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// [`defer_reset`] on an AMD host (`amd`) or another.
+fn defer_reset_for(amd: bool, asked: Option<bool>) -> bool {
+    asked.unwrap_or(amd)
+}
+
 /// For the settings menu: how the upscaler stands against what was asked
 /// for: which answers (and FSR's version), why one asked is not there, or
 /// when what is asked is taken; empty with nothing to say.
@@ -387,6 +439,7 @@ pub(crate) fn adjust_sampler_mip_bias(desc: D3D12_SAMPLER_DESC, native_bias: f32
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    crate::cardmem::frame_reset();
     MIP_BIAS_RATIO.clear();
     crate::rr::reset_guides(None);
     let asked = asked_for();
@@ -429,6 +482,10 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     // (For the performance HUD: one store, read a few times a second.)
     let sides = [w, h, width, height].map(|v| u64::from(v.clamp(0, 0xFFFF) as u16));
     RENDER_SIZE.store(sides[0] | sides[1] << 16 | sides[2] << 32 | sides[3] << 48, Relaxed);
+    // The split of large indirect dispatches is bounded by every size the
+    // title renders at (`VICTORYX_SMART_SPLIT`).
+    crate::indirect::note_render_size(w.max(0) as u32, h.max(0) as u32);
+    crate::indirect::note_render_size(width.max(0) as u32, height.max(0) as u32);
     (w, h)
 }
 
@@ -637,6 +694,43 @@ pub(crate) fn result_text(result: u32) -> String {
 /// that NGX gave none.
 pub(crate) fn init_result_text(init_result: Option<i32>) -> String {
     init_result.map_or("not given".to_owned(), |result| result_text(result as u32))
+}
+
+#[cfg(test)]
+mod defer_reset_tests {
+    use super::{DEFER_RESET_SWITCH, DEFER_RESET_WORDS, defer_reset_asked, defer_reset_for};
+    use std::ffi::OsStr;
+
+    fn asked(value: Option<&str>) -> Option<bool> {
+        defer_reset_asked(vx_core::switch::word_in(DEFER_RESET_SWITCH, value.map(OsStr::new), &DEFER_RESET_WORDS))
+    }
+
+    #[test]
+    fn upscaler_changes_wait_for_the_next_start_on_amd_by_default() {
+        for (amd, value, wanted) in [
+            // `auto` by default: AMD hosts wait, others take F10 changes live.
+            (true, None, true),
+            (false, None, false),
+            (true, Some(""), true),
+            (false, Some(""), false),
+            (true, Some("maybe"), true),
+            (false, Some("maybe"), false),
+            // Off words: live on every host.
+            (true, Some("0"), false),
+            (true, Some("off"), false),
+            (true, Some("No"), false),
+            // `auto`: on AMD hosts only.
+            (true, Some("auto"), true),
+            (true, Some(" AUTO "), true),
+            (false, Some("auto"), false),
+            // On words: every host.
+            (false, Some("1"), true),
+            (true, Some("1"), true),
+            (false, Some("Yes"), true),
+        ] {
+            assert_eq!(defer_reset_for(amd, asked(value)), wanted, "amd {amd}, {value:?}");
+        }
+    }
 }
 
 #[cfg(test)]

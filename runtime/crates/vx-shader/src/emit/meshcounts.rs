@@ -246,6 +246,19 @@ mod wave32_multi_wave_tests {
     use crate::native::{HwStage, MeshIo, NativeProgram, RootParam, RootType, StageIo};
 
     fn lower_multi_wave_mesh(threads: u32, prologue: &[u32]) -> (Option<&'static str>, Vec<String>, Vec<u8>) {
+        let lowered = crate::with_translation_setting(&super::super::TEST_HOST_WAVE32, Some(true), || {
+            meshexact::with_mode(MeshExact::Live, || lower_mesh(threads, true, prologue))
+        });
+        let ops: Vec<String> = crate::emit::lower::int_image_load_tests::dxil_names(&lowered.dxil)
+            .into_iter()
+            .filter_map(|n| n.strip_prefix("dx.op.").map(str::to_string))
+            .collect();
+        (lowered.mesh_class, ops, lowered.dxil)
+    }
+
+    /// Lowers a mesh program of `threads` lanes, run in waves of 64 on the console if
+    /// `wave64`: `prologue`, then the request of the counts and the end.
+    pub(super) fn lower_mesh(threads: u32, wave64: bool, prologue: &[u32]) -> super::Lowered {
         const fn sop2(op: u32, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
             0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
         }
@@ -262,7 +275,7 @@ mod wave32_multi_wave_tests {
         let code: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
         let native = NativeProgram {
             stage: HwStage::Ms,
-            wave64: true,
+            wave64,
             vgprs: 8,
             layout: vec![RootParam {
                 root: RootType::Constants,
@@ -284,7 +297,7 @@ mod wave32_multi_wave_tests {
             }),
             code,
         };
-        let p = crate::ir::build(&native.code, true, 8).expect("ir::build");
+        let p = crate::ir::build(&native.code, wave64, 8).expect("ir::build");
         let st = crate::structure::structure(&p).expect("structure");
         let io = crate::io::raise(&p, &native).expect("io::raise");
         let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
@@ -300,16 +313,7 @@ mod wave32_multi_wave_tests {
             prims: Vec::new(),
             mesh_stride: threads,
         };
-        let lowered = crate::with_translation_setting(
-            &super::super::TEST_HOST_WAVE32,
-            Some(true),
-            || meshexact::with_mode(MeshExact::Live, || super::super::lower(&parts).expect("lower")),
-        );
-        let ops: Vec<String> = crate::emit::lower::int_image_load_tests::dxil_names(&lowered.dxil)
-            .into_iter()
-            .filter_map(|n| n.strip_prefix("dx.op.").map(str::to_string))
-            .collect();
-        (lowered.mesh_class, ops, lowered.dxil)
+        super::super::lower(&parts).expect("lower")
     }
 
     /// Regression coverage for multi-wave Wave32 mesh shaders (DirectX-Specs `SetMeshOutputCounts`
@@ -364,5 +368,57 @@ mod wave32_multi_wave_tests {
             }
         }
         let _ = (&dxil_div, &dxil_uni);
+    }
+}
+
+/// `VICTORYX_MESH_WAVE32` (`super::mesh_wave_size`). Ported from MrEikka/jaxe 22318a8
+/// (GPL-3.0-or-later).
+#[cfg(test)]
+mod mesh_wave32_tests {
+    use super::super::{
+        TEST_HOST_AMD_RDNA4, TEST_HOST_WAVE32, TEST_MESH_WAVE32, mesh_wave_size_for,
+    };
+    use super::wave32_multi_wave_tests::lower_mesh;
+    use crate::with_translation_setting as with;
+
+    // s10 = s8, s11 = s9 (root constants): counts the whole group shares
+    const PROLOGUE: [u32; 2] = [0xBE80_0300 | (10 << 16) | 8, 0xBE80_0300 | (11 << 16) | 9];
+
+    /// The wave size the mesh program of `threads` lanes declares, the switch `asked`, on an
+    /// RDNA 4 card or not, the program run in waves of 64 on the console or not.
+    fn declared(asked: bool, rdna4: bool, wave64: bool, threads: u32) -> Option<u32> {
+        with(&TEST_MESH_WAVE32, Some(asked), || {
+            with(&TEST_HOST_AMD_RDNA4, Some(rdna4), || {
+                with(&TEST_HOST_WAVE32, Some(false), || {
+                    lower_mesh(threads, wave64, &PROLOGUE).wave_size
+                })
+            })
+        })
+    }
+
+    #[test]
+    fn only_console_wave32_mesh_programs_on_rdna4_with_the_switch_declare_wave32() {
+        for threads in [32, 64, 128] {
+            assert_eq!(declared(true, true, false, threads), Some(32), "{threads}");
+            assert_eq!(declared(true, true, true, threads), None, "{threads}");
+            assert_eq!(declared(false, true, false, threads), None, "{threads}");
+            assert_eq!(declared(true, false, false, threads), None, "{threads}");
+        }
+        // (not run through the validator: it allows WaveSize only on compute and node
+        // shaders, see `super::super::mesh_wave_size`)
+    }
+
+    #[test]
+    fn the_rule_alone() {
+        assert_eq!(mesh_wave_size_for(true, true, false), Some(32));
+        for (asked, rdna4, wave64) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+            (false, true, true),
+        ] {
+            assert_eq!(mesh_wave_size_for(asked, rdna4, wave64), None);
+        }
     }
 }

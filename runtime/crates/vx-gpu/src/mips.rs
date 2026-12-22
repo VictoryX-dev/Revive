@@ -154,7 +154,9 @@
 //! (`crate::cardmem`): they may hold what the target leaves. While the
 //! card's use is far under the target nothing is dropped, and the host
 //! textures' heaps grow as they fill (`crate::texheap`). Near it they stop
-//! growing, and the kept side is dropped least recently kept first until
+//! growing, and the kept side is dropped least recently kept first (with
+//! `VICTORYX_TEX_KEEP_HOT`, the ones never taken back before the ones taken
+//! back: [`KeepHot`]; the same bytes go either way) until
 //! the heaps' free space is the budget's reserve and what the use is past
 //! the target less the reserve: `free >= use + reserve - target`, so that
 //! what is in use and not free space fits under the target with the
@@ -432,9 +434,18 @@ struct Buffer {
 /// A transient buffer's bytes, freed with the last reference to them: the
 /// map's, and one per storage request that names memory in them, from the
 /// request's enqueue to its end ([`Hold`]).
+///
+/// With `VICTORYX_MIPS_READ_POOL=1` ([`read_pool`]) the bytes are a block of
+/// a power-of-two size class taken back from an earlier buffer where one is
+/// idle, and given back at the end; off (the default), zeroed bytes of their
+/// own, freed at the end.
 struct Memory {
     at: *mut u8,
     len: usize,
+    /// The block's bytes: its class's for a pooled one ([`read_pool`]), else
+    /// `len`.
+    cap: usize,
+    pooled: bool,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -446,8 +457,11 @@ unsafe impl Sync for Memory {}
 impl Memory {
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Arc<Memory> {
+        if let Some(memory) = read_pool::take(len) {
+            return Arc::new(memory);
+        }
         let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        Arc::new(Memory { at, len, cap: len, pooled: false })
     }
 
     /// The bytes, to read.
@@ -463,8 +477,186 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        if self.pooled {
+            read_pool::give(self.at, self.len, self.cap);
+            return;
+        }
         // SAFETY: the box `zeroed` made, freed only here.
         drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+    }
+}
+
+/// `VICTORYX_MIPS_READ_POOL=1`: the blocks of mip handles' transient read
+/// buffers are kept when a buffer ends, by power-of-two size class from
+/// 4 KiB, up to 128 MiB of them idle, and the next buffer of the class takes
+/// one. A fresh buffer is fresh pages from the system, each faulted in and
+/// zeroed by the kernel on the first write of a storage worker (about 16,000
+/// faults for 64 MiB), which delays the texture's arrival; a kept block's
+/// pages are in already. Blocks idle for [`IDLE`] are freed
+/// ([`trim`], from [`submission`]).
+///
+/// Every idle block is all zeros, so a taken one is handed out as it is: a
+/// storage request writes only the bytes it produces (a stream that ends
+/// short of its destination, a plain read smaller than it), and the rest
+/// must read as zeros, as a fresh buffer's do. A block is cleared over its
+/// buffer's length when it is given back ([`give`]), on the thread that
+/// drops the buffer's last reference (the landing storage worker or the
+/// detile), never on the title's thread that asks for the buffer
+/// ([`read_into`]): clearing tens of MiB there would put on a title
+/// thread the very cost the pool exists to keep off it. Bytes past the
+/// length were never written (a new block is zeroed, and no request names
+/// memory outside its buffer, [`destination`]). (VODKA's form needs
+/// no clearing because its storage queue writes the tails as zeros.) So what
+/// is detiled is the same either way; only where the bytes come from
+/// changes. A failed read is never detiled ([`landed`]). Off (the default):
+/// a buffer of its own, as before. Read once.
+///
+/// Ported from `skuza-oss/vodka` (`mips.rs` read pool, at `da4549a`,
+/// GPL-3.0-or-later).
+mod read_pool {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    use parking_lot::Mutex;
+
+    use super::Memory;
+
+    /// The smallest class: 4 KiB.
+    const MIN_SHIFT: u32 = 12;
+    /// Classes up to 128 MiB; a larger buffer has bytes of its own.
+    const CLASSES: usize = 16;
+    /// The most bytes kept idle.
+    const MOST: usize = 128 << 20;
+    /// A block idle this long is freed.
+    const IDLE: Duration = Duration::from_secs(10);
+
+    struct Pool {
+        /// By class: the idle blocks' addresses and since when they are idle.
+        idle: [Vec<(usize, Instant)>; CLASSES],
+        bytes: usize,
+    }
+
+    static POOL: Mutex<Pool> = Mutex::new(Pool { idle: [const { Vec::new() }; CLASSES], bytes: 0 });
+    /// Buffers that took a kept block, and those that found none.
+    pub(super) static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("VICTORYX_MIPS_READ_POOL")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+            if on {
+                tracing::info!("mips: transient read buffers kept for reuse (VICTORYX_MIPS_READ_POOL)");
+            }
+            on
+        })
+    }
+
+    /// The class of a buffer of `len` bytes, and its block's size; none past
+    /// the largest class.
+    pub(super) fn class_of(len: usize) -> Option<(usize, usize)> {
+        let cap = len.max(1).checked_next_power_of_two()?.max(1 << MIN_SHIFT);
+        let class = (cap.trailing_zeros() - MIN_SHIFT) as usize;
+        (class < CLASSES).then_some((class, cap))
+    }
+
+    /// `len` zeroed bytes from the pool: a kept block (zeroed when it was
+    /// given back, [`give`]), or a new one of the class; none with the pool
+    /// off or past its classes.
+    pub(super) fn take(len: usize) -> Option<Memory> {
+        if !on() {
+            return None;
+        }
+        pooled(len)
+    }
+
+    /// [`take`] with the pool on.
+    pub(super) fn pooled(len: usize) -> Option<Memory> {
+        let (class, cap) = class_of(len)?;
+        let kept = {
+            let mut pool = POOL.lock();
+            let kept = pool.idle[class].pop();
+            if kept.is_some() {
+                pool.bytes -= cap;
+            }
+            kept
+        };
+        let at = match kept {
+            Some((at, _)) => {
+                TAKEN[0].fetch_add(1, Relaxed);
+                // No clearing here, on the title's thread: the block is all
+                // zeros already ([`give`]). The buffer owns it from here.
+                at as *mut u8
+            }
+            None => {
+                TAKEN[1].fetch_add(1, Relaxed);
+                Box::into_raw(vec![0u8; cap].into_boxed_slice()).cast::<u8>()
+            }
+        };
+        Some(Memory { at, len, cap, pooled: true })
+    }
+
+    /// A pooled buffer's block of `cap` bytes, of which the buffer's `len`
+    /// may have been written, given back: cleared over `len` and kept while
+    /// the pool holds less than [`MOST`], else freed uncleared. Runs where
+    /// the buffer's last reference goes (a storage worker or the detile),
+    /// so the clearing stays off the title's threads ([`take`] hands a kept
+    /// block out as it is). The room is taken under the pool's lock, the
+    /// clearing done outside it, so no taker waits on a clearing.
+    pub(super) fn give(at: *mut u8, len: usize, cap: usize) {
+        let Some((class, _)) = class_of(cap) else {
+            free(at, cap);
+            return;
+        };
+        let room = {
+            let mut pool = POOL.lock();
+            let room = pool.bytes + cap <= MOST;
+            if room {
+                pool.bytes += cap;
+            }
+            room
+        };
+        if !room {
+            free(at, cap);
+            return;
+        }
+        // SAFETY: the block's `cap >= len` bytes, owned here until pushed.
+        unsafe { std::ptr::write_bytes(at, 0, len.min(cap)) };
+        POOL.lock().idle[class].push((at as usize, Instant::now()));
+    }
+
+    /// Frees the blocks idle for [`IDLE`] or longer (after the pool's lock).
+    pub(super) fn trim() {
+        if !on() {
+            return;
+        }
+        let mut old = Vec::new();
+        {
+            let mut pool = POOL.lock();
+            let mut freed = 0;
+            for (class, idle) in pool.idle.iter_mut().enumerate() {
+                let cap = 1usize << (class as u32 + MIN_SHIFT);
+                idle.retain(|&(at, since)| {
+                    let keep = since.elapsed() < IDLE;
+                    if !keep {
+                        old.push((at, cap));
+                        freed += cap;
+                    }
+                    keep
+                });
+            }
+            pool.bytes -= freed;
+        }
+        for (at, cap) in old {
+            free(at as *mut u8, cap);
+        }
+    }
+
+    fn free(at: *mut u8, cap: usize) {
+        // SAFETY: a block of `cap` bytes `take` made as a boxed slice, owned
+        // by the caller and freed only here.
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(at, cap)) });
     }
 }
 
@@ -1364,6 +1556,61 @@ fn relocated(
     r
 }
 
+/// Level 0 of slice `part.slice` of `layout` detiled once from `tiled` into
+/// a plain image with tight rows (element rows: block rows for block
+/// compression), which the title's CPU reads ([`Detiled::cpu`]), and that
+/// image's rows copied into `upload` (the part's footprint, from its start)
+/// at the footprint's pitch. Before, level 0 of a CPU-readable texture was
+/// detiled twice from the tiled bytes: into the upload, then again into the
+/// image; the copy writes the same row bytes the second walk would.
+///
+/// None, with nothing written, where the image does not stand for the
+/// footprint: a volume, several samples, a footprint of more than one
+/// depth slice or other rows than the level's, a row of another size, a
+/// pitch below it, or an upload shorter than the last row's end (the
+/// footprint need not hold padding after the last row). None too if the
+/// detiling fails; the caller then detiles the part as before.
+///
+/// Ported from skuza-oss/vodka 3377e4e (GPL-3.0-or-later), adapted from
+/// EmanuelErnesto's larp-more-better/larp-more-better#219 (9e8c02b,
+/// GPL-3.0-or-later).
+fn cpu_mip0(
+    layout: &vx_formats::texture::Layout,
+    tiled: &[u8],
+    part: &crate::texture::Part,
+    row_bytes: u64,
+    upload: &mut [u8],
+) -> Option<Vec<u8>> {
+    let m = layout.mips.first()?;
+    let f = part.footprint.Footprint;
+    let pitch = f.RowPitch as usize;
+    let row = m.width as usize * layout.desc.element_bytes as usize;
+    if layout.desc.dimension == vx_formats::texture::Dimension::Tex3d
+        || layout.desc.samples != 1
+        || f.Depth != 1
+        || part.rows != m.height
+        || m.height == 0
+        || row_bytes != row as u64
+        || pitch < row
+    {
+        return None;
+    }
+    let rows = m.height as usize;
+    let span = (rows - 1).checked_mul(pitch)?.checked_add(row)?;
+    let upload = upload.get_mut(..span)?;
+    let len = row.checked_mul(rows)?;
+    let mut image = vec![0; len];
+    layout.detile(tiled, 0, part.slice, &mut image, row, len).ok()?;
+    if pitch == row {
+        upload.copy_from_slice(&image);
+    } else {
+        for (out, src) in upload.chunks_mut(pitch).zip(image.chunks_exact(row)) {
+            out[..row].copy_from_slice(src);
+        }
+    }
+    Some(image)
+}
+
 /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
 /// range's image from `offset` (`bytes`) into upload memory, as uploads into
 /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
@@ -1544,11 +1791,27 @@ fn detile(
         };
         let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
             cpu_parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        // Level 0 of a CPU-readable texture: detiled once, into the plain
+        // image the title reads, and copied from it into the upload
+        // ([`cpu_mip0`]); the other parts (and level 0 where that does not
+        // apply) are detiled into the upload as before.
+        let mut cpu_image = None;
+        let mut detile_parts = Vec::with_capacity(these.len());
+        for &&(level, _, _, footprint, rows, row_bytes, n) in &these {
+            let part = crate::texture::Part { mip: level - shift, slice: in_layout, footprint, rows };
+            if cpu && level == 0 && shift == 0 {
+                // SAFETY: the upload memory holds `n` bytes at this part's
+                // offset (at least, see `total`), which no other part's
+                // footprint overlaps.
+                let upload = unsafe { std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize), n as usize) };
+                cpu_image = cpu_mip0(r, bytes, &part, row_bytes, upload);
+                if cpu_image.is_some() {
+                    continue;
+                }
+            }
+            detile_parts.push(part);
+        }
+        if !detile_parts.is_empty() && !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -1564,8 +1827,11 @@ fn detile(
             f.Offset += at;
             copies.push((sub, f));
         }
-        // The title's CPU reads level 0: a plain image of it, tight rows.
-        if cpu && these.iter().any(|p| p.0 == 0) {
+        // The title's CPU reads level 0: a plain image of it, tight rows;
+        // given only now that every part of the slice was detiled, as before.
+        if let Some(image) = cpu_image {
+            d.cpu.push((slice, image));
+        } else if cpu && these.iter().any(|p| p.0 == 0) {
             let m = &layout.mips[0];
             let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
             let mut image = vec![0u8; row_bytes * m.height as usize];
@@ -1805,6 +2071,10 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// The frame it was last kept at, and how often it was taken back from
+    /// the kept side ([`KeepHot`]).
+    kept_frame: u64,
+    reuses: u32,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -1855,6 +2125,10 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             KEPT_NONEMPTY.store(!self.kept.is_empty(), Relaxed);
             add(FROM_KEPT, 1);
+            if keep_hot().is_some() && s.since >= HOT_BIT {
+                add(KEPT_HOT_REUSED, 1);
+            }
+            s.reuses = s.reuses.saturating_add(1);
         } else {
             add(FROM_SHOWN, 1);
         }
@@ -1878,7 +2152,8 @@ impl Store {
             KEPT_NONEMPTY.store(!self.kept.is_empty(), Relaxed);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        let stored = Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, kept_frame: 0, reuses: 0, hashes };
+        self.by_name.insert(name, stored);
         true
     }
 
@@ -1895,16 +2170,27 @@ impl Store {
             self.by_name.remove(&name);
             return;
         };
-        self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
-        self.kept.insert(self.tick, name);
-        self.kept_bytes += bytes;
-        KEPT_NONEMPTY.store(true, Relaxed);
-        add(KEPT_ENTERED, 1);
+        self.keep(name, bytes, keep_hot().is_some(), crate::frame::current());
         self.trim();
     }
 
-    /// Drops kept textures, least recently kept first, until the host
+    /// `name`'s texture, of `bytes` on the card and with no users left, goes
+    /// to the kept side at `frame` (not trimmed here). With `hot`
+    /// (`VICTORYX_TEX_KEEP_HOT`, [`KeepHot`]) one taken back before is kept
+    /// on the hot side of the keys, dropped after the others.
+    fn keep(&mut self, name: Name, bytes: u64, hot: bool, frame: u64) {
+        let Some(s) = self.by_name.get_mut(&name) else { return };
+        self.tick += 1;
+        let since = if hot && s.reuses > 0 { self.tick | HOT_BIT } else { self.tick };
+        (s.since, s.bytes, s.kept_frame) = (since, bytes, frame);
+        self.kept.insert(since, name);
+        self.kept_bytes += bytes;
+        KEPT_NONEMPTY.store(true, Relaxed);
+        add(KEPT_ENTERED, 1);
+    }
+
+    /// Drops kept textures in [`Store::drop_next`]'s order (least recently
+    /// kept first unless `VICTORYX_TEX_KEEP_HOT`), until the host
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
@@ -1953,7 +2239,7 @@ impl Store {
         {
             let mut free = heaps.saturating_sub(taken) + going;
             while free < asked {
-                let Some(bytes) = self.drop_oldest(frame) else { break };
+                let Some(bytes) = self.drop_next(frame, keep_hot()) else { break };
                 free += bytes;
             }
         }
@@ -1963,7 +2249,7 @@ impl Store {
 
     fn trim_to_limit(&mut self, frame: u64) {
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+            if self.drop_next(frame, keep_hot()).is_none() {
                 break;
             }
         }
@@ -1984,11 +2270,28 @@ impl Store {
         self.going.push_back((started, frame, bytes));
     }
 
-    /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept. Its `Arc<Hosted>` is pushed to
-    /// `self.evicted` so D3D12 COM teardown runs outside the `MIPS` write lock.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+    /// The next kept texture leaves the store (counted): its bytes, none
+    /// with nothing kept. The least recently kept one; with `hot`
+    /// (`VICTORYX_TEX_KEEP_HOT`, [`KeepHot`]) in [`victim`]'s order, which
+    /// drops the ones never taken back before the ones taken back (the bytes
+    /// kept are the same either way: only which textures go changes). Its
+    /// `Arc<Hosted>` is pushed to `self.evicted` so D3D12 COM teardown runs
+    /// outside the `MIPS` write lock.
+    fn drop_next(&mut self, frame: u64, hot: Option<KeepHot>) -> Option<u64> {
+        let name = match hot {
+            Some(hot) => {
+                let by_name = &self.by_name;
+                let (since, recent) =
+                    victim(&self.kept, |n| by_name.get(n).map(|s| s.kept_frame), frame, KEEP_HOT_COLD_FRAMES, hot.frames)?;
+                if since >= HOT_BIT {
+                    add(KEPT_HOT_DROPPED, 1);
+                } else if recent && self.kept.range(HOT_BIT..).next().is_some() {
+                    add(KEPT_COLD_FOR_HOT, 1);
+                }
+                self.kept.remove(&since)?
+            }
+            None => self.kept.pop_first()?.1,
+        };
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         KEPT_NONEMPTY.store(!self.kept.is_empty(), Relaxed);
@@ -2000,6 +2303,246 @@ impl Store {
         let bytes = s.bytes;
         self.evicted.push(s.hosted);
         Some(bytes)
+    }
+}
+
+/// `VICTORYX_TEX_KEEP_HOT` ([`KeepHot`]): the keys of [`Store::kept`] at or
+/// over this are of textures taken back at least once (hot), under it of
+/// the others (cold); each side in the order they were kept. The tick never
+/// reaches it. Ported from victory-bogdy V2.7.0 (ByBogdy; `BOGDY_TEX_KEEP_HOT`,
+/// V2.6.0), GPL-3.0-only.
+const HOT_BIT: u64 = 1 << 63;
+
+/// `VICTORYX_TEX_KEEP_HOT`: how long a cold (never taken back) kept texture
+/// counts as recent, in title frames (600: 10 s at 60 fps, longer at fewer
+/// frames a second, as in victory-bogdy): a recent cold one is dropped
+/// before a hot one only once no older texture of either side is left
+/// ([`victim`]). victory-bogdy's default for its `BOGDY_TEX_KEEP_RECENT` hold,
+/// here used for the order only (no bytes are held for it).
+const KEEP_HOT_COLD_FRAMES: u64 = 10 * 60;
+
+/// [`KeepHot`]'s default time for a taken-back texture, in seconds.
+const KEEP_HOT_SECS: u64 = 60;
+
+/// `VICTORYX_TEX_KEEP_HOT` (off by default): the trims of the kept mip
+/// textures (module comment, "Kept textures") drop one never taken back from
+/// the kept side before one taken back (kept up to 3600 title frames ago: 60 s
+/// at 60 fps, longer at fewer frames a second), so the textures
+/// the title asks for again and again are not read and decoded again each
+/// time. The bytes kept, the limit and the reserve trims are unchanged: only
+/// which textures go. The same texture bytes are drawn either way, so the
+/// picture is exactly the same.
+/// `1`/`on`/`true`/`yes`/`order`: on, 60 s at 60 fps for a taken-back texture.
+/// `<seconds>` (1-600): on, with that many times 60 frames. Unset, empty,
+/// `0`/`off`/`false`/`no` or anything else: off, the least recently kept
+/// first.
+///
+/// Ported from victory-bogdy V2.7.0 (ByBogdy; `BOGDY_TEX_KEEP_HOT`, V2.6.0),
+/// GPL-3.0-only: its order of drops ([`victim`]) and the marking of
+/// taken-back textures. Its steps of the VRAM guard and its byte hold
+/// (`BOGDY_TEX_KEEP_RECENT`) are not ported: this runtime has neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeepHot {
+    /// A texture taken back goes after the cold ones while kept less than
+    /// this many title frames ago (counted as 60 a second, as victory-bogdy
+    /// does: at 30-40 fps the time is 1.5 to 2 times as long).
+    frames: u64,
+}
+
+fn parse_keep_hot(value: Option<&str>) -> Option<KeepHot> {
+    let on = |secs: u64| Some(KeepHot { frames: secs.min(600) * 60 });
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" | "order" => on(KEEP_HOT_SECS),
+        n => match n.parse::<u64>() {
+            Ok(0) | Err(_) => None,
+            Ok(secs) => on(secs),
+        },
+    }
+}
+
+fn keep_hot() -> Option<KeepHot> {
+    static HOT: OnceLock<Option<KeepHot>> = OnceLock::new();
+    *HOT.get_or_init(|| {
+        let value = std::env::var("VICTORYX_TEX_KEEP_HOT").ok();
+        let hot = parse_keep_hot(value.as_deref());
+        if let Some(h) = hot {
+            tracing::info!(
+                hot_frames = h.frames,
+                "kept mip textures: the ones taken back are dropped last, the bytes kept unchanged \
+                 (VICTORYX_TEX_KEEP_HOT)"
+            );
+        } else if value.is_some() {
+            tracing::info!("kept mip textures: least recently kept dropped first (VICTORYX_TEX_KEEP_HOT off)");
+        }
+        hot
+    })
+}
+
+/// `VICTORYX_TEX_KEEP_HOT` ([`KeepHot`]): the key of the kept texture to drop
+/// next, and whether it was kept less than `recent_frames` ago. Keys under
+/// [`HOT_BIT`] are cold, the rest hot; `kept_at` gives the frame a texture
+/// was kept at. In this order: the oldest cold one kept `recent_frames` ago
+/// or more, the oldest hot one kept `hot_frames` ago or more, the oldest cold
+/// one, the oldest hot one. Ported from victory-bogdy V2.7.0 (ByBogdy;
+/// `BOGDY_TEX_KEEP_HOT`, V2.6.0), GPL-3.0-only.
+fn victim<V>(
+    kept: &BTreeMap<u64, V>,
+    kept_at: impl Fn(&V) -> Option<u64>,
+    frame: u64,
+    recent_frames: u64,
+    hot_frames: u64,
+) -> Option<(u64, bool)> {
+    let age = |(since, v): (&u64, &V)| (*since, kept_at(v).map_or(u64::MAX, |at| frame.saturating_sub(at)));
+    let cold = kept.range(..HOT_BIT).next().map(age);
+    let hot = kept.range(HOT_BIT..).next().map(age);
+    let hot_frames = hot_frames.max(recent_frames);
+    let (since, age) = match (cold, hot) {
+        (Some(c), _) if c.1 >= recent_frames => c,
+        (_, Some(h)) if h.1 >= hot_frames => h,
+        (Some(c), _) => c,
+        (None, Some(h)) => h,
+        (None, None) => return None,
+    };
+    Some((since, age < recent_frames))
+}
+
+#[cfg(test)]
+mod keep_hot_tests {
+    use super::*;
+
+    /// The store's own steps: a texture taken back from the kept side counts
+    /// as taken back, its next keep puts it on the hot side, the trim then
+    /// drops the cold one first, and the kept bytes follow every step. With
+    /// the switch off a taken-back texture is kept on the cold side as before.
+    #[test]
+    fn taken_back_texture_is_kept_hot_and_dropped_last() {
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let hot = Some(KeepHot { frames: 3600 });
+        let (a, b) = (Name { path: 1, index: 0, first: 0 }, Name { path: 2, index: 0, first: 0 });
+        let mut store = Store::default();
+        // As `release` does once the last user is gone (the bytes are given
+        // here: these textures are described, not made on a card).
+        let let_go = |store: &mut Store, name: Name, hot: bool, frame: u64| {
+            let s = store.by_name.get_mut(&name).unwrap();
+            s.users -= 1;
+            assert_eq!(s.users, 0);
+            store.keep(name, 100, hot, frame);
+        };
+        for name in [a, b] {
+            let hosted = crate::texevents::Hosted::described_handle(&key).unwrap();
+            assert!(store.enter(name, key, &hosted, None));
+            let_go(&mut store, name, true, 0);
+        }
+        assert!(store.kept.keys().all(|&k| k < HOT_BIT));
+        assert_eq!(store.kept_bytes, 200);
+
+        // Taken back: off the kept side, counted.
+        assert!(store.find(a, &key, 0).is_some());
+        assert_eq!(store.by_name[&a].reuses, 1);
+        assert_eq!(store.by_name[&a].users, 1);
+        assert_eq!(store.kept.len(), 1);
+        assert_eq!(store.kept_bytes, 100);
+
+        // Kept again with the switch on: on the hot side, under its own key.
+        let_go(&mut store, a, true, 100);
+        let since = store.by_name[&a].since;
+        assert!(since >= HOT_BIT);
+        assert_eq!(store.kept.get(&since), Some(&a));
+        assert_eq!(store.kept_bytes, 200);
+
+        // Both old enough: the cold one goes first though it was kept first
+        // and the hot one later, then the hot one; nothing is lost.
+        assert_eq!(store.drop_next(10_000, hot), Some(100));
+        assert!(!store.by_name.contains_key(&b));
+        assert!(store.by_name.contains_key(&a));
+        assert_eq!(store.drop_next(10_000, hot), Some(100));
+        assert_eq!(store.drop_next(10_000, hot), None);
+        assert!(store.by_name.is_empty() && store.kept.is_empty());
+        assert_eq!(store.kept_bytes, 0);
+        assert_eq!(store.evicted.len(), 2);
+
+        // Switch off: a taken-back texture is kept on the cold side, and the
+        // least recently kept goes first.
+        let mut store = Store::default();
+        for name in [a, b] {
+            let hosted = crate::texevents::Hosted::described_handle(&key).unwrap();
+            assert!(store.enter(name, key, &hosted, None));
+            let_go(&mut store, name, false, 0);
+        }
+        assert!(store.find(a, &key, 0).is_some());
+        let_go(&mut store, a, false, 100);
+        assert!(store.by_name[&a].since < HOT_BIT);
+        assert_eq!(store.drop_next(10_000, None), Some(100));
+        assert!(!store.by_name.contains_key(&b));
+    }
+
+    // Adapted from victory-bogdy V2.7.0's `keep_hot_tests` (GPL-3.0-only).
+    #[test]
+    fn keep_hot_is_off_unless_asked_for() {
+        let default = Some(KeepHot { frames: 3600 });
+        for v in [None, Some(""), Some("0"), Some("00"), Some("off"), Some(" OFF "), Some("false"), Some("no"), Some("x")] {
+            assert_eq!(parse_keep_hot(v), None, "{v:?}");
+        }
+        for v in ["1", "on", " ON ", "true", "yes", "order"] {
+            assert_eq!(parse_keep_hot(Some(v)), default, "{v:?}");
+        }
+        assert_eq!(parse_keep_hot(Some("30")), Some(KeepHot { frames: 1800 }));
+        assert_eq!(parse_keep_hot(Some("9999")), Some(KeepHot { frames: 600 * 60 }));
+    }
+
+    /// The drop order: an old cold one, a stale hot one, any cold one, any hot one.
+    #[test]
+    fn victim_drops_cold_before_hot_and_ages_both() {
+        let mut kept: BTreeMap<u64, u64> = BTreeMap::new();
+        // key -> frame kept at.
+        kept.insert(1, 900);
+        kept.insert(2, 990);
+        kept.insert(HOT_BIT | 3, 100);
+        kept.insert(HOT_BIT | 4, 950);
+        let at = |f: &u64| Some(*f);
+        // At frame 1000, recent 50, hot 600: the cold one kept 100 frames ago.
+        assert_eq!(victim(&kept, at, 1000, 50, 600), Some((1, false)));
+        kept.remove(&1);
+        // The cold one left is recent (10 frames); the hot one kept 900 ago is stale.
+        assert_eq!(victim(&kept, at, 1000, 50, 600), Some((HOT_BIT | 3, false)));
+        kept.remove(&(HOT_BIT | 3));
+        // A recent cold one goes before a fresh hot one.
+        assert_eq!(victim(&kept, at, 1000, 50, 600), Some((2, true)));
+        kept.remove(&2);
+        assert_eq!(victim(&kept, at, 1000, 50, 600), Some((HOT_BIT | 4, false)));
+        kept.remove(&(HOT_BIT | 4));
+        assert_eq!(victim(&kept, at, 1000, 50, 600), None);
+    }
+
+    #[test]
+    fn victim_with_no_recent_window_drops_every_cold_one_first() {
+        let mut kept: BTreeMap<u64, u64> = BTreeMap::new();
+        kept.insert(HOT_BIT | 1, 0);
+        kept.insert(2, 999);
+        // No recent window: every cold one goes before any hot one, even a stale hot one.
+        assert_eq!(victim(&kept, |f| Some(*f), 1000, 0, 600), Some((2, false)));
+        // The windows used here: a stale hot one (3600+ frames) before a recent cold one (under 600).
+        let mut kept: BTreeMap<u64, u64> = BTreeMap::new();
+        kept.insert(HOT_BIT | 1, 1000);
+        kept.insert(2, 4900);
+        assert_eq!(victim(&kept, |f| Some(*f), 5000, KEEP_HOT_COLD_FRAMES, 3600), Some((HOT_BIT | 1, false)));
+        // A hot one kept under 3600 frames ago stays: the recent cold one goes.
+        kept.insert(HOT_BIT | 1, 2000);
+        assert_eq!(victim(&kept, |f| Some(*f), 5000, KEEP_HOT_COLD_FRAMES, 3600), Some((2, true)));
+    }
+
+    #[test]
+    fn hot_keys_sort_after_every_cold_key_in_kept_order() {
+        let mut kept = BTreeMap::new();
+        for (tick, hot) in [(1u64, true), (2, false), (3, true), (4, false)] {
+            kept.insert(if hot { tick | HOT_BIT } else { tick }, tick);
+        }
+        let order: Vec<u64> = kept.values().copied().collect();
+        assert_eq!(order, [2, 4, 1, 3]);
+        // An unknown kept frame counts as old.
+        let mut one = BTreeMap::new();
+        one.insert(5u64, ());
+        assert_eq!(victim(&one, |_| None, 10, KEEP_HOT_COLD_FRAMES, 3600), Some((5, false)));
     }
 }
 
@@ -2244,6 +2787,7 @@ pub(crate) fn submission() {
     {
         crate::detile_gpu::trim_idle();
         crate::texevents::trim_uploads(now);
+        read_pool::trim();
         if host_memory_status().is_some_and(|(_, _, commit)| commit < PAGER_RECLAIM_HEADROOM_BYTES) {
             crate::pager::reclaim_kept();
         }
@@ -2547,6 +3091,8 @@ fn run_loaded_detile(handle: u64, job: LoadedDetile) {
         tracing::warn!(handle, "mips: loaded texture detiling panicked");
         publish_loaded_detile(handle, &job, None, None);
     }
+    // Published (or given up): no longer counted as unlanded.
+    job.hosted.set_unlanded(false);
     job.landing.finish();
 }
 
@@ -2680,6 +3226,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         {
             let landing = Arc::new(Landing::default());
             loading.landing = Some(landing.clone());
+            hosted.set_unlanded(true);
             job = Some(LoadedDetile { texture, shape: shape.clone(), hosted: hosted.clone(), snapshot, landing });
         } else {
             (upload, loading.unsent) = loaded_detile(texture, shape, hosted, bytes);
@@ -2844,6 +3391,9 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
                     l.row_prefix = None;
                 }
             });
+            if hosted.unlanded() {
+                note_unlanded(UNLANDED_OBJECT);
+            }
             add(OBJECTS_MADE, 1);
             hosted.mark_published();
             AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
@@ -2955,14 +3505,51 @@ thread_local! {
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
 pub(crate) fn sent(handle: u64) {
+    with_mips(|m| mark_sent(m, handle));
+}
+
+/// [`sent`] for every handle of one drain, under one take of the MIPS write
+/// lock: a streaming burst sends many handles per submission, and a take
+/// per handle (each with its kept-bytes sync) made the submit thread queue
+/// behind the storage workers that many times. The marks land a few
+/// microseconds later than one by one, within the same drain; a reader of
+/// a level meanwhile still reads the upload memory, which stays until the
+/// mark ([`level_image`]).
+///
+/// After `skuza-oss/vodka` `c4a948a` (GPL-3.0-or-later), which defers the
+/// marks instead; batching keeps their order.
+pub(crate) fn sent_all(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
     with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
+        for &handle in handles {
+            mark_sent(m, handle);
         }
     });
+}
+
+/// `VICTORYX_MIPS_SENT_BATCH`: [`sent_all`] at the drain (default), or `0`
+/// for one [`sent`] per handle as before. Read once.
+pub(crate) fn sent_batched() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("VICTORYX_MIPS_SENT_BATCH")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if off {
+            tracing::info!("mips: sent handles marked one by one (VICTORYX_MIPS_SENT_BATCH=0)");
+        }
+        !off
+    })
+}
+
+fn mark_sent(m: &mut Mips, handle: u64) {
+    if let Ok(r) = record(m, handle)
+        && let Some(l) = r.loaded.as_mut()
+    {
+        l.unsent = None;
+        l.sent = true;
+    }
 }
 
 /// A reader's plain image of title level `level` of loaded handle
@@ -3604,7 +4191,13 @@ const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
 const KEPT_BACK: usize = 44;
-const COUNTS: usize = 45;
+/// `VICTORYX_TEX_KEEP_HOT` ([`KeepHot`]): kept textures taken back from the hot
+/// side, hot ones dropped, and cold ones kept under 10 s ago dropped while hot
+/// ones stay.
+const KEPT_HOT_REUSED: usize = 45;
+const KEPT_HOT_DROPPED: usize = 46;
+const KEPT_COLD_FOR_HOT: usize = 47;
+const COUNTS: usize = 48;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3621,11 +4214,37 @@ pub(crate) fn remade(n: u64) {
     add(SLOTS_REMADE, n);
 }
 
+/// Slots ([`UNLANDED_SLOT`]) and resource objects ([`UNLANDED_OBJECT`]) made
+/// of a loaded texture while a detile worker still held its bytes
+/// (`texevents::Hosted::unlanded`), since the last line. Such a view may read
+/// the heap piece's previous texels until the drain copies the levels: a
+/// frame of a wrong texture at an area change, if it happens at all. Counted
+/// in every build, said by [`line`] when not 0, to decide whether waiting for
+/// those detiles before the drain is worth it (VODKA `7fc23cf`'s land-needed
+/// step). No behaviour change.
+static UNLANDED_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub(crate) const UNLANDED_SLOT: usize = 0;
+pub(crate) const UNLANDED_OBJECT: usize = 1;
+
+/// Counts one of [`UNLANDED_VIEWS`].
+pub(crate) fn note_unlanded(what: usize) {
+    UNLANDED_VIEWS[what].fetch_add(1, Relaxed);
+}
+
 /// The periodic line, beside the allocator's (`crate::host`): in a
 /// diagnostics build the handles' counts per frame; in every build the
 /// premises found wrong since the start, when one of the counts moved since
 /// the line last said them.
 pub(crate) fn line(frames: f64) {
+    let unlanded = UNLANDED_VIEWS.each_ref().map(|n| n.swap(0, Relaxed));
+    if unlanded.iter().any(|&n| n > 0) {
+        tracing::info!(
+            "loaded textures shown while a detile worker held their bytes: {} title slots and {} resource objects \
+             made of them since the last line (UNLANDED_VIEWS)",
+            unlanded[UNLANDED_SLOT],
+            unlanded[UNLANDED_OBJECT],
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
@@ -3723,6 +4342,17 @@ pub(crate) fn line(frames: f64) {
                 kept_bytes as f64 / 1e6,
                 stored - kept,
             );
+            if keep_hot().is_some() {
+                let hot = with_mips_read(|m| m.map_or(0, |m| m.store.kept.range(HOT_BIT..).count()));
+                tracing::debug!(
+                    "kept mip textures taken back before (VICTORYX_TEX_KEEP_HOT) per frame: taken back again {:.2}, \
+                     dropped {:.2}; cold ones kept under 10 s ago dropped while these stay {:.2}; now {hot} of the \
+                     {kept} kept",
+                    c[KEPT_HOT_REUSED],
+                    c[KEPT_HOT_DROPPED],
+                    c[KEPT_COLD_FOR_HOT],
+                );
+            }
         }
     }
     #[cfg(not(feature = "diagnostics"))]
@@ -4059,5 +4689,177 @@ mod whole_levels_stay_tests {
              parking_lot::RwLock={rwlock_ms:.2} ms ({:.2}x)",
             mutex_ms / rwlock_ms
         );
+    }
+}
+
+#[cfg(test)]
+mod cpu_mip_tests {
+    use super::*;
+    use vx_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+    fn layout(block: u32, element_bytes: u32, dimension: Dimension) -> Layout {
+        Layout::new(&Desc {
+            dimension,
+            width: 67,
+            height: 19,
+            depth: 3,
+            mips: 2,
+            element_bytes,
+            block,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap()
+    }
+
+    fn part(slice: u32, rows: u32, pitch: u32) -> crate::texture::Part {
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        footprint.Footprint.RowPitch = pitch;
+        footprint.Footprint.Depth = 1;
+        crate::texture::Part { mip: 0, slice, footprint, rows }
+    }
+
+    /// Level 0 detiled once gives the upload and the CPU image the two
+    /// detilings before gave: of a whole image and of a relocated slice,
+    /// tight and padded pitches, plain and block-compressed elements.
+    #[test]
+    fn one_detiling_matches_the_two_before() {
+        for (block, element_bytes) in [(1, 4), (4, 8), (4, 16)] {
+            let layout = layout(block, element_bytes, Dimension::Tex2d);
+            let m = layout.mips[0];
+            let row = (m.width * element_bytes) as usize;
+            let len = row * m.height as usize;
+            let image: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut tiled = vec![0; layout.size as usize];
+            layout.tile(&mut tiled, 0, 2, &image, row, len).unwrap();
+            let (start, end) = place(&layout, 0, 2);
+            let moved = relocated(&layout, 2, start, end - start, &[(0, 2)], 0);
+            let bytes = &tiled[start as usize..end as usize];
+            for (r, src, slice) in [(&layout, tiled.as_slice(), 2), (&moved, bytes, 0)] {
+                for pitch in [row, row.next_multiple_of(256)] {
+                    let span = pitch * (m.height as usize - 1) + row;
+                    let p = part(slice, m.height, pitch as u32);
+                    // Before: the part detiled into the upload, then level 0
+                    // detiled again into the image.
+                    let mut before = vec![0xcd_u8; pitch * m.height as usize];
+                    assert!(crate::texture::detile_into(r, src, before.as_mut_ptr(), std::slice::from_ref(&p)));
+                    let mut old_image = vec![0; len];
+                    r.detile(src, 0, slice, &mut old_image, row, len).unwrap();
+
+                    let mut upload = vec![0xcd_u8; pitch * m.height as usize];
+                    let cpu = cpu_mip0(r, src, &p, row as u64, &mut upload[..span]).unwrap();
+                    assert_eq!(cpu, old_image);
+                    assert_eq!(cpu, image);
+                    assert_eq!(upload, before);
+                }
+            }
+        }
+    }
+
+    /// Where the image does not stand for the footprint, nothing is written
+    /// and the part is left to the detiling as before.
+    #[test]
+    fn other_footprints_are_left_to_the_detiling_before() {
+        let r = layout(1, 4, Dimension::Tex2d);
+        let volume = layout(1, 4, Dimension::Tex3d);
+        let tiled = vec![0; r.size.max(volume.size) as usize];
+        let mut upload = vec![0xcd_u8; 512 * 19];
+        let mut p = part(0, 19, 512);
+        // Too few tiled bytes: the detiling fails.
+        assert!(cpu_mip0(&r, &[], &p, 268, &mut upload).is_none());
+        // A row of another size.
+        assert!(cpu_mip0(&r, &tiled, &p, 267, &mut upload).is_none());
+        // An upload that ends before the last row does.
+        assert!(cpu_mip0(&r, &tiled, &p, 268, &mut upload[..512 * 18 + 267]).is_none());
+        assert!(cpu_mip0(&volume, &tiled, &p, 268, &mut upload).is_none());
+        // A pitch below the row.
+        assert!(cpu_mip0(&r, &tiled, &part(0, 19, 267), 268, &mut upload).is_none());
+        // Other rows than the level's.
+        assert!(cpu_mip0(&r, &tiled, &part(0, 18, 512), 268, &mut upload).is_none());
+        p.footprint.Footprint.Depth = 2;
+        assert!(cpu_mip0(&r, &tiled, &p, 268, &mut upload).is_none());
+        assert!(upload.iter().all(|&b| b == 0xcd));
+    }
+}
+
+#[cfg(test)]
+mod read_pool_tests {
+    use super::read_pool::{class_of, pooled};
+
+    #[test]
+    fn classes_are_powers_of_two_from_4k_to_128m() {
+        assert_eq!(class_of(0), Some((0, 4096)));
+        assert_eq!(class_of(1), Some((0, 4096)));
+        assert_eq!(class_of(4096), Some((0, 4096)));
+        assert_eq!(class_of(4097), Some((1, 8192)));
+        assert_eq!(class_of(64 << 20), Some((14, 64 << 20)));
+        assert_eq!(class_of(128 << 20), Some((15, 128 << 20)));
+        assert_eq!(class_of((128 << 20) + 1), None);
+        assert_eq!(class_of(usize::MAX), None);
+    }
+
+    /// A block given back and taken again reads as zeros over the new
+    /// buffer's length, whatever the last one left in it: a request that
+    /// writes short of its destination leaves zeros there, as in a fresh
+    /// buffer.
+    #[test]
+    fn a_reused_block_reads_as_zeros() {
+        // A class no other test takes (the pool is the process's).
+        let len = (3 << 20) + 5;
+        let first = pooled(len).expect("pooled");
+        assert_eq!(first.cap, 4 << 20);
+        // SAFETY: the buffer's own bytes, written before any reader (all a
+        // request can write: no request names memory past its length).
+        unsafe { std::ptr::write_bytes(first.at, 0xab, first.len) };
+        let at = first.at;
+        drop(first);
+        let again = pooled(len - 100).expect("pooled");
+        assert_eq!(again.at, at, "the block kept is taken again");
+        // SAFETY: as above; every byte of the buffer is its own.
+        assert!(unsafe { again.bytes() }.iter().all(|&b| b == 0));
+        assert_eq!(again.len, len - 100);
+        assert!(whole_block_is_zero(&again));
+    }
+
+    /// Every byte of `memory`'s block, past its length too.
+    fn whole_block_is_zero(memory: &super::Memory) -> bool {
+        // SAFETY: the block's `cap` bytes, owned by `memory`, no writer.
+        unsafe { std::slice::from_raw_parts(memory.at, memory.cap) }.iter().all(|&b| b == 0)
+    }
+
+    /// A block written over a larger length, taken by a smaller buffer and
+    /// then by a larger one again, reads as zeros over every byte each time:
+    /// a giving back clears what its buffer could have written, and a
+    /// taking clears nothing (it runs on the title's thread).
+    #[test]
+    fn a_block_reused_smaller_then_larger_reads_as_zeros() {
+        // A class no other test takes (the pool is the process's): 8 MiB.
+        let (large, small) = ((8 << 20) - 3, (4 << 20) + 1);
+        let first = pooled(large).expect("pooled");
+        assert_eq!(first.cap, 8 << 20);
+        assert!(whole_block_is_zero(&first), "a new block is zeroed");
+        let at = first.at;
+        // SAFETY: the buffer's own bytes, written before any reader.
+        unsafe { std::ptr::write_bytes(first.at, 0xab, first.len) };
+        drop(first);
+
+        let second = pooled(small).expect("pooled");
+        assert_eq!(second.at, at, "the block kept is taken again");
+        assert!(whole_block_is_zero(&second));
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(second.at, 0xcd, second.len) };
+        drop(second);
+
+        let third = pooled(large).expect("pooled");
+        assert_eq!(third.at, at, "the block kept is taken again");
+        assert_eq!(third.len, large);
+        assert!(whole_block_is_zero(&third));
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(third.at, 0xef, third.len) };
+        drop(third);
+
+        let fourth = pooled(small).expect("pooled");
+        assert_eq!(fourth.at, at);
+        assert!(whole_block_is_zero(&fourth));
     }
 }

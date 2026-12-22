@@ -1,5 +1,10 @@
 // 9ac4b1d124bf5473, compute: ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning.
 //
+// The committed hit's front face, barycentrics and instance, geometry and primitive getters are read only
+// behind a `[branch] if` on CommittedStatus() == COMMITTED_TRIANGLE_HIT, 0 or false on a miss: DXR leaves them
+// undefined there, and on RDNA 4 such a read can run past the structure's records and hang the card. After
+// skuza-oss/vodka d6710c4 (GPL-3.0-or-later).
+//
 // The layer's translation of the console program with its query sites as host ray queries (the translator's
 // substitution of the walks, emit/sites.rs, by the program's entry in emit/sites/table.rs), turned into
 // HLSL (dxil-spirv, then SPIRV-Cross) with its bindings restored as
@@ -1091,13 +1096,24 @@ void comp_main()
                                     {
                                         uint _1171 = _1116.CommittedStatus();
                                         float _1173 = _1116.CommittedRayT();
-                                        bool _1174 = _1116.CommittedTriangleFrontFace();
-                                        float2 _1175 = _1116.CommittedTriangleBarycentrics();
-                                        float2 _1177 = _1116.CommittedTriangleBarycentrics();
-                                        uint _1179 = _1116.CommittedInstanceContributionToHitGroupIndex();
-                                        uint _1180 = _1116.CommittedInstanceIndex();
-                                        uint _1181 = _1116.CommittedGeometryIndex();
-                                        uint _1183 = _1116.CommittedPrimitiveIndex();
+                                        bool _1174 = false;
+                                        float2 _1175 = float2(0.0f, 0.0f);
+                                        float2 _1177 = float2(0.0f, 0.0f);
+                                        uint _1179 = 0u;
+                                        uint _1180 = 0u;
+                                        uint _1181 = 0u;
+                                        uint _1183 = 0u;
+                                        [branch]
+                                        if (_1171 == 1u)
+                                        {
+                                            _1174 = _1116.CommittedTriangleFrontFace();
+                                            _1175 = _1116.CommittedTriangleBarycentrics();
+                                            _1177 = _1116.CommittedTriangleBarycentrics();
+                                            _1179 = _1116.CommittedInstanceContributionToHitGroupIndex();
+                                            _1180 = _1116.CommittedInstanceIndex();
+                                            _1181 = _1116.CommittedGeometryIndex();
+                                            _1183 = _1116.CommittedPrimitiveIndex();
+                                        }
                                         _1184 = _1171 == 1u;
                                         _1185 = _1173;
                                         _1186 = _1174;

@@ -76,6 +76,19 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// A new reference to `this` unless its count is already 0 (its last
+/// release under way): for an object found by address in a list whose lock
+/// its last release takes ([`release_boxed_held`]), looked up under that
+/// lock. Whether the reference was taken.
+pub(crate) fn add_ref_live(this: This) -> bool {
+    // SAFETY: `this` is one of our objects, not freed while the caller
+    // holds the lock of the list it was found in.
+    unsafe { &*this }
+        .refs
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n != 0).then(|| n + 1))
+        .is_ok()
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
@@ -455,6 +468,18 @@ mod tests {
     }
 
     static DUMMY_TABLE: Table<8> = Table([std::ptr::null(); 8]);
+
+    #[test]
+    fn an_object_whose_count_reached_zero_takes_no_new_reference() {
+        let dummy = Dummy { header: Object::new(&DUMMY_TABLE), value: 0 };
+        let this: This = &dummy.header;
+        assert!(!add_ref_live(this), "count 0: its last release is under way");
+        assert_eq!(dummy.header.refs.load(Ordering::SeqCst), 0);
+        add_ref(this);
+        assert!(add_ref_live(this));
+        assert_eq!(dummy.header.refs.load(Ordering::SeqCst), 2);
+        let _ = dummy.value;
+    }
 
     #[test]
     fn remove_private_data_from_removes_only_target_object_entries() {

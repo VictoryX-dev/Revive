@@ -42,7 +42,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use vx_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use vx_shader::emit::{
@@ -351,6 +351,29 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
+/// The file `apps/victory/build.rs` writes into the folder with the kind of build its
+/// counting replacements were made for: `diagnostics` (their ray-tracing counters,
+/// `VICTORYX_RT_COUNTS`, compiled in) or `release` (compiled out). A folder made before
+/// the counters could be compiled out has none, and counts.
+const COUNTS_MARKER: &str = "rt-counts.txt";
+
+/// Whether the folder read says its replacements' ray-tracing counters are compiled out
+/// ([`COUNTS_MARKER`]): the diagnostics report then says they are not counted, rather than
+/// printing zeros as if no lane read a position.
+static COUNTERS_OUT: AtomicBool = AtomicBool::new(false);
+
+/// See [`COUNTERS_OUT`] (read by the diagnostics report only).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn counters_compiled_out() -> bool {
+    COUNTERS_OUT.load(Relaxed)
+}
+
+/// Whether a [`COUNTS_MARKER`]'s text (`None`: unreadable) says the counters are compiled
+/// out. Only `release` does; anything else keeps the report as it was.
+fn compiled_out(marker: Option<&str>) -> bool {
+    marker.is_some_and(|text| text.trim() == "release")
+}
+
 /// What the folder [`open`] read holds, taken just before [`read`]: its path
 /// and every file of it and of its variant folders, by name and bytes
 /// ([`folder_identity`]).
@@ -362,6 +385,8 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&[u8::from(switched_off())]);
+    // Whether `read` leaves the retired replacements out ([`RETIRED`]).
+    hash.update(&[u8::from(retired_left_out())]);
     // The hashes `read` leaves to the translated game shaders.
     let native = std::env::var("VICTORYX_NATIVE_SHADERS").unwrap_or_default();
     let mut native: Vec<&str> = native.split_ascii_whitespace().collect();
@@ -600,6 +625,61 @@ fn bundled_dir(dir: &Path) -> bool {
     dir.canonicalize().is_ok_and(|path| path == default)
 }
 
+/// Replacements that VODKA retired, `<hash>.<stage>`: with
+/// `VICTORYX_RETIRED_REPLACEMENTS` on (the default) [`read`] leaves out every
+/// file of the folder named after one (the container, its declarations and its
+/// variants with it), so the program runs as the console's code translated, even
+/// when an older build's file is still in `shader-replace`. Each was written for
+/// speed, not as a fix on this tree. (The translation of `43fc2af1f70920f1` is on the
+/// AMD device-removal list, `vx_shader::emit::amd_unsafe_kills_go_on`, which keeps it
+/// safe there, as in VODKA.) VODKA took them out for wrong pictures, and LMB measured
+/// the rectangle vertex and mesh ones slower. Take a name out when a fixed replacement
+/// comes back.
+/// Ported from skuza-oss/vodka (GPL-3.0-or-later), `crates/larp-gpu/src/retired_shaders.rs`.
+const RETIRED: &[&str] = &[
+    // VODKA issue #16: vertex explosions on palms, plants and ground cover. Not shipped here.
+    "adc5c689b0552cc2.mesh",
+    "89a622617919c92a.mesh",
+    "a6a6702e5c2a8ba9.mesh",
+    "b7a81f5b96f4ca93.mesh",
+    // VODKA issues #109, #123, #31, #63, #80: the foliage pixel replacements paired with the
+    // mesh ones above, and hand-written graphics replacements whose user-data constant reads
+    // went wrong on another vendor (black objects, red foliage flicker, swapping tree models).
+    "64ea0f3428db6a24.pixel",
+    "6539386abadf88c7.pixel",
+    "43e24028d4a1faef.pixel",
+    "43fc2af1f70920f1.pixel",
+    "456f02b52910aabc.pixel",
+    "2d0cace65bc05bb2.pixel",
+    // The five rectangle vertex programs of the zero-GS path (`pipeline::host` `RectMode`).
+    "e732a8b4bea4c0dd.vertex",
+    "1d7b30217b395cd8.vertex",
+    "23f70fe3863757dc.vertex",
+    "25ebc92075b62822.vertex",
+    "72c739b61097456d.vertex",
+    "f841ad74ec6e7367.mesh",
+    "5bd95fdec765c0d6.mesh",
+    // VODKA #663, #675: the local light march leaves bright blocks in nightclub fog.
+    "6697dff15287e544.compute",
+];
+
+/// Whether `name` (`<hash>.<stage>.<extension>`, or a deeper extension) belongs to a
+/// [`RETIRED`] replacement: the whole `<hash>.<stage>` and then a dot.
+fn retired(name: &str) -> bool {
+    RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
+}
+
+/// Whether `VICTORYX_RETIRED_REPLACEMENTS` leaves the [`RETIRED`] replacements out:
+/// on when unset, `0`/`off`/`false`/`no` reads them as before. Read once.
+pub(crate) fn retired_left_out() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_retired_left_out(std::env::var("VICTORYX_RETIRED_REPLACEMENTS").ok().as_deref()))
+}
+
+fn parse_retired_left_out(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 fn read(dir: &Path, bundled: bool) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
@@ -614,6 +694,35 @@ fn read(dir: &Path, bundled: bool) -> Result<HashMap<(String, &'static str), Fil
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
         !name.split_once('.').is_some_and(|(hash, _)| native.contains(hash))
     });
+    // The retired replacements and their declarations, unless `VICTORYX_RETIRED_REPLACEMENTS=0`.
+    if retired_left_out() {
+        let before = paths.len();
+        paths.retain(|path| !path.file_name().and_then(|n| n.to_str()).is_some_and(retired));
+        let left_out = before - paths.len();
+        if left_out > 0 {
+            tracing::info!(
+                files = left_out,
+                "shader replacements: the retired ones are left out, their programs run as translated \
+                 (VICTORYX_RETIRED_REPLACEMENTS=0 reads them)"
+            );
+        }
+    }
+    // The build kind's marker is not a replacement: read it, and keep it out of the files.
+    let marker = paths.iter().position(|p| p.file_name().is_some_and(|n| n == COUNTS_MARKER));
+    if let Some(at) = marker {
+        let text = std::fs::read_to_string(paths.remove(at)).ok();
+        let out = compiled_out(text.as_deref());
+        COUNTERS_OUT.store(out, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        if out {
+            tracing::warn!(
+                folder = %dir.display(),
+                "shader replacements: compiled without their ray-tracing counters ({COUNTS_MARKER} says \
+                 release), so the report does not count the replacements' position reads; use the \
+                 diagnostics build's folder for them"
+            );
+        }
+    }
     paths.sort();
     // The names as this pass saw them, for the warning below (no second listing).
     let names = file_names(&paths);
@@ -955,6 +1064,24 @@ fn a_folder_of_hlsl_sources_reads_as_nothing_usable_and_its_names_give_the_hint(
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(files.is_empty());
     assert!(warning.is_some_and(|w| w.contains("2 HLSL sources") && w.contains("target\\shader-replace")));
+}
+
+#[cfg(test)]
+#[test]
+fn the_build_kind_marker_is_read_and_is_not_taken_for_a_replacement() {
+    assert!(compiled_out(Some("release")));
+    assert!(compiled_out(Some("release\r\n")), "as a Windows editor may leave it");
+    assert!(!compiled_out(Some("diagnostics")));
+    assert!(!compiled_out(Some("")));
+    assert!(!compiled_out(None), "no marker: a folder from before, whose replacements count");
+
+    let dir = std::env::temp_dir().join(format!("vx-shader-replace-marker-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(COUNTS_MARKER), b"release").unwrap();
+    let files = read(&dir, false).expect("a readable folder");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(files.is_empty());
+    assert!(counters_compiled_out(), "the diagnostics report says the counters are missing");
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -2200,13 +2327,122 @@ mod tests {
             );
         }
     }
+
+    /// A host that declares nothing, for [`with_views`] to add to.
+    fn bare_host() -> HostShader {
+        HostShader {
+            stage: vx_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            direct_constants: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
+        }
+    }
+
+    /// Release builds compile the replacements' ray-tracing counters out (`rt_count` under
+    /// `VICTORYX_RT_COUNTS`, apps/victory/build.rs), so a replacement whose view reads
+    /// positions binds the structure, its instance array and the pool but no `u252`. The
+    /// host still declares the counters for it; what the container binds only has to be
+    /// among what the host declares.
+    #[test]
+    fn a_positions_view_needs_no_counters_binding() {
+        let views = [View { k: 0, slot: 1, dword: 8, positions: true }];
+        let with = with_views(&bare_host(), &views).unwrap();
+        assert!(with.root_uavs.contains(&SLOT_RT_COUNTS));
+        let at = |kind, slot: u8, resource_kind| Binding {
+            kind,
+            space: ROOT_CBV_SPACE,
+            lower: u32::from(slot),
+            upper: u32::from(slot),
+            resource_kind: Some(resource_kind),
+        };
+        let without_counters = [
+            at(4, SLOT_RTAS, KIND_STRUCTURE),
+            at(7, crate::rt::SLOT_INSTANCES, 11),
+            at(7, crate::rt::SLOT_POOL, 11),
+        ];
+        for b in &without_counters {
+            assert!(declared(&with, b, b.lower), "{b}");
+        }
+        // and the diagnostics build's, with the counters, as before
+        let counters = at(7, SLOT_RT_COUNTS, 11);
+        assert!(declared(&with, &counters, counters.lower));
+    }
 }
 
 #[cfg(test)]
 mod env_tests {
-    use super::{named_folder, off_value};
+    use super::{RETIRED, STAGES, named_folder, off_value, parse_retired_left_out, retired};
     use std::ffi::OsStr;
     use std::path::PathBuf;
+
+    #[test]
+    fn retired_replacements_are_left_out_unless_switched_off() {
+        for v in [None, Some(""), Some("1"), Some("on"), Some(" yes ")] {
+            assert!(parse_retired_left_out(v), "{v:?}");
+        }
+        for v in ["0", " off ", "FALSE", "no"] {
+            assert!(!parse_retired_left_out(Some(v)), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn retired_replacements_match_whole_names_and_every_file_of_one() {
+        assert!(retired("adc5c689b0552cc2.mesh.dxil"));
+        assert!(retired("25ebc92075b62822.vertex.dxil"));
+        assert!(retired("6697dff15287e544.compute.dxil"));
+        // Its declarations and sidecars go with it.
+        assert!(retired("43e24028d4a1faef.pixel.cbvs"));
+        assert!(retired("b7a81f5b96f4ca93.mesh.views"));
+        // Another stage of the hash, a longer stage name, or another program are kept.
+        assert!(!retired("6697dff15287e544.pixel.dxil"));
+        assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
+        assert!(!retired("e71c92f2a86c8760.compute.dxil"));
+        assert!(!retired("191ecaed66eea3b1.compute.dxil"));
+        assert!(!retired("6697dff15287e544.compute"));
+    }
+
+    /// Each name is `<16 lower-case hex digits>.<stage>` and, except VODKA's four mesh
+    /// programs never shipped here, has its source in `shaders/replace` (no typo).
+    #[test]
+    fn retired_names_are_well_formed_and_name_shipped_sources() {
+        const NOT_SHIPPED: [&str; 4] = [
+            "adc5c689b0552cc2.mesh",
+            "89a622617919c92a.mesh",
+            "a6a6702e5c2a8ba9.mesh",
+            "b7a81f5b96f4ca93.mesh",
+        ];
+        let sources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        for name in RETIRED {
+            let (hash, stage) = name.split_once('.').expect(name);
+            assert!(hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "{name}");
+            assert!(STAGES.iter().any(|s| s.0 == stage), "{name}");
+            let source = sources.join(format!("{name}.hlsl"));
+            assert_eq!(source.is_file(), !NOT_SHIPPED.contains(name), "{}", source.display());
+        }
+        let mut sorted = RETIRED.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), RETIRED.len(), "a name is listed twice");
+    }
 
     #[test]
     fn the_off_values_are_read_whatever_their_case_and_spaces() {

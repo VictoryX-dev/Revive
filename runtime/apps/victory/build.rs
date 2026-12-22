@@ -17,7 +17,14 @@
 //! `-Qstrip_reflect` drops the reflection part, which no runtime reads;
 //! `-Qstrip_debug` defensively ensures no debug container section is emitted
 //! (without `-Zi`/`-Zs`, current SDK 10.0.26100 emits none, keeping `.dxil`
-//! outputs byte-for-byte identical).
+//! outputs byte-for-byte identical). With the `diagnostics` feature, a
+//! source that names `VICTORYX_RT_COUNTS` gets it defined, which keeps its
+//! ray-tracing counters (only that build reads them); the build kind those
+//! sources were last made for is written into the folder itself, as
+//! `rt-counts.txt` (`diagnostics` or `release`), so the folder carries it
+//! wherever it is copied: packaging checks it against the package's kind,
+//! and the diagnostics build says the counters are missing instead of
+//! reporting zeros (`vx-gpu` `shader_replace::counters_compiled_out`).
 //!
 //! The script runs again when anything under `shaders/` changes, and when
 //! the output folder does: a compiled file taken out of it (to see a fault
@@ -129,6 +136,35 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
+/// The dxc release packages are compiled with (`scripts/fetch-third-party.ps1`).
+const RELEASE_DXC: &str = "1.8.2502";
+
+/// A build warning when the compiler about to remake replacements is not the release's
+/// dxc: another dxc once gave containers the card hung on, and what it writes into
+/// `target/shader-replace` is what a build run from the tree loads. A warning, not a
+/// failure: development builds and CI's checks use the Windows Kit's dxc on purpose
+/// (docs/BUILDING.md). For the release's containers, name its dxc in `DXC` and delete
+/// the folder, since files already there are only remade when their sources change.
+fn warn_unless_release_dxc(dxc: &Path) {
+    let version = Command::new(dxc).arg("--version").output().ok().and_then(|run| {
+        let text = String::from_utf8_lossy(&run.stdout).into_owned();
+        Some(text.lines().next()?.trim().to_owned()).filter(|line| !line.is_empty())
+    });
+    match version {
+        Some(line) if line.contains(RELEASE_DXC) => {}
+        Some(line) => println!(
+            "cargo:warning=replacement shaders compiled by {} ({line}), not the release's dxc \
+             {RELEASE_DXC}; for release containers set DXC to it and delete target/shader-replace",
+            dxc.display()
+        ),
+        None => println!(
+            "cargo:warning=replacement shaders compiled by {}, which did not tell its version \
+             (the release's is dxc {RELEASE_DXC})",
+            dxc.display()
+        ),
+    }
+}
+
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
 fn compile(
@@ -138,6 +174,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
+    rt_counts: bool,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -161,6 +198,9 @@ fn compile(
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DVICTORYX_VIEW_HEAP_SIZE={size}u"));
+    }
+    if rt_counts {
+        command.arg("-DVICTORYX_RT_COUNTS=1");
     }
     let run = command
         .arg(from)
@@ -206,7 +246,15 @@ fn replacements() {
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    // The diagnostics build's replacements keep their ray-tracing counters (`rt_count`,
+    // `VICTORYX_RT_COUNTS`), which only it reads; others compile them out. Both kinds of
+    // build write the same folder, so the kind the counting ones were last made for is kept
+    // in it (`rt-counts.txt`, shipped with the folder), and a change remakes them.
+    let rt_counts = std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some();
+    let counts_stamp = out.join("rt-counts.txt");
+    let counts_word = if rt_counts { "diagnostics" } else { "release" };
+    let counts_changed = std::fs::read_to_string(&counts_stamp).ok().as_deref().map(str::trim) != Some(counts_word);
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -233,6 +281,7 @@ fn replacements() {
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
+        let counts = source.contains("VICTORYX_RT_COUNTS");
         let variants: Vec<(PathBuf, Option<u32>, &str)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
             (out.join("heap-2097152"), uses_layout.then_some(2_097_152), "-O3"),
@@ -246,14 +295,17 @@ fn replacements() {
         for (dir, heap_size, opt_flag) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            if !(counts && counts_changed)
+                && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include)
+            {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, counts && rt_counts));
         }
     }
     if !jobs.is_empty() {
         let compiler = dxc();
+        warn_unless_release_dxc(&compiler);
         // Every job runs in the pool (see `parallel_jobs`), largest first, so
         // the longest compiles never start last and run alone.
         jobs.sort_by_cached_key(|(from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
@@ -265,10 +317,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, counts)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, counts) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }
@@ -280,4 +332,7 @@ fn replacements() {
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    if counts_changed {
+        std::fs::write(&counts_stamp, counts_word).unwrap_or_else(|e| panic!("{}: {e}", counts_stamp.display()));
+    }
 }

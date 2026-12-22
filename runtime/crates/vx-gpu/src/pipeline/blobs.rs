@@ -52,6 +52,8 @@ use rustc_hash::FxHashMap;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::split::{self, Step};
+
 #[path = "blobs/pack.rs"]
 mod pack;
 #[cfg(test)]
@@ -804,12 +806,12 @@ fn pipeline_in<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+    let (found, replace) = match split::time(Step::Read, || store.map_or(Found::Absent, |store| read(store, name))) {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Some(&blob))
+                split::time(Step::Driver, || create(Some(&blob)))
             };
             match made {
                 Ok(pso) => {
@@ -858,7 +860,7 @@ fn pipeline_in<T>(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        split::time(Step::Driver, || create(None))?
     };
     let driver = created.elapsed();
     #[cfg(windows)]
@@ -876,7 +878,7 @@ fn pipeline_in<T>(
     let Some(store) = store else { return Ok(pso) };
     let asked = Instant::now();
     let getting = vx_tracy::zone!("pipeline blob: get from the host");
-    let blob = cached_blob(&pso);
+    let blob = split::time(Step::Blob, || cached_blob(&pso));
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
@@ -1135,7 +1137,8 @@ pub(crate) fn save_after_hold() {
 /// Called once a second by the host's sweep: skipped while the startup menu
 /// hold is actively compiling (flushed once via [`save_after_hold`]), and
 /// otherwise at most every 60 s when the title created pipelines the list
-/// lacks or entries were written since the last time.
+/// lacks, entries were written or the warm manifest changed since the last
+/// time (a pipeline whose blob was on disk unnamed adds only to the manifest).
 pub(crate) fn save_soon() {
     if super::make::holding_input() {
         return;
@@ -1145,7 +1148,7 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && LAST_SAVE_WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && LAST_SAVE_WRITTEN.load(Relaxed) == written && !super::manifest::unsaved() {
         return;
     }
     LAST_SAVE_MS.store(now, Relaxed);

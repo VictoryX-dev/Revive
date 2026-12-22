@@ -251,21 +251,40 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
     if !crate::cardzones::times() {
         return sleep();
     }
+    let began = Instant::now();
+    sleep();
+    counted(at, ms, began, Instant::now());
+}
+
+/// The title's fence poll slept on our fence (`VICTORYX_FENCE_POLL_SLEEP`,
+/// [`crate::fence::wait_polled`]) from `began` to `returned`, in place of
+/// the `Sleep(0)` the poll makes from `at`: counted as one of that place's
+/// calls. Why: the time the render thread stands at the fence is that
+/// place's sleeps and the gaps between them, and without this the arm
+/// that sleeps on the fence would show its sleeps as nothing (no `Sleep`
+/// made) and the `Sleep(0)` after a sleep that gave up as a new loop.
+pub(crate) fn poll_slept(at: usize, began: Instant, returned: Instant) {
+    if crate::cardzones::times() {
+        counted(at, 0, began, returned);
+    }
+}
+
+/// A sleep of `ms` from the title's place `at`, from `began` to
+/// `returned`, into that place's sums (with the gap since this thread's
+/// last sleep from there, when that was a loop's pass).
+fn counted(at: usize, ms: u32, began: Instant, returned: Instant) {
     let key = at + 1;
     let sums = place(key);
-    let began = Instant::now();
-    if let Some((last, returned)) = LAST_SLEEP.get()
+    if let Some((last, before)) = LAST_SLEEP.get()
         && last == key
     {
-        let gap = began.duration_since(returned);
+        let gap = began.saturating_duration_since(before);
         if gap < LOOP_GAP {
             sums[2].fetch_add(gap.as_nanos() as u64, Relaxed);
         }
     }
-    sleep();
-    let returned = Instant::now();
     sums[0].fetch_add(1, Relaxed);
-    sums[1].fetch_add(returned.duration_since(began).as_nanos() as u64, Relaxed);
+    sums[1].fetch_add(returned.saturating_duration_since(began).as_nanos() as u64, Relaxed);
     sums[3].fetch_max(u64::from(ms), Relaxed);
     LAST_SLEEP.set(Some((key, returned)));
 }
@@ -364,4 +383,25 @@ pub(crate) fn report(frames: f64) {
         slept_us as f64 / 1e3 / frames,
         if fences.is_empty() { "none signalled".to_owned() } else { fences.join("; ") },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fence_sleep_and_the_sleep_after_it_count_as_one_loop_at_the_poll() {
+        // A place no other test uses.
+        let at = 0x7fff_f000;
+        let t0 = Instant::now();
+        let slept = t0 + Duration::from_millis(2);
+        counted(at, 0, t0, slept);
+        // The title's Sleep(0) 50 us after the fence sleep gave up.
+        let next = slept + Duration::from_micros(50);
+        counted(at, 0, next, next + Duration::from_micros(10));
+        let sums = place(at + 1).each_ref().map(|c| c.load(Relaxed));
+        assert_eq!(sums[0], 2, "both are calls of the place");
+        assert_eq!(sums[1], 2_010_000, "both asleep");
+        assert_eq!(sums[2], 50_000, "the gap between them is the loop's");
+    }
 }

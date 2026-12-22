@@ -84,6 +84,12 @@ complete reporting windows, including startup if present. For a specific time ra
 use [frame_report.py](../runtime/tools/frame-report/README.md). Neither tool measures
 generated frames or replaces the harness's per-scene lows.
 
+The card's busy share ("the card about N% busy") is only in the frame line while the
+card's clock runs. With `VICTORYX_CARD_CLOCK=auto` (the default) that is while the HUD
+shows, with `VICTORYX_CARD_TIMES` or `VICTORYX_BENCH_CSV`, or in a diagnostics build;
+otherwise the line says the busy share is unknown. Set `VICTORYX_CARD_CLOCK=1` on
+both builds for logs you mean to compare by the busy share.
+
 **Synthetic fixture.** All values below are invented. Each event occupies one line.
 The first four illustrate optional settings and recording. Only the last four
 contribute to the table.

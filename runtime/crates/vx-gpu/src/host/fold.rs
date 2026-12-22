@@ -1,0 +1,493 @@
+//! Fewer lists of ours per title submission (`VICTORYX_FOLD_PRELUDES`) and
+//! fewer fence signals (`VICTORYX_GROUP_MARK_REUSE`): the planning, kept
+//! free of D3D12 so it can be tested.
+//!
+//! With the fold, the work that went into a list of ours ahead of each title
+//! list (the title's waits recorded again for a list submitted again, the
+//! fills done on the card) is collected while title lists are not sent
+//! (given back, elided as empty, or folded) and recorded into one list of
+//! ours ahead of the next title list that is sent, or ahead of a list that
+//! ends a fence group, or behind the last list. A title list that holds
+//! nothing but title barrier calls is not sent: its barriers are recorded
+//! at its place into that list of ours, where the list shares one with
+//! other work of the same fence group. The card runs the same barriers,
+//! copies and waits in the same order; only exact duplicates are dropped
+//! (a full global barrier right behind another).
+//!
+//! Ported from `skuza-oss/vodka` (`crates/larp-gpu/src/host.rs`
+//! `PreludeWork`, `queue_prelude`, `queue_barriers`, `can_fold_here`,
+//! `plan_group_actions`; GPL-3.0-or-later), its default path only: nothing
+//! is appended to a title list.
+
+/// What a host list holds since it was opened (`HostList::work`): nothing
+/// that runs.
+pub(crate) const LIST_EMPTY: u8 = 0;
+/// Title barrier calls only (`HostList::note_barriers`).
+pub(crate) const LIST_BARRIERS: u8 = 1;
+/// A command of another kind (`HostList::flush_pending_barriers`).
+pub(crate) const LIST_COMMANDS: u8 = 2;
+
+/// Work for the list of ours ahead of a title list, in order.
+pub(crate) enum PreludeWork<T> {
+    /// The title's wait for earlier work, recorded again
+    /// (`crate::barriers::sync_on`).
+    Sync,
+    /// Fills done on the card (`HostList::prelude_fills`).
+    Fills(Vec<T>),
+    /// The barrier calls of title lists that held nothing else.
+    TitleBarriers(Vec<crate::barriers::Batch>),
+}
+
+/// Whether `work` ends in a full global barrier: one more right behind it
+/// does nothing.
+pub(crate) fn ends_in_full_wait<T>(work: &[PreludeWork<T>]) -> bool {
+    match work.last() {
+        Some(PreludeWork::Sync) => true,
+        Some(PreludeWork::TitleBarriers(batches)) => batches.last().is_some_and(crate::barriers::Batch::full),
+        _ => false,
+    }
+}
+
+/// A run's prelude work joins `work`: its wait recorded again (`sync`),
+/// unless `work` already ends in a full wait, then its fills, joined to
+/// fills right before them. A full wait between fills stays between them.
+pub(crate) fn queue_prelude<T>(work: &mut Vec<PreludeWork<T>>, sync: bool, mut fills: Vec<T>) {
+    if sync && !ends_in_full_wait(work) {
+        work.push(PreludeWork::Sync);
+    }
+    if !fills.is_empty() {
+        if let Some(PreludeWork::Fills(queued)) = work.last_mut() {
+            queued.append(&mut fills);
+        } else {
+            work.push(PreludeWork::Fills(fills));
+        }
+    }
+}
+
+/// A folded list's barrier calls join `work`, in order; a full global
+/// barrier right behind another full one is dropped.
+pub(crate) fn queue_prelude_barriers<T>(work: &mut Vec<PreludeWork<T>>, batches: Vec<crate::barriers::Batch>) {
+    let mut previous_full = ends_in_full_wait(work);
+    let keep = |batch: &crate::barriers::Batch| {
+        let full = batch.full();
+        !(std::mem::replace(&mut previous_full, full) && full)
+    };
+    if let Some(PreludeWork::TitleBarriers(queued)) = work.last_mut() {
+        queued.extend(batches.into_iter().filter(keep));
+    } else {
+        let mut batches = batches;
+        batches.retain(keep);
+        if !batches.is_empty() {
+            work.push(PreludeWork::TitleBarriers(batches));
+        }
+    }
+}
+
+/// What the fold looks at of the run after a barrier-only one.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NextRun {
+    /// Its [`LIST_EMPTY`], [`LIST_BARRIERS`] or [`LIST_COMMANDS`].
+    pub(crate) work: u8,
+    /// Its wait recorded again goes ahead of it.
+    pub(crate) sync: bool,
+    /// It has fills done on the card.
+    pub(crate) fills: bool,
+}
+
+/// Whether a barrier-only run's barriers would share a list of ours with
+/// other work of the same fence group: work already collected, or (unless
+/// the run ends a group) a next run, not given back, that is barrier-only
+/// too, or has a wait recorded again or fills. Otherwise the list is sent as
+/// it is: folding it would only swap a title list for one of ours.
+pub(crate) fn can_fold_here(has_prelude: bool, write_mark: bool, next: impl FnOnce() -> Option<NextRun>) -> bool {
+    has_prelude
+        || (!write_mark && next().is_some_and(|next| next.work == LIST_BARRIERS || next.sync || next.fills))
+}
+
+/// One run of a submission with the fold on, as the planning sees it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RunFacts {
+    /// A list given back with nothing recorded since: not run.
+    pub(crate) released: bool,
+    /// It holds title barrier calls only (`HostList::barriers_only`).
+    pub(crate) barriers_only: bool,
+    /// It holds nothing that runs and is not sent
+    /// (`should_elide_untouched`).
+    pub(crate) elide: bool,
+    /// It ends at a bottom-of-pipe value write: its group ends behind it.
+    pub(crate) write_mark: bool,
+}
+
+/// What the submission does for one run with the fold on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RunAction {
+    /// Its barriers go into the prelude work; the list is not sent.
+    pub(crate) folded: bool,
+    /// The title list is sent.
+    pub(crate) send: bool,
+    /// The work collected so far is recorded into a list of ours ahead of
+    /// it: it is sent, or ends a fence group (no work crosses a group's end).
+    pub(crate) flush: bool,
+}
+
+/// The run's [`RunAction`]: folded only if not given back, barrier-only and
+/// sharing ([`can_fold_here`], asked only then).
+pub(crate) fn plan_run(facts: RunFacts, can_fold: impl FnOnce() -> bool) -> RunAction {
+    let folded = !facts.released && facts.barriers_only && can_fold();
+    let send = !facts.released && !folded && !facts.elide;
+    RunAction { folded, send, flush: send || facts.write_mark }
+}
+
+/// Whether the fold may run for a submission: a title submission sent
+/// ahead, every run's list of the kind of the queue's lists of ours, no
+/// list twice, and nothing that looks at every list on its own (device
+/// removed data, captures, pass recordings).
+pub(crate) fn fold_submission(switch: bool, own: bool, late: bool, same_kind: bool, unique: bool, watched: bool) -> bool {
+    switch && !own && late && same_kind && unique && !watched
+}
+
+/// Whether no item of `items` comes twice.
+pub(crate) fn all_unique(items: impl Iterator<Item = usize>) -> bool {
+    let mut seen: Vec<usize> = items.collect();
+    let n = seen.len();
+    seen.sort_unstable();
+    seen.dedup();
+    seen.len() == n
+}
+
+/// One group end of [`crate::host::Host`]'s `send_groups`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GroupAction {
+    /// Send `lists[start..end]` and signal a new fence value.
+    ExecuteAndSignal(usize, usize),
+    /// No list since the last group end: its fence value is this one's
+    /// (`VICTORYX_GROUP_MARK_REUSE`).
+    ReusePreviousMark,
+    /// No list ahead of the first group end: signal the queue as it is.
+    SignalEmpty,
+}
+
+/// The sends and signals for the group ends `ends`. With `reuse`, a group
+/// end with no list since the last one takes that one's fence value instead
+/// of a signal of its own: the card reaches both at the same point. `ends`
+/// do not go down.
+pub(crate) fn plan_group_actions(ends: &[usize], reuse: bool) -> impl Iterator<Item = GroupAction> + '_ {
+    debug_assert!(ends.windows(2).all(|w| w[0] <= w[1]), "group ends go down: {ends:?}");
+    let mut start = 0;
+    ends.iter().enumerate().map(move |(group, &end)| {
+        if end > start {
+            let action = GroupAction::ExecuteAndSignal(start, end);
+            start = end;
+            action
+        } else if group != 0 && reuse {
+            GroupAction::ReusePreviousMark
+        } else {
+            GroupAction::SignalEmpty
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::barriers::{Batch, FULL, Global};
+
+    #[test]
+    fn barrier_folding_requires_shared_work_in_the_same_fence_group() {
+        let commands = || Some(NextRun { work: LIST_COMMANDS, ..NextRun::default() });
+        let barriers = || Some(NextRun { work: LIST_BARRIERS, ..NextRun::default() });
+        assert!(!can_fold_here(false, false, commands));
+        assert!(!can_fold_here(false, false, || None));
+        assert!(can_fold_here(false, false, barriers));
+        assert!(can_fold_here(true, false, commands));
+        assert!(can_fold_here(true, true, commands));
+        assert!(!can_fold_here(false, true, barriers));
+        assert!(can_fold_here(false, false, || Some(NextRun { work: LIST_COMMANDS, fills: true, sync: false })));
+        assert!(can_fold_here(false, false, || Some(NextRun { work: LIST_EMPTY, sync: true, fills: false })));
+    }
+
+    #[test]
+    fn folded_title_barriers_run_after_their_own_fills() {
+        use PreludeWork::{Fills, TitleBarriers};
+
+        let narrower = Global { sync: [0, 0], access: [0, 0] };
+        let full = || Batch::new(&[FULL], &[]);
+        let mut prelude = Vec::new();
+        queue_prelude(&mut prelude, false, vec![1]);
+        queue_prelude_barriers(&mut prelude, vec![full(), full()]);
+        queue_prelude_barriers(&mut prelude, vec![Batch::new(&[narrower], &[]), full()]);
+        queue_prelude(&mut prelude, true, vec![2]);
+        queue_prelude_barriers(&mut prelude, vec![full()]);
+        assert!(matches!(
+            prelude.as_slice(),
+            [Fills(first), TitleBarriers(global), Fills(second), TitleBarriers(tail)]
+                if first == &[1] && second == &[2]
+                    && global.iter().map(Batch::full).eq([true, false, true])
+                    && tail.iter().map(Batch::full).eq([true])
+        ));
+    }
+
+    #[test]
+    fn folded_global_wait_shares_a_repeated_wait_only_when_adjacent() {
+        use PreludeWork::{Fills, Sync, TitleBarriers};
+
+        let mut prelude = Vec::new();
+        queue_prelude(&mut prelude, true, vec![]);
+        queue_prelude_barriers(&mut prelude, vec![Batch::new(&[FULL], &[])]);
+        queue_prelude(&mut prelude, false, vec![1]);
+        queue_prelude_barriers(&mut prelude, vec![Batch::new(&[FULL], &[])]);
+        assert!(matches!(prelude.as_slice(), [Sync, Fills(fills), TitleBarriers(batches)]
+            if fills == &[1] && batches.len() == 1 && batches[0].full()));
+    }
+
+    #[test]
+    fn adjacent_preludes_preserve_wait_order() {
+        use PreludeWork::{Fills, Sync};
+
+        let mut prelude = Vec::new();
+        queue_prelude(&mut prelude, true, vec![]);
+        queue_prelude(&mut prelude, true, vec![1]);
+        queue_prelude(&mut prelude, false, vec![2, 3]);
+        queue_prelude(&mut prelude, true, vec![4]);
+        assert!(matches!(prelude.as_slice(), [Sync, Fills(a), Sync, Fills(b)] if a == &[1, 2, 3] && b == &[4]));
+    }
+
+    #[test]
+    fn a_wait_behind_folded_barriers_that_end_in_a_narrower_one_stays() {
+        use PreludeWork::{Sync, TitleBarriers};
+
+        let narrower = Global { sync: [0, 0], access: [0, 0] };
+        let mut prelude: Vec<PreludeWork<u32>> = Vec::new();
+        queue_prelude_barriers(&mut prelude, vec![Batch::new(&[FULL], &[]), Batch::new(&[narrower], &[])]);
+        queue_prelude(&mut prelude, true, vec![]);
+        assert!(matches!(prelude.as_slice(), [TitleBarriers(b), Sync] if b.len() == 2));
+    }
+
+    #[test]
+    fn skipped_noop_lists_collapse_duplicate_write_marks_and_preserve_leading_signal() {
+        assert_eq!(
+            plan_group_actions(&[2, 2, 5, 5], true).collect::<Vec<_>>(),
+            vec![
+                GroupAction::ExecuteAndSignal(0, 2),
+                GroupAction::ReusePreviousMark,
+                GroupAction::ExecuteAndSignal(2, 5),
+                GroupAction::ReusePreviousMark,
+            ]
+        );
+        assert_eq!(
+            plan_group_actions(&[0, 0, 3], true).collect::<Vec<_>>(),
+            vec![GroupAction::SignalEmpty, GroupAction::ReusePreviousMark, GroupAction::ExecuteAndSignal(0, 3)]
+        );
+        // Off: every group end signals, as before.
+        assert_eq!(
+            plan_group_actions(&[0, 2, 2], false).collect::<Vec<_>>().len(),
+            3
+        );
+        assert!(
+            plan_group_actions(&[2, 2], false).all(|a| a != GroupAction::ReusePreviousMark)
+        );
+    }
+
+    #[test]
+    fn fold_requires_a_barrier_only_list_not_given_back_that_shares() {
+        let barriers = RunFacts { barriers_only: true, ..RunFacts::default() };
+        // Folded: not sent, its work flushed only where a group ends.
+        assert_eq!(plan_run(barriers, || true), RunAction { folded: true, send: false, flush: false });
+        // Nothing to share with: sent as it is.
+        assert_eq!(plan_run(barriers, || false), RunAction { folded: false, send: true, flush: true });
+        // Given back: never folded (its barriers must not run), never sent,
+        // and the sharing is not even asked.
+        let released = RunFacts { released: true, barriers_only: true, ..RunFacts::default() };
+        assert_eq!(plan_run(released, || panic!("asked")), RunAction { folded: false, send: false, flush: false });
+        // Other work: sent, and not asked.
+        assert_eq!(plan_run(RunFacts::default(), || panic!("asked")), RunAction { folded: false, send: true, flush: true });
+        // Empty: elided, its prelude work waits for the next list sent.
+        let empty = RunFacts { elide: true, ..RunFacts::default() };
+        assert_eq!(plan_run(empty, || panic!("asked")), RunAction { folded: false, send: false, flush: false });
+        // A group's end flushes even with the list not sent.
+        let marked = RunFacts { released: true, write_mark: true, ..RunFacts::default() };
+        assert_eq!(plan_run(marked, || true), RunAction { folded: false, send: false, flush: true });
+    }
+
+    #[test]
+    fn fold_runs_only_for_title_submissions_sent_ahead_of_one_kind_and_no_repeats() {
+        assert!(fold_submission(true, false, true, true, true, false));
+        assert!(!fold_submission(false, false, true, true, true, false));
+        assert!(!fold_submission(true, true, true, true, true, false));
+        assert!(!fold_submission(true, false, false, true, true, false));
+        assert!(!fold_submission(true, false, true, false, true, false));
+        assert!(!fold_submission(true, false, true, true, false, false));
+        assert!(!fold_submission(true, false, true, true, true, true));
+        assert!(all_unique([1usize, 5, 3].into_iter()));
+        assert!(!all_unique([1usize, 5, 1].into_iter()));
+        assert!(all_unique(std::iter::empty()));
+    }
+
+    /// A list sent in the model: ours (with its work, in order) or a title
+    /// list (by run).
+    #[derive(Debug, PartialEq, Eq)]
+    enum Sent {
+        Ours(Vec<String>),
+        Title(usize),
+    }
+
+    /// A run of the model: its facts, whether its wait is recorded again,
+    /// its fills, and its barrier calls (named).
+    #[derive(Clone, Default)]
+    struct Run {
+        facts: RunFacts,
+        sync: bool,
+        fills: Vec<u32>,
+        barriers: Vec<&'static str>,
+    }
+
+    /// A barrier call of the model: `full`, or a narrower global barrier
+    /// named by one letter (its first sync word).
+    fn batch(name: &str) -> Batch {
+        if name == "full" {
+            Batch::new(&[FULL], &[])
+        } else {
+            Batch::new(&[Global { sync: [u32::from(name.as_bytes()[0]), 0], access: [0, 0] }], &[])
+        }
+    }
+
+    fn names(work: &mut Vec<PreludeWork<u32>>) -> Vec<String> {
+        work.drain(..)
+            .flat_map(|w| match w {
+                PreludeWork::Sync => vec!["sync".to_owned()],
+                PreludeWork::Fills(f) => f.iter().map(|n| format!("fill {n}")).collect(),
+                PreludeWork::TitleBarriers(b) => b
+                    .iter()
+                    .map(|b| {
+                        if b.full() {
+                            "full".to_owned()
+                        } else {
+                            char::from(b.globals()[0].sync[0] as u8).to_string()
+                        }
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// The submission loop of `crate::host` with the fold on (`fold`) or as
+    /// before: the lists sent, in order, and the group ends.
+    fn model(runs: &[Run], fold: bool) -> (Vec<Sent>, Vec<usize>) {
+        let mut sent = Vec::new();
+        let mut ends = Vec::new();
+        let mut work: Vec<PreludeWork<u32>> = Vec::new();
+        for (i, run) in runs.iter().enumerate() {
+            if fold {
+                queue_prelude(&mut work, run.sync, run.fills.clone());
+                let next = || {
+                    let next = runs.get(i + 1)?;
+                    (!next.facts.released).then(|| NextRun {
+                        work: if next.facts.barriers_only { LIST_BARRIERS } else { LIST_COMMANDS },
+                        sync: next.sync,
+                        fills: !next.fills.is_empty(),
+                    })
+                };
+                let action = plan_run(run.facts, || can_fold_here(!work.is_empty(), run.facts.write_mark, next));
+                if action.folded {
+                    queue_prelude_barriers(&mut work, run.barriers.iter().map(|&n| batch(n)).collect());
+                }
+                if action.flush && !work.is_empty() {
+                    sent.push(Sent::Ours(names(&mut work)));
+                }
+                if action.send {
+                    sent.push(Sent::Title(i));
+                }
+            } else {
+                if run.sync {
+                    sent.push(Sent::Ours(vec!["sync".to_owned()]));
+                }
+                if !run.fills.is_empty() {
+                    sent.push(Sent::Ours(run.fills.iter().map(|n| format!("fill {n}")).collect()));
+                }
+                if !run.facts.released && !run.facts.elide {
+                    sent.push(Sent::Title(i));
+                }
+            }
+            if run.facts.write_mark {
+                ends.push(sent.len());
+            }
+        }
+        if fold && !work.is_empty() {
+            sent.push(Sent::Ours(names(&mut work)));
+        }
+        (sent, ends)
+    }
+
+    fn ours(items: &[&str]) -> Sent {
+        Sent::Ours(items.iter().map(|s| (*s).to_owned()).collect())
+    }
+
+    #[test]
+    fn switch_off_keeps_today_order() {
+        let runs = [
+            Run { sync: true, fills: vec![1], ..Run::default() },
+            Run { facts: RunFacts { barriers_only: true, ..RunFacts::default() }, barriers: vec!["a"], ..Run::default() },
+            Run { facts: RunFacts { elide: true, ..RunFacts::default() }, fills: vec![2], ..Run::default() },
+            Run { facts: RunFacts { write_mark: true, ..RunFacts::default() }, ..Run::default() },
+        ];
+        let (sent, ends) = model(&runs, false);
+        assert_eq!(
+            sent,
+            vec![ours(&["sync"]), ours(&["fill 1"]), Sent::Title(0), Sent::Title(1), ours(&["fill 2"]), Sent::Title(3)]
+        );
+        assert_eq!(ends, vec![6]);
+    }
+
+    #[test]
+    fn write_mark_flushes_prelude_before_group_end() {
+        let barrier_only = |name| Run {
+            facts: RunFacts { barriers_only: true, ..RunFacts::default() },
+            barriers: vec![name],
+            ..Run::default()
+        };
+        let runs = [
+            barrier_only("a"),
+            Run { facts: RunFacts { write_mark: true, ..RunFacts::default() }, fills: vec![1], ..Run::default() },
+            barrier_only("b"),
+            barrier_only("c"),
+        ];
+        let (sent, ends) = model(&runs, true);
+        // The first barrier-only run shares the write-mark run's fills, ahead
+        // of it and inside its group; the two behind the group's end share a
+        // list of their own behind it.
+        assert_eq!(sent, vec![ours(&["a", "fill 1"]), Sent::Title(1), ours(&["b", "c"])]);
+        assert_eq!(ends, vec![2]);
+        // Every folded barrier lands in the group its list was in.
+        let (before, _) = model(&runs, false);
+        assert_eq!(before.len(), 5);
+    }
+
+    #[test]
+    fn a_lone_barrier_only_list_is_sent_as_it_is() {
+        let runs = [
+            Run { facts: RunFacts { barriers_only: true, ..RunFacts::default() }, barriers: vec!["a"], ..Run::default() },
+            Run::default(),
+        ];
+        assert_eq!(model(&runs, true).0, vec![Sent::Title(0), Sent::Title(1)]);
+    }
+
+    #[test]
+    fn preludes_of_unsent_runs_share_the_next_sent_runs_list_in_order() {
+        let runs = [
+            Run { facts: RunFacts { elide: true, ..RunFacts::default() }, sync: true, fills: vec![1], ..Run::default() },
+            Run { facts: RunFacts { released: true, ..RunFacts::default() }, fills: vec![2], ..Run::default() },
+            Run { sync: true, fills: vec![3], ..Run::default() },
+        ];
+        // The second wait is behind fills: kept.
+        assert_eq!(model(&runs, true).0, vec![ours(&["sync", "fill 1", "fill 2", "sync", "fill 3"]), Sent::Title(2)]);
+    }
+
+    #[test]
+    fn trailing_work_goes_behind_the_last_list() {
+        let runs = [
+            Run::default(),
+            Run { facts: RunFacts { elide: true, ..RunFacts::default() }, fills: vec![7], ..Run::default() },
+        ];
+        assert_eq!(model(&runs, true).0, vec![Sent::Title(0), ours(&["fill 7"])]);
+    }
+}

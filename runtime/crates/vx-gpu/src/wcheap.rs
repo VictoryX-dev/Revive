@@ -742,10 +742,27 @@ pub fn locked(lock: Lock) {
             counts::add(counts::TAKEN_LOCKS, 1);
         }
     }
-    let mut open = open();
-    let entry = open.entry(lock.ptr).or_insert(Open { end, openers: 0 });
+    opened(&mut open(), lock.ptr, end);
+}
+
+/// Notes a lock that may write open on `ptr..end` ([`locked`]).
+fn opened(open: &mut BTreeMap<usize, Open>, ptr: usize, end: usize) {
+    let entry = open.entry(ptr).or_insert(Open { end, openers: 0 });
     entry.end = entry.end.max(end);
     entry.openers += 1;
+}
+
+/// An unlock of a lock that may write at `ptr` ([`unlocking`]): `None` if
+/// none was seen open there, else whether it was the last open one (then
+/// the range is no longer noted).
+fn closed(open: &mut BTreeMap<usize, Open>, ptr: usize) -> Option<bool> {
+    let entry = open.get_mut(&ptr)?;
+    entry.openers = entry.openers.saturating_sub(1);
+    let last = entry.openers == 0;
+    if last {
+        open.remove(&ptr);
+    }
+    Some(last)
 }
 
 /// The buffer object of `crate::bufobj`'s class that `lock` is on: the
@@ -791,12 +808,21 @@ pub fn unlocking(lock: Lock) {
         crate::copyback::readbacks::closing(&rb);
         return;
     }
+    // A read lock was never noted open ([`locked`] returns before it), so
+    // its unlock must not count one off: with a write lock open at the same
+    // pointer, that dropped the write lock's entry early, and its own unlock
+    // then found none and skipped the taken buffer's whole upload (stale
+    // bytes on the card). Nothing else of the rest is for a read lock.
+    // Ported from skuza-oss/vodka 79a6612 (#5466, GPL-3.0-or-later).
+    if lock.mode == 1 {
+        #[cfg(feature = "diagnostics")]
+        counts::add(counts::NOT_FINAL + NotFinal::NotWrite as usize, 1);
+        return;
+    }
     // A buffer object of `crate::bufobj`: the whole object goes up from
     // title memory, whether the lock's opening was seen or not; before its
     // first use nothing does.
-    if lock.mode != 1
-        && let Some(object) = lock_object(&lock)
-    {
+    if let Some(object) = lock_object(&lock) {
         crate::bufobj::lock_closing(&object);
         let how = crate::shadow::object_written(&object);
         crate::bufobj::closed(&object, how);
@@ -806,23 +832,10 @@ pub fn unlocking(lock: Lock) {
     if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
     }
-    let seen = {
-        let mut open = open();
-        match open.get_mut(&lock.ptr) {
-            None => None,
-            Some(entry) => {
-                entry.openers -= 1;
-                let last = entry.openers == 0;
-                if last {
-                    open.remove(&lock.ptr);
-                }
-                Some(last)
-            }
-        }
-    };
+    let seen = closed(&mut open(), lock.ptr);
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
-    if seen.is_some() && lock.mode != 1 && is_taken(&resource) {
+    if seen.is_some() && is_taken(&resource) {
         let now = crate::shadow::taken_written(resource.memory as u64);
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
@@ -1601,7 +1614,25 @@ pub(crate) mod check {
 
 #[cfg(test)]
 mod tests {
-    use super::{Creating, decommit_wanted, decommits};
+    use super::{Creating, closed, decommit_wanted, decommits, opened};
+
+    /// Two write locks overlap at one pointer and a read lock comes and goes
+    /// between them (the read lock is not noted, and its unlock returns
+    /// before the count): the first write unlock is not the last, the second
+    /// is, and then nothing is open. After skuza-oss/vodka 79a6612
+    /// (GPL-3.0-or-later).
+    #[test]
+    fn a_read_unlock_leaves_overlapping_write_locks_counted() {
+        let mut open = std::collections::BTreeMap::new();
+        opened(&mut open, 0x1000, 0x2000);
+        opened(&mut open, 0x1000, 0x1800);
+        assert_eq!(open[&0x1000].end, 0x2000);
+        assert_eq!(closed(&mut open, 0x1000), Some(false));
+        assert_eq!(closed(&mut open, 0x1000), Some(true));
+        assert!(open.is_empty());
+        // An unlock with nothing open at its pointer: none was seen.
+        assert_eq!(closed(&mut open, 0x1000), None);
+    }
 
     fn creating(ring: bool, initial_data: bool) -> Creating {
         Creating {

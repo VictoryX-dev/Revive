@@ -27,6 +27,7 @@ use crate::{HleExport, HleModule};
 
 pub mod mouse;
 mod haptics;
+mod mbuttons;
 mod taps;
 mod playstation;
 mod ps5_trigger;
@@ -954,6 +955,9 @@ impl Hub {
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || vx_gpu::pipeline::holding_input();
         let events = self.state().poll(&self.devices, pads, keys, blocked);
+        // The map or the F10 menu opened while captured: the title's window lets
+        // the mouse go (with the raw input on its own thread, `crate::rawmouse`).
+        mouse::recheck_capture();
         stats::polled();
         self.deliver(events);
     }
@@ -1037,6 +1041,11 @@ impl State {
             // Relative mouse packets received during the other device's turn
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
+        }
+        if !mapped && mouse::mouse_captured() {
+            // The mouse buttons' messages while held back press nothing once
+            // the hold ends (`mouse::hold_back_buttons`); a button held through is held.
+            mouse::hold_back_buttons(false);
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();

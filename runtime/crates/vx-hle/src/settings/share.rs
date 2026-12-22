@@ -547,7 +547,11 @@ fn show_in_explorer(file: &Path) {
     let arg = format!("/select,\"{}\"", file.display());
     let _ = std::thread::Builder::new().name("vx-show-export".into()).spawn(move || {
         // Explorer's exit code is 1 on success: only a failure to start counts.
-        if let Err(e) = std::process::Command::new("explorer.exe").raw_arg(arg).spawn() {
+        let mut explorer = std::process::Command::new("explorer.exe");
+        explorer.raw_arg(arg);
+        // Not our output relay's pipe, which would wait on it at our end.
+        vx_core::stdio::give_originals(&mut explorer);
+        if let Err(e) = explorer.spawn() {
             tracing::warn!("settings: explorer.exe did not open the export ({e})");
         }
     });

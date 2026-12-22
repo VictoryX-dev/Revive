@@ -34,14 +34,18 @@ three forks runs in all of them. Each measured spot is followed by one line of
 per-frame statistics:
 
 ```text
-BENCH_FRAMES spot=<name> frames=<n> avg_fps=<x> low1_fps=<x> low01_fps=<x> p50_ms=<x> p95_ms=<x> p99_ms=<x> max_ms=<x>
+BENCH_FRAMES spot=<name> frames=<n> avg_fps=<x> low1_fps=<x> low01_fps=<x> p50_ms=<x> p95_ms=<x> p99_ms=<x> max_ms=<x> hitches=<n> worst_hitch_ms=<x> n50=<n> n100=<n>
 ```
 
 `frames` counts frame times (intervals between consecutive title frames the
 host's frame meter counted right after `Present`; with frame generation only
 the title's own frames). `avg_fps` is 1000 / mean frame time, `low1_fps` /
 `low01_fps` are 1000 / mean of the slowest 1 % / 0.1 % of frame times,
-percentiles are nearest-rank.
+percentiles are nearest-rank. The last four fields are ReVIve's own, after the
+shared ones (scripts read fields by name): `hitches` counts frame times over
+`max(2 × p50, p50 + 8 ms)` (PengVIn's hitch rule), `worst_hitch_ms` is the
+longest of them (0 without any), and `n50` / `n100` count frame times over
+50 / 100 ms.
 
 The log goes to stderr (as every ReVIve log line; `VICTORYX_LOG` filters it).
 

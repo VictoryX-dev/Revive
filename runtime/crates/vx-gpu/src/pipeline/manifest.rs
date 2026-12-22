@@ -52,6 +52,7 @@ const RECORD: usize = 32;
 /// runtime knobs, launcher/UI/input settings, logging, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_KEEP_SRV_LAYOUT",
+    "VICTORYX_NIGHT_WINDOW_BARRIER",
     "VICTORYX_SCOPED_BARRIERS",
     "VICTORYX_SCOPED_TEXTURE_SYNC",
     "VICTORYX_TRANSITION_RUNS",
@@ -65,6 +66,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_UPLOAD_TAILS",
     "VICTORYX_THIN_EARLY_PRIORITY",
     "VICTORYX_THIN_LARGEST_FIRST",
+    "VICTORYX_THIN_STEAL_SMALLEST",
+    "VICTORYX_THIN_PREFIX_SEND",
     "VICTORYX_STAGING_CARD_MAPPED",
     "VICTORYX_MIP_BIAS",
     "VICTORYX_PHASE_SPLIT",
@@ -82,11 +85,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_QUAD_VARIANT_WAIT",
     "VICTORYX_PIPELINE_WAIT_MS",
     "VICTORYX_PIPELINE_HOLD_PRIORITY",
+    "VICTORYX_WAIT_BOOST",
     "VICTORYX_PIPELINE_BLOBS_MEMORY_MB",
     "VICTORYX_PIPELINE_CACHE_DIR",
     "VICTORYX_WORKER_STACK_MB",
     "VICTORYX_LOG",
     "VICTORYX_CARD_TIMES",
+    "VICTORYX_CARD_TIMES_FILE",
     "VICTORYX_WARM_MANIFEST",
     "VICTORYX_WARM_FROM_BLOBS",
     "VICTORYX_WARM_BACKGROUND",
@@ -96,6 +101,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_LEAVE_OUT",
     "VICTORYX_DEFER_CACHED_COMPUTE",
     "VICTORYX_HOLD_ALL_PIPELINES",
+    "VICTORYX_LAZY_PIPELINES",
+    "VICTORYX_PIPELINE_ASK_AHEAD",
     "VICTORYX_BG_PROCESSING",
     "VICTORYX_GPU_DETILE",
     "VICTORYX_TEX_BLOCK_MB",
@@ -106,17 +113,23 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_FEED_DIRECT",
     "VICTORYX_JOIN_WAKE",
     "VICTORYX_WAIT_SPIN_US",
+    "VICTORYX_WAIT_POLL_MAX_US",
+    "VICTORYX_PRIORITY_BOOST",
+    "VICTORYX_BG_TAIL_CORES",
     "VICTORYX_DSTORAGE_WORKERS",
     "VICTORYX_DSTORAGE_STAGING_MB",
     "VICTORYX_DSTORAGE_RANDOM_ACCESS",
     "VICTORYX_DSTORAGE_CHARGE_PLAIN",
     "VICTORYX_DSTORAGE_BOOST",
+    "VICTORYX_DSTORAGE_TARGETED_WAKE",
     "VICTORYX_ECOQOS",
     "VICTORYX_SWAPCHAIN_BUFFERS",
     "VICTORYX_TEXEVENT_THREADS",
+    "VICTORYX_UPLOAD_ARENA_AHEAD",
     "VICTORYX_STAGING_IDLE_MS",
     "VICTORYX_RELAY_PRIORITY",
     "VICTORYX_RT_FAST_TRACE",
+    "VICTORYX_RT_TLAS_FAST_BUILD",
     "VICTORYX_COPY_ENHANCED_BARRIER",
     "VICTORYX_ALIAS_SHARE",
     "VICTORYX_UMA",
@@ -126,8 +139,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_FSR_FG_VERSION",
     "VICTORYX_FSR_AUTO_EXPOSURE",
     "VICTORYX_FSR_PRE_EXPOSURE",
+    "VICTORYX_DEFER_UPSCALER_RESET",
     "VICTORYX_DLSS_PATH",
     "VICTORYX_FG_HUDLESS",
+    "VICTORYX_FG_HUDLESS_SKIP_PLANES",
+    "VICTORYX_FG_CADENCE_GATE",
+    "VICTORYX_FG_GAP_CUT",
+    "VICTORYX_FG_CARRY_RESET",
+    "VICTORYX_FSR_FG_METERS",
     "VICTORYX_ANTILAG2",
     "VICTORYX_EVEN_PACING",
     "VICTORYX_SECONDARY_BIAS",
@@ -140,12 +159,16 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_COLD_SKIP",
     "VICTORYX_CULL_FIRST",
     "VICTORYX_SEND_AS_PREPARED",
+    "VICTORYX_SENDS_WITH",
     "VICTORYX_SEND_AS_PREPARED_PARTS",
     "VICTORYX_SEND_AS_PREPARED_MIN_WEIGHT",
+    "VICTORYX_SEND_AS_PREPARED_MAX_INFLIGHT",
     "VICTORYX_SUBMIT_AHEAD",
     "VICTORYX_DEFER_LISTS",
     "VICTORYX_THIN_THREADS",
     "VICTORYX_THIN_PRIORITY",
+    "VICTORYX_THIN_BOOST",
+    "VICTORYX_THIN_REWRITE_BOOST",
     "VICTORYX_THIN_CORES",
     "VICTORYX_CACHE_DIR",
     "VICTORYX_DATA_DIR",
@@ -161,8 +184,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_SKIP_INTRO",
     "VICTORYX_TITLE_WATCHDOG",
     "VICTORYX_STACKS_AT_KILL",
+    "VICTORYX_CPU_SAMPLES",
     "VICTORYX_TITLE_MEMORY",
     "VICTORYX_HOST_RAM_FLOOR_MB",
+    "VICTORYX_PLACE_LIMIT",
+    "VICTORYX_PLACE_AT_RESET",
     "VICTORYX_MEMORY_ORPHANS",
     "VICTORYX_DS_TRIGGERS",
     "VICTORYX_DS_HAPTICS",
@@ -177,12 +203,15 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_AUDIO_LOCK",
     "VICTORYX_OWNERLESS_VIEWS",
     "VICTORYX_KEPT_MIPS_MB",
+    "VICTORYX_TEX_KEEP_HOT",
     "VICTORYX_FAST_HEAP_TABLES",
+    "VICTORYX_TEXHEAP_FAST_SEARCH",
     "VICTORYX_OPT_COPY_BATCH",
     "VICTORYX_OPT_VIEW_MIRROR",
     "VICTORYX_OPT_LIST_REUSE",
     "VICTORYX_OPT_RELEASE_HELD",
     "VICTORYX_DESCRIPTOR_STRIPES",
+    "VICTORYX_DESCRIPTOR_PARK",
     "VICTORYX_RESIDENCY_PRIORITY",
     "VICTORYX_TEXTURE_AT_CACHE",
     "VICTORYX_COPY_MEMO",
@@ -205,6 +234,180 @@ const RUNTIME_ONLY: &[&str] = &[
     // counted. Read at record time and reaches no pipeline description, so an
     // A/B of it keeps the warm manifest.
     "VICTORYX_VIEW_AGE",
+    // batch B1: the lighting split's tiers and Part C's wait (`subrender`),
+    // read once when the hooks go in; they decide which recording thread runs
+    // a part of a phase, never what a pipeline is.
+    "VICTORYX_LIGHTING_SPLIT",
+    "VICTORYX_LIGHTING_SPLIT_3WAY",
+    "VICTORYX_LIGHTING_SPLIT_4WAY",
+    "VICTORYX_LIGHTING_3WAY_SYNC",
+    "VICTORYX_SPLIT_FIXES",
+    // batch B5
+    "VICTORYX_SPARSE_COALESCE",
+    "VICTORYX_PAGER_SLOT_REST",
+    "VICTORYX_HEAP_GROW_ONE",
+    "VICTORYX_HEAP_HOLD_S",
+    "VICTORYX_LOOSE_UNLOCKED_MAKE",
+    "VICTORYX_ONE_MAKER",
+    "VICTORYX_MIRROR_SLABS",
+    // batch B6: texture streaming. Which upload memory is cut, who reads a
+    // fill and when, which lock a slot's teardown takes, where a read
+    // buffer's memory comes from: none reaches a pipeline description.
+    "VICTORYX_UPLOAD_HOLD_S",
+    "VICTORYX_TEXEVENTS_SHOWN_BIT",
+    "VICTORYX_STORAGE_WRITES_AHEAD",
+    "VICTORYX_MIPS_READ_POOL",
+    "VICTORYX_MIPS_SENT_BATCH",
+    // batch B8
+    // The launcher's start options and every switch read only by the HLE and
+    // core crates (input, mouse and map, DualSense, audio and XMA, the title's
+    // settings, test hooks): none reaches a pipeline description, and with one
+    // missing here a change of the input mode in the launcher threw the warm
+    // manifest away for one slow start. The test
+    // `hle_and_core_switches_are_runtime_only` keeps this list whole.
+    // Ported from skuza-oss/vodka 60e4ffd (GPL-3.0-or-later), whose list names
+    // its own; the names here are ours.
+    "VICTORYX_ADS_SENS",
+    "VICTORYX_AUDIO_ASYNC",
+    "VICTORYX_AUDIO_LOGICAL_CAP",
+    "VICTORYX_AUDIO_TIMING",
+    "VICTORYX_CONTROLS",
+    "VICTORYX_DARK_TITLE",
+    "VICTORYX_DENORMALS",
+    "VICTORYX_DSTORAGE_CACHE_CHECK",
+    "VICTORYX_DSTORAGE_CACHE_GB",
+    "VICTORYX_DS_LIGHTBAR",
+    "VICTORYX_DS_TOUCHPAD",
+    "VICTORYX_DS_TRIGGER_RUMBLE",
+    "VICTORYX_DS_TRIGGER_STRENGTH",
+    "VICTORYX_DUALSENSE",
+    "VICTORYX_FLIGHT_MOUSE",
+    "VICTORYX_HAPTICS_GAIN_DB",
+    "VICTORYX_HAPTICS_LOG",
+    "VICTORYX_IME_DETACH",
+    "VICTORYX_INPUT_SCRIPT",
+    "VICTORYX_KEYBOARD_DRIVING",
+    "VICTORYX_LMB_MELEE",
+    "VICTORYX_MAP_DRAG_INVERT",
+    "VICTORYX_MAP_DRAG_SENS",
+    "VICTORYX_MAP_MOUSE",
+    "VICTORYX_MAP_WHEEL_INVERT",
+    "VICTORYX_MENU_PREVIEWS",
+    "VICTORYX_MENU_SHOT",
+    "VICTORYX_MOUSE_CAMERA_SENS",
+    "VICTORYX_MOUSE_INVERT_Y",
+    "VICTORYX_MOUSE_RAW_THREAD",
+    "VICTORYX_MOUSE_BUTTON_POLL",
+    "VICTORYX_MOUSE_HITCH_KEEP",
+    "VICTORYX_FG_HITCH_RESET",
+    "VICTORYX_MOUSE_SENS",
+    "VICTORYX_NATIVE_OUTPUT",
+    "VICTORYX_NATIVE_SIZE",
+    "VICTORYX_PAD_EFFECTS_LOG",
+    "VICTORYX_PAD_SECONDS",
+    "VICTORYX_RELAUNCHED_FROM",
+    "VICTORYX_RESOLUTION",
+    "VICTORYX_SDL_PATH",
+    "VICTORYX_STICK_DRAG_RANGE",
+    "VICTORYX_TEST",
+    "VICTORYX_TEST_663_UPSCALER_SCALE",
+    "VICTORYX_TEST_GAME_EXE",
+    "VICTORYX_VEHICLE_AUTO_CENTER",
+    "VICTORYX_VOICE_LOG",
+    "VICTORYX_WALK_KEY",
+    "VICTORYX_WALK_SCALE",
+    "VICTORYX_WHEEL_SCROLL_INVERT",
+    "VICTORYX_WHEEL_SENS",
+    "VICTORYX_XMA_DUMP",
+    "VICTORYX_XMA_MMCSS",
+    "VICTORYX_XMA_PRIORITY",
+    // Read in this crate, but on the present path only: the letterbox of
+    // the shown picture (`planes::aspect_viewport`) and the frame
+    // generation backend (`slfg`), which proxies the device and leaves
+    // every title pipeline's description as it was.
+    "VICTORYX_STRETCH",
+    "VICTORYX_FG_BACKEND",
+    // When the pipelines made in play are taken (`make::warm_backoff`).
+    "VICTORYX_WARM_BACKOFF_MS",
+    // The order queued pipelines are taken in (`make::compile_lookahead`).
+    "VICTORYX_COMPILE_DEDUP",
+    "VICTORYX_COMPILE_LOOKAHEAD",
+    // The warm order by the waits of earlier runs (`super::waited`).
+    "VICTORYX_WARM_BY_WAITS",
+    // Whether a draw waits for its pipeline (`make::async_geometry`).
+    "VICTORYX_ASYNC_GEOMETRY",
+    // The rest of the launcher's start options (`menu_choices` in the app's
+    // `run.rs`): the HUD panel's look (`overlay::hud`, drawn by its own
+    // pipeline on the shown picture), the frame generation unlocker
+    // (`mfg`, a patch of the DLSS-G library's gate) and its DLL, and the
+    // queue XeFG runs on (`xefg`). None reaches a title pipeline's
+    // description; `launcher_start_options_are_runtime_only` keeps the
+    // launcher's whole table here.
+    "VICTORYX_PANEL_CORNER",
+    "VICTORYX_PANEL_OPACITY",
+    "VICTORYX_PANEL_SCALE",
+    "VICTORYX_PANEL_COLOR",
+    "VICTORYX_PANEL_SMALL_DETAIL",
+    "VICTORYX_MFG_UNLOCKER",
+    "VICTORYX_MFG_UNLOCKER_DLL",
+    "VICTORYX_XEFG_QUEUE",
+    // batch B3: the title's crash guards and its lock's spin, patched in the title's code
+    // before it runs; none reaches a pipeline description.
+    "VICTORYX_RECORD_POOL",
+    "VICTORYX_POOL_EMPTY_SOFT",
+    "VICTORYX_CHILD_GUARD",
+    "VICTORYX_SR_DESTROY_GUARD",
+    "VICTORYX_JOBPOOL_SCALE",
+    "VICTORYX_RECSET_GUARD",
+    "VICTORYX_CONSTANT_HEAP_WATCH",
+    "VICTORYX_VEHICLE_POOL_LOCK",
+    "VICTORYX_GLOBAL_TABLE_RECHECK",
+    "VICTORYX_TTAS_SPINFIX",
+    // batch B4
+    "VICTORYX_SMART_SPLIT",
+    "VICTORYX_SLOT_TWO_PHASE",
+    "VICTORYX_ALIAS_COPY_BARRIERS",
+    "VICTORYX_ALIAS_DIRECT",
+    "VICTORYX_RT_VISIBLE_READERS",
+    "VICTORYX_UNMAP_AFTER_COPIES",
+    // batch B7
+    // Which count the buffer memos of the bind path stand under; read at
+    // record time, reaches no pipeline description.
+    "VICTORYX_BUFFER_SEQ_ISOLATE",
+    // How a mip handle's exchange is told to staged views; record time only.
+    "VICTORYX_MIP_VERSIONS",
+    // Host copies of buffers made ahead on a worker; record time only.
+    "VICTORYX_BUFFER_AHEAD",
+    // batch B9: HLE and CPU scheduling; none reaches a pipeline description.
+    "VICTORYX_CARD_WAIT_BOUND_S",
+    "VICTORYX_FILES_BUFFERED",
+    "VICTORYX_JOINWAKE_SPILL",
+    "VICTORYX_JOINWAKE_5DF640",
+    "VICTORYX_MAIN_PRIO",
+    "VICTORYX_TITLE_PRIO",
+    "VICTORYX_DSP_ASYNC",
+    "VICTORYX_FENCE_POLL_SLEEP",
+    "VICTORYX_SAVE_BACKGROUND",
+    // batch B10: submission and list CPU switches (`submitcpu`), read at
+    // record and submit time; no pipeline description sees them.
+    "VICTORYX_BUDGET_ZERO_AT_CLOSE",
+    "VICTORYX_CARD_CLOCK_OWN_FENCES",
+    "VICTORYX_THIN_EMPTY_ELIDE",
+    "VICTORYX_MERGE_PRELUDES",
+    "VICTORYX_FOLD_PRELUDES",
+    "VICTORYX_GROUP_MARK_REUSE",
+    // A meter of the list waits of calls outside the stream (`list::thin`).
+    "VICTORYX_THIN_EXTERNAL_METER",
+    // When the card's clock runs, and the occlusion query chunks' pool: read
+    // at submit and record time; no pipeline description sees them.
+    "VICTORYX_CARD_CLOCK",
+    "VICTORYX_QUERY_CHUNK_POOL",
+    // Where stdout and stderr go (the app's `pipe_relay`); read before
+    // anything else, reaches no pipeline description.
+    "VICTORYX_PIPE_RELAY",
+    // Depth twins (`crate::resource::twin_trim`): read at texture making and
+    // record time; no pipeline description sees it.
+    "VICTORYX_TWIN_TRIM",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
@@ -410,6 +613,11 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
     false
 }
 
+/// Whether the manifest changed since it was read or written ([`flush`]).
+pub(crate) fn unsaved() -> bool {
+    MANIFEST.get().is_some_and(|loaded| state_read(loaded).dirty)
+}
+
 /// Writes the manifest if it changed (`blobs::save_created`): the number of
 /// entries written, `None` without a manifest or a change. A failed write
 /// is tried again at the next save.
@@ -539,6 +747,8 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/make.rs", include_str!("make.rs")),
     ("pipeline/manifest.rs", include_str!("manifest.rs")),
     ("pipeline/samplers.rs", include_str!("samplers.rs")),
+    ("pipeline/split.rs", include_str!("split.rs")),
+    ("pipeline/waited.rs", include_str!("waited.rs")),
     ("primitive.rs", include_str!("../primitive.rs")),
     ("resource.rs", include_str!("../resource.rs")),
     ("root.rs", include_str!("../root.rs")),
@@ -697,6 +907,7 @@ fn translation_settings() -> [u8; 32] {
         u8::from(vx_shader::emit::coherent_views_enabled()),
         u8::from(vx_shader::emit::loop_exit()),
         u8::from(vx_shader::emit::join_edges()),
+        u8::from(vx_shader::emit::exact_opt()),
         u8::from(vx_shader::emit::defer_pixel_discards()),
         u8::from(super::host::zero_gs_rect_enabled()),
         u8::from(super::host::rs11_static_enabled()),
@@ -923,7 +1134,7 @@ mod tests {
     /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = vx_shader::SWITCHES.iter().copied().chain(["VICTORYX_SHADER_REPLACE", "VICTORYX_PIPELINE_BLOBS"]);
+        let inputs = vx_shader::SWITCHES.iter().copied().chain(["VICTORYX_SHADER_REPLACE", "VICTORYX_RETIRED_REPLACEMENTS", "VICTORYX_PIPELINE_BLOBS"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
@@ -931,6 +1142,120 @@ mod tests {
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
+    }
+
+    /// The `VICTORYX_` names written in the `.rs` files under `dir`.
+    fn switch_names_under(dir: &Path, names: &mut std::collections::BTreeSet<String>) {
+        const PREFIX: &str = "VICTORYX_";
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                switch_names_under(&path, names);
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let mut rest = text.as_str();
+            while let Some(at) = rest.find(PREFIX) {
+                let tail = &rest[at + PREFIX.len()..];
+                let len = tail
+                    .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                    .unwrap_or(tail.len());
+                let name = &tail[..len];
+                // A name cut short to be completed at run time (`VICTORYX_DS_`)
+                // is no switch of its own.
+                if !name.is_empty() && !name.ends_with('_') {
+                    names.insert(format!("{PREFIX}{name}"));
+                }
+                rest = &tail[len..];
+            }
+        }
+    }
+
+    /// Every switch only the HLE and core crates read is runtime-only: a
+    /// switch added there and not to [`RUNTIME_ONLY`] would throw the warm
+    /// manifest away whenever it is changed, though no pipeline description
+    /// follows from it. One the GPU crate or the translator also names is
+    /// left to [`runtime_knobs_never_name_a_description_input`] and to
+    /// whoever adds it.
+    #[test]
+    fn hle_and_core_switches_are_runtime_only() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut theirs = std::collections::BTreeSet::new();
+        for name in ["vx-hle", "vx-core"] {
+            switch_names_under(&crates.join(name).join("src"), &mut theirs);
+        }
+        let mut ours = std::collections::BTreeSet::new();
+        for name in ["vx-gpu", "vx-shader"] {
+            switch_names_under(&crates.join(name).join("src"), &mut ours);
+        }
+        assert!(!theirs.is_empty() && !ours.is_empty(), "the sources were not found under {}", crates.display());
+        let missing: Vec<_> = theirs
+            .difference(&ours)
+            .filter(|name| affects_blobs(OsStr::new(name.as_str())))
+            .collect();
+        assert!(missing.is_empty(), "add these to RUNTIME_ONLY: {missing:?}");
+    }
+
+    /// The whole switch names written right after each `marker` in `text`.
+    fn names_after(text: &str, marker: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(marker) {
+            let tail = &rest[at + marker.len()..];
+            let len = tail
+                .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                .unwrap_or(tail.len());
+            if len > 0 && tail[len..].starts_with('"') && !tail[..len].ends_with('_') {
+                names.push(format!("VICTORYX_{}", &tail[..len]));
+            }
+            rest = &tail[len..];
+        }
+        names
+    }
+
+    /// Every switch the launcher's start options set is runtime-only: the
+    /// table in the app's `menu_choices` (`("key", "VICTORYX_…", …)`), the
+    /// variables it sets by name (`VICTORYX_HUD`), and the start rows of the
+    /// title's settings menu (`first: Some("VICTORYX_…")`). Changing any of
+    /// them in the launcher must keep the warm manifest. The HLE test above
+    /// leaves out the names the GPU crate also reads (the HUD panel, frame
+    /// generation); this one does not, so a new launcher option cannot bring
+    /// the slow start back.
+    #[test]
+    fn launcher_start_options_are_runtime_only() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |path: &str| {
+            let path = root.join(path);
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        };
+        let run = read("apps/victory/src/run.rs");
+        let rows = read("crates/vx-hle/src/settings/extra.rs");
+        let table = names_after(&run, "\", \"VICTORYX_");
+        let set = names_after(&run, "set_var(\"VICTORYX_");
+        let start = names_after(&rows, "first: Some(\"VICTORYX_");
+        // The scan still finds the tables it is about.
+        assert!(table.len() >= 20 && table.iter().any(|n| n == "VICTORYX_PANEL_COLOR"), "{table:?}");
+        assert!(set.iter().any(|n| n == "VICTORYX_HUD"), "{set:?}");
+        assert!(start.len() >= 20 && start.iter().any(|n| n == "VICTORYX_CONTROLS"), "{start:?}");
+        let mut missing: Vec<_> = table
+            .iter()
+            .chain(&set)
+            .chain(&start)
+            .filter(|name| affects_blobs(OsStr::new(name.as_str())))
+            .collect();
+        missing.sort();
+        missing.dedup();
+        assert!(missing.is_empty(), "add these to RUNTIME_ONLY: {missing:?}");
+    }
+
+    #[test]
+    fn names_after_takes_whole_quoted_names_only() {
+        let text = r#"("a", "VICTORYX_A_1", x) ("b", "VICTORYX_DS_" + k) ("c", "VICTORYX_B")"#;
+        assert_eq!(names_after(text, "\", \"VICTORYX_"), ["VICTORYX_A_1", "VICTORYX_B"]);
     }
 
     fn name(n: u8) -> [u8; 16] {
@@ -1097,6 +1422,9 @@ mod tests {
             "VICTORYX_DATA_DIR",
             "VICTORYX_DSTORAGE_WORKERS",
             "VICTORYX_WARM_BACKGROUND",
+            "VICTORYX_HOLD_ALL_PIPELINES",
+            "VICTORYX_LAZY_PIPELINES",
+            "VICTORYX_PIPELINE_ASK_AHEAD",
             "VICTORYX_TRAINER",
         ] {
             assert!(!affects_blobs(OsStr::new(key)), "{key} should not invalidate warm-manifest-v1.bin");

@@ -1121,22 +1121,46 @@ fn shape_hash(shape: &Shape) -> u64 {
     h
 }
 
+/// The bits of a [`SHAPE_INDEX`] place that hold a shape's number and one
+/// (at most [`SHAPES`], 23 bits); the 9 above them hold a tag of the shape's
+/// hash ([`shape_tag`]). A search passes over a place whose tag is not its
+/// hash's without reading that shape's page: two shapes with different tags
+/// differ. Ported from skuza-oss/vodka 8d16ed3 (GPL-3.0-or-later).
+const SHAPE_NUMBER_BITS: u32 = 23;
+const SHAPE_NUMBER_MASK: u32 = (1 << SHAPE_NUMBER_BITS) - 1;
+
+/// The tag of hash `h` in a [`SHAPE_INDEX`] place: its low 9 bits (the place
+/// itself comes from the high bits, so the two are independent).
+fn shape_tag(h: u64) -> u32 {
+    (h as u32) << SHAPE_NUMBER_BITS
+}
+
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
 /// place for its number if it has none.
 fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     const _: () = assert!((SHAPES * 2).is_power_of_two());
+    const _: () = assert!(SHAPES <= SHAPE_NUMBER_MASK as usize);
     let mut at = (h >> (64 - (SHAPES * 2).trailing_zeros())) as usize;
+    let tag = shape_tag(h);
     loop {
         match SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire) {
             0 => return Err(at),
-            n if shape_at(n as usize - 1) == Some(shape) => return Ok(n - 1),
-            _ => at = (at + 1) % (SHAPES * 2),
+            place if place & !SHAPE_NUMBER_MASK == tag => {
+                let n = (place & SHAPE_NUMBER_MASK) - 1;
+                if shape_at(n as usize) == Some(shape) {
+                    return Ok(n);
+                }
+            }
+            _ => {}
         }
+        at = (at + 1) % (SHAPES * 2);
     }
 }
 
-/// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
+/// Sets of a thread's [`SHAPE_NUMBERS`], two shapes each: a shape that
+/// shares its set with another the thread names as often no longer pushes
+/// it out every time. Ported from skuza-oss/vodka 8d16ed3 (GPL-3.0-or-later).
+const SHAPE_NUMBER_SETS: usize = 1 << 12;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -1154,11 +1178,32 @@ pub(crate) fn shapes_line(frames: f64) {
     );
 }
 
+/// A shape the thread named, with its hash (compared before the shape's
+/// words) and its number.
+#[derive(Clone)]
+struct KnownShape {
+    hash: u64,
+    number: u32,
+    shape: Shape,
+}
+
+/// The number of `shape` (hash `h`) among `ways`, the newer first.
+fn known_number(ways: &[Option<KnownShape>; 2], shape: &Shape, h: u64) -> Option<u32> {
+    ways.iter().flatten().find(|k| k.hash == h && k.shape == *shape).map(|k| k.number)
+}
+
+/// Keeps `known` as the newer of `ways`; the newer one before it becomes the
+/// older, and the older goes.
+fn keep_number(ways: &mut [Option<KnownShape>; 2], known: KnownShape) {
+    ways[1] = ways[0].take();
+    ways[0] = Some(known);
+}
+
 thread_local! {
-    /// The numbers of the shapes the thread named last, each at the place
-    /// its words hash to: a shape's number never changes, so the title's
-    /// creates of placed views mostly find it here, with no lock.
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The numbers of the shapes the thread named last, two in the set its
+    /// words hash to: a shape's number never changes, so the title's creates
+    /// of placed views mostly find it here, with no lock.
+    static SHAPE_NUMBERS: std::cell::RefCell<Vec<[Option<KnownShape>; 2]>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
@@ -1168,11 +1213,8 @@ fn shape_number(shape: Shape) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = shape_hash(&shape);
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
-    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((s, n))) if *s == shape => Some(*n),
-        _ => None,
-    });
+    let set = h as usize % SHAPE_NUMBER_SETS;
+    let known = SHAPE_NUMBERS.with_borrow(|kept| kept.get(set).and_then(|ways| known_number(ways, &shape, h)));
     if known.is_some() {
         #[cfg(feature = "diagnostics")]
         had(0);
@@ -1192,9 +1234,9 @@ fn shape_number(shape: Shape) -> Option<u32> {
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
         if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_KEPT, None);
+            kept.resize(SHAPE_NUMBER_SETS, [None, None]);
         }
-        kept[at] = Some((shape, n));
+        keep_number(&mut kept[set], KnownShape { hash: h, number: n, shape });
     });
     Some(n)
 }
@@ -1363,7 +1405,7 @@ impl Views {
         let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
-        SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
+        SHAPE_INDEX[place].store(shape_tag(h) | (at as u32 + 1), std::sync::atomic::Ordering::Release);
         Some(at as u32)
     }
 
@@ -1792,15 +1834,43 @@ fn write_words_in_table(handle: u64, i: u32, generation: u32, carried: Option<[u
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+/// Many: a writer that loses its processor between its two counts holds
+/// up every reader of its stripe, and those readers then sleep. With 64,
+/// slots 2 KiB apart shared a stripe and a profile found translators
+/// asleep in [`read_record`] behind writes of records they never read.
+/// 1024 stripes of 128 bytes are 128 KiB.
+///
+/// Ported from skuza-oss/vodka bc10254 (GPL-3.0-or-later), which uses
+/// 4096 hashed stripes; 1024 is the count our dropped trial (d473c2d)
+/// played with and kept, nothing bad seen.
+const STRIPES: usize = 1024;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
-/// A stripe's word: the writes under way below this, the writes done in
-/// units of it.
-const STRIPE_DONE: u64 = 1 << 16;
+/// A stripe's word: the writes under way in the bits below
+/// [`STRIPE_PARKED`] ([`STRIPE_WRITERS`]), then that bit, then the writes
+/// done in units of [`STRIPE_DONE`].
+///
+/// Set by a reader that parks on the stripe ([`park`], only with
+/// `VICTORYX_DESCRIPTOR_PARK=1`): the last writer of the stripe clears it
+/// and wakes the parked readers. Never set otherwise.
+const STRIPE_PARKED: u64 = 1 << 16;
+/// The writes under way in a stripe's word.
+const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
+/// One write done, in a stripe's word.
+const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 
-/// The stripe of the record at `handle`: by its 32-byte slot.
+/// The stripe of the record at `handle`: by its 32-byte slot, with the
+/// slot's 1024-slot block mixed in, so slots at equal offsets in heaps
+/// apart do not land in one stripe every time. Slots in a row still lie
+/// in stripes apart.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    &STRIPE[stripe_index(handle)].0
+}
+
+/// The index of [`stripe`].
+fn stripe_index(handle: u64) -> usize {
+    const _: () = assert!(STRIPES.is_power_of_two());
+    let slot = (handle >> 5) as usize;
+    (slot ^ (slot >> STRIPES.trailing_zeros())) & (STRIPES - 1)
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1808,9 +1878,32 @@ pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        // The record's words are stored before the write counts done.
-        self.0.fetch_add(STRIPE_DONE - 1, std::sync::atomic::Ordering::Release);
+        if write_done(self.0) {
+            // SAFETY: the stripe is a live 8-byte word for the life of the
+            // process; the address only keys the wake.
+            unsafe {
+                windows_sys::Win32::System::Threading::WakeByAddressAll(
+                    self.0.as_ptr().cast::<std::ffi::c_void>(),
+                );
+            }
+        }
     }
+}
+
+/// Counts the write in `stripe` done. True when it was the stripe's last
+/// write under way and a reader had parked on it ([`park`]): the parked
+/// bit is then cleared and the parked readers are to be woken. A writer
+/// that is not the last leaves the bit for the last one, so readers wake
+/// once, when they can read.
+fn write_done(stripe: &std::sync::atomic::AtomicU64) -> bool {
+    use std::sync::atomic::Ordering;
+    // The record's words are stored before the write counts done.
+    let old = stripe.fetch_add(STRIPE_DONE - 1, Ordering::Release);
+    if old & (STRIPE_PARKED | STRIPE_WRITERS) == STRIPE_PARKED | 1 {
+        stripe.fetch_and(!STRIPE_PARKED, Ordering::Release);
+        return true;
+    }
+    false
 }
 
 /// The layer is about to write the record at `handle` (its stores follow,
@@ -1826,9 +1919,10 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
-/// Spin iterations in [`read_record`] before yielding or sleeping 1 ms
-/// (`skuza-oss/vodka` `4d323f0`, GPL-3.0-or-later): keeps fast cache-miss
-/// retries without burning SMT sibling cores when a writer is preempted.
+/// Spin iterations in [`read_record`] before yielding or sleeping 1 ms,
+/// or parking ([`park`]) (`skuza-oss/vodka` `4d323f0`, GPL-3.0-or-later):
+/// keeps fast cache-miss retries without burning SMT sibling cores when a
+/// writer is preempted.
 const READ_RECORD_YIELD: u32 = 64;
 const READ_SPINS: u32 = 128;
 
@@ -1837,7 +1931,7 @@ const READ_SPINS: u32 = 128;
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(test)]
-    use read_tests::{read_words, sleep, spin_loop};
+    use read_tests::{park_on, read_words, sleep, spin_loop};
     #[cfg(not(test))]
     use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
@@ -1847,7 +1941,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     let mut again = false;
     loop {
         let before = stripe.load(Ordering::Acquire);
-        if before.is_multiple_of(STRIPE_DONE) {
+        if before & STRIPE_WRITERS == 0 {
             let words = read_words::<N>(handle);
             // The words are read before the stripe is read again.
             fence(Ordering::Acquire);
@@ -1871,9 +1965,67 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
                 std::thread::yield_now();
             }
             spin_loop();
-        } else {
+        } else if !park_on() {
             sleep(std::time::Duration::from_millis(1));
+        } else if before & STRIPE_WRITERS != 0 {
+            park(stripe, before);
+            spins_left = READ_SPINS;
+        } else {
+            // No write under way: one finished while the record was read.
+            // Read again at once; the next try finds it settled.
+            spin_loop();
         }
+    }
+}
+
+/// Whether a reader of a record that meets a write under way parks until
+/// the writer wakes it ([`park`]) instead of sleeping 1 ms after its spins
+/// (`VICTORYX_DESCRIPTOR_PARK=1`; default off, the sleep). The sleep holds
+/// a translator 1 ms even when the write ends a few microseconds later.
+#[cfg(not(test))]
+fn park_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORYX_DESCRIPTOR_PARK").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "descriptors: record readers park until the writer wakes them \
+                 (VICTORYX_DESCRIPTOR_PARK=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Parks the reader of `stripe`, last read as `observed` with a write
+/// under way, until the stripe's last writer wakes it ([`write_done`]) or
+/// 1 ms passes, as long as the sleep it replaces. Marks the stripe parked
+/// only against the word observed: if it changed meanwhile, the reader
+/// returns at once and reads again, and `WaitOnAddress` returns at once
+/// too when the word changes before the wait begins, so no wake is lost.
+///
+/// Ported from skuza-oss/vodka bc10254 (GPL-3.0-or-later), its
+/// `wait_for_writer`.
+#[cold]
+fn park(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
+    use std::sync::atomic::Ordering;
+    let expected = observed | STRIPE_PARKED;
+    if expected != observed
+        && stripe
+            .compare_exchange(observed, expected, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    // SAFETY: the stripe and `expected` are live, aligned 8-byte words for
+    // the whole wait.
+    unsafe {
+        windows_sys::Win32::System::Threading::WaitOnAddress(
+            stripe.as_ptr().cast::<std::ffi::c_void>(),
+            (&raw const expected).cast::<std::ffi::c_void>(),
+            size_of::<u64>(),
+            1,
+        );
     }
 }
 
@@ -2881,5 +3033,59 @@ mod tests {
             seqlock_elapsed.as_nanos() as f64 / total,
             mutex_elapsed.as_secs_f64() / seqlock_elapsed.as_secs_f64(),
         );
+    }
+}
+
+#[cfg(test)]
+mod shape_number_tests {
+    use super::*;
+
+    fn shape(seed: u32) -> Shape {
+        let mut words = [0u32; 14];
+        words[0] = seed;
+        words[13] = seed.rotate_left(7) ^ 0xA5A5_0000;
+        (seed & 1 != 0, words, [seed ^ 0x55; 14])
+    }
+
+    #[test]
+    fn a_tag_holds_only_the_bits_above_the_number() {
+        for h in [0u64, 1, 0x1ff, 0x200, u64::MAX, 0x9E37_79B9_7F4A_7C15] {
+            assert_eq!(shape_tag(h) & SHAPE_NUMBER_MASK, 0, "{h:#x}");
+        }
+        assert_ne!(shape_tag(0x0ff), shape_tag(0x1ff));
+        assert_eq!(shape_tag(0x1ff), shape_tag(0x3ff), "only the low 9 bits make the tag");
+    }
+
+    #[test]
+    fn a_set_keeps_the_two_newest_shapes_and_compares_their_words() {
+        let mut ways: [Option<KnownShape>; 2] = [None, None];
+        let (a, b, c) = (shape(1), shape(2), shape(3));
+        keep_number(&mut ways, KnownShape { hash: 10, number: 1, shape: a });
+        keep_number(&mut ways, KnownShape { hash: 20, number: 2, shape: b });
+        assert_eq!(known_number(&ways, &a, 10), Some(1));
+        assert_eq!(known_number(&ways, &b, 20), Some(2));
+        assert_eq!(known_number(&ways, &b, 10), None, "a hash and a shape of different entries");
+        keep_number(&mut ways, KnownShape { hash: 30, number: 3, shape: c });
+        assert_eq!(known_number(&ways, &a, 10), None, "the oldest went");
+        assert_eq!(known_number(&ways, &c, 30), Some(3));
+    }
+
+    #[test]
+    fn a_shape_keeps_its_number_from_the_index_and_from_another_thread() {
+        let base = 0x7B10_0000 + (std::process::id() & 0xffff) * 16;
+        let shapes: Vec<Shape> = (0..8).map(|k| shape(base + k)).collect();
+        let numbers: Vec<Option<u32>> = shapes.iter().map(|s| shape_number(*s)).collect();
+        assert!(numbers.iter().all(Option::is_some));
+        for (s, n) in shapes.iter().zip(&numbers) {
+            assert_eq!(shape_number(*s), *n, "the thread's own sets");
+            assert_eq!(shape_indexed(s, shape_hash(s)), Ok(n.unwrap()), "the index, with its tags");
+        }
+        let elsewhere: Vec<Option<u32>> =
+            std::thread::spawn(move || shapes.iter().map(|s| shape_number(*s)).collect()).join().unwrap();
+        assert_eq!(elsewhere, numbers);
+        let mut distinct = numbers.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), numbers.len());
     }
 }

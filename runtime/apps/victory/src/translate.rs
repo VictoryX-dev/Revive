@@ -87,6 +87,60 @@ struct Tally {
     /// With `--list`: one line per program and outcome.
     list: bool,
     lines: Vec<String>,
+    /// With `--counts`: what later translator changes could act on ([`Counts`]).
+    counts: Option<Counts>,
+}
+
+/// `--counts`: totals of what [`emit::Census`] and the user data of the translations hold, over
+/// the programs emitted, each with the programs it was found in.
+#[derive(Default)]
+struct Counts {
+    /// Lane reads at a computed lane of the reader's own quad.
+    quad_lane_reads: [usize; 2],
+    /// Pixel programs whose only discard is the watchdog's exit.
+    watchdog_only_discard: usize,
+    /// User-data dwords declared (rounded up to 4) but not read.
+    unread_user_dwords: [usize; 2],
+    /// Wave votes whose answer the way into their block fixes, and nested select arms.
+    exec_votes: [usize; 2],
+    exec_selects: [usize; 2],
+}
+
+impl Counts {
+    fn merge(&mut self, o: &Counts) {
+        for (a, b) in [
+            (&mut self.quad_lane_reads, o.quad_lane_reads),
+            (&mut self.unread_user_dwords, o.unread_user_dwords),
+            (&mut self.exec_votes, o.exec_votes),
+            (&mut self.exec_selects, o.exec_selects),
+        ] {
+            a[0] += b[0];
+            a[1] += b[1];
+        }
+        self.watchdog_only_discard += o.watchdog_only_discard;
+    }
+
+    /// Adds one emitted program's counts; the line to list for it, if any is not zero.
+    fn add(&mut self, c: emit::Census, unread_user_dwords: usize) -> Option<String> {
+        let mut parts = Vec::new();
+        for (total, n, what) in [
+            (&mut self.quad_lane_reads, c.quad_lane_reads, "quad-lane reads"),
+            (&mut self.unread_user_dwords, unread_user_dwords, "unread user-data dwords"),
+            (&mut self.exec_votes, c.exec_votes, "known wave votes"),
+            (&mut self.exec_selects, c.exec_selects, "nested select arms"),
+        ] {
+            if n > 0 {
+                total[0] += n;
+                total[1] += 1;
+                parts.push(format!("{n} {what}"));
+            }
+        }
+        if c.watchdog_only_discard {
+            self.watchdog_only_discard += 1;
+            parts.push("only discard is the watchdog's".into());
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
 }
 
 impl Tally {
@@ -150,6 +204,9 @@ impl Tally {
             *self.exports.entry(k).or_default() += n;
         }
         self.lines.extend(other.lines);
+        if let Some(o) = other.counts {
+            self.counts.get_or_insert_with(Counts::default).merge(&o);
+        }
         for (reason, (n, example)) in other.failed {
             add_failed(&mut self.failed, reason, n, example);
         }
@@ -182,8 +239,11 @@ pub fn run(
     validate: bool,
     pipelines: bool,
     list: bool,
+    counts: bool,
     jobs: Option<usize>,
 ) -> Result<()> {
+    // (`emit::Census`: counted as the translations are finished, emitted as before)
+    vx_shader::emit::set_census(counts);
     let paths = crate::default_paths(paths)?;
     // As the layer does, with our replacements (`shader_replace`).
     shader_replace::open().map_err(anyhow::Error::msg)?;
@@ -198,6 +258,15 @@ pub fn run(
     vx_shader::emit::set_host_uses_native_f16(
         vx_shader::emit::host_native_f16_override() == Some(true),
     );
+    // `VICTORYX_TRANSLATE_AS=rdna4`: as the runtime does on an AMD RX 9000 card, so that what a
+    // card of that kind gets can be looked at offline (`--list` with `VICTORYX_EMIT_DUMP`).
+    let as_rdna4 = std::env::var("VICTORYX_TRANSLATE_AS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("rdna4"));
+    if as_rdna4 {
+        vx_shader::emit::set_host_max_wave(64);
+        vx_shader::emit::set_host_amd(true);
+        vx_shader::emit::set_host_amd_rdna4(true);
+        vx_shader::emit::set_host_uses_native_f16(vx_shader::emit::host_native_f16_override() != Some(false));
+    }
     // Point samples are loads only when the switch says `1`: the host's own default (under
     // Wine on NVIDIA) needs the device, which only `--pipelines` makes (and it decides again).
     let said = vx_core::switch::word(
@@ -244,6 +313,7 @@ pub fn run(
                         }
                         let mut t = Tally {
                             list,
+                            counts: counts.then(Counts::default),
                             ..Tally::default()
                         };
                         let mut checks = Checks {
@@ -334,6 +404,21 @@ pub fn run(
     if let Some(line) = vx_shader::emit::interp_high_half_summary() {
         println!("{line}");
     }
+    if let Some(c) = &t.counts {
+        println!(
+            "counts       {} quad-lane reads in {} programs; {} pixel programs whose only discard is the watchdog's; \
+             {} unread user-data dwords in {}; {} known wave votes in {} and {} nested select arms in {} (listed per hash)",
+            c.quad_lane_reads[0],
+            c.quad_lane_reads[1],
+            c.watchdog_only_discard,
+            c.unread_user_dwords[0],
+            c.unread_user_dwords[1],
+            c.exec_votes[0],
+            c.exec_votes[1],
+            c.exec_selects[0],
+            c.exec_selects[1]
+        );
+    }
     let mut lines = t.lines;
     lines.sort();
     for l in lines {
@@ -401,7 +486,7 @@ fn translate_programs(
         // A pixel program whose killed lanes go on with their quad and does not translate so:
         // once more with them leaving at the kill, as `emit::translate` does
         // (`structure::without_live_quads`).
-        let mut first = Tally { list: t.list, ..Tally::default() };
+        let mut first = Tally { list: t.list, counts: t.counts.as_ref().map(|_| Counts::default()), ..Tally::default() };
         let emitted = translate_program(container, hash, &p, example, &mut first, checks);
         let quads = || {
             vx_shader::spill::build(&p).is_ok_and(|q| !structure::live_quad_sources(&q).is_empty())
@@ -410,7 +495,7 @@ fn translate_programs(
             t.merge(first);
             continue;
         }
-        let mut again = Tally { list: t.list, ..Tally::default() };
+        let mut again = Tally { list: t.list, counts: t.counts.as_ref().map(|_| Counts::default()), ..Tally::default() };
         if structure::without_live_quads(|| translate_program(container, hash, &p, example, &mut again, checks)) {
             again.live_quads_before += 1;
             if again.list {
@@ -504,9 +589,18 @@ fn translate_program(
             if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
+                let _ = emit::take_census();
                 match emit::emit(container, p, &program, &s, &i, &r) {
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
+                        // `--counts`: of the translation, before a replacement takes its place
+                        if let Some(counts) = t.counts.as_mut() {
+                            let read: HashSet<u32> = shader.user_data.iter().map(|u| u.index).collect();
+                            let unread = (shader.user_data_dwords() as usize).saturating_sub(read.len());
+                            if let Some(line) = counts.add(emit::take_census(), unread) {
+                                t.lines.push(format!("#{hash} {:?}  counts: {line}", p.stage));
+                            }
+                        }
                         emitted = true;
                         // Kills whose killed lanes go on with their quad.
                         let [by_quad, on] = emit::live_quads_lowered();
@@ -909,5 +1003,35 @@ mod tally_tests {
                 assert_eq!(t.failed["s"], (2, "prog a".to_owned()), "list {list}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod counts_tests {
+    use super::Counts;
+    use vx_shader::emit::Census;
+
+    #[test]
+    fn a_program_is_listed_only_for_what_it_holds_and_totals_count_programs() {
+        let mut c = Counts::default();
+        assert_eq!(c.add(Census::default(), 0), None, "nothing found: no line");
+        let line = c.add(
+            Census { quad_lane_reads: 3, watchdog_only_discard: true, ..Census::default() },
+            4,
+        );
+        assert_eq!(
+            line.as_deref(),
+            Some("3 quad-lane reads, 4 unread user-data dwords, only discard is the watchdog's")
+        );
+        c.add(Census { quad_lane_reads: 1, exec_votes: 2, ..Census::default() }, 0);
+        assert_eq!(c.quad_lane_reads, [4, 2]);
+        assert_eq!(c.unread_user_dwords, [4, 1]);
+        assert_eq!(c.exec_votes, [2, 1]);
+        assert_eq!(c.watchdog_only_discard, 1);
+        let mut total = Counts::default();
+        total.merge(&c);
+        total.merge(&c);
+        assert_eq!(total.quad_lane_reads, [8, 4]);
+        assert_eq!(total.watchdog_only_discard, 2);
     }
 }

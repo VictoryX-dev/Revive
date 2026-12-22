@@ -32,11 +32,14 @@ pub mod ps5_rumble;
 pub mod queue_hook;
 mod after;
 pub mod callhook;
+pub mod fence_poll;
 mod relocate;
 mod replay;
 pub mod resolve;
+mod samples;
 mod stacks;
 mod threads;
+mod title_sample;
 mod thunks;
 mod tls;
 #[cfg(feature = "diagnostics")]
@@ -54,8 +57,10 @@ pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
 pub use resolve::{ImportResolver, Provenance, Resolution};
+pub use samples::sample_cpu;
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
+pub use title_sample::sample_title_threads;
 pub use thunks::UnimplementedPolicy;
 pub use tls::{same_code, title_tls_index};
 #[cfg(feature = "diagnostics")]

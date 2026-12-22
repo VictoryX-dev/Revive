@@ -148,6 +148,18 @@ pub fn with_promote_cbvs_disabled<R>(f: impl FnOnce() -> R) -> R {
 }
 
 thread_local! {
+    /// See [`super::with_pinned_heap_picks`]: the first slot of the pinned ones, if any.
+    pub(super) static PINNED_PICKS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// What the last lowering finished on this thread made of the tables' list words
+    /// ([`super::take_last_heap_kinds`]).
+    pub(super) static HEAP_KINDS: std::cell::RefCell<Vec<(u8, u32, (u32, u32))>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
     static MESH_INPUTS: std::cell::RefCell<Vec<SigElement>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -942,6 +954,11 @@ struct Lower<'a> {
     /// entry of a table ([`super::EVERY_ENTRY`]) where one was made at a
     /// place the code does not fix. ([`super::HostShader::slot_views`].)
     slot_entries: std::collections::BTreeSet<(u8, u32)>,
+    /// Every handle made of a table's list word, as lowered so far: the table entry (as in
+    /// [`Self::slot_entries`]) and the handle's resource properties. For the host-free
+    /// description of what each list word must name ([`super::take_last_heap_kinds`]); the
+    /// translation does not read it.
+    heap_kinds: std::collections::BTreeSet<(u8, u32, (u32, u32))>,
     /// The constant views read through root SRVs of their own ([`direct::Direct`]).
     direct: &'a direct::Direct,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
@@ -1175,8 +1192,11 @@ struct Lower<'a> {
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
     quad_pos: Option<V>,
     /// [`all_lane_blocks`], made at a compute program's first sample with derivatives
-    /// ([`Self::quad_lanes`]).
+    /// ([`Self::quad_lanes`]) or a pixel program's first quad read with [`quad_derivs`].
     quad_every: Option<Option<Vec<bool>>>,
+    /// With [`quad_derivs`]: the value and pattern of each quad read made where every lane of
+    /// the wave runs ([`Self::quad_read`]), by its result; emptied at a discard.
+    quad_reads: HashMap<V, (V, [u32; 4])>,
     /// Loads being lowered behind `gone`: see [`Span`].
     span: Option<Span>,
     /// A guard and "the wave is not gone" together, by DXIL block and guard.
@@ -2930,6 +2950,88 @@ pub fn host_amd_rdna4() -> bool {
     HOST_AMD_RDNA4.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: override [`mesh_wave32_asked`] on this thread (`None`: as set).
+    pub(crate) static TEST_MESH_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `VICTORYX_MESH_WAVE32` is `1` (also `on`, `true` or `yes`): mesh programs that ran
+/// in waves of 32 on the console declare SM 6.6 `[WaveSize(32)]` on an AMD RDNA 4 card
+/// ([`mesh_wave_size`]). Off when unset. Part of the shader cache's key (`crate::SWITCHES`).
+pub fn mesh_wave32_asked() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_WAVE32.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var_os("VICTORYX_MESH_WAVE32").is_some_and(|v| {
+            matches!(
+                v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        })
+    })
+}
+
+/// The wave size a mesh program declares: none, as before, unless [`mesh_wave32_asked`] on an
+/// RDNA 4 card ([`host_amd_rdna4`]), where a program the console ran in waves of 32 declares
+/// 32. AMD's RDNA 4 compiler makes an undeclared mesh shader run in waves of 64, which leaves
+/// mesh pipelines with much shared memory and many registers at few waves per SIMD (jaxe
+/// measured about 75% occupancy, above 93% with the size declared). With it the host's wave
+/// is the console's, and the mesh code reads no other lane, so it computes the same.
+/// Past the letter of DXIL: Microsoft's validator (SDK 10.0.26100) allows `WaveSize` only on
+/// compute and node shaders. The container's own hash (`super::container`) lets it through,
+/// and AMD's driver takes it (jaxe ships it on RDNA cards), which is why it is a switch.
+/// Ported from MrEikka/jaxe 22318a8 (GPL-3.0-or-later).
+fn mesh_wave_size(console_wave64: bool) -> Option<u32> {
+    mesh_wave_size_for(mesh_wave32_asked(), host_amd_rdna4(), console_wave64)
+}
+
+fn mesh_wave_size_for(asked: bool, rdna4: bool, console_wave64: bool) -> Option<u32> {
+    (asked && rdna4 && !console_wave64).then_some(32)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: override [`cs_wave32_asked`] on this thread (`None`: as set).
+    pub(crate) static TEST_CS_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `VICTORYX_CS_WAVE32` is `1` (also `on`, `true` or `yes`): compute programs that need
+/// no particular wave size declare waves of 32 on an AMD card ([`undeclared_cs_wave`]). Off when
+/// unset. Part of the shader cache's key (`crate::SWITCHES`).
+pub fn cs_wave32_asked() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CS_WAVE32.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var_os("VICTORYX_CS_WAVE32").is_some_and(|v| {
+            matches!(
+                v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        })
+    })
+}
+
+/// The wave size a compute program declares when nothing in it asks for one (no other lane
+/// read, no LDS shared inside one console wave, no lone first-lane read): none, as before,
+/// unless [`cs_wave32_asked`] on an AMD card, where a program with no LDS, or one the console
+/// ran in waves of 32, declares 32. Such a program computes the same at any width, so this is
+/// a matter of speed only: AMD's compiler gives an undeclared compute shader waves of 64, and
+/// waves of 32 can issue two VALU operations at once (`v_dual_*`) and hold more waves per SIMD
+/// on RDNA 3 and 4. A console wave64 program with LDS stays undeclared: the console compiler
+/// may leave out barriers between LDS accesses within one of its waves, which waves of 64
+/// still keep together. Not on NVIDIA, whose waves are 32 anyway.
+/// Ported from larp-more-better/larp-more-better 309fb14 (R10 `fd58300`, GPL-3.0-or-later).
+fn undeclared_cs_wave(asked: bool, amd: bool, lds_dwords: u32, console_wave64: bool) -> Option<u32> {
+    (asked && amd && (lds_dwords == 0 || !console_wave64)).then_some(32)
+}
+
 /// Whether the AMD repeated-test fold (`bitcode::opt` `Module::thread`, an
 /// RDNA 3/3.5 driver miscompile workaround) is enabled: on by default on AMD
 /// GPUs, off on NVIDIA; `VICTORYX_REPEATED_TESTS=0|1` overrides.
@@ -3334,8 +3436,10 @@ pub fn amd_fast_fp_override() -> Option<bool> {
 /// cones) is active:
 /// - `Some(false)` forces it off on any adapter (A/B switch / rollback).
 /// - `Some(true)` forces it on (explicit opt-in / testing).
-/// - `None` (auto) enables it strictly on AMD RDNA 4 (`is_amd && is_rdna4`);
-///   RDNA 2/3 and non-AMD GPUs stay strictly IEEE-exact by default.
+/// - `None` (auto) leaves it off on every adapter: the console's programs
+///   compute with exact float rules, and fast-math (reassociation, reciprocals,
+///   contraction) changes results; the picture must stay the console's. jaxe
+///   (MrEikka/jaxe, GPL-3.0-or-later) never turns it on either.
 ///
 /// Ported from `VGLALALA/vodka-rdna` (`c9d5ed1f`, GPL-3.0-or-later).
 pub fn resolve_amd_fast_fp(
@@ -3345,12 +3449,15 @@ pub fn resolve_amd_fast_fp(
 ) -> bool {
     match override_env {
         Some(on) => on,
-        None => is_amd && is_rdna4,
+        None => {
+            let _ = (is_amd, is_rdna4);
+            false
+        }
     }
 }
 
 /// Whether selective RDNA 4 fast-FP is enabled for shader lowering/optimisation
-/// (`VICTORYX_AMD_FAST_FP=0|1`, defaulting ON on AMD RDNA 4 only).
+/// (`VICTORYX_AMD_FAST_FP=0|1`, off unless asked for).
 /// Ported from `VGLALALA/vodka-rdna` (`c9d5ed1f`, GPL-3.0-or-later).
 pub fn host_amd_fast_fp() -> bool {
     #[cfg(test)]
@@ -3509,6 +3616,45 @@ pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
 
 pub(super) fn in_lane_pairs() -> bool {
     LANE_PAIRS.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`quad_derivs`] on (`Some(true)`) or off, whatever the
+    /// environment says.
+    pub(super) static TEST_QUAD_DERIVS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORYX_QUAD_DERIVS=1`: a pixel program's difference of two quad reads that is the fine
+/// derivative of the value read in every lane is lowered as that derivative
+/// ([`Lower::fine_derivative`]), one DXIL operation where the quad reads take a select chain each.
+/// Off by default: the GPU bit comparison (`quad_derivs_tests`) does not pass. Every finite
+/// result is the same, but where the value is a NaN the RX 9070 XT's derivative gives another
+/// NaN (sign and payload) than its quad-read subtraction, and WARP's derivative also gives
+/// the other sign of zero in some lanes. Not exact, so not on by default. Part of the
+/// translation: the shader cache keys on it ([`crate::SWITCHES`]).
+pub(super) fn quad_derivs() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_QUAD_DERIVS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORYX_QUAD_DERIVS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The DXIL derivative that `minuend - subtrahend`, two quad reads of one value by these
+/// patterns ([`Lower::quad_read`]), is in every lane of every quad: DerivFineX (85) for
+/// right minus left of each row (`[1,1,3,3]` minus `[0,0,2,2]`), DerivFineY (86) for bottom
+/// minus top of each column (`[2,3,2,3]` minus `[0,1,0,1]`). Any other pair is none: the
+/// coarse patterns (one row or column for the whole quad) are not, as DXIL lets a coarse
+/// derivative take either row or column, and the reversed difference is not either (`b - a`
+/// is +0 where `-(a - b)` is -0).
+pub(super) fn fine_derivative_op(minuend: [u32; 4], subtrahend: [u32; 4]) -> Option<u32> {
+    match (minuend, subtrahend) {
+        ([1, 1, 3, 3], [0, 0, 2, 2]) => Some(85),
+        ([2, 3, 2, 3], [0, 1, 0, 1]) => Some(86),
+        _ => None,
+    }
 }
 
 /// Whether an instruction of this name samples with implicit derivatives, which the console
@@ -4095,12 +4241,22 @@ impl<'a> Lower<'a> {
                 });
             if console_lanes || one_wave && s.lds_dwords > 0 || needs_first_lane_wave {
                 s.wave_size = Some(wave);
+            } else if let Some(size) = undeclared_cs_wave(
+                cs_wave32_asked() && !LANE_PAIRS.get(),
+                host_is_amd(),
+                s.lds_dwords,
+                x.native.wave64,
+            ) {
+                s.wave_size = Some(size);
             }
         }
         let mut no_barrier = HashSet::default();
         let (mut mesh_mode, mut mesh_plan, mut mesh_class, mut mesh_count_lds) =
             (MeshExact::Off, None, None, None);
         if let StageIo::Ms(ms) = &x.native.io {
+            if let Some(wave) = mesh_wave_size(x.native.wave64) {
+                s.wave_size = Some(wave);
+            }
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
@@ -4115,8 +4271,9 @@ impl<'a> Lower<'a> {
                     x.io.exports.iter().map(|e| e.site.0).collect();
                 match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
                     Ok(plan) => {
-                        // Mesh shaders do not declare `WaveSize(64)` (`s.wave_size` is None),
-                        // so both NVIDIA and AMD RDNA execute `ms_6_6` in Wave32 natively.
+                        // Mesh shaders do not declare `WaveSize(64)` (`s.wave_size` is None, or
+                        // 32 by `VICTORYX_MESH_WAVE32`), so the counts are broadcast for host
+                        // waves of 32.
                         let host_wave = if !host_uses_wave32() && s.wave_size == Some(64) {
                             64
                         } else {
@@ -4224,6 +4381,7 @@ impl<'a> Lower<'a> {
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
+            heap_kinds: Default::default(),
             direct,
             halves_only: Default::default(),
             promoted_cbvs: BTreeMap::new(),
@@ -4325,6 +4483,7 @@ impl<'a> Lower<'a> {
             quad_whole: None,
             quad_pos: None,
             quad_every: None,
+            quad_reads: HashMap::default(),
             left: &fixed.left,
             inner: vec![None; p.blocks.len()],
             ways: Vec::new(),
@@ -5002,12 +5161,15 @@ impl<'a> Lower<'a> {
         }
         // Loop headers count iterations (`LOOP_LIMIT`), but those of loops
         // that count to a literal (`super::counted`): they end by what
-        // the code states.
+        // the code states; with `VICTORYX_BOUNDED_LOOPS`, those that walk
+        // the bits of a scalar mask too.
         let mut counted = None;
         for &b in &order {
             let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
-            let header = p.blocks[b].preds.iter().any(|&q| back(q))
-                && counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();
+            let header = p.blocks[b].preds.iter().any(|&q| back(q)) && {
+                let c = counted.get_or_insert_with(|| super::counted::Counted::new(p));
+                c.passes(b, back).is_none() && !(super::counted::bounded_loops() && c.walk_passes(b, back).is_some())
+            };
             if header {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
@@ -5156,6 +5318,7 @@ impl<'a> Lower<'a> {
         {
             LOOP_BARRIERS.set(true);
         }
+        HEAP_KINDS.set(std::mem::take(&mut self.heap_kinds).into_iter().collect());
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs: Vec<u8> = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -6654,6 +6817,14 @@ impl<'a> Lower<'a> {
         super::shader_opt() & super::bitcode::opt::FAST_FP != 0
     }
 
+    /// Whether the float rewrites of `VICTORYX_EXACT_OPT` apply: the switch,
+    /// and never with fast-FP. A rewrite there changes what the f32 facts can
+    /// prove downstream (`Module::exact_facts` says why that matters only with
+    /// fast-FP), so fast-FP translations stay exactly as they were.
+    fn exact_float_opt(&self) -> bool {
+        super::exact_opt() && !self.fast_fp()
+    }
+
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero.
@@ -6664,11 +6835,26 @@ impl<'a> Lower<'a> {
         // (or `v_max_num_f32`/`v_min_num_f32`), which already orders -0 < +0.
         // On any host, if either operand is a non-zero float constant the two
         // operands cannot both be ±0.0, so the signed-zero fixup is a no-op.
+        //
+        // With `VICTORYX_EXACT_OPT` the constant may also be an `i32` literal
+        // bitcast to float, the form every console literal takes here, or a
+        // select or phi of such literals (`f32_choices`). Exact: the fixup's
+        // select is taken only where the two operands' bits, ORed, have no
+        // magnitude bit, and an operand whose every possible bit pattern has
+        // one (a NaN or a denormal too: these are integer tests, nothing
+        // flushes) never lets that happen, so the result is `r` for every input.
+        let exact = self.exact_float_opt();
         let nonzero = |v: V| {
-            self.s
-                .m
-                .float_bits(v)
-                .is_some_and(|bits| (bits & 0x7FFF_FFFF) != 0)
+            if exact {
+                self.s.m.f32_choices(v).is_some_and(|ks| {
+                    ks.iter().all(|k| (k.to_bits() & 0x7FFF_FFFF) != 0)
+                })
+            } else {
+                self.s
+                    .m
+                    .float_bits(v)
+                    .is_some_and(|bits| (bits & 0x7FFF_FFFF) != 0)
+            }
         };
         if self.fast_fp() || host_is_amd() || nonzero(a) || nonzero(b) {
             return r;
@@ -7147,6 +7333,66 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(c, pred::IUGT, abs, inf)
     }
 
+    /// `(x, lo, hi)` where two of `med3`'s operands are bounds `lo <= hi`
+    /// whose every possible value is a normal or infinite constant
+    /// (`f32_choices`: a literal, which the lowering always gives as a bitcast
+    /// `i32`, or a select or phi of literals), every value of `lo` at most
+    /// every value of `hi`; the pairs are tried in `med3`'s order.
+    ///
+    /// Why: the console clamps with `v_med3_f32 x, K1, K2`, and the general
+    /// form `med3` emits for it is 8 operations (5 FMin/FMax, the NaN test of
+    /// `x`, a select) where `FMin(hi, FMax(lo, x))` is 2, which the AMD driver
+    /// can make one `v_med3`. `med3`'s own constant test sees only float
+    /// constants, which the lowering never makes, so it never fired.
+    ///
+    /// Exact (`VICTORYX_EXACT_OPT`), bit for bit with the general form for
+    /// every `x` and every choice of the bounds in a lane:
+    /// - `x` a NaN of any payload: the general form takes `least`, the FMin of
+    ///   the three, which skips the NaN: `lo`. `FMax(lo, NaN)` is `lo`, and
+    ///   `FMin(hi, lo)` is `lo`. Both give `lo`'s bits; no NaN comes out.
+    /// - Any other `x` (±Inf too): both are the median, one of the three
+    ///   operands. Where two of them have equal values they have the same
+    ///   bits, unless both are zeros. No bound is ±0, so no FMin/FMax of either
+    ///   form ever compares two zeros, and the host's choice between ±0 (the
+    ///   reason `max_min` exists, and the `v_med3_num` ordering the AMD driver
+    ///   may pick) is never asked. `x` = ±0 comes out as itself in both forms.
+    /// - A denormal `x`: no bound is a denormal, so it orders against the
+    ///   bounds the same flushed or not, and where it is the result, both
+    ///   forms give it through FMin/FMax, flushed or kept by the same rule.
+    /// - Everything is per lane: no cross-lane read, so helper lanes and
+    ///   partial waves are alike.
+    ///
+    /// Left to the general form: a bound that may be ±0 (the RGB9E5 clamps to
+    /// [0, 65408]) or a denormal or a NaN, and bounds in no fixed order. No
+    /// `Saturate` shortcut here: it needs a +0 bound.
+    fn literal_clamp(&self, a: V, b: V, third: V) -> Option<(V, V, V)> {
+        let bound = |v: V| {
+            self.s
+                .m
+                .f32_choices(v)
+                .filter(|ks| ks.iter().all(|k| k.is_normal() || k.is_infinite()))
+        };
+        let (ka, kb, kc) = (bound(a), bound(b), bound(third));
+        let top = |ks: &[f32]| ks.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let bottom = |ks: &[f32]| ks.iter().copied().fold(f32::INFINITY, f32::min);
+        for (x, (v1, k1), (v2, k2)) in [
+            (third, (a, &ka), (b, &kb)),
+            (b, (a, &ka), (third, &kc)),
+            (a, (b, &kb), (third, &kc)),
+        ] {
+            let (Some(k1), Some(k2)) = (k1, k2) else {
+                continue;
+            };
+            if top(k1) <= bottom(k2) {
+                return Some((x, v1, v2));
+            }
+            if top(k2) <= bottom(k1) {
+                return Some((x, v2, v1));
+            }
+        }
+        None
+    }
+
     /// The median of three. With a NaN among them the hardware gives the
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
@@ -7183,6 +7429,13 @@ impl<'a> Lower<'a> {
             if lo_b == 0x0000_0000 && hi_b == 0x3F80_0000 {
                 return self.unary(7, x);
             }
+            let t = self.max_min(true, lo_v, x);
+            return self.max_min(false, hi_v, t);
+        }
+        if self.exact_float_opt()
+            && let Some((x, lo_v, hi_v)) = self.literal_clamp(a, b, third)
+        {
+            // Bounds never ±0, so `max_min` adds no zero fixup on any host.
             let t = self.max_min(true, lo_v, x);
             return self.max_min(false, hi_v, t);
         }
@@ -8501,7 +8754,78 @@ impl<'a> Lower<'a> {
     /// whole quad is a quad read of that lane; one that is a fixed exchange (across x,
     /// across y, the diagonal) is that quad operation; any other takes, by this lane's
     /// position, its own value or that of one such exchange.
+    ///
+    /// With [`quad_derivs`], a read where every lane of the wave runs is noted
+    /// ([`Self::fine_derivative`]).
     fn quad_read(&mut self, x: V, pick: [u32; 4]) -> V {
+        let r = self.quad_read_made(x, pick);
+        // (a pattern that reads each lane's own value gives `x` back)
+        if r != x && quad_derivs() && self.every_lane_here() {
+            self.quad_reads.insert(r, (x, pick));
+        }
+        r
+    }
+
+    /// Whether every lane of the wave runs the IR block being lowered ([`all_lane_blocks`]).
+    fn every_lane_here(&mut self) -> bool {
+        let b = self.cur_ir;
+        let every = self.quad_every.get_or_insert_with(|| all_lane_blocks(self.x.st));
+        every.as_ref().is_some_and(|e| e.get(b).copied().unwrap_or(false))
+    }
+
+    /// `minuend - subtrahend` (`v_sub_f32`, or `v_subrev_f32` with `rev`) of a pixel program
+    /// as one DXIL fine derivative, where both are quad reads of one value whose patterns make
+    /// the difference that derivative in every lane ([`fine_derivative_op`]); else none.
+    ///
+    /// Meant to be exact: the host's derivative is the same subtraction of the same two lanes
+    /// of the quad, helper lanes included as the quad reads include them. The GPU comparison
+    /// says otherwise for NaNs (and for the sign of zero on WARP), see [`quad_derivs`]. Only
+    /// where every lane of the wave runs, the reads too ([`Self::quad_read`]), as a derivative
+    /// is defined there alone; with no guard (the result written in every lane) and no operand
+    /// modifiers. Clamp and output modifiers apply to the result as before.
+    /// `VICTORYX_QUAD_DERIVS`, off by default
+    /// ([`quad_derivs`]).
+    ///
+    /// Ported from skuza-oss/vodka 250f2de (`fold_quad_derivatives`, GPL-3.0-or-later), there
+    /// on the translated module, here as the subtraction is lowered; the fine patterns alone,
+    /// so no quad read spreads the result.
+    fn fine_derivative(&mut self, inst: &Inst, rev: bool, guard: Option<V>) -> Option<V> {
+        if !self.s.pixel || guard.is_some() || !quad_derivs() {
+            return None;
+        }
+        let Fields::Valu(v) = &inst.fields else { return None };
+        if v.abs & 3 != 0 || v.neg & 3 != 0 || Self::sdwa_src(inst, 0).is_some() || Self::sdwa_src(inst, 1).is_some() {
+            return None;
+        }
+        if !self.every_lane_here() {
+            return None;
+        }
+        let read = |l: &Self, k: usize| -> Option<(V, [u32; 4])> {
+            let x = match (k, l.src0) {
+                (0, Some(x)) => x,
+                _ => {
+                    let Some(&Operand::Vector { reg, .. }) = v.src.get(k) else { return None };
+                    let val = inst.read(Reg::V(reg))?;
+                    match l.vals.get(&val) {
+                        Some(&Val::I32(x)) if !l.floats.contains_key(&val) => x,
+                        _ => return None,
+                    }
+                }
+            };
+            l.quad_reads.get(&x).copied()
+        };
+        let (a, b) = (read(self, 0)?, read(self, 1)?);
+        let ((x, minuend), (y, subtrahend)) = if rev { (b, a) } else { (a, b) };
+        if x != y {
+            return None;
+        }
+        let op = fine_derivative_op(minuend, subtrahend)?;
+        let f = self.as_float(x);
+        Some(self.unary(op, f))
+    }
+
+    /// [`Self::quad_read`] made.
+    fn quad_read_made(&mut self, x: V, pick: [u32; 4]) -> V {
         self.s.flags |= flags::WAVE_OPS;
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -11368,12 +11692,14 @@ impl<'a> Lower<'a> {
                 let _ = site;
                 let per_lane = self.split_join(src)?;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
+                let (phi, per_lane) = self.one_entry_index(src, sampler, phi, per_lane)?;
                 let phi = self.listed(src, phi, sampler, props);
                 Ok(self.s.heap_handle(self.cur, phi, sampler, per_lane, props))
             }
             Source::Select { scc, args } => {
                 let per_lane = self.split_join(src)?;
                 let index = self.select_index(*scc, args, sampler)?;
+                let (index, per_lane) = self.one_entry_index(src, sampler, index, per_lane)?;
                 let index = self.listed(src, index, sampler, props);
                 Ok(self.s.heap_handle(self.cur, index, sampler, per_lane, props))
             }
@@ -11486,6 +11812,85 @@ impl<'a> Lower<'a> {
         ans
     }
 
+    /// [`super::exact_opt`]: the heap index of a view descriptor that a join or SCC picks
+    /// (`src`, a phi or a select, whose `joined` index and `per_lane` mark the caller has
+    /// made) when every descriptor it may pick is the same entry of the same table, as
+    /// [`Self::one_table_entry`] finds: that entry's index made in the current block, and
+    /// uniform. Otherwise `joined` and `per_lane` as they are.
+    ///
+    /// Why: a console program may load one table entry again on several paths (the scalar
+    /// registers hold it once for the wave; a path that clobbered them loads it back). Where
+    /// those paths are branches lanes take on their own here, [`Self::split_join`] has to
+    /// mark the handle `NonUniformResourceIndex`, and on an AMD host the mark is kept to the
+    /// end (`keep_non_uniform`): the driver sees a per-lane descriptor on every such access
+    /// (27 heap handles in `39f0e9aeb156a61c`, all of one entry). The index such an entry
+    /// gives does not depend on the path at all: [`Self::heap_index`] reads it from the
+    /// host's list (`t<SLOT_TABLES>`) at a byte made of the table's user-data dword and the
+    /// entry's fixed place, both one value for the whole dispatch, and the list is written by
+    /// the CPU before the dispatch and only read by it. So every incoming value of the join is
+    /// the same 32 bits in every lane, helper lanes and partial waves included, and one load
+    /// of them here is that value: dropping the mark (and, on an AMD pixel program, the
+    /// pinned first-lane read [`super::shader::Shader::heap_handle`] adds to a uniform index)
+    /// changes no lane's view. The caller's join is still made first, so a descriptor its
+    /// rules refuse fails as before; left unused, it is dropped as dead code.
+    fn one_entry_index(&mut self, src: &Source, sampler: bool, joined: V, per_lane: bool) -> Result<(V, bool), Why> {
+        if sampler || !super::exact_opt() {
+            return Ok((joined, per_lane));
+        }
+        match self.one_table_entry(src) {
+            Some((load, first)) => Ok((self.heap_index(load, first, false)?, false)),
+            None => Ok((joined, per_lane)),
+        }
+    }
+
+    /// For [`Self::one_entry_index`]: a descriptor of the leaves of `src` (a phi or a select
+    /// of phis, selects and scalar loads only) when every leaf is the same view table entry,
+    /// one [`Self::fixed_table_entry`] names. None if any leaf is something else (a lane's
+    /// own descriptor, one built in the code, a constant), or names another entry or none.
+    fn one_table_entry(&self, src: &Source) -> Option<(Site, u8)> {
+        fn leaves<'s>(src: &'s Source, out: &mut Vec<(Site, u8)>) -> bool {
+            match src {
+                Source::Phi { args, .. } | Source::Select { args, .. } => args.iter().all(|a| leaves(a, out)),
+                Source::Loaded { load, first } => {
+                    out.push((*load, *first));
+                    true
+                }
+                _ => false,
+            }
+        }
+        if !matches!(src, Source::Phi { .. } | Source::Select { .. }) {
+            return None;
+        }
+        let mut found = Vec::new();
+        if !leaves(src, &mut found) {
+            return None;
+        }
+        let (&first, rest) = found.split_first()?;
+        let entry = self.fixed_table_entry(first.0, first.1)?;
+        rest.iter()
+            .all(|&(load, at)| self.fixed_table_entry(load, at) == Some(entry))
+            .then_some(first)
+    }
+
+    /// The (root parameter, list dword) of the view descriptor at dword `first` of the scalar
+    /// load `load` when [`Self::heap_index`] makes its index from those alone: a load from a
+    /// `Table` parameter at a fixed offset, on a descriptor boundary inside the lists. None
+    /// otherwise: an offset the code computes, a waterfall loop's load (each lane's own
+    /// entry), a constant view read through a root view ([`Self::direct_at`]), another root
+    /// type. Two loads with the same answer get the same index from [`Self::heap_index`], in
+    /// any block and any lane.
+    fn fixed_table_entry(&self, load: Site, first: u8) -> Option<(usize, u32)> {
+        if self.x.res.waterfall.loads.contains(&load) || self.direct_at(load, first).is_some() {
+            return None;
+        }
+        let a = self.scalar.get(&load)?;
+        if self.x.native.layout.get(a.param)?.root != RootType::Table || a.dynamic.is_some() {
+            return None;
+        }
+        let total = a.offset.checked_add(4 * u32::from(first))?;
+        ((total & 31) == 0 && total <= 0x0100_0000).then_some((a.param, total >> 5))
+    }
+
     /// The heap slot of the view handle with `props` that `index`, the
     /// word of `src`, makes, in the current block. A raw handle of a shader
     /// view read through a table's list takes the word either way
@@ -11497,6 +11902,10 @@ impl<'a> Lower<'a> {
     fn listed(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> V {
         if sampler {
             return index;
+        }
+        self.note_kind(src, props);
+        if let Some(slot) = self.pinned_pick(src, props) {
+            return slot;
         }
         if props != (11, 0) {
             self.note_slot(src);
@@ -11545,6 +11954,69 @@ impl<'a> Lower<'a> {
     /// from a fixed place; every entry of the table where the place is not
     /// fixed (an offset the code computes, a lane's own entry).
     fn note_slot(&mut self, src: &Source) {
+        for place in self.table_entries(src) {
+            self.slot_entries.insert(place);
+        }
+    }
+
+    /// Notes that a handle with `props` is made of the list words of what `src` names
+    /// ([`Self::heap_kinds`]).
+    fn note_kind(&mut self, src: &Source, props: (u32, u32)) {
+        for (slot, entry) in self.table_entries(src) {
+            self.heap_kinds.insert((slot, entry, props));
+        }
+        if self.heap_picked(src) {
+            // (A handle that may also take a table's word: [`Self::pinned_pick`] leaves it.)
+            let only = self.heap_picked_only(src);
+            let entry = if only { super::EVERY_ENTRY } else { super::EVERY_ENTRY - 1 };
+            self.heap_kinds.insert((super::HEAP_PICKED, entry, props));
+        }
+    }
+
+    /// Whether every descriptor `src` may name is one the program computes the heap slot of
+    /// from its data ([`Self::heap_picked`]).
+    fn heap_picked_only(&self, src: &Source) -> bool {
+        src.leaves().into_iter().all(|leaf| match leaf {
+            Source::Loaded { load, .. } | Source::Fetched { load, .. } => self
+                .scalar
+                .get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| p.root == RootType::ResourceHeap),
+            _ => false,
+        })
+    }
+
+    /// Inside [`super::with_pinned_heap_picks`] (a test that binds no title descriptors): the
+    /// slot a handle with `props` whose slot the program computes from its data reads
+    /// instead ([`super::pinned_heap_pick_slot`]), so each kind of view such a handle takes
+    /// has a slot of its own. None outside it, and for a handle that may also take a
+    /// table's word.
+    fn pinned_pick(&mut self, src: &Source, props: (u32, u32)) -> Option<V> {
+        let base = PINNED_PICKS.get()?;
+        self.heap_picked_only(src).then(|| self.s.m.i32(super::pinned_heap_pick_slot(base, props)))
+    }
+
+    /// Whether a handle made of `src` may take a view heap slot the program computes from
+    /// its data (a descriptor loaded through a root parameter of type `ResourceHeap`): any
+    /// slot of the title's, so a host without the title's descriptors must have a view of
+    /// that kind at every one of them ([`super::HEAP_PICKED`]).
+    fn heap_picked(&self, src: &Source) -> bool {
+        src.leaves().into_iter().any(|leaf| {
+            let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
+                return false;
+            };
+            self.scalar
+                .get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| p.root == RootType::ResourceHeap)
+        })
+    }
+
+    /// The table entries (root parameter, entry) whose list words a handle made of `src`
+    /// takes: the entry the code loads from a fixed place; [`super::EVERY_ENTRY`] of the
+    /// table where the place is not fixed (an offset the code computes, a lane's own entry).
+    fn table_entries(&self, src: &Source) -> Vec<(u8, u32)> {
+        let mut out = Vec::new();
         for leaf in src.leaves() {
             let (Source::Loaded { load, first } | Source::Fetched { load, first }) = leaf else {
                 continue;
@@ -11562,8 +12034,9 @@ impl<'a> Lower<'a> {
                 && a.dynamic.is_none()
                 && !self.x.res.waterfall.loads.contains(load);
             let entry = if fixed { (a.offset / 4 + u32::from(*first)) / 8 } else { super::EVERY_ENTRY };
-            self.slot_entries.insert((rp.slot, entry));
+            out.push((rp.slot, entry));
         }
+        out
     }
 
     /// A table list's word `entry` read either way, in the current block:
@@ -11665,11 +12138,13 @@ impl<'a> Lower<'a> {
             }
             Source::Phi { block, args } => {
                 let per_lane = self.split_join(src)?;
-                (self.descriptor_phi(*block, args, false, 8)?, per_lane)
+                let entry = self.descriptor_phi(*block, args, false, 8)?;
+                self.one_entry_index(src, false, entry, per_lane)?
             }
             Source::Select { scc, args } => {
                 let per_lane = self.split_join(src)?;
-                (self.select_index(*scc, args, false)?, per_lane)
+                let entry = self.select_index(*scc, args, false)?;
+                self.one_entry_index(src, false, entry, per_lane)?
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 (self.lane_heap_index(src, false)?, true)
@@ -11678,6 +12153,8 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let zero = self.s.m.i32(0);
+        self.note_kind(src, (11, 0));
+        let entry = self.pinned_pick(src, (11, 0)).unwrap_or(entry);
         let (in_heap, slot, offset) = self.in_heap(entry);
         let at = self.s.m.select(c, in_heap, offset, zero);
         let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
@@ -13871,6 +14348,11 @@ impl<'a> Lower<'a> {
         }
         if let Some(op) = name.strip_prefix("v_pk_") {
             return self.packed16(inst, op, guard);
+        }
+        if matches!(name, "v_sub_f32" | "v_subrev_f32")
+            && let Some(r) = self.fine_derivative(inst, name == "v_subrev_f32", guard)
+        {
+            return float(self, r);
         }
         match name {
             "v_mad_u64_u32" => {
@@ -18185,6 +18667,8 @@ impl<'a> Lower<'a> {
             let kill = self.s.m.bin(c, Bin::Xor, g, t);
             self.s
                 .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+            // (quad reads before it are not taken for derivatives after it: [`Self::fine_derivative`])
+            self.quad_reads.clear();
         }
         if mesh && e.target == Target::Primitive {
             return self.emit_indices(e, guard);
@@ -20149,8 +20633,106 @@ pub(super) mod int_image_load_tests {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        for (host_wave32, expected) in [(true, (32u32, 32u32)), (false, (64u32, 64u32))] {
+        // (Inside `with_undeclared_wave_size`: the same code, no wave size declared.)
+        for (host_wave32, undeclared, expected) in [
+            (true, false, (32u32, 32u32)),
+            (false, false, (64u32, 64u32)),
+            (false, true, (0, u32::MAX)),
+        ] {
             let was = super::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let lower_it = || {
+                let p = ir::build(&native.code, native.wave64, native.vgprs)?;
+                let st = structure::structure(&p)?;
+                let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+                let stage_io = io::raise(&p, &native)?;
+                super::lower(&super::Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &stage_io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+            };
+            let res = if undeclared {
+                super::super::with_undeclared_wave_size(lower_it)
+            } else {
+                lower_it()
+            };
+            super::TEST_HOST_WAVE32.set(was);
+            let lowered = res.expect("permlane-only wave64 program lowers");
+            let wave = if host_wave32 { 32 } else { 64 };
+            assert_eq!(lowered.wave_size, Some(wave), "the code keeps its wave size");
+            let psv = Container::parse(&lowered.dxil)
+                .expect("DXBC")
+                .part(FourCC::PSV0)
+                .expect("PSV0")
+                .data;
+            let range = (
+                u32::from_le_bytes(psv[20..24].try_into().unwrap()),
+                u32::from_le_bytes(psv[24..28].try_into().unwrap()),
+            );
+            assert_eq!(range, expected, "host_wave32={host_wave32}");
+        }
+    }
+
+    #[test]
+    fn undeclared_compute_waves_are_32_on_amd_only_when_asked() {
+        use super::undeclared_cs_wave as size;
+        // (asked, amd, lds dwords, console wave64)
+        assert_eq!(size(false, true, 0, true), None, "off unless asked");
+        assert_eq!(size(true, false, 0, true), None, "AMD only");
+        assert_eq!(size(true, true, 0, true), Some(32), "no LDS");
+        assert_eq!(size(true, true, 64, false), Some(32), "the console's own waves of 32");
+        assert_eq!(size(true, true, 64, true), None, "LDS a console wave of 64 may share");
+        assert!(crate::SWITCHES.contains(&"VICTORYX_CS_WAVE32"));
+    }
+
+    #[test]
+    fn a_compute_program_that_reads_no_other_lane_declares_32_on_amd_when_asked() {
+        use crate::dxbc::{Container, FourCC};
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.push(vop1(0x001, 1, 256)); // v_mov_b32 v1, v0
+        words.extend_from_slice(&buffer_store_dword(1, 8, 0));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 10,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let range = |asked: bool| {
+            let was = (
+                super::TEST_HOST_WAVE32.replace(Some(false)),
+                super::TEST_HOST_AMD.replace(Some(true)),
+                super::TEST_CS_WAVE32.replace(Some(asked)),
+            );
             let res = (|| {
                 let p = ir::build(&native.code, native.wave64, native.vgprs)?;
                 let st = structure::structure(&p)?;
@@ -20168,19 +20750,18 @@ pub(super) mod int_image_load_tests {
                     mesh_stride: 0,
                 })
             })();
-            super::TEST_HOST_WAVE32.set(was);
-            let lowered = res.expect("permlane-only wave64 program lowers");
-            let psv = Container::parse(&lowered.dxil)
-                .expect("DXBC")
-                .part(FourCC::PSV0)
-                .expect("PSV0")
-                .data;
-            let range = (
+            super::TEST_HOST_WAVE32.set(was.0);
+            super::TEST_HOST_AMD.set(was.1);
+            super::TEST_CS_WAVE32.set(was.2);
+            let lowered = res.expect("lowers");
+            let psv = Container::parse(&lowered.dxil).expect("DXBC").part(FourCC::PSV0).expect("PSV0").data;
+            (
                 u32::from_le_bytes(psv[20..24].try_into().unwrap()),
                 u32::from_le_bytes(psv[24..28].try_into().unwrap()),
-            );
-            assert_eq!(range, expected, "host_wave32={host_wave32}");
-        }
+            )
+        };
+        assert_eq!(range(true), (32, 32));
+        assert_ne!(range(false), (32, 32), "undeclared, as before");
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
@@ -21247,8 +21828,8 @@ mod table_preshift_and_f16_tests {
             assert!(!rdna2_device(id), "{id:#x} should not be RDNA 2");
         }
 
-        // AMD fast-FP resolution: auto ON strictly for AMD RDNA 4, OFF for RDNA 2/3 & non-AMD.
-        assert!(resolve_amd_fast_fp(true, true, None));
+        // AMD fast-FP resolution: auto OFF on every adapter; only an explicit Some(true) turns it on.
+        assert!(!resolve_amd_fast_fp(true, true, None));
         assert!(!resolve_amd_fast_fp(true, false, None));
         assert!(!resolve_amd_fast_fp(false, false, None));
         assert!(!resolve_amd_fast_fp(false, true, None));

@@ -46,6 +46,19 @@
 //! The driver call that makes a heap is made with no lock held; the heap is
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
+//!
+//! **One maker a kind.** Takes short of room at once used to make a heap
+//! each, every one a 128 MiB driver call on a translator or texture thread
+//! in a streaming burst. Now the first miss makes it holding its kind's
+//! [`GROWING`] lock, and a second waits for that (up to [`GROWTH_WAIT`]) and
+//! looks for room again, which the first heap almost always has. A heap the
+//! driver could not make for want of memory is tried again a second later
+//! ([`Refusal`]) instead of never; until then the buffers are committed, as
+//! before. With `VICTORYX_HEAP_GROW_ONE=1` a thread of its own
+//! (`vx-upload-heaps`) makes the next upload heap while fewer than two free
+//! pieces of [`MOST`] are left ([`needs_room`]), so the burst's next miss
+//! finds it made. Ported from `skuza-oss/vodka` `da4549a` `heaps.rs` (growth
+//! lock, retry after a refusal, the heap made ahead; GPL-3.0-or-later).
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -77,7 +90,38 @@ const UPLOAD_BURST_SPARES_UMA: usize = 1;
 fn upload_burst_spares(uma: bool) -> usize {
     if uma { UPLOAD_BURST_SPARES_UMA } else { UPLOAD_BURST_SPARES }
 }
+/// How long an extra empty upload spare stays (`VICTORYX_HEAP_HOLD_S`,
+/// [`upload_hold`]) unless that says otherwise.
 const UPLOAD_IDLE_RELEASE: Duration = Duration::from_secs(5);
+
+/// The seconds of `VICTORYX_HEAP_HOLD_S`: whole seconds, 0 to a day; unset
+/// or not a number is [`UPLOAD_IDLE_RELEASE`].
+fn hold_from(value: Option<&str>) -> Option<Duration> {
+    let secs = value?.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs.min(24 * 60 * 60)))
+}
+
+/// How long an empty upload heap beyond the permanent spare is kept
+/// ([`choose_upload_spares_to_release`]). Five seconds lets a heap go
+/// between two streaming waves that come further apart, to be made again
+/// at the next on a recording thread; a longer hold keeps up to
+/// [`UPLOAD_BURST_SPARES`] heaps (384 MiB of system memory) for longer
+/// (`VICTORYX_HEAP_HOLD_S`, after VODKA's 10 s upload idle).
+fn upload_hold() -> Duration {
+    static HOLD: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *HOLD.get_or_init(|| {
+        let asked = std::env::var("VICTORYX_HEAP_HOLD_S").ok();
+        let hold = hold_from(asked.as_deref());
+        match (&asked, hold) {
+            (Some(v), None) if !v.trim().is_empty() => {
+                tracing::warn!("VICTORYX_HEAP_HOLD_S: {v:?} is not a number of seconds; 5 s");
+            }
+            (_, Some(h)) => tracing::info!("heaps: empty upload spares held {} s (VICTORYX_HEAP_HOLD_S)", h.as_secs()),
+            _ => {}
+        }
+        hold.unwrap_or(UPLOAD_IDLE_RELEASE)
+    })
+}
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -165,21 +209,74 @@ impl<H> Heap<H> {
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
+    /// Whether a heap of this kind may be made now.
+    refused: Refusal,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
+/// Whether a kind's heaps can be made: the driver's last answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Refusal {
+    /// Made, or not tried yet.
+    #[default]
+    No,
+    /// Out of memory: tried again from then on. Memory comes back (a heap
+    /// released, a burst over), and a kind refused for good would commit
+    /// every buffer for the rest of the run.
+    Until(Instant),
+    /// Any other error: the device cannot make the kind, never tried again.
+    Never,
+}
+
+/// How long a kind whose heap was refused for want of memory commits its
+/// buffers before a heap is tried again.
+const RETRY_AFTER: Duration = Duration::from_secs(1);
+
+impl Refusal {
+    fn allows(self, now: Instant) -> bool {
+        match self {
+            Refusal::No => true,
+            Refusal::Until(then) => now >= then,
+            Refusal::Never => false,
+        }
+    }
+
+    /// After the driver refused a heap with `error` at `now`.
+    fn after(self, error: HRESULT, now: Instant) -> Refusal {
+        if self != Refusal::Never && error == windows::Win32::Foundation::E_OUTOFMEMORY {
+            Refusal::Until(now + RETRY_AFTER)
+        } else {
+            Refusal::Never
+        }
+    }
+}
+
 /// Per-kind sharded heap pools (`skuza-oss/vodka` `24c529a`, GPL-3.0-or-later):
 /// `Card`, `Upload`, `ReadBack`, and `Shared` lock independently so upload
 /// buffer churn never blocks card-heap placement.
-static POOLS: [Mutex<Pool>; 4] = [
-    Mutex::new(Pool { heaps: Vec::new(), refused: false }),
-    Mutex::new(Pool { heaps: Vec::new(), refused: false }),
-    Mutex::new(Pool { heaps: Vec::new(), refused: false }),
-    Mutex::new(Pool { heaps: Vec::new(), refused: false }),
-];
+static POOLS: [Mutex<Pool>; 4] = [const { Mutex::new(Pool { heaps: Vec::new(), refused: Refusal::No }) }; 4];
+
+/// Held by the one thread making a heap of its kind (module comment, "One
+/// maker a kind"); never taken under a [`POOLS`] lock.
+static GROWING: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
+/// How long a miss waits for another thread's heap of its kind before it
+/// makes one of its own, as before.
+const GROWTH_WAIT: Duration = Duration::from_secs(2);
+
+/// Since the start: misses that waited for another thread's heap, those
+/// that waited [`GROWTH_WAIT`] in vain, upload heaps made ahead, made ahead
+/// and released at once (a sweep ran meanwhile, or room came), heaps
+/// refused for want of memory.
+static GROWTH: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const WAITED: usize = 0;
+const WAITED_OUT: usize = 1;
+const AHEAD: usize = 2;
+const AHEAD_DROPPED: usize = 3;
+const OUT_OF_MEMORY: usize = 4;
+/// Upload spares the sweep released ([`collect_expired_upload_spares`]), so
+/// that a heap made ahead meanwhile is not installed beside them.
+static UPLOAD_SWEEPS: AtomicU64 = AtomicU64::new(0);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
@@ -302,7 +399,12 @@ fn release_heaps(kind: usize, released: Vec<Heap>, defer: bool) {
 /// keeps up to [`UPLOAD_BURST_SPARES`] while active, drops any excess beyond
 /// that immediately (oldest idle first), and drops extra spares beyond the
 /// permanent 1 once idle for at least [`UPLOAD_IDLE_RELEASE`].
-fn choose_upload_spares_to_release(mut empty: Vec<(usize, Instant)>, now: Instant, spares: usize) -> Vec<usize> {
+fn choose_upload_spares_to_release(
+    mut empty: Vec<(usize, Instant)>,
+    now: Instant,
+    spares: usize,
+    hold: Duration,
+) -> Vec<usize> {
     if empty.len() <= 1 {
         return Vec::new();
     }
@@ -315,7 +417,7 @@ fn choose_upload_spares_to_release(mut empty: Vec<(usize, Instant)>, now: Instan
         if remaining <= 1 {
             break;
         }
-        if remaining > spares || now.saturating_duration_since(since) >= UPLOAD_IDLE_RELEASE {
+        if remaining > spares || now.saturating_duration_since(since) >= hold {
             to_release.push(i);
             remaining -= 1;
         }
@@ -336,10 +438,178 @@ fn collect_expired_upload_spares(pool: &mut Pool, now: Instant) -> Vec<Heap> {
             h.empty().then(|| (i, h.idle_since.unwrap_or(now)))
         })
         .collect();
-    choose_upload_spares_to_release(empty, now, upload_burst_spares(crate::host::uma_opt()))
-        .into_iter()
-        .filter_map(|i| pool.heaps[i].take())
-        .collect()
+    let released: Vec<Heap> =
+        choose_upload_spares_to_release(empty, now, upload_burst_spares(crate::host::uma_opt()), upload_hold())
+            .into_iter()
+            .filter_map(|i| pool.heaps[i].take())
+            .collect();
+    if !released.is_empty() {
+        UPLOAD_SWEEPS.fetch_add(1, Ordering::Relaxed);
+    }
+    released
+}
+
+/// Whether `VICTORYX_HEAP_GROW_ONE=1`: the next upload heap is made ahead
+/// ([`ask_ahead`]). Off by default until an A/B of area changes.
+fn grow_one() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on("VICTORYX_HEAP_GROW_ONE");
+        if on {
+            tracing::info!("heaps: the next upload heap is made ahead (VICTORYX_HEAP_GROW_ONE=1)");
+        }
+        on
+    })
+}
+
+/// Whether a kind's heaps leave fewer than two free pieces of [`MOST`] (the
+/// largest buffer cut from them): the next large take would make a heap.
+/// Ported from `skuza-oss/vodka` `da4549a` `needs_room` (GPL-3.0-or-later).
+fn needs_room<H>(heaps: &[Option<Heap<H>>]) -> bool {
+    let mut pieces = 0;
+    for h in heaps.iter().flatten().filter(|h| h.free_bytes >= MOST) {
+        pieces += h.free.values().map(|&n| n / MOST).sum::<u64>();
+        if pieces >= 2 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether there is memory to make a heap nobody asked for yet: at least
+/// 2 GiB of commit and of free physical memory left (an upload heap is the
+/// system's memory), and the layer's own RAM floor not reached
+/// (`crate::host::host_ram_ok`). Unknown figures count as no room.
+fn ahead_has_room(commit_left: Option<u64>, physical_free: Option<u64>) -> bool {
+    const LEAST: u64 = 2 << 30;
+    commit_left.zip(physical_free).is_some_and(|(c, p)| c.min(p) >= LEAST)
+}
+
+fn memory_left() -> (Option<u64>, Option<u64>) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: `dwLength` is the size of the struct written.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+        (Some(status.ullAvailPageFile), Some(status.ullAvailPhys))
+    } else {
+        (None, None)
+    }
+}
+
+/// Wakes `vx-upload-heaps`, which makes one upload heap if one is still
+/// needed when it runs ([`needs_room`]) and there is memory for it
+/// ([`ahead_has_room`]). It makes the heap holding the kind's [`GROWING`]
+/// lock, so a take that misses meanwhile waits for it rather than make a
+/// second. If the sweep released upload spares while the driver made it,
+/// or room came meanwhile, the new heap goes at once: nothing is held that
+/// the spare rules would not keep.
+fn ask_ahead() {
+    use std::sync::{OnceLock, mpsc};
+    static WORKER: OnceLock<Option<mpsc::SyncSender<()>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        std::thread::Builder::new()
+            .name("vx-upload-heaps".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    make_ahead();
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    if let Some(tx) = worker {
+        // One wake waiting is enough: the worker looks again when it runs.
+        let _ = tx.try_send(());
+    }
+}
+
+/// `vx-upload-heaps`' work for one wake ([`ask_ahead`]).
+fn make_ahead() {
+    let kind = Kind::Upload;
+    let Some(host) = crate::host::host() else { return };
+    let (commit, physical) = memory_left();
+    if !ahead_has_room(commit, physical) || !crate::host::host_ram_ok() {
+        return;
+    }
+    let _growing = GROWING[kind as usize].lock();
+    let sweeps = {
+        let pool = pool(kind as usize);
+        if !pool.refused.allows(Instant::now()) || !needs_room(&pool.heaps) {
+            return;
+        }
+        UPLOAD_SWEEPS.load(Ordering::Relaxed)
+    };
+    // A heap made ahead and refused says nothing new: the next take tries
+    // and counts for itself.
+    let Ok(heap) = create(&host.device, kind) else { return };
+    let mut pool = pool(kind as usize);
+    if UPLOAD_SWEEPS.load(Ordering::Relaxed) != sweeps || !needs_room(&pool.heaps) {
+        drop(pool);
+        GROWTH[AHEAD_DROPPED].fetch_add(1, Ordering::Relaxed);
+        release_one(kind as usize, Heap { heap, free: BTreeMap::new(), free_bytes: HEAP, idle_since: None });
+        return;
+    }
+    let made = Heap { heap, free: BTreeMap::from([(0, HEAP)]), free_bytes: HEAP, idle_since: Some(Instant::now()) };
+    install(&mut pool, made);
+    GROWTH[AHEAD].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Puts `made` in a free number of `pool` (one may have been released
+/// meanwhile) or a new one; its number.
+fn install(pool: &mut Pool, made: Heap) -> usize {
+    match pool.heaps.iter().position(Option::is_none) {
+        Some(i) => {
+            pool.heaps[i] = Some(made);
+            i
+        }
+        None => {
+            pool.heaps.push(Some(made));
+            pool.heaps.len() - 1
+        }
+    }
+}
+
+/// A heap of `kind` made by the driver, counted where `crate::made` and the
+/// memory account count heaps; not yet in a pool.
+#[track_caller]
+fn create(device: &ID3D12Device, kind: Kind) -> Result<ID3D12Heap, HRESULT> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: HEAP,
+        Properties: match kind {
+            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            Kind::Shared => D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    let made = {
+        let _zone = vx_tracy::zone!("heaps: CreateHeap of 128 MiB");
+        // SAFETY: plain creation.
+        unsafe { device.CreateHeap(&desc, &mut heap) }
+    };
+    let heap = match (made, heap) {
+        (Ok(()), Some(heap)) => heap,
+        (Err(e), _) => return Err(e.code()),
+        (Ok(()), None) => return Err(windows::Win32::Foundation::E_FAIL),
+    };
+    crate::made::at("heap of placed buffers", HEAP);
+    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::residency::set_heap(
+        device,
+        &heap,
+        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+    );
+    crate::host::name(&heap, || "a heap of placed buffers".into());
+    Ok(heap)
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -353,8 +623,8 @@ fn collect_expired_upload_spares(pool: &mut Pool, now: Instant) -> Vec<Heap> {
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// releases it before. Two takes short of room at once do not make a heap
+/// each: the second waits for the first's ([`GROWING`]) and looks again.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     take_aligned(device, kind, len, STEP)
@@ -362,8 +632,109 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 
 #[track_caller]
 fn take_aligned(device: &ID3D12Device, kind: Kind, len: u64, align: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    let mut made_short = false;
+    let piece = one_maker(
+        &GROWING[kind as usize],
+        GROWTH_WAIT,
+        [&GROWTH[WAITED], &GROWTH[WAITED_OUT]],
+        || take_found(kind, len, align),
+        || {
+            let piece = make_and_take(device, kind, len);
+            made_short = piece.is_some() && HEAP - len < 2 * MOST;
+            piece
+        },
+    );
+    if made_short && kind == Kind::Upload && grow_one() {
+        ask_ahead();
+    }
+    piece
+}
+
+/// The miss protocol of [`take_aligned`] (module comment, "One maker a
+/// kind"), apart from heaps so that a test can run it with a pool of its
+/// own: `look` for room; on a miss take `growing`, or wait for its holder
+/// up to `wait` (counted in `waits`: waited, waited in vain), and `look`
+/// again, since the holder's heap almost always has room; only then
+/// `make`, still holding `growing`, so that the made heap is installed
+/// before another miss of the kind looks. `look` gives `None` for "make
+/// one".
+fn one_maker<T>(
+    growing: &Mutex<()>,
+    wait: Duration,
+    waits: [&AtomicU64; 2],
+    mut look: impl FnMut() -> Option<T>,
+    make: impl FnOnce() -> T,
+) -> T {
+    if let Some(found) = look() {
+        return found;
+    }
+    let _growing = match growing.try_lock() {
+        Some(g) => Some(g),
+        None => {
+            waits[0].fetch_add(1, Ordering::Relaxed);
+            let _zone = vx_tracy::zone!("heaps: waiting for another thread's heap");
+            let g = growing.try_lock_for(wait);
+            if g.is_none() {
+                waits[1].fetch_add(1, Ordering::Relaxed);
+            }
+            g
+        }
+    };
+    if let Some(found) = look() {
+        return found;
+    }
+    make()
+}
+
+/// A heap of `kind` made for a take of `len` that found no room, installed
+/// with its first piece cut; `None` if the driver refused it ([`Refusal`]).
+/// Called holding the kind's [`GROWING`] lock ([`one_maker`]).
+#[track_caller]
+fn make_and_take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    let heap = match create(device, kind) {
+        Ok(heap) => heap,
+        Err(error) => {
+            let mut pool = pool(kind as usize);
+            let was = pool.refused;
+            pool.refused = was.after(error, Instant::now());
+            let now = pool.refused;
+            drop(pool);
+            if now != Refusal::Never {
+                GROWTH[OUT_OF_MEMORY].fetch_add(1, Ordering::Relaxed);
+            }
+            if was == Refusal::No || (now == Refusal::Never && was != Refusal::Never) {
+                tracing::warn!(
+                    kind = kind as usize,
+                    ?error,
+                    "no heap for placed buffers: buffers of this kind are committed {}",
+                    if now == Refusal::Never { "from now on" } else { "for a second, then a heap is tried again" }
+                );
+            }
+            return None;
+        }
+    };
+    let mut free = BTreeMap::new();
+    if HEAP > len {
+        free.insert(len, HEAP - len);
+    }
+    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, idle_since: None };
+    let number = {
+        let mut pool = pool(kind as usize);
+        if matches!(pool.refused, Refusal::Until(_)) {
+            pool.refused = Refusal::No;
+        }
+        install(&mut pool, made)
+    };
+    Some((heap, number, 0))
+}
+
+/// [`take_aligned`]'s look for room: `Some(Some(piece))` cut from the
+/// fullest heap that has room, `Some(None)` if none has and none may be
+/// made now ([`Refusal`]), `None` if a heap is to be made.
+fn take_found(kind: Kind, len: u64, align: u64) -> Option<Option<(ID3D12Heap, usize, u64)>> {
     let mut expired = Vec::new();
-    let hit = {
+    let mut ahead = false;
+    let found = {
         let mut pool = pool(kind as usize);
         let fullest = pool
             .heaps
@@ -382,70 +753,20 @@ fn take_aligned(device: &ID3D12Device, kind: Kind, len: u64, align: u64) -> Opti
             let result = (h.heap.clone(), i, at);
             if kind == Kind::Upload {
                 expired = collect_expired_upload_spares(&mut pool, Instant::now());
+                ahead = grow_one() && needs_room(&pool.heaps);
             }
-            Some(result)
-        } else if pool.refused {
-            return None;
+            Some(Some(result))
+        } else if !pool.refused.allows(Instant::now()) {
+            Some(None)
         } else {
             None
         }
     };
     release_heaps(kind as usize, expired, true);
-    if let Some(hit) = hit {
-        return Some(hit);
+    if ahead {
+        ask_ahead();
     }
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
-        Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
-            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
-            Kind::Shared => D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_CUSTOM,
-                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-                ..Default::default()
-            },
-        },
-        Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-    };
-    let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
-        let mut pool = pool(kind as usize);
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
-        }
-        return None;
-    };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
-    crate::residency::set_heap(
-        device,
-        &heap,
-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
-    );
-    crate::host::name(&heap, || "a heap of placed buffers".into());
-    let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
-    }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, idle_since: None };
-    let mut pool = pool(kind as usize);
-    let number = match pool.heaps.iter().position(Option::is_none) {
-        Some(i) => {
-            pool.heaps[i] = Some(made);
-            i
-        }
-        None => {
-            pool.heaps.push(Some(made));
-            pool.heaps.len() - 1
-        }
-    };
-    Some((heap, number, 0))
+    found
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -729,6 +1050,14 @@ pub(crate) fn counts() -> [u64; 5] {
     ]
 }
 
+/// For the line of `crate::made`, since the start: misses that waited for
+/// another thread's heap and those that waited in vain, upload heaps made
+/// ahead and those released at once, heaps refused for want of memory
+/// (module comment, "One maker a kind").
+pub(crate) fn growth_counts() -> [u64; 5] {
+    std::array::from_fn(|i| GROWTH[i].load(Ordering::Relaxed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -741,17 +1070,17 @@ mod tests {
         let t3 = t0 + Duration::from_secs(3);
 
         // Up to UPLOAD_BURST_SPARES (3) recent empties stay warm.
-        assert!(choose_upload_spares_to_release(vec![(0, t0), (1, t1), (2, t2)], t2, UPLOAD_BURST_SPARES).is_empty());
+        assert!(choose_upload_spares_to_release(vec![(0, t0), (1, t1), (2, t2)], t2, UPLOAD_BURST_SPARES, UPLOAD_IDLE_RELEASE).is_empty());
 
         // A 4th empty immediately trims the oldest idle spare (index 0).
-        assert_eq!(choose_upload_spares_to_release(vec![(2, t2), (0, t0), (3, t3), (1, t1)], t3, UPLOAD_BURST_SPARES), vec![0]);
+        assert_eq!(choose_upload_spares_to_release(vec![(2, t2), (0, t0), (3, t3), (1, t1)], t3, UPLOAD_BURST_SPARES, UPLOAD_IDLE_RELEASE), vec![0]);
 
         // After UPLOAD_IDLE_RELEASE, extra spares are released, keeping 1 permanent spare (the newest).
         let later = t2 + UPLOAD_IDLE_RELEASE;
-        assert_eq!(choose_upload_spares_to_release(vec![(0, t0), (1, t1), (2, t2)], later, UPLOAD_BURST_SPARES), vec![0, 1]);
+        assert_eq!(choose_upload_spares_to_release(vec![(0, t0), (1, t1), (2, t2)], later, UPLOAD_BURST_SPARES, UPLOAD_IDLE_RELEASE), vec![0, 1]);
 
         // A single empty spare is never released even after long idle.
-        assert!(choose_upload_spares_to_release(vec![(2, t2)], later + Duration::from_secs(60), UPLOAD_BURST_SPARES).is_empty());
+        assert!(choose_upload_spares_to_release(vec![(2, t2)], later + Duration::from_secs(60), UPLOAD_BURST_SPARES, UPLOAD_IDLE_RELEASE).is_empty());
     }
 
     #[test]
@@ -832,6 +1161,195 @@ mod tests {
 }
 
 #[cfg(test)]
+mod growth_tests {
+    use super::*;
+
+    fn heap_with_free(free: &[(u64, u64)]) -> Heap<()> {
+        Heap {
+            heap: (),
+            free: free.iter().copied().collect(),
+            free_bytes: free.iter().map(|&(_, n)| n).sum(),
+            idle_since: None,
+        }
+    }
+
+    #[test]
+    fn room_is_needed_below_two_free_pieces_of_the_largest_buffer() {
+        assert!(needs_room::<()>(&[]));
+        // One whole free piece of MOST, and one short of it.
+        assert!(needs_room(&[Some(heap_with_free(&[(0, MOST), (2 * MOST, MOST - STEP)]))]));
+        // Two, in one free run or apart, in one heap or two.
+        assert!(!needs_room(&[Some(heap_with_free(&[(0, 2 * MOST)]))]));
+        assert!(!needs_room(&[Some(heap_with_free(&[(0, MOST)])), None, Some(heap_with_free(&[(MOST, MOST)]))]));
+        // Many small free pieces are no room for a large buffer.
+        let scattered: Vec<(u64, u64)> = (0..64).map(|i| (i * 2 * STEP, STEP)).collect();
+        assert!(needs_room(&[Some(heap_with_free(&scattered))]));
+    }
+
+    #[test]
+    fn a_heap_refused_for_memory_is_tried_again_after_a_second_and_others_never() {
+        use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY};
+        let t0 = Instant::now();
+        assert!(Refusal::No.allows(t0));
+        let oom = Refusal::No.after(E_OUTOFMEMORY, t0);
+        assert_eq!(oom, Refusal::Until(t0 + RETRY_AFTER));
+        assert!(!oom.allows(t0));
+        assert!(!oom.allows(t0 + RETRY_AFTER - Duration::from_millis(1)));
+        assert!(oom.allows(t0 + RETRY_AFTER));
+        // Out of memory again pushes the retry on.
+        let t1 = t0 + RETRY_AFTER;
+        assert_eq!(oom.after(E_OUTOFMEMORY, t1), Refusal::Until(t1 + RETRY_AFTER));
+        for error in [E_FAIL, E_INVALIDARG] {
+            assert_eq!(Refusal::No.after(error, t0), Refusal::Never);
+            assert_eq!(oom.after(error, t0), Refusal::Never);
+        }
+        // Never stays never.
+        assert_eq!(Refusal::Never.after(E_OUTOFMEMORY, t0), Refusal::Never);
+        assert!(!Refusal::Never.allows(t1 + Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn a_heap_is_made_ahead_only_with_memory_to_spare() {
+        const GIB: u64 = 1 << 30;
+        assert!(ahead_has_room(Some(8 * GIB), Some(4 * GIB)));
+        assert!(ahead_has_room(Some(2 * GIB), Some(2 * GIB)));
+        assert!(!ahead_has_room(Some(2 * GIB - 1), Some(8 * GIB)));
+        assert!(!ahead_has_room(Some(8 * GIB), Some(GIB)));
+        assert!(!ahead_has_room(None, Some(8 * GIB)));
+        assert!(!ahead_has_room(Some(8 * GIB), None));
+    }
+
+    #[test]
+    fn the_hold_is_whole_seconds_and_junk_keeps_the_default() {
+        assert_eq!(hold_from(None), None);
+        assert_eq!(hold_from(Some("60")), Some(Duration::from_secs(60)));
+        assert_eq!(hold_from(Some(" 0 ")), Some(Duration::ZERO));
+        assert_eq!(hold_from(Some("soon")), None);
+        assert_eq!(hold_from(Some("-1")), None);
+        assert_eq!(hold_from(Some("99999999")), Some(Duration::from_secs(24 * 60 * 60)));
+        // A longer hold keeps the extra spares a sweep at 5 s would release.
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(10);
+        let spares = vec![(0, t0), (1, t0)];
+        assert_eq!(choose_upload_spares_to_release(spares.clone(), later, UPLOAD_BURST_SPARES, UPLOAD_IDLE_RELEASE), vec![0]);
+        assert!(choose_upload_spares_to_release(spares, later, UPLOAD_BURST_SPARES, Duration::from_secs(60)).is_empty());
+    }
+
+    /// A pool of [`Heap<()>`] for [`one_maker`]: its `look` and `make` as
+    /// `take_aligned` has them, pieces as (heap number, offset).
+    struct TestPool {
+        heaps: Mutex<Vec<Heap<()>>>,
+        made: AtomicU64,
+    }
+
+    const PIECE: u64 = 4 * STEP;
+    const TEST_HEAP: u64 = 4 * PIECE;
+
+    impl TestPool {
+        fn new() -> Self {
+            TestPool { heaps: Mutex::new(Vec::new()), made: AtomicU64::new(0) }
+        }
+
+        fn look(&self) -> Option<(usize, u64)> {
+            let mut heaps = self.heaps.lock();
+            heaps.iter_mut().enumerate().find_map(|(i, h)| {
+                let (start, n) = h.first_fit_aligned(PIECE, STEP)?;
+                Some((i, h.cut_aligned(start, n, PIECE, STEP)))
+            })
+        }
+
+        fn make(&self) -> (usize, u64) {
+            self.made.fetch_add(1, Ordering::Relaxed);
+            let mut heap = heap_with_free(&[(0, TEST_HEAP)]);
+            let at = heap.cut_aligned(0, TEST_HEAP, PIECE, STEP);
+            let mut heaps = self.heaps.lock();
+            heaps.push(heap);
+            (heaps.len() - 1, at)
+        }
+    }
+
+    fn counts(waits: &[AtomicU64; 2]) -> [u64; 2] {
+        waits.each_ref().map(|c| c.load(Ordering::Relaxed))
+    }
+
+    /// Two misses at once: the first makes the heap holding the growth lock,
+    /// the second waits for it, looks again and is cut a piece of that heap,
+    /// so the driver is asked once. The maker is held inside `make` until
+    /// the second has counted its wait, so the order is certain.
+    #[test]
+    fn a_second_miss_waits_for_the_first_makers_heap() {
+        let (pool, growing) = (&TestPool::new(), &Mutex::new(()));
+        let waits = &[const { AtomicU64::new(0) }; 2];
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel::<()>();
+        // Long enough that no loaded machine waits it out.
+        let wait = Duration::from_secs(60);
+        std::thread::scope(|s| {
+            let maker = s.spawn(move || {
+                one_maker(growing, wait, waits.each_ref(), || pool.look().map(Some), || {
+                    entered_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    Some(pool.make())
+                })
+            });
+            entered.recv().unwrap();
+            let waiter = s.spawn(move || {
+                one_maker(growing, wait, waits.each_ref(), || pool.look().map(Some), || Some(pool.make()))
+            });
+            while waits[0].load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            go.send(()).unwrap();
+            assert_eq!(maker.join().unwrap(), Some((0, 0)));
+            assert_eq!(waiter.join().unwrap(), Some((0, PIECE)), "a piece of the maker's heap");
+        });
+        assert_eq!(pool.made.load(Ordering::Relaxed), 1, "one heap made for two misses");
+        assert_eq!(pool.heaps.lock().len(), 1);
+        assert_eq!(counts(waits), [1, 0]);
+    }
+
+    /// A miss that finds room makes nothing and waits for nobody; one that
+    /// finds none and the growth lock free makes the heap without waiting.
+    #[test]
+    fn a_miss_alone_makes_at_once_and_a_hit_makes_nothing() {
+        let pool = TestPool::new();
+        let growing = Mutex::new(());
+        let waits = [const { AtomicU64::new(0) }; 2];
+        let take = || one_maker(&growing, GROWTH_WAIT, waits.each_ref(), || pool.look().map(Some), || Some(pool.make()));
+        assert_eq!(take(), Some((0, 0)));
+        assert_eq!(take(), Some((0, PIECE)));
+        assert_eq!(pool.made.load(Ordering::Relaxed), 1);
+        assert_eq!(counts(&waits), [0, 0]);
+        // A look that says none may be made now gives that, not a heap.
+        let refused = one_maker(&growing, GROWTH_WAIT, waits.each_ref(), || Some(None::<(usize, u64)>), || unreachable!());
+        assert_eq!(refused, None);
+    }
+
+    /// A maker that never lets go is waited for `wait` at most; the waiter
+    /// then makes a heap of its own, as before the growth lock, and the
+    /// wait in vain is counted.
+    #[test]
+    fn a_miss_that_waits_in_vain_makes_its_own_heap() {
+        let pool = TestPool::new();
+        let growing = Mutex::new(());
+        let waits = [const { AtomicU64::new(0) }; 2];
+        let stuck = growing.lock();
+        let wait = Duration::from_millis(30);
+        let started = Instant::now();
+        let piece = std::thread::scope(|s| {
+            s.spawn(|| one_maker(&growing, wait, waits.each_ref(), || pool.look().map(Some), || Some(pool.make())))
+                .join()
+                .unwrap()
+        });
+        assert!(started.elapsed() >= wait);
+        drop(stuck);
+        assert_eq!(piece, Some((0, 0)));
+        assert_eq!(pool.made.load(Ordering::Relaxed), 1);
+        assert_eq!(counts(&waits), [1, 1]);
+    }
+}
+
+#[cfg(test)]
 mod uma_size_tests {
     use super::*;
 
@@ -842,8 +1360,8 @@ mod uma_size_tests {
         // With one warm spare, a second empty is released at once.
         let t0 = Instant::now();
         let t1 = t0 + Duration::from_secs(1);
-        assert_eq!(choose_upload_spares_to_release(vec![(0, t0), (1, t1)], t1, upload_burst_spares(true)), vec![0]);
-        assert!(choose_upload_spares_to_release(vec![(0, t0), (1, t1)], t1, upload_burst_spares(false)).is_empty());
+        assert_eq!(choose_upload_spares_to_release(vec![(0, t0), (1, t1)], t1, upload_burst_spares(true), UPLOAD_IDLE_RELEASE), vec![0]);
+        assert!(choose_upload_spares_to_release(vec![(0, t0), (1, t1)], t1, upload_burst_spares(false), UPLOAD_IDLE_RELEASE).is_empty());
     }
 
     #[test]

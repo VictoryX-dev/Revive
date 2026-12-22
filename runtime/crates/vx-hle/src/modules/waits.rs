@@ -5,6 +5,7 @@
 //!
 //! The `VICTORYX_WAIT_SPIN_US` setting lets title-imported non-alertable single-object waits poll briefly
 //! before blocking; it auto-enables at 50 µs on CPUs with 12+ logical threads (0 below), and `0` disables it.
+//! `VICTORYX_WAIT_POLL_MAX_US` caps the pause between those polls (16 µs unless set).
 #![allow(non_snake_case)]
 
 use std::hint::spin_loop;
@@ -52,6 +53,8 @@ const AUTO_WAIT_SPIN_US: u32 = 50;
 /// cutting ring-0 `WaitForSingleObject(handle, 0)` syscalls per 50 us wait from ~50 to ~6.
 const WAIT_POLL_INITIAL_US: u64 = 1;
 const WAIT_POLL_MAX_US: u64 = 16;
+/// The name of the setting that caps the backoff lower ([`wait_poll_max_us`]).
+const WAIT_POLL_MAX_VAR: &str = "VICTORYX_WAIT_POLL_MAX_US";
 /// `PAUSE` iterations between `Instant::now()` timestamp reads during spin waits.
 const WAIT_SPIN_BATCH: u32 = 16;
 
@@ -113,6 +116,65 @@ fn wait_spin_us() -> u32 {
     })
 }
 
+/// `VICTORYX_WAIT_POLL_MAX_US`: the longest pause between two polls in the
+/// spin window, 1 to [`WAIT_POLL_MAX_US`] µs; unset, the backoff as it is
+/// (1, 2, 4, 8, 16). `1` polls about every microsecond for the whole window,
+/// as jaxe does (its 48.5 to 52.3 fps on an RX 9070 XT was measured with that
+/// cadence together with other changes, so this one's share is not known):
+/// a waiter sees its signal sooner, for more zero-timeout wait calls on the
+/// polling threads. Read once. Ported from MrEikka/jaxe 22318a8
+/// (GPL-3.0-or-later).
+fn wait_poll_max_us() -> u64 {
+    static MAX_US: OnceLock<u64> = OnceLock::new();
+    *MAX_US.get_or_init(|| {
+        let raw = std::env::var(WAIT_POLL_MAX_VAR).ok();
+        let (max_us, said) = parse_wait_poll_max_us(raw.as_deref());
+        let raw = raw.unwrap_or_default();
+        match said {
+            PollSaid::Unset => {}
+            PollSaid::Taken => {
+                tracing::info!("{WAIT_POLL_MAX_VAR}: title wait polls at most {max_us} µs apart")
+            }
+            PollSaid::Clamped => {
+                tracing::warn!("{WAIT_POLL_MAX_VAR}={raw:?} is outside 1..=16; {max_us} taken")
+            }
+            PollSaid::Invalid => {
+                tracing::warn!("{WAIT_POLL_MAX_VAR}={raw:?} is not a number; 16 taken")
+            }
+        }
+        max_us
+    })
+}
+
+/// What [`parse_wait_poll_max_us`] made of the value, for the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PollSaid {
+    Unset,
+    Taken,
+    Clamped,
+    Invalid,
+}
+
+/// The poll cap from the setting's value: [`WAIT_POLL_MAX_US`] when unset,
+/// empty or not a number, else the value held to `1..=WAIT_POLL_MAX_US`.
+fn parse_wait_poll_max_us(raw: Option<&str>) -> (u64, PollSaid) {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return (WAIT_POLL_MAX_US, PollSaid::Unset);
+    };
+    match value.parse::<u64>() {
+        Ok(us) if (1..=WAIT_POLL_MAX_US).contains(&us) => (us, PollSaid::Taken),
+        Ok(us) => (us.clamp(1, WAIT_POLL_MAX_US), PollSaid::Clamped),
+        Err(_) => (WAIT_POLL_MAX_US, PollSaid::Invalid),
+    }
+}
+
+/// Poll a waitable object briefly before making the requested blocking wait,
+/// the polls at most [`wait_poll_max_us`] apart.
+#[inline]
+fn wait_with_spin(timeout_ms: u32, spin_us: u32, wait: impl FnMut(u32) -> u32) -> u32 {
+    wait_with_spin_capped(timeout_ms, spin_us, wait_poll_max_us(), wait)
+}
+
 /// Poll a waitable object briefly before making the requested blocking wait.
 ///
 /// A zero-timeout wait is not a peek: if the object is signaled, the call
@@ -122,8 +184,14 @@ fn wait_spin_us() -> u32 {
 ///
 /// A finite timeout can be extended by the spin window plus one in-flight poll;
 /// INFINITE remains infinite because internal WAIT_TIMEOUT results are never returned.
+/// The pause between polls doubles from [`WAIT_POLL_INITIAL_US`] up to `max_poll_us`.
 #[inline]
-fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u32) -> u32 {
+fn wait_with_spin_capped(
+    timeout_ms: u32,
+    spin_us: u32,
+    max_poll_us: u64,
+    mut wait: impl FnMut(u32) -> u32,
+) -> u32 {
     if timeout_ms == 0 || spin_us == 0 {
         return wait(timeout_ms);
     }
@@ -148,7 +216,7 @@ fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u3
         }
 
         let next_poll = (now + Duration::from_micros(poll_us)).min(deadline);
-        poll_us = (poll_us << 1).min(WAIT_POLL_MAX_US);
+        poll_us = (poll_us << 1).min(max_poll_us);
         loop {
             for _ in 0..WAIT_SPIN_BATCH {
                 spin_loop();
@@ -200,6 +268,8 @@ pub(crate) fn module() -> HleModule {
     // Do not install wait hooks at all unless explicitly enabled. The default
     // path therefore adds no per-wait branch or atomic read.
     if wait_spin_us() != 0 {
+        // read (and said) once here, before the first poll
+        wait_poll_max_us();
         exports.push(hle_export!(WaitForSingleObject));
         exports.push(hle_export!(WaitForSingleObjectEx));
     }
@@ -409,6 +479,44 @@ mod tests {
         assert!(
             (2..=10).contains(&zero_polls),
             "50 us spin with 1->2->4->8->16 us backoff should poll 2..=10 times, got {zero_polls}"
+        );
+    }
+
+    #[test]
+    fn the_poll_cap_reads_1_to_16_and_keeps_16_otherwise() {
+        assert_eq!(parse_wait_poll_max_us(None), (16, PollSaid::Unset));
+        assert_eq!(parse_wait_poll_max_us(Some(" ")), (16, PollSaid::Unset));
+        assert_eq!(parse_wait_poll_max_us(Some("1")), (1, PollSaid::Taken));
+        assert_eq!(parse_wait_poll_max_us(Some(" 4 ")), (4, PollSaid::Taken));
+        assert_eq!(parse_wait_poll_max_us(Some("16")), (16, PollSaid::Taken));
+        assert_eq!(parse_wait_poll_max_us(Some("0")), (1, PollSaid::Clamped));
+        assert_eq!(parse_wait_poll_max_us(Some("64")), (16, PollSaid::Clamped));
+        assert_eq!(parse_wait_poll_max_us(Some("-1")), (16, PollSaid::Invalid));
+        assert_eq!(
+            parse_wait_poll_max_us(Some("fast")),
+            (16, PollSaid::Invalid)
+        );
+    }
+
+    #[test]
+    fn a_lower_poll_cap_polls_more_often_in_the_same_window() {
+        let polls = |max_poll_us| {
+            let mut zero_polls = 0u32;
+            let result = wait_with_spin_capped(1, 400, max_poll_us, |timeout| {
+                zero_polls += u32::from(timeout == 0);
+                WAIT_TIMEOUT
+            });
+            assert_eq!(result, WAIT_TIMEOUT);
+            zero_polls
+        };
+        // The backoff polls at most about 5 + 400 / 16 times however the
+        // thread runs; the flat cadence polls far more often unless the test
+        // thread is put aside, so it gets the best of three tries.
+        let flat = (0..3).map(|_| polls(1)).max().unwrap();
+        let backoff = polls(WAIT_POLL_MAX_US);
+        assert!(
+            flat > backoff,
+            "1 us cap: {flat} polls, 16 us cap: {backoff}"
         );
     }
 

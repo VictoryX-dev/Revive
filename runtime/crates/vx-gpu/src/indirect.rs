@@ -86,17 +86,20 @@ groupshared uint changed_count;
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
-    // Bit 3: the check of one dispatch record executed as made (one group,
-    // diagnostics): budget word 7 counts a record that asks more than
-    // 65,535 groups in a dimension, word 8 takes the largest x, word 9 the
+    // Bit 3: the check of one dispatch record (one group, diagnostics),
+    // executed as made or in `records` parts: budget word 7 counts a record
+    // that asks more groups than the host runs of it (65,535 in a
+    // dimension; in x, 65,535 a part when y and z are at most 1, as the
+    // clamp in parts takes them), word 8 takes the largest x, word 9 the
     // tag of a program whose record did. No record is active then: nothing
     // else is charged or written.
     if ((has_count & 8u) != 0) {
         if (id.x == 0) {
             uint at = args_offset / 4u;
             uint3 given = uint3(src_args[at], src_args[at + 1u], src_args[at + 2u]);
+            uint most_x = (given.y <= 1u && given.z <= 1u) ? records * 65535u : 65535u;
             uint was;
-            if (max(given.x, max(given.y, given.z)) > 65535u) {
+            if (given.x > most_x || max(given.y, given.z) > 65535u) {
                 InterlockedAdd(budget[7], 1u, was);
                 InterlockedMax(budget[9], count_offset, was);
             }
@@ -526,23 +529,134 @@ pub(crate) enum Bound {
     Unread = 3,
 }
 
+/// How the most groups in x an [`OVER`] program's record can ask grows with
+/// the render size, for [`split_parts`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OverKind {
+    /// One group per 8x8 pixels: 57,600 at 2560x1440 (one part), 129,600
+    /// at 3840x2160 (two).
+    Tile8x8,
+    /// Four groups per 16x16 pixels (the reflection resolves' work lists
+    /// hold four quarters a tile): 57,600 at 2560x1440, 129,600 at
+    /// 3840x2160.
+    Tile16x16x4,
+    /// Eight groups per 16x16 pixels (the final gathers): 115,200 at
+    /// 2560x1440 (two parts), 259,200 at 3840x2160 (four).
+    Tile16x16x8,
+    /// Not read from the screen's size (the scene, or no bound read): always
+    /// every part.
+    ByContent,
+}
+
 /// The programs whose indirect dispatches are executed in parts
 /// ([`bound_split`]): by their writer's arithmetic the record can pass
-/// [`PART`] groups in x at a render size the layer gives.
-/// By hash, in order.
-const OVER: &[&str] = &[
-    "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
-    "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
-    "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
-    "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
-    "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
-    "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
-    "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
-    "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
-    "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
-    "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
-    "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+/// [`PART`] groups in x at a render size the layer gives. By hash, in
+/// order, with how their count grows (after larp-more-better/larp-more-better
+/// 2f3d9c9 `indirect.rs`, GPL-3.0-or-later).
+const OVER: &[(&str, OverKind)] = &[
+    ("0ea6fac38d096770", OverKind::ByContent), // DenoiseShadowMaskLDSPacked: by content
+    // The next two and 731a39171b568298 from skuza-oss/vodka 9eaebdc (#4224,
+    // GPL-3.0-or-later).
+    ("0f303afc7d91c03a", OverKind::ByContent), // TrailMapBlitBlurCombineFade_indirect: 65,536 at every size
+    ("1a90e86251be0059", OverKind::ByContent), // IndirectApplyDiffusionInScattering: about 130,000 at native 2160p
+    ("1f1fbd86759b3da2", OverKind::Tile8x8), // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
+    ("2dc364df5d3278b8", OverKind::Tile16x16x8), // FinalGather_0_1_1_0: 115,200 at 1440p
+    ("34992f2b65a789a5", OverKind::Tile16x16x4), // TemporalResolve1_Alpha: 129,600 at 2160p
+    ("559d9f0184e15fe3", OverKind::ByContent), // TraceShadowRays_Checkerboard: by content
+    ("71883e40620a567a", OverKind::Tile16x16x4), // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    ("731a39171b568298", OverKind::ByContent), // IndirectApplyDiffusionInScattering_HeatHaze: as 1a90e86251be0059
+    ("940c2635dc1312f4", OverKind::Tile16x16x8), // FinalGather_1_1_1_0: 115,200 at 1440p
+    ("b96880482a17f632", OverKind::Tile8x8), // ProjDecalReduceClassification_Vectorized
+    ("c4183d3cbee28e8e", OverKind::Tile8x8), // ProjDecalResolve_Vectorized
+    ("cad2edef5ecea3ba", OverKind::Tile8x8), // Transmission: 129,600 at 2160p
+    ("e4a9f58e3acfcf7b", OverKind::Tile8x8), // ProjDecalResolve_Scalarized
 ];
+
+/// The largest render size seen so far, each side on its own (`width << 32
+/// | height`): the title's presented picture and every size the upscaler
+/// path was asked for, input and output ([`note_render_size`]). Only grows,
+/// so a size the title left still bounds; 0 before the first.
+static LARGEST_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Notes a size the title renders or presents at, for [`split_parts`]. One
+/// load when it is not larger than what was seen.
+pub(crate) fn note_render_size(width: u32, height: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let grow = |v: u64| {
+        let (w, h) = ((v >> 32) as u32, v as u32);
+        (width > w || height > h).then(|| u64::from(width.max(w)) << 32 | u64::from(height.max(h)))
+    };
+    if grow(LARGEST_SIZE.load(Relaxed)).is_some() {
+        let _ = LARGEST_SIZE.fetch_update(Relaxed, Relaxed, grow);
+    }
+}
+
+/// The largest render size seen ([`LARGEST_SIZE`]) as width and height, and
+/// whether [`split_parts`] cuts by it, for the diagnostics report of a
+/// record that asked more than its parts run.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn split_bound() -> (bool, u32, u32) {
+    let v = LARGEST_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+    (smart_split(), (v >> 32) as u32, v as u32)
+}
+
+/// The parts of [`PART`] groups a record of `kind` can need at a render size
+/// of `width` x `height`, from 1 to [`SPLIT`]; [`SPLIT`] when the size is
+/// not known.
+fn parts_for(kind: OverKind, width: u32, height: u32) -> u32 {
+    if width == 0 || height == 0 {
+        return SPLIT;
+    }
+    let tiles = |side: u32| u64::from(width.div_ceil(side)) * u64::from(height.div_ceil(side));
+    let most = match kind {
+        OverKind::ByContent => return SPLIT,
+        OverKind::Tile8x8 => tiles(8),
+        OverKind::Tile16x16x4 => tiles(16) * 4,
+        OverKind::Tile16x16x8 => tiles(16) * 8,
+    };
+    most.div_ceil(u64::from(PART)).clamp(1, u64::from(SPLIT)) as u32
+}
+
+/// `VICTORYX_SMART_SPLIT=1` (default off): an [`OVER`] program's dispatch is
+/// cut into only as many parts as its record can need at the largest render
+/// size seen, and not clamped at all when one is enough. Off, every one is
+/// clamped into [`SPLIT`] parts. Exact while the bound holds (the parts left
+/// out would be empty); a pass at a size larger than any noted, which
+/// nothing read shows, would ask more than the host runs, so it waits for
+/// a capture compare. Mainly for cards that cannot run a large dispatch in
+/// x at once (`crate::byteviews::skip_indirect_split`). After
+/// larp-more-better/larp-more-better 2f3d9c9 (GPL-3.0-or-later).
+fn smart_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on("VICTORYX_SMART_SPLIT");
+        if on {
+            tracing::info!("indirect: split dispatches cut to the parts the largest render size needs (VICTORYX_SMART_SPLIT=1)");
+        }
+        on
+    })
+}
+
+/// How many parts an indirect dispatch of [`OVER`] program `hash` is
+/// executed in: [`SPLIT`], or with [`smart_split`] as many as the largest
+/// render size seen needs; `None` when one is enough, so the record is
+/// executed as made, with no clamp.
+pub(crate) fn split_parts(hash: &str) -> Option<u32> {
+    let Ok(i) = OVER.binary_search_by(|(h, _)| (*h).cmp(hash)) else {
+        return Some(SPLIT);
+    };
+    if !smart_split() {
+        return Some(SPLIT);
+    }
+    let v = LARGEST_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+    parts_needed(OVER[i].1, ((v >> 32) as u32, v as u32))
+}
+
+/// [`split_parts`] for a known kind and size.
+fn parts_needed(kind: OverKind, (width, height): (u32, u32)) -> Option<u32> {
+    let n = parts_for(kind, width, height);
+    (n > 1).then_some(n)
+}
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
 /// order.
@@ -635,25 +749,34 @@ const BOUNDED: &[(&str, Bound)] = &[
 /// Whether an indirect dispatch of program `hash` is executed as the title
 /// made it, and why: every program but those of [`OVER`].
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search(&hash).is_ok() {
+    if OVER.binary_search_by(|(h, _)| (*h).cmp(hash)).is_ok() {
         return None;
     }
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
-/// program [`bounded`] exempts, one group of the clamp's pipeline that reads
-/// the record and notes in the list's budget words whether a dimension
-/// passes [`PART`] (word 7) and the largest x (word 8). It writes no record
+/// program [`bounded`] exempts, or of an [`OVER`] program executed in
+/// `parts` parts ([`split_parts`]: 1 when left whole), one group of the
+/// clamp's pipeline that reads the record and notes in the list's budget
+/// words whether it asks more than the host runs of it (word 7: a dimension
+/// past [`PART`], or x past `parts` times [`PART`]) and the largest x
+/// (word 8). The parts `VICTORYX_SMART_SPLIT` leaves out are still written
+/// by the clamp but never executed, so a record past them would lose its
+/// last groups without a sign; this check is what shows an underestimated
+/// render-size bound there. It writes no record
 /// and charges no budget: no barrier after it. The title's barrier that
 /// orders the clamp's read of a record (`crate::barriers` `Read::widen`)
 /// orders it. Replaces the list's compute root signature and pipeline
 /// (callers bind theirs after). False, with nothing recorded, if the
 /// record or the clamp is not there.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
+pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), parts: u32, tag: u32) -> bool {
     let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
+    // As in `clamp_into_at`: the check reads the record now, so behind the
+    // title's queued barriers.
+    list.flush_pending_barriers();
     // SAFETY: a live D3D12 buffer resource.
     let base = unsafe { src.GetGPUVirtualAddress() };
     let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
@@ -663,8 +786,9 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     if !src_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
         return false;
     }
-    list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
-    let constants = [2u32, 12, 1, args_offset, CHECK, tag];
+    list.note_op(|| format!("check (ours, the group counts of a record executed in {parts} part(s) against its bound)"));
+    // In the check, `records` carries the parts the record is executed in.
+    let constants = [2u32, 12, parts.clamp(1, SPLIT), args_offset, CHECK, tag];
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
@@ -680,6 +804,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         l.SetComputeRootUnorderedAccessView(3, budget);
         l.Dispatch(1, 1, 1);
     }
+    list.budget_charged();
     true
 }
 
@@ -707,8 +832,15 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
+    // The title's coalesced barriers (`HostList::flush_pending_barriers`)
+    // can be the ones that order the GPU writes of the record or count the
+    // clamp reads; left queued, they would land after the clamp. Ported
+    // from skuza-oss/vodka 0ed001f (GPL-3.0-or-later), after
+    // recompdev/tequila d1ddaed7.
+    list.flush_pending_barriers();
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
+        list.budget_charged();
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
     }
     recorded
@@ -1163,6 +1295,104 @@ mod clamp_shader_tests {
         }
     }
 
+    /// The check mode (bit 3, `record_check`) against the parts a record is
+    /// executed in: a final gather's 115,200 groups at 1440p pass one part
+    /// but not two; 200,000 pass neither two nor, with y above 1, four.
+    /// The case that matters is a record `VICTORYX_SMART_SPLIT` trims to
+    /// fewer parts than it asks: it must count in word 7.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn check_mode_counts_records_past_their_parts_on_hardware() {
+        use super::record_passes;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device");
+        let clamp = make_for(&device).expect("compile clamp pipeline");
+        let make_shared = |bytes: u64| -> (ID3D12Resource, *mut u32) {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut buf: Option<ID3D12Resource> = None;
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of a CPU-accessible UAV buffer.
+            unsafe {
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buf)
+                    .expect("CreateCommittedResource failed");
+                let b = buf.unwrap();
+                b.Map(0, None, Some(&mut ptr)).expect("Map failed");
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0, bytes as usize);
+                (b, ptr.cast::<u32>())
+            }
+        };
+        // (x, y, z, parts) and whether word 7 counts it.
+        let cases: [((u32, u32, u32, u32), u32); 6] = [
+            ((115_200, 1, 1, 1), 1),
+            ((115_200, 1, 1, 2), 0),
+            ((57_600, 1, 1, 1), 0),
+            ((200_000, 1, 1, 2), 1),
+            ((200_000, 2, 1, 4), 1),
+            ((65_535, 70_000, 1, 4), 1),
+        ];
+        let (src, src_p) = make_shared(256);
+        let budgets: Vec<(ID3D12Resource, *mut u32)> = cases.iter().map(|_| make_shared(256)).collect();
+        // SAFETY: 6 records of 3 dwords in a 256-byte mapped buffer.
+        unsafe {
+            for (i, ((x, y, z, _), _)) in cases.iter().enumerate() {
+                *src_p.add(i * 3) = *x;
+                *src_p.add(i * 3 + 1) = *y;
+                *src_p.add(i * 3 + 2) = *z;
+            }
+        }
+        // SAFETY: plain D3D12 command queue/list execution and fence sync.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("CreateCommandQueue");
+            let alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("CreateCommandAllocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("CreateCommandList");
+            let src_gpu = src.GetGPUVirtualAddress();
+            for (i, ((_, _, _, parts), _)) in cases.iter().enumerate() {
+                let budget = budgets[i].0.GetGPUVirtualAddress();
+                // The check's constants as `record_check` sets them (bit 3 is 8).
+                let constants = [2u32, 12, *parts, (i * 12) as u32, 8, 0xabc0 + i as u32];
+                record_passes(&clamp, &list, budget, &[(src_gpu, src_gpu, budget, constants, 1)]);
+            }
+            list.Close().expect("Close");
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            let event = CreateEventW(None, false, false, None).expect("CreateEventW");
+            queue.Signal(&fence, 1).expect("Signal");
+            fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
+            WaitForSingleObject(event, INFINITE);
+            let _ = CloseHandle(event);
+            for (i, (((x, ..), over), (_, p))) in cases.iter().zip(&budgets).enumerate() {
+                assert_eq!(*p.add(7), *over, "case {i}: word 7");
+                assert_eq!(*p.add(8), *x, "case {i}: word 8, the largest x");
+                assert_eq!(*p.add(9), if *over == 1 { 0xabc0 + i as u32 } else { 0 }, "case {i}: word 9, the tag");
+                assert_eq!(*p.add(0), 0, "case {i}: the check charges no budget");
+            }
+        }
+    }
+
     #[test]
     fn split_4_parts_covers_native_4k_final_gather() {
         use super::{PART, PART_BYTES, SOURCE, SPLIT};
@@ -1184,5 +1414,84 @@ mod clamp_shader_tests {
         assert_eq!(split_parts(115_200), [65_535, 49_665, 0, 0]);
         assert_eq!(split_parts(native_4k_groups), [65_535, 65_535, 65_535, 62_595]);
         assert_eq!(split_parts(max_groups), [65_535, 65_535, 65_535, 65_535]);
+    }
+
+    /// `bounded` and the bound table search by halves: both lists must stay
+    /// in order, and no program may be in both.
+    #[test]
+    fn split_and_bound_lists_are_sorted_and_disjoint() {
+        use super::{BOUNDED, OVER};
+        assert!(OVER.windows(2).all(|w| w[0].0 < w[1].0), "OVER out of order");
+        assert!(BOUNDED.windows(2).all(|w| w[0].0 < w[1].0), "BOUNDED out of order");
+        for (hash, _) in OVER {
+            assert!(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).is_err(), "{hash} in both");
+        }
+    }
+
+    /// The trail map asks 65,536 groups in x at every size, one more than
+    /// the host runs at once; the two in-scattering passes pass the limit
+    /// at high render sizes. All three run in parts. After skuza-oss/vodka
+    /// 9eaebdc (GPL-3.0-or-later).
+    #[test]
+    fn trail_and_in_scattering_passes_run_in_parts() {
+        use super::{OVER, bounded};
+        for hash in ["0f303afc7d91c03a", "1a90e86251be0059", "731a39171b568298"] {
+            assert!(OVER.binary_search_by(|(h, _)| (*h).cmp(hash)).is_ok(), "{hash}");
+            assert_eq!(bounded(hash), None, "{hash}");
+        }
+        // The trail map's whole dispatch fits the parts: one full, one group.
+        assert!(65_536 <= super::SPLIT * super::PART);
+    }
+
+    /// `VICTORYX_SMART_SPLIT`: the parts a record can need at a size, from
+    /// the kinds' arithmetic.
+    #[test]
+    fn smart_split_parts_follow_the_render_size() {
+        use super::{OverKind, SPLIT, parts_for, parts_needed};
+        // 2560x1440: 57,600 groups of 8x8 and of 16x16x4 (one part, no
+        // clamp), 115,200 of the final gather (two).
+        assert_eq!(parts_needed(OverKind::Tile8x8, (2560, 1440)), None);
+        assert_eq!(parts_needed(OverKind::Tile16x16x4, (2560, 1440)), None);
+        assert_eq!(parts_needed(OverKind::Tile16x16x8, (2560, 1440)), Some(2));
+        // 3840x2160: 129,600 and 259,200 groups.
+        assert_eq!(parts_for(OverKind::Tile8x8, 3840, 2160), 2);
+        assert_eq!(parts_for(OverKind::Tile16x16x4, 3840, 2160), 2);
+        assert_eq!(parts_for(OverKind::Tile16x16x8, 3840, 2160), 4);
+        // 1920x1080: the final gather's 65,280 fit one part.
+        assert_eq!(parts_needed(OverKind::Tile16x16x8, (1920, 1080)), None);
+        // An unknown size, a pass by content, or one past every part keeps
+        // every part.
+        assert_eq!(parts_needed(OverKind::Tile8x8, (0, 0)), Some(SPLIT));
+        assert_eq!(parts_needed(OverKind::ByContent, (640, 360)), Some(SPLIT));
+        assert_eq!(parts_for(OverKind::Tile16x16x8, 8192, 8192), SPLIT);
+    }
+
+    /// The largest size grows each side on its own and never shrinks.
+    #[test]
+    fn largest_render_size_only_grows_per_side() {
+        use super::{LARGEST_SIZE, note_render_size};
+        use std::sync::atomic::Ordering::Relaxed;
+        let side = || {
+            let v = LARGEST_SIZE.load(Relaxed);
+            ((v >> 32) as u32, v as u32)
+        };
+        // Sizes past any other test's, so a test that runs alongside sees
+        // nothing smaller.
+        note_render_size(20_000, 10_000);
+        note_render_size(10_000, 30_000);
+        assert_eq!(side(), (20_000, 30_000));
+        note_render_size(640, 360);
+        assert_eq!(side(), (20_000, 30_000));
+    }
+
+    /// An [`OVER`] program keeps every part unless the switch is on; any
+    /// other program is not asked about.
+    #[test]
+    fn split_parts_defaults_to_every_part() {
+        use super::{SPLIT, split_parts};
+        if !vx_core::switch::on("VICTORYX_SMART_SPLIT") {
+            assert_eq!(split_parts("2dc364df5d3278b8"), Some(SPLIT));
+        }
+        assert_eq!(split_parts("0000000000000000"), Some(SPLIT));
     }
 }

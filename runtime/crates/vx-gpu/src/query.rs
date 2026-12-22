@@ -234,6 +234,83 @@ struct Chunk {
 // read once the list has run.
 unsafe impl Send for Chunk {}
 
+/// The most chunks [`CHUNK_POOL`] keeps idle; more given back are freed.
+const MAX_POOLED_CHUNKS: usize = 32;
+
+/// Chunks made ahead, at the first a list asks for.
+const PREWARM_CHUNKS: usize = 8;
+
+/// Chunks no list holds (`VICTORYX_QUERY_CHUNK_POOL`, on by default): a
+/// host list gives its chunks back at its reset, once its last submission
+/// has finished and landed (the landing's `Written::Add` steps, which read
+/// the chunks' mappings, are done by then), and a list that needs one takes
+/// it from here before one is made. Without it a list keeps its chunks over
+/// resets, and the lists of ours that the deferred recordings come and go
+/// on (`crate::list::thin`) made about 40 a second in play. Ported from
+/// skuza-oss/vodka (GPL-3.0-or-later) `ChunkPool`.
+static CHUNK_POOL: ChunkPool<Chunk> = ChunkPool::new();
+
+struct ChunkPool<T> {
+    idle: std::sync::Mutex<Vec<T>>,
+}
+
+impl<T> ChunkPool<T> {
+    const fn new() -> Self {
+        Self { idle: std::sync::Mutex::new(Vec::new()) }
+    }
+
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<T>> {
+        self.idle.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// An idle chunk, else one `make` makes (outside the pool's lock: a
+    /// driver allocation never holds up another list's reset).
+    fn acquire(&self, make: impl FnOnce() -> Option<T>) -> Option<T> {
+        let idle = self.idle().pop();
+        idle.or_else(make)
+    }
+
+    /// `chunks` go back, as many as the pool keeps; the rest are freed
+    /// outside its lock. `chunks` is left empty.
+    fn release(&self, chunks: &mut Vec<T>) {
+        if chunks.is_empty() {
+            return;
+        }
+        {
+            let mut idle = self.idle();
+            let keep = chunks.len().min(MAX_POOLED_CHUNKS.saturating_sub(idle.len()));
+            idle.extend(chunks.drain(chunks.len() - keep..));
+        }
+        chunks.clear();
+    }
+
+    /// Fills the pool up to `count` (at most [`MAX_POOLED_CHUNKS`]), each
+    /// made outside its lock; stops at the first `make` that fails.
+    fn prewarm(&self, count: usize, mut make: impl FnMut() -> Option<T>) {
+        let target = count.min(MAX_POOLED_CHUNKS);
+        let present = self.idle().len();
+        for _ in present..target {
+            let Some(chunk) = make() else { break };
+            let mut idle = self.idle();
+            if idle.len() >= target {
+                break;
+            }
+            idle.push(chunk);
+        }
+    }
+}
+
+/// A chunk for a list: from [`CHUNK_POOL`] (filled ahead at the first ask)
+/// with the pool on, else a new one.
+fn take_chunk() -> Option<Chunk> {
+    if !crate::submitcpu::query_chunk_pool() {
+        return chunk();
+    }
+    static PREWARMED: std::sync::Once = std::sync::Once::new();
+    PREWARMED.call_once(|| CHUNK_POOL.prewarm(PREWARM_CHUNKS, chunk));
+    CHUNK_POOL.acquire(chunk)
+}
+
 /// A title query open on a host list.
 pub(crate) struct Open {
     answers: Arc<Answers>,
@@ -303,7 +380,7 @@ impl Queries {
         }
         let slot = self.used;
         if (slot / CHUNK) as usize >= self.chunks.len() {
-            match chunk() {
+            match take_chunk() {
                 Some(c) => self.chunks.push(c),
                 None => {
                     for q in &mut self.open {
@@ -404,6 +481,7 @@ fn chunk() -> Option<Chunk> {
         return None;
     }
     count(C_CHUNKS, 1);
+    CHUNKS_MADE.fetch_add(1, Ordering::Relaxed);
     crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &readback, back.as_ref()?);
     crate::host::name(back.as_ref()?, || "host occlusion query results".into());
     Some(Chunk { heap: heap?, back: back?, data: data.cast() })
@@ -592,13 +670,19 @@ pub(crate) fn close(list: &crate::host::HostList) {
     }
 }
 
-/// `list` is reset: its slots are free, the answers it held let go.
+/// `list` is reset: its slots are free, the answers it held let go, and
+/// with `VICTORYX_QUERY_CHUNK_POOL` on its chunks go to [`CHUNK_POOL`]
+/// (only after its last submission finished and landed: the landing's
+/// steps read the chunks' mappings; a list dropped unreset frees its own).
 pub(crate) fn reset(list: &crate::host::HostList) {
     let mut q = list.queries().state();
     q.used = 0;
     q.segment = None;
     q.open.clear();
     q.held.clear();
+    if crate::submitcpu::query_chunk_pool() {
+        CHUNK_POOL.release(&mut q.chunks);
+    }
     list.queries().open.store(false, Ordering::Relaxed);
 }
 
@@ -730,6 +814,79 @@ pub(crate) fn report(frames: f64) {
 }
 
 #[cfg(test)]
+mod pool_tests {
+    use super::{ChunkPool, MAX_POOLED_CHUNKS};
+    use std::sync::Arc;
+
+    /// A chunk given back is taken again before one is made, and the
+    /// making runs outside the pool's lock.
+    #[test]
+    fn chunks_given_back_are_taken_again_and_made_unlocked() {
+        let pool = ChunkPool::new();
+        let made = pool.acquire(|| {
+            assert!(pool.idle.try_lock().is_ok(), "made under the pool's lock");
+            Some(7)
+        });
+        let mut chunks = vec![made.unwrap()];
+        assert_eq!(pool.acquire(|| None), None, "nothing idle, nothing made");
+        pool.release(&mut chunks);
+        assert!(chunks.is_empty());
+        assert_eq!(pool.acquire(|| panic!("an idle chunk was there")), Some(7));
+    }
+
+    /// Prewarming and giving back keep at most the pool's bound idle.
+    #[test]
+    fn prewarm_and_release_keep_at_most_the_bound() {
+        let pool = ChunkPool::new();
+        let mut made = 0;
+        pool.prewarm(usize::MAX, || {
+            assert!(pool.idle.try_lock().is_ok());
+            made += 1;
+            Some(made)
+        });
+        assert_eq!(made, MAX_POOLED_CHUNKS);
+        pool.prewarm(8, || panic!("already warm"));
+        let mut burst = vec![pool.acquire(|| None).unwrap(), 0, 0];
+        pool.release(&mut burst);
+        assert!(burst.is_empty());
+        assert_eq!(pool.idle().len(), MAX_POOLED_CHUNKS);
+    }
+
+    /// A failed prewarm can be tried again; chunks past the bound are
+    /// freed outside the pool's lock.
+    #[test]
+    fn a_failed_prewarm_retries_and_the_excess_is_freed_unlocked() {
+        struct CheckDrop(std::sync::Weak<ChunkPool<CheckDrop>>);
+        impl Drop for CheckDrop {
+            fn drop(&mut self) {
+                if let Some(pool) = self.0.upgrade() {
+                    assert!(pool.idle.try_lock().is_ok(), "freed under the pool's lock");
+                }
+            }
+        }
+        let pool = Arc::new(ChunkPool::new());
+        pool.prewarm(8, || None);
+        assert!(pool.idle().is_empty());
+        pool.prewarm(MAX_POOLED_CHUNKS, || Some(CheckDrop(Arc::downgrade(&pool))));
+        pool.release(&mut vec![CheckDrop(Arc::downgrade(&pool))]);
+        assert_eq!(pool.idle().len(), MAX_POOLED_CHUNKS);
+    }
+
+    /// A list with no chunks gives nothing back, and chunks of a list
+    /// dropped unreset are freed, not pooled.
+    #[test]
+    fn nothing_given_back_by_an_empty_or_unreset_list() {
+        let pool = ChunkPool::new();
+        let chunk = Arc::new(());
+        let unreset = vec![pool.acquire(|| Some(chunk.clone())).unwrap()];
+        drop(unreset);
+        assert_eq!(Arc::strong_count(&chunk), 1);
+        pool.release(&mut Vec::new());
+        assert!(pool.idle().is_empty());
+    }
+}
+
+#[cfg(test)]
 mod close_tests {
     use super::drain_open;
 
@@ -747,5 +904,33 @@ mod close_tests {
         assert!(open.is_empty());
         assert_eq!(open.as_ptr(), allocation);
         assert_eq!(open.capacity(), capacity);
+    }
+}
+
+// batch B4
+/// Host query chunks (a query heap and its readback buffer) made since the
+/// last frame line, in every build: a list keeps its chunks over resets, so
+/// after warm-up none should be made; a chunk made in play (an area change)
+/// is a creation on a recording thread, and the count says whether a shared,
+/// pre-made pool (as skuza-oss/vodka's `ChunkPool`) would be worth it.
+static CHUNKS_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// The frame line's words on [`CHUNKS_MADE`] (taken), `None` when none was
+/// made: the line is only there when there is something to say.
+pub(crate) fn chunks_line() -> Option<String> {
+    chunks_text(CHUNKS_MADE.swap(0, Ordering::Relaxed))
+}
+
+fn chunks_text(made: u64) -> Option<String> {
+    (made > 0).then(|| format!("  occlusion query chunks made since the last line: {made} (a query heap and a readback buffer each)"))
+}
+
+#[cfg(test)]
+mod chunks_tests {
+    /// Nothing made: no line; else the count.
+    #[test]
+    fn the_chunks_line_shows_only_when_chunks_were_made() {
+        assert_eq!(super::chunks_text(0), None);
+        assert!(super::chunks_text(3).is_some_and(|line| line.contains("made since the last line: 3 ")));
     }
 }

@@ -224,6 +224,10 @@ pub fn run(
     vx_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     vx_hle::modules::d3d12x::stacks_at_stall(vx_loader::dump_stacks);
+    // Where the title's threads are once a stall passes 5 s.
+    vx_hle::modules::d3d12x::title_samples_at_stall(vx_loader::sample_title_threads);
+    // Where the processor's time goes (`VICTORYX_CPU_SAMPLES`).
+    vx_loader::sample_cpu();
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
@@ -268,6 +272,19 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // batch B3: the title's crash guards; each compares the bytes it changes and refuses another build.
+    crate::record_room::install(&hash, image.base());
+    crate::poolfull::install(&hash, image.base());
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { vx_hle::crashguard::install(&hash, image.base()) };
+    // SAFETY: as above.
+    unsafe { vx_hle::crashguard::install_sr_destroy(&hash, image.base()) };
+    crate::jobpool::install(&hash, image.base());
+    // SAFETY: the mapped title image of that size; no title thread runs yet.
+    unsafe { vx_hle::recguard::install(&hash, image.base(), image.info().size_of_image as usize) };
+    crate::constheap::install(&hash, image.base());
+    crate::vehpool::install(&hash, image.base(), image.info().size_of_image as usize);
+    crate::spinfix::install(&hash, image.base());
     // Direct 1:1 mouse camera (`VICTORYX_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vx_hle::mousehook::install(image.base()) };
@@ -278,6 +295,20 @@ pub fn run(
     // (`VICTORYX_JOIN_WAKE`, auto-on at 12+ logical threads; 0 disables).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vx_hle::joinwake::install(&hash, image.base()) };
+    // The title's thread priorities retuned (`VICTORYX_TITLE_PRIO=lmb`, off by
+    // default), on the known build only.
+    vx_hle::modules::placement::title_prio::install(&hash, image.base());
+    // The render thread's fence poll asleep on the fence instead of spinning
+    // `Sleep(0)` (`VICTORYX_FENCE_POLL_SLEEP=1`, off by default); every byte is
+    // compared first.
+    if vx_gpu::fence::poll_sleep() {
+        let size = image.info().size_of_image as usize;
+        // Its sleeps on the fence are counted where its `Sleep(0)` is
+        // (`VICTORYX_CARD_TIMES`), so the time at the fence compares.
+        vx_gpu::fence::set_poll_place(vx_loader::fence_poll::SLEEP_PLACE);
+        // SAFETY: the mapped title image; no title thread runs yet.
+        unsafe { vx_loader::fence_poll::install(image.base(), size, vx_gpu::fence::wait_polled) };
+    }
     // Opt-in user-space SysDependency WaitOnAddress futex (`VICTORYX_JOB_FUTEX=1`),
     // installed after `joinwake` so both compose cleanly.
     crate::hooks::job_futex(&hash, image.base());

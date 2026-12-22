@@ -6,21 +6,28 @@
 mod advisor;
 mod agility;
 mod census;
+mod constheap;
 mod copyback;
 mod heap_events;
 mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod jobpool;
 mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod pipe_relay;
+mod poolfull;
+mod record_room;
 mod run;
 mod shader;
+mod spinfix;
 mod subrender;
 mod translate;
+mod vehpool;
 mod zeroing;
 mod ziplogs;
 
@@ -166,6 +173,13 @@ enum Command {
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
+        /// Also count (`--counts`), per program hash, what later translator changes could act on: lane
+        /// reads at a computed lane of the reader's own quad, pixel programs whose only
+        /// discard is the watchdog's, user-data dwords declared but not read, and the wave
+        /// votes and nested selects `VICTORYX_EXEC_CLEANUP` would fold. What is emitted
+        /// does not change.
+        #[arg(long)]
+        counts: bool,
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
@@ -257,6 +271,10 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    // Before anything prints: output survives a launcher that has gone
+    // (`VICTORYX_PIPE_RELAY`, `pipe_relay.rs`). Kept to the end of `main`.
+    #[cfg(windows)]
+    let _pipes = pipe_relay::install();
     #[cfg(windows)]
     tune_allocator();
     agility::choose();
@@ -265,7 +283,16 @@ fn main() -> Result<()> {
     vx_hle::hostheap::set_check(in_our_heap);
     vx_tracy::thread_name("vx-main");
     vx_tracy::wait_for_profiler();
-    let cli = Cli::parse();
+    // For `--version`, `--help` and a wrong argument clap prints and ends the
+    // process itself: the relay ends first, so its line reaches the pipe.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            #[cfg(windows)]
+            drop(_pipes);
+            e.exit()
+        }
+    };
     vx_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -289,6 +316,7 @@ fn main() -> Result<()> {
             validate,
             pipelines,
             list,
+            counts,
             jobs,
         } => {
             // `VICTORYX_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
@@ -296,7 +324,7 @@ fn main() -> Result<()> {
             if let Some(n) = view_limit_from_env(std::env::var("VICTORYX_VIEW_LIMIT").ok().as_deref()) {
                 vx_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+            translate::run(paths, validate, pipelines, list, counts, jobs.map(std::num::NonZeroUsize::get))
         }
         Command::Run {
             exe,

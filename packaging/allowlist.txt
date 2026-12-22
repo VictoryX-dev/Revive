@@ -23,6 +23,9 @@ THIRD_PARTY_NOTICES.md
 # .interface, and promoted binding (.cbvs/.srvs/.tsrvs/.tuavs) declarations, in both
 # descriptor-heap layouts; nvidia-od\ holds the variants for NVIDIA cards.
 re:shader-replace/(nvidia-od/)?(heap-2097152/)?[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)
+# The kind of build they were compiled for (diagnostics or release: whether their ray-tracing
+# counters are in), written by runtime/apps/victory/build.rs and checked by scripts/package.ps1.
+shader-replace/rt-counts.txt
 
 # Microsoft Visual C++ runtime (with -WithMsvcRuntime): Visual Studio's redistributable DLLs, unchanged.
 msvcp140.dll

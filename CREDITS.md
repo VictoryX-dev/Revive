@@ -124,6 +124,305 @@ which licence. Nothing listed here is presented as ReVIve's own.
     (`retype_float_phis`; a join that takes a signalling-NaN constant or is read as an
     integer stays `i32`).
 
+## Fixes from jaxe
+
+- **Project:** jaxe, a fork of this runtime, https://git.gtahub.st/MrEikka/jaxe, by
+  **MrEikka**; commit 22318a8.
+- **Licence:** GPL-3.0-or-later.
+- **What was taken** (each port says so in a comment):
+  - "All remaining" mips or slices after a non-zero start clamped to the texture in depth
+    twin copies (735b23a), and the same clamp in our layout tracking.
+  - The vertex range check of CPU-expanded rectangle lists summed in 64 bits (82b5623).
+  - An unordered access barrier on a depth texture holds its colour twin until the list is
+    reset (c3a9cd2).
+  - 16-bit rectangle corners rounded to nearest even, NaN kept (735b23a).
+  - In the loader, address space held next to the game image for our hook pages (c3a9cd2).
+  - Copies of title memory reserved in card memory in one atomic step, and the share of the
+    budget they may fill as a switch (`VICTORYX_PLACE_LIMIT`).
+  - Copies placed by the use before a mid-game frame reset for 20 s after it
+    (`VICTORYX_PLACE_AT_RESET`).
+  - Mesh shaders of console 32-lane waves declaring `WaveSize(32)` on RDNA 4
+    (`VICTORYX_MESH_WAVE32`).
+  - The pause between title wait polls held as low as jaxe's flat 1 µs cadence, as a switch
+    (`VICTORYX_WAIT_POLL_MAX_US`).
+  - A DirectStorage submit waking only as many file workers as it brought reads (0d0dc76),
+    as a switch (`VICTORYX_DSTORAGE_TARGETED_WAKE`).
+  - Texture upload arenas made by one thread while the others wait, and the next made ahead in
+    the background, as a switch (`VICTORYX_UPLOAD_ARENA_AHEAD`); jaxe took this from iPixzl's
+    VODKA 0.6.1 streaming work (iPixzl/larp, GPL-3.0-or-later).
+  - The priority of a pipeline worker a draw waits on, as a switch (`VICTORYX_WAIT_BOOST`);
+    jaxe's take on victory-bogdy V2.4's boost of the threads the title waits for.
+  - Windows' dynamic priority boost kept though the title turns it off (c3a9cd2), as a switch
+    (`VICTORYX_PRIORITY_BOOST=keep`, now the default).
+
+## Fixes from VODKA
+
+- **Project:** VODKA, a larp fork, https://github.com/skuza-oss/vodka, by **skuza-oss**;
+  commit da4549a.
+- **Licence:** GPL-3.0-or-later.
+- **What was taken** (each port says so in a comment):
+  - 1024 stripes for the layer's descriptor record writes instead of 64, with the record's
+    block mixed into the stripe (bc10254, which uses 4096).
+  - A reader of a descriptor record parked until the writer wakes it, instead of sleeping
+    1 ms, as a switch (`VICTORYX_DESCRIPTOR_PARK`) (bc10254).
+  - Plain DirectStorage file reads into a mip handle's transient buffer read straight there,
+    not beside it and copied (7971c01).
+  - Level 0 of a CPU-readable streamed texture detiled once per slice, for the title's CPU
+    image and the upload alike (3377e4e); VODKA adapted it from EmanuelErnesto's
+    larp-more-better/larp-more-better#219 (9e8c02b, GPL-3.0-or-later).
+  - The lighting split's Part C waits until Part A has passed marker 0x46 unless told
+    otherwise, and a request for no wait turns the 3-way and 4-way splits off (6fe66ca,
+    VODKA's port of #2784, co-authored by lixonik).
+  - The split lighting's Part A2 resuming with Part A1's own `dil` predicate, a worker starting
+    the producer part before a part that waits for it, and a part's wait left out of its
+    scheduling weight (6fe66ca, VODKA's port of #2784, co-authored by lixonik; f202b48), as
+    `VICTORYX_SPLIT_FIXES`.
+  - The phase 11 split's Part A ending its render targets and running the title's cleanup
+    call, and Part B repeating the scene colour UAV request (6fe66ca, VODKA's port of #2784,
+    co-authored by lixonik; f202b48, where VODKA credits the latter to iPixzl's #3186), under
+    the same switch.
+  - Each split lighting part's own copy of the phase's viewport (f202b48; VODKA credits it to
+    uttogg's #3051), under the same switch.
+  - The mirror temporal filter weights Part A/A2 uploads, carried to Part B's context where the
+    mirror is resolved (7fc1ea0, VODKA's port of skuza-oss/vodka#3543 by CHampppppppp), under
+    the same switch.
+  - The recording threads' fast pop kept off by default: its segment stamp that wraps instead
+    of switching the bound off, no bound while a split producer must go first, and no wave
+    reorder without hoist room (f202b48, e3ff0e0), for `VICTORYX_SUBRENDER_FAST_POP=1`.
+  - Translated ray queries read a committed hit's triangle and instance getters only behind
+    the committed-triangle test, as a switch (`VICTORYX_RQ_GUARD`, on) (6a18028).
+  - The same guard in 13 replacement shaders that read those getters in every traced lane
+    (d6710c4).
+  - Branches on plain conditions in every program on AMD cards, not only the shadow
+    classifier, with the walk over negations capped and run once more after the late merges,
+    as a switch (`VICTORYX_AMD_PLAIN_BRANCHES`, `all`) (6c80430, b58628c; silverspell03's
+    #3969).
+  - The ray-tracing counters (u252) of 6 replacement shaders compiled in only for the
+    diagnostics build (d582f18).
+  - Wave votes the branch into their block already answers, and selects nested on their own
+    condition, folded in compute programs, as a switch (`VICTORYX_EXEC_CLEANUP`, on)
+    (`fold_exec_masks`, 60e4ffd).
+  - GPU-detile scratch arenas: a mip goes into the fullest arena it fits in, not the first
+    (25f7ef9).
+  - Neighbouring tile mappings of a reserved buffer sent to `UpdateTileMappings` as one region
+    (468eb24), with a switch to send one a chunk (`VICTORYX_SPARSE_COALESCE=0`).
+  - The write-watch staleness check stops at the first stale page and builds no list, and a
+    refresh fills a list its thread keeps (ec760fe).
+  - Slots of a shared small page of the streaming allocator kept out of reuse while a storage
+    read still writes them (c21b51c), with a switch to free them at once
+    (`VICTORYX_PAGER_SLOT_REST=0`).
+  - One maker a kind for the layer's placed-buffer heaps, a retry a second after a heap refused for
+    want of memory, and an upload heap made ahead on a thread of its own as a switch
+    (`VICTORYX_HEAP_GROW_ONE`), from its `heaps.rs` (`needs_room`, growth lock, `Growth::RetryAfter`).
+  - Windows of title memory outside buffers made with no lock on their table, asks that find
+    theirs sharing it, as a switch (`VICTORYX_LOOSE_UNLOCKED_MAKE`) (0585b40).
+  - The texture readers chosen by a SplitMix64 hash of the page, so the 64 KiB-aligned textures
+    of one 16 MiB window spread over them (f95c0ab).
+  - The DirectStorage zlib cache freeing what it evicts after the shard's lock, a refused
+    output allocation failing the request after the cache gives its blocks back instead of
+    aborting, and clears of title memory no view meets returning at once (d494eb0).
+  - The mip handles a drain sends marked under one lock, batched where VODKA defers them
+    (c4a948a), with a switch to turn it off (`VICTORYX_MIPS_SENT_BATCH=0`).
+  - Mip read buffers kept by power-of-two size class for reuse, as a switch
+    (`VICTORYX_MIPS_READ_POOL`).
+  - A count per bucket of the descriptor slots the texture registry knows, so that a slot it
+    cannot know is torn down without the registry's lock (be442fa), as a switch
+    (`VICTORYX_TEXEVENTS_SHOWN_BIT`).
+  - Its idea of naming every runtime-only switch, so that a launcher setting does not throw
+    the warm pipeline manifest away (60e4ffd): our own names, with a test that keeps the
+    switches only the HLE and core crates read on the list (`vx-gpu` `pipeline/manifest.rs`).
+  - A pipeline worker passing over queued pipelines whose new shaders another worker is
+    compiling, within a lookahead, as a switch (`VICTORYX_COMPILE_DEDUP`) (e29d946).
+  - Draws of world geometry left out while their pipeline is made, as an opt-in switch that
+    lowers the picture (`VICTORYX_ASYNC_GEOMETRY`, off by default) (6ac2444).
+  - More room in the title's draw-record pool, inside the region it already commits, and
+    scratch records once it is spent instead of an access violation (15449c1), as
+    `VICTORYX_RECORD_POOL`.
+  - A first bind of a global table that waited for the writer looking at the written byte
+    again before it drains, as `VICTORYX_GLOBAL_TABLE_RECHECK`.
+  - Batch B4, GPU correctness: the title's queued barriers flushed before an indirect clamp
+    (0ed001f); the trail map and in-scattering dispatches run in parts (0f303afc7d91c03a,
+    1a90e86251be0059, 731a39171b568298); a read unlock of the title's write-combined memory
+    leaves the write locks' open counts as they are (79a6612, #5466); freed view slots retired
+    in two phases, stamped only by a submission with itself, 4 frames
+    (`VICTORYX_SLOT_TWO_PHASE`) (8df4d24, after recompdev/tequila 49973e7); both operands of a
+    legacy aliasing or UAV barrier held until the list has run (0baee1c, which took it from
+    mynzjerko's larp f93a07e9 via ByBogdy); texture barriers around a placed view's alias
+    copies (`VICTORYX_ALIAS_COPY_BARRIERS`) (613d1d9) and, as a switch, one direct copy for
+    textures alike but for formats of one copy family (`VICTORYX_ALIAS_DIRECT`) (fb9c548);
+    thin 3D layouts' mips report their own padded depth (25f7ef9); the relay stops landing
+    flights once the device is removed (d0ac26f); reads of the card-owned frame heaps before
+    the first flip take the card's copy, and a range past the address space counts as
+    touching them (60e4ffd); ray-query bindings to the build their list can see, as a switch
+    (`VICTORYX_RT_VISIBLE_READERS`) (07bf934, #3295); one global UAV barrier past 32 scoped
+    ones (da49dd6); the sun-tile guard's unpromoted bindings on every vendor
+    (`VICTORYX_SUN_TILE_GUARD`) (1280548, #2571); the constant-view counters counted only
+    when a line reads them (45c0aaf); tile unmaps behind the copy queue's uploads, as a
+    switch (`VICTORYX_UNMAP_AFTER_COPIES`) (ad61e45).
+  - A count of buffer copy changes apart from texture events, which the bind path's buffer
+    memos stand under, as a switch (`VICTORYX_BUFFER_SEQ_ISOLATE`) (8df4d24; VODKA adapted
+    it from recompdev/tequila 49973e7 and larp-more-better v0.6.1).
+  - Per-handle versions for mip handle exchanges, checked by a making under way, as a switch
+    (`VICTORYX_MIP_VERSIONS`) (bc10254).
+  - A list's promoted table view that could not be made now (a null in its place) kept out of
+    the list's slot cache and stage cache, so the next bind tries again (b3fd722); such a
+    placeholder bound again from a per-list map of its own until it is worth making again,
+    one slot a list rather than one a bind (3f1f5ef).
+  - An XAsync completion routine read, and its queue held, before the call's status is
+    published, so a waiter freeing the block cannot pull them away (79a6612).
+  - A bound on a wait for the card that never ends, said in the stall report before the
+    runtime gives up, as a switch (`VICTORYX_CARD_WAIT_BOUND_S`) (`host/cardwait.rs`).
+  - The audio DSP's convolutions on their own workers, two commands of a stream in flight,
+    as a switch (`VICTORYX_DSP_ASYNC`) (6afd6b4, with f57e5a4's priority).
+  - Game-save updates applied off the title's thread in submission order, as a switch
+    (`VICTORYX_SAVE_BACKGROUND`) (ad61e45 `xgamesave/order.rs`).
+  - Which commands of a deferred list only set state (b96831a `is_pure_state_op`), checked against
+    our translation of each, for a count of such recordings on the frame line (`list/thin.rs`).
+  - A title list's draw state and the idle host lists boxed, so a submission and the idle pool
+    hand over a pointer, and the reset of a list whose state came cleared from the pool binding
+    only its pipeline (823ce57).
+  - A tag of the hash in each place of the placed views' shape index, so a search passes over
+    other shapes without reading them, and two shapes per set in a thread's own list of
+    shape numbers (8d16ed3).
+  - The card's clock watching the fence a submission signals behind its lists instead of a
+    signal of its own per send, as a switch (`VICTORYX_CARD_CLOCK_OWN_FENCES=0`) (294efd7
+    `ClockMark`).
+  - A deferred recording of state commands only done at its close with no list of ours, as a
+    switch (`VICTORYX_THIN_EMPTY_ELIDE`), and frame generation's inputs of a recording the
+    title gave up let go when its list of ours is (b96831a).
+  - A title list's waits recorded again and its fills on the card in one list of ours ahead of
+    it, as a switch (`VICTORYX_MERGE_PRELUDES`) (94e8ede `record_prelude`, its standalone part;
+    not its appending to title lists or its barrier folding).
+  - The card's clock run only while something reads it, as a switch (`VICTORYX_CARD_CLOCK`)
+    (`card_clock_enabled`).
+  - Host occlusion query heaps and read-back buffers pooled across host lists, given back at a
+    list's reset and made ahead, as a switch (`VICTORYX_QUERY_CHUNK_POOL`) (`ChunkPool`).
+  - A submission sent whole instead of in early groups while two are still on the card, and a
+    send-as-prepared weight of 512 up to 16 frame threads, as a switch
+    (`VICTORYX_SEND_AS_PREPARED_MAX_INFLIGHT`) (`should_split`).
+  - A deferred submission's lists ahead of its first memory wait sent once translated, as a
+    switch, off (`VICTORYX_THIN_PREFIX_SEND`), with a gate of ours between it and global table
+    rewrites so that it cannot hang, and the submitting thread translating the smallest of its
+    lists while idle workers take the rest (`VICTORYX_THIN_STEAL_SMALLEST`).
+  - The prelude work of title lists not sent shared in one list of ours ahead of the next one
+    sent, and the barriers of title lists holding nothing else folded into it, as a switch
+    (`VICTORYX_FOLD_PRELUDES`) (`PreludeWork`, `queue_prelude`, `queue_barriers`,
+    `can_fold_here`, `note_barriers`, `record_batches`; its default path, nothing appended to
+    a title list), and fence group ends with no list between them sharing one value, as a
+    switch (`VICTORYX_GROUP_MARK_REUSE`) (`plan_group_actions`).
+  - A pixel program's difference of two quad reads that is a fine derivative lowered as that
+    derivative, the fine patterns only, as a switch (`VICTORYX_QUAD_DERIVS`) (250f2de,
+    `fold_quad_derivatives`).
+  - Its list of retired replacement shaders (`crates/larp-gpu/src/retired_shaders.rs`): those
+    programs run as translated even when a file of one is in `shader-replace`, as a switch
+    (`VICTORYX_RETIRED_REPLACEMENTS`, on), with the zero-GS rectangle path that needs five of
+    them following it (`VICTORYX_ZERO_GS_RECT`).
+  - Its defaults of the per-frame ray-tracing top level built for fast tracing
+    (`VICTORYX_RT_TLAS_FAST_BUILD=trace`, its `rt.rs`), of Windows' priority boost kept
+    (`VICTORYX_PRIORITY_BOOST`, also jaxe's), and of background workers not confined to a few
+    cores of a CPU whose cores are all alike (`VICTORYX_BG_TAIL_CORES=1` confines them as
+    before) (its `placement.rs`).
+  - Full pipeline preparation by default (v0.8.1, da4549a; its launcher's `prepareMode`
+    `full` with `lazyPipelines` off): every listed pipeline and every one the title creates
+    is made before the input is let go, not only those drawn in earlier runs, with lazy
+    preparation an opt-out. Its `larp-gpu` `pipeline/make.rs` `lazy_pipelines` and
+    `preload_on_creation` became `vx-gpu` `pipeline/make.rs` `hold_all_asked`, as a switch
+    on by default (`VICTORYX_HOLD_ALL_PIPELINES`, `0` to opt out), with its
+    `LARP_LAZY_PIPELINES` as `VICTORYX_LAZY_PIPELINES`.
+  - The depth-plane twin of a depth texture with a stencil plane made when a shader view of
+    the plane first asks for it, not with the texture (its lazy plane twin), as a switch on
+    by default (`VICTORYX_TWIN_TRIM`); its looser twin versioning is not ported.
+
+## Fixes from larp-more-better
+
+- **Project:** larp-more-better, a larp fork, https://github.com/larp-more-better/larp-more-better;
+  commit 2f3d9c9.
+- **Licence:** GPL-3.0-or-later.
+- **What was taken** (each port says so in a comment):
+  - The families of mask bit-walk loops its `bounded_loops` proves to end on their own
+    (lowest-bit clears, `m & (m - 1)`, constant shifts), recognised on the console's scalar
+    code so such loops get no iteration limit, as a switch (`VICTORYX_BOUNDED_LOOPS`, on).
+  - Where the vehicles' two-layer buffer pool's allocate and free lie in the title, from
+    `vehfree.rs`'s account of a title job spinning 22 s in the free-list walk: named in the
+    stall observer's title-thread samples and in crash reports (`vx-loader` `title_sample`).
+  - `WaveSize(32)` for AMD compute programs that need no particular wave size, as a switch
+    (`VICTORYX_CS_WAVE32`, off) (309fb14, its R10 `fd58300`).
+  - One thread at a time makes the host copy of a title buffer, the others waiting for it, as a
+    switch (`VICTORYX_ONE_MAKER`), from its `LARP_ONE_MAKER`.
+  - Small host copies of title buffers placed in shared CPU write-back heaps instead of a
+    committed buffer each, as a switch (`VICTORYX_MIRROR_SLABS`), from its `copyslab.rs`, with
+    ReVIve's rule that a range is never placed twice in place of its reuse of zeroed ranges.
+  - DirectStorage fills of texture memory read by the texture thread as they land, with its
+    `own_write` rule for which reader may read them, as a switch
+    (`VICTORYX_STORAGE_WRITES_AHEAD`).
+  - An element pool's take that finds it spent returning empty instead of trapping
+    (`poolfull.rs`), as `VICTORYX_POOL_EMPTY_SOFT`.
+  - A composite entity's child with a null vtable skipped instead of called (`crashguard.rs`),
+    as `VICTORYX_CHILD_GUARD`.
+  - The stochastic reflections' destroy freeing an object both tile lists name once, the
+    destroy guard alone of `rtultra.rs`, as `VICTORYX_SR_DESTROY_GUARD`.
+  - The task graph's batch-context pool made four times the title's count (`jobpool.rs`), as
+    `VICTORYX_JOBPOOL_SCALE`.
+  - A watch on the record sets' 16-bit capacity overflow, and the option to drop a set's
+    oldest records before it (`recguard.rs`), as `VICTORYX_RECSET_GUARD`.
+  - Its spin fixes for the title's recursive lock, job-queue pop and frame heaps' allocator
+    (`hooks.rs`), as `VICTORYX_TTAS_SPINFIX`.
+  - Batch B4: a split indirect dispatch run in only as many parts as the largest render size
+    seen needs, as a switch (`VICTORYX_SMART_SPLIT`), from its own split by the size of the
+    screen.
+  - Host copies of buffers made ahead of the draws that bind them, on a worker, from the
+    title's writes of buffer views, with its limits and counts (`bufahead.rs`), as a switch
+    (`VICTORYX_BUFFER_AHEAD`).
+  - A count of the title's unbuffered file opens, and its read-only ones opened buffered,
+    as a switch (`VICTORYX_FILES_BUFFERED`) (`files/opens.rs`).
+  - The join wake's spill to the linked pool and its descriptor-wait wake, and the main
+    thread's priority, as switches (`VICTORYX_JOINWAKE_SPILL`, `VICTORYX_JOINWAKE_5DF640`,
+    `VICTORYX_MAIN_PRIO`) (`joinwake.rs`).
+  - The title's own thread priorities retuned by thread entry, as a switch
+    (`VICTORYX_TITLE_PRIO`) (`placement.rs`).
+  - The card's copy of a list's indirect budget zeroed at the end of the list's run, after its
+    notes are copied out, and a recording that starts on such a copy doing no zero of its own,
+    as a switch (`VICTORYX_BUDGET_ZERO_AT_CLOSE`); with its tests, written for our lists. Our
+    zero there is a copy from zeros (its `WriteBufferImmediate` path ran ahead of the copy
+    out on an RDNA card in our test).
+
+## Pipeline workers from VIctory Bogdy
+
+- **Project:** VIctory Bogdy, a related runtime, https://github.com/ByBogdy/victory-bogdy,
+  by **ByBogdy**; release `v2.4.0`.
+- **Licence:** GPL-3.0 (version 3 only, per its NOTICE.md).
+- **What was taken:** the share of the processors that compile pipelines in play, a sixth of
+  the logical ones from 1 to 3 (`in_world_worker_cap`, there after MiniXS #501), for
+  `VICTORYX_WARM_BACKGROUND=auto` in `vx-gpu` (`pipeline/make.rs`, `play_workers_for`). The
+  number only; the code is ReVIve's.
+
+## Measurement and diagnostics from PengVIn
+
+- **Project:** PengVIn, a Linux runtime for the same game, rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b
+  (Radicle); commit bd66bed.
+- **Licence:** GPL-3.0-or-later.
+- **What was taken** (each port says so in a comment):
+  - Its benchmark summary's hitch rule, a frame time over `max(2 × median, median + 8 ms)`,
+    as the `hitches` and `worst_hitch_ms` fields of `BENCH_FRAMES` (`vx-gpu` `bench_frames`).
+  - Where the vehicle pool's per-object update and the title lock's acquire lie in the title
+    (`vehicle_pool.rs`), named in title-thread samples and crash reports.
+  - Its staging pool's memory of the most blocks in use over 300 s (7ae3cb1), for the texture
+    upload arenas (`VICTORYX_UPLOAD_HOLD_S`).
+  - Its warm-up pacing: background pipeline work stands back 750 ms after an urgent compile
+    or a frame over 1.5 times the usual plus 2 ms, as a switch for the pipelines made in play
+    (`VICTORYX_WARM_BACKOFF_MS`, `vx-gpu` `pipeline/make.rs`; 9293224).
+  - Its wait history: the worst first-draw wait of a pipeline, decayed by 1/8 a run, times
+    the runs that drew it, as the warm order of the next start, as a switch
+    (`VICTORYX_WARM_BY_WAITS`, `vx-gpu` `pipeline/waited.rs`; 9293224).
+  - The once-a-minute count of the draw-record pool's fill (`at_pool.rs`), warned from 90 %.
+  - The watch on the title's constant heap's free units (`constant_heap.rs`, its watch alone), as
+    `VICTORYX_CONSTANT_HEAP_WATCH`.
+  - The vehicle pool's per-object update under its nodes lock for its whole length
+    (`vehicle_pool.rs`, its lock alone), as `VICTORYX_VEHICLE_POOL_LOCK`.
+  - The render thread's fence poll asleep on the fence instead of spinning `Sleep(0)`: its
+    places, registers and hash, as a switch (`VICTORYX_FENCE_POLL_SLEEP`) (`fence_polls.rs`,
+    `d3d12x/fence.rs`).
+
 ## Projects larp builds on (as larp credits them)
 
 | Project | Licence | What |
@@ -141,6 +440,35 @@ which licence. Nothing listed here is presented as ReVIve's own.
 | **NVIDIA Image Scaling (NIS)** | MIT | `runtime/crates/vx-gpu/src/nis` (licence in the folder). |
 | **AMD FidelityFX SDK**, https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK | MIT (API); AMD's licence (DLLs) | The API larp calls; the signed DLLs ship only in release packages. |
 | Rust crates | see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | Dependencies of the runtime and the launcher. |
+
+## Ideas from victory-bogdy
+
+- **Project:** VIctory Bogdy, https://github.com/ByBogdy/victory-bogdy, V2.4.0,
+  GPL-3.0 (version 3 only, per its NOTICE.md).
+- **Taken:** the narrower last search of a texture heap
+  (`runtime/crates/vx-gpu/d3d12ma/D3D12MemAlloc.cpp`) and the optional priority
+  switches of the list translators (`runtime/crates/vx-gpu/src/list/thin.rs`).
+
+## Ports from VIctory Bogdy V2.7.0
+
+- **Project:** VIctory Bogdy, https://github.com/ByBogdy/victory-bogdy, by **ByBogdy**;
+  release V2.7.0 (its published source, one commit, 2318db0).
+- **Licence:** GPL-3.0-only (its `Cargo.toml` and NOTICE.md: "GPL-3.0-only as a whole"). The
+  ported code is used under version 3 of the GPL.
+- **What was taken** (each port says so in a comment):
+  - The barrier after the window visibility culling dispatch (`BOGDY_AMD_NIGHT_BARRIER`, V2.6.0)
+    as `VICTORYX_NIGHT_WINDOW_BARRIER`: `runtime/crates/vx-gpu/src/barriers.rs`
+    (`Wait::WindowVisibility`, `Wait::after_compute`) and `draw.rs` (`order_compute_output`),
+    with its tests. victory-bogdy made it after the community's PR #72 to victory-bogdy (its
+    issues #49, #50, #51, #62, #135: building windows and lights flickering at night); its
+    NOTICE.md names no author for that PR. Here on every vendor, not AMD only.
+  - The order in which kept mip textures are dropped (`BOGDY_TEX_KEEP_HOT`, V2.6.0) as
+    `VICTORYX_TEX_KEEP_HOT`, off by default: `victim`, the hot side of the keys and the marking
+    of taken-back textures in `runtime/crates/vx-gpu/src/mips.rs`, with tests adapted from its
+    own. Not taken: its steps of the VRAM guard and its byte hold (`BOGDY_TEX_KEEP_RECENT`),
+    which this runtime has no counterpart of; its 10 s recent window is used for the order only.
+  - Not taken: `BOGDY_COPY_SLAB_REUSE` (tied to an unexplained GPU hang there) and the changes
+    that alter the picture (anisotropy, night shadow levels).
 
 ## AI-assisted engineering
 

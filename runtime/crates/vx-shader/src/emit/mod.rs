@@ -115,6 +115,9 @@ mod lower;
 /// `VICTORYX_LOOP_EXIT`'s stuck flag is each invocation's own, run on the host GPU.
 #[cfg(all(test, windows))]
 mod loop_exit_tests;
+/// `VICTORYX_QUAD_DERIVS`'s derivatives: counted, and compared bit for bit on the host GPU.
+#[cfg(test)]
+mod quad_derivs_tests;
 mod made;
 mod meshexact;
 mod origins;
@@ -146,9 +149,10 @@ pub use lower::{
     coherent_views_enabled, f16_carry_free, heap_first_lane_enabled, host_amd_fast_fp,
     host_amd_rdna4, host_is_amd, host_is_rdna2, host_native_amd, host_native_f16_override,
     host_nvidia, host_point_loads, host_uses_native_f16, host_uses_wave32, limit_exit,
-    limit_exit_pixel, nvidia_turing_device, parse_amd_fast_fp_env, parse_host_native_f16_env,
-    point_loads_from, promote_bindings_enabled, rdna2_device, rdna4_device, repeated_tests_enabled,
-    resolve_amd_fast_fp, resolve_host_native_f16, resolve_host_native_f16_device,
+    limit_exit_pixel, mesh_wave32_asked, nvidia_turing_device, parse_amd_fast_fp_env,
+    parse_host_native_f16_env, point_loads_from, promote_bindings_enabled, rdna2_device,
+    rdna4_device, repeated_tests_enabled, resolve_amd_fast_fp, resolve_host_native_f16,
+    resolve_host_native_f16_device,
     resolve_host_native_f16_for, root_budget_guard, set_host_amd, set_host_amd_rdna4,
     set_host_max_wave, set_host_nvidia, set_host_point_loads, set_host_rdna2,
     set_host_uses_native_f16, skipped_scalars_enabled, with_promote_cbvs_disabled,
@@ -296,11 +300,9 @@ pub fn amd_strict_fp() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `VICTORYX_SHADER_OPT`:
-/// - unset: every pass. On AMD hosts (`amd_strict_fp()`), `FAST_MUL_LEGACY` is
-///   left out and `FAST_FP` emits NaN/Inf-safe fast-math flags (`0x19`:
-///   `UnsafeAlgebra | nsz | arcp`, without `nnan`/`ninf`); `VICTORYX_AMD_FAST_FP=1`
-///   restores full `0x1f` + `FAST_MUL_LEGACY`, and `VICTORYX_AMD_FAST_FP=0`
-///   disables `FAST_FP`.
+/// - unset: every pass. On AMD hosts `FAST_FP` and `FAST_MUL_LEGACY` are left
+///   out (exact float math) unless `VICTORYX_AMD_FAST_FP=1`, which restores full
+///   `0x1f` + `FAST_MUL_LEGACY`.
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -345,11 +347,9 @@ pub fn shader_opt() -> u32 {
             match env_override {
                 Some(true) => passes |= bitcode::opt::FAST_FP | FAST_MUL_LEGACY,
                 Some(false) => {}
-                None if lower::host_is_amd() => {
-                    // Safe AMD Fast-FP (`0x19` via `amd_strict_fp()`): keep `FAST_FP`
-                    // on and strip `FAST_MUL_LEGACY` (`VGLALALA/vodka-rdna` `72a4ee1e`).
-                    passes = (passes | bitcode::opt::FAST_FP) & !FAST_MUL_LEGACY;
-                }
+                // Unasked, no fast-math on any card ([`bitcode::opt::ALL`] has
+                // neither bit): exact float rules, as the console computes.
+                // (Before: safe fast-FP `0x19` on AMD.)
                 None => {}
             }
             passes
@@ -370,6 +370,87 @@ pub fn defer_pixel_discards() -> bool {
             )
         })
     })
+}
+
+thread_local! {
+    /// See [`with_exact_opt`]: this thread's choice over `VICTORYX_EXACT_OPT`, if any.
+    static EXACT_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORYX_EXACT_OPT`: the translator's exact rewrites of the `perf/translator-exact` work
+/// (each one gives the same bits as the translation without it for every input). On unless
+/// the switch is `0` (or `off` / `false`), which leaves every one of them out and gives the
+/// DXIL of the translator before them, byte for byte: the way to tell whether one of them is
+/// at fault, and the baseline the differential GPU test (`tests/gpu_diff.rs`) runs each
+/// rewrite against. Part of the translation: the shader cache keys on it
+/// ([`crate::SWITCHES`], and its value as this host takes it). A thread inside
+/// [`with_exact_opt`] takes that choice instead.
+pub fn exact_opt() -> bool {
+    if let Some(on) = EXACT_OPT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_exact_opt(std::env::var("VICTORYX_EXACT_OPT").ok().as_deref()))
+}
+
+/// Runs `f` with [`exact_opt`] as `on` on this thread, whatever `VICTORYX_EXACT_OPT` says:
+/// so one process translates a program both ways (the differential GPU test), without the
+/// environment, which a process reads once.
+pub fn with_exact_opt<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&EXACT_OPT, Some(on), f)
+}
+
+/// The handles the last translation finished on this thread made of the tables' list words
+/// ([`SLOT_TABLES`]), taken (the next call gives those of the next one): the table's root
+/// parameter, the entry ([`EVERY_ENTRY`]: one the code computes) and the handle's DXIL
+/// resource properties (`(11, 0)`: a raw view, which may also take the word as bytes in the
+/// heap view, [`BYTES_IN_HEAP`]). [`HostShader`] says which entries are taken as a slot alone
+/// ([`HostShader::slot_views`]) but not as what: a host that binds a translation without the
+/// title's descriptors (the differential GPU test) must put a view of that kind at each such
+/// slot, since a view of another kind there is undefined (an RDNA card may fault on it). Not
+/// part of the translation.
+pub fn take_last_heap_kinds() -> Vec<(u8, u32, (u32, u32))> {
+    lower::HEAP_KINDS.take()
+}
+
+/// Runs `f` (translations) with every handle whose view heap slot the program computes from
+/// its data ([`HEAP_PICKED`]) reading slot [`pinned_heap_pick_slot`]`(base, props)` instead:
+/// one slot per kind of view. For a test that runs a translation on made-up inputs only
+/// (the differential GPU test): a slot computed from made-up data may be any of the title's,
+/// and a host can put only one view in each, while the program may take views of several
+/// kinds that way. What the program computes of the slot is then left out; everything else
+/// is translated as without it. Never set by the runtime, so no part of the shader cache's key.
+pub fn with_pinned_heap_picks<R>(base: u32, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&lower::PINNED_PICKS, Some(base), f)
+}
+
+/// Runs `f` (translations) with no `WaveSize` declared in what it makes, the code itself
+/// unchanged. For a test on a device whose waves are of another size only (WARP: 4 lanes),
+/// which refuses a pipeline that declares one: the program then runs, its cross-lane
+/// results those of the device's waves, not the console's. Two translations compared there
+/// differ only where their own code does. Never set by the runtime, so no part of the
+/// shader cache's key.
+pub fn with_undeclared_wave_size<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&shader::UNDECLARED_WAVE, true, f)
+}
+
+/// Slots [`with_pinned_heap_picks`] may pin past its base.
+pub const PINNED_PICK_SPAN: u32 = 64 << 12;
+
+/// The slot a handle with DXIL resource properties `props` reads inside
+/// [`with_pinned_heap_picks`]`(base, ..)`: one for each resource kind (`props.0`'s low byte),
+/// shader view or UAV (bit 12) and channel type and count or structure stride (`props.1`'s
+/// low 12 bits), below `base +` [`PINNED_PICK_SPAN`]. Other bits of `props.0` (coherence)
+/// share the slot: one view serves both.
+pub fn pinned_heap_pick_slot(base: u32, props: (u32, u32)) -> u32 {
+    let kind = (props.0 & 0xff).min(31) | ((props.0 >> 12) & 1) << 5;
+    base + (kind << 12) + (props.1 & 0xfff)
+}
+
+/// `VICTORYX_EXACT_OPT`'s value: on unless it says `0`, `off`, `false` or `no` (any case).
+/// An unreadable value keeps the default rather than turning rewrites off by accident.
+fn parse_exact_opt(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// `VICTORYX_SHADER_OPT`'s explicit bitmask, if set and parseable.
@@ -520,6 +601,12 @@ pub struct DirectConstant {
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
 /// its table.
 pub const EVERY_ENTRY: u32 = u32::MAX;
+
+/// The root parameter [`take_last_heap_kinds`] names for a handle whose view heap slot the
+/// program computes from its data (root type `ResourceHeap`), with [`EVERY_ENTRY`]: it may be
+/// any slot of the title's, up to the null slot at their end. No root parameter has this
+/// index (a root signature holds at most 64 parameters).
+pub const HEAP_PICKED: u8 = u8::MAX;
 
 /// The most DWORDs a D3D12 root signature holds.
 pub const ROOT_SIGNATURE_DWORDS: u32 = 64;
@@ -1033,6 +1120,19 @@ pub fn live_quads_fell_back() -> Option<ShaderError> {
 /// those where every lane goes on (the kill sits where a quad's lanes may be apart).
 pub fn live_quads_lowered() -> [u32; 2] {
     lower::take_live_quads()
+}
+
+pub use shader::census::Census;
+
+/// Turns the translate tool's census on for every translation from now on ([`Census`]);
+/// what is emitted does not change.
+pub fn set_census(on: bool) {
+    shader::census::set_wanted(on);
+}
+
+/// The census of the last emission on this thread ([`emit`]) since the last call.
+pub fn take_census() -> Census {
+    shader::census::take()
 }
 
 /// The kills of `container`'s pixel program whose killed lanes go on with their quad
@@ -2200,14 +2300,14 @@ mod no_live_quads_tests {
     }
 
     #[test]
-    fn amd_strict_fp_and_shader_opt_keep_safe_fast_fp_and_strip_legacy_mul() {
+    fn amd_shader_opt_is_exact_unless_fast_fp_is_asked_for() {
         let prev_amd = super::lower::TEST_HOST_AMD.replace(Some(true));
         let prev_fp = super::lower::TEST_AMD_FAST_FP.replace(None);
 
-        // AMD default: safe 0x19 FAST_FP on, FAST_MUL_LEGACY off.
+        // AMD default: exact, neither FAST_FP nor FAST_MUL_LEGACY.
         assert!(super::amd_strict_fp());
         let opts = super::shader_opt();
-        assert_ne!(opts & super::bitcode::opt::FAST_FP, 0);
+        assert_eq!(opts & super::bitcode::opt::FAST_FP, 0);
         assert_eq!(opts & super::FAST_MUL_LEGACY, 0);
 
         // AMD with explicit VICTORYX_AMD_FAST_FP=1: full 0x1f + FAST_MUL_LEGACY.
@@ -2234,5 +2334,47 @@ mod no_live_quads_tests {
 
         super::lower::TEST_HOST_AMD.set(prev_amd);
         super::lower::TEST_AMD_FAST_FP.set(prev_fp);
+    }
+}
+
+#[cfg(test)]
+mod exact_opt_tests {
+    use super::{exact_opt, parse_exact_opt, with_exact_opt};
+
+    #[test]
+    fn exact_opt_is_on_unless_the_switch_says_off() {
+        for on in [None, Some(""), Some("1"), Some(" 1 "), Some("on"), Some("yes"), Some("2")] {
+            assert!(parse_exact_opt(on), "{on:?}");
+        }
+        for off in [Some("0"), Some(" 0\n"), Some("off"), Some("OFF"), Some("false"), Some("No")] {
+            assert!(!parse_exact_opt(off), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn with_exact_opt_overrides_this_thread_and_restores_it() {
+        let before = exact_opt();
+        assert!(!with_exact_opt(false, exact_opt));
+        assert!(with_exact_opt(true, exact_opt));
+        // Nested: the inner choice wins, the outer one comes back after it.
+        with_exact_opt(false, || {
+            assert!(with_exact_opt(true, exact_opt));
+            assert!(!exact_opt());
+        });
+        assert_eq!(exact_opt(), before);
+        // Restored on unwind too (a pipeline worker catches translation panics).
+        let caught = std::panic::catch_unwind(|| with_exact_opt(!before, || panic!("translation fault")));
+        assert!(caught.is_err());
+        assert_eq!(exact_opt(), before);
+        // Another thread does not see this thread's choice.
+        with_exact_opt(!before, || {
+            let other = std::thread::spawn(exact_opt).join().expect("thread");
+            assert_eq!(other, before);
+        });
+    }
+
+    #[test]
+    fn exact_opt_is_a_keyed_switch() {
+        assert!(crate::SWITCHES.contains(&"VICTORYX_EXACT_OPT"));
     }
 }

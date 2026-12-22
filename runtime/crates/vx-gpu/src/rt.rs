@@ -2299,16 +2299,46 @@ fn keep_generation(list: &HostList, g: Arc<Generation>) {
 /// The recorded binding may run before, between, or after queued rebuilds.
 /// Snapshot both the submitted owner and all still-recordable generations.
 /// A later writer retires the previous submitted owner behind the GPU fence.
-fn readers(title: u64) -> smallvec::SmallVec<[Arc<Generation>; 4]> {
+///
+/// The first is the generation the binding names. With
+/// [`visible_readers`] it is the one visible to `list` (its own newest
+/// pending build, else the submitted one): a newer pending build recorded on
+/// another list may run later or never, and with a replacement allocation
+/// it names a buffer not built yet, which a trace there can hang the card
+/// on (0x887A0006). None visible: nothing, so the dispatch takes the
+/// unbuilt path. Otherwise the newest, as before.
+fn readers(title: u64, list: u64) -> smallvec::SmallVec<[Arc<Generation>; 4]> {
     let guard = map_read();
-    let Some(s) = guard.as_ref().and_then(|m| m.get(&title)).filter(|s| s.top) else {
+    let visible = visible_readers();
+    let Some(s) = guard.as_ref().and_then(|m| m.get(&title)).filter(|s| visible || s.top) else {
+        return smallvec::SmallVec::new();
+    };
+    let first = if visible { s.for_list(list) } else { s.latest() };
+    let Some(first) = first.cloned() else {
         return smallvec::SmallVec::new();
     };
     let slots = heap_slots();
     let built = slots.as_ref().and_then(|h| h.built.get(&title)).and_then(|shown| shown.generation.as_ref());
     let mut held = smallvec::SmallVec::new();
-    readers_into(s, built, &mut held);
+    readers_into_from(s, &first, built, &mut held);
     held
+}
+
+/// `VICTORYX_RT_VISIBLE_READERS=1` (default off until a look at ray-traced
+/// shadows on a fast drive): a ray-query binding names only a top-level
+/// build its list can see ([`readers`]). Not strictly exact when the other
+/// list happens to run first (then a frame drops a dispatch the newest
+/// build would have served). Ported from skuza-oss/vodka 07bf934 (#3295,
+/// GPL-3.0-or-later).
+fn visible_readers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on("VICTORYX_RT_VISIBLE_READERS");
+        if on {
+            tracing::info!("host ray tracing: bindings name only builds their list can see (VICTORYX_RT_VISIBLE_READERS=1)");
+        }
+        on
+    })
 }
 
 /// [`readers`] of the top level `s` with `built` (its last published generation in
@@ -2319,9 +2349,20 @@ fn readers_into<T, A: smallvec::Array<Item = Arc<Generation<T>>>>(
     built: Option<&Arc<Generation<T>>>,
     held: &mut smallvec::SmallVec<A>,
 ) {
+    readers_into_from(s, s.latest().unwrap(), built, held);
+}
+
+/// [`readers_into`] with `first` (one of `s`'s generations) first, then every
+/// other outstanding one and `built`, each once.
+fn readers_into_from<T, A: smallvec::Array<Item = Arc<Generation<T>>>>(
+    s: &Versions<T>,
+    first: &Arc<Generation<T>>,
+    built: Option<&Arc<Generation<T>>>,
+    held: &mut smallvec::SmallVec<A>,
+) {
     let start = held.len();
-    held.push(s.latest().unwrap().clone());
-    held.extend(s.readers().filter(|g| g.build != s.build).cloned());
+    held.push(first.clone());
+    held.extend(s.readers().filter(|g| g.build != first.build).cloned());
     if let Some(g) = built
         && !held[start..].iter().any(|owner| Arc::ptr_eq(owner, g))
     {
@@ -2453,8 +2494,9 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     };
     let pool = ready.copies.gpu;
     if let Some(title) = title {
-        let held = readers(title);
-        if let Some(s) = held.first() {
+        let held = readers(title, list.id());
+        // (A level that is no top level binds nothing: the unbuilt path.)
+        if let Some(s) = held.first().filter(|s| s.top) {
             let binding = (s.gpu, pool + s.range.as_ref().map_or(0, |r| r.at));
             for g in held {
                 keep_generation(list, g);
@@ -3048,6 +3090,7 @@ fn drain_rehydrate_compactions(l4: &ID3D12GraphicsCommandList4, l: &HostList) {
         };
         if publish.is_empty() {
             l.flush_pending_barriers();
+            crate::cardzones::own(l, COMPACTION_ZONE);
         }
         // SAFETY: `entry.src_gpu` finished building on an earlier GPU fence (guaranteed by
         // `CompactReady::drop`); `new_lease.gpu` is a brand-new disjoint range in persistent `SLABS`;
@@ -4574,14 +4617,39 @@ struct Header {
     descs: u64,
 }
 
-/// Whether per-frame top-level AS builds force `PREFER_FAST_BUILD` consistently in
-/// `header()` (prebuild, sizing, and build). Defaults to `true`; `VICTORYX_RT_TLAS_FAST_BUILD=0`
-/// restores verbatim title flags.
-fn tlas_fast_build() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("VICTORYX_RT_TLAS_FAST_BUILD")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+/// What the top level's builds prefer, consistently in `header()` (prebuild, sizing, and
+/// build).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopLevel {
+    /// The title's own flags.
+    Title,
+    /// `PREFER_FAST_BUILD`: it is built anew every frame.
+    FastBuild,
+    /// `PREFER_FAST_TRACE`, the default: every ray of the frame goes through it. After
+    /// ByBogdy/victory-bogdy V2.4 and skuza-oss/vodka (GPL-3.0-or-later), where it is the default.
+    FastTrace,
+}
+
+/// `VICTORYX_RT_TLAS_FAST_BUILD`: unset or `trace` the fast trace (as VODKA and
+/// ByBogdy/victory-bogdy V2.4 build it), `1` or `build` the fast build, `0` the title's
+/// flags; another word is the default. Build preferences change how the structure is laid
+/// out: a ray finds the same closest hit, but which of equally distant hits, or which hit a
+/// search that stops at the first one, is taken can differ, as with any build preference
+/// (the fast build before too; no D3D12 structure is walked as the console's is).
+fn parse_top_level(value: Option<&str>) -> TopLevel {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => TopLevel::Title,
+        Some("1" | "build" | "on" | "true" | "yes") => TopLevel::FastBuild,
+        _ => TopLevel::FastTrace,
+    }
+}
+
+fn top_level() -> TopLevel {
+    static PREFERS: OnceLock<TopLevel> = OnceLock::new();
+    *PREFERS.get_or_init(|| {
+        let prefers = parse_top_level(std::env::var("VICTORYX_RT_TLAS_FAST_BUILD").ok().as_deref());
+        tracing::info!(?prefers, "ray tracing: the top level's builds (VICTORYX_RT_TLAS_FAST_BUILD=trace (default)|1|0)");
+        prefers
     })
 }
 
@@ -4629,7 +4697,7 @@ fn effective_blas_flags(top: bool, flags: u32, fast_trace: bool) -> u32 {
 
 /// Parses the 6 raw dwords (24 bytes) of a D3D12 acceleration structure inputs header.
 #[inline]
-fn parse_header_words(w: [u32; 6], fast_trace: bool, tlas_fast: bool) -> Result<Header, Refusal> {
+fn parse_header_words(w: [u32; 6], fast_trace: bool, top_level: TopLevel) -> Result<Header, Refusal> {
     let (kind, raw_flags, count, layout) = (w[0], w[1], w[2], w[3]);
     let descs = u64::from(w[4]) | (u64::from(w[5]) << 32);
     if count > 0 && layout != 0 {
@@ -4637,17 +4705,19 @@ fn parse_header_words(w: [u32; 6], fast_trace: bool, tlas_fast: bool) -> Result<
     }
     let top = kind == 0;
     let mut flags = effective_blas_flags(top, raw_flags, fast_trace);
-    if top && tlas_fast {
-        // Per-frame TLAS is rebuilt from scratch every frame; `PREFER_FAST_BUILD` (0x08)
-        // avoids expensive SAH/PLOC builds while keeping prebuild and build sizes matched.
-        flags = (flags & !(PREFER_FAST_TRACE | ALLOW_COMPACTION | 0x10)) | PREFER_FAST_BUILD;
+    if top && top_level != TopLevel::Title {
+        // Per-frame TLAS is rebuilt from scratch every frame: `PREFER_FAST_TRACE` (the
+        // default) spends build time for cheaper rays, `PREFER_FAST_BUILD` (0x08) the other
+        // way; one choice for prebuild and build keeps their sizes matched.
+        let prefer = if top_level == TopLevel::FastTrace { PREFER_FAST_TRACE } else { PREFER_FAST_BUILD };
+        flags = (flags & !(PREFER_FAST_TRACE | PREFER_FAST_BUILD | ALLOW_COMPACTION | 0x10)) | prefer;
     }
     Ok(Header { top, flags, count, descs })
 }
 
 fn header(at: u64) -> Result<Header, Refusal> {
     let words = read::<[u32; 6]>(at).ok_or(Refusal::Unreadable)?;
-    parse_header_words(words, static_blas_fast_trace(), tlas_fast_build())
+    parse_header_words(words, static_blas_fast_trace(), top_level())
 }
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
@@ -5533,6 +5603,7 @@ fn record_jobs(
     // buffers whose prior compute writes (skinning/deformation) may alias or bypass
     // per-resource UAV tracking on AMD hardware.
     let mut pre_pass_barriered = if will_decode || will_positions {
+        crate::cardzones::own(l, BUILD_INPUTS_ZONE);
         l.mark_work();
         // SAFETY: an open command list; global UAV barrier orders all prior title UAV writes.
         unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
@@ -5966,6 +6037,7 @@ fn record_jobs(
         let addresses = table.addresses;
         let (first, synchronize) = instances_prepared.push(array.at, pre_pass_barriered);
         if first {
+            crate::cardzones::own(l, BUILD_INPUTS_ZONE);
             ready.copies.instances.bind(l);
             #[cfg(feature = "diagnostics")]
             l.keep(&ready.counts);
@@ -6052,7 +6124,6 @@ fn record_jobs(
         // SAFETY: an open list.
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
     }
-    crate::cardzones::own(l, "layer: ray-tracing structure builds");
     // SAFETY: an open list; the structures, scratch and inputs live while `recording` and the
     // list hold them; the geometry descriptions live through the calls.
     unsafe {
@@ -6063,6 +6134,9 @@ fn record_jobs(
         for (((desc, k, slot), &at), (res_bytes, scr_bytes, dest_res)) in
             descs.iter_mut().zip(&scratch_at).zip(&build_spans)
         {
+            // Card times: a zone of its own for each kind of build (a mark only where the kind
+            // changes); nothing without VICTORYX_CARD_TIMES or a profiler.
+            crate::cardzones::own(l, build_zone(jobs[*k].top, rehydrate, desc.Inputs.Flags.0 as u32));
             let scratch_va = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
@@ -6170,6 +6244,33 @@ fn build_writes(updating: bool, standing: Option<u64>, full: u64) -> u64 {
 fn build_room(span: Option<u64>, range: Option<u64>) -> u64 {
     span.unwrap_or(u64::MAX).min(range.unwrap_or(u64::MAX))
 }
+
+/// The card-time zone ([`crate::cardzones::own`]) of a host build: top levels, rebuilds of
+/// rehydrated bottom levels ([`rehydrated`]), bottom-level updates in place (`PERFORM_UPDATE`
+/// kept after the flags were resolved) and full bottom-level builds. One zone for all of them
+/// hid which kind the card's build time goes to, and so whether a faster top-level build or
+/// cheaper bottom-level updates would be worth having. All start with the one zone's name, so
+/// a report's rows still add up to it (`tools/frame-report`).
+fn build_zone(top: bool, rehydrate: bool, flags: u32) -> &'static str {
+    if top {
+        "layer: ray-tracing structure builds (top levels)"
+    } else if rehydrate {
+        "layer: ray-tracing structure builds (rehydrates)"
+    } else if flags & PERFORM_UPDATE != 0 {
+        "layer: ray-tracing structure builds (bottom-level updates)"
+    } else {
+        "layer: ray-tracing structure builds (bottom-level full builds)"
+    }
+}
+
+/// The card-time zone of the layer's passes that make the builds' inputs (decoded indices,
+/// positions, instance arrays), apart from the builds and from the compaction copies before
+/// them.
+const BUILD_INPUTS_ZONE: &str = "layer: inputs for the builds";
+
+/// The card-time zone of the compaction copies of rehydrated bottom levels into their slabs
+/// ([`drain_rehydrate_compactions`]).
+const COMPACTION_ZONE: &str = "layer: ray-tracing structure builds (compaction copies)";
 
 /// Whether a build call puts a UAV barrier between its copies of the positions
 /// ([`write_copies`]) and its first build: on an NVIDIA card under Wine, when the call recorded
@@ -6579,13 +6680,21 @@ fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
-/// One scoped UAV barrier per distinct resource in `resources`, in first-seen order.
+/// One scoped UAV barrier per distinct resource in `resources`, in first-seen order; one
+/// global UAV barrier instead once a 33rd distinct resource comes. The global one orders
+/// everything the scoped ones would (a superset, no hazard), and it bounds both the barrier
+/// list of a large rehydrate burst and the search of what was seen. Ported from
+/// skuza-oss/vodka da49dd6 (GPL-3.0-or-later).
 fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
+    const MOST_SCOPED: usize = 32;
     let mut seen: smallvec::SmallVec<[*mut core::ffi::c_void; 8]> = smallvec::SmallVec::new();
     let mut barriers = Vec::new();
     for resource in resources {
         let ptr = resource.as_raw();
         if !seen.contains(&ptr) {
+            if barriers.len() == MOST_SCOPED {
+                return vec![uav_barrier()];
+            }
             seen.push(ptr);
             barriers.push(uav_barrier_for(resource));
         }
@@ -7744,13 +7853,27 @@ fn positions_report(frames: f64, delta: &[u32]) {
             )
         })
         .collect();
+    // A folder whose replacements were compiled without their counters counts nothing here:
+    // say so rather than print zeros that read as no lane at all.
+    let read_by = if crate::shader_replace::counters_compiled_out() {
+        "not counted (the replacements were compiled without their counters: shader-replace\\rt-counts.txt \
+         says release)"
+            .to_owned()
+    } else {
+        format!(
+            "lanes per frame: {}; at the facing test {:.0}, passing it {:.0}",
+            blocks.join("; "),
+            f64::from(d(12)) / frames,
+            f64::from(d(13)) / frames,
+        )
+    };
     tracing::debug!(
         "  host ray tracing, vertex positions: pool {:.0} MB, {:.1} MB in use, at most {:.1} \
          MB; copies alive {copies} ({:.1} MB, {triangles} triangles), instance arrays alive {arrays} ({:.2} MB); per \
          frame: copies written {:.2} (in their own range again {:.2}) with {:.0} triangles, copies of a copy {:.2}, \
          copies refused (no room) {:.2}, instance arrays written {:.2}, arrays refused (no room: no host top level) \
          {:.2}, arrays made anew at another place for a top level that had one {:.2} (must be 0); instances whose bottom level has a copy {:.1}, whose bottom level has a host structure without one \
-         {:.1}; read by replacements, lanes per frame: {}; at the facing test {:.0}, passing it {:.0}",
+         {:.1}; read by replacements, {read_by}",
         mb(size),
         mb(used),
         mb(most),
@@ -7766,9 +7889,6 @@ fn positions_report(frames: f64, delta: &[u32]) {
         per(X_ARRAYS_MOVED),
         per(X_WITH),
         per(X_WITHOUT),
-        blocks.join("; "),
-        f64::from(d(12)) / frames,
-        f64::from(d(13)) / frames,
     );
 }
 
@@ -9159,17 +9279,34 @@ mod rt_optimization_tests {
 
     #[test]
     fn parse_header_and_describe_words_match_expected_layout() {
-        let h = parse_header_words([1, PREFER_FAST_BUILD | ALLOW_COMPACTION, 4, 0, 0x1234, 0x1], true, true).unwrap();
+        let h = parse_header_words([1, PREFER_FAST_BUILD | ALLOW_COMPACTION, 4, 0, 0x1234, 0x1], true, TopLevel::FastBuild).unwrap();
         assert!(!h.top);
         assert_eq!(h.flags, PREFER_FAST_TRACE | ALLOW_COMPACTION);
         assert_eq!(h.count, 4);
         assert_eq!(h.descs, 0x1_0000_1234);
 
-        let ht = parse_header_words([0, PREFER_FAST_TRACE | ALLOW_COMPACTION, 128, 0, 0x2000, 0], true, true).unwrap();
+        let ht = parse_header_words([0, PREFER_FAST_TRACE | ALLOW_COMPACTION, 128, 0, 0x2000, 0], true, TopLevel::FastBuild).unwrap();
         assert!(ht.top);
         assert_eq!(ht.flags, PREFER_FAST_BUILD);
+        let words = [0, PREFER_FAST_BUILD | ALLOW_COMPACTION, 128, 0, 0x2000, 0];
+        assert_eq!(parse_header_words(words, false, TopLevel::FastTrace).unwrap().flags, PREFER_FAST_TRACE);
+        assert_eq!(parse_header_words(words, false, TopLevel::Title).unwrap().flags, PREFER_FAST_BUILD | ALLOW_COMPACTION);
+        for (value, prefers) in [
+            // The default is the fast trace (VODKA's), the fast build when asked.
+            (None, TopLevel::FastTrace),
+            (Some(""), TopLevel::FastTrace),
+            (Some("Trace"), TopLevel::FastTrace),
+            (Some("1"), TopLevel::FastBuild),
+            (Some(" BUILD "), TopLevel::FastBuild),
+            (Some(" off "), TopLevel::Title),
+            (Some("0"), TopLevel::Title),
+            (Some("No"), TopLevel::Title),
+            (Some("yes"), TopLevel::FastBuild),
+        ] {
+            assert_eq!(parse_top_level(value), prefers, "{value:?}");
+        }
 
-        assert_eq!(parse_header_words([1, 0, 2, 1, 0x1000, 0], false, false).err(), Some(Refusal::Layout));
+        assert_eq!(parse_header_words([1, 0, 2, 1, 0x1000, 0], false, TopLevel::Title).err(), Some(Refusal::Layout));
 
         let w = [
             0, 1, 0x4000, 0, 53, 16, 302, 150, 0x8000, 0, 0xA000, 0, 0x8008, 0,
@@ -9429,6 +9566,35 @@ mod cpu_overhaul_tests {
         let mut all: Vec<_> = t.iter().collect();
         all.sort_unstable();
         assert_eq!(all, (0..40u64).map(|i| i * 0x100).collect::<Vec<_>>());
+    }
+
+    /// `VICTORYX_RT_VISIBLE_READERS`: the binding's first generation is the
+    /// one its list can see (its own pending build, else the submitted one),
+    /// never another list's pending build; with none visible, nothing. The
+    /// others are still held, each once. After skuza-oss/vodka 07bf934
+    /// (GPL-3.0-or-later).
+    #[test]
+    fn visible_readers_bind_the_lists_own_or_the_submitted_build() {
+        let mut v: Versions<u32> = Versions::new();
+        // Only another list's pending build: nothing visible to list 3.
+        let a = v.record_on(1u32, true, 1);
+        assert!(v.for_list(3).is_none());
+        assert!(Arc::ptr_eq(v.for_list(1).unwrap(), &a));
+        assert!(v.submit(&a, false).is_some());
+        // A replacement pending on list 2: list 3 still binds the submitted one.
+        let b = v.record_on(2u32, true, 2);
+        assert!(Arc::ptr_eq(v.latest().unwrap(), &b));
+        let mut held: smallvec::SmallVec<[Arc<super::Generation<u32>>; 4]> = smallvec::SmallVec::new();
+        super::readers_into_from(&v, v.for_list(3).unwrap(), None, &mut held);
+        assert_eq!(held.len(), 2);
+        assert!(Arc::ptr_eq(&held[0], &a));
+        assert!(Arc::ptr_eq(&held[1], &b));
+        // List 2 binds its own.
+        held.clear();
+        super::readers_into_from(&v, v.for_list(2).unwrap(), Some(&a), &mut held);
+        assert_eq!(held.len(), 2);
+        assert!(Arc::ptr_eq(&held[0], &b));
+        assert!(Arc::ptr_eq(&held[1], &a));
     }
 
     /// The batched readers keep the newest, every other outstanding
@@ -9738,6 +9904,28 @@ mod cpu_overhaul_tests {
         assert_scoped(&many.barriers(), &buffers.iter().collect::<Vec<_>>());
     }
 
+    /// Up to 32 distinct resources: one scoped barrier each, however often
+    /// each repeats; a 33rd: one global barrier. After skuza-oss/vodka
+    /// da49dd6 (GPL-3.0-or-later). On WARP, not the card.
+    #[test]
+    fn scoped_uav_barriers_turn_global_past_32_resources() {
+        let Some(device) = warp_device() else {
+            eprintln!("no WARP device: scoped barrier cap check skipped");
+            return;
+        };
+        let buffers: Vec<ID3D12Resource> = (0..33).filter_map(|_| warp_buffer(&device)).collect();
+        assert_eq!(buffers.len(), 33);
+        for n in [1, 16, 32] {
+            let scoped = super::scoped_uav_barriers(buffers[..n].iter().cycle().take(4096));
+            assert_scoped(&scoped, &buffers[..n].iter().collect::<Vec<_>>());
+        }
+        let global = super::scoped_uav_barriers(buffers.iter().cycle().take(4096));
+        assert_eq!(global.len(), 1);
+        assert_eq!(global[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+        // SAFETY: a UAV barrier just built.
+        assert!(unsafe { global[0].Anonymous.UAV.pResource.as_ref() }.is_none(), "one global barrier");
+    }
+
     /// A standalone WARP device (none: no WARP here).
     fn warp_device() -> Option<ID3D12Device> {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
@@ -9909,6 +10097,29 @@ mod cpu_overhaul_tests {
         assert!(weak.upgrade().is_some());
         drop(list_hold);
         assert!(weak.upgrade().is_none());
+    }
+}
+
+#[cfg(test)]
+mod build_zone_tests {
+    use super::{ALLOW_UPDATE, COMPACTION_ZONE, PERFORM_UPDATE, build_zone};
+
+    #[test]
+    fn each_kind_of_build_has_its_zone_under_the_builds_name() {
+        let zones = [
+            build_zone(true, false, PERFORM_UPDATE),
+            build_zone(true, true, 0),
+            build_zone(false, true, PERFORM_UPDATE),
+            build_zone(false, false, PERFORM_UPDATE | ALLOW_UPDATE),
+            build_zone(false, false, ALLOW_UPDATE),
+        ];
+        assert_eq!(zones[0], zones[1], "a top level is a top level, updated or rehydrated");
+        assert!(zones[2].ends_with("(rehydrates)"));
+        assert!(zones[3].ends_with("(bottom-level updates)"));
+        assert!(zones[4].ends_with("(bottom-level full builds)"));
+        for zone in zones.iter().chain([&COMPACTION_ZONE]) {
+            assert!(zone.starts_with("layer: ray-tracing structure builds ("), "{zone}");
+        }
     }
 }
 

@@ -28,6 +28,21 @@ class FrameTests(unittest.TestCase):
         self.assertIsNone(result["bvh"])
         self.assertEqual(result["dropped"], 0)
 
+    def test_add_the_kinds_of_builds_and_read_the_one_zone_of_older_logs(self):
+        header = "2026-01-01T00:00:00Z times between presents over 5 frames: median 20, 95th percentile 22, longest 25"
+        host = "50 fps, 20 ms/frame, 10 draws/frame; dropped per frame: 0"
+        card = "card's time by what ran, per frame over 5 frames: graphics queue 18 ms; "
+        split = card + (
+            "layer: ray-tracing structure builds (top levels) 0.250 (1.0, 0.300), "
+            "layer: ray-tracing structure builds (bottom-level updates) 0.125 (2.0, 0.100), "
+            "layer: inputs for the builds 0.050 (1.0, 0.060)"
+        )
+        older = card + "layer: ray-tracing structure builds 0.400 (1.0, 0.500)"
+        rows = list(frame_report.windows([header, host, split]))
+        self.assertEqual(rows[0]["bvh"], 0.375)
+        rows = list(frame_report.windows([header, host, older]))
+        self.assertEqual(rows[0]["bvh"], 0.4)
+
     def test_color_missing_and_mismatched_windows(self):
         header = "times between presents over 3 frames: median 22, 95th percentile 23, longest 24"
         lines = [

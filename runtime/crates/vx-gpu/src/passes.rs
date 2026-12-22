@@ -51,18 +51,19 @@ const WAIT_COPY_BEFORE: usize = 3;
 const WAIT_COPY_BETWEEN: usize = 4;
 const WAIT_COPY_AFTER: usize = 5;
 const WAIT_DUMP: usize = 6;
-const BARRIER_OTHER: usize = 7;
-const RESOURCE_BARRIER: usize = 8;
-const TARGETS: usize = 9;
-const DISPATCH: usize = 10;
-const DISPATCH_INDIRECT: usize = 11;
-const RAYS: usize = 12;
-const COPY_RESOURCE: usize = 13;
-const RESOLVE: usize = 14;
-const CLEAR_BOUND: usize = 15;
-const CLEAR_UAV: usize = 16;
-const CLOSE: usize = 17;
-const CAUSES: usize = 18;
+const WAIT_WINDOW_VISIBILITY: usize = 7;
+const BARRIER_OTHER: usize = 8;
+const RESOURCE_BARRIER: usize = 9;
+const TARGETS: usize = 10;
+const DISPATCH: usize = 11;
+const DISPATCH_INDIRECT: usize = 12;
+const RAYS: usize = 13;
+const COPY_RESOURCE: usize = 14;
+const RESOLVE: usize = 15;
+const CLEAR_BOUND: usize = 16;
+const CLEAR_UAV: usize = 17;
+const CLOSE: usize = 18;
+const CAUSES: usize = 19;
 const CAUSE: [&str; CAUSES] = [
     "the title's barrier groups",
     "the title's wait for earlier work (0x420)",
@@ -71,6 +72,7 @@ const CAUSE: [&str; CAUSES] = [
     "our wait between copies",
     "our wait after a copy",
     "our wait for a dump",
+    "our wait after the window visibility dispatch",
     "Barrier calls of no site",
     "ResourceBarrier calls (ours)",
     "other targets set",
@@ -226,6 +228,7 @@ pub(crate) fn by(site: usize) {
         sites::SITE_COPY_BETWEEN => WAIT_COPY_BETWEEN,
         sites::SITE_COPY_AFTER => WAIT_COPY_AFTER,
         sites::SITE_DUMP => WAIT_DUMP,
+        sites::SITE_WINDOW_VISIBILITY => WAIT_WINDOW_VISIBILITY,
         _ => BARRIER_OTHER,
     };
     BY.set(cause + 1);

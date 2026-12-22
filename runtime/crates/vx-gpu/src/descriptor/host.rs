@@ -2141,54 +2141,40 @@ impl HostHeap {
         index >= self.count
     }
 
-    /// Makes slot `index` (a single slot of a list) from `view`, a null view if the host cannot: the host resource it
-    /// shows, for the list to hold.
-    pub(crate) fn make_held(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
-        #[cfg(feature = "diagnostics")]
-        {
-            crate::nullviews::clear();
-            crate::nullviews::path(crate::nullviews::PATH_LIST);
-        }
-        let at = self.write_cpu(index);
-        let kept = if !self.sampler && sampler_in_views(view, "a slot held by a list") {
-            None
-        } else {
-            make_shaped(view, at)
-        };
-        let fallback_shape = if kept.is_none() {
-            null_for_shaped(view, at)
-        } else {
-            0
-        };
-        self.publish_slot(index);
-        self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
-        self.set_slot_shape(index, kept.as_ref().map_or(fallback_shape, |k| k.2));
-        let kept = kept.map(|k| k.0);
-        #[cfg(feature = "diagnostics")]
-        self.set_null_why(index, crate::nullviews::last());
-        #[cfg(feature = "diagnostics")]
-        if let Some(Some(resource)) = &kept {
-            crate::host::shown_after_let_go(resource, index, "held by a list");
-        }
-        kept.flatten()
+    /// Makes slot `index` (a single slot of a list) from `view`, or the null
+    /// view of its kind where it cannot. Returns the resource for the list
+    /// to hold, and what the slot shows ([`HeldKind`]): a list keeps the
+    /// slot for later binds of the record only while it shows what the
+    /// record says (`crate::draw`).
+    pub(crate) fn make_held(&self, index: u32, view: &View) -> (Option<ID3D12Resource>, HeldKind) {
+        self.make_held_with(index, view, make_shaped)
     }
 
     /// Makes slot `index` (a single slot of a list) from `view`, forcing a
     /// typed buffer UAV to be created as a raw (`DXGI_FORMAT_R32_TYPELESS |
     /// D3D12_BUFFER_UAV_FLAG_RAW`, `UAV_SHAPE | 11`) view so promoted
-    /// `RWByteAddressBuffer` bindings never fall back to null.
-    pub(crate) fn make_held_raw_uav(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
+    /// `RWByteAddressBuffer` bindings never fall back to null. Returns as
+    /// [`HostHeap::make_held`] does.
+    pub(crate) fn make_held_raw_uav(&self, index: u32, view: &View) -> (Option<ID3D12Resource>, HeldKind) {
+        self.make_held_with(index, view, make_raw_uav)
+    }
+
+    /// [`HostHeap::make_held`], the view made by `make`.
+    fn make_held_with(
+        &self,
+        index: u32,
+        view: &View,
+        make: impl FnOnce(&View, D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32, u8)>,
+    ) -> (Option<ID3D12Resource>, HeldKind) {
         #[cfg(feature = "diagnostics")]
         {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
         let at = self.write_cpu(index);
-        let kept = if !self.sampler && sampler_in_views(view, "a slot held by a list") {
-            None
-        } else {
-            make_raw_uav(view, at)
-        };
+        let sampler = !self.sampler && sampler_in_views(view, "a slot held by a list");
+        let kept = if sampler { None } else { make(view, at) };
+        let kind = HeldKind::of(view, kept.is_some(), sampler);
         let fallback_shape = if kept.is_none() {
             null_for_shaped(view, at)
         } else {
@@ -2204,7 +2190,7 @@ impl HostHeap {
         if let Some(Some(resource)) = &kept {
             crate::host::shown_after_let_go(resource, index, "held by a list");
         }
-        kept.flatten()
+        (kept.flatten(), kind)
     }
 
     /// Makes slot `index` (as [`HostHeap::make_held`]) a null view of the
@@ -2959,6 +2945,17 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            // A buffer view left to its first bind: its range is known now,
+            // so its host copy can be made ahead (`VICTORYX_BUFFER_AHEAD`,
+            // ported from larp-more-better/larp-more-better 2f3d9c9,
+            // GPL-3.0-or-later).
+            if later
+                && view.is_buffer()
+                && crate::bufahead::on()
+                && let Some((address, len)) = ahead_range(&view)
+            {
+                crate::bufahead::written(address, len);
+            }
             self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
             self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -3506,6 +3503,16 @@ pub(crate) fn buffer_copy_watched(
     Some((found, watch))
 }
 
+/// The title range (address, bytes) a buffer view's host copy is found by
+/// when its slot is made ([`make`]): a constant view's own, the whole
+/// buffer of another ([`buffer_extent`]). For `crate::bufahead`.
+fn ahead_range(view: &View) -> Option<(u64, u64)> {
+    match *view {
+        View::Constant(address, size) => Some((address, u64::from(size))),
+        _ => buffer_extent(view),
+    }
+}
+
 /// [`buffer_range`] of an unordered access view of memory at `base`.
 fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     let desc = uav_desc(words);
@@ -3526,6 +3533,41 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 
 /// The host resource a slot made by [`make`] views, if any.
 pub(super) type Kept = Option<ID3D12Resource>;
+
+/// What a list's single slot made by [`HostHeap::make_held`] shows.
+///
+/// A list keeps such a slot for its later binds of the same record
+/// (`crate::draw`'s table view slots and stage cache). A null shown
+/// because the view could not be made now (its texture not there yet,
+/// refused, its copy not found) is not what the record says: kept, it
+/// would stay null for the rest of the list though the next bind could
+/// make the view. The title's own null views, and sampler records in a
+/// heap of views, are what they say and are kept. After
+/// skuza-oss/vodka b3fd722 (GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldKind {
+    /// The view the record says.
+    Made,
+    /// A null the record says: the title's null view, a constant view of
+    /// no memory, a sampler's record in a heap of views.
+    SaidNull,
+    /// A null in place of a view that could not be made now.
+    Placeholder,
+}
+
+impl HeldKind {
+    /// Of `view`, made or not (`made`), found to be a sampler's record in a
+    /// heap of views (`sampler`).
+    pub(crate) fn of(view: &View, made: bool, sampler: bool) -> Self {
+        if made {
+            HeldKind::Made
+        } else if sampler || super::stage::of_nothing(view) || matches!(view, View::Constant(0, _) | View::Constant(_, 0)) {
+            HeldKind::SaidNull
+        } else {
+            HeldKind::Placeholder
+        }
+    }
+}
 
 /// An untyped buffer view (`first`, `count` elements of `element` bytes,
 /// `offset` bytes into its host copy: a structured view and its stride, or
@@ -4232,7 +4274,8 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
     if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
         return Some(fed.clone());
     }
-    let seq_before = crate::descriptor::stage::seq();
+    // (Buffer copies alone: the buffer count, `stage::buffer_seq`.)
+    let seq_before = crate::descriptor::stage::buffer_seq();
     let frame_before = crate::frame::current();
     COPY_MEMO.with(|m| {
         m.borrow_mut().get_or_insert_with(
@@ -4241,7 +4284,7 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
             frame_before,
             address,
             len,
-            crate::descriptor::stage::seq,
+            crate::descriptor::stage::buffer_seq,
             crate::frame::current,
             |shadow| shadow.used_again(),
             crate::shadow::find,
@@ -4281,11 +4324,14 @@ fn buffer_srv_into(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     sink: KeepSink<'_>,
 ) -> Option<(u32, u8)> {
-    let Some(shadow) = (if copy_memo() {
+    let ahead = crate::bufahead::find_begin();
+    let shadow = if copy_memo() {
         find_in_list(address, len).map(crate::shadow::Found::Shared)
     } else {
         crate::shadow::found(address, len)
-    }) else {
+    };
+    crate::bufahead::find_end(ahead, address, len, shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(&**s) as usize));
+    let Some(shadow) = shadow else {
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
@@ -4516,11 +4562,14 @@ fn buffer_uav_into_inner(
     force_raw: bool,
 ) -> Option<(u32, u8)> {
     use buffer_null as w;
-    let Some(shadow) = (if copy_memo() {
+    let ahead = crate::bufahead::find_begin();
+    let shadow = if copy_memo() {
         find_in_list(address, len).map(crate::shadow::Found::Shared)
     } else {
         crate::shadow::found(address, len)
-    }) else {
+    };
+    crate::bufahead::find_end(ahead, address, len, shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(&**s) as usize));
+    let Some(shadow) = shadow else {
         null_buffer(w::NO_COPY);
         return None;
     };
@@ -4975,7 +5024,11 @@ fn make_into(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, sink: KeepSink<'_>) -
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
-            let shadow = find_in_list(address, u64::from(size))?;
+            let ahead = crate::bufahead::find_begin();
+            let shadow = find_in_list(address, u64::from(size));
+            let copy = shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(s) as usize);
+            crate::bufahead::find_end(ahead, address, u64::from(size), copy);
+            let shadow = shadow?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
                 once!(
@@ -5875,6 +5928,24 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A null the record says is told from a null in place of a view that
+    /// could not be made (after skuza-oss/vodka b3fd722, GPL-3.0-or-later,
+    /// `held_view_distinguishes_empty_descriptors_from_failed_creation`).
+    #[test]
+    fn a_held_null_the_record_says_is_not_a_placeholder() {
+        for view in [View::Shader(0, None), View::Unordered(0, 0, None), View::Constant(0, 256), View::Constant(0x1000, 0)] {
+            assert_eq!(HeldKind::of(&view, false, false), HeldKind::SaidNull);
+        }
+        // A sampler's record in a heap of views: its null is what it says.
+        assert_eq!(HeldKind::of(&View::Sampler([0; 13]), false, true), HeldKind::SaidNull);
+        let mut placed = [0; 16];
+        placed[10] = 0x1000;
+        for view in [View::Shader(1, None), View::Unordered(1, 0, None), View::Placed(false, [3; 14], placed), View::Constant(0x1000, 256)] {
+            assert_eq!(HeldKind::of(&view, false, false), HeldKind::Placeholder);
+            assert_eq!(HeldKind::of(&view, true, false), HeldKind::Made);
+        }
+    }
 
     /// A plain 2D view's lower level clamp, which a point sample read as a
     /// texel load may not obey, is found; a clamp of 0 and the clamps of

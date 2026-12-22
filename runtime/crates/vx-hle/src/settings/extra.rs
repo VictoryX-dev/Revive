@@ -685,10 +685,14 @@ pub(super) fn restart() -> bool {
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
+    // The new run writes to whoever reads ours, not to our output relay,
+    // which ends with this process.
+    vx_core::stdio::give_originals(&mut cmd);
     match cmd.spawn() {
         Ok(_) => {
             println!("settings       menu: restarting");
             crate::modules::gameinput::shutdown();
+            vx_core::stdio::finish();
             std::process::exit(0);
         }
         Err(e) => {

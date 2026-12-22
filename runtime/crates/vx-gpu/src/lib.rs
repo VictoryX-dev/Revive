@@ -17,6 +17,8 @@
 
 mod submitzones;
 mod submitahead;
+// batch B10
+mod submitcpu;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -53,6 +55,8 @@ pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
 mod bufobj;
+/// Host copies of title buffers made ahead of the draws that bind them (`VICTORYX_BUFFER_AHEAD`).
+mod bufahead;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
@@ -236,7 +240,8 @@ pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
     let _ = (origin, map, pages);
 }
 pub use watch::{
-    ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
+    ViewShort, kernel_write_begins, kernel_wrote, storage_wrote, title_memory_reading,
+    title_memory_remapped,
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };

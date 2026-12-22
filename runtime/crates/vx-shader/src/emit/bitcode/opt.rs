@@ -70,9 +70,10 @@ use crate::emit::shader::{
 mod amd_branches;
 mod guarded;
 mod pressure;
+mod ranges;
 mod simplify;
 mod wide;
-use amd_branches::AmdBranches;
+use amd_branches::{AmdBranches, plain_branches_everywhere};
 use pressure::{CseScope, DescMode, Key, LicmMode, OptConfig, SinkRematMode};
 
 /// Dead-code elimination.
@@ -755,6 +756,7 @@ impl Module {
         let branches = AmdBranches::for_shader(
             crate::emit::host_is_amd(),
             crate::emit::by_hash::current_hash(),
+            plain_branches_everywhere(),
         );
         self.optimise_with_profile_and_branches(passes, profile, branches);
     }
@@ -807,7 +809,7 @@ impl Module {
                     changed |= self.narrow_guarded_selects();
                     changed |= self.retype_float_phis();
                     changed |= self.prune();
-                    if branches == AmdBranches::Classifier {
+                    if branches == AmdBranches::Plain {
                         changed |= self.branch_on_plain_conditions();
                     }
                     changed |= self.fold_uniform_wave_reads();
@@ -825,6 +827,16 @@ impl Module {
                     break;
                 }
             }
+        }
+        if passes & (FOLD | DEAD) == (FOLD | DEAD)
+            && !self.blocks.is_empty()
+            && !self.pixel_stage
+            && simplify::exec_cleanup()
+            && self.fold_exec_masks().any()
+        {
+            // (a vote answered by a constant leaves a branch on it)
+            self.prune();
+            self.merge_linear_blocks();
         }
         if passes & FOLD != 0 && !self.blocks.is_empty() && self.fuse_same_cond_diamonds() {
             self.merge_linear_blocks();
@@ -891,6 +903,9 @@ impl Module {
             }
         }
         if passes & LOADS != 0 {
+            // Here, after every pass that folds a guard and before the last merge of raw reads:
+            // the reads it frees were merged by neither translation (`ranges.rs`).
+            self.drop_proven_view_bounds();
             if abi_wide_loads() {
                 self.local_heap_values();
             }
@@ -913,6 +928,9 @@ impl Module {
                 self.drop_dead();
                 self.narrow_raw_loads();
             }
+        }
+        if passes & FOLD != 0 {
+            self.plain_branches_late(branches, plain_branches_everywhere());
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -1124,6 +1142,139 @@ impl Module {
     /// Per function: what a call of it does.
     pub(super) fn effects(&self) -> Vec<Effect> {
         self.funcs.iter().map(effect).collect()
+    }
+
+    /// `VICTORYX_EXEC_CLEANUP` once more after [`Self::guard_material_work`]: the wave
+    /// skips it makes are nested guards whose votes their way in already answers, and no
+    /// clean-up round runs after it. Compute stages only ([`Self::fold_exec_masks`]).
+    pub(crate) fn exec_cleanup_after_guards(&mut self) {
+        if self.pixel_stage || self.blocks.is_empty() || !simplify::exec_cleanup() {
+            return;
+        }
+        if self.fold_exec_masks().any() {
+            self.prune();
+            self.merge_linear_blocks();
+            self.drop_dead();
+        }
+    }
+
+    /// What [`Self::fold_exec_masks`] would fold in this module as it stands, changing
+    /// nothing (the translate tool's census, whatever `VICTORYX_EXEC_CLEANUP` says).
+    pub(crate) fn exec_fold_candidates(&self) -> simplify::ExecFolds {
+        if self.pixel_stage {
+            return simplify::ExecFolds::default();
+        }
+        self.exec_folds().0
+    }
+
+    /// Census: the `discard` calls outside block `b` (a pixel program's watchdog exit).
+    pub(crate) fn discards_outside(&self, b: usize) -> usize {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != b)
+            .flat_map(|(_, block)| &block.body)
+            .filter(|&&id| self.call_args(V::Inst(id), "dx.op.discard").is_some())
+            .count()
+    }
+
+    /// Census: the `waveReadLaneAt` calls whose lane is one of the reader's own quad: the
+    /// quad's first lane, `waveGetLaneIndex() & m` with `m` one of `~3`, `60` or `28` (the
+    /// quad within a wave of any width, of 64, of 32), alone or with a constant lane `k`
+    /// below 4 added or or-ed in (the forms skuza-oss/vodka's `quad_lane_pattern` folds).
+    pub(crate) fn quad_lane_reads(&self) -> usize {
+        let k_of = |v: V| self.int_k(v).map(|(_, k)| k as u32);
+        let quad_base = |v: V| {
+            matches!(self.op_of(v), Some(&Op::Bin(Bin::And, x, m, _))
+                if k_of(m).is_some_and(|m| m == !3u32 || m == 60 || m == 28)
+                    && self.call_args(x, "dx.op.waveGetLaneIndex").is_some())
+        };
+        let in_quad = |lane: V| {
+            quad_base(lane)
+                || matches!(self.op_of(lane), Some(&Op::Bin(Bin::Or | Bin::Add, a, b, _))
+                    if (quad_base(a) && k_of(b).is_some_and(|k| k < 4))
+                        || (quad_base(b) && k_of(a).is_some_and(|k| k < 4)))
+        };
+        let mut n = 0;
+        for block in &self.blocks {
+            for &id in &block.body {
+                let &Op::Call(f, ref args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                if self.funcs[f as usize].name.starts_with("dx.op.waveReadLaneAt")
+                    && args.get(2).is_some_and(|&lane| in_quad(lane))
+                {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Tests: the reached calls of a `dx.op` whose opcode is in `ops`, each with whether it
+    /// runs only behind the taken edge of a branch on `dx.op` `status_op`'s result `== k`:
+    /// some block that dominates the call has that branch's block as its only way in, and
+    /// is that branch's true side. (A call outside every such block could run where the
+    /// test failed.)
+    #[cfg(test)]
+    pub(crate) fn calls_behind_test(&self, ops: &[u32], status_op: u32, k: u64) -> Vec<(u32, bool)> {
+        let tree = self.dominator_tree();
+        let opcode = |v: V| -> Option<u32> {
+            let V::Inst(i) = v else { return None };
+            let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+            if !self.funcs[*f as usize].name.starts_with("dx.op.") {
+                return None;
+            }
+            self.int_k(*args.first()?).map(|(_, op)| op as u32)
+        };
+        let is_test = |c: V| {
+            let V::Inst(i) = c else { return false };
+            let Op::Cmp(pred::EQ, a, b) = self.insts[i as usize].op else { return false };
+            (opcode(a) == Some(status_op) && self.int_k(b).map(|x| x.1) == Some(k))
+                || (opcode(b) == Some(status_op) && self.int_k(a).map(|x| x.1) == Some(k))
+        };
+        let behind = |mut b: usize| loop {
+            if let [p] = tree.preds[b][..]
+                && let Some(Term::CondBr(c, yes, no)) = self.blocks[p].term
+                && yes == b
+                && no != b
+                && is_test(c)
+            {
+                return true;
+            }
+            if b == 0 {
+                return false;
+            }
+            b = tree.idom[b];
+        };
+        let mut out = Vec::new();
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                if let Some(op) = opcode(V::Inst(i)).filter(|op| ops.contains(op)) {
+                    out.push((op, behind(b)));
+                }
+            }
+        }
+        out
+    }
+
+    /// Tests: a phi's incoming (value, block) pairs; `None` for any other value.
+    #[cfg(test)]
+    pub(crate) fn phi_incoming(&self, v: V) -> Option<Vec<(V, usize)>> {
+        let V::Inst(i) = v else { return None };
+        let Op::Phi(incoming) = &self.insts[i as usize].op else { return None };
+        Some(incoming.clone())
+    }
+
+    /// Tests: the opcode of a call to a `dx.op`; `None` for any other value.
+    #[cfg(test)]
+    pub(crate) fn dx_opcode(&self, v: V) -> Option<u32> {
+        let V::Inst(i) = v else { return None };
+        let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+        if !self.funcs[*f as usize].name.starts_with("dx.op.") {
+            return None;
+        }
+        self.int_k(*args.first()?).map(|(_, op)| op as u32)
     }
 
     /// The blocks reached from the entry.
@@ -2772,6 +2923,25 @@ impl Module {
         if depth == 0 {
             return full;
         }
+        if !self.exact_ranges_now() {
+            return self.unsigned_max_of(v, i, bits, depth);
+        }
+        // Inside the exact range scope the bound is a pure function of `(v, bits, depth)` (the
+        // module does not change there): remember it, so `or`/`xor` (bounded twice, smeared
+        // and as a sum) and a phi whose induction bound fails (its entering values bounded
+        // again) do not walk the same tree again at every level.
+        let key = (v, bits, depth);
+        if let Some(&max) = self.range_memo.borrow().get(&key) {
+            return max;
+        }
+        let max = self.unsigned_max_of(v, i, bits, depth);
+        self.range_memo.borrow_mut().insert(key, max);
+        max
+    }
+
+    /// [`Self::unsigned_max`] of instruction `v` (`Inst(i)`), `depth` above 0.
+    fn unsigned_max_of(&self, v: V, i: u32, bits: u32, depth: u32) -> u64 {
+        let full = mask(bits);
         let bound = |x| self.unsigned_max(x, bits, depth - 1);
         let constant = |x| self.int_k(x).map(|(_, k)| k);
         let op = &self.insts[i as usize].op;
@@ -2786,8 +2956,17 @@ impl Module {
                         u64::MAX.checked_shr(bound(x).leading_zeros()).unwrap_or(0)
                     })
                 };
-                let a = possible(a);
-                if a == full { full } else { a | possible(b) }
+                let smeared = {
+                    let a = possible(a);
+                    if a == full { full } else { a | possible(b) }
+                };
+                if self.exact_ranges_now() {
+                    // Unsigned, `a | b = a + b - (a & b)` and `a ^ b <= a | b`: both at most
+                    // `a + b` (`ranges.rs`).
+                    smeared.min(bound(a).saturating_add(bound(b)).min(full))
+                } else {
+                    smeared
+                }
             }
             Op::Bin(Bin::Add, a, b, 0) => bound(a).saturating_add(bound(b)).min(full),
             Op::Bin(Bin::Mul, a, b, 0) => bound(a).saturating_mul(bound(b)).min(full),
@@ -2823,6 +3002,13 @@ impl Module {
                 }
             }
             Op::Phi(ref incoming) if !incoming.is_empty() => {
+                // First: the plain bound below of a counter is its own bound (one deeper) plus
+                // one, which the counter's bound found there makes finite but too large.
+                if self.exact_ranges_now()
+                    && let Some(counted) = self.induction_bound(i, incoming, bits, depth)
+                {
+                    return counted;
+                }
                 let mut max = 0;
                 for &(x, _) in incoming {
                     max = max.max(bound(x));
@@ -2842,6 +3028,11 @@ impl Module {
             }
             Op::Call(f, ref args) => {
                 let name = self.funcs[f as usize].name.as_str();
+                if self.exact_ranges_now()
+                    && let Some(max) = self.call_range(name, args, bits, depth)
+                {
+                    return max.min(full);
+                }
                 if name == "dx.op.legacyF32ToF16"
                     && args.first().and_then(|&o| self.int_k(o)) == Some((32, 130))
                 {
@@ -3104,7 +3295,9 @@ impl Module {
         };
         let mut terms = Vec::new();
         let mut offset = 0u32;
-        self.split_byte_address(at, 6, &mut terms, &mut offset);
+        // A 2 GiB bound is taken off only where the facts prove it idle, which merges reads
+        // exactly: the exact range facts may help (`opt/ranges.rs`).
+        self.with_exact_ranges(|| self.split_byte_address(at, 6, &mut terms, &mut offset));
         terms.sort_unstable();
         if terms.is_empty() && !offset.is_multiple_of(4) {
             return None;
@@ -7231,7 +7424,7 @@ mod wave_and_f16_tests {
         m.call(bf, f_side, vec![c2]);
         m.terminate(bf, Term::Ret);
 
-        m.optimise_with_branches(ALL, AmdBranches::Classifier);
+        m.optimise_with_branches(ALL, AmdBranches::Plain);
         assert!(
             matches!(m.blocks[entry].term, Some(Term::CondBr(c, t, f)) if c == cond && t == bf && f == bt),
             "expected flipped CondBr(cond, bf, bt), got {:?}",
@@ -7721,6 +7914,149 @@ mod finite_tests {
         k.keep(r);
         k.finish();
         assert_eq!(k.shape(k.b), (0, 0, 1), "non-negative finite factors");
+    }
+
+    /// `bitcast(select(c, i32 K1, i32 K2))` with `c` unknown: the float a console program's
+    /// choice of two literals (`s_cselect_b32`, `v_cndmask_b32`) becomes.
+    fn literal_choice(k: &mut F, x: u32, y: u32) -> V {
+        let u = k.unk_i32();
+        let zero = k.m.i32(0);
+        let c = k.m.cmp(k.b, pred::EQ, u, zero);
+        let (kx, ky) = (k.m.i32(x), k.m.i32(y));
+        let s = k.m.select(k.b, c, kx, ky);
+        k.m.cast(k.b, Cast::Bitcast, s, k.f32t)
+    }
+
+    /// With `exact_facts` the f32 facts see each constant of a choice of `i32` literals, by
+    /// the rule for a lone constant; without it, nothing (as before). Negative cases: a
+    /// choice with a zero, a denormal, a NaN, -0 or an infinity among its constants, or a
+    /// value that is not a constant.
+    #[test]
+    fn facts_see_each_constant_of_a_choice_of_literals_with_exact_facts() {
+        let b = |x: f32| x.to_bits();
+        for on in [false, true] {
+            let mut k = fkit();
+            k.m.set_exact_facts(on);
+            let unit = literal_choice(&mut k, b(1.0), b(0.0));
+            let signs = literal_choice(&mut k, b(-1.0), b(1.0));
+            let halves = literal_choice(&mut k, b(0.5), b(2.0));
+            let with_denormal = literal_choice(&mut k, b(1.0), 1);
+            let with_nan = literal_choice(&mut k, b(1.0), 0x7FC0_0000);
+            let with_minus_zero = literal_choice(&mut k, 0x8000_0000, b(1.0));
+            let with_inf = literal_choice(&mut k, b(1.0), b(f32::INFINITY));
+            let u = k.unk_i32();
+            let zero = k.m.i32(0);
+            let c = k.m.cmp(k.b, pred::EQ, u, zero);
+            let one = k.m.i32(b(1.0));
+            let s = k.m.select(k.b, c, one, u);
+            let with_unknown = k.m.cast(k.b, Cast::Bitcast, s, k.f32t);
+
+            let m = &k.m;
+            assert_eq!(m.is_provably_nonneg_f32(unit), on, "{{1, 0}} non-negative");
+            assert_eq!(m.is_provably_finite_f32(unit), on, "{{1, 0}} finite");
+            assert_eq!(m.max_abs_f32(unit), on.then_some(1.0), "{{1, 0}} at most 1");
+            assert!(!m.is_provably_nonzero_finite_f32(unit), "{{1, 0}} has a zero");
+
+            assert_eq!(m.is_provably_nonzero_finite_f32(signs), on, "{{-1, 1}} never ±0");
+            assert!(!m.is_provably_nonneg_f32(signs), "{{-1, 1}} has a negative");
+            assert_eq!(m.max_abs_f32(signs), on.then_some(1.0));
+
+            assert_eq!(m.is_provably_nonzero_finite_f32(halves), on);
+            assert_eq!(m.is_provably_nonneg_f32(halves), on);
+            assert_eq!(m.max_abs_f32(halves), on.then_some(2.0));
+
+            assert!(!m.is_provably_nonzero_finite_f32(with_denormal), "a denormal can flush");
+            assert!(!m.is_provably_nonneg_f32(with_denormal), "a denormal can flush");
+            assert_eq!(m.is_provably_finite_f32(with_denormal), on, "a denormal is finite");
+
+            assert!(!m.is_provably_finite_f32(with_nan) && !m.is_provably_nonneg_f32(with_nan));
+            assert!(!m.is_provably_nonzero_finite_f32(with_nan));
+
+            assert!(!m.is_provably_nonneg_f32(with_minus_zero), "-0 has the sign bit");
+            assert!(!m.is_provably_nonzero_finite_f32(with_minus_zero));
+            assert_eq!(m.is_provably_finite_f32(with_minus_zero), on);
+
+            assert!(!m.is_provably_finite_f32(with_inf) && !m.is_provably_nonzero_finite_f32(with_inf));
+            assert_eq!(m.is_provably_nonneg_f32(with_inf), on, "+Inf is non-negative, as alone");
+
+            assert!(!m.is_provably_finite_f32(with_unknown));
+            assert!(!m.is_provably_nonneg_f32(with_unknown));
+            assert!(!m.is_provably_nonzero_finite_f32(with_unknown));
+        }
+    }
+
+    /// A phi of `i32` literals (a loop's constant start, two paths' constants): each constant,
+    /// with `exact_facts`; a phi with `undef`, or of more than `MAX_K_CHOICES`, is unknown.
+    #[test]
+    fn facts_see_each_constant_of_a_phi_of_literals_with_exact_facts() {
+        for on in [false, true] {
+            let mut k = fkit();
+            k.m.set_exact_facts(on);
+            let entry = k.b;
+            let (l, r, join) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+            let u = k.unk_i32();
+            let zero = k.m.i32(0);
+            let c = k.m.cmp(entry, pred::EQ, u, zero);
+            k.m.terminate(entry, Term::CondBr(c, l, r));
+            k.m.terminate(l, Term::Br(join));
+            k.m.terminate(r, Term::Br(join));
+            let i32t = k.i32t;
+            let phi_of = |k: &mut F, xs: &[u32]| {
+                let p = k.m.phi(join, i32t);
+                let inc = xs.iter().enumerate().map(|(n, &x)| (k.m.i32(x), if n % 2 == 0 { l } else { r })).collect();
+                k.m.set_phi(p, inc);
+                k.m.cast(join, Cast::Bitcast, p, k.f32t)
+            };
+            let two = phi_of(&mut k, &[2.0f32.to_bits(), 0.25f32.to_bits()]);
+            let many = phi_of(&mut k, &[2.0f32.to_bits(); 9]);
+            let p = k.m.phi(join, i32t);
+            let one = k.m.i32(1.0f32.to_bits());
+            let undef = k.m.undef(i32t);
+            k.m.set_phi(p, vec![(one, l), (undef, r)]);
+            let with_undef = k.m.cast(join, Cast::Bitcast, p, k.f32t);
+
+            let m = &k.m;
+            assert_eq!(m.is_provably_nonzero_finite_f32(two), on);
+            assert_eq!(m.is_provably_nonneg_f32(two), on);
+            assert_eq!(m.max_abs_f32(two), on.then_some(2.0));
+            assert!(!m.is_provably_finite_f32(many), "more than MAX_K_CHOICES");
+            assert!(!m.is_provably_finite_f32(with_undef), "undef is any bits");
+            assert!(!m.is_provably_nonneg_f32(with_undef));
+        }
+    }
+
+    /// What the facts are for: `legacy_mul`'s zero tests of a factor that is a choice of
+    /// literals fold as they do for a lone literal, with `exact_facts` only. `{0.5, 2}` is
+    /// never ±0 (its test goes); `{1, 0}` times a non-negative finite value can drop both.
+    #[test]
+    fn legacy_mul_guards_of_a_choice_of_literals_fold_with_exact_facts() {
+        for on in [false, true] {
+            let mut k = fkit();
+            k.m.set_exact_facts(on);
+            let halves = literal_choice(&mut k, 0.5f32.to_bits(), 2.0f32.to_bits());
+            let y = k.unk_f32();
+            let r = k.legacy_mul(halves, y);
+            k.keep(r);
+            k.finish();
+            let want = if on { (1, 1, 1) } else { (1, 2, 1) };
+            assert_eq!(k.shape(k.b), want, "{{0.5, 2}} × y, exact_facts {on}");
+            if on {
+                assert_eq!(k.tested(k.b), Some(y), "only y's test is left");
+            }
+
+            let mut k = fkit();
+            k.m.set_exact_facts(on);
+            let unit = literal_choice(&mut k, 1.0f32.to_bits(), 0);
+            let x = k.unk_i32();
+            let mask = k.m.i32(255);
+            let xm = k.m.bin(k.b, Bin::And, x, mask);
+            let a = k.m.cast(k.b, Cast::UiToFp, xm, k.f32t);
+            let r = k.legacy_mul(unit, a);
+            k.keep(r);
+            k.finish();
+            let want = if on { (0, 0, 1) } else { (1, 2, 1) };
+            assert_eq!(k.shape(k.b), want, "{{1, 0}} × uitofp, exact_facts {on}");
+        }
     }
 
     #[test]

@@ -50,9 +50,13 @@ pub(crate) fn log(frames: f64) {
         })
         .collect();
     let [placed, given, lost, heaps, released] = crate::heaps::counts();
+    // batch B5: the heaps' makers (`crate::heaps`, "One maker a kind").
+    let [waited, waited_out, ahead, ahead_dropped, out_of_memory] = crate::heaps::growth_counts();
     tracing::debug!(
         "host objects made a frame: {:.1} ({:.2} MB) at {} places: {}; buffers placed in heaps of ours since the start: \
-         {placed} ({given} given back, {lost} whose piece is lost), in {heaps} heaps ({released} released since the start)",
+         {placed} ({given} given back, {lost} whose piece is lost), in {heaps} heaps ({released} released since the start); \
+         heap makers since the start: {waited} misses waited for another's heap ({waited_out} in vain), {ahead} upload \
+         heaps made ahead ({ahead_dropped} released at once), {out_of_memory} refused for want of memory",
         all as f64 / frames,
         bytes as f64 / frames / 1e6,
         sites.len(),

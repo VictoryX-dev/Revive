@@ -325,6 +325,19 @@ mod tests {
     }
 
     #[test]
+    fn title_threads_are_sampled_at_5_s_or_at_an_earlier_report() {
+        assert_eq!(sample_after_s(20), 5);
+        assert_eq!(sample_after_s(60), 5);
+        assert_eq!(sample_after_s(3), 3);
+    }
+
+    #[test]
+    fn sampling_without_a_sampler_does_nothing() {
+        // No sampler registered in unit tests: returns at once.
+        sample_title("test");
+    }
+
+    #[test]
     fn taker_and_slot_are_cache_line_isolated_and_took_shared_stays_local() {
         assert_eq!(align_of::<Taker>(), 64);
         assert_eq!(size_of::<Taker>(), 64);
@@ -490,16 +503,22 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
+            // The title's threads sampled this stall ([`sample_title`]).
+            let mut sampled = false;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
                 let now = crate::frame::current();
                 if now != frame {
-                    (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    (frame, since, said, sampled) = (now, std::time::Instant::now(), 0, false);
                     continue;
                 }
                 let s = since.elapsed().as_secs();
+                if !sampled && s >= sample_after_s(after_s()) {
+                    sampled = true;
+                    sample_title(&format!("no frame begun for {s} s (frame {frame})"));
+                }
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
@@ -510,6 +529,60 @@ pub(crate) fn start() {
             }
         });
     });
+}
+
+/// The seconds without a frame after which the title's threads are
+/// sampled: 5, well before the report at `VICTORYX_STALL_S` (20) and the
+/// title's own watchdog (which ended four of our runs after about 20 s,
+/// with nothing to say which title job had stopped); never later than the
+/// report when `VICTORYX_STALL_S` is set below 5.
+const SAMPLE_AFTER_S: u64 = 5;
+
+fn sample_after_s(report_s: u64) -> u64 {
+    SAMPLE_AFTER_S.min(report_s)
+}
+
+/// What samples the title's threads (`vx_loader::sample_title_threads`,
+/// [`title_samples_with`]): a line per thread in title code.
+static TITLE_SAMPLES: std::sync::OnceLock<fn() -> Vec<String>> = std::sync::OnceLock::new();
+
+/// Keeps `sample` for [`sample_title`].
+pub(crate) fn title_samples_with(sample: fn() -> Vec<String>) {
+    let _ = TITLE_SAMPLES.set(sample);
+}
+
+/// Where each title thread is, once per stall: its instruction pointer and
+/// the title return addresses on its stack, the known title functions
+/// named (the vehicle pool's, the title's lock). Each thread is stopped for
+/// a few microseconds, once; nothing runs until a stall.
+fn sample_title(why: &str) {
+    let Some(sample) = TITLE_SAMPLES.get() else { return };
+    let lines = sample();
+    if lines.is_empty() {
+        return;
+    }
+    let head = format!("stall: {why}; where the title's threads are");
+    to_stalls_log(&head, &lines);
+    tracing::warn!("{head}");
+    for line in &lines {
+        tracing::warn!("  stall: {line}");
+    }
+}
+
+/// Appends `head` and `lines` to `stalls.log` in `VICTORYX_DATA_DIR`, if
+/// set: first, since if what stopped the title is the log itself (a writer
+/// that no longer reads the output), the log lines never come out.
+fn to_stalls_log<'a>(head: &str, lines: impl IntoIterator<Item = &'a String>) {
+    let Some(dir) = std::env::var_os("VICTORYX_DATA_DIR") else { return };
+    use std::io::Write;
+    if let Ok(mut file) =
+        std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))
+    {
+        let _ = writeln!(file, "{head}");
+        for line in lines {
+            let _ = writeln!(file, "  {line}");
+        }
+    }
 }
 
 /// What prints every thread's stack (`vx_loader::dump_stacks`,
@@ -617,20 +690,8 @@ pub(crate) fn say(why: &str) {
         taker(1),
         locks.2
     );
-    // Into a file of its own first (`stalls.log` in `VICTORYX_DATA_DIR`):
-    // if what stopped the title is the log itself (a writer that no
-    // longer reads the output), the lines below never come out.
-    if let Some(dir) = std::env::var_os("VICTORYX_DATA_DIR") {
-        use std::io::Write;
-        if let Ok(mut file) =
-            std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))
-        {
-            let _ = writeln!(file, "{head}");
-            for line in lines.iter().chain(&queues) {
-                let _ = writeln!(file, "  {line}");
-            }
-        }
-    }
+    // Into a file of its own first ([`to_stalls_log`]).
+    to_stalls_log(&head, lines.iter().chain(&queues));
     tracing::warn!("{head}");
     for line in lines.iter().chain(&queues) {
         tracing::warn!("  stall: {line}");

@@ -154,7 +154,15 @@ pub(crate) fn tight_buffer_align(device: &ID3D12Device) -> Option<u64> {
 }
 
 unsafe extern "C" {
-    fn vx_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn vx_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        narrow: i32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
+    #[cfg(test)]
+    fn vx_d3d12ma_search_differs(seed: u64, steps: u32) -> i64;
     fn vx_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -470,6 +478,14 @@ impl AllocatorCell {
 
 static ALLOCATOR: AllocatorCell = AllocatorCell::new();
 
+/// Whether a heap's last search for a place leaves out the free lists that
+/// cannot hold the texture (`VICTORYX_TEXHEAP_FAST_SEARCH`): the place found
+/// is the same.
+fn fast_search() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "VICTORYX_TEXHEAP_FAST_SEARCH", "placed textures: narrowed heap search")
+}
+
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR.get_or_make(crate::host::now_ms, || make_allocator(host))
 }
@@ -484,7 +500,7 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
             let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                 .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
             let mut heaps = std::ptr::null_mut();
-            vx_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut heaps).ok()?;
+            vx_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, i32::from(fast_search()), &mut heaps).ok()?;
             Ok(Allocator { heaps, block, alloc_cache: AllocCache::default() })
         })()
     };
@@ -625,6 +641,18 @@ mod tests {
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             Flags: D3D12_RESOURCE_FLAG_NONE,
+        }
+    }
+
+    /// The narrowed search for a place (`VICTORYX_TEXHEAP_FAST_SEARCH`) finds
+    /// what the whole one does: sizes from 4 KiB to 4 MiB in a block that
+    /// fills up and fragments.
+    #[test]
+    fn the_narrowed_search_finds_the_same_places() {
+        for seed in [1, 0x9e37_79b9_7f4a_7c15, 0xdead_beef_cafe, 77] {
+            // SAFETY: works on blocks of its own, with no device.
+            let differs = unsafe { vx_d3d12ma_search_differs(seed, 60_000) };
+            assert_eq!(differs, -1, "seed {seed:#x}: the first step that differs");
         }
     }
 
@@ -878,6 +906,7 @@ mod tests {
                     device.as_raw(),
                     adapter.as_raw(),
                     block_bytes,
+                    1,
                     &mut heaps,
                 )
             };

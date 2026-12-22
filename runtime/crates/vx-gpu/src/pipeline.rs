@@ -153,6 +153,42 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// A copy of a program that is not translated yet, whose translation goes
+    /// when the copy does, for a pipeline made only for its blob
+    /// (`make::Passing`). `None`: translated already, or its code is a
+    /// replacement's, which the program itself keeps.
+    pub(crate) fn unkept(&self) -> Option<Arc<Shader>> {
+        if self.translated.get().is_some() || crate::shader_replace::has(&self.hash, self.stage) {
+            return None;
+        }
+        Some(Arc::new(Shader {
+            stage: self.stage,
+            hash: self.hash.clone(),
+            full_hash: self.full_hash,
+            cull: self.cull,
+            container: self.container.clone(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            lists: OnceLock::new(),
+        }))
+    }
+
+    /// A copy ([`Shader::unkept`]) is let go: its translation is no longer
+    /// among those [`KEPT`].
+    pub(crate) fn let_go(&self) {
+        if let Some(Some(t)) = self.translated.get() {
+            KEPT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            KEPT[3].fetch_sub(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Does not translate if its `copy` ([`Shader::unkept`]) did not.
+    pub(crate) fn fails_as(&self, copy: &Shader) {
+        if matches!(copy.translated.get(), Some(None)) {
+            let _ = self.translated.set(None);
+        }
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -385,9 +421,11 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     }
     let began = std::time::Instant::now();
     let mut made_here = false;
-    let t = cell.get_or_init(|| {
-        made_here = true;
-        init()
+    let t = split::time(split::Step::Translate, || {
+        cell.get_or_init(|| {
+            made_here = true;
+            init()
+        })
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
@@ -648,6 +686,9 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// A list has set it and [`ask_ahead`] handed it on once: it is made,
+    /// or asked for at the draw's priority, so later sets skip the ask.
+    ahead: std::sync::atomic::AtomicBool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -677,6 +718,32 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+/// List method, at a list's setting of `this` (before its draws or
+/// dispatches ask for it with [`host_pipeline`]): its host pipeline is asked
+/// for now, without waiting (`make::ask_ahead`, `VICTORYX_PIPELINE_ASK_AHEAD`),
+/// so the pipelines one list misses are made at the same time on the workers
+/// rather than one after another at each draw. Never waits, never skips or
+/// changes a draw: the draw still waits for its pipeline as before.
+///
+/// Once per title pipeline: after the first ask it is made, or asked for at
+/// the draw's priority and kept once made. The structure builder's and the
+/// skipped ones (`VICTORYX_SKIP_PIPELINES`) are never made, so never asked.
+/// Only where the title's watchdog is fed (`make::ask_ahead`).
+pub(crate) fn ask_ahead(this: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return;
+    }
+    let p = pipeline(this);
+    if p.ahead.load(Relaxed) || p.ahead.swap(true, Relaxed) {
+        return;
+    }
+    if p.builder || p.shaders.is_empty() || skipped_shader(&p.shaders).is_some() {
+        return;
+    }
+    make::ask_ahead(&p.host);
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
@@ -703,6 +770,12 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Whether a draw's translation may wait for a pipeline compile now
+/// (`make::asked_unmade`): the prefix send stays back then.
+pub(crate) fn asked_unmade() -> bool {
+    make::asked_unmade()
 }
 
 /// Host pipelines, for the performance panel: made (compiled by the
@@ -860,6 +933,7 @@ fn hand_out(
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
+        ahead: std::sync::atomic::AtomicBool::new(false),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
@@ -1062,6 +1136,14 @@ pub(crate) use make::{lower_background_thread_priority, set_glass_safe};
 mod manifest;
 pub(crate) use manifest::{PIPELINE_SOURCES, SHADER_DATA_SOURCES};
 pub(crate) mod samplers;
+mod split;
+mod waited;
+
+/// The title presented a frame: the lane made in play stands back after a
+/// slow one (`make::note_present`, `VICTORYX_WARM_BACKOFF_MS`).
+pub(crate) fn note_present() {
+    make::note_present();
+}
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1072,7 +1154,24 @@ pub(crate) fn save_lists_soon() {
 /// The pipelines' part of the report when the host device is removed
 /// (`blobs::removal_note`).
 pub(crate) fn removal_note() -> String {
-    blobs::removal_note()
+    let mut note = blobs::removal_note();
+    // batch B3
+    for more in REMOVAL_NOTES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        note.push_str("; ");
+        note.push_str(&more());
+    }
+    note
+}
+
+// batch B3
+/// What the runtime adds to the report of the host device's removal, in the
+/// order added (`apps/victory` `constheap`: where the title's constant heap
+/// stood, since a heap run dry ends in a device loss too).
+static REMOVAL_NOTES: std::sync::Mutex<Vec<fn() -> String>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds `note` to what the report of the host device's removal says.
+pub fn notes_at_removal(note: fn() -> String) {
+    REMOVAL_NOTES.lock().unwrap_or_else(|e| e.into_inner()).push(note);
 }
 
 /// `dump` prints every thread's stack (`vx_loader::dump_stacks`); the
@@ -1080,6 +1179,13 @@ pub(crate) fn removal_note() -> String {
 /// (`crate::stall`).
 pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
+}
+
+/// `sample` says where each title thread is (`vx_loader::sample_title_threads`),
+/// a line per thread; the stall observer calls it once per stall, after
+/// 5 s without a frame (`crate::stall`).
+pub fn title_samples_at_stall(sample: fn() -> Vec<String>) {
+    crate::stall::title_samples_with(sample);
 }
 
 pub use make::configure_graphics_pipeline_residency;
@@ -1123,8 +1229,13 @@ pub(crate) fn prepare_host() {
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    make::end_play_lane();
     blobs::end();
     blobs::save_created();
+    // What first draws waited for in this run (`VICTORYX_WARM_BY_WAITS`).
+    waited::save();
+    // How much of the waits in play was reading blobs from disk.
+    make::say_wait_reads();
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).
@@ -1241,4 +1352,44 @@ pub(crate) fn make_waiting() -> u64 {
 pub(crate) fn rec_counters() -> [u64; 2] {
     let (from_blob, compiled) = blobs::in_play_counts();
     [make::blocked_us_total(), from_blob.n + compiled.n]
+}
+
+#[cfg(test)]
+mod ask_ahead_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    fn unmade(builder: bool) -> Box<Pipeline> {
+        Box::new(Pipeline {
+            object: Object::new(&FUNCTIONS),
+            packet: [0; 8],
+            shaders: Vec::new(),
+            bound: AtomicBool::new(false),
+            host: Arc::new(make::Pending::new(Vec::new(), None)),
+            quad: OnceLock::new(),
+            builder,
+            ahead: AtomicBool::new(false),
+        })
+    }
+
+    /// A list's unsetting of its pipeline asks for nothing.
+    #[test]
+    fn null_is_a_no_op() {
+        ask_ahead(std::ptr::null());
+    }
+
+    /// The structure builder's, and one with no shaders, are never made:
+    /// asked once, they are passed over, and never handed to the workers.
+    #[test]
+    fn never_made_ones_are_passed_over_once() {
+        for builder in [true, false] {
+            let p = unmade(builder);
+            let this: This = std::ptr::from_ref(&*p).cast();
+            ask_ahead(this);
+            assert!(p.ahead.load(Relaxed));
+            ask_ahead(this);
+            assert!(p.ahead.load(Relaxed));
+            assert_eq!(Arc::strong_count(&p.host), 1);
+        }
+    }
 }

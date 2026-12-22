@@ -114,10 +114,10 @@ pub static FIXES: &[Fix] = &[
     Fix {
         key: "amd_fast_fp",
         symptom: "AMD fast floating-point shader ops",
-        help: "Selective fast-FP shader math on AMD GPUs. Turn off only if diagnosing rendering glitches; shaders re-translate at the next start.",
+        help: "Fast (inexact) floating-point shader math on AMD GPUs: a few fps, at the cost of results that differ from the console's. Off by default; shaders re-translate at the next start.",
         env: "VICTORYX_AMD_FAST_FP",
         choices: &[("off", "0"), ("on", "1")],
-        default: "on (AMD)",
+        default: "off",
         expert: true,
         rebuild: true,
     },

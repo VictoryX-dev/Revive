@@ -26,8 +26,10 @@ const COPY_BYTES: usize = 512 << 10;
 const COPY_SLACK: usize = 64 << 10;
 
 thread_local! {
-    /// A walking thread's copy of the stack it walks, made before any suspend.
-    static COPY: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; COPY_BYTES + COPY_SLACK]);
+    /// A walking thread's copy of the stack it walks, made before any suspend,
+    /// and how much of it an earlier walk wrote (zeros after that).
+    static COPY: std::cell::RefCell<(Vec<u8>, usize)> =
+        std::cell::RefCell::new((vec![0; COPY_BYTES + COPY_SLACK], 0));
 }
 
 /// Reads `VICTORYX_STACKS` and, if set, starts a thread that prints every
@@ -70,32 +72,8 @@ struct Aligned(CONTEXT);
 /// only while its context is read and unwound into a buffer allocated
 /// beforehand (it may hold the heap lock).
 pub fn dump_stacks() {
-    // SAFETY: plain queries and a snapshot of this process's threads.
-    let (me, process, snapshot) = unsafe {
-        (
-            GetCurrentThreadId(),
-            GetCurrentProcessId(),
-            CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0),
-        )
-    };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return;
-    }
-    let mut ids = Vec::new();
-    // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
-    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-    entry.dwSize = size_of::<THREADENTRY32>() as u32;
-    // SAFETY: `snapshot` is open; `entry` is sized.
-    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
-    while more {
-        if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
-            ids.push(entry.th32ThreadID);
-        }
-        // SAFETY: as above.
-        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
-    }
-    // SAFETY: we opened it.
-    unsafe { CloseHandle(snapshot) };
+    // SAFETY: the calling thread's id.
+    let ids = thread_ids(unsafe { GetCurrentThreadId() });
     eprintln!("ReVIve: stacks of {} threads", ids.len());
     for id in ids {
         // SAFETY: opens a thread of our own process.
@@ -123,8 +101,37 @@ pub fn dump_stacks() {
     }
 }
 
+/// The process's threads but `me`.
+pub(crate) fn thread_ids(me: u32) -> Vec<u32> {
+    // SAFETY: plain queries and a snapshot of this process's threads.
+    let (process, snapshot) = unsafe { (GetCurrentProcessId(), CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let mut ids = Vec::new();
+    // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<THREADENTRY32>() as u32;
+    // SAFETY: `snapshot` is open; `entry` is sized.
+    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    while more {
+        if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
+            ids.push(entry.th32ThreadID);
+        }
+        // SAFETY: as above.
+        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: we opened it.
+    unsafe { CloseHandle(snapshot) };
+    ids
+}
+
+/// One walk at a time: two walkers could stop each other for good. Taken
+/// before a thread is stopped and given back after it goes on.
+pub(crate) static WALK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The thread's frames and its current and base scheduling priority (0-31).
-fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
+pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     // The copy's buffer is made now, before the suspend below (a suspended
     // thread may hold the heap's lock).
@@ -150,9 +157,6 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     if status != 0 || info.teb.is_null() {
         return (frames, (0, 0));
     }
-    // SAFETY: the TEB of a live thread of this process: its NT_TIB holds
-    // the stack base at +8 and the stack limit at +0x10.
-    let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
     // SAFETY: zeroed is a valid CONTEXT.
     let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;
@@ -162,8 +166,12 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     // the kernel, which fails where memory is missing instead of faulting;
     // the buffer was made before the suspend.
     COPY.with(|copy| {
-        let mut copy = copy.borrow_mut();
+        let (copy, written) = &mut *copy.borrow_mut();
         let mut got = None;
+        let walk = WALK.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::threads::exiting() {
+            return;
+        }
         // SAFETY: suspends, reads and resumes a thread that is not this one;
         // nothing between suspend and resume allocates or takes a lock the
         // thread could hold.
@@ -172,6 +180,18 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
                 return;
             }
             if GetThreadContext(thread, &mut context.0) != 0 {
+                // Its TEB, read now that it cannot end: the stack's base is at
+                // +8 and its limit at +0x10. Through the kernel too: a thread
+                // that had ended already has none.
+                let mut bounds = [0usize; 2];
+                ReadProcessMemory(
+                    GetCurrentProcess(),
+                    info.teb.add(1).cast(),
+                    (&raw mut bounds).cast(),
+                    size_of_val(&bounds),
+                    std::ptr::null_mut(),
+                );
+                let [high, low] = bounds;
                 let rsp = context.0.Rsp as usize;
                 let want = high.saturating_sub(rsp).min(COPY_BYTES);
                 let mut read = 0usize;
@@ -184,13 +204,16 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
                         want,
                         &mut read,
                     ) != 0;
-                got = Some(if ok { want } else { read });
+                got = Some((if ok { want } else { read }, want));
             }
             ResumeThread(thread);
         }
-        if let Some(len) = got {
-            copy[len..].fill(0);
-            unwind_copy(context.0, &copy, len, &mut frames);
+        drop(walk);
+        if let Some((len, asked)) = got {
+            // (A read that failed may have written more than it says.)
+            copy[len..asked.max(*written)].fill(0);
+            *written = len;
+            unwind_copy(context.0, copy, len, &mut frames);
         }
     });
     (frames, (info.priority, info.base_priority))
@@ -211,7 +234,7 @@ fn start_of(thread: HANDLE) -> usize {
     start
 }
 
-fn name_of(thread: HANDLE) -> String {
+pub(crate) fn name_of(thread: HANDLE) -> String {
     let mut name = std::ptr::null_mut();
     // SAFETY: the system allocates the string; we free it with LocalFree.
     unsafe {

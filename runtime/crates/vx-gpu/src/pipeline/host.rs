@@ -175,6 +175,75 @@ impl GraphicsState {
         self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
     }
 
+    /// Whether it draws to colour targets with no depth test: screen passes
+    /// and most effects (`super::make`, the order of those made in play).
+    pub(crate) fn draws_without_depth(&self) -> bool {
+        let tests_depth = self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN;
+        self.targets.NumRenderTargets > 0 && !tests_depth
+    }
+
+    /// Whether it draws depth-tested to colour targets: the world's geometry
+    /// and its materials, the draws `VICTORYX_ASYNC_GEOMETRY` may leave out
+    /// while their pipeline is made (`super::make::skips_unmade_geometry`).
+    /// Not a depth-only pass (a shadow map's casters, missing from a cached
+    /// cascade for its lifetime) and not a screen pass or an effect.
+    pub(crate) fn draws_depth_tested_colour(&self) -> bool {
+        let tests_depth = self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN;
+        self.targets.NumRenderTargets > 0 && tests_depth
+    }
+
+    /// The state the title is likely to create next for the same shaders, in
+    /// play and for a draw of the same frame, so that the driver compiles it
+    /// while the frame stands (200 to 700 ms each on an RX 9070 XT). Of 39 such
+    /// creations in 8 minutes 33 were one of these two:
+    ///
+    /// - a material of the six-target geometry pass, again with the first
+    ///   target alone and 16-bit depth;
+    /// - a depth-only one with 16-bit depth (a shadow's), again with both
+    ///   faces and conservative rasterization.
+    ///
+    /// Only a guess at what to make ahead: what a draw gets is always made
+    /// from the title's own description.
+    pub(crate) fn foreseen(&self) -> Option<GraphicsState> {
+        const DEPTH32_STENCIL: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        // An input layout's names are pointed into: not copied here, and
+        // neither kind has one (both are drawn by mesh shaders).
+        if !self.inputs.is_empty() || self.samples.Count != 1 {
+            return None;
+        }
+        let first = self.targets.RTFormats[0];
+        let mut next = GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs: Vec::new(),
+            names: Vec::new(),
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+            described: OnceLock::new(),
+        };
+        match self.targets.NumRenderTargets {
+            6 if first == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB && self.depth_format == DEPTH32_STENCIL => {
+                next.targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+                next.targets.RTFormats[0] = first;
+                next.depth_format = DXGI_FORMAT_D16_UNORM;
+            }
+            0 if self.depth_format == DXGI_FORMAT_D16_UNORM
+                && self.rasterizer.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF =>
+            {
+                next.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+                next.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+            }
+            _ => return None,
+        }
+        Some(next)
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -635,15 +704,30 @@ impl Stage {
 
 /// Whether replaced rectangle-list vertex shaders bypass `rect_list_gs` and
 /// expand console rectangles into triangle lists directly via `SV_VertexID`
-/// (2 triangles = 6 vertices per 3-vertex rectangle). Defaults ON unless
-/// `VICTORYX_ZERO_GS_RECT=0` (or `off`/`false`/`no`).
+/// (2 triangles = 6 vertices per 3-vertex rectangle). `VICTORYX_ZERO_GS_RECT=1`
+/// (or `on`/`true`/`yes`) or `0` (or `off`/`false`/`no`) says; unset, it is on only
+/// when the retired replacements are read (`VICTORYX_RETIRED_REPLACEMENTS=0`): the
+/// five rectangle vertex replacements it needs are all retired
+/// (`shader_replace::RETIRED`), so by default it is off and the rectangle
+/// pipelines are as on a build without those files.
 pub(crate) fn zero_gs_rect_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_zero_gs_rect(std::env::var("VICTORYX_ZERO_GS_RECT").ok().as_deref()))
+    *ON.get_or_init(|| {
+        parse_zero_gs_rect(
+            std::env::var("VICTORYX_ZERO_GS_RECT").ok().as_deref(),
+            crate::shader_replace::retired_left_out(),
+        )
+    })
 }
 
-fn parse_zero_gs_rect(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+/// `raw` as [`zero_gs_rect_enabled`] reads it; unset or another word follows
+/// `!retired_left_out`.
+fn parse_zero_gs_rect(raw: Option<&str>, retired_left_out: bool) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => !retired_left_out,
+    }
 }
 
 /// How a graphics pipeline handles console rectangle-list (`RECTANGLES`) draws.
@@ -768,11 +852,28 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 /// The sun-tile depth pass and classifier can misclassify whole 16x16 tiles
-/// with promoted bindings on NVIDIA Ada. Select the unpromoted translation
-/// before building both the binding plan and the PSO.
-fn nvidia_lean_compute_guard(shaders: &[Arc<Shader>], host_nvidia: bool) -> bool {
+/// with promoted bindings: first seen on NVIDIA Ada, then reported on AMD
+/// and Intel too (black sunlit blocks). Select the unpromoted translation
+/// before building both the binding plan and the PSO. Unpromoted bindings
+/// change only how the two programs bind what they read, never what they
+/// compute. On every vendor unless `VICTORYX_SUN_TILE_GUARD` is `0`/`off`
+/// (NVIDIA only, as before); [`sun_tile_guard_everywhere`]. Ported from
+/// skuza-oss/vodka 1280548 (#2571, GPL-3.0-or-later).
+fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>], host_nvidia: bool, everywhere: bool) -> bool {
     const SUN_TILE_HASHES: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
-    host_nvidia && matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
+    (everywhere || host_nvidia)
+        && matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
+}
+
+/// [`sun_tile_lean_compute_guard`] on every vendor: on unless
+/// `VICTORYX_SUN_TILE_GUARD` is `0` or `off`. It changes two pipelines'
+/// root signatures, so it is part of the warm manifest's identity (not
+/// runtime-only).
+fn sun_tile_guard_everywhere() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(vx_core::switch::word("VICTORYX_SUN_TILE_GUARD", &["0", "1", "off", "on"]), Some("0" | "off"))
+    })
 }
 
 /// Retry only an invalid layout that still has promotions to remove.
@@ -786,11 +887,11 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        let lean = nvidia_lean_compute_guard(shaders, vx_shader::emit::host_nvidia());
+        let lean = sun_tile_lean_compute_guard(shaders, vx_shader::emit::host_nvidia(), sun_tile_guard_everywhere());
         if lean {
             static LOGGED: std::sync::Once = std::sync::Once::new();
             LOGGED.call_once(|| {
-                tracing::info!(?shaders, "NVIDIA sun-tile guard active: using unpromoted bindings");
+                tracing::info!(?shaders, "sun-tile guard active: using unpromoted bindings");
             });
         }
         Self::build(shaders, g, quad, lean)
@@ -873,12 +974,9 @@ impl HostPipeline {
             let original = picked[0];
             let stage_lean = bound[0].lean || bound[0].lists;
             if !original.replaced && !ms.container.is_empty() {
-                let linked = vx_shader::emit::link_mesh(
-                    &ms.container,
-                    &stage_dxils[0],
-                    &stage_dxils[1],
-                    stage_lean,
-                );
+                let linked = super::split::time(super::split::Step::Link, || {
+                    vx_shader::emit::link_mesh(&ms.container, &stage_dxils[0], &stage_dxils[1], stage_lean)
+                });
                 match linked {
                     Ok(None) => {}
                     Ok(Some(mut linked)) => {
@@ -891,7 +989,9 @@ impl HostPipeline {
                         let pixel = picked[1];
                         let ps_lean = bound[1].lean || bound[1].lists;
                         if !pixel.replaced && !ps.container.is_empty() {
-                            let mut compact = vx_shader::emit::link_pixel(&ps.container, masked, ps_lean)
+                            let mut compact = super::split::time(super::split::Step::Link, || {
+                                vx_shader::emit::link_pixel(&ps.container, masked, ps_lean)
+                            })
                                 .map_err(|e| tracing::warn!(?shaders, %e, "pixel signature link failed"))
                                 .ok()?;
                             let bytes = std::mem::take(&mut compact.dxil);
@@ -962,7 +1062,10 @@ impl HostPipeline {
         // signature (larpcity/larp #2206 / Androtim/MiniXS #480, GPL-3.0-or-later) so
         // NVIDIA's DXCache cannot serve stale pre-upgrade entries. No-op on AMD/Intel/Wine.
         samplers.extend(super::samplers::sentinel(&places));
-        let (root, root_blob_arc) = match root_signature(&host.device, &params, &samplers, compute.is_some(), mesh.is_some()) {
+        let signed = super::split::time(super::split::Step::Root, || {
+            root_signature(&host.device, &params, &samplers, compute.is_some(), mesh.is_some())
+        });
+        let (root, root_blob_arc) = match signed {
             Ok(root) => root,
             Err(e) if retry_lean(can_reduce, &e) => {
                 tracing::warn!(error = %e, ?shaders, dwords, quad, "host root signature: retrying invalid layout without promotions");
@@ -2146,13 +2249,14 @@ mod cache_tests {
         };
         for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
             let shaders = [guard_shader("compute", hash)];
-            assert!(nvidia_lean_compute_guard(&shaders, true));
-            assert!(!nvidia_lean_compute_guard(&shaders, false));
+            assert!(sun_tile_lean_compute_guard(&shaders, true, false));
+            assert!(sun_tile_lean_compute_guard(&shaders, false, true), "every vendor by default");
+            assert!(!sun_tile_lean_compute_guard(&shaders, false, false), "NVIDIA only with the switch off");
             for stage in ["vertex", "pixel", "mesh"] {
-                assert!(!nvidia_lean_compute_guard(&[guard_shader(stage, hash)], true));
+                assert!(!sun_tile_lean_compute_guard(&[guard_shader(stage, hash)], true, true));
             }
         }
-        assert!(!nvidia_lean_compute_guard(&[guard_shader("compute", "2f03a2df10503cee")], true));
+        assert!(!sun_tile_lean_compute_guard(&[guard_shader("compute", "2f03a2df10503cee")], true, true));
         assert!(retry_lean(true, &E_INVALIDARG.into()));
         assert!(!retry_lean(false, &E_INVALIDARG.into()));
         assert!(!retry_lean(true, &E_OUTOFMEMORY.into()));
@@ -2295,6 +2399,33 @@ mod quad_mask_tests {
         g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(3);
         g.samples.Count = 1;
         g
+    }
+
+    #[test]
+    fn a_pass_without_a_depth_test_or_a_depth_target_draws_without_depth() {
+        let mut state = GraphicsState::default();
+        assert!(!state.draws_without_depth(), "no colour target");
+        state.targets.NumRenderTargets = 1;
+        assert!(state.draws_without_depth(), "a depth test with nothing to test against");
+        state.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert!(!state.draws_without_depth());
+        state.depth.DepthEnable = false.into();
+        assert!(state.draws_without_depth());
+    }
+
+    #[test]
+    fn only_depth_tested_colour_draws_are_geometry_left_out_while_made() {
+        let mut state = GraphicsState::default();
+        state.depth.DepthEnable = true.into();
+        state.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert!(!state.draws_depth_tested_colour(), "depth only: a shadow's casters");
+        state.targets.NumRenderTargets = 1;
+        assert!(state.draws_depth_tested_colour());
+        state.depth_format = DXGI_FORMAT_UNKNOWN;
+        assert!(!state.draws_depth_tested_colour(), "no depth target");
+        state.depth_format = DXGI_FORMAT_D32_FLOAT;
+        state.depth.DepthEnable = false.into();
+        assert!(!state.draws_depth_tested_colour(), "a screen pass or an effect");
     }
 
     #[test]
@@ -2520,14 +2651,21 @@ mod direct_tests {
 
     #[test]
     fn zero_gs_rect_switch_and_fallback_policy() {
-        assert!(super::parse_zero_gs_rect(None));
-        assert!(super::parse_zero_gs_rect(Some("")));
-        assert!(super::parse_zero_gs_rect(Some("1")));
-        assert!(super::parse_zero_gs_rect(Some("on")));
-        assert!(!super::parse_zero_gs_rect(Some("0")));
-        assert!(!super::parse_zero_gs_rect(Some(" off ")));
-        assert!(!super::parse_zero_gs_rect(Some("FALSE")));
-        assert!(!super::parse_zero_gs_rect(Some("no")));
+        // Unset (or no switch word): off while the retired replacements (its five
+        // rectangle vertex programs among them) are left out, on when they are read.
+        for retired_left_out in [true, false] {
+            assert_eq!(super::parse_zero_gs_rect(None, retired_left_out), !retired_left_out);
+            assert_eq!(super::parse_zero_gs_rect(Some(""), retired_left_out), !retired_left_out);
+            assert_eq!(super::parse_zero_gs_rect(Some("2"), retired_left_out), !retired_left_out);
+            // Said: as said, whatever the retired list.
+            assert!(super::parse_zero_gs_rect(Some("1"), retired_left_out));
+            assert!(super::parse_zero_gs_rect(Some(" ON "), retired_left_out));
+            assert!(super::parse_zero_gs_rect(Some("yes"), retired_left_out));
+            assert!(!super::parse_zero_gs_rect(Some("0"), retired_left_out));
+            assert!(!super::parse_zero_gs_rect(Some(" off "), retired_left_out));
+            assert!(!super::parse_zero_gs_rect(Some("FALSE"), retired_left_out));
+            assert!(!super::parse_zero_gs_rect(Some("no"), retired_left_out));
+        }
 
         // Zero-GS only activates when topology is RECTANGLES, VS was replaced by
         // `shader_replace`, AND `VICTORYX_ZERO_GS_RECT` is enabled.

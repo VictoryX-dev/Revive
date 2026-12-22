@@ -66,6 +66,7 @@ The runtime requires its compiled replacement shaders (`runtime/shaders/replace/
 
 - **In a build tree:** `cargo build` invokes `apps/victory/build.rs`, compiling each shader into `runtime\target\shader-replace\<hash>.<stage>.dxil` (validated, reflection and debug info stripped), plus `heap-2097152\` variants for shaders including `view_heap_layout.hlsli` and `nvidia-od\` variants where required, and copies `.views`/`.interface` files beside them. `revive-runtime.exe` automatically checks `shader-replace\` beside itself and up to two parent folders (finding `target\shader-replace`).
 - **In a package:** `shader-replace\` sits beside `revive-runtime.exe` (or override with `VICTORYX_SHADER_REPLACE=<folder>`).
+- **Build kind (`rt-counts.txt`):** a few replacements count their ray-tracing position reads only in the diagnostics build (`VICTORYX_RT_COUNTS`), so `build.rs` writes `diagnostics` or `release` into `shader-replace\rt-counts.txt`. `package.ps1` warns when it does not match the package; a diagnostics runtime given a `release` folder says in its report that those reads are not counted. `build-release.ps1 -DiagnosticShaderReplaceDir` (or `VICTORYX_SHADER_REPLACE_DIAGNOSTIC`) gives the Diagnostic package a folder of its own kind.
 - **Pinned release DXC:** Official packages compile replacement shaders with pinned **DXC 1.8.2502** (fetched and SHA-256-verified by `scripts/fetch-third-party.ps1`), because other DXC versions previously emitted containers that caused GPU hangs.
 
 ---

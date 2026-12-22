@@ -13,8 +13,8 @@ use anyhow::{Result, bail};
 use vx_pe::ImageInfo;
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
-    VirtualAlloc, VirtualProtect,
+    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
+    PAGE_READWRITE, VirtualAlloc, VirtualProtect,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -214,14 +214,105 @@ pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
     near_block(base, size, 4096)
 }
 
+/// Address space held next to the main image from the moment it is
+/// mapped, from which [`near_block`] hands out pages before it searches.
+/// Everything the process maps later (heaps, the driver's, the title's own
+/// memory) can fill the 2 GiB around the image before all hooks are in;
+/// their pages then come from here, not from a search that may find
+/// nothing (`NoRoom`) or probe thousands of addresses first. Pages are
+/// also packed 4 KiB at a time, not one 64 KiB granule each.
+///
+/// Ported from MrEikka/jaxe c3a9cd2 (GPL-3.0-or-later).
+static RESERVE: std::sync::Mutex<Reserve> = std::sync::Mutex::new(Reserve {
+    start: 0,
+    end: 0,
+    used: 0,
+});
+
+/// How much address space [`reserve_near`] holds (reserved only: nothing
+/// is committed until a page is handed out).
+const RESERVE_LEN: usize = 32 << 20;
+
+/// Address space reserved as `[start, end)`, of which the first `used`
+/// bytes are handed out. Empty (`start` 0) when nothing is held.
+struct Reserve {
+    start: usize,
+    end: usize,
+    used: usize,
+}
+
+impl Reserve {
+    /// Commits `len` bytes (whole pages) of the held space, if they are
+    /// left and lie within `rel32` reach of `[base, base + size)`: the
+    /// search's reach, 1 GiB each side of the image.
+    fn take(&mut self, base: usize, size: usize, len: usize) -> Option<*mut u8> {
+        let at = self.start + self.used;
+        let room = len.next_multiple_of(4096);
+        let fits = self.start != 0
+            && at + room <= self.end
+            && at >= base.saturating_sub(1 << 30)
+            && at + room <= base + size + (1 << 30);
+        if !fits {
+            return None;
+        }
+        // SAFETY: pages of our own reservation, not handed out before.
+        let p = unsafe { VirtualAlloc(at as *const c_void, room, MEM_COMMIT, PAGE_READWRITE) };
+        if p.is_null() {
+            return None;
+        }
+        self.used += room;
+        Some(p.cast())
+    }
+}
+
+/// Reserves (commits nothing) [`RESERVE_LEN`] bytes near the image at
+/// `[base, base + size)` for [`near_block`]. Called right after the image
+/// is mapped, before anything else takes the space around it. Without
+/// room nothing is held and pages are searched for as before.
+pub(crate) fn reserve_near(base: usize, size: usize) {
+    if size >= 1 << 30 {
+        return;
+    }
+    match search(base, size, RESERVE_LEN, MEM_RESERVE, PAGE_NOACCESS) {
+        Ok(p) => {
+            let start = p as usize;
+            *RESERVE.lock().unwrap_or_else(|e| e.into_inner()) = Reserve {
+                start,
+                end: start + RESERVE_LEN,
+                used: 0,
+            };
+            tracing::debug!(
+                at = format_args!("{p:p}"),
+                "image: room for our pages held near it"
+            );
+        }
+        Err(e) => tracing::warn!("image: no room held near it for our pages: {e}"),
+    }
+}
+
 /// `len` writable, zeroed bytes within `rel32` reach of `[base, base +
-/// size)`, leaked like [`near`]'s page.
+/// size)`, leaked like [`near`]'s page: from the room held near the main
+/// image ([`reserve_near`]) when it is in reach and has some left, else
+/// from a free spot searched for.
 pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8> {
-    const GRANULE: usize = 0x1_0000;
     // The search spans 1 GiB each side, so every call site stays in reach.
     if size >= 1 << 30 {
         bail!("image too large for a page of ours within rel32 reach");
     }
+    if let Some(p) = RESERVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(base, size, len)
+    {
+        return Ok(p);
+    }
+    search(base, size, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+}
+
+/// The first free `len` bytes found within 1 GiB of `[base, base + size)`,
+/// allocated as `kind` with `protect`.
+fn search(base: usize, size: usize, len: usize, kind: u32, protect: u32) -> Result<*mut u8> {
+    const GRANULE: usize = 0x1_0000;
     let above = (base + size).next_multiple_of(GRANULE);
     for k in 0..(1usize << 14) {
         for hint in [
@@ -230,14 +321,7 @@ pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8
         ] {
             let Some(hint) = hint else { continue };
             // SAFETY: a fresh allocation at a free address, or null.
-            let p = unsafe {
-                VirtualAlloc(
-                    hint as *const c_void,
-                    len,
-                    MEM_COMMIT | MEM_RESERVE,
-                    PAGE_READWRITE,
-                )
-            };
+            let p = unsafe { VirtualAlloc(hint as *const c_void, len, kind, protect) };
             if !p.is_null() {
                 return Ok(p.cast());
             }
@@ -257,6 +341,46 @@ mod tests {
         let mut code = vec![0xCC; 16];
         code[..LOAD_LEN].copy_from_slice(&LOAD);
         code
+    }
+
+    /// Pages come from the room held near an image, in reach of it, each
+    /// new; an image out of reach, or a block larger than what is left,
+    /// gets none. A room of its own, so pages other tests free are never
+    /// carved from the shared one (ported from MrEikka/jaxe c3a9cd2,
+    /// GPL-3.0-or-later).
+    #[test]
+    fn near_pages_come_from_the_room_held() {
+        // A stand-in image: this function's code.
+        let base = near_pages_come_from_the_room_held as *const () as usize;
+        let len = 1 << 20;
+        let start = search(base, 0x1000, len, MEM_RESERVE, PAGE_NOACCESS).unwrap() as usize;
+        let mut room = Reserve {
+            start,
+            end: start + len,
+            used: 0,
+        };
+        let a = room.take(base, 0x1000, 100).unwrap() as usize;
+        let b = room.take(base, 0x1000, 0x1_0000).unwrap() as usize;
+        for p in [a, b] {
+            assert!((start..start + len).contains(&p), "{p:#x} in the room");
+            assert!(p.abs_diff(base) < 1 << 31, "in rel32 reach");
+        }
+        assert_eq!(b, a + 4096, "whole pages, not handed out twice");
+        // SAFETY: committed read-write by `take`.
+        unsafe { (a as *mut u8).write(1) };
+        assert!(room.take(base, 0x1000, len).is_none(), "more than is left");
+        assert!(
+            room.take(base.wrapping_add(8 << 30), 0x1000, 4096)
+                .is_none(),
+            "out of reach"
+        );
+        let empty = Reserve {
+            start: 0,
+            end: 0,
+            used: 0,
+        }
+        .take(base, 0x1000, 4096);
+        assert!(empty.is_none(), "nothing held");
     }
 
     #[test]

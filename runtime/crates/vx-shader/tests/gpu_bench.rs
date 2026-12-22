@@ -2898,3 +2898,181 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         off_us / on_us
     );
 }
+
+/// Forms of the console's `v_mul_legacy_f32` (`0 × anything = +0`), as HLSL over `a` and `b`.
+/// The first is what the translator writes (`Lower::legacy_mul`); `plain` is no such multiply,
+/// but what one would cost if the host had it as an instruction.
+const LEGACY_FORMS: [(&str, &str); 6] = [
+    ("two tests (now)", "select(or(a == 0.0, b == 0.0), 0.0, a * b)"),
+    ("one test on min", "select(min(abs(a), abs(b)) == 0.0, 0.0, a * b)"),
+    ("nested selects", "select(a == 0.0, 0.0, select(b == 0.0, 0.0, a * b))"),
+    ("test of the product", "select(!(abs(a * b) > 0.0), 0.0, a * b)"),
+    ("product + 0", "(a * b + 0.0)"),
+    ("plain product", "(a * b)"),
+];
+
+/// Times [`LEGACY_FORMS`] on the card and compares each one's bits with the first one's over
+/// every pair of a set of edge values (zeros, denormals, infinities, NaNs, the least normals).
+#[test]
+#[ignore = "GPU microbenchmark"]
+fn bench_legacy_mul_forms_gpu() {
+    const N: usize = 1 << 18;
+    let mut ctx = GpuCtx::new();
+    println!("GPU: {}", ctx.adapter_name);
+
+    let mut edges: Vec<u32> = [
+        0.0f32, 1.0, 0.5, 2.0, 3.1, 1.0e-20, 1.0e-30, 1.0e20, 1.0e30, f32::MAX, f32::MIN_POSITIVE,
+        f32::EPSILON, 1.0e-45, 1.0e-40, f32::INFINITY,
+    ]
+    .iter()
+    .flat_map(|x| [x.to_bits(), (-x).to_bits()])
+    .collect();
+    edges.extend([0x7FC0_0000, 0xFFC0_0000, 0x7FC1_2345, 0x7F80_0001]);
+    let e = edges.len();
+
+    let mut s = 0x1234_5678u32;
+    let mut words = edges.clone();
+    words.resize(64, 0);
+    words.extend((0..N).map(|_| {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        (0.2 + 0.25 * (s as f32 / u32::MAX as f32)).to_bits()
+    }));
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let input = create_buffer(
+        &ctx.device, bytes.len() as u64, D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    upload_buffer(&mut ctx, &input, &bytes, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    let output = create_buffer(
+        &ctx.device, (N * 4) as u64, D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+    // SAFETY: one shader-visible heap with a raw view of the live `output` buffer in slot 0.
+    let heap: ID3D12DescriptorHeap = unsafe {
+        let h: ID3D12DescriptorHeap = ctx
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+            .expect("CreateDescriptorHeap");
+        ctx.device.CreateUnorderedAccessView(
+            &output,
+            None,
+            Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: N as u32,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            }),
+            h.GetCPUDescriptorHandleForHeapStart(),
+        );
+        h
+    };
+    let root = make_root_sig(&ctx.device, 1, &[0], 0);
+
+    let device = ctx.device.clone();
+    let mut run = |pso: &ID3D12PipelineState, groups: u32, reps: u32| -> f64 {
+        // SAFETY: records dispatches between two timestamps over live resources.
+        unsafe {
+            ctx.reset();
+            ctx.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            ctx.list.SetComputeRootSignature(&root);
+            ctx.list.SetPipelineState(pso);
+            ctx.list.SetComputeRootShaderResourceView(1, input.GetGPUVirtualAddress());
+            ctx.list.EndQuery(&ctx.query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            for _ in 0..reps {
+                ctx.list.Dispatch(groups, 1, 1);
+                ctx.list.ResourceBarrier(&[uav_barrier()]);
+            }
+            ctx.list.EndQuery(&ctx.query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            ctx.list.ResolveQueryData(&ctx.query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &ctx.query_readback, 0);
+            ctx.execute_and_wait();
+            ctx.read_timestamp_us() / f64::from(reps)
+        }
+    };
+    // `precise`: no fast-math flag on the tests or the product, as the translator writes them.
+    let head = |form: &str| {
+        format!(
+            "StructuredBuffer<float> In : register(t0, space1);\n\
+             float lm(float a, float b) {{ precise float r = {form}; return r; }}\n"
+        )
+    };
+    let mut psos = Vec::new();
+    for (k, (name, form)) in LEGACY_FORMS.iter().enumerate() {
+        let speed = format!(
+            "{}[numthreads(64,1,1)] void main(uint i : SV_DispatchThreadID) {{\n\
+             RWByteAddressBuffer Out = ResourceDescriptorHeap[0];\n\
+             float s[4]; float c[4]; uint k;\n\
+             for (k = 0; k < 4; k++) {{ s[k] = In[64 + ((i + k * 977) & {mask})]; c[k] = In[64 + ((i + k * 4099 + 13) & {mask})]; }}\n\
+             [loop] for (uint n = 0; n < 256; n++) {{\n\
+             precise float a = mad(s[1], c[0], lm(s[0], c[1]));\n\
+             precise float b = mad(s[2], c[1], lm(s[1], c[2]));\n\
+             precise float d = mad(s[3], c[2], lm(s[2], c[3]));\n\
+             precise float e = mad(s[0], c[3], lm(s[3], c[0]));\n\
+             s[0] = a + 0.1; s[1] = b + 0.1; s[2] = d + 0.1; s[3] = e + 0.1; }}\n\
+             Out.Store(i * 4, asuint(s[0] + s[1] + s[2] + s[3])); }}\n",
+            head(form),
+            mask = N - 1,
+        );
+        let exact = format!(
+            "{}[numthreads(64,1,1)] void main(uint i : SV_DispatchThreadID) {{\n\
+             RWByteAddressBuffer Out = ResourceDescriptorHeap[0];\n\
+             if (i < {total}) Out.Store(i * 4, asuint(lm(In[i / {e}], In[i % {e}]))); }}\n",
+            head(form),
+            total = e * e,
+        );
+        let speed = compile_inline_hlsl(&format!("legacy_speed_{k}"), "cs_6_6", &speed);
+        let exact = compile_inline_hlsl(&format!("legacy_exact_{k}"), "cs_6_6", &exact);
+        psos.push((*name, make_compute_pso(&device, &root, &speed).0, make_compute_pso(&device, &root, &exact).0));
+    }
+    let groups = (N / 64) as u32;
+    let mut times = vec![Vec::new(); psos.len()];
+    for (_, pso, _) in &psos {
+        run(pso, groups, 8);
+    }
+    for _ in 0..15 {
+        for (t, (_, pso, _)) in times.iter_mut().zip(&psos) {
+            t.push(run(pso, groups, 8));
+        }
+    }
+    let mut want: Vec<u32> = Vec::new();
+    let base = median(&mut times[0].clone());
+    for (k, (name, _, pso)) in psos.iter().enumerate() {
+        // SAFETY: as in `run`; one dispatch whose output is read back.
+        unsafe {
+            ctx.reset();
+            ctx.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            ctx.list.SetComputeRootSignature(&root);
+            ctx.list.SetPipelineState(pso);
+            ctx.list.SetComputeRootShaderResourceView(1, input.GetGPUVirtualAddress());
+            ctx.list.Dispatch((e * e).div_ceil(64) as u32, 1, 1);
+            ctx.execute_and_wait();
+        }
+        let got: Vec<u32> = readback_buffer(&mut ctx, &output, e * e * 4, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        if k == 0 {
+            want.clone_from(&got);
+        }
+        let nan = |b: u32| f32::from_bits(b).is_nan();
+        let differ: Vec<usize> = (0..e * e).filter(|&i| got[i] != want[i] && !(nan(got[i]) && nan(want[i]))).collect();
+        let sign = differ.iter().filter(|&&i| (got[i] | want[i]) == 0x8000_0000).count();
+        let us = median(&mut times[k]);
+        println!("{name:22} {us:8.2} us  x{:.2}  differs {:4} of {} ({sign} only the sign of zero)", base / us, differ.len(), e * e);
+        for &i in differ.iter().filter(|&&i| (got[i] | want[i]) != 0x8000_0000).take(3) {
+            println!("    {:e} x {:e}: {:e}, not {:e}", f32::from_bits(edges[i / e]), f32::from_bits(edges[i % e]), f32::from_bits(got[i]), f32::from_bits(want[i]));
+        }
+    }
+}

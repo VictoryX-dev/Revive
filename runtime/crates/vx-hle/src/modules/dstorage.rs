@@ -142,7 +142,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // Open with `FILE_FLAG_OVERLAPPED` (omitting `FILE_FLAG_RANDOM_ACCESS` by
     // default so Windows OS read-ahead works during area loads; concurrent
     // worker reads still never serialize on NT's `FileObject->Lock`).
-    let handle = super::files::CreateFileW(
+    let handle = super::files::create_file_w_as_given(
         path,
         GENERIC_READ,
         FILE_SHARE_READ,
@@ -429,6 +429,10 @@ struct Lanes {
     starved: bool,
     /// Threads currently waiting on `Scheduler::finished` (`queue` full or `close_lane`).
     finished_waiters: usize,
+    /// Workers waiting on `Scheduler::work`, counted under this lock on
+    /// either side of the wait, so a submit knows how many it can wake
+    /// ([`Wake::after_submit`]).
+    sleepers: usize,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -555,6 +559,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: staging_override().unwrap_or_else(|| staging_floor(total_ram_gib())),
                     starved: false,
                     finished_waiters: 0,
+                    sleepers: 0,
                     blocked: None,
                     clock: [0; 4],
                     now: 0,
@@ -596,6 +601,75 @@ impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// A worker with nothing to start waits for work, counted as a
+    /// sleeper while it does.
+    fn sleep<'a>(&self, mut lanes: MutexGuard<'a, Lanes>) -> MutexGuard<'a, Lanes> {
+        lanes.sleepers += 1;
+        let mut lanes = self.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+        lanes.sleepers -= 1;
+        lanes
+    }
+
+    /// Wakes workers for a submit, as [`Wake::after_submit`] decided.
+    fn wake(&self, wake: Wake) {
+        match wake {
+            Wake::None => {}
+            Wake::All => self.work.notify_all(),
+            Wake::Count(n) => (0..n).for_each(|_| self.work.notify_one()),
+        }
+    }
+}
+
+/// Which file workers a submit wakes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wake {
+    None,
+    All,
+    Count(usize),
+}
+
+impl Wake {
+    /// After a submit that moved `reads` reads to the workers, with
+    /// `sleepers` of them waiting: all of them, as always, unless
+    /// `VICTORYX_DSTORAGE_TARGETED_WAKE` is on ([`targeted_wake`]); then
+    /// only as many as there are new reads, so a submit of one read does
+    /// not wake every worker to find nothing and sleep again (a burst of
+    /// thread switches at an area change). Waking fewer never strands a
+    /// read: each read gets its own wake while any worker sleeps, a worker
+    /// that is awake checks for reads under the lock before it sleeps, and
+    /// the reads staging holds back are woken for when staging frees
+    /// (`starved`), as before. `sleepers` still counts a worker woken but
+    /// not yet running; a wake meant for it finds no one only when every
+    /// worker is awake already.
+    ///
+    /// Ported from MrEikka/jaxe 22318a8 (GPL-3.0-or-later), from its
+    /// `Scheduler::publish` (jaxe 0d0dc76).
+    fn after_submit(reads: usize, sleepers: usize, targeted: bool) -> Wake {
+        if !targeted {
+            return Wake::All;
+        }
+        match reads.min(sleepers) {
+            0 => Wake::None,
+            wake if wake == sleepers => Wake::All,
+            wake => Wake::Count(wake),
+        }
+    }
+}
+
+/// `VICTORYX_DSTORAGE_TARGETED_WAKE=1`: a submit wakes only as many file
+/// workers as it brought reads ([`Wake::after_submit`]); unset or `0`, every
+/// worker, as today. Read once.
+fn targeted_wake() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORYX_DSTORAGE_TARGETED_WAKE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("VICTORYX_DSTORAGE_TARGETED_WAKE: a submit wakes as many file workers as it has reads");
+        }
+        on
+    })
 }
 
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
@@ -786,11 +860,11 @@ fn work(scheduler: &'static Scheduler, leading: bool) {
                     if let Some(next) = lanes.start() {
                         next
                     } else {
-                        lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+                        lanes = scheduler.sleep(lanes);
                         continue;
                     }
                 } else {
-                    lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+                    lanes = scheduler.sleep(lanes);
                     continue;
                 }
             }
@@ -951,10 +1025,10 @@ impl Lanes {
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
-    /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    /// Submit, or because the queue fills); the number of reads moved.
+    fn submit(&mut self, id: u64) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -966,11 +1040,12 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
+        let mut reads = 0;
         let submitted = Submission {
             stamp: Stamp::now(),
             at: Instant::now(),
@@ -984,6 +1059,7 @@ impl Lanes {
                 Command::Read(request, into) => {
                     self.destinations.add(request.address_destination());
                     lane.reads.push_back((seq, request, submitted, into));
+                    reads += 1;
                 }
                 Command::Status(mut status) => {
                     status.submitted = submitted.stamp;
@@ -996,6 +1072,7 @@ impl Lanes {
         drop(batch);
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        reads
     }
 }
 
@@ -1387,8 +1464,8 @@ impl Scheduler {
             let submit = !batch.commands.is_empty();
             drop(batch);
             if submit {
-                lanes.submit(id);
-                self.work.notify_all();
+                let reads = lanes.submit(id);
+                self.wake(Wake::after_submit(reads, lanes.sleepers, targeted_wake()));
                 continue;
             }
             lanes.finished_waiters += 1;
@@ -1408,11 +1485,12 @@ extern "system" fn submit(this: QueueRef) {
         return;
     };
     let mut lanes = scheduler.lock();
-    lanes.submit(id);
+    let reads = lanes.submit(id);
+    let wake = Wake::after_submit(reads, lanes.sleepers, targeted_wake());
     // Workers recheck the lane predicate under this lock. Release it first
     // so a woken worker can start a read without contending with Submit.
     drop(lanes);
-    scheduler.work.notify_all();
+    scheduler.wake(wake);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1473,6 +1551,26 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let size = request.source_size as usize;
         if !matches!(into, Some(Destination::Title | Destination::Buffer(_))) {
             return Err(fail(E_INVALIDARG, "copying"));
+        }
+        // A file read into a mip handle's transient buffer is read straight
+        // there: the buffer is the layer's own memory, with no guard to fault
+        // into, so reading beside it only cost a copy (and, past the retained
+        // scratch size, an allocation and its zero-fill). A read that fails
+        // may leave part of its bytes there, but the failure is told at
+        // `vx_gpu::mips::landed`, which uploads none of a failed buffer's
+        // levels; the request fails as before, with the same result.
+        //
+        // Ported from skuza-oss/vodka 7971c01 (GPL-3.0-or-later).
+        if options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Buffer(_))) {
+            let mut read = Ok(());
+            let written = stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    read = read_into(request, out);
+                    read.map(|()| size)
+                })
+            });
+            read.map_err(|hr| fail(hr, "reading the plain source"))?;
+            return written.map(|()| Served::Plain).map_err(|hr| fail(hr, "copying"));
         }
         // A file read into a title address is the kernel's write, and the
         // kernel does not fault into the GPU side's guard: a block guarded
@@ -1623,7 +1721,10 @@ fn inflate_into_vec(source: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<
 }
 
 /// Inflates a zlib stream into a newly allocated buffer of up to `max_out`
-/// bytes without zero-initializing it first (used by `inflate_cache` misses).
+/// bytes without zero-initializing it first. (`inflate_cache` misses reserve
+/// their room first and use [`inflate_into_vec`], so that a refused
+/// allocation is an error there, not an abort.)
+#[cfg(test)]
 fn inflate_vec(source: &[u8], max_out: usize) -> Result<Vec<u8>, HRESULT> {
     let _zone = vx_tracy::zone!("dstorage: inflate");
     stats::timed(Phase::Inflate, || {
@@ -1766,7 +1867,7 @@ fn into_destination(
     // the file and decodes, and told before it a submission or a texture
     // drain that began meanwhile took the destination half written, with
     // nothing to tell it again. (After a failure too: part may be written.)
-    vx_gpu::kernel_wrote(request.destination as usize, len);
+    vx_gpu::storage_wrote(request.destination as usize, len);
     done.map(drop)
 }
 
@@ -1904,6 +2005,46 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
     }
 
+    #[test]
+    fn a_submit_wakes_every_worker_unless_targeted() {
+        // Off: every worker, whatever the submit brought (today's notify_all).
+        for (reads, sleepers) in [(0, 0), (0, 8), (1, 8), (8, 8), (20, 8)] {
+            assert_eq!(Wake::after_submit(reads, sleepers, false), Wake::All);
+        }
+        // Targeted: one per new read, all of them once the reads cover the sleepers.
+        assert_eq!(Wake::after_submit(0, 8, true), Wake::None);
+        assert_eq!(Wake::after_submit(3, 0, true), Wake::None);
+        assert_eq!(Wake::after_submit(1, 8, true), Wake::Count(1));
+        assert_eq!(Wake::after_submit(5, 8, true), Wake::Count(5));
+        assert_eq!(Wake::after_submit(8, 8, true), Wake::All);
+        assert_eq!(Wake::after_submit(20, 8, true), Wake::All);
+    }
+
+    #[test]
+    fn submit_counts_the_reads_it_moves() {
+        let array = status_array_for_test(1);
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        assert_eq!(lanes.submit(1), 0);
+        {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            let mut unsubmitted = lane.unsubmitted.lock().unwrap();
+            unsubmitted.commands.push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
+            unsubmitted.commands.push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
+            unsubmitted.commands.push(test_status(array, 0));
+        }
+        // a status entry is not a read: no worker runs it
+        assert_eq!(lanes.submit(1), 2);
+        assert_eq!(lanes.submit(1), 0);
+        assert_eq!(lanes.submit(2), 0, "an unknown queue moves nothing");
+        let first = lanes.start().unwrap();
+        let second = lanes.start().unwrap();
+        lanes.finish(&first, Ok(()));
+        lanes.finish(&second, Ok(()));
+        assert_eq!(status_result(array, 0), S_OK);
+        release(array);
+    }
+
     fn test_lanes(staging: u64) -> Lanes {
         Lanes {
             lanes: Default::default(),
@@ -1918,6 +2059,7 @@ mod queue_tests {
             now: 0,
             lane_now: [0; 4],
             finished_waiters: 0,
+            sleepers: 0,
         }
     }
 
@@ -2475,6 +2617,54 @@ mod queue_tests {
         );
         vx_gpu::mips::release(handle);
         release(q);
+    }
+
+    /// A plain file read into a mip handle's buffer is read straight there:
+    /// the bytes at the offset, a read past the end failing as before, and
+    /// an empty read served.
+    #[test]
+    fn plain_file_reads_land_straight_in_a_mip_buffer() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let payload: Vec<u8> = (0..256u32).map(|i| (i * 7 + 3) as u8).collect();
+        let dir = std::env::temp_dir().join("revive-dstorage-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{}-direct-mip.bin", std::process::id()));
+        std::fs::write(&path, &payload).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(io::archive_file_flags())
+            .open(&path)
+            .unwrap();
+        let source = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File { file, id: None, generation: 0 },
+        );
+
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let into = vx_gpu::mips::destination(ptr as usize, 64);
+        let request = |offset: u64, source_size: u32| Request {
+            options: 0,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: source.cast_const(),
+            offset,
+            source_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert!(matches!(execute(&request(100, 64), Some(&into)), Ok(Served::Plain)));
+        // SAFETY: the hold keeps the buffer's 64 bytes until it lands.
+        assert_eq!(unsafe { std::slice::from_raw_parts(ptr, 64) }, &payload[100..164]);
+        assert!(execute(&request(224, 64), Some(&into)).is_err(), "a read past the file's end fails");
+        assert!(matches!(execute(&request(0, 0), Some(&into)), Ok(Served::Plain)));
+
+        vx_gpu::mips::landed(into, false);
+        vx_gpu::mips::release(handle);
+        release::<File>(source.cast());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

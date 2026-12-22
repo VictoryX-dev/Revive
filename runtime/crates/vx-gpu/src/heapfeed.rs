@@ -1133,18 +1133,32 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
         }
     }
     CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()).clone_from(&joined);
+    CARDS_OWN_ANY.store(!joined.is_empty(), Ordering::Release);
     feed().cards_own = joined;
 }
 
 /// Whether `[at, at + len)` intersects any range the card alone writes
-/// (`cards_own`: frame heaps 4 and 5).
+/// (`cards_own`: frame heaps 4 and 5). Before the first flip has published
+/// those ranges ([`CARDS_OWN_ANY`]) every read that is not empty answers
+/// yes: the loading screen's reads then take the card's copy, not the CPU's
+/// copy of bytes only the card wrote. A range past the end of the address
+/// space answers yes too. Ported from skuza-oss/vodka 60e4ffd
+/// (GPL-3.0-or-later).
 pub(crate) fn touches_cards_own(at: u64, len: u64) -> bool {
     if len == 0 {
         return false;
     }
-    let from = at as usize;
-    let to = from.saturating_add(len as usize);
+    if !CARDS_OWN_ANY.load(Ordering::Acquire) {
+        return true;
+    }
     let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+    touches_ranges(at, len, &own)
+}
+
+/// [`touches_cards_own`] against the joined, sorted ranges `own`.
+fn touches_ranges(at: u64, len: u64, own: &[(usize, usize)]) -> bool {
+    let Some(to) = at.checked_add(len) else { return true };
+    let (Ok(from), Ok(to)) = (usize::try_from(at), usize::try_from(to)) else { return true };
     let i = own.partition_point(|&(_, b)| b <= from);
     own.get(i).is_some_and(|&(a, _)| a < to)
 }
@@ -2301,6 +2315,30 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 mod tests {
     use super::*;
 
+    /// Before a flip publishes the card's ranges, a read that is not empty
+    /// touches them; an empty one never does. After skuza-oss/vodka 60e4ffd
+    /// (GPL-3.0-or-later). (No test publishes ranges: `cards_own` would
+    /// change the answer for every test.)
+    #[test]
+    fn reads_before_the_first_flip_touch_the_cards_ranges() {
+        assert!(!touches_cards_own(u64::MAX, 0));
+        assert!(touches_cards_own(100, 4));
+    }
+
+    /// Half-open ranges; a read past the end of the address space touches.
+    #[test]
+    fn card_ranges_are_half_open_and_overflow_touches() {
+        let own = [(100, 200), (300, 400)];
+        assert!(!touches_ranges(220, 16, &own));
+        assert!(!touches_ranges(96, 4, &own));
+        assert!(!touches_ranges(200, 4, &own));
+        assert!(touches_ranges(96, 5, &own));
+        assert!(touches_ranges(399, 1, &own));
+        assert!(!touches_ranges(400, 1, &own));
+        assert!(!touches_ranges(100, 4, &[]));
+        assert!(touches_ranges(u64::MAX - 1, 4, &own));
+    }
+
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         let mut at = from;
@@ -2984,6 +3022,9 @@ fn direct() -> Option<usize> {
 /// Read-mostly copy of `Feed::cards_own` held across direct-feed writes so
 /// frame flips cannot transfer a range to the card while a write is active.
 static CARDS_OWN: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+/// Whether a flip has published the ranges the card alone writes
+/// ([`cards_own`]): until then [`touches_cards_own`] answers yes.
+static CARDS_OWN_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Striped locks over 64 KiB heap segments, acquired in ascending order so
 /// concurrent overlapping announcements never interleave.

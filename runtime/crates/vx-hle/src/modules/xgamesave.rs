@@ -17,7 +17,16 @@
 //! shortened) plus a hash of the exact name, so names differing only in
 //! case get different folders. Offline there is no cloud copy, so nothing
 //! ever needs a sync.
+//!
+//! An update is applied on the title's thread that submits it, as the
+//! call's result is known before it returns; how long each took, and on
+//! which thread, is in the log. With `VICTORYX_SAVE_BACKGROUND=1` (off by
+//! default) it is applied on a thread of ours instead, the call pending
+//! until then ([`order`]); every other save access waits for the updates
+//! submitted before it, so each still sees what it would have seen.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+mod order;
 
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
@@ -71,7 +80,15 @@ const READABLE: usize = 100;
 /// Every save operation, so none sees another's half-made version.
 static SAVES: Mutex<()> = Mutex::new(());
 
+/// The lock for a save access, after the updates submitted before it are
+/// applied (`VICTORYX_SAVE_BACKGROUND`; none are pending otherwise).
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+    order::ORDER.wait_for_submitted();
+    applying_lock()
+}
+
+/// The lock alone, for applying an update in its turn ([`order`]).
+fn applying_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -376,6 +393,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -459,10 +477,51 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
     }
 }
 
+/// Whether thread `tid` is the title's main thread, for the update's log
+/// line: `yes`/`no` once the join wake identified it (`main`), `unknown`
+/// before that or with `VICTORYX_JOIN_WAKE=0`.
+fn on_main_thread(tid: u32, main: Option<u32>) -> &'static str {
+    match main {
+        Some(main) if main == tid => "yes",
+        Some(_) => "no",
+        None => "unknown",
+    }
+}
+
+#[test]
+fn the_update_line_says_main_thread_only_once_it_is_known() {
+    assert_eq!(on_main_thread(7, Some(7)), "yes");
+    assert_eq!(on_main_thread(7, Some(9)), "no");
+    assert_eq!(on_main_thread(7, None), "unknown");
+}
+
 impl Update {
-    /// Applies the update as one new version of the container.
+    /// Applies the update as one new version of the container; says how
+    /// long that took and where.
     fn submit(&self) -> HRESULT {
+        let started = std::time::Instant::now();
         let _saves = saves_lock();
+        let hr = self.apply();
+        let thread = std::thread::current();
+        // The OS id too: every title thread is unnamed to Rust, so the name
+        // alone cannot tell the main or render thread from a job worker;
+        // stall reports name threads by this id.
+        // SAFETY: a plain query.
+        let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        tracing::info!(
+            container = %self.name,
+            ms = format_args!("{:.1}", started.elapsed().as_secs_f64() * 1e3),
+            thread = thread.name().unwrap_or("title"),
+            tid,
+            main_thread = on_main_thread(tid, crate::joinwake::main_tid()),
+            hr = format_args!("{hr:#x}"),
+            "game save: update applied"
+        );
+        hr
+    }
+
+    /// [`Update::submit`], with the lock held.
+    fn apply(&self) -> HRESULT {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1014,6 +1073,20 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
+    if order::background()
+        && let Some(update) = get(update)
+    {
+        // A copy: the title may close its handle once the call is begun.
+        let turn = order::ORDER.ticket();
+        let update = update.clone();
+        return xasync::pending_with(block, (&raw const SUBMIT).cast(), move || {
+            let hr = turn.apply(|| {
+                let _saves = applying_lock();
+                update.apply()
+            });
+            if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
+        });
+    }
     let hr = get(update).map_or(E_INVALIDARG, Update::submit);
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
 }

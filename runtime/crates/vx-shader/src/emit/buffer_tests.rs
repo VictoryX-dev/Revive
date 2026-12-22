@@ -357,9 +357,106 @@ pub(super) mod gpu {
         }
     }
 
-    /// One GPU test at a time (several at once on WARP have hung or
-    /// crashed the test process in cool_fox's runs).
-    pub(in crate::emit) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// The record of what each table entry's list word is taken as
+    /// ([`super::super::take_last_heap_kinds`]), which the differential GPU test binds by: a
+    /// raw store and a typed store through a descriptor the code picks from table 1 at an
+    /// offset it computes (`s3`, so every entry of the table, and no promotion to a root view
+    /// of its own), each with its handle's props; nothing for the fixture's own store at
+    /// entry 0, which goes through a promoted view, nor for a descriptor picked from the view
+    /// heap itself; and nothing left after a take.
+    #[test]
+    fn heap_kinds_name_the_handles_made_of_each_list_word() {
+        use super::super::{EVERY_ENTRY, HEAP_PICKED, take_last_heap_kinds};
+        let _ = take_last_heap_kinds();
+        // s[12:15] = the descriptor at byte s3 of table 1; v5 = 0 (element 0).
+        let picked = |access: [u32; 2]| {
+            let mut body = vec![vop1(0x001, 5, 128)];
+            body.extend(s_load_dwordx4_at(12, 4, 3));
+            body.extend(access);
+            build_cs(&body, false)
+        };
+        // buffer_store_dword v1, off, s[12:15]: a raw store.
+        let shader = picked(buffer_store_dword(1, 12, 0));
+        assert_eq!(shader.slot_views, [(1, EVERY_ENTRY)]);
+        assert_eq!(take_last_heap_kinds(), [(1, EVERY_ENTRY, (0x100b, 0))]);
+        assert!(take_last_heap_kinds().is_empty(), "a take empties the record");
+        // buffer_store_format_xyzw v[1:4], v5, s[12:15] idxen: a typed store of four floats.
+        picked(mubuf(0x07, 1, 5, 12, true, 0));
+        assert_eq!(take_last_heap_kinds(), [(1, EVERY_ENTRY, (0x100a, 0x409))]);
+        // The same store through a descriptor picked from the view heap (`s6`) at a slot the
+        // code computes is no list word's, but a slot computed from data.
+        let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128)];
+        body.extend(s_load_dwordx4_at(12, 6, 3));
+        body.extend(mubuf(0x07, 1, 5, 12, true, 0));
+        build_cs(&body, true);
+        assert_eq!(take_last_heap_kinds(), [(HEAP_PICKED, EVERY_ENTRY, (0x100a, 0x409))]);
+    }
+
+    /// `Lower::shifted`'s guard: a raw read through a view picked from a table, at an offset
+    /// from the program's data (`v1`), is guarded by a compare and a select, and bound by
+    /// 2 GiB; with `VICTORYX_EXACT_OPT` `share_view_shift_bounds` turns the two into
+    /// `UMin(off, bound - shift) + shift`: no compare, no select, a `sub` of the bound. The
+    /// rest of the program is the same (the same `dx.op` calls but the integer ones), and
+    /// without the exact range rewrites (`TEST_NO_EXACT_RANGES`) the translations are the same.
+    #[test]
+    fn a_shifted_raw_read_shares_its_bound_with_exact_opt() {
+        use super::super::shader::TEST_NO_EXACT_RANGES;
+        // s[12:15] = the descriptor at byte s3 of table 1; buffer_load_dword v0, v1, s[12:15] offen.
+        let mut body = s_load_dwordx4_at(12, 4, 3).to_vec();
+        let mut load = mubuf(0x0C, 0, 1, 12, false, 0);
+        load[0] |= 1 << 12;
+        body.extend(load);
+        let build = |on: bool, no_ranges: bool| {
+            let was = TEST_NO_EXACT_RANGES.replace(no_ranges);
+            let (shader, ops) =
+                super::super::with_exact_opt(on, || super::super::shader::recording(|| build_cs(&body, false)));
+            TEST_NO_EXACT_RANGES.set(was);
+            let _ = super::super::take_last_heap_kinds();
+            let text = crate::emit::shader::LISTING.with(|l| l.take());
+            (shader, ops, text)
+        };
+        let guards = |text: &str| text.matches("Cmp(36,").count();
+        let (off, off_ops, off_text) = build(false, false);
+        let (on, on_ops, on_text) = build(true, false);
+        assert!(guards(&off_text) >= 1, "without the switch, the select form:\n{off_text}");
+        assert_eq!(guards(&on_text), 0, "with it, no compare:\n{on_text}");
+        assert!(on_text.contains("Bin(Sub"), "the shared bound:\n{on_text}");
+        let floats = |ops: &[String]| ops.iter().filter(|o| *o != "binary.i32").cloned().collect::<Vec<_>>();
+        assert_eq!(floats(&on_ops), floats(&off_ops));
+        assert_ne!(on.dxil, off.dxil);
+        let (plain, _, _) = build(true, true);
+        assert_eq!(plain.dxil, off.dxil, "without the range rewrites: as without the switch");
+    }
+
+    /// [`super::super::with_pinned_heap_picks`]: a handle whose heap slot the program computes
+    /// from its data reads the pinned slot of its kind instead, a constant; outside it, the
+    /// computed slot (negative case); and a handle of a table's list word is left as it is.
+    #[test]
+    fn pinned_heap_picks_read_a_constant_slot_per_kind() {
+        use super::super::{pinned_heap_pick_slot, with_pinned_heap_picks};
+        let base = 700_000;
+        let pinned = pinned_heap_pick_slot(base, (0x100a, 0x409));
+        let listing = |pin: bool, heap: bool| {
+            let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128)];
+            body.extend(s_load_dwordx4_at(12, if heap { 6 } else { 4 }, 3));
+            body.extend(mubuf(0x07, 1, 5, 12, true, 0));
+            let build = || {
+                build_cs(&body, heap);
+                crate::emit::shader::LISTING.with(|l| l.take())
+            };
+            let text = if pin { with_pinned_heap_picks(base, build) } else { build() };
+            let _ = super::super::take_last_heap_kinds();
+            text
+        };
+        let names = |text: &str| text.contains(&format!("{pinned}"));
+        assert!(names(&listing(true, true)), "pinned: the slot of its kind");
+        assert!(!names(&listing(false, true)), "not pinned: the computed slot");
+        assert!(!names(&listing(true, false)), "a table's word: not pinned");
+    }
+
+    // Share the device lock with the other shader tests. Two independent
+    // locks still let WARP devices run concurrently and crash the process.
+    pub(in crate::emit) use super::super::host::GPU_TEST_LOCK as ONE_AT_A_TIME;
 
     pub(in crate::emit) fn device(warp: bool) -> Result<Host, String> {
         let err = |e: windows::core::Error| e.message().to_string();
@@ -1009,7 +1106,7 @@ pub(super) mod gpu {
             (per_lane_skip(), 128, false, false),
             (per_lane_skip64(), 128, true, false),
         ] {
-            let (handles, widened) = translated(&body, threads, wave64, host_wave32);
+            let (handles, widened) = baseline(|| translated(&body, threads, wave64, host_wave32));
             let case = format!("{threads} threads, wave64 {wave64}, wave32 host {host_wave32}");
             assert_eq!(widened, 0, "{case}: {handles:?}");
             assert!(all_non_uniform(&handles), "{case}: {handles:?}");
@@ -1026,7 +1123,7 @@ pub(super) mod gpu {
         body.extend_from_slice(&s_load_dwordx4(8, 4));
         body.extend([S_BARRIER, s_or_exec(20)]);
         for host_wave32 in [true, false] {
-            let (handles, widened) = translated(&body, 128, false, host_wave32);
+            let (handles, widened) = baseline(|| translated(&body, 128, false, host_wave32));
             assert_eq!(widened, 0, "wave32 host {host_wave32}: {handles:?}");
             assert!(all_non_uniform(&handles), "wave32 host {host_wave32}: {handles:?}");
         }
@@ -1045,7 +1142,7 @@ pub(super) mod gpu {
         lower::with_split_joins(|| {
             let caught = std::panic::catch_unwind(|| lower::with_split_joins(|| panic!("a lowering that panics")));
             assert!(caught.is_err());
-            let (handles, widened) = handles_of(&per_lane_skip());
+            let (handles, widened) = baseline(|| handles_of(&per_lane_skip()));
             assert_eq!(widened, 0, "{handles:?}");
             assert!(all_non_uniform(&handles), "{handles:?}");
         });
@@ -1130,7 +1227,7 @@ pub(super) mod gpu {
         let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(2)];
         body.extend_from_slice(&s_load_dwordx4(12, 8));
         body.push(s_or_exec(20));
-        let handles = mesh_handles_of(&body);
+        let handles = baseline(|| mesh_handles_of(&body));
         assert!(all_non_uniform(&handles), "{handles:?}");
     }
 
@@ -1149,7 +1246,7 @@ pub(super) mod gpu {
     #[test]
     fn a_wave64_join_split_across_wave32_halves_falls_back_to_non_uniform() {
         for threads in [64, 128] {
-            let (handles, widened) = translated(&per_lane_skip64(), threads, true, true);
+            let (handles, widened) = baseline(|| translated(&per_lane_skip64(), threads, true, true));
             assert_eq!(widened, 0, "{threads} threads: {handles:?}");
             assert!(all_non_uniform(&handles), "{threads} threads: {handles:?}");
         }
@@ -1159,7 +1256,7 @@ pub(super) mod gpu {
     /// failed): each lane's own descriptor, a non-uniform handle, and still a translation.
     #[test]
     fn a_descriptor_joined_after_a_skip_left_per_lane_falls_back_to_non_uniform() {
-        let (handles, widened) = lower::with_split_joins(|| handles_of(&per_lane_skip()));
+        let (handles, widened) = baseline(|| lower::with_split_joins(|| handles_of(&per_lane_skip())));
         assert_eq!(widened, 0, "{handles:?}");
         assert!(all_non_uniform(&handles), "{handles:?}");
     }
@@ -1202,6 +1299,112 @@ pub(super) mod gpu {
         let (handles, widened) = handles_of(&body);
         assert_eq!(widened, 1, "{handles:?}");
         assert!(all_uniform(&handles), "{handles:?}");
+    }
+
+    /// `f` (translations) with `VICTORYX_EXACT_OPT` off: the fallback tests above load the same
+    /// table entry again in the skipped region, which the exact rewrite of such joins
+    /// (`Lower::one_entry_index`) makes uniform. Off, they show the fallback itself, as before it.
+    fn baseline<T>(f: impl FnOnce() -> T) -> T {
+        super::super::with_exact_opt(false, f)
+    }
+
+    /// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], byte_off` (soffset = null).
+    const fn s_load_dwordx4_off(dst: u8, base: u8, byte_off: u32) -> [u32; 2] {
+        let [w0, w1] = s_load_dwordx4(dst, base);
+        [w0, w1 | (byte_off & 0x1F_FFFF)]
+    }
+
+    /// [`translated`] of a wave32 program with a second raw buffer view in its table, at table
+    /// byte 32, for a region that loads that entry.
+    fn translated_two_entries(body: &[u32], threads: u32) -> (Vec<(bool, bool)>, usize) {
+        super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+        super::super::WIDENED.set(0);
+        let was = lower::TEST_HOST_WAVE32.replace(Some(false));
+        build_cs_full(body, false, test_cs_io([threads, 1, 1]), false, true, Some((8, ResourceType::Uav)), 0, |_| {});
+        lower::TEST_HOST_WAVE32.set(was);
+        let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
+        assert!(!handles.is_empty(), "no heap handle made");
+        (handles, super::super::WIDENED.get())
+    }
+
+    /// With `VICTORYX_EXACT_OPT` on, each join the fallback tests above leave per lane (a
+    /// region that loads the same table entry again: in a group of several waves, around a
+    /// group barrier, a wave64 program split into wave32 halves, a mesh program, a retry that
+    /// failed) gives a uniform handle and asks nothing of the retry: every lane's index is
+    /// the host list's word for that one entry, whatever path it came by.
+    #[test]
+    fn a_join_of_one_table_entry_left_per_lane_is_uniform_with_exact_opt() {
+        super::super::with_exact_opt(true, || {
+            for (body, threads, wave64, host_wave32) in [
+                (per_lane_skip(), 128, false, true),
+                (per_lane_skip(), 128, false, false),
+                (per_lane_skip64(), 128, true, false),
+                (per_lane_skip64(), 64, true, true),
+                (per_lane_skip64(), 128, true, true),
+            ] {
+                let (handles, widened) = translated(&body, threads, wave64, host_wave32);
+                let case = format!("{threads} threads, wave64 {wave64}, wave32 host {host_wave32}");
+                assert_eq!(widened, 0, "{case}: {handles:?}");
+                assert!(all_uniform(&handles), "{case}: {handles:?}");
+            }
+            let mut barrier = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(3)];
+            barrier.extend_from_slice(&s_load_dwordx4(8, 4));
+            barrier.extend([S_BARRIER, s_or_exec(20)]);
+            let (handles, widened) = translated(&barrier, 128, false, true);
+            assert_eq!(widened, 0, "barrier: {handles:?}");
+            assert!(all_uniform(&handles), "barrier: {handles:?}");
+            let (handles, widened) = lower::with_split_joins(|| handles_of(&per_lane_skip()));
+            assert_eq!(widened, 0, "split joins: {handles:?}");
+            assert!(all_uniform(&handles), "split joins: {handles:?}");
+            let mut mesh = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(2)];
+            mesh.extend_from_slice(&s_load_dwordx4(12, 8));
+            mesh.push(s_or_exec(20));
+            assert!(all_uniform(&mesh_handles_of(&mesh)), "mesh");
+        });
+    }
+
+    /// Where the rewrite applies and the retry can take the skip wave-wide (one wave, not an
+    /// AMD host), the retry is still asked for and taken as without it: the rewrite only
+    /// replaces the index of the join it is left with.
+    #[test]
+    fn a_join_of_one_table_entry_still_takes_the_skip_wave_wide() {
+        for on in [false, true] {
+            let (handles, widened) = super::super::with_exact_opt(on, || handles_of(&per_lane_skip()));
+            assert_eq!(widened, 1, "exact opt {on}: {handles:?}");
+            assert!(all_uniform(&handles), "exact opt {on}: {handles:?}");
+        }
+    }
+
+    /// Negative: the region loads the table's other entry (byte 32), so the join picks between
+    /// two views and each lane keeps its own: non-uniform with the switch on too.
+    #[test]
+    fn a_join_of_two_table_entries_stays_non_uniform_with_exact_opt() {
+        let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(2)];
+        body.extend_from_slice(&s_load_dwordx4_off(8, 4, 32));
+        body.push(s_or_exec(20));
+        for threads in [32, 128] {
+            let (handles, widened) = super::super::with_exact_opt(true, || {
+                lower::with_split_joins(|| translated_two_entries(&body, threads))
+            });
+            assert_eq!(widened, 0, "{threads} threads: {handles:?}");
+            assert!(all_non_uniform(&handles), "{threads} threads: {handles:?}");
+        }
+    }
+
+    /// Negative: the region loads the entry at an offset the code computes (`s13`, the first
+    /// lane's id, `v_readfirstlane_b32`), which may be another entry, so the join stays
+    /// non-uniform with the switch on.
+    #[test]
+    fn a_join_with_a_computed_table_offset_stays_non_uniform_with_exact_opt() {
+        // v_readfirstlane_b32 s13, v0
+        let mut body = vec![vop1(0x002, 13, vgpr(0)), v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(2)];
+        body.extend_from_slice(&s_load_dwordx4_at(8, 4, 13));
+        body.push(s_or_exec(20));
+        let (handles, widened) = super::super::with_exact_opt(true, || {
+            lower::with_split_joins(|| translated_two_entries(&body, 128))
+        });
+        assert_eq!(widened, 0, "{handles:?}");
+        assert!(all_non_uniform(&handles), "{handles:?}");
     }
 
     /// A one-group console compute program of 32 threads (wave32) with two raw buffer views in
@@ -1565,6 +1768,280 @@ pub(super) mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// On WARP only (a made-up program on the card is what the differential test avoids):
+    /// lanes 0..7 load the table's first entry again in a region the others skip, the skip
+    /// left per lane as on an AMD host ([`lower::with_split_joins`]), then every lane stores 1
+    /// at byte `4 * (lane + 1)` through `s[8:11]`. The translation with `VICTORYX_EXACT_OPT`
+    /// (a uniform handle, `Lower::one_entry_index`) writes the same 128 dwords as the one
+    /// without it (each lane's own index, non-uniform): every lane through the first view.
+    #[test]
+    fn a_join_of_one_table_entry_stores_the_same_with_exact_opt_on_warp() {
+        const VCC_LO: u32 = 106;
+        const EXEC_LO: u32 = 126;
+        let mut body = vec![
+            // v_cmp_gt_u32 vcc_lo, 8, v0
+            0x7C00_0000 | 0xC4 << 17 | (128 + 8),
+            // s_and_saveexec_b32 s20, vcc_lo
+            0xBE80_0000 | 20 << 16 | 0x3C << 8 | VCC_LO,
+            // s_cbranch_execz over the load
+            0xBF80_0000 | 8 << 16 | 2,
+        ];
+        // s_load_dwordx4 s[8:11], s[4:5], 0 (the table's first descriptor, again)
+        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body.extend([
+            // s_or_b32 exec_lo, exec_lo, s20
+            0x8000_0000 | 0x10 << 23 | EXEC_LO << 16 | 20 << 8 | EXEC_LO,
+            // v_lshlrev_b32 v1, 2, v0; v_add_nc_u32 v1, 4, v1; v_mov_b32 v2, 1
+            0x1A << 25 | 1 << 17 | (128 + 2),
+            0x25 << 25 | 1 << 17 | 1 << 9 | (128 + 4),
+            vop1(0x001, 2, 128 + 1),
+            // buffer_store_dword v2, v1, s[8:11], 0 offen
+            0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x80 << 24 | (8 >> 2) << 16 | 2 << 8 | 1,
+        ]);
+        let build = |on: bool| {
+            super::super::with_exact_opt(on, || {
+                super::super::with_undeclared_wave_size(|| lower::with_split_joins(|| build_two_view_cs(&body)))
+            })
+        };
+        let (off, on) = (build(false), build(true));
+        assert_ne!(off.dxil, on.dxil, "the rewrite did not apply");
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = match device(true) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("WARP: no device: {e}");
+                return;
+            }
+        };
+        let a = run_two_views(&host, &off).expect("WARP run without the switch");
+        let b = run_two_views(&host, &on).expect("WARP run with the switch");
+        assert_eq!(a, b);
+        let mut want = vec![0u32; 128];
+        want[1..33].fill(1);
+        assert_eq!(a, want, "every lane stores through the first view");
+    }
+
+    // ---- Clamps to literal bounds (`Lower::literal_clamp`, `VICTORYX_EXACT_OPT`) ----
+
+    /// VOP3 `v_med3_f32 v0, src0, src1, src2`, with the literal a source 255 reads.
+    fn med3_body(src: [u16; 3], literal: Option<u32>) -> Vec<u32> {
+        let [a, b, c] = src.map(|s| u32::from(s) & 0x1FF);
+        let mut body = vec![0x35 << 26 | 0x157 << 16, a | b << 9 | c << 18];
+        body.extend(literal);
+        body
+    }
+
+    /// `s_cmp_eq_u32 s1, 0` then `s_cselect_b32 s12, k1, k2`: `s12` is one of two inline
+    /// constants by root constant 1, as a console program picks one of two literals.
+    fn choice_then(k1: u8, k2: u8, mut med3: Vec<u32>) -> Vec<u32> {
+        let mut body = vec![
+            0xBF00_0000 | 6 << 16 | 128 << 8 | 1,
+            0x8000_0000 | 10 << 23 | 12 << 16 | u32::from(k2) << 8 | u32::from(k1),
+        ];
+        body.append(&mut med3);
+        body
+    }
+
+    const V1: u16 = 257;
+    const V2: u16 = 258;
+    const S12: u16 = 12;
+    // Inline constants (0, 0.5, 1.0, -1.0, 2.0, -4.0) and the literal.
+    const K0: u16 = 128;
+    const KHALF: u16 = 240;
+    const K1: u16 = 242;
+    const KM1: u16 = 243;
+    const K2: u16 = 244;
+    const KM4: u16 = 247;
+    const LIT: u16 = 255;
+
+    /// Clamps the rewrite takes: bounds whose every value is a normal or infinite constant
+    /// (literals, inline constants, a choice of two), in a fixed order, in every operand
+    /// position.
+    fn clamps_taken() -> Vec<(&'static str, Vec<u32>)> {
+        vec![
+            ("x, 1e-4 (literal), 1.0", med3_body([V1, LIT, K1], Some(1e-4f32.to_bits()))),
+            ("x, -1.0, 1.0", med3_body([V1, KM1, K1], None)),
+            ("1.0, x, -1.0", med3_body([K1, V1, KM1], None)),
+            ("0.5, 7.5 (literal), x", med3_body([KHALF, LIT, V1], Some(7.5f32.to_bits()))),
+            ("-Inf (literal), x, 2.0", med3_body([LIT, V1, K2], Some(f32::NEG_INFINITY.to_bits()))),
+            ("x, 2.0, +Inf (literal)", med3_body([V1, K2, LIT], Some(f32::INFINITY.to_bits()))),
+            ("s12 in {-1, -2}, x, 2.0", choice_then(243, 245, med3_body([S12, V1, K2], None))),
+        ]
+    }
+
+    /// Clamps left to the general form: a bound that may be ±0, a denormal or NaN, bounds in
+    /// no fixed order, and one constant only.
+    fn clamps_left() -> Vec<(&'static str, Vec<u32>)> {
+        vec![
+            ("x, 0, 65408", med3_body([V1, K0, LIT], Some(65408f32.to_bits()))),
+            ("x, -0.0, 1.0", med3_body([V1, LIT, K1], Some(0x8000_0000))),
+            ("x, denormal, 1.0", med3_body([V1, LIT, K1], Some(1))),
+            ("x, NaN, 1.0", med3_body([V1, LIT, K1], Some(0x7FC0_0000))),
+            ("x, sNaN, 1.0", med3_body([V1, LIT, K1], Some(0x7F80_0001))),
+            ("s12 in {-1, 4}, x, 2.0", choice_then(243, 246, med3_body([S12, V1, K2], None))),
+            ("s12 in {-1, 0}, x, 2.0", choice_then(243, 128, med3_body([S12, V1, K2], None))),
+            ("x, y, 1.0", med3_body([V1, V2, K1], None)),
+            ("x, y, -4.0", med3_body([V1, V2, KM4], None)),
+        ]
+    }
+
+    /// `body` translated with `VICTORYX_EXACT_OPT` `on`, for an AMD host or not, and the
+    /// `dx.op` calls the lowering made.
+    /// Without the exact integer range rewrites on both sides (`TEST_NO_EXACT_RANGES`): the
+    /// whole DXIL then differs by the float rewrites alone.
+    fn clamp_translated(body: &[u32], on: bool, amd: bool) -> (HostShader, Vec<String>) {
+        use super::super::shader::TEST_NO_EXACT_RANGES;
+        let was = lower::TEST_HOST_AMD.replace(Some(amd));
+        let ranges = TEST_NO_EXACT_RANGES.replace(true);
+        let r = super::super::with_exact_opt(on, || super::super::shader::recording(|| build_valu_cs(body)));
+        TEST_NO_EXACT_RANGES.set(ranges);
+        lower::TEST_HOST_AMD.set(was);
+        r
+    }
+
+    fn fmin_fmax(ops: &[String]) -> usize {
+        ops.iter().filter(|o| *o == "binary.f32").count()
+    }
+
+    /// With `VICTORYX_EXACT_OPT`, a console clamp to literal bounds is `FMin(hi, FMax(lo, x))`,
+    /// 2 operations on any host (no bound is ±0, so `max_min` adds no zero fixup); without
+    /// it, the general form's 5 FMin/FMax.
+    #[test]
+    fn clamps_to_literal_bounds_take_two_operations_with_exact_opt() {
+        for amd in [true, false] {
+            for (name, body) in clamps_taken() {
+                let (off, off_ops) = clamp_translated(&body, false, amd);
+                let (on, on_ops) = clamp_translated(&body, true, amd);
+                assert_eq!(fmin_fmax(&off_ops), 5, "{name} (amd {amd}), off: {off_ops:?}");
+                assert_eq!(fmin_fmax(&on_ops), 2, "{name} (amd {amd}), on: {on_ops:?}");
+                assert!(on.dxil.len() < off.dxil.len(), "{name} (amd {amd}): no smaller");
+            }
+        }
+    }
+
+    /// Negative cases: what the rewrite must not take keeps the general form, the same DXIL
+    /// with the switch on as off; and a fast-FP translation is left as it was.
+    #[test]
+    fn clamps_the_rewrite_cannot_prove_keep_the_general_form() {
+        for amd in [true, false] {
+            for (name, body) in clamps_left() {
+                let (off, off_ops) = clamp_translated(&body, false, amd);
+                let (on, on_ops) = clamp_translated(&body, true, amd);
+                assert_eq!(fmin_fmax(&on_ops), 5, "{name} (amd {amd}): {on_ops:?}");
+                assert_eq!(fmin_fmax(&off_ops), 5, "{name} (amd {amd}): {off_ops:?}");
+                assert_eq!(on.dxil, off.dxil, "{name} (amd {amd}): the DXIL changed");
+            }
+        }
+        let fast = lower::TEST_AMD_FAST_FP.replace(Some(true));
+        for (name, body) in clamps_taken() {
+            let (off, _) = clamp_translated(&body, false, true);
+            let (on, ops) = clamp_translated(&body, true, true);
+            assert_eq!(fmin_fmax(&ops), 5, "{name}, fast-FP: {ops:?}");
+            assert_eq!(on.dxil, off.dxil, "{name}, fast-FP: the DXIL changed");
+        }
+        lower::TEST_AMD_FAST_FP.set(fast);
+    }
+
+    /// VOP2 `v_max_f32` (0x10) or `v_min_f32` (0x0F) `v0, literal, v1`.
+    fn max_min_body(op: u32, literal: u32) -> Vec<u32> {
+        vec![op << 25 | 1 << 9 | 255, literal]
+    }
+
+    /// `max_min` on a host other than AMD's: a literal that is never ±0 drops the zero fixup
+    /// with the switch; a zero literal keeps it. On an AMD host there is no fixup either way.
+    #[test]
+    fn max_min_with_a_nonzero_literal_drops_the_zero_fixup_with_exact_opt() {
+        for op in [0x10, 0x0F] {
+            for (literal, drops) in [(0.5f32.to_bits(), true), (1, true), (0x7FC0_0000, true), (0, false), (0x8000_0000, false)] {
+                let body = max_min_body(op, literal);
+                let (off, _) = clamp_translated(&body, false, false);
+                let (on, _) = clamp_translated(&body, true, false);
+                assert_eq!(on.dxil.len() < off.dxil.len(), drops, "op {op:#x}, literal {literal:#x}");
+                if !drops {
+                    assert_eq!(on.dxil, off.dxil, "op {op:#x}, literal {literal:#x}");
+                }
+                let (off, _) = clamp_translated(&body, false, true);
+                let (on, _) = clamp_translated(&body, true, true);
+                assert_eq!(on.dxil, off.dxil, "AMD, op {op:#x}, literal {literal:#x}");
+            }
+        }
+    }
+
+    /// The `x` the clamp tests run: zeros, denormals, the bounds and their neighbours,
+    /// infinities, quiet and signalling NaNs of both signs and several payloads.
+    fn clamp_inputs() -> Vec<u32> {
+        let mut xs = vec![
+            0x0000_0000, 0x8000_0000, 0x0000_0001, 0x8000_0001, 0x007F_FFFF, 0x807F_FFFF,
+            0x0080_0000, 0x8080_0000, 0x7F7F_FFFF, 0xFF7F_FFFF, 0x7F80_0000, 0xFF80_0000,
+            0x7FC0_0000, 0xFFC0_0000, 0x7F80_0001, 0xFF80_0001, 0x7FBF_FFFF, 0x7FC1_2345,
+            0xFFFF_FFFF,
+        ];
+        for k in [1e-5f32, 1e-4, 0.5, 1.0, 2.0, 4.0, 7.5, 65408.0, 3.0e38] {
+            for v in [k, -k] {
+                xs.extend([v.to_bits(), v.next_up().to_bits(), v.next_down().to_bits()]);
+            }
+        }
+        xs
+    }
+
+    /// The clamps' and `max_min`'s rewrites store the same bits as the general forms, run on
+    /// WARP (a made-up program on the card is what the differential test avoids), for every
+    /// input of [`clamp_inputs`], both choices of a picked bound, and translations for an
+    /// AMD host and for another.
+    #[test]
+    fn clamps_and_max_min_store_the_same_with_exact_opt_on_warp() {
+        let mut cases = Vec::new();
+        for x in clamp_inputs() {
+            for pick in [0, 1] {
+                cases.push([x, pick, 0, 0]);
+            }
+        }
+        let mut programs: Vec<(String, Vec<u32>)> =
+            clamps_taken().into_iter().map(|(n, b)| (n.to_owned(), b)).collect();
+        for op in [0x10, 0x0F] {
+            for literal in [0.5f32.to_bits(), (-2.0f32).to_bits(), 1, 0x7FC0_0000] {
+                programs.push((format!("max/min {op:#x} literal {literal:#x}"), max_min_body(op, literal)));
+            }
+        }
+        let built: Vec<_> = programs
+            .iter()
+            .flat_map(|(name, body)| {
+                [true, false].map(|amd| {
+                    let (off, _) = clamp_translated(body, false, amd);
+                    let (on, _) = clamp_translated(body, true, amd);
+                    (format!("{name} (amd {amd})"), off, on)
+                })
+            })
+            .collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = match device(true) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("WARP: no device: {e}");
+                return;
+            }
+        };
+        for (name, off, on) in &built {
+            let a = run(&host, off, &cases, None).unwrap_or_else(|e| panic!("{name}, off: {e}"));
+            let b = run(&host, on, &cases, None).unwrap_or_else(|e| panic!("{name}, on: {e}"));
+            for ((case, a), b) in cases.iter().zip(&a).zip(&b) {
+                assert_eq!(a, b, "{name}: x = {:#010x}, pick {}: {a:#010x} off, {b:#010x} on", case[0], case[1]);
+            }
+        }
+        // And the clamp is the clamp (a NaN gives the lower bound): `x, -1.0, 1.0`.
+        let (_, _, on) = built.iter().find(|b| b.0 == "x, -1.0, 1.0 (amd true)").expect("built");
+        let got = run(&host, on, &cases, None).expect("run");
+        for (case, got) in cases.iter().zip(got) {
+            let x = f32::from_bits(case[0]);
+            if x.is_subnormal() {
+                continue;
+            }
+            let want = if x.is_nan() || x < -1.0 { (-1.0f32).to_bits() } else if x > 1.0 { 1.0f32.to_bits() } else { case[0] };
+            assert_eq!(got, want, "med3({x:e}, -1, 1) = {got:#010x}");
+        }
+    }
+
     /// MUBUF `buffer_atomic_add` (0x32) or `buffer_atomic_cmpswap` (0x31)
     /// `vdata, vaddr, s[srsrc:srsrc+3], 0 [idxen]`, returning the memory's
     /// value with `glc`.
@@ -1650,6 +2127,7 @@ pub(super) mod gpu {
         let raw_loads = ops.iter().filter(|o| o.as_str() == "rawBufferLoad.f32").count();
         assert!(raw_loads >= 6, "expected scalarized rawBufferLoad.f32 on shifted ResourceHeap: {ops:?}");
 
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(host) = Host::new() else {
             return;
         };
