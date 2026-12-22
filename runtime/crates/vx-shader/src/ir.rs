@@ -2612,3 +2612,703 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod ir_more_tests {
+    use super::*;
+    use crate::gfx10::{Encoding, NULL};
+
+    fn inst(reads: &[(Reg, u32)], writes: &[(Reg, u32)]) -> Inst {
+        Inst {
+            machine: gfx10::Instruction {
+                offset: 0,
+                encoding: Encoding::Sop1,
+                opcode: 0,
+                words: vec![0],
+            },
+            fields: Fields::Sopp { imm: 0 },
+            reads: reads.iter().map(|&(r, v)| (r, Value(v))).collect(),
+            writes: writes.iter().map(|&(r, v)| (r, Value(v))).collect(),
+        }
+    }
+
+    fn block(offset: usize, insts: Vec<Inst>, exit: Exit) -> Block {
+        Block {
+            offset,
+            preds: vec![],
+            phis: vec![],
+            insts,
+            exit,
+        }
+    }
+
+    fn posed(blocks: &mut [Block]) -> (Vec<usize>, Vec<usize>) {
+        link(blocks);
+        let order = reverse_postorder(blocks);
+        let mut index = vec![usize::MAX; blocks.len()];
+        for (i, &b) in order.iter().enumerate() {
+            index[b] = i;
+        }
+        (order, index)
+    }
+
+    #[test]
+    fn reverse_postorder_and_link_follow_branches_drops_unreachable() {
+        let mut blocks = vec![
+            block(
+                0,
+                vec![],
+                Exit::Branch {
+                    taken: 1,
+                    not_taken: 2,
+                },
+            ),
+            block(4, vec![], Exit::Jump(3)),
+            block(8, vec![], Exit::Jump(3)),
+            block(12, vec![], Exit::Jump(0)),
+            block(16, vec![], Exit::End),
+            block(20, vec![], Exit::Indirect),
+        ];
+        let (order, _) = posed(&mut blocks);
+        assert_eq!(order, vec![0, 2, 1, 3]);
+        assert_eq!(blocks[0].preds, vec![3]);
+        assert_eq!(blocks[1].preds, vec![0]);
+        assert_eq!(blocks[2].preds, vec![0]);
+        assert_eq!(blocks[3].preds, vec![1, 2]);
+        assert!(blocks[4].preds.is_empty());
+        assert!(blocks[5].preds.is_empty());
+
+        let lone = vec![block(0, vec![], Exit::End)];
+        assert_eq!(reverse_postorder(&lone), vec![0]);
+        let none = vec![block(0, vec![], Exit::Indirect)];
+        assert_eq!(reverse_postorder(&none), vec![0]);
+    }
+
+    #[test]
+    fn idoms_and_irreducible_edge_on_diamonds_loops_and_two_entries() {
+        let mut diamond = vec![
+            block(
+                0,
+                vec![],
+                Exit::Branch {
+                    taken: 1,
+                    not_taken: 2,
+                },
+            ),
+            block(4, vec![], Exit::Jump(3)),
+            block(8, vec![], Exit::Jump(3)),
+            block(12, vec![], Exit::End),
+            block(16, vec![], Exit::Jump(3)),
+        ];
+        let (order, index) = posed(&mut diamond);
+        let idom = idoms(&diamond, &order, &index);
+        assert_eq!(idom, vec![0, 0, 0, 0, usize::MAX]);
+        assert_eq!(irreducible_edge(&diamond, &order, &index), None);
+        assert_eq!(idoms(&[], &[], &[]), Vec::<usize>::new());
+        assert_eq!(irreducible_edge(&[], &[], &[]), None);
+
+        let mut looped = vec![
+            block(0, vec![], Exit::Jump(1)),
+            block(
+                4,
+                vec![],
+                Exit::Branch {
+                    taken: 2,
+                    not_taken: 3,
+                },
+            ),
+            block(8, vec![], Exit::Jump(1)),
+            block(12, vec![], Exit::End),
+        ];
+        let (order, index) = posed(&mut looped);
+        assert_eq!(order, vec![0, 1, 3, 2]);
+        assert_eq!(idoms(&looped, &order, &index), vec![0, 0, 1, 1]);
+        assert_eq!(irreducible_edge(&looped, &order, &index), None);
+
+        let mut rotated = vec![
+            block(
+                0,
+                vec![],
+                Exit::Branch {
+                    taken: 1,
+                    not_taken: 2,
+                },
+            ),
+            block(4, vec![], Exit::Jump(2)),
+            block(
+                8,
+                vec![],
+                Exit::Branch {
+                    taken: 1,
+                    not_taken: 3,
+                },
+            ),
+            block(12, vec![], Exit::End),
+        ];
+        let (order, index) = posed(&mut rotated);
+        assert_eq!(order, vec![0, 1, 2, 3]);
+        assert_eq!(idoms(&rotated, &order, &index), vec![0, 0, 0, 2]);
+        assert_eq!(irreducible_edge(&rotated, &order, &index), Some((2, 1)));
+
+        let mut two_entries = vec![
+            block(
+                0,
+                vec![],
+                Exit::Branch {
+                    taken: 1,
+                    not_taken: 2,
+                },
+            ),
+            block(4, vec![], Exit::Jump(3)),
+            block(8, vec![], Exit::Jump(3)),
+            block(
+                12,
+                vec![],
+                Exit::Branch {
+                    taken: 1,
+                    not_taken: 2,
+                },
+            ),
+        ];
+        let (order, index) = posed(&mut two_entries);
+        assert_eq!(order, vec![0, 1, 3, 2]);
+        assert_eq!(irreducible_edge(&two_entries, &order, &index), Some((3, 1)));
+    }
+
+    #[test]
+    fn split_irreducible_copies_the_second_entry_and_retargets_outside_predecessors() {
+        let mut blocks = vec![
+            block(
+                0,
+                vec![],
+                Exit::Branch {
+                    taken: 1,
+                    not_taken: 2,
+                },
+            ),
+            block(4, vec![], Exit::Jump(2)),
+            block(
+                8,
+                vec![inst(&[(Reg::S(0), 0)], &[(Reg::S(1), 1)])],
+                Exit::Branch {
+                    taken: 1,
+                    not_taken: 3,
+                },
+            ),
+            block(12, vec![], Exit::End),
+        ];
+        posed(&mut blocks);
+        split_irreducible(&mut blocks).unwrap();
+        assert_eq!(blocks.len(), 5);
+        assert_eq!(
+            blocks[0].exit,
+            Exit::Branch {
+                taken: 1,
+                not_taken: 4
+            }
+        );
+        assert_eq!(blocks[4].offset, blocks[2].offset);
+        assert_eq!(blocks[4].insts, blocks[2].insts);
+        assert_eq!(blocks[4].exit, blocks[2].exit);
+        link(&mut blocks);
+        assert_eq!(blocks[1].preds, vec![0, 2, 4]);
+        assert_eq!(blocks[2].preds, vec![1]);
+        assert_eq!(blocks[3].preds, vec![2, 4]);
+        assert_eq!(blocks[4].preds, vec![0]);
+        let order = reverse_postorder(&blocks);
+        let mut index = vec![usize::MAX; blocks.len()];
+        for (i, &b) in order.iter().enumerate() {
+            index[b] = i;
+        }
+        assert_eq!(irreducible_edge(&blocks, &order, &index), None);
+    }
+
+    #[test]
+    fn liveness_carries_uses_over_defs_around_loops() {
+        let mut blocks = vec![
+            block(
+                0,
+                vec![inst(&[(Reg::S(0), 0)], &[(Reg::S(1), 1)])],
+                Exit::Jump(1),
+            ),
+            block(
+                4,
+                vec![
+                    inst(&[(Reg::S(1), 1), (Reg::S(4), 4)], &[(Reg::S(4), 5)]),
+                    inst(&[(Reg::S(2), 2)], &[(Reg::S(3), 3)]),
+                ],
+                Exit::Jump(2),
+            ),
+            block(
+                8,
+                vec![inst(&[(Reg::S(4), 5), (Reg::S(2), 2)], &[])],
+                Exit::End,
+            ),
+        ];
+        let (order, _) = posed(&mut blocks);
+        let (live_in, live_out) = liveness(&blocks, &order);
+        assert!(contains(&live_in[0], Reg::S(0)));
+        assert!(contains(&live_in[0], Reg::S(2)));
+        assert!(contains(&live_in[0], Reg::S(4)));
+        assert!(!contains(&live_in[0], Reg::S(1)), "defined before its read");
+        assert!(!contains(&live_in[0], Reg::S(3)));
+        assert!(contains(&live_in[1], Reg::S(1)));
+        assert!(contains(&live_in[1], Reg::S(2)));
+        assert!(contains(&live_in[1], Reg::S(4)));
+        assert!(!contains(&live_in[1], Reg::S(3)));
+        assert!(contains(&live_out[1], Reg::S(2)));
+        assert!(contains(&live_out[1], Reg::S(4)));
+        assert!(!contains(&live_out[1], Reg::S(1)));
+        assert!(contains(&live_in[2], Reg::S(2)));
+        assert!(contains(&live_in[2], Reg::S(4)));
+        assert!(!contains(&live_in[2], Reg::S(5)));
+
+        let mut looped = vec![
+            block(0, vec![], Exit::Jump(1)),
+            block(
+                4,
+                vec![inst(&[(Reg::S(5), 5)], &[(Reg::S(6), 6)])],
+                Exit::Branch {
+                    taken: 2,
+                    not_taken: 3,
+                },
+            ),
+            block(
+                8,
+                vec![inst(&[(Reg::S(6), 6)], &[(Reg::S(5), 5)])],
+                Exit::Jump(1),
+            ),
+            block(12, vec![], Exit::End),
+        ];
+        let (order, _) = posed(&mut looped);
+        let (live_in, live_out) = liveness(&looped, &order);
+        assert!(
+            contains(&live_in[1], Reg::S(5)),
+            "the back edge carries s5 into the header"
+        );
+        assert!(
+            !contains(&live_in[1], Reg::S(6)),
+            "defined at the header before its read"
+        );
+        assert!(
+            !contains(&live_out[1], Reg::S(5)),
+            "written at the body before the header reads it again"
+        );
+        assert!(contains(&live_out[1], Reg::S(6)));
+        assert!(
+            contains(&live_in[0], Reg::S(5)),
+            "s5 is live from the entry"
+        );
+        assert!(!contains(&live_in[3], Reg::S(5)));
+        assert!(contains(&live_in[2], Reg::S(6)));
+    }
+
+    #[test]
+    fn remove_trivial_phis_chains_and_keeps_ones_with_two_values() {
+        let mut blocks = vec![
+            Block {
+                offset: 0,
+                preds: vec![],
+                phis: vec![
+                    Phi {
+                        reg: Reg::S(0),
+                        value: Value(1),
+                        args: vec![Value(2), Value(2)],
+                    },
+                    Phi {
+                        reg: Reg::S(1),
+                        value: Value(5),
+                        args: vec![Value(1), Value(1)],
+                    },
+                    Phi {
+                        reg: Reg::S(2),
+                        value: Value(6),
+                        args: vec![Value(5), Value(2)],
+                    },
+                    Phi {
+                        reg: Reg::S(3),
+                        value: Value(7),
+                        args: vec![Value(7), Value(2)],
+                    },
+                ],
+                insts: vec![inst(
+                    &[
+                        (Reg::S(0), 1),
+                        (Reg::S(1), 3),
+                        (Reg::S(2), 5),
+                        (Reg::S(3), 7),
+                    ],
+                    &[],
+                )],
+                exit: Exit::Jump(1),
+            },
+            Block {
+                offset: 4,
+                preds: vec![0],
+                phis: vec![
+                    Phi {
+                        reg: Reg::S(4),
+                        value: Value(4),
+                        args: vec![Value(1), Value(5)],
+                    },
+                    Phi {
+                        reg: Reg::S(5),
+                        value: Value(3),
+                        args: vec![Value(0), Value(4)],
+                    },
+                ],
+                insts: vec![inst(&[(Reg::S(0), 4)], &[])],
+                exit: Exit::End,
+            },
+        ];
+        remove_trivial_phis(&mut blocks, 8);
+        assert!(blocks[0].phis.is_empty());
+        assert_eq!(
+            blocks[1].phis,
+            vec![Phi {
+                reg: Reg::S(5),
+                value: Value(3),
+                args: vec![Value(0), Value(2)],
+            }]
+        );
+        let reads: Vec<u32> = blocks[0].insts[0].reads.iter().map(|&(_, v)| v.0).collect();
+        assert_eq!(reads, vec![2, 3, 2, 2]);
+        assert_eq!(blocks[1].insts[0].reads, vec![(Reg::S(0), Value(2))]);
+
+        let mut lone = vec![block(0, vec![], Exit::End)];
+        lone[0].phis.push(Phi {
+            reg: Reg::S(0),
+            value: Value(0),
+            args: vec![Value(0)],
+        });
+        remove_trivial_phis(&mut lone, 1);
+        assert_eq!(
+            lone[0].phis.len(),
+            1,
+            "a phi that only names itself has no other value to take"
+        );
+    }
+
+    #[test]
+    fn lookup_finds_sorted_registers_only() {
+        let outs = [
+            (Reg::S(1), Value(3)),
+            (Reg::S(4), Value(9)),
+            (Reg::V(0), Value(11)),
+        ];
+        assert_eq!(lookup(&outs, Reg::S(1)), Value(3));
+        assert_eq!(lookup(&outs, Reg::S(4)), Value(9));
+        assert_eq!(lookup(&outs, Reg::V(0)), Value(11));
+        assert_eq!(lookup(&outs, Reg::S(2)), NONE);
+        assert_eq!(lookup(&outs, Reg::Scc), NONE);
+        assert_eq!(lookup(&[], Reg::S(0)), NONE);
+    }
+
+    #[test]
+    fn writes_scc_names_scalar_ops_that_set_carry() {
+        use Encoding::*;
+        for (encoding, plain) in [
+            (Sopc, "Sopc"),
+            (Sop1, "Sop1"),
+            (Sop2, "Sop2"),
+            (Sopk, "Sopk"),
+            (Sopp, "Sopp"),
+            (Smem, "Smem"),
+            (Vop1, "Vop1"),
+            (Vop2, "Vop2"),
+            (Vopc, "Vopc"),
+            (Mubuf, "Mubuf"),
+        ] {
+            assert_eq!(
+                writes_scc(encoding, "s_anything_false"),
+                encoding == Sopc,
+                "{plain}"
+            );
+        }
+        assert!(writes_scc(Sopk, "s_cmpk_lt_u32"));
+        assert!(writes_scc(Sopk, "s_addk_i32"));
+        assert!(!writes_scc(Sopk, "s_movk_i32"));
+        for name in [
+            "s_add_u32",
+            "s_sub_i32",
+            "s_addc_u32",
+            "s_subb_u32",
+            "s_min_i32",
+            "s_max_u32",
+            "s_and_b32",
+            "s_or_b32",
+            "s_xor_b64",
+            "s_andn2_b32",
+            "s_orn2_b32",
+            "s_nand_b32",
+            "s_nor_b32",
+            "s_xnor_b32",
+            "s_lshl_b32",
+            "s_lshr_b64",
+            "s_ashr_i32",
+            "s_bfe_u32",
+            "s_absdiff_i32",
+            "s_lshl1_add_u32",
+            "s_lshl4_add_u32",
+            "s_not_b32",
+            "s_wqm_b64",
+            "s_bcnt0_i32_b32",
+            "s_bcnt1_i32_b64",
+            "s_quadmask_b32",
+            "s_abs_i32",
+            "s_and_saveexec_b64",
+            "s_wrexec_b32",
+        ] {
+            assert!(writes_scc(Sop1, name), "{name}");
+        }
+        for name in [
+            "s_mov_b32",
+            "s_mov_b64",
+            "s_bmov_b32",
+            "s_cmov_b32",
+            "s_cselect_b32",
+            "s_cbranch_scc0",
+            "s_getpc_b64",
+            "s_bitset0_b32",
+            "s_bfm_b32",
+            "s_nop",
+        ] {
+            assert!(!writes_scc(Sop1, name), "{name}");
+        }
+    }
+
+    #[test]
+    fn atomic_result_keeps_old_value_only_for_cmpswap_vectors() {
+        let vector = Operand::Vector { reg: 5, dwords: 4 };
+        assert_eq!(
+            atomic_result(&vector, "buffer_atomic_cmpswap_b32"),
+            Operand::Vector { reg: 5, dwords: 2 }
+        );
+        assert_eq!(
+            atomic_result(&vector, "global_atomic_cmpswap_b64"),
+            Operand::Vector { reg: 5, dwords: 2 }
+        );
+        assert_eq!(atomic_result(&vector, "buffer_atomic_add_u32"), vector);
+        let scalar = Operand::Scalar { code: 4, dwords: 2 };
+        assert_eq!(atomic_result(&scalar, "ds_cmpswap_b32"), scalar);
+        let constant = Operand::Const(7);
+        assert_eq!(atomic_result(&constant, "image_atomic_cmpswap"), constant);
+    }
+
+    #[test]
+    fn add_regs_bounds_scalar_vector_and_special_sources() {
+        let regs = |op: Operand, lanes: u8| {
+            let mut out = Vec::new();
+            (add_regs(&op, lanes, &mut out), out)
+        };
+        assert_eq!(
+            regs(Operand::Scalar { code: 0, dwords: 4 }, 1),
+            (Ok(()), vec![Reg::S(0), Reg::S(1), Reg::S(2), Reg::S(3)])
+        );
+        assert_eq!(
+            regs(Operand::Scalar { code: 0, dwords: 0 }, 1),
+            (Ok(()), vec![])
+        );
+        assert_eq!(
+            regs(
+                Operand::Scalar {
+                    code: NULL,
+                    dwords: 4
+                },
+                1
+            ),
+            (Ok(()), vec![])
+        );
+        assert_eq!(
+            regs(
+                Operand::Scalar {
+                    code: 120,
+                    dwords: 8
+                },
+                1
+            ),
+            (Ok(()), (120u8..128).map(Reg::S).collect())
+        );
+        assert_eq!(
+            regs(
+                Operand::Scalar {
+                    code: 121,
+                    dwords: 8
+                },
+                1
+            ),
+            (Err(()), vec![])
+        );
+        assert_eq!(
+            regs(
+                Operand::Scalar {
+                    code: 120,
+                    dwords: 9
+                },
+                1
+            ),
+            (Err(()), vec![])
+        );
+        assert_eq!(
+            regs(
+                Operand::Scalar {
+                    code: PARKED,
+                    dwords: 2
+                },
+                1
+            ),
+            (Ok(()), vec![Reg::S(128), Reg::S(129)])
+        );
+        assert_eq!(
+            regs(
+                Operand::Scalar {
+                    code: 254,
+                    dwords: 2
+                },
+                1
+            ),
+            (Ok(()), vec![Reg::S(254), Reg::S(255)])
+        );
+        assert_eq!(
+            regs(
+                Operand::Scalar {
+                    code: 255,
+                    dwords: 2
+                },
+                1
+            ),
+            (Err(()), vec![])
+        );
+        assert_eq!(
+            regs(
+                Operand::Vector {
+                    reg: 254,
+                    dwords: 2
+                },
+                1
+            ),
+            (Ok(()), vec![Reg::V(254), Reg::V(255)])
+        );
+        assert_eq!(
+            regs(
+                Operand::Vector {
+                    reg: 255,
+                    dwords: 2
+                },
+                1
+            ),
+            (Err(()), vec![])
+        );
+        assert_eq!(
+            regs(
+                Operand::Vector {
+                    reg: 250,
+                    dwords: 6
+                },
+                1
+            ),
+            (Ok(()), (250u8..=255).map(Reg::V).collect())
+        );
+        assert_eq!(
+            regs(Operand::Vector { reg: 0, dwords: 0 }, 1),
+            (Ok(()), vec![])
+        );
+        assert_eq!(
+            regs(Operand::Const(251), 2),
+            (Ok(()), vec![Reg::S(VCC), Reg::S(VCC + 1)])
+        );
+        assert_eq!(regs(Operand::Const(251), 1), (Ok(()), vec![Reg::S(VCC)]));
+        assert_eq!(
+            regs(Operand::Const(252), 2),
+            (Ok(()), vec![Reg::S(EXEC), Reg::S(EXEC + 1)])
+        );
+        assert_eq!(regs(Operand::Const(253), 1), (Ok(()), vec![Reg::Scc]));
+        assert_eq!(regs(Operand::Const(254), 1), (Ok(()), vec![Reg::S(M0)]));
+        assert_eq!(regs(Operand::Const(255), 1), (Ok(()), vec![]));
+        assert_eq!(regs(Operand::Const(0), 1), (Ok(()), vec![]));
+        assert_eq!(regs(Operand::Literal(7), 1), (Ok(()), vec![]));
+    }
+
+    #[test]
+    fn left_reports_region_and_target_of_an_exec_branch_block() {
+        let branch = |imm: i16| Inst {
+            machine: gfx10::Instruction {
+                offset: 0,
+                encoding: Encoding::Sopp,
+                opcode: 8,
+                words: vec![0xBF88_0000 | u32::from(imm as u16)],
+            },
+            fields: Fields::Sopp { imm: imm as u16 },
+            reads: vec![(Reg::S(EXEC), Value(0))],
+            writes: vec![],
+        };
+        let program = |blocks: Vec<Block>| Program {
+            wave64: false,
+            vgprs: 0,
+            blocks,
+            inputs: vec![],
+        };
+        let early_out = program(vec![
+            block(0, vec![branch(3)], Exit::Jump(1)),
+            block(8, vec![], Exit::Jump(2)),
+            block(16, vec![], Exit::End),
+            block(24, vec![], Exit::Jump(0)),
+        ]);
+        assert_eq!(
+            left(&early_out),
+            vec![Left {
+                block: 0,
+                region: vec![false, true, false, false],
+                ends: true,
+                to: Some(2),
+            }]
+        );
+        let skip = program(vec![
+            block(0, vec![branch(3)], Exit::Jump(1)),
+            block(8, vec![], Exit::Jump(2)),
+            block(16, vec![], Exit::Jump(3)),
+            block(24, vec![], Exit::End),
+        ]);
+        assert_eq!(
+            left(&skip),
+            vec![Left {
+                block: 0,
+                region: vec![false, true, false, false],
+                ends: false,
+                to: Some(2),
+            }]
+        );
+        let wrong_exit = program(vec![
+            block(
+                0,
+                vec![branch(3)],
+                Exit::Branch {
+                    taken: 1,
+                    not_taken: 2,
+                },
+            ),
+            block(8, vec![], Exit::Jump(2)),
+            block(16, vec![], Exit::End),
+        ]);
+        assert!(left(&wrong_exit).is_empty());
+        let other_last = program(vec![
+            block(0, vec![inst(&[], &[])], Exit::Jump(1)),
+            block(8, vec![], Exit::End),
+        ]);
+        assert!(left(&other_last).is_empty());
+        let back_branch = program(vec![
+            block(0, vec![], Exit::Jump(1)),
+            block(8, vec![branch(-1)], Exit::Jump(2)),
+            block(16, vec![], Exit::End),
+        ]);
+        let negative = left(&back_branch);
+        assert_eq!(negative.len(), 1);
+        assert_eq!(negative[0].to, Some(0), "the block behind the branch");
+        assert_eq!(
+            negative[0].region,
+            vec![false, false, true],
+            "only the jump's destination reachable from the branch"
+        );
+        assert!(!negative[0].ends);
+    }
+}
