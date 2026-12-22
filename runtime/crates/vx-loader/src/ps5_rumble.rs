@@ -143,3 +143,74 @@ mod tests {
         assert_eq!(s, 1.0);
     }
 }
+
+#[cfg(test)]
+mod ps5_rumble_more_tests {
+    use super::split;
+
+    fn close(got: f32, want: f32) {
+        assert!((got - want).abs() < 1e-5, "{got} != {want}");
+    }
+
+    #[test]
+    fn ps5_rumble_more_zero_negative_and_non_finite_strengths() {
+        assert_eq!(split(0.0), (0.0, 0.0));
+        assert_eq!(split(-0.0), (0.0, 0.0));
+        assert_eq!(split(-f32::MIN_POSITIVE), (0.0, 0.0));
+        for bad in [f32::NAN, -f32::NAN, f32::NEG_INFINITY, -1.0, f32::MIN] {
+            assert_eq!(split(bad), (0.0, 0.0), "{bad}");
+        }
+        for full in [1.0, f32::INFINITY, f32::MAX] {
+            close(split(full).0, 1.0);
+            assert_eq!(split(full).1, 1.0, "{full}");
+        }
+        let (large, small) = split(f32::MIN_POSITIVE);
+        assert_eq!(large, 0.0);
+        close(small, 0.416_666_7);
+    }
+
+    #[test]
+    fn ps5_rumble_more_thresholds_take_the_upper_arm_at_the_boundary() {
+        let below = 0.1f32.next_down();
+        let (large, small) = split(below);
+        assert_eq!(large, 0.0);
+        close(small, below * 5.833_333_5 + 0.416_666_7);
+        let (large, small) = split(0.1);
+        close(large, 0.167_5);
+        assert_eq!(small, 0.0);
+
+        let below = 0.9f32.next_down();
+        let (large, small) = split(below);
+        close(large, below * 0.925 + 0.075);
+        assert_eq!(small, 0.0);
+        for at in [0.9, 0.9f32.next_up()] {
+            let (large, small) = split(at);
+            close(large, at * 0.925 + 0.075);
+            assert_eq!(small, 1.0, "{at}");
+        }
+    }
+
+    #[test]
+    fn ps5_rumble_more_tiny_small_arm_starts_above_zero_and_large_arm_rises() {
+        let tiny = split(1e-30);
+        assert_eq!(tiny.0, 0.0);
+        close(tiny.1, 0.416_666_7);
+        let mut last = 0.0f32;
+        for i in 0..=100u8 {
+            let v = f32::from(i) / 100.0;
+            let (large, small) = split(v);
+            assert!(
+                (0.0..=1.0).contains(&large) && (0.0..=1.0).contains(&small),
+                "{v}"
+            );
+            if i >= 10 {
+                assert!(large >= last, "large falls at {v}");
+                close(large, v * 0.925 + 0.075);
+                last = large;
+            } else if i > 0 {
+                assert_eq!(large, 0.0);
+                close(small, v * 5.833_333_5 + 0.416_666_7);
+            }
+        }
+    }
+}
